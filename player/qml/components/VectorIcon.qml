@@ -71,6 +71,15 @@ Image {
         case "bot": return "<rect x='4.5' y='7' width='15' height='11.5' rx='3'/><path d='M12 3.5V7'/><circle cx='9.2' cy='12.2' r='1.3' fill='" + col + "' stroke='none'/><circle cx='14.8' cy='12.2' r='1.3' fill='" + col + "' stroke='none'/>"
         case "cpu": return "<rect x='6.5' y='6.5' width='11' height='11' rx='2'/><path d='M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3'/>"
         case "rotate": return "<path d='M20 11a8 8 0 1 0-2.3 5.6'/><path d='M20 5v6h-6'/>"
+        case "link": return "<path d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71'/><path d='M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71'/>"
+        case "copy": return "<rect x='9' y='9' width='11' height='11' rx='2'/><path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/>"
+        case "download": return "<path d='M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5'/><path d='M4 19.5h16'/>"
+        case "check": return "<path d='M5 12.5l4.5 4.5L19 7.5'/>"
+        case "keyboard": return "<rect x='2.5' y='5.5' width='19' height='13' rx='2.5'/><path d='M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M7.5 14.5h9'/>"
+        case "music": return "<path d='M9 18V5l12-2v13'/><circle cx='6' cy='18' r='3'/><circle cx='18' cy='16' r='3'/>"
+        case "list": return "<path d='M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01'/>"
+        case "external": return "<path d='M14 4h6v6M10 14L20 4'/><path d='M18 13v6a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 19V7.5A1.5 1.5 0 0 1 5.5 6h6'/>"
+        case "stats": return "<path d='M4 19V5M4 19h16'/><path d='M7 15l4-5 3.5 3L19 7'/>"
         default: return "<circle cx='12' cy='12' r='5'/>"
         }
     }

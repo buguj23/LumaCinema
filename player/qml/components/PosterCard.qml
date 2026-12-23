@@ -10,6 +10,7 @@ Item {
     signal clicked(var item)
     signal playClicked(var item)
     signal favoriteToggled(var item)
+    signal contextMenuRequested(real gx, real gy, var item)
 
     readonly property bool hovered: cardMa.containsMouse || heartMa.containsMouse || playMa.containsMouse
     readonly property string posterUrl: (itemData && itemData.posterPath && itemData.posterPath.length > 0)
@@ -47,8 +48,16 @@ Item {
                 z: 0
                 anchors.fill: parent
                 hoverEnabled: true
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
                 cursorShape: Qt.PointingHandCursor
-                onClicked: card.clicked(card.itemData)
+                onClicked: function(m) {
+                    if (m.button === Qt.RightButton) {
+                        var pt = cardMa.mapToItem(null, m.x, m.y)
+                        card.contextMenuRequested(pt.x, pt.y, card.itemData)
+                    } else {
+                        card.clicked(card.itemData)
+                    }
+                }
             }
 
             Rectangle {
@@ -115,11 +124,17 @@ Item {
                     anchors.top: parent.top; anchors.left: parent.left; anchors.margins: 8
                     spacing: 4
                     Repeater {
-                        model: (card.itemData.badges || []).slice(0, 2)
+                        model: {
+                            var out = (card.itemData.badges || []).slice(0, 2)
+                            if ((card.itemData.episodeCount || 0) > 1) {
+                                out = ["共 " + card.itemData.episodeCount + " 集"].concat(out.slice(0, 1))
+                            }
+                            return out
+                        }
                         Rectangle {
                             required property string modelData
                             height: 17; width: bTxt.implicitWidth + 9; radius: 4
-                            color: "#cc101218"
+                            color: modelData.indexOf("共 ") === 0 ? "#e02563eb" : "#cc101218"
                             border.width: 1; border.color: "#2effffff"
                             Text {
                                 id: bTxt
@@ -130,6 +145,16 @@ Item {
                             }
                         }
                     }
+                }
+
+                // Watched checkmark pill (bottom-left when watched & no active progress)
+                Rectangle {
+                    visible: !!card.itemData.isWatched && (card.itemData.progress || 0) <= 0.01
+                    anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 8
+                    width: 20; height: 20; radius: 10
+                    color: "#dd16a34a"
+                    border.width: 1; border.color: "#66ffffff"
+                    VectorIcon { anchors.centerIn: parent; name: "check"; size: 11; color: "#ffffff" }
                 }
 
                 // Progress bar

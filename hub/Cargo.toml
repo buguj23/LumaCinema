@@ -1,6 +1,6 @@
 [package]
 name = "luma-hub"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "LumaCinema Rust Media Hub Daemon — SQLite WAL/FTS5 Library, Async Artwork Queue, WebDAV/Jellyfin/Emby VFS, IPTV & Hardened MCP Server"
 

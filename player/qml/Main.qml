@@ -25,6 +25,7 @@ Window {
     property bool pendingDirectHdr: false
     property bool isFullscreen: win.visibility === Window.FullScreen
 
+    property string activeSettingsSection: "appearance"
     property string toastText: ""
     property bool toastError: false
 
@@ -45,6 +46,7 @@ Window {
                                               && !win.isEditingText
                                               && !confirmDlg.open
                                               && !ticketModal.open
+                                              && !openUrlModal.open
 
     function showToast(msg, isErr) {
         toastText = msg
@@ -272,9 +274,17 @@ Window {
     }
     Shortcut {
         sequence: "Ctrl+O"
-        enabled: !confirmDlg.open && !ticketModal.open
+        enabled: !confirmDlg.open && !ticketModal.open && !openUrlModal.open
         onActivated: fileDialog.open()
     }
+    Shortcut {
+        sequence: "Ctrl+U"
+        enabled: !confirmDlg.open && !ticketModal.open && !openUrlModal.open
+        onActivated: openUrlModal.showModal()
+    }
+    Shortcut { sequence: "Shift+I";     enabled: win.playerShortcutsReady; onActivated: playerView.showStatsOverlay = !playerView.showStatsOverlay }
+    Shortcut { sequence: "PgUp";        enabled: win.playerShortcutsReady; onActivated: { if (player.isLiveStream) player.playPrevInQueue(); else player.prevChapter() } }
+    Shortcut { sequence: "PgDown";      enabled: win.playerShortcutsReady; onActivated: { if (player.isLiveStream) player.playNextInQueue(); else player.nextChapter() } }
     Shortcut { sequence: "Space";       enabled: win.playerShortcutsReady; onActivated: { player.togglePause(); playerView.pokeChrome() } }
     Shortcut { sequence: "K";           enabled: win.playerShortcutsReady; onActivated: { player.togglePause(); playerView.pokeChrome() } }
     Shortcut { sequence: "J";           enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec); playerView.pokeChrome() } }
@@ -319,8 +329,10 @@ Window {
         onActivated: {
             if (confirmDlg.open) { confirmDlg.open = false; return }
             if (ticketModal.open) { ticketModal.open = false; return }
+            if (openUrlModal.open) { openUrlModal.open = false; return }
+            if (ctxMenu.open) { ctxMenu.dismiss(); return }
             if (win.currentRoute === "player") {
-                if (playerView.activeDrawer !== "" || playerView.contextMenuOpen) {
+                if (playerView.activeDrawer !== "" || playerView.contextMenuOpen || playerView.showStatsOverlay) {
                     playerView.closeAllOverlays()
                 } else if (win.visibility === Window.FullScreen) {
                     win.showNormal()
@@ -446,14 +458,32 @@ Window {
                         }
                         onScanRequested: function(folderPath) { hub.scanFolder(folderPath) }
                         onOpenFileRequested: fileDialog.open()
+                        onOpenUrlRequested: openUrlModal.showModal()
                         onOpenHistoryRequested: win.currentRoute = "history"
                         onOpenFavoritesRequested: win.currentRoute = "favorites"
+                        onOpenServersRequested: win.currentRoute = "servers"
                         onClearFolderFilterRequested: win.activeFolderFilter = ""
                         onFilterChanged: function(f) { win.activeLibFilter = f }
                         onConfirmDeleteMedia: function(path, title) {
                             confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
                                 hub.deleteMediaItem(path)
                             })
+                        }
+                        onPosterContextMenuRequested: function(gx, gy, item) {
+                            if (!item || !item.path) return
+                            ctxMenu.popup(gx, gy, [
+                                { icon: "play",     label: "立即播放", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0) } },
+                                { icon: "sparkles", label: "Wayland HDR 直出", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, true, item.title || "", item.sourceId || 0) } },
+                                { separator: true },
+                                { icon: "heart",    label: item.isFavorite ? "取消收藏" : "加入收藏", callback: function() { hub.toggleFavorite(item.path, item.sourceId || 0) } },
+                                { icon: "check",    label: item.isWatched ? "标为未看" : "标为已看", callback: function() { hub.toggleWatched(item.path) } },
+                                { icon: "external", label: "在文件管理器中显示", callback: function() { desktop.revealInFileManager(item.path) } },
+                                { icon: "copy",     label: "复制文件路径", callback: function() { desktop.copyText(item.path); win.showToast("路径已复制到剪贴板", false) } },
+                                { separator: true },
+                                { icon: "trash",    label: "移出片库", danger: true, callback: function() {
+                                    confirmDlg.ask("移出片库", "确定将「" + (item.title || "未命名") + "」从片库中移除？", "移出", function() { hub.deleteMediaItem(item.path) })
+                                } }
+                            ])
                         }
                     }
                 }
@@ -543,7 +573,15 @@ Window {
                 Loader {
                     anchors.fill: parent
                     active: win.currentRoute === "settings"
-                    sourceComponent: SettingsView {}
+                    sourceComponent: SettingsView {
+                        activeSection: win.activeSettingsSection
+                        onConfirmResetSettings: confirmDlg.ask(
+                            "恢复默认设置",
+                            "确定将所有外观、HDR 观感、快捷键和播放设置恢复默认值？（片库、收藏、服务器和票根不受影响）",
+                            "恢复默认",
+                            function() { hub.resetSettings() }
+                        )
+                    }
                 }
 
                 ProgressiveTopBar {
@@ -569,6 +607,22 @@ Window {
                         if (win.currentRoute !== "library") win.currentRoute = "library"
                     }
                     onOpenFileRequested: fileDialog.open()
+                    onOpenUrlRequested: openUrlModal.showModal()
+                    onQuickPlayMedia: function(item) {
+                        if (item && item.path) win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
+                    }
+                    onQuickPlayChannel: function(ch) {
+                        if (ch && ch.url) win.openAndPlay(ch.url, 0, false, ch.name || "", [], 0, true)
+                    }
+                    onCommandTriggered: function(cmdId) {
+                        if (cmdId === "open_file") fileDialog.open()
+                        else if (cmdId === "open_url") openUrlModal.showModal()
+                        else if (cmdId === "theme_dark") { Theme.applyThemePreference("dark", desktop.systemDark); hub.setSetting("themePreference", "dark"); hub.setSetting("darkMode", "1") }
+                        else if (cmdId === "theme_light") { Theme.applyThemePreference("light", desktop.systemDark); hub.setSetting("themePreference", "light"); hub.setSetting("darkMode", "0") }
+                        else if (cmdId === "route_settings_shortcuts") { win.activeSettingsSection = "shortcuts"; win.currentRoute = "settings" }
+                        else if (cmdId === "route_settings_hw") { win.activeSettingsSection = "library"; win.currentRoute = "settings" }
+                        else if (cmdId === "route_settings_ai") { win.activeSettingsSection = "ai"; win.currentRoute = "settings" }
+                    }
                 }
             }
         }
@@ -576,6 +630,14 @@ Window {
 
     ConfirmDialog { id: confirmDlg }
     TicketModal { id: ticketModal }
+    OpenUrlModal {
+        id: openUrlModal
+        onPlayUrl: function(url, title, isLive) {
+            win.openAndPlay(url, 0, false, title, [], 0, isLive)
+        }
+    }
+    ContextMenu { id: ctxMenu }
+    DropGuide { active: globalDropArea.containsDrag }
 
     Rectangle {
         z: 92

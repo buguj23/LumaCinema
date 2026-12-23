@@ -103,6 +103,76 @@ GlassIsland {
                         : "自适应强提亮 (1.58×) + 宽动态压缩，适合强环境光观影"
                     color: "#c0c7d4"; font.pixelSize: 11
                 }
+
+                // Interactive PQ / Tone-Mapping Curve Visualization (MyPlayerGO toneCurve!)
+                Rectangle {
+                    width: parent.width; height: 74; radius: 10
+                    color: "#52090b10"; border.width: 1; border.color: "#22ffffff"
+                    Canvas {
+                        id: toneCurveCanvas
+                        anchors.fill: parent; anchors.margins: 8
+                        readonly property real lift: player.toneLiftFactor
+                        readonly property string mode: player.toneMode
+                        onLiftChanged: requestPaint()
+                        onModeChanged: requestPaint()
+                        onPaint: {
+                            var ctx = getContext("2d")
+                            ctx.clearRect(0, 0, width, height)
+                            // Reference 1:1 diagonal
+                            ctx.strokeStyle = "rgba(255,255,255,0.18)"
+                            ctx.setLineDash([3, 3])
+                            ctx.lineWidth = 1
+                            ctx.beginPath(); ctx.moveTo(0, height); ctx.lineTo(width, 0); ctx.stroke()
+                            ctx.setLineDash([])
+
+                            // Active MyPlayerGO curve f(x) = g*x / (1 + (g-1)*x)
+                            var g = Math.max(1.0, player.toneLiftFactor)
+                            ctx.strokeStyle = g > 1.01 ? "#60a5fa" : (player.toneMode === "detail" ? "#f59e0b" : "#e2e6ef")
+                            ctx.lineWidth = 2
+                            ctx.beginPath()
+                            for (var i = 0; i <= 40; ++i) {
+                                var x = i / 40.0
+                                var y = (g * x) / (1.0 + (g - 1.0) * x)
+                                if (player.toneMode === "detail") {
+                                    // Subtle S-curve contrast recovery
+                                    y = Math.min(1.0, Math.max(0.0, x + 0.06 * Math.sin(x * Math.PI * 2.0) * (1.0 - x)))
+                                }
+                                var px = x * width
+                                var py = (1.0 - y) * height
+                                if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py)
+                            }
+                            ctx.stroke()
+                        }
+                    }
+                    Text {
+                        anchors.left: parent.left; anchors.top: parent.top; anchors.margins: 6
+                        text: "色调映射曲线 · " + player.toneMapping.toUpperCase()
+                        color: "#8e96a6"; font.family: Theme.fontMono; font.pixelSize: 9
+                    }
+                    Text {
+                        anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 6
+                        text: player.mediaInfo.isHdr ? ("HDR Peak " + Math.round(player.mediaInfo.maxCll || 1000) + " nit") : "SDR 100 nit"
+                        color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 9
+                    }
+                }
+            }
+
+            // 1.5 Shader Upscaling & Deband Preset (Anime4K / FSRCNNX / Deband)
+            Column {
+                width: parent.width; spacing: 6
+                Text { text: "超分与去色带着色器预设"; color: "#d5dbe5"; font.pixelSize: 11 }
+                SegmentedControl {
+                    width: parent.width; onDarkSurface: true
+                    currentValue: player.shaderPreset
+                    options: [
+                        { value: "none",         label: "原画" },
+                        { value: "anime4k-fast", label: "Anime4K" },
+                        { value: "anime4k-hq",   label: "A4K HQ" },
+                        { value: "fsrcnnx",      label: "FSRCNNX" },
+                        { value: "deband",       label: "去色带" }
+                    ]
+                    onSelected: function(v) { player.setShaderPreset(v); hub.setSetting("shaderPreset", v) }
+                }
             }
 
             // 2. Tone Mapping Curve & Gamut Mapping

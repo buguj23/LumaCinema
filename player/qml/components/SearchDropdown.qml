@@ -1,0 +1,206 @@
+import QtQuick
+
+// MyPlayerGO-style Grouped Global Search Dropdown (Movies + IPTV Channels + Quick Commands & Filter Chips)
+Item {
+    id: drop
+    property bool open: false
+    property string query: ""
+    property var recentQueries: []
+    property int selectedIndex: 0
+
+    signal closed()
+    signal playMedia(var item)
+    signal playChannel(var channel)
+    signal filterPicked(string filterId)
+    signal commandTriggered(string cmdId)
+    signal queryPicked(string q)
+
+    readonly property var matchedMedia: {
+        var q = query.trim().toLowerCase()
+        if (q.length === 0) return hub.libraryItems.slice(0, 4)
+        return hub.libraryItems.slice(0, 6)
+    }
+
+    readonly property var matchedIptv: {
+        var q = query.trim().toLowerCase()
+        if (q.length === 0) return []
+        var out = []
+        for (var i = 0; i < hub.iptvChannels.length && out.length < 4; ++i) {
+            var ch = hub.iptvChannels[i]
+            if ((ch.name || "").toLowerCase().indexOf(q) >= 0 || (ch.groupName || "").toLowerCase().indexOf(q) >= 0) {
+                out.push(ch)
+            }
+        }
+        return out
+    }
+
+    readonly property var matchedCommands: {
+        var all = [
+            { id: "open_file",   icon: "folder",   label: "打开本地影片 / 音频文件", keys: "打开 文件 视频 open file 播放" },
+            { id: "open_url",    icon: "link",     label: "打开网络视频或直播 URL", keys: "网络 链接 url m3u8 rtsp 流" },
+            { id: "theme_dark",  icon: "moon",     label: "切换为深色主题", keys: "深色 暗色 夜间 dark theme" },
+            { id: "theme_light", icon: "sun",      label: "切换为浅色主题", keys: "浅色 亮色 日间 light theme" },
+            { id: "route_settings_shortcuts", icon: "keyboard", label: "查看快捷键速查表", keys: "快捷键 shortcut 热键 键盘" },
+            { id: "route_settings_hw",        icon: "cpu",      label: "查看 GPU 显存与解码遥测", keys: "显卡 显存 vulkan gpu vram 解码" },
+            { id: "route_settings_ai",        icon: "bot",      label: "打开 AI MCP 安全控制台", keys: "ai mcp token 接口 助手" }
+        ]
+        var q = query.trim().toLowerCase()
+        if (q.length === 0) return all.slice(0, 3)
+        var out = []
+        for (var i = 0; i < all.length; ++i) {
+            if (all[i].label.toLowerCase().indexOf(q) >= 0 || all[i].keys.indexOf(q) >= 0) {
+                out.push(all[i])
+            }
+        }
+        return out
+    }
+
+    visible: open
+
+    Rectangle {
+        anchors.fill: parent
+        radius: 14
+        color: Theme.bgRaised
+        border.width: 1
+        border.color: Theme.borderStrong
+
+        MouseArea { anchors.fill: parent }
+
+        Flickable {
+            anchors.fill: parent
+            anchors.margins: 12
+            contentWidth: width
+            contentHeight: dropCol.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            Column {
+                id: dropCol
+                width: parent.width
+                spacing: 10
+
+                // Quick filter pills
+                Flow {
+                    width: parent.width
+                    spacing: 6
+                    Repeater {
+                        model: [
+                            { id: "all",       label: "全部" },
+                            { id: "4k",        label: "4K / HDR" },
+                            { id: "series",    label: "剧集" },
+                            { id: "favorites", label: "收藏" },
+                            { id: "unwatched", label: "未看" }
+                        ]
+                        IconButton {
+                            required property var modelData
+                            label: modelData.label
+                            compact: true
+                            onClicked: { drop.closed(); drop.filterPicked(modelData.id) }
+                        }
+                    }
+                }
+
+                // Recent search pills
+                Flow {
+                    visible: drop.query.trim().length === 0 && drop.recentQueries.length > 0
+                    width: parent.width; spacing: 6
+                    Text { text: "最近搜索"; color: Theme.ink3; font.pixelSize: 11; height: 24; verticalAlignment: Text.AlignVCenter }
+                    Repeater {
+                        model: drop.recentQueries
+                        Rectangle {
+                            required property string modelData
+                            height: 24; width: rqTxt.implicitWidth + 16; radius: 12
+                            color: rqMa.containsMouse ? Theme.bgControlHover : Theme.bgSunken
+                            Text { id: rqTxt; anchors.centerIn: parent; text: modelData; color: Theme.ink2; font.pixelSize: 11 }
+                            MouseArea { id: rqMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: drop.queryPicked(modelData) }
+                        }
+                    }
+                }
+
+                // Section 1: Library Movies & Series
+                Column {
+                    visible: drop.matchedMedia.length > 0
+                    width: parent.width; spacing: 3
+                    Text { text: drop.query.trim().length > 0 ? ("影片与剧集 (" + drop.matchedMedia.length + ")") : "片库推荐"; color: Theme.ink3; font.pixelSize: 11; leftPadding: 4 }
+                    Repeater {
+                        model: drop.matchedMedia
+                        Rectangle {
+                            required property var modelData
+                            width: parent.width; height: 38; radius: 8
+                            color: mmMa.containsMouse ? Theme.bgControl : "transparent"
+                            Row {
+                                anchors.left: parent.left; anchors.leftMargin: 8; anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 10
+                                VectorIcon { name: "play"; size: 12; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                                Text {
+                                    text: modelData.title + (modelData.seasonEpisode ? (" · " + modelData.seasonEpisode) : "")
+                                    color: Theme.ink1; font.pixelSize: 13; font.weight: Font.Medium
+                                    elide: Text.ElideRight; width: parent.width - 110; anchors.verticalCenter: parent.verticalCenter
+                                }
+                                Text {
+                                    text: (modelData.year ? String(modelData.year) : "") + (modelData.badges && modelData.badges.length > 0 ? (" " + modelData.badges[0]) : "")
+                                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; width: 84; anchors.verticalCenter: parent.verticalCenter
+                                }
+                            }
+                            MouseArea {
+                                id: mmMa
+                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: { drop.closed(); drop.playMedia(modelData) }
+                            }
+                        }
+                    }
+                }
+
+                // Section 2: IPTV Channels
+                Column {
+                    visible: drop.matchedIptv.length > 0
+                    width: parent.width; spacing: 3
+                    Text { text: "电视直播频道 (" + drop.matchedIptv.length + ")"; color: Theme.ink3; font.pixelSize: 11; leftPadding: 4 }
+                    Repeater {
+                        model: drop.matchedIptv
+                        Rectangle {
+                            required property var modelData
+                            width: parent.width; height: 34; radius: 8
+                            color: chMa.containsMouse ? Theme.bgControl : "transparent"
+                            Row {
+                                anchors.left: parent.left; anchors.leftMargin: 8; anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 10
+                                VectorIcon { name: "tv"; size: 13; color: Theme.badgeOk; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 96; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: modelData.groupName || "直播"; color: Theme.ink3; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; width: 68; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
+                            }
+                            MouseArea {
+                                id: chMa
+                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: { drop.closed(); drop.playChannel(modelData) }
+                            }
+                        }
+                    }
+                }
+
+                // Section 3: Settings & Quick Actions
+                Column {
+                    visible: drop.matchedCommands.length > 0
+                    width: parent.width; spacing: 3
+                    Text { text: "设置与快捷操作"; color: Theme.ink3; font.pixelSize: 11; leftPadding: 4 }
+                    Repeater {
+                        model: drop.matchedCommands
+                        Rectangle {
+                            required property var modelData
+                            width: parent.width; height: 34; radius: 8
+                            color: cmdMa.containsMouse ? Theme.bgControl : "transparent"
+                            Row {
+                                anchors.left: parent.left; anchors.leftMargin: 8; anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 10
+                                VectorIcon { name: modelData.icon; size: 13; color: Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: modelData.label; color: Theme.ink1; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                            }
+                            MouseArea {
+                                id: cmdMa
+                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: { drop.closed(); drop.commandTriggered(modelData.id) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

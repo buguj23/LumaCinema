@@ -1,6 +1,7 @@
 import QtQuick
 import "../components"
 
+// Rich Media & Grouped-Series Detail Sheet with "Ends At HH:MM", Watched Toggle, Episode Picker & File Actions
 Item {
     id: modal
     anchors.fill: parent
@@ -8,18 +9,26 @@ Item {
 
     property var itemData: null
     property bool localFav: false
-    onItemDataChanged: localFav = !!(itemData && itemData.isFavorite)
+    property bool localWatched: false
+    onItemDataChanged: {
+        localFav = !!(itemData && itemData.isFavorite)
+        localWatched = !!(itemData && itemData.isWatched)
+    }
 
     signal closed()
     signal playItem(var item, bool directHdr)
+    signal playEpisodeQueue(var episodes, int startIdx)
     signal confirmDeleteItem(var item)
 
+    readonly property var episodeList: (itemData && itemData.episodes && itemData.episodes.length > 1) ? itemData.episodes : []
     readonly property string artUrl: {
         if (!itemData) return ""
         if (itemData.posterPath && itemData.posterPath.length > 0) return "file://" + itemData.posterPath
         if (itemData.backdropPath && itemData.backdropPath.length > 0) return "file://" + itemData.backdropPath
         return ""
     }
+    readonly property string endsAtText: (itemData && (itemData.durationSec || 0) > 60)
+                                         ? Theme.formatEndsAt(itemData.durationSec, itemData.resumeSec || 0) : ""
 
     Rectangle {
         anchors.fill: parent
@@ -29,8 +38,8 @@ Item {
 
     Rectangle {
         anchors.centerIn: parent
-        width: Math.min(640, parent.width - 64)
-        height: detailRow.implicitHeight + 48
+        width: Math.min(680, parent.width - 56)
+        height: Math.min(parent.height - 64, outerCol.implicitHeight + 44)
         radius: 18
         color: Theme.bgRaised
         border.width: 1
@@ -38,111 +47,212 @@ Item {
 
         MouseArea { anchors.fill: parent }
 
-        Row {
-            id: detailRow
-            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-            anchors.margins: 24
-            spacing: 18
-
-            Rectangle {
-                visible: modal.artUrl.length > 0
-                width: 120; height: 174; radius: 12
-                color: Theme.bgSunken
-                border.width: 1; border.color: Theme.borderSubtle
-                RoundedImage {
-                    anchors.fill: parent
-                    anchors.margins: 1
-                    radius: 11
-                    source: modal.artUrl
-                    maxDecodeWidth: 320
-                }
-            }
+        Flickable {
+            anchors.fill: parent
+            anchors.margins: 22
+            contentWidth: width
+            contentHeight: outerCol.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
 
             Column {
-                id: detailCol
-                width: parent.width - (modal.artUrl.length > 0 ? 138 : 0)
-                spacing: 12
+                id: outerCol
+                width: parent.width
+                spacing: 16
 
                 Row {
                     width: parent.width
-                    Text {
-                        text: modal.itemData ? (modal.itemData.title || "Untitled") : ""
-                        color: Theme.ink1
-                        font.family: Theme.fontSans
-                        font.pixelSize: 20
-                        font.weight: Font.Bold
-                        width: parent.width - 36
-                        elide: Text.ElideRight
-                    }
-                    IconButton { iconName: "close"; compact: true; onClicked: modal.closed() }
-                }
+                    spacing: 18
 
-                Flow {
-                    width: parent.width
-                    spacing: 6
-                    Repeater {
-                        model: modal.itemData ? (modal.itemData.badges || []) : []
-                        Rectangle {
-                            required property string modelData
-                            height: 22; width: bt.implicitWidth + 14; radius: 6
-                            color: Theme.bgSunken
-                            border.width: 1; border.color: Theme.borderSubtle
-                            Text { id: bt; anchors.centerIn: parent; text: modelData; color: Theme.ink1; font.pixelSize: 11; font.family: Theme.fontMono }
+                    Rectangle {
+                        visible: modal.artUrl.length > 0
+                        width: 124; height: 180; radius: 12
+                        color: Theme.bgSunken
+                        border.width: 1; border.color: Theme.borderSubtle
+                        RoundedImage {
+                            anchors.fill: parent
+                            anchors.margins: 1
+                            radius: 11
+                            source: modal.artUrl
+                            maxDecodeWidth: 320
                         }
                     }
-                }
 
-                Text {
-                    width: parent.width
-                    text: modal.itemData ? (modal.itemData.path || "未关联本地文件") : ""
-                    color: Theme.ink3
-                    font.pixelSize: 11
-                    font.family: Theme.fontMono
-                    wrapMode: Text.WrapAnywhere
-                }
+                    Column {
+                        width: parent.width - (modal.artUrl.length > 0 ? 142 : 0)
+                        spacing: 10
 
-                Flow {
-                    width: parent.width
-                    spacing: 8
-                    IconButton {
-                        iconName: "play"
-                        label: (modal.itemData && (modal.itemData.resumeSec || 0) > 5) ? ("继续播放 (" + Theme.formatTime(modal.itemData.resumeSec) + ")") : "立即播放"
-                        accentFilled: true
-                        onClicked: {
-                            var item = modal.itemData
-                            modal.closed()
-                            if (item && item.path) modal.playItem(item, false)
+                        Row {
+                            width: parent.width
+                            Text {
+                                text: modal.itemData ? (modal.itemData.title || "Untitled") : ""
+                                color: Theme.ink1
+                                font.family: Theme.fontSans; font.pixelSize: 20; font.weight: Font.Bold
+                                width: parent.width - 36; elide: Text.ElideRight
+                            }
+                            IconButton { iconName: "close"; compact: true; onClicked: modal.closed() }
                         }
-                    }
-                    IconButton {
-                        iconName: "sparkles"
-                        label: "Wayland HDR 直出"
-                        onClicked: {
-                            var item = modal.itemData
-                            modal.closed()
-                            if (item && item.path) modal.playItem(item, true)
+
+                        // Metadata strip: Year · Container · Size · Duration · Ends At HH:MM
+                        Text {
+                            width: parent.width; wrapMode: Text.Wrap
+                            color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11
+                            text: {
+                                if (!modal.itemData) return ""
+                                var p = []
+                                if (modal.itemData.year) p.push(String(modal.itemData.year))
+                                if (modal.episodeList.length > 1) p.push("共 " + modal.episodeList.length + " 集")
+                                else if (modal.itemData.seasonEpisode) p.push(modal.itemData.seasonEpisode)
+                                if (modal.itemData.container) p.push(modal.itemData.container.toUpperCase())
+                                var sz = Theme.formatSize(modal.itemData.sizeBytes)
+                                if (sz.length > 0) p.push(sz)
+                                if ((modal.itemData.durationSec || 0) > 60) p.push(Theme.formatTime(modal.itemData.durationSec))
+                                if (modal.endsAtText.length > 0) p.push("预计 " + modal.endsAtText + " 看完")
+                                return p.join(" · ")
+                            }
                         }
-                    }
-                    // Toggle favorite in-place WITHOUT closing the modal!
-                    IconButton {
-                        iconName: "heart"
-                        label: modal.localFav ? "已收藏" : "收藏"
-                        active: modal.localFav
-                        onClicked: {
-                            if (modal.itemData && modal.itemData.path) {
-                                modal.localFav = !modal.localFav
-                                hub.toggleFavorite(modal.itemData.path)
+
+                        Flow {
+                            width: parent.width; spacing: 6
+                            Repeater {
+                                model: modal.itemData ? (modal.itemData.badges || []) : []
+                                Rectangle {
+                                    required property string modelData
+                                    height: 22; width: bt.implicitWidth + 14; radius: 6
+                                    color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
+                                    Text { id: bt; anchors.centerIn: parent; text: modelData; color: Theme.ink1; font.pixelSize: 11; font.family: Theme.fontMono }
+                                }
+                            }
+                        }
+
+                        Text {
+                            width: parent.width
+                            text: modal.itemData ? (modal.itemData.path || "未关联本地文件") : ""
+                            color: Theme.ink3; font.pixelSize: 11; font.family: Theme.fontMono
+                            wrapMode: Text.WrapAnywhere
+                        }
+
+                        Flow {
+                            width: parent.width; spacing: 8
+                            IconButton {
+                                iconName: "play"
+                                label: (modal.itemData && (modal.itemData.resumeSec || 0) > 5) ? ("继续播放 (" + Theme.formatTime(modal.itemData.resumeSec) + ")") : "立即播放"
+                                accentFilled: true
+                                onClicked: {
+                                    var item = modal.itemData
+                                    var eps = modal.episodeList
+                                    modal.closed()
+                                    if (eps.length > 1) modal.playEpisodeQueue(eps, 0)
+                                    else if (item && item.path) modal.playItem(item, false)
+                                }
+                            }
+                            IconButton {
+                                iconName: "sparkles"
+                                label: "Wayland HDR 直出"
+                                onClicked: {
+                                    var item = modal.itemData
+                                    modal.closed()
+                                    if (item && item.path) modal.playItem(item, true)
+                                }
+                            }
+                            IconButton {
+                                iconName: "heart"
+                                label: modal.localFav ? "已收藏" : "收藏"
+                                active: modal.localFav
+                                onClicked: {
+                                    if (modal.itemData && modal.itemData.path) {
+                                        modal.localFav = !modal.localFav
+                                        hub.toggleFavorite(modal.itemData.path, modal.itemData.sourceId || 0)
+                                    }
+                                }
+                            }
+                            IconButton {
+                                iconName: "check"
+                                label: modal.localWatched ? "已看" : "标为已看"
+                                active: modal.localWatched
+                                onClicked: {
+                                    if (modal.itemData && modal.itemData.path) {
+                                        modal.localWatched = !modal.localWatched
+                                        hub.toggleWatched(modal.itemData.path)
+                                    }
+                                }
+                            }
+                            IconButton {
+                                visible: !!(modal.itemData && modal.itemData.path && modal.itemData.path.indexOf("://") < 0)
+                                iconName: "external"
+                                label: "打开目录"
+                                onClicked: desktop.revealInFileManager(modal.itemData.path)
+                            }
+                            IconButton {
+                                visible: !!(modal.itemData && modal.itemData.path)
+                                iconName: "copy"
+                                label: "复制路径"
+                                onClicked: {
+                                    desktop.copyText(modal.itemData.path)
+                                }
+                            }
+                            IconButton {
+                                iconName: "trash"
+                                label: "移出片库"
+                                onClicked: {
+                                    var item = modal.itemData
+                                    modal.closed()
+                                    if (item && item.path) modal.confirmDeleteItem(item)
+                                }
                             }
                         }
                     }
-                    // Destructive remove routes through global ConfirmDialog!
-                    IconButton {
-                        iconName: "trash"
-                        label: "移出片库"
-                        onClicked: {
-                            var item = modal.itemData
-                            modal.closed()
-                            if (item && item.path) modal.confirmDeleteItem(item)
+                }
+
+                // Grouped TV Series Episode Picker (shown when multiple SxxExx episodes share a series title!)
+                Column {
+                    visible: modal.episodeList.length > 1
+                    width: parent.width
+                    spacing: 8
+
+                    Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
+                    Text {
+                        text: "分集列表 (" + modal.episodeList.length + " 集 · 点击任意集连播)"
+                        color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold
+                    }
+
+                    Column {
+                        width: parent.width; spacing: 4
+                        Repeater {
+                            model: modal.episodeList
+                            Rectangle {
+                                required property int index
+                                required property var modelData
+                                width: parent.width; height: 38; radius: 8
+                                color: epMa.containsMouse ? Theme.bgControl : Theme.bgSunken
+
+                                Row {
+                                    anchors.left: parent.left; anchors.leftMargin: 12
+                                    anchors.right: parent.right; anchors.rightMargin: 12
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 10
+                                    VectorIcon { name: modelData.isWatched ? "check" : "play"; size: 12; color: modelData.isWatched ? Theme.badgeOk : Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                                    Text {
+                                        text: (modelData.seasonEpisode || ("E" + (index + 1))) + "  ·  " + modelData.title
+                                        color: Theme.ink1; font.pixelSize: 12; font.weight: Font.Medium
+                                        elide: Text.ElideRight; width: parent.width - 110; anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                    Text {
+                                        text: (modelData.resumeSec || 0) > 5 ? ("看到 " + Theme.formatTime(modelData.resumeSec)) : Theme.formatSize(modelData.sizeBytes)
+                                        color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10
+                                        width: 82; horizontalAlignment: Text.AlignRight; anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+                                MouseArea {
+                                    id: epMa
+                                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        var eps = modal.episodeList
+                                        modal.closed()
+                                        modal.playEpisodeQueue(eps, index)
+                                    }
+                                }
+                            }
                         }
                     }
                 }

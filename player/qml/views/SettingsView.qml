@@ -6,6 +6,7 @@ Item {
     id: settingsView
     property string activeSection: "appearance"
     property string filterText: ""
+    signal confirmResetSettings()
 
     onActiveSectionChanged: {
         if (activeSection === "library") vulkan.ensureInitialized()
@@ -24,17 +25,18 @@ Item {
         return keywords.toLowerCase().indexOf(filterText.trim().toLowerCase()) >= 0
     }
 
-    readonly property bool showAppearanceTheme: (activeSection === "appearance" || searching) && matches("外观 主题 浅色 深色 theme dark light")
+    readonly property bool showAppearanceTheme: (activeSection === "appearance" || searching) && matches("外观 主题 浅色 深色 跟随系统 首页样式 欢迎页 片库 媒体中心 theme dark light system home")
     readonly property bool showAppearanceAccent: (activeSection === "appearance" || searching) && matches("强调色 颜色 hex accent color")
     readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 模糊 毛玻璃 blur motion")
-    readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 观感 标准 层次 明亮 动态 快进 步长 字幕 硬解 软解 自动连播")
+    readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 观感 标准 层次 明亮 动态 快进 步长 字幕 硬解 软解 自动连播 播完 截图 全屏 隐藏")
+    readonly property bool showShortcuts: (activeSection === "shortcuts" || searching) && matches("快捷键 热键 键盘 空格 方向键 倍速 全屏 截图 示波器 shortcut key")
     readonly property bool showAudio: (activeSection === "audio" || searching) && matches("音频 pipewire 直通 深夜 对白 耳机 空间 声道 passthrough night")
     readonly property bool showHardware: (activeSection === "library" || searching) && matches("硬件 vulkan 显卡 显存 vram gpu 解码")
-    readonly property bool showAi: (activeSection === "ai" || searching) && matches("ai mcp token 接口 助手")
-    readonly property bool showAbout: (activeSection === "about" || searching) && matches("关于 版本 about version")
+    readonly property bool showAi: (activeSection === "ai" || searching) && matches("ai mcp token 接口 助手 只读 curl")
+    readonly property bool showAbout: (activeSection === "about" || searching) && matches("关于 版本 重置 恢复默认 about version reset")
 
     readonly property bool hasAnyMatch: showAppearanceTheme || showAppearanceAccent || showAppearanceMotion
-                                     || showPlayback || showAudio || showHardware || showAi || showAbout
+                                     || showPlayback || showShortcuts || showAudio || showHardware || showAi || showAbout
 
     Row {
         anchors.fill: parent
@@ -66,12 +68,13 @@ Item {
                     width: parent.width; spacing: 2
                     Repeater {
                         model: [
-                            { id: "appearance", icon: "palette",    label: "外观" },
+                            { id: "appearance", icon: "palette",    label: "外观与首页" },
                             { id: "playback",   icon: "play",       label: "播放与 HDR" },
+                            { id: "shortcuts",  icon: "keyboard",   label: "快捷键速查" },
                             { id: "audio",      icon: "headphones", label: "音频与 PipeWire" },
                             { id: "library",    icon: "cpu",        label: "硬件与显存" },
-                            { id: "ai",         icon: "bot",        label: "AI 与安全 MCP" },
-                            { id: "about",      icon: "info",       label: "关于" }
+                            { id: "ai",         icon: "bot",        label: "AI MCP 控制台" },
+                            { id: "about",      icon: "info",       label: "关于与重置" }
                         ]
                         Rectangle {
                             id: catBtn
@@ -126,27 +129,60 @@ Item {
                 Column {
                     visible: settingsView.showAppearanceTheme
                     width: parent.width; spacing: 8
-                    Text { text: "主题"; color: Theme.ink2; font.pixelSize: 12 }
+                    Text { text: "主题与首页样式"; color: Theme.ink2; font.pixelSize: 12 }
                     Rectangle {
-                        width: parent.width; height: Math.max(64, themeRowCol.implicitHeight + 26); radius: 14
+                        width: parent.width; height: themeOuterCol.implicitHeight; radius: 14
                         color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
-                        Row {
-                            anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
-                            width: Math.max(120, parent.width - 196); spacing: 12
-                            Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: Theme.darkMode ? "moon" : "sun"; size: 16; color: Theme.ink2 } }
-                            Column {
-                                id: themeRowCol
-                                width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
-                                Text { text: "外观模式"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
-                                Text { text: "浅色或深色界面；播放器影院栏始终保持纯黑高对比度"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Column {
+                            id: themeOuterCol
+                            width: parent.width
+                            Item {
+                                width: parent.width; height: Math.max(64, themeRowCol.implicitHeight + 26)
+                                Row {
+                                    anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(120, parent.width - 238); spacing: 12
+                                    Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: Theme.darkMode ? "moon" : "sun"; size: 16; color: Theme.ink2 } }
+                                    Column {
+                                        id: themeRowCol
+                                        width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
+                                        Text { text: "外观模式"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                        Text { text: "浅色 / 深色 / 跟随系统深浅色；影院播控栏始终保持纯黑高对比度"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                    }
+                                }
+                                SegmentedControl {
+                                    anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
+                                    width: 196; onDarkSurface: false
+                                    currentValue: Theme.themePreference
+                                    options: [{ value: "light", label: "浅色" }, { value: "dark", label: "深色" }, { value: "system", label: "跟随系统" }]
+                                    onSelected: function(v) {
+                                        Theme.applyThemePreference(v, desktop.systemDark)
+                                        hub.setSetting("themePreference", v)
+                                        hub.setSetting("darkMode", Theme.darkMode ? "1" : "0")
+                                    }
+                                }
                             }
-                        }
-                        SegmentedControl {
-                            anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
-                            width: 148; onDarkSurface: false
-                            currentValue: Theme.darkMode ? "dark" : "light"
-                            options: [{ value: "light", label: "浅色" }, { value: "dark", label: "深色" }]
-                            onSelected: function(v) { Theme.darkMode = (v === "dark"); hub.setSetting("darkMode", Theme.darkMode ? "1" : "0") }
+                            Rectangle { width: parent.width - 32; height: 1; anchors.horizontalCenter: parent.horizontalCenter; color: Theme.borderSubtle }
+                            Item {
+                                width: parent.width; height: Math.max(64, homeRowCol.implicitHeight + 26)
+                                Row {
+                                    anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(120, parent.width - 246); spacing: 12
+                                    Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "home"; size: 16; color: Theme.ink2 } }
+                                    Column {
+                                        id: homeRowCol
+                                        width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
+                                        Text { text: "首页视图样式"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                        Text { text: "在片库海报墙、分时段问候欢迎页与媒体中心三种布局间切换"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                    }
+                                }
+                                SegmentedControl {
+                                    anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
+                                    width: 204; onDarkSurface: false
+                                    currentValue: Theme.homeStyle
+                                    options: [{ value: "library", label: "片库墙" }, { value: "welcome", label: "欢迎页" }, { value: "hub", label: "媒体中心" }]
+                                    onSelected: function(v) { Theme.homeStyle = v; hub.setSetting("homeStyle", v) }
+                                }
+                            }
                         }
                     }
                 }
@@ -353,9 +389,102 @@ Item {
                                 id: pb6Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                                 width: Math.max(120, parent.width - 68)
                                 Text { text: "播完自动连播队列下一集"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
-                                Text { text: "从片库起播时自动建立连续播放队列"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                Text { text: "从片库或分集列表起播时自动建立连续播放队列"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             }
                             ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; checked: player.autoPlayNext; onToggled: function(v) { player.setAutoPlayNext(v); hub.setSetting("autoPlayNext", v ? "1" : "0") } }
+                        }
+
+                        Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
+
+                        Item {
+                            width: parent.width; height: Math.max(44, pb7Col.implicitHeight + 4)
+                            Column {
+                                id: pb7Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 216)
+                                Text { text: "影片播完动作"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "无下一集队列时的播放结束行为"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            SegmentedControl {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                width: 202; onDarkSurface: false
+                                currentValue: player.endAction
+                                options: [{ value: "pause", label: "暂停" }, { value: "loop", label: "循环" }, { value: "close", label: "返回片库" }]
+                                onSelected: function(v) { player.setEndAction(v); hub.setSetting("endAction", v) }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width; height: Math.max(44, pb8Col.implicitHeight + 4)
+                            Column {
+                                id: pb8Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 216)
+                                Text { text: "全屏自动隐藏控制栏"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "全屏观影时鼠标静止后隐藏顶栏与控制栏的延迟"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            SegmentedControl {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                width: 202; onDarkSurface: false
+                                currentValue: Theme.hudHideDelayMs
+                                options: [{ value: 0, label: "永不" }, { value: 3000, label: "3 秒" }, { value: 5000, label: "5 秒" }]
+                                onSelected: function(v) { Theme.hudHideDelayMs = v; hub.setSetting("hudHideDelayMs", String(v)) }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width; height: Math.max(44, pb9Col.implicitHeight + 4)
+                            Column {
+                                id: pb9Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 236)
+                                Text { text: "截图方式 (S)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "异步无阻塞截帧（绝不卡顿 4K 画面）"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            SegmentedControl {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                width: 222; onDarkSurface: false
+                                currentValue: player.screenshotMode
+                                options: [{ value: "save", label: "存文件" }, { value: "clipboard", label: "剪贴板" }, { value: "save_and_copy", label: "存并复制" }]
+                                onSelected: function(v) { player.setScreenshotMode(v); hub.setSetting("screenshotMode", v) }
+                            }
+                        }
+                    }
+                }
+
+                // ========== 快捷键速查 (MyPlayerGO Full Keyboard Layout) ==========
+                Rectangle {
+                    visible: settingsView.showShortcuts
+                    width: parent.width; height: scCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    Column {
+                        id: scCol
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 8
+                        Text { text: "全局与影院播放快捷键（对齐 MyPlayerGO 键位）"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold; width: parent.width; wrapMode: Text.Wrap }
+                        Repeater {
+                            model: [
+                                { key: "Space / K",       desc: "播放 / 暂停（播完按 Space 重播）" },
+                                { key: "← / →  或  J / L", desc: "快退 / 快进（单次步长）" },
+                                { key: "Shift + ← / →",   desc: "3 倍步长快速跳转" },
+                                { key: "0 – 9",           desc: "快速跳转到影片 0% – 90% 位置" },
+                                { key: "Home / End",      desc: "回到开头 / 跳至片尾" },
+                                { key: "[  /  ]  /  ⌫",   desc: "倍速 -0.1× / +0.1× / 归零 1.0×" },
+                                { key: "↑ / ↓  /  M",     desc: "音量 ±5%（最高 150%）/ 静音" },
+                                { key: ", / .",           desc: "逐帧后退 / 逐帧前进" },
+                                { key: "F / 双击画面",    desc: "进入 / 退出全屏播放" },
+                                { key: "H / B / G",       desc: "HDR 画质面板 / A/B 分屏对比 / 切换示波器与斑马纹" },
+                                { key: "I / Shift + I",   desc: "MediaInfo 规格 / 实时统计与码率曲线浮层" },
+                                { key: "S",               desc: "异步高清截图（带字幕）" },
+                                { key: "PageUp / PageDn", desc: "直播上一台 / 下一台（或章节切换）" },
+                                { key: "Ctrl+K / O / U",  desc: "全局搜索 / 打开本地文件 / 打开网络流 URL" }
+                            ]
+                            Item {
+                                required property var modelData
+                                width: scCol.width; height: 28
+                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: modelData.desc; color: Theme.ink2; font.pixelSize: 12; width: parent.width - 134; elide: Text.ElideRight }
+                                Rectangle {
+                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                    height: 22; width: kLbl.implicitWidth + 14; radius: 5
+                                    color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
+                                    Text { id: kLbl; anchors.centerIn: parent; text: modelData.key; color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.DemiBold }
+                                }
+                            }
                         }
                     }
                 }
@@ -468,30 +597,98 @@ Item {
                     }
                 }
 
-                // ========== AI 与安全 MCP ==========
+                // ========== AI MCP 可视化控制台 ==========
                 Rectangle {
                     visible: settingsView.showAi
                     width: parent.width; height: aiCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
                     Column {
                         id: aiCol
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
-                        Text { text: "安全加固版 MCP (Model Context Protocol 2025-03-26)"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "已开启恒定时间 Bearer Token 鉴权、严格回环 Host 防 DNS Rebinding、跨站 Origin 阻断与 chunked 解析；本地自检接口默认关闭，仅显式传 --enable-verify 时启用且强制沙箱目录隔离。"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width }
-                        Text { text: "HTTP Endpoint: http://127.0.0.1:47800/mcp (Authorization: Bearer <mcp.token>)"; color: Theme.accent; font.family: Theme.fontMono; font.pixelSize: 12; wrapMode: Text.WrapAnywhere; width: parent.width }
-                        Text { text: "Token Path:    ~/.local/share/lumacinema/mcp.token (0600 原子创建)"; color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "Stdio Command: luma-hub --mcp-stdio"; color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
+
+                        Item {
+                            width: parent.width; height: 26
+                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "AI MCP 接入控制台 (2025-03-26)"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
+                            Rectangle {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                height: 22; width: stLbl.implicitWidth + 14; radius: 11
+                                color: hub.connected ? "#2222c55e" : "#22ef4444"
+                                Text { id: stLbl; anchors.centerIn: parent; text: hub.connected ? "● MCP 运行中" : "● Hub 离线"; color: hub.connected ? Theme.badgeOk : Theme.badgeWarn; font.pixelSize: 11; font.weight: Font.DemiBold }
+                            }
+                        }
+
+                        Text {
+                            text: "已开启恒定时间 Bearer Token 鉴权、严格回环 Host 防 DNS Rebinding 与跨站 Origin 阻断。开启只读模式后，外部 AI 助手仅可搜索片库与查询管线遥测，禁止执行播放控制或目录扫描。"
+                            color: Theme.ink2; font.pixelSize: 12; wrapMode: Text.Wrap; width: parent.width
+                        }
+
+                        Item {
+                            width: parent.width; height: 32
+                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "只读保护模式（禁止 AI 修改播放与扫描）"; color: Theme.ink1; font.pixelSize: 13; font.weight: Font.Medium }
+                            ToggleSwitch {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                checked: !!(hub.mcpInfo && hub.mcpInfo.readOnly)
+                                onToggled: function(v) { hub.setSetting("mcp_read_only", v ? "1" : "0") }
+                            }
+                        }
+
+                        Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
+
+                        Text { text: "HTTP Endpoint: " + ((hub.mcpInfo && hub.mcpInfo.endpoint) || "http://127.0.0.1:47800/mcp"); color: Theme.accent; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.WrapAnywhere; width: parent.width }
+                        Text { text: "Token Path:    " + ((hub.mcpInfo && hub.mcpInfo.tokenPath) || "~/.local/share/lumacinema/mcp.token"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.WrapAnywhere; width: parent.width }
+                        Text { text: "Stdio Command: luma-hub --mcp-stdio"; color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11; width: parent.width }
+
+                        Flow {
+                            width: parent.width; spacing: 8
+                            IconButton {
+                                iconName: "copy"; label: "复制 Bearer Token"; compact: true
+                                onClicked: {
+                                    if (hub.mcpInfo && hub.mcpInfo.token) {
+                                        desktop.copyText(hub.mcpInfo.token)
+                                    }
+                                }
+                            }
+                            IconButton {
+                                iconName: "copy"; label: "复制 curl 测试命令"; compact: true
+                                onClicked: {
+                                    var ep = (hub.mcpInfo && hub.mcpInfo.endpoint) || "http://127.0.0.1:47800/mcp"
+                                    var tok = (hub.mcpInfo && hub.mcpInfo.token) || "<TOKEN>"
+                                    desktop.copyText("curl -s -X POST " + ep + " -H 'Content-Type: application/json' -H 'Authorization: Bearer " + tok + "' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'")
+                                }
+                            }
+                            IconButton {
+                                iconName: "copy"; label: "复制 MCP 客户端 JSON"; compact: true; accentFilled: true
+                                onClicked: {
+                                    desktop.copyText("{\"mcpServers\":{\"lumacinema\":{\"command\":\"luma-hub\",\"args\":[\"--mcp-stdio\"]}}}")
+                                }
+                            }
+                        }
                     }
                 }
 
-                // ========== 关于 ==========
+                // ========== 关于与恢复默认 ==========
                 Rectangle {
                     visible: settingsView.showAbout
                     width: parent.width; height: abCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
                     Column {
                         id: abCol
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 8
-                        Text { text: "LumaCinema v0.2.1"; color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
-                        Text { text: "Linux-First 家庭影院播放器与海报墙媒体库 · C++23 / Qt 6 Quick (延迟初始化 16-bit FBO + 预编译 RHI 着色器) / mpv 0.42 (gpu-next + libplacebo) / PipeWire / Rust Tokio (FTS5 + roxmltree VFS)"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width }
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
+                        Text { text: "LumaCinema v0.3.0"; color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
+                        Text { text: "Linux-First 家庭影院播放器与海报墙媒体库 · C++23 / Qt 6 Quick (零 FBO 圆角着色器 + 按需视图加载 + 16-bit FBO 预编译 RHI 后处理) / mpv 0.42 (gpu-next + libplacebo) / PipeWire / Rust Tokio (FTS5 + roxmltree VFS)"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width }
+                        Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
+                        Row {
+                            spacing: 10
+                            IconButton {
+                                iconName: "refresh"
+                                label: "恢复所有默认设置"
+                                compact: true
+                                onClicked: settingsView.confirmResetSettings()
+                            }
+                            Text {
+                                text: "仅重置外观、画质与播放偏好，不会删除片库、收藏、服务器或观影票根。"
+                                color: Theme.ink3; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, abCol.width - 160); wrapMode: Text.Wrap
+                            }
+                        }
                     }
                 }
             }

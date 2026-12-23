@@ -7,8 +7,9 @@ Item {
     id: playerRoot
 
     property bool fullscreen: false
-    // Unified drawer state: "" | "hdr" | "subtitle" | "audio" | "info"
+    // Unified drawer state: "" | "hdr" | "subtitle" | "audio" | "info" | "channels"
     property string activeDrawer: ""
+    property bool showStatsOverlay: false
     property bool showHdrDrawer: activeDrawer === "hdr"
     property bool showMediaInfo: activeDrawer === "info"
     property bool showTrackDrawer: activeDrawer === "subtitle" || activeDrawer === "audio"
@@ -17,6 +18,8 @@ Item {
     property bool contextMenuOpen: false
     property real contextMenuX: 0
     property real contextMenuY: 0
+    property string ticketCueShownForPath: ""
+    property bool ticketCueVisible: false
 
     signal backToLibrary()
     signal toggleFullscreen()
@@ -32,6 +35,10 @@ Item {
 
     function setOverlay(name, visible) {
         contextMenuOpen = false
+        if (name === "stats") {
+            showStatsOverlay = visible
+            return
+        }
         if (!visible) {
             if (activeDrawer === name || (name === "tracks" && (activeDrawer === "subtitle" || activeDrawer === "audio"))) {
                 activeDrawer = ""
@@ -42,21 +49,61 @@ Item {
         else if (name === "mediainfo" || name === "info") activeDrawer = "info"
         else if (name === "tracks" || name === "subtitle") activeDrawer = "subtitle"
         else if (name === "audio") activeDrawer = "audio"
+        else if (name === "channels") activeDrawer = "channels"
         pokeChrome()
     }
 
     function closeAllOverlays() {
         activeDrawer = ""
         contextMenuOpen = false
+        showStatsOverlay = false
     }
 
     function pokeChrome() {
         chromeVisible = true
-        if (fullscreen && !player.paused && activeDrawer === "" && !contextMenuOpen) {
+        if (fullscreen && !player.paused && activeDrawer === "" && !contextMenuOpen && Theme.hudHideDelayMs > 0) {
+            hideTimer.interval = Theme.hudHideDelayMs
             hideTimer.restart()
         } else {
             hideTimer.stop()
         }
+    }
+
+    Connections {
+        target: player
+        function onHdrSplashTriggered(tag) {
+            hdrSplash.trigger(tag)
+        }
+        function onMediaStateChanged() {
+            if (player.resumedFromSec > 5.0) resumeCueTimer.restart()
+            if (player.currentPath !== playerRoot.ticketCueShownForPath) {
+                playerRoot.ticketCueVisible = false
+            }
+        }
+        function onPositionChanged() {
+            if (!player.isLiveStream && !player.isAudioOnly && player.duration >= 15.0 &&
+                player.position >= player.duration * 0.92 &&
+                player.currentPath.length > 0 &&
+                player.currentPath !== playerRoot.ticketCueShownForPath) {
+                playerRoot.ticketCueShownForPath = player.currentPath
+                playerRoot.ticketCueVisible = true
+                ticketCueHideTimer.restart()
+            }
+        }
+    }
+
+    Timer {
+        id: resumeCueTimer
+        interval: 6000
+        repeat: false
+        onTriggered: player.clearResumeHint()
+    }
+
+    Timer {
+        id: ticketCueHideTimer
+        interval: 12000
+        repeat: false
+        onTriggered: playerRoot.ticketCueVisible = false
     }
 
     FileDialog {
@@ -578,6 +625,107 @@ Item {
             }
         }
 
+        // MyPlayerGO-style Vinyl Turntable Stage when playing audio-only tracks (FLAC/WAV/MP3/OPUS)
+        MusicStage {
+            z: 10
+            visible: player.hasMedia && player.isAudioOnly && !player.directHdrActive
+        }
+
+        // TV-grade HDR Opening Badge (Dolby Vision / HDR10+ / HDR10 / HLG)
+        HdrSplash {
+            id: hdrSplash
+            z: 36
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.topMargin: 18
+            anchors.rightMargin: 22
+        }
+
+        // Shift+I Live Playback Telemetry & 60s Bitrate Sparkline HUD
+        StatsOverlay {
+            id: statsHud
+            z: 35
+            visible: playerRoot.showStatsOverlay
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.topMargin: 16
+            anchors.leftMargin: 16
+            onCloseRequested: playerRoot.showStatsOverlay = false
+        }
+
+        // Resume-From-xx:xx Floating Pill (MyPlayerGO Resume Cue)
+        Rectangle {
+            z: 28
+            visible: player.hasMedia && player.resumedFromSec > 5.0 && !player.isLiveStream
+            anchors.left: parent.left; anchors.bottom: parent.bottom
+            anchors.leftMargin: 18; anchors.bottomMargin: 16
+            height: 36; width: resRow.implicitWidth + 24; radius: 18
+            color: "#e612141a"; border.width: 1; border.color: "#44ffffff"
+            Row {
+                id: resRow
+                anchors.centerIn: parent; spacing: 10
+                Text { text: "已从 " + Theme.formatTime(player.resumedFromSec) + " 继续播放 · 按 Home 从头开始"; color: "#f3f5f8"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                IconButton {
+                    label: "从头播放"; compact: true; buttonHeight: 24; onDarkSurface: true; active: true
+                    onClicked: { player.seekAbsolute(0); player.clearResumeHint() }
+                }
+            }
+        }
+
+        // End-of-Playback Replay Pill
+        Rectangle {
+            z: 28
+            visible: player.hasMedia && player.eofReached && !player.isLiveStream && !player.directHdrActive
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom; anchors.bottomMargin: 24
+            height: 38; width: repRow.implicitWidth + 28; radius: 19
+            color: "#ec14161c"; border.width: 1; border.color: "#55ffffff"
+            Row {
+                id: repRow
+                anchors.centerIn: parent; spacing: 8
+                VectorIcon { name: "refresh"; size: 14; color: "#ffffff"; anchors.verticalCenter: parent.verticalCenter }
+                Text { text: "播放完毕 · 按 Space 或点此重新播放"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
+            }
+            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: player.replayFromStart() }
+        }
+
+        // TicketCue Auto-Prompt near end of film (once per film!)
+        Rectangle {
+            z: 34
+            visible: playerRoot.ticketCueVisible && playerRoot.activeDrawer === ""
+            anchors.top: parent.top; anchors.right: parent.right
+            anchors.topMargin: 18; anchors.rightMargin: 18
+            height: 40; width: tcRow.implicitWidth + 24; radius: 20
+            color: "#eb14161c"; border.width: 1; border.color: "#60f59e0b"
+            Row {
+                id: tcRow
+                anchors.centerIn: parent; spacing: 10
+                VectorIcon { name: "ticket"; size: 15; color: Theme.badgeHdr; anchors.verticalCenter: parent.verticalCenter }
+                Text { text: "观影即将完成 · 生成纪念票根？"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
+                IconButton {
+                    label: "生成"; compact: true; buttonHeight: 26; accentFilled: true
+                    onClicked: {
+                        playerRoot.ticketCueVisible = false
+                        var specs = ((player.mediaInfo.videoCodec || "").toUpperCase())
+                                  + " · " + (player.mediaInfo.width || 0) + "×" + (player.mediaInfo.height || 0)
+                                  + " · " + (player.hwdecActive || "gpu")
+                        playerRoot.openTicketModal(player.currentPath, player.mediaTitle, specs, player.currentSourceId)
+                    }
+                }
+                IconButton { iconName: "close"; compact: true; buttonHeight: 24; onDarkSurface: true; onClicked: playerRoot.ticketCueVisible = false }
+            }
+        }
+
+        // Chapter-Aware Skip Intro / Outro / Next Episode Pill
+        SkipButton {
+            z: 28
+            visible: playerRoot.activeDrawer === ""
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.rightMargin: 18
+            anchors.bottomMargin: 16
+        }
+
         // Live GPU Island Glass Drawers (sample postEffect when active, otherwise lazy videoLoader.item!)
         readonly property Item liveBackdrop: (player.hasMedia && !player.directHdrActive && videoLoader.item !== null)
                                              ? (postEffect.visible ? postEffect : videoLoader.item) : null
@@ -617,6 +765,20 @@ Item {
             coordinateRoot: videoStage
             visible: playerRoot.activeDrawer === "info"
         }
+
+        ChannelsCard {
+            z: 30
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.rightMargin: 18
+            anchors.bottomMargin: 14
+            backdropItem: videoStage.liveBackdrop
+            coordinateRoot: videoStage
+            visible: playerRoot.activeDrawer === "channels"
+            onChannelPicked: function(url, name) {
+                player.loadLiveChannel(url, name)
+            }
+        }
     }
 
     // =========================================================================
@@ -638,6 +800,8 @@ Item {
         onToggleSubDrawer: playerRoot.toggleDrawer("subtitle")
         onToggleAudioDrawer: playerRoot.toggleDrawer("audio")
         onToggleMediaInfo: playerRoot.toggleDrawer("info")
+        onToggleChannelsDrawer: playerRoot.toggleDrawer("channels")
+        onToggleStatsHud: playerRoot.showStatsOverlay = !playerRoot.showStatsOverlay
         onToggleFullscreen: playerRoot.toggleFullscreen()
         onGenerateTicket: {
             if (player.hasMedia) {

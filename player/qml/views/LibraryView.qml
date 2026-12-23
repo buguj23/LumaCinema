@@ -6,7 +6,8 @@ Item {
 
     property string folderFilter: ""
     property string searchQuery: ""
-    property string activeFilter: "all" // all | 4k | series
+    property string activeFilter: "all" // all | 4k | series | favorites | unwatched
+    property bool groupSeries: true
     property int heroIndex: 0
     property var selectedDetail: null
 
@@ -14,11 +15,14 @@ Item {
     signal playQueue(var items, int startIdx)
     signal scanRequested(string folderPath)
     signal openFileRequested()
+    signal openUrlRequested()
     signal openHistoryRequested()
     signal openFavoritesRequested()
+    signal openServersRequested()
     signal clearFolderFilterRequested()
     signal filterChanged(string filterId)
     signal confirmDeleteMedia(string path, string title)
+    signal posterContextMenuRequested(real gx, real gy, var item)
 
     function reloadFiltered() {
         hub.refreshLibrary(searchQuery, activeFilter, folderFilter)
@@ -26,6 +30,51 @@ Item {
 
     onFolderFilterChanged: reloadFiltered()
     onActiveFilterChanged: reloadFiltered()
+
+    readonly property string timeGreeting: {
+        var h = new Date().getHours()
+        if (h < 6) return "夜深了"
+        if (h < 12) return "早上好"
+        if (h < 18) return "下午好"
+        return "晚上好"
+    }
+
+    // Automatic TV Series Grouping: collapses multiple SxxExx episodes of the same show into a single poster card!
+    readonly property var displayItems: {
+        var src = hub.libraryItems || []
+        if (!groupSeries || src.length === 0) return src
+        var out = []
+        var seriesMap = {}
+        for (var i = 0; i < src.length; ++i) {
+            var it = src[i]
+            if (it.seasonEpisode && it.seasonEpisode.length > 0 && it.title) {
+                var key = it.title.toLowerCase()
+                if (seriesMap[key] !== undefined) {
+                    var existing = out[seriesMap[key]]
+                    existing.episodes.push(it)
+                    existing.episodeCount = existing.episodes.length
+                } else {
+                    var copy = Object.assign({}, it)
+                    copy.episodes = [it]
+                    copy.episodeCount = 1
+                    seriesMap[key] = out.length
+                    out.push(copy)
+                }
+            } else {
+                out.push(it)
+            }
+        }
+        // Sort episodes within each grouped show by SxxExx ascending
+        for (var k in seriesMap) {
+            var entry = out[seriesMap[k]]
+            if (entry.episodes.length > 1) {
+                entry.episodes.sort(function(a, b) {
+                    return (a.seasonEpisode || "").localeCompare(b.seasonEpisode || "")
+                })
+            }
+        }
+        return out
+    }
 
     readonly property var heroPool: hub.libraryItems.length > 0 ? hub.libraryItems.slice(0, 6) : [{
         title: "LumaCinema 原生影院",
@@ -58,7 +107,7 @@ Item {
         cellHeight: 294
         cacheBuffer: 600
         boundsBehavior: Flickable.StopAtBounds
-        model: hub.libraryItems
+        model: libView.displayItems
         onOriginYChanged: {
             if (!moving && !dragging) contentY = originY - topMargin
         }
@@ -68,8 +117,54 @@ Item {
             spacing: 22
             bottomPadding: 14
 
+            // 0. Welcome Style Greeting Banner (shown when Theme.homeStyle === "welcome")
+            Rectangle {
+                visible: Theme.homeStyle === "welcome"
+                width: parent.width; height: 112; radius: 16
+                color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+
+                Row {
+                    anchors.left: parent.left; anchors.leftMargin: 24; anchors.verticalCenter: parent.verticalCenter
+                    spacing: 14
+                    Column {
+                        spacing: 4
+                        Text { text: libView.timeGreeting + "，欢迎回到 LumaCinema"; color: Theme.ink1; font.pixelSize: 22; font.weight: Font.Bold }
+                        Text { text: "片库已索引 " + hub.libraryItems.length + " 部影片 · " + hub.sources.length + " 个媒体服务器 · " + hub.tickets.length + " 张观影票根"; color: Theme.ink3; font.pixelSize: 12 }
+                    }
+                }
+                Row {
+                    anchors.right: parent.right; anchors.rightMargin: 20; anchors.verticalCenter: parent.verticalCenter
+                    spacing: 8
+                    IconButton { iconName: "folder"; label: "打开本地影片"; compact: true; accentFilled: true; onClicked: libView.openFileRequested() }
+                    IconButton { iconName: "link"; label: "网络流 URL"; compact: true; onClicked: libView.openUrlRequested() }
+                    IconButton { iconName: "server"; label: "媒体服务器"; compact: true; onClicked: libView.openServersRequested() }
+                }
+            }
+
+            // 0B. Media Hub Style Server Strip (shown when Theme.homeStyle === "hub")
+            Rectangle {
+                visible: Theme.homeStyle === "hub"
+                width: parent.width; height: 92; radius: 14
+                color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                Row {
+                    anchors.left: parent.left; anchors.leftMargin: 20; anchors.verticalCenter: parent.verticalCenter; spacing: 14
+                    VectorIcon { name: "server"; size: 22; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                    Column {
+                        spacing: 3
+                        Text { text: "媒体中心视图 · " + hub.sources.length + " 个远程服务器与 " + hub.folderBookmarks.length + " 个本地目录"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
+                        Text { text: "支持 WebDAV / OpenList / Jellyfin / Emby 零明文内存鉴权播放与多端断点续播"; color: Theme.ink3; font.pixelSize: 12 }
+                    }
+                }
+                IconButton {
+                    anchors.right: parent.right; anchors.rightMargin: 18; anchors.verticalCenter: parent.verticalCenter
+                    iconName: "server"; label: "管理服务器"; compact: true; accentFilled: true
+                    onClicked: libView.openServersRequested()
+                }
+            }
+
             // 1. Cinema Hero Showcase Banner (uses real backdrop/thumbnail artwork when available!)
             Rectangle {
+                visible: Theme.homeStyle !== "welcome"
                 width: parent.width
                 height: 306
                 radius: 16
@@ -304,9 +399,15 @@ Item {
                 Row {
                     anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 10
                     Text {
-                        text: (libView.folderFilter.length > 0 ? "目录筛选" : "最近添加") + " (" + hub.libraryItems.length + ")"
+                        text: (libView.folderFilter.length > 0 ? "目录筛选" : "最近添加") + " (" + libView.displayItems.length + ")"
                         color: Theme.ink1; font.pixelSize: 16; font.weight: Font.DemiBold
                         anchors.verticalCenter: parent.verticalCenter
+                    }
+                    IconButton {
+                        label: libView.groupSeries ? "剧集聚拢:开" : "剧集聚拢:关"
+                        compact: true
+                        active: libView.groupSeries
+                        onClicked: libView.groupSeries = !libView.groupSeries
                     }
                     // P0 FIX (#5): emits clearFolderFilterRequested() so QML binding NEVER breaks!
                     IconButton {
@@ -362,8 +463,12 @@ Item {
             PosterCard {
                 itemData: modelData
                 onClicked: function(item) { libView.selectedDetail = item }
-                onPlayClicked: function(item) { libView.playQueue(hub.libraryItems, index) }
+                onPlayClicked: function(item) {
+                    if (item.episodes && item.episodes.length > 1) libView.playQueue(item.episodes, 0)
+                    else libView.playQueue(libView.displayItems, index)
+                }
                 onFavoriteToggled: function(item) { hub.toggleFavorite(item.path, item.sourceId || 0) }
+                onContextMenuRequested: function(gx, gy, item) { libView.posterContextMenuRequested(gx, gy, item) }
             }
         }
     }
@@ -374,6 +479,9 @@ Item {
         onClosed: libView.selectedDetail = null
         onPlayItem: function(item, directHdr) {
             libView.playMedia(item.path, item.resumeSec || 0, directHdr, item.title || "", item.sourceId || 0)
+        }
+        onPlayEpisodeQueue: function(eps, startIdx) {
+            libView.playQueue(eps, startIdx)
         }
         onConfirmDeleteItem: function(item) {
             libView.confirmDeleteMedia(item.path, item.title || "未命名影片")

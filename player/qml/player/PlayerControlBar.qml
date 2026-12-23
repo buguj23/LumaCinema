@@ -19,13 +19,40 @@ Item {
     property real scrubRatio: 0.0
     property real hoverRatio: 0.0
     property real pendingSeekSec: -1
+    property bool showTotalTime: false
+    property string previewThumbPath: ""
 
     signal toggleHdrDrawer()
     signal toggleSubDrawer()
     signal toggleAudioDrawer()
     signal toggleMediaInfo()
+    signal toggleChannelsDrawer()
+    signal toggleStatsHud()
     signal toggleFullscreen()
     signal generateTicket()
+
+    Timer {
+        id: previewDebounce
+        interval: 140
+        repeat: false
+        onTriggered: {
+            if ((scrubMa.containsMouse || bar.scrubbing) && player.hasMedia && !player.isLiveStream && !player.isAudioOnly && player.duration > 1) {
+                hub.requestFramePreview(player.currentPath, bar.hoverRatio * player.duration)
+            }
+        }
+    }
+
+    Connections {
+        target: hub
+        function onFramePreviewReady(imgPath, ts) {
+            bar.previewThumbPath = imgPath
+        }
+    }
+
+    Connections {
+        target: player
+        function onMediaStateChanged() { bar.previewThumbPath = "" }
+    }
 
     Timer {
         id: scrubHoldTimer
@@ -79,8 +106,37 @@ Item {
         anchors.bottomMargin: 10
         spacing: 10
 
-        // Row 1: Current Time | Chapter-Notched Scrubber + Hover Preview | Remaining Time
+        // Row 1A: LIVE TV Strip (replaces film scrubber automatically when watching IPTV!)
+        Item {
+            visible: player.isLiveStream
+            width: parent.width
+            height: 22
+
+            Row {
+                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 10
+                Rectangle {
+                    height: 20; width: 56; radius: 10; color: "#dc2626"
+                    anchors.verticalCenter: parent.verticalCenter
+                    Text { anchors.centerIn: parent; text: "● LIVE"; color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Bold }
+                }
+                Text {
+                    text: player.mediaTitle + (player.queueCount > 1 ? ("  (" + (player.queueIndex + 1) + "/" + player.queueCount + ")") : "")
+                    color: "#f3f5f8"; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+
+            Row {
+                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
+                IconButton { iconName: "prev"; label: "上一台"; compact: true; buttonHeight: 24; onDarkSurface: true; onClicked: player.playPrevInQueue() }
+                IconButton { iconName: "next"; label: "下一台"; compact: true; buttonHeight: 24; onDarkSurface: true; onClicked: player.playNextInQueue() }
+                IconButton { iconName: "list"; label: "频道列表"; compact: true; buttonHeight: 24; onDarkSurface: true; active: bar.activeDrawer === "channels"; onClicked: bar.toggleChannelsDrawer() }
+            }
+        }
+
+        // Row 1B: Current Time | Chapter-Notched Scrubber + Real Frame Thumbnail Preview | Clickable Remaining/Total Time
         Row {
+            visible: !player.isLiveStream
             width: parent.width
             spacing: 12
 
@@ -99,28 +155,40 @@ Item {
                 height: 20
                 anchors.verticalCenter: parent.verticalCenter
 
-                // Hover Time + Chapter Preview Bubble
+                // Hover Frame Thumbnail + Time + Chapter Preview Bubble
                 Rectangle {
                     visible: (scrubMa.containsMouse || bar.scrubbing) && player.duration > 0
                     z: 40
-                    y: -34
-                    width: previewTxt.implicitWidth + 16
-                    height: 24
-                    radius: 6
+                    readonly property bool hasThumb: bar.previewThumbPath.length > 0 && !player.isAudioOnly
+                    width: hasThumb ? Math.max(168, previewTxt.implicitWidth + 20) : (previewTxt.implicitWidth + 16)
+                    height: hasThumb ? 124 : 24
+                    y: -height - 10
+                    radius: 8
                     x: Math.min(Math.max(0, bar.hoverRatio * trackArea.width - width / 2), Math.max(0, trackArea.width - width))
                     color: "#f212141a"
                     border.width: 1; border.color: "#48ffffff"
 
-                    Text {
-                        id: previewTxt
+                    Column {
                         anchors.centerIn: parent
-                        text: {
-                            var t = bar.hoverRatio * player.duration
-                            var ch = bar.chapterNameAt(t)
-                            return ch.length > 0 ? (Theme.formatTime(t) + " · " + ch) : Theme.formatTime(t)
+                        spacing: 4
+                        RoundedImage {
+                            visible: parent.parent.hasThumb
+                            width: 156; height: 88; radius: 6
+                            source: bar.previewThumbPath.length > 0 ? ("file://" + bar.previewThumbPath) : ""
+                            maxDecodeWidth: 240
+                            anchors.horizontalCenter: parent.horizontalCenter
                         }
-                        color: "#ffffff"
-                        font.family: Theme.fontMono; font.pixelSize: 11
+                        Text {
+                            id: previewTxt
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            text: {
+                                var t = bar.hoverRatio * player.duration
+                                var ch = bar.chapterNameAt(t)
+                                return ch.length > 0 ? (Theme.formatTime(t) + " · " + ch) : Theme.formatTime(t)
+                            }
+                            color: "#ffffff"
+                            font.family: Theme.fontMono; font.pixelSize: 11
+                        }
                     }
                 }
 
@@ -189,6 +257,7 @@ Item {
                     onPositionChanged: function(mouse) {
                         var r = Math.min(1.0, Math.max(0.0, mouse.x / Math.max(1, width)))
                         bar.hoverRatio = r
+                        previewDebounce.restart()
                         if (pressed && player.duration > 0) {
                             bar.scrubRatio = r
                             bar.queueSeek(r * player.duration)
@@ -210,14 +279,24 @@ Item {
                 }
             }
 
+            // Clickable Remaining Time <-> Total Duration Toggle (MyPlayerGO Scrubber detail!)
             Text {
-                text: Theme.formatRemaining(bar.scrubbing ? (bar.scrubRatio * player.duration) : player.position, player.duration)
-                color: "#b4bac6"
+                text: bar.showTotalTime
+                      ? Theme.formatTime(player.duration)
+                      : Theme.formatRemaining(bar.scrubbing ? (bar.scrubRatio * player.duration) : player.position, player.duration)
+                color: timeToggleMa.containsMouse ? "#ffffff" : "#b4bac6"
                 font.family: Theme.fontMono
                 font.pixelSize: 11
                 horizontalAlignment: Text.AlignRight
                 width: 54
                 anchors.verticalCenter: parent.verticalCenter
+                MouseArea {
+                    id: timeToggleMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: bar.showTotalTime = !bar.showTotalTime
+                }
             }
         }
 
@@ -456,11 +535,11 @@ Item {
                     Row {
                         anchors.centerIn: parent
                         spacing: 2
-                        IconButton { iconName: "split"; compact: true; onDarkSurface: true; active: player.abSplitEnabled; tooltip: "真实前后 A/B 分屏 (B)"; onClicked: player.setAbSplitEnabled(!player.abSplitEnabled) }
-                        IconButton { iconName: "scope"; compact: true; onDarkSurface: true; active: player.hdrAnalysisMode > 0; tooltip: "HDR 示波器 (0/1/2/3)"; onClicked: player.setHdrAnalysisMode((player.hdrAnalysisMode + 1) % 4) }
-                        IconButton { iconName: "camera"; compact: true; onDarkSurface: true; tooltip: "截图到 Pictures/LumaCinema (S)"; onClicked: player.takeScreenshot("") }
+                        IconButton { iconName: "split"; compact: true; onDarkSurface: true; active: player.abSplitEnabled; tooltip: "真实前后 A/B 分屏"; shortcutHint: "B"; onClicked: player.setAbSplitEnabled(!player.abSplitEnabled) }
+                        IconButton { iconName: "scope"; compact: true; onDarkSurface: true; active: player.hdrAnalysisMode > 0; tooltip: "HDR 示波器 / 斑马纹"; shortcutHint: "G"; onClicked: player.setHdrAnalysisMode((player.hdrAnalysisMode + 1) % 4) }
+                        IconButton { iconName: "camera"; compact: true; onDarkSurface: true; tooltip: "截图当前画面"; shortcutHint: "S"; onClicked: player.takeScreenshot("") }
                         IconButton { iconName: "ticket"; compact: true; onDarkSurface: true; tooltip: "生成观影纪念票根"; onClicked: bar.generateTicket() }
-                        IconButton { iconName: "info"; compact: true; onDarkSurface: true; active: bar.activeDrawer === "info"; tooltip: "MediaInfo 规格 (I)"; onClicked: bar.toggleMediaInfo() }
+                        IconButton { iconName: "info"; compact: true; onDarkSurface: true; active: bar.activeDrawer === "info"; tooltip: "MediaInfo 规格"; shortcutHint: "I"; onClicked: bar.toggleMediaInfo() }
                     }
                 }
 

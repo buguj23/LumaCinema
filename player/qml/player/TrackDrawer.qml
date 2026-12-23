@@ -149,6 +149,77 @@ GlassIsland {
                         IconButton { label: "默认"; compact: true; onDarkSurface: true; onClicked: { player.setSubPos(96); hub.setSetting("subPos", "96") } }
                     }
                 }
+
+                Rectangle { width: parent.width; height: 1; color: "#22ffffff" }
+
+                // Full Subtitle Style Panel (ASS Preserve + Color + Border + Background Box + Dual-Sub Position)
+                Text { text: "字幕样式与 ASS 保留"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
+
+                Item {
+                    width: parent.width; height: 28
+                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "保留 ASS 彩色特效原样"; color: "#cfd5e0"; font.pixelSize: 12 }
+                    ToggleSwitch {
+                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
+                        checked: player.subAssPreserve
+                        onToggled: function(v) { player.setSubAssPreserve(v); hub.setSetting("subAssPreserve", v ? "1" : "0") }
+                    }
+                }
+
+                Item {
+                    width: parent.width; height: 28
+                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "文字颜色"; color: "#cfd5e0"; font.pixelSize: 12 }
+                    Row {
+                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 8
+                        Repeater {
+                            model: ["#FFFFFF", "#FDE047", "#93C5FD", "#D4D8E0"]
+                            Rectangle {
+                                required property string modelData
+                                width: 20; height: 20; radius: 10; color: modelData
+                                border.width: player.subColor.toUpperCase() === modelData ? 2.5 : 1
+                                border.color: player.subColor.toUpperCase() === modelData ? "#3b82f6" : "#66ffffff"
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: { player.setSubColor(modelData); hub.setSetting("subColor", modelData) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Item {
+                    width: parent.width; height: 28
+                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "描边粗细"; color: "#cfd5e0"; font.pixelSize: 12 }
+                    Row {
+                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
+                        IconButton { label: "-"; compact: true; onDarkSurface: true; onClicked: { player.setSubBorderSize(player.subBorderSize - 0.4); hub.setSetting("subBorderSize", player.subBorderSize.toFixed(1)) } }
+                        Text { text: player.subBorderSize.toFixed(1) + "px"; color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 11; width: 42; horizontalAlignment: Text.AlignHCenter; anchors.verticalCenter: parent.verticalCenter }
+                        IconButton { label: "+"; compact: true; onDarkSurface: true; onClicked: { player.setSubBorderSize(player.subBorderSize + 0.4); hub.setSetting("subBorderSize", player.subBorderSize.toFixed(1)) } }
+                    }
+                }
+
+                Item {
+                    width: parent.width; height: 32
+                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "背景框透明度"; color: "#cfd5e0"; font.pixelSize: 12 }
+                    SegmentedControl {
+                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                        width: 170; onDarkSurface: true
+                        currentValue: player.subBgOpacity < 0.1 ? 0.0 : (player.subBgOpacity < 0.5 ? 0.35 : 0.65)
+                        options: [{ value: 0.0, label: "无" }, { value: 0.35, label: "半透" }, { value: 0.65, label: "深底" }]
+                        onSelected: function(v) { player.setSubBgOpacity(v); hub.setSetting("subBgOpacity", v.toFixed(2)) }
+                    }
+                }
+
+                Item {
+                    width: parent.width; height: 32
+                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "第二字幕位置"; color: "#cfd5e0"; font.pixelSize: 12 }
+                    SegmentedControl {
+                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                        width: 170; onDarkSurface: true
+                        currentValue: player.secondarySubPos
+                        options: [{ value: "top", label: "画面顶部" }, { value: "above", label: "主字幕上方" }]
+                        onSelected: function(v) { player.setSecondarySubPos(v); hub.setSetting("secondarySubPos", v) }
+                    }
+                }
             }
 
             // =================================================================
@@ -199,11 +270,12 @@ GlassIsland {
                     width: parent.width; onDarkSurface: true
                     currentValue: player.aspectMode
                     options: [
-                        { value: "auto", label: "自动" },
-                        { value: "16:9", label: "16:9" },
-                        { value: "21:9", label: "21:9" },
-                        { value: "4:3",  label: "4:3" },
-                        { value: "fill", label: "铺满" }
+                        { value: "auto",    label: "适应" },
+                        { value: "fill",    label: "填满" },
+                        { value: "stretch", label: "拉伸" },
+                        { value: "1:1",     label: "1:1" },
+                        { value: "16:9",    label: "16:9" },
+                        { value: "2.39:1",  label: "2.39" }
                     ]
                     onSelected: function(v) { player.setAspectMode(v) }
                 }

@@ -69,6 +69,10 @@ qt_add_qml_module(luma-cinema
         qml/components/SegmentedControl.qml
         qml/components/ConfirmDialog.qml
         qml/components/TicketModal.qml
+        qml/components/DropGuide.qml
+        qml/components/OpenUrlModal.qml
+        qml/components/ContextMenu.qml
+        qml/components/SearchDropdown.qml
         qml/components/ProgressiveTopBar.qml
         qml/components/PosterCard.qml
         qml/components/TicketCard.qml
@@ -77,6 +81,11 @@ qt_add_qml_module(luma-cinema
         qml/player/HdrEnhanceDrawer.qml
         qml/player/MediaInfoSheet.qml
         qml/player/TrackDrawer.qml
+        qml/player/HdrSplash.qml
+        qml/player/MusicStage.qml
+        qml/player/StatsOverlay.qml
+        qml/player/ChannelsCard.qml
+        qml/player/SkipButton.qml
         qml/views/LibraryView.qml
         qml/views/ServersView.qml
         qml/views/HistoryView.qml
