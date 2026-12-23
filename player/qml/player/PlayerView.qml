@@ -248,6 +248,7 @@ Item {
             spacing: 6
 
             Rectangle {
+                visible: !player.isAudioOnly
                 height: 26
                 width: directRow.implicitWidth + 18
                 radius: Theme.radiusPill
@@ -635,6 +636,7 @@ Item {
         HdrSplash {
             id: hdrSplash
             z: 36
+            allowed: playerRoot.activeDrawer === "" || videoStage.height >= 600
             anchors.top: parent.top
             anchors.right: parent.right
             anchors.topMargin: 18
@@ -719,7 +721,7 @@ Item {
         // Chapter-Aware Skip Intro / Outro / Next Episode Pill
         SkipButton {
             z: 28
-            visible: playerRoot.activeDrawer === ""
+            allowed: playerRoot.activeDrawer === ""
             anchors.right: parent.right
             anchors.bottom: parent.bottom
             anchors.rightMargin: 18

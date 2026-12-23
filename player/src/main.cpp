@@ -2,6 +2,7 @@
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvVideoItem.hpp"
 #include "core/DesktopBridge.hpp"
+#include "core/RoundedImageProvider.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "ipc/HubClient.hpp"
 #include "ipc/MprisService.hpp"
@@ -41,6 +42,9 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+    // Use crisp FreeType native glyph rendering (same as KDE Plasma 6): sharper CJK UI text
+    // AND eliminates Qt Quick's massive 40-120 MB CJK DistanceField SDF glyph atlas bloat!
+    QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
 
     app.setApplicationName(QStringLiteral("LumaCinema"));
     app.setOrganizationName(QStringLiteral("LumaCinema"));
@@ -136,6 +140,7 @@ int main(int argc, char *argv[]) {
                      });
 
     QQmlApplicationEngine engine;
+    engine.addImageProvider(QStringLiteral("rounded"), new luma::RoundedImageProvider());
     engine.rootContext()->setContextProperty(QStringLiteral("appFonts"), appFonts);
     engine.rootContext()->setContextProperty(QStringLiteral("player"), &player);
     engine.rootContext()->setContextProperty(QStringLiteral("vulkan"), &vulkan);

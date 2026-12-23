@@ -1,0 +1,113 @@
+#pragma once
+
+#include <QFileInfo>
+#include <QImage>
+#include <QImageReader>
+#include <QPainter>
+#include <QPainterPath>
+#include <QQuickImageProvider>
+#include <QUrl>
+#include <algorithm>
+#include <cmath>
+
+namespace luma {
+
+/**
+ * Asynchronous, zero-FBO, zero-ShaderEffect native rounded-corner image provider.
+ *
+ * URL format:
+ *   image://rounded/<radiusLogical>/<logicalW>x<logicalH>/<percentEncodedLocalPath>
+ *
+ * Runs entirely off the GUI thread (ForceAsynchronousImageLoading), performs fast
+ * libjpeg DCT downscaling when possible, center-crops (PreserveAspectCrop), and
+ * clips with an anti-aliased QPainterPath rounded rectangle. Qt Quick then draws
+ * all poster cards via its built-in batched QSGSimpleTextureNode — eliminating
+ * MultiEffect FBOs AND NVIDIA's ~80 MB GLSL shader compiler heap spike.
+ */
+class RoundedImageProvider final : public QQuickImageProvider {
+public:
+    RoundedImageProvider()
+        : QQuickImageProvider(QQuickImageProvider::Image,
+                              QQmlImageProviderBase::ForceAsynchronousImageLoading) {}
+
+    QImage requestImage(const QString &id, QSize *size, const QSize &requestedSize) override {
+        const int slash1 = id.indexOf(QLatin1Char('/'));
+        if (slash1 <= 0) return {};
+        const int slash2 = id.indexOf(QLatin1Char('/'), slash1 + 1);
+        if (slash2 <= slash1 + 1) return {};
+
+        bool okR = false;
+        const double radiusLogical = id.left(slash1).toDouble(&okR);
+        const QString dimStr = id.mid(slash1 + 1, slash2 - slash1 - 1);
+        const int xPos = dimStr.indexOf(QLatin1Char('x'));
+        const int logicalW = xPos > 0 ? dimStr.left(xPos).toInt() : 0;
+        const int logicalH = xPos > 0 ? dimStr.mid(xPos + 1).toInt() : 0;
+
+        const QString encodedPath = id.mid(slash2 + 1);
+        const QString localPath = QUrl::fromPercentEncoding(encodedPath.toUtf8());
+        if (localPath.isEmpty()) return {};
+
+        const QFileInfo fi(localPath);
+        if (!fi.exists() || !fi.isFile()) return {};
+
+        QImageReader reader(localPath);
+        reader.setAutoTransform(true);
+        const QSize origSize = reader.size();
+
+        int outW = (requestedSize.width() > 0) ? requestedSize.width()
+                   : (logicalW > 0 ? logicalW : (origSize.isValid() ? origSize.width() : 320));
+        int outH = (requestedSize.height() > 0) ? requestedSize.height()
+                   : (logicalH > 0 ? logicalH : (origSize.isValid() ? origSize.height() : 480));
+        outW = std::clamp(outW, 16, 1600);
+        outH = std::clamp(outH, 16, 1600);
+
+        if (origSize.isValid() && origSize.width() > 0 && origSize.height() > 0) {
+            const QSize preScaled = origSize.scaled(outW, outH, Qt::KeepAspectRatioByExpanding);
+            if (preScaled.width() > 0 && preScaled.height() > 0 &&
+                preScaled.width() < origSize.width() && preScaled.height() < origSize.height()) {
+                reader.setScaledSize(preScaled);
+            }
+        }
+
+        const QImage src = reader.read();
+        if (src.isNull() || src.width() <= 0 || src.height() <= 0) {
+            return {};
+        }
+
+        // Exact PreserveAspectCrop center-crop source rectangle
+        const double srcAspect = static_cast<double>(src.width()) / static_cast<double>(src.height());
+        const double dstAspect = static_cast<double>(outW) / static_cast<double>(outH);
+        QRectF srcRect(0.0, 0.0, src.width(), src.height());
+        if (srcAspect > dstAspect) {
+            const double cropW = src.height() * dstAspect;
+            srcRect = QRectF((src.width() - cropW) * 0.5, 0.0, cropW, src.height());
+        } else if (srcAspect < dstAspect) {
+            const double cropH = src.width() / dstAspect;
+            srcRect = QRectF(0.0, (src.height() - cropH) * 0.5, src.width(), cropH);
+        }
+
+        const double scale = (logicalW > 0) ? (static_cast<double>(outW) / static_cast<double>(logicalW)) : 1.0;
+        const double rPx = okR ? std::clamp(radiusLogical * scale, 0.0, std::min(outW, outH) * 0.5) : 0.0;
+
+        QImage out(outW, outH, QImage::Format_ARGB32_Premultiplied);
+        out.fill(Qt::transparent);
+
+        QPainter painter(&out);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        if (rPx > 0.5) {
+            QPainterPath clipPath;
+            clipPath.addRoundedRect(QRectF(0.0, 0.0, outW, outH), rPx, rPx);
+            painter.setClipPath(clipPath);
+        }
+        painter.drawImage(QRectF(0.0, 0.0, outW, outH), src, srcRect);
+        painter.end();
+
+        if (size) {
+            *size = out.size();
+        }
+        return out;
+    }
+};
+
+} // namespace luma

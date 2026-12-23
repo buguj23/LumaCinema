@@ -8,6 +8,7 @@ Item {
 
     property string formatTag: ""
     property bool showing: false
+    property bool allowed: true
 
     function trigger(tag) {
         if (!tag || tag.length === 0) return
@@ -16,8 +17,8 @@ Item {
         hideTimer.restart()
     }
 
-    opacity: showing ? 1.0 : 0.0
-    scale: showing ? 1.0 : 0.94
+    opacity: (showing && allowed) ? 1.0 : 0.0
+    scale: (showing && allowed) ? 1.0 : 0.94
     visible: opacity > 0.01
 
     Behavior on opacity { NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutCubic } }

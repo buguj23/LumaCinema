@@ -57,6 +57,11 @@ Item {
             }
         }
 
+        Item {
+            visible: hub.tickets.length === 0
+            Layout.fillHeight: true
+        }
+
         GridView {
             visible: hub.tickets.length > 0
             Layout.fillWidth: true

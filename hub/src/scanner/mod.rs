@@ -210,7 +210,7 @@ pub fn spawn_background_thumbnails(db: LibraryDb, paths: Vec<PathBuf>, thumb_cac
 async fn run_ffmpeg_thumb(media_path: &Path, out: &Path, seek_sec: Option<&str>, width: u32) -> bool {
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = out.with_extension(format!("tmp.{}.{seq}.jpg", std::process::id()));
-    let vf = format!("scale={width}:-2:flags=fast_bilinear");
+    let vf = format!("scale={width}:-2:flags=fast_bilinear,format=yuvj420p");
 
     let mut cmd = TokioCommand::new("ffmpeg");
     cmd.kill_on_drop(true)

@@ -22,7 +22,12 @@ Rectangle {
         }
     }
 
-    onVisibleChanged: if (visible) sparkCanvas.requestPaint()
+    onVisibleChanged: {
+        if (visible) {
+            vulkan.ensureInitialized()
+            sparkCanvas.requestPaint()
+        }
+    }
 
     Column {
         id: col
@@ -85,7 +90,15 @@ Rectangle {
 
             Text {
                 anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 5
-                text: player.videoBitrateKbps > 0 ? ((player.videoBitrateKbps / 1000.0).toFixed(2) + " Mbps") : "采样中..."
+                text: {
+                    var samples = player.bitrateHistory || []
+                    var cur = player.videoBitrateKbps > 0.1
+                              ? player.videoBitrateKbps
+                              : (samples.length > 0 ? samples[samples.length - 1] : 0)
+                    if (cur >= 1000.0) return (cur / 1000.0).toFixed(2) + " Mbps"
+                    if (cur > 0.1) return Math.round(cur) + " kbps"
+                    return "采样中..."
+                }
                 color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.DemiBold
             }
         }

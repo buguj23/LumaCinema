@@ -51,7 +51,6 @@ Item {
                     duration: 12000
                     loops: Animation.Infinite
                     running: stage.spinning
-                    paused: !stage.spinning
                 }
 
                 Rectangle {
@@ -86,25 +85,48 @@ Item {
                         width: parent.width * 0.36
                         height: width
                         radius: width / 2
-                        color: Theme.accent
+                        color: stage.isLossless ? "#d97706" : Theme.accent
                         border.width: 2
                         border.color: "#44ffffff"
 
-                        Text {
+                        // Inner engraved ring
+                        Rectangle {
                             anchors.centerIn: parent
-                            text: (player.mediaTitle || "M").slice(0, 1).toUpperCase()
-                            color: Theme.accentFg
-                            font.family: Theme.fontSans
-                            font.pixelSize: Math.round(parent.width * 0.42)
+                            width: parent.width * 0.78
+                            height: width
+                            radius: width / 2
+                            color: "transparent"
+                            border.width: 1
+                            border.color: "#40ffffff"
+                        }
+
+                        Text {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            anchors.top: parent.top
+                            anchors.topMargin: Math.round(parent.height * 0.17)
+                            text: stage.isLossless ? "HI-RES" : "LUMA"
+                            color: "#f8fafc"
+                            font.family: Theme.fontMono
+                            font.pixelSize: Math.max(8, Math.round(parent.width * 0.12))
                             font.weight: Font.Bold
                         }
 
-                        // Spindle hole
+                        Text {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            anchors.bottom: parent.bottom
+                            anchors.bottomMargin: Math.round(parent.height * 0.17)
+                            text: "33⅓ RPM"
+                            color: "#e2e8f0"
+                            font.family: Theme.fontMono
+                            font.pixelSize: Math.max(7, Math.round(parent.width * 0.10))
+                        }
+
+                        // Metallic spindle collar + hole
                         Rectangle {
                             anchors.centerIn: parent
-                            width: 10; height: 10; radius: 5
+                            width: 14; height: 14; radius: 7
                             color: "#090a0d"
-                            border.width: 1; border.color: "#66ffffff"
+                            border.width: 2; border.color: "#b8c0ce"
                         }
                     }
                 }

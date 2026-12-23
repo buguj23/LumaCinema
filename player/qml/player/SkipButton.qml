@@ -7,6 +7,7 @@ Item {
     width: pill.width
     height: pill.height
 
+    property bool allowed: true
     property real undoPos: -1
     property bool showingUndo: false
 
@@ -34,7 +35,7 @@ Item {
         return null
     }
 
-    visible: skipAction !== null || showingUndo
+    visible: allowed && (skipAction !== null || showingUndo)
 
     Timer {
         id: undoTimer

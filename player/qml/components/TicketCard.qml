@@ -138,38 +138,43 @@ Item {
                 }
             }
 
-            // Dynamic Full-Duration 12-Point Movie Barcode Strip (zero-FBO SDF rounded shader!)
+            // Dynamic Full-Duration 12-Point Movie Barcode Strip (zero-FBO pure Qt Quick rounded caps!)
             Item {
                 width: parent.width
                 height: 24
 
-                Item {
-                    id: bcRaw
+                Row {
                     anchors.fill: parent
-                    visible: false
-                    layer.enabled: true
-                    layer.smooth: true
-                    Row {
-                        anchors.fill: parent
-                        Repeater {
-                            model: ticket.barcodeList
+                    Repeater {
+                        model: ticket.barcodeList
+                        Item {
+                            required property int index
+                            required property string modelData
+                            readonly property bool isFirst: index === 0
+                            readonly property bool isLast: index === ticket.barcodeList.length - 1
+                            width: parent.width / Math.max(1, ticket.barcodeList.length)
+                            height: parent.height
+
                             Rectangle {
-                                required property string modelData
-                                width: parent.width / Math.max(1, ticket.barcodeList.length)
-                                height: parent.height
-                                color: modelData
+                                anchors.fill: parent
+                                radius: (parent.isFirst || parent.isLast) ? 6 : 0
+                                color: parent.modelData
+                            }
+                            // Square off inner edge of first/last stripes so stripes join seamlessly
+                            Rectangle {
+                                visible: parent.isFirst && !parent.isLast
+                                anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom
+                                width: Math.min(8, parent.width * 0.5)
+                                color: parent.modelData
+                            }
+                            Rectangle {
+                                visible: parent.isLast && !parent.isFirst
+                                anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                                width: Math.min(8, parent.width * 0.5)
+                                color: parent.modelData
                             }
                         }
                     }
-                }
-
-                ShaderEffect {
-                    anchors.fill: parent
-                    fragmentShader: "qrc:/luma/rounded_image.frag.qsb"
-                    property variant source: bcRaw
-                    property vector2d itemSize: Qt.vector2d(Math.max(1, width), Math.max(1, height))
-                    property vector2d texSize: Qt.vector2d(Math.max(1, width), Math.max(1, height))
-                    property real radius: 6.0
                 }
 
                 Rectangle {

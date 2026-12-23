@@ -36,6 +36,7 @@ target_compile_options(luma-core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 qt_add_executable(luma-cinema
     src/main.cpp
     src/core/DesktopBridge.hpp
+    src/core/RoundedImageProvider.hpp
     src/gpu/VulkanTelemetry.hpp
     src/gpu/VulkanTelemetry.cpp
     src/backend/DirectHdrLauncher.hpp
@@ -102,7 +103,6 @@ qt_add_shaders(luma-cinema "luma_shaders"
     BASE "shaders"
     FILES
         shaders/luma_post.frag
-        shaders/rounded_image.frag
 )
 
 # Copy Direct HDR libplacebo shader alongside the binary (relocatable, no hardcoded build-tree paths!)

@@ -29,11 +29,33 @@ Window {
     property string toastText: ""
     property bool toastError: false
 
-    // Pause background video whenever leaving "player" route via ANY path!
+    function syncRouteData(route) {
+        if (!hub.connected) return
+        if (route === "library") {
+            hub.refreshLibrary(activeSearchQuery, activeLibFilter, activeFolderFilter)
+            hub.refreshFolders()
+            hub.refreshHistory()
+        } else if (route === "favorites") {
+            hub.refreshFavorites()
+        } else if (route === "tickets") {
+            hub.refreshTickets()
+        } else if (route === "history") {
+            hub.refreshHistory()
+        } else if (route === "servers") {
+            hub.refreshSources()
+        } else if (route === "iptv") {
+            hub.refreshIptv("", "")
+        } else if (route === "settings") {
+            hub.refreshMcpInfo()
+        }
+    }
+
+    // Pause background video whenever leaving "player" route & keep lazy-loaded views fresh with Hub!
     onCurrentRouteChanged: {
         if (currentRoute !== "player" && player.hasMedia && !player.paused && !player.directHdrActive) {
             player.setPaused(true)
         }
+        syncRouteData(currentRoute)
     }
 
     readonly property bool isEditingText: {
@@ -252,7 +274,10 @@ Window {
             if (route === "theme:light") { Theme.applyThemePreference("light", desktop.systemDark); return }
             if (route === "theme:dark") { Theme.applyThemePreference("dark", desktop.systemDark); return }
             if (route === "theme:system") { Theme.applyThemePreference("system", desktop.systemDark); return }
-            if (route.length > 0) win.currentRoute = route
+            if (route.length > 0) {
+                if (win.currentRoute === route) win.syncRouteData(route)
+                else win.currentRoute = route
+            }
         }
         function onUiThemeRequested(mode) {
             Theme.applyThemePreference(mode, desktop.systemDark)
@@ -398,7 +423,10 @@ Window {
                 currentRoute: win.currentRoute
                 activeFolderFilter: win.activeFolderFilter
                 targetWindow: win
-                onRouteSelected: function(r) { win.currentRoute = r }
+                onRouteSelected: function(r) {
+                    if (win.currentRoute === r) win.syncRouteData(r)
+                    else win.currentRoute = r
+                }
                 onFolderSelected: function(f) { win.activeFolderFilter = f }
                 onRemoveFolderRequested: function(folderPath, folderName) {
                     confirmDlg.ask(
