@@ -1,0 +1,83 @@
+import QtQuick
+
+// 100x faster GPU-cached inline SVG vector icons (zero Canvas 2D context allocation!)
+Image {
+    id: ico
+    property string name: ""
+    property color color: Theme.ink1
+    property real size: 16
+    property bool filled: false
+
+    width: size
+    height: size
+    sourceSize: Qt.size(Math.ceil(size * 2), Math.ceil(size * 2))
+    fillMode: Image.PreserveAspectFit
+    smooth: true
+    mipmap: true
+    cache: true
+
+    function hexColor(c) {
+        var r = Math.round(c.r * 255).toString(16)
+        var g = Math.round(c.g * 255).toString(16)
+        var b = Math.round(c.b * 255).toString(16)
+        if (r.length < 2) r = "0" + r
+        if (g.length < 2) g = "0" + g
+        if (b.length < 2) b = "0" + b
+        return "%23" + r + g + b
+    }
+
+    function bodyFor(n, col, isFilled) {
+        var fillAttr = isFilled ? col : "none"
+        switch (n) {
+        case "home": return "<path d='M3 10.5L12 3l9 7.5M5.5 9.5V20h13V9.5'/>"
+        case "server": return "<rect x='3' y='3.5' width='18' height='6.5' rx='2'/><rect x='3' y='14' width='18' height='6.5' rx='2'/><circle cx='7' cy='6.75' r='1' fill='" + col + "'/><circle cx='7' cy='17.25' r='1' fill='" + col + "'/>"
+        case "history": return "<path d='M3.5 12a8.5 8.5 0 1 0 2.5-6.1L3.5 8.5M3.5 4v4.5H8'/><path d='M12 7.5V12l3.2 1.8'/>"
+        case "heart": return "<path fill='" + fillAttr + "' d='M12 20C4 15 3 9.5 6 6.5c2-2 4.8-1.3 6 .9 1.2-2.2 4-2.9 6-.9 3 3 2 8.5-6 13.5z'/>"
+        case "ticket": return "<rect x='3' y='5.5' width='18' height='13' rx='2.5'/><path d='M9 5.5v13'/>"
+        case "tv": return "<rect x='3' y='6.5' width='18' height='13' rx='2'/><path d='M8 3l4 3.5L16 3'/>"
+        case "folder": return "<path d='M3 7v11.5h18v-10H12l-2.2-3H4.5z'/>"
+        case "settings": return "<circle cx='12' cy='12' r='3.2'/><path d='M12 2.5v2.2M12 19.3v2.2M4.8 4.8l1.6 1.6M17.6 17.6l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.8 19.2l1.6-1.6M17.6 6.4l1.6-1.6'/><circle cx='12' cy='12' r='7'/>"
+        case "search": return "<circle cx='10.8' cy='10.8' r='6.5'/><path d='M15.6 15.6L20.5 20.5'/>"
+        case "sun": return "<circle cx='12' cy='12' r='4'/><path d='M12 2.5v2.5M12 19v2.5M4.5 4.5l1.8 1.8M17.7 17.7l1.8 1.8M2.5 12H5M19 12h2.5M4.5 19.5l1.8-1.8M17.7 6.3l1.8-1.8'/>"
+        case "moon": return "<path d='M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z'/>"
+        case "palette": return "<circle cx='12' cy='12' r='8.5'/><circle cx='9' cy='10' r='1.2' fill='" + col + "'/><circle cx='13.5' cy='8.5' r='1.2' fill='" + col + "'/><circle cx='16' cy='12.5' r='1.2' fill='" + col + "'/>"
+        case "play": return "<polygon fill='" + col + "' stroke='none' points='7.5,4.8 19.8,12 7.5,19.2'/>"
+        case "pause": return "<rect fill='" + col + "' stroke='none' x='6.5' y='5' width='4' height='14' rx='1'/><rect fill='" + col + "' stroke='none' x='13.5' y='5' width='4' height='14' rx='1'/>"
+        case "prev": return "<path d='M6 6v12M18 6l-8.5 6 8.5 6z'/>"
+        case "next": return "<path d='M18 6v12M6 6l8.5 6L6 18z'/>"
+        case "back10": return "<path d='M12.5 7l-6 5 6 5M18.5 7l-6 5 6 5'/>"
+        case "fwd10": return "<path d='M5.5 7l6 5-6 5M11.5 7l6 5-6 5'/>"
+        case "volume": return "<path d='M4 9.5h4.5l5-4v13l-5-4H4z'/><path d='M16.5 8.8a4.5 4.5 0 0 1 0 6.4M19 6.5a7.5 7.5 0 0 1 0 11'/>"
+        case "mute": return "<path d='M4 9.5h4.5l5-4v13l-5-4H4z'/><path d='M16.5 9l4.5 6M21 9l-4.5 6'/>"
+        case "sparkles": return "<path d='M12 3c.5 8 1 8.5 9 9-8 .5-8.5 1-9 9-.5-8-1-8.5-9-9 8-.5 8.5-1 9-9z'/>"
+        case "subtitles": return "<rect x='3' y='5.5' width='18' height='13' rx='2.5'/><path d='M6.5 12.5h5.5M14.5 12.5h3M6.5 15.5h3.5M12.5 15.5h5'/>"
+        case "audio": return "<path d='M5 10v4M9.5 6v12M14.5 8v8M19 10.5v3'/>"
+        case "split": return "<rect x='3.5' y='5' width='17' height='14' rx='2'/><path d='M12 4v16'/>"
+        case "scope": return "<rect x='3.5' y='5' width='17' height='14' rx='2'/><path d='M5.5 14l3.5-4 3.5 3.5 3-5 3 3.5'/>"
+        case "camera": return "<rect x='3.5' y='6.5' width='17' height='12' rx='2.5'/><circle cx='12' cy='12.5' r='3.2'/>"
+        case "info": return "<circle cx='12' cy='12' r='8.5'/><path d='M12 11v5'/><circle cx='12' cy='8' r='1' fill='" + col + "' stroke='none'/>"
+        case "fullscreen": return "<path d='M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5'/>"
+        case "back": return "<path d='M15 5.5L8.5 12l6.5 6.5'/>"
+        case "chevron-down": return "<path d='M6.5 9.5L12 15l5.5-5.5'/>"
+        case "sidebar": return "<rect x='3.5' y='4.5' width='17' height='15' rx='2.5'/><path d='M9.5 4.5v15'/>"
+        case "headphones": return "<path d='M4.5 13a7.5 7.5 0 0 1 15 0'/><rect x='3.5' y='12.5' width='3.5' height='6' rx='1.5'/><rect x='17' y='12.5' width='3.5' height='6' rx='1.5'/>"
+        case "sliders": return "<path d='M4 7h16M4 12h16M4 17h16'/><circle cx='9' cy='7' r='2' fill='" + col + "'/><circle cx='15' cy='12' r='2' fill='" + col + "'/><circle cx='10' cy='17' r='2' fill='" + col + "'/>"
+        case "minimize": return "<path d='M5 12h14'/>"
+        case "maximize": return "<rect x='5.5' y='5.5' width='13' height='13' rx='2'/>"
+        case "close": return "<path d='M6 6l12 12M18 6L6 18'/>"
+        case "plus": return "<path d='M12 5v14M5 12h14'/>"
+        case "trash": return "<path d='M4.5 6.5h15M9 6.5v-2h6v2M6.5 6.5l1 13h9l1-13'/>"
+        case "refresh": return "<path d='M19 12a7 7 0 1 1-2-4.9L19.5 9.5M19.5 4.5v5h-5'/>"
+        case "bot": return "<rect x='4.5' y='7' width='15' height='11.5' rx='3'/><path d='M12 3.5V7'/><circle cx='9.2' cy='12.2' r='1.3' fill='" + col + "' stroke='none'/><circle cx='14.8' cy='12.2' r='1.3' fill='" + col + "' stroke='none'/>"
+        case "cpu": return "<rect x='6.5' y='6.5' width='11' height='11' rx='2'/><path d='M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3'/>"
+        case "rotate": return "<path d='M20 11a8 8 0 1 0-2.3 5.6'/><path d='M20 5v6h-6'/>"
+        default: return "<circle cx='12' cy='12' r='5'/>"
+        }
+    }
+
+    source: {
+        if (!name || name.length === 0) return ""
+        var col = hexColor(color)
+        return "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='" + col + "' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'>" + bodyFor(name, col, filled) + "</svg>"
+    }
+}

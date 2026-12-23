@@ -1,0 +1,459 @@
+import QtQuick
+import "../components"
+
+// 1:1 MyPlayerGO grouped control bar:
+// - Hover time preview bubble + 60ms throttled scrubbing (zero seek flooding)
+// - 0-150% volume slider with 100% unity notch & click-to-unmute
+// - Exact speed formatting (1.25x / 0.75x) via Theme.formatSpeed()
+// - Narrow-window safe center telemetry with elide (zero overlap at 960px!)
+// - Distinct Subtitle vs Audio drawer toggles
+Item {
+    id: bar
+    height: 92
+
+    property bool fullscreenMode: false
+    property string activeDrawer: ""
+
+    // Scrubbing preview & throttle state
+    property bool scrubbing: false
+    property real scrubRatio: 0.0
+    property real hoverRatio: 0.0
+    property real pendingSeekSec: -1
+
+    signal toggleHdrDrawer()
+    signal toggleSubDrawer()
+    signal toggleAudioDrawer()
+    signal toggleMediaInfo()
+    signal toggleFullscreen()
+    signal generateTicket()
+
+    Timer {
+        id: seekThrottle
+        interval: 60
+        repeat: false
+        onTriggered: {
+            if (bar.pendingSeekSec >= 0) {
+                player.seekAbsolute(bar.pendingSeekSec)
+                bar.pendingSeekSec = -1
+            }
+        }
+    }
+
+    function queueSeek(sec) {
+        pendingSeekSec = sec
+        if (!seekThrottle.running) {
+            player.seekAbsolute(sec)
+            pendingSeekSec = -1
+            seekThrottle.start()
+        }
+    }
+
+    function chapterNameAt(sec) {
+        if (!player.chapters || player.chapters.length === 0) return ""
+        var title = ""
+        for (var i = 0; i < player.chapters.length; ++i) {
+            var ch = player.chapters[i]
+            if ((ch.time || 0) <= sec) title = ch.title || ("章节 " + (i + 1))
+            else break
+        }
+        return title
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        color: bar.fullscreenMode ? "#c80a0b0d" : Theme.theaterBg
+    }
+
+    Column {
+        anchors.fill: parent
+        anchors.leftMargin: 16
+        anchors.rightMargin: 16
+        anchors.topMargin: 8
+        anchors.bottomMargin: 10
+        spacing: 10
+
+        // Row 1: Current Time | Chapter-Notched Scrubber + Hover Preview | Remaining Time
+        Row {
+            width: parent.width
+            spacing: 12
+
+            Text {
+                text: Theme.formatTime(bar.scrubbing ? (bar.scrubRatio * player.duration) : player.position)
+                color: "#e2e6ef"
+                font.family: Theme.fontMono
+                font.pixelSize: 11
+                width: 48
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Item {
+                id: trackArea
+                width: parent.width - 126
+                height: 20
+                anchors.verticalCenter: parent.verticalCenter
+
+                // Hover Time + Chapter Preview Bubble
+                Rectangle {
+                    visible: (scrubMa.containsMouse || bar.scrubbing) && player.duration > 0
+                    z: 40
+                    y: -34
+                    width: previewTxt.implicitWidth + 16
+                    height: 24
+                    radius: 6
+                    x: Math.min(Math.max(0, bar.hoverRatio * trackArea.width - width / 2), Math.max(0, trackArea.width - width))
+                    color: "#f212141a"
+                    border.width: 1; border.color: "#48ffffff"
+
+                    Text {
+                        id: previewTxt
+                        anchors.centerIn: parent
+                        text: {
+                            var t = bar.hoverRatio * player.duration
+                            var ch = bar.chapterNameAt(t)
+                            return ch.length > 0 ? (Theme.formatTime(t) + " · " + ch) : Theme.formatTime(t)
+                        }
+                        color: "#ffffff"
+                        font.family: Theme.fontMono; font.pixelSize: 11
+                    }
+                }
+
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width
+                    height: (scrubMa.containsMouse || bar.scrubbing) ? 5 : 3.5
+                    radius: 2
+                    color: "#32ffffff"
+                    Behavior on height { NumberAnimation { duration: 100 } }
+
+                    Rectangle {
+                        height: parent.height
+                        radius: 2
+                        width: {
+                            var r = bar.scrubbing
+                                  ? bar.scrubRatio
+                                  : (player.duration > 0 ? Math.min(1.0, Math.max(0.0, player.position / player.duration)) : 0)
+                            return parent.width * r
+                        }
+                        color: "#ffffff"
+                    }
+
+                    // Chapter notches (only render real chapters when available!)
+                    Repeater {
+                        model: player.chapters.length > 1 ? player.chapters : 0
+                        Rectangle {
+                            required property int index
+                            required property var modelData
+                            visible: index > 0 && player.duration > 0
+                            x: parent.width * Math.min(1.0, Math.max(0.0, (modelData.time || 0) / Math.max(0.1, player.duration)))
+                            width: 2
+                            height: parent.height
+                            color: "#ee0a0b0d"
+                        }
+                    }
+                }
+
+                Rectangle {
+                    visible: (scrubMa.containsMouse || bar.scrubbing) && player.duration > 0
+                    x: {
+                        var r = bar.scrubbing
+                              ? bar.scrubRatio
+                              : (player.duration > 0 ? Math.min(1.0, Math.max(0.0, player.position / player.duration)) : 0)
+                        return trackArea.width * r - 6
+                    }
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 12; height: 12; radius: 6
+                    color: "#ffffff"
+                }
+
+                MouseArea {
+                    id: scrubMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onPressed: function(mouse) {
+                        if (player.duration <= 0) return
+                        var r = Math.min(1.0, Math.max(0.0, mouse.x / Math.max(1, width)))
+                        bar.scrubbing = true
+                        bar.scrubRatio = r
+                        bar.hoverRatio = r
+                        bar.queueSeek(r * player.duration)
+                    }
+                    onPositionChanged: function(mouse) {
+                        var r = Math.min(1.0, Math.max(0.0, mouse.x / Math.max(1, width)))
+                        bar.hoverRatio = r
+                        if (pressed && player.duration > 0) {
+                            bar.scrubRatio = r
+                            bar.queueSeek(r * player.duration)
+                        }
+                    }
+                    onReleased: function(mouse) {
+                        if (bar.scrubbing && player.duration > 0) {
+                            var r = Math.min(1.0, Math.max(0.0, mouse.x / Math.max(1, width)))
+                            seekThrottle.stop()
+                            bar.pendingSeekSec = -1
+                            player.seekAbsolute(r * player.duration)
+                        }
+                        bar.scrubbing = false
+                    }
+                }
+            }
+
+            Text {
+                text: Theme.formatRemaining(bar.scrubbing ? (bar.scrubRatio * player.duration) : player.position, player.duration)
+                color: "#b4bac6"
+                font.family: Theme.fontMono
+                font.pixelSize: 11
+                horizontalAlignment: Text.AlignRight
+                width: 54
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+
+        // Row 2: Grouped Pill Islands (Narrow-Window Safe!)
+        Item {
+            width: parent.width
+            height: 40
+
+            // Left cluster: Transport Pill + Volume Pill (0..150%)
+            Row {
+                id: leftCluster
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 8
+
+                Rectangle {
+                    height: 38
+                    width: 174
+                    radius: 19
+                    color: Theme.theaterPill
+                    border.width: 1
+                    border.color: Theme.theaterPillBorder
+
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: 4
+
+                        IconButton {
+                            iconName: "prev"; compact: true; onDarkSurface: true
+                            tooltip: player.chapters.length > 1 ? "上一章节" : (player.queueCount > 1 ? "上一项" : "后退 30 秒")
+                            onClicked: {
+                                if (player.chapters.length > 1) player.prevChapter()
+                                else if (!player.playPrevInQueue()) player.seekRelative(-30)
+                            }
+                        }
+                        IconButton { iconName: "back10"; compact: true; onDarkSurface: true; tooltip: "后退 " + player.seekStepSec + " 秒"; onClicked: player.seekRelative(-player.seekStepSec) }
+
+                        // Signature PURE WHITE circular Play/Pause button
+                        Rectangle {
+                            width: 30; height: 30; radius: 15
+                            color: ppMa.containsMouse ? "#ffffff" : "#eef0f4"
+                            anchors.verticalCenter: parent.verticalCenter
+                            VectorIcon {
+                                anchors.centerIn: parent
+                                name: player.paused ? "play" : "pause"
+                                size: 12
+                                color: "#0b0c0e"
+                            }
+                            MouseArea {
+                                id: ppMa
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: player.togglePause()
+                            }
+                        }
+
+                        IconButton { iconName: "fwd10"; compact: true; onDarkSurface: true; tooltip: "前进 " + player.seekStepSec + " 秒"; onClicked: player.seekRelative(player.seekStepSec) }
+                        IconButton {
+                            iconName: "next"; compact: true; onDarkSurface: true
+                            tooltip: player.chapters.length > 1 ? "下一章节" : (player.queueCount > 1 ? "下一项" : "前进 30 秒")
+                            onClicked: {
+                                if (player.chapters.length > 1) player.nextChapter()
+                                else if (!player.playNextInQueue()) player.seekRelative(30)
+                            }
+                        }
+                    }
+                }
+
+                // Volume capsule (scaled 0..150% with 100% unity notch)
+                Rectangle {
+                    height: 38
+                    width: 146
+                    radius: 19
+                    color: Theme.theaterPill
+                    border.width: 1
+                    border.color: Theme.theaterPillBorder
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 12
+                        spacing: 7
+
+                        VectorIcon {
+                            name: (player.muted || player.volume <= 0) ? "mute" : "volume"
+                            size: 15
+                            color: (player.muted || player.volume <= 0) ? "#8c93a2" : "#eef0f4"
+                            anchors.verticalCenter: parent.verticalCenter
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: player.setMuted(!player.muted) }
+                        }
+
+                        Item {
+                            id: volSlider
+                            width: parent.width - 54
+                            height: 18
+                            anchors.verticalCenter: parent.verticalCenter
+
+                            Rectangle {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width
+                                height: 3.5; radius: 2
+                                color: "#34ffffff"
+
+                                // 100% unity gain notch
+                                Rectangle {
+                                    x: parent.width * (100.0 / 150.0)
+                                    y: -1.5; width: 1.5; height: 6.5; radius: 1
+                                    color: "#70ffffff"
+                                }
+
+                                Rectangle {
+                                    height: parent.height; radius: 2
+                                    width: parent.width * (player.muted ? 0 : Math.min(1.0, Math.max(0.0, player.volume / 150.0)))
+                                    color: player.volume > 100 ? "#60a5fa" : "#ffffff"
+                                }
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onPressed: function(mouse) {
+                                    player.setMuted(false)
+                                    player.setVolume((mouse.x / Math.max(1, width)) * 150.0)
+                                }
+                                onPositionChanged: function(mouse) {
+                                    if (pressed) {
+                                        player.setMuted(false)
+                                        player.setVolume((mouse.x / Math.max(1, width)) * 150.0)
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: player.muted ? "静音" : (Math.round(player.volume) + "%")
+                            color: player.volume > 100 ? "#93c5fd" : "#9aa2b1"
+                            font.family: Theme.fontMono; font.pixelSize: 10
+                            width: 28; horizontalAlignment: Text.AlignRight
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                }
+            }
+
+            // Center: Chapter title or live decode telemetry (strictly bounded between left & right clusters — zero overlap!)
+            Text {
+                anchors.left: leftCluster.right
+                anchors.right: rightCluster.left
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                horizontalAlignment: Text.AlignHCenter
+                elide: Text.ElideRight
+                text: {
+                    if (player.chapters.length > 0 && player.chapterTitle && player.chapterTitle.length > 0) {
+                        return player.chapterTitle
+                    }
+                    if ((player.mediaInfo.width || 0) > 0) {
+                        var parts = [player.mediaInfo.width + "×" + player.mediaInfo.height, player.hwdecActive || "software"]
+                        if (player.chapters.length > 0 && player.chapterIndex >= 0) {
+                            parts.unshift("第 " + (player.chapterIndex + 1) + "/" + player.chapters.length + " 章")
+                        } else if ((player.mediaInfo.videoBitrateKbps || 0) > 0) {
+                            parts.push((player.mediaInfo.videoBitrateKbps / 1000.0).toFixed(1) + " Mbps")
+                        }
+                        return parts.join(" · ")
+                    }
+                    return "LumaCinema Theater"
+                }
+                color: "#9aa2b1"
+                font.family: Theme.fontSans
+                font.pixelSize: 12
+            }
+
+            // Right cluster: Enhance circle + [Speed | Sub | Audio] pill + [A/B | Scope | Shot | Ticket | Info] pill + Fullscreen circle
+            Row {
+                id: rightCluster
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 8
+
+                Rectangle {
+                    width: 38; height: 38; radius: 19
+                    color: (player.hasActiveEnhancement || player.hdrAnalysisMode > 0 || bar.activeDrawer === "hdr") ? "#3c3b82f6" : Theme.theaterPill
+                    border.width: 1
+                    border.color: (player.hasActiveEnhancement || player.hdrAnalysisMode > 0 || bar.activeDrawer === "hdr") ? "#60a5fa" : Theme.theaterPillBorder
+                    VectorIcon { anchors.centerIn: parent; name: "sparkles"; size: 15; color: "#ffffff" }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: bar.toggleHdrDrawer() }
+                }
+
+                Rectangle {
+                    height: 38
+                    width: 138
+                    radius: 19
+                    color: Theme.theaterPill
+                    border.width: 1
+                    border.color: Theme.theaterPillBorder
+
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: 4
+                        IconButton {
+                            label: Theme.formatSpeed(player.speed)
+                            compact: true
+                            onDarkSurface: true
+                            tooltip: "切换播放倍速"
+                            onClicked: {
+                                var speeds = [1.0, 1.25, 1.5, 2.0, 0.75]
+                                var cur = Math.round(player.speed * 100)
+                                var idx = 0
+                                for (var i = 0; i < speeds.length; ++i) {
+                                    if (Math.round(speeds[i] * 100) === cur) { idx = i; break }
+                                }
+                                player.setSpeed(speeds[(idx + 1) % speeds.length])
+                            }
+                        }
+                        IconButton { iconName: "subtitles"; compact: true; onDarkSurface: true; active: bar.activeDrawer === "subtitle"; tooltip: "字幕 / 双字幕 / 延迟"; onClicked: bar.toggleSubDrawer() }
+                        IconButton { iconName: "audio"; compact: true; onDarkSurface: true; active: bar.activeDrawer === "audio"; tooltip: "音轨 / 画面 / 章节"; onClicked: bar.toggleAudioDrawer() }
+                    }
+                }
+
+                Rectangle {
+                    height: 38
+                    width: 170
+                    radius: 19
+                    color: Theme.theaterPill
+                    border.width: 1
+                    border.color: Theme.theaterPillBorder
+
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: 2
+                        IconButton { iconName: "split"; compact: true; onDarkSurface: true; active: player.abSplitEnabled; tooltip: "真实前后 A/B 分屏 (B)"; onClicked: player.setAbSplitEnabled(!player.abSplitEnabled) }
+                        IconButton { iconName: "scope"; compact: true; onDarkSurface: true; active: player.hdrAnalysisMode > 0; tooltip: "HDR 示波器 (0/1/2/3)"; onClicked: player.setHdrAnalysisMode((player.hdrAnalysisMode + 1) % 4) }
+                        IconButton { iconName: "camera"; compact: true; onDarkSurface: true; tooltip: "截图到 Pictures/LumaCinema (S)"; onClicked: player.takeScreenshot("") }
+                        IconButton { iconName: "ticket"; compact: true; onDarkSurface: true; tooltip: "生成观影纪念票根"; onClicked: bar.generateTicket() }
+                        IconButton { iconName: "info"; compact: true; onDarkSurface: true; active: bar.activeDrawer === "info"; tooltip: "MediaInfo 规格 (I)"; onClicked: bar.toggleMediaInfo() }
+                    }
+                }
+
+                Rectangle {
+                    width: 38; height: 38; radius: 19
+                    color: Theme.theaterPill
+                    border.width: 1
+                    border.color: Theme.theaterPillBorder
+                    VectorIcon { anchors.centerIn: parent; name: "fullscreen"; size: 15; color: "#ffffff" }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: bar.toggleFullscreen() }
+                }
+            }
+        }
+    }
+}

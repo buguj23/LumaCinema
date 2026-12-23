@@ -1,0 +1,384 @@
+use crate::db::LibraryDb;
+use crate::scanner;
+use crate::vfs;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+pub async fn run_unix_rpc_server(sock_path: PathBuf, db: LibraryDb, thumb_dir: PathBuf) -> std::io::Result<()> {
+    // Refuse to clobber a live running luma-hub instance!
+    if sock_path.exists() {
+        if UnixStream::connect(&sock_path).await.is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("luma-hub is already running on {}", sock_path.display()),
+            ));
+        }
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    let listener = UnixListener::bind(&sock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+    }
+    eprintln!("[luma-hub] Unix JSON-RPC listening on {}", sock_path.display());
+
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let db_clone = db.clone();
+        let td_clone = thumb_dir.clone();
+        tokio::spawn(async move {
+            let _ = handle_client(stream, db_clone, td_clone).await;
+        });
+    }
+}
+
+async fn handle_client(stream: UnixStream, db: LibraryDb, thumb_dir: PathBuf) -> std::io::Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+
+    while reader.read_line(&mut line).await? > 0 {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            let resp = dispatch_rpc(trimmed, &db, &thumb_dir).await;
+            let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+            out.push('\n');
+            write_half.write_all(out.as_bytes()).await?;
+            write_half.flush().await?;
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
+pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &PathBuf) -> Value {
+    let req: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "Invalid JSON" }
+            });
+        }
+    };
+
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let result = match method {
+        "hub.ping" => {
+            let db_c = db.clone();
+            let count = tokio::task::spawn_blocking(move || db_c.item_count()).await.unwrap_or(0);
+            json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "itemCount": count,
+                "status": "ok"
+            })
+        }
+        "library.list" => {
+            let db_c = db.clone();
+            let q = params.get("query").and_then(Value::as_str).map(str::to_string);
+            let f = params.get("filter").and_then(Value::as_str).map(str::to_string);
+            let folder = params.get("folder").and_then(Value::as_str).map(str::to_string);
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let items = tokio::task::spawn_blocking(move || {
+                db_c.list_media(q.as_deref(), f.as_deref(), folder.as_deref(), limit, offset).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            json!({ "items": items })
+        }
+        "library.scan" => {
+            let folder = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let db_c = db.clone();
+            let td = thumb_dir.clone();
+            let (indexed, pruned, total) = tokio::task::spawn_blocking(move || {
+                let (idx, pr) = scanner::scan_directory(&db_c, &PathBuf::from(&folder), &td);
+                (idx, pr, db_c.item_count())
+            })
+            .await
+            .unwrap_or((0, 0, 0));
+            json!({ "indexed": indexed, "pruned": pruned, "total": total })
+        }
+        "library.delete" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let db_c = db.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.delete_media(&path)).await;
+            json!({ "ok": true })
+        }
+        "fs.browse" => {
+            let dir = params.get("path").and_then(Value::as_str).unwrap_or("/").to_string();
+            let p = PathBuf::from(&dir);
+            let parent = p.parent().map(|pp| pp.to_string_lossy().to_string()).unwrap_or_default();
+            let entries = tokio::task::spawn_blocking(move || scanner::browse_local_dir(&p))
+                .await
+                .unwrap_or_default();
+            json!({ "path": dir, "parent": parent, "entries": entries })
+        }
+        "history.list" => {
+            let db_c = db.clone();
+            let items = tokio::task::spawn_blocking(move || db_c.list_history().unwrap_or_default())
+                .await
+                .unwrap_or_default();
+            json!({ "items": items })
+        }
+        "history.save" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let title = params.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+            let pos = params.get("position").and_then(Value::as_f64).unwrap_or(0.0);
+            let dur = params.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+            let db_c = db.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.save_progress(&path, &title, pos, dur)).await;
+            json!({ "ok": true })
+        }
+        "history.remove" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let db_c = db.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.remove_history_item(&path)).await;
+            json!({ "ok": true })
+        }
+        "history.clear" => {
+            let db_c = db.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.clear_history()).await;
+            json!({ "ok": true })
+        }
+        "favorites.list" => {
+            let db_c = db.clone();
+            let items = tokio::task::spawn_blocking(move || db_c.list_favorites().unwrap_or_default())
+                .await
+                .unwrap_or_default();
+            json!({ "items": items })
+        }
+        "favorites.toggle" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let db_c = db.clone();
+            let fav = tokio::task::spawn_blocking(move || db_c.toggle_favorite(&path).unwrap_or(false))
+                .await
+                .unwrap_or(false);
+            json!({ "ok": true, "isFavorite": fav })
+        }
+        "folders.list" => {
+            let db_c = db.clone();
+            let folders = tokio::task::spawn_blocking(move || db_c.list_folder_bookmarks().unwrap_or_default())
+                .await
+                .unwrap_or_default();
+            json!({ "folders": folders })
+        }
+        "folders.add" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let db_c = db.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.add_folder_bookmark(&name, &path)).await;
+            json!({ "ok": true })
+        }
+        "folders.remove" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let delete_items = params.get("deleteItems").and_then(Value::as_bool).unwrap_or(true);
+            let db_c = db.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.remove_folder_bookmark(&path, delete_items)).await;
+            json!({ "ok": true })
+        }
+        "tickets.create" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let title = params.get("title").and_then(Value::as_str).unwrap_or("Untitled").to_string();
+            let rating = params.get("rating").and_then(Value::as_i64).unwrap_or(5) as i32;
+            let note = params.get("note").and_then(Value::as_str).unwrap_or("").to_string();
+            let specs = params.get("specs").and_then(Value::as_str).unwrap_or("").to_string();
+            let db_c = db.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                // Extract REAL 12-frame Movie Barcode colors from video file via ffmpeg when available
+                let barcode = scanner::extract_real_movie_barcode(std::path::Path::new(&path));
+                db_c.create_ticket(&path, &title, rating, &note, &specs, barcode)
+            })
+            .await;
+            match res {
+                Ok(Ok(t)) => json!({ "ok": true, "ticket": t }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
+        }
+        "tickets.delete" => {
+            let tid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let db_c = db.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.delete_ticket(tid)).await;
+            json!({ "ok": true })
+        }
+        "tickets.list" => {
+            let db_c = db.clone();
+            let tickets = tokio::task::spawn_blocking(move || db_c.list_tickets().unwrap_or_default())
+                .await
+                .unwrap_or_default();
+            json!({ "tickets": tickets })
+        }
+        "sources.add" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("Remote").to_string();
+            let protocol = params.get("protocol").and_then(Value::as_str).unwrap_or("webdav").to_string();
+            let url = params.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+            let username = params.get("username").and_then(Value::as_str).unwrap_or("").to_string();
+            let secret = params.get("secret").and_then(Value::as_str).unwrap_or("").to_string();
+            let db_c = db.clone();
+            let add_res = tokio::task::spawn_blocking(move || db_c.add_source(&name, &protocol, &url, &username, &secret)).await;
+            if let Ok(Ok(sid)) = add_res {
+                let db_c2 = db.clone();
+                if let Ok(Ok(src)) = tokio::task::spawn_blocking(move || db_c2.get_source(sid)).await {
+                    let test = vfs::test_source(&src).await;
+                    let (online, msg) = match test {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    };
+                    let db_c3 = db.clone();
+                    let msg_c = msg.clone();
+                    let _ = tokio::task::spawn_blocking(move || db_c3.set_source_status(sid, online, if online { "" } else { &msg_c })).await;
+                    json!({ "ok": true, "id": sid, "online": online, "message": msg })
+                } else {
+                    json!({ "ok": true, "id": sid })
+                }
+            } else {
+                json!({ "ok": false, "error": "Failed to add source" })
+            }
+        }
+        "sources.test" => {
+            let sid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let db_c = db.clone();
+            if let Ok(Ok(src)) = tokio::task::spawn_blocking(move || db_c.get_source(sid)).await {
+                match vfs::test_source(&src).await {
+                    Ok(msg) => {
+                        let db_c2 = db.clone();
+                        let _ = tokio::task::spawn_blocking(move || db_c2.set_source_status(sid, true, "")).await;
+                        json!({ "ok": true, "online": true, "message": msg })
+                    }
+                    Err(e) => {
+                        let db_c2 = db.clone();
+                        let e_c = e.clone();
+                        let _ = tokio::task::spawn_blocking(move || db_c2.set_source_status(sid, false, &e_c)).await;
+                        json!({ "ok": false, "online": false, "error": e })
+                    }
+                }
+            } else {
+                json!({ "ok": false, "error": "Source not found" })
+            }
+        }
+        "sources.browse" => {
+            let sid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let subpath = params.get("subpath").and_then(Value::as_str).unwrap_or("").to_string();
+            let db_c = db.clone();
+            if let Ok(Ok(src)) = tokio::task::spawn_blocking(move || db_c.get_source(sid)).await {
+                match vfs::browse_source(&src, &subpath).await {
+                    Ok(entries) => {
+                        let db_c2 = db.clone();
+                        let _ = tokio::task::spawn_blocking(move || db_c2.set_source_status(sid, true, "")).await;
+                        json!({ "ok": true, "sourceId": sid, "sourceName": src.name, "subpath": subpath, "entries": entries })
+                    }
+                    Err(e) => {
+                        let db_c2 = db.clone();
+                        let e_c = e.clone();
+                        let _ = tokio::task::spawn_blocking(move || db_c2.set_source_status(sid, false, &e_c)).await;
+                        json!({ "ok": false, "error": e, "entries": [] })
+                    }
+                }
+            } else {
+                json!({ "ok": false, "error": "Source not found", "entries": [] })
+            }
+        }
+        "sources.delete" => {
+            let sid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let db_c = db.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.delete_source(sid)).await;
+            json!({ "ok": true })
+        }
+        "sources.list" => {
+            let db_c = db.clone();
+            let sources = tokio::task::spawn_blocking(move || db_c.list_sources().unwrap_or_default())
+                .await
+                .unwrap_or_default();
+            json!({ "sources": sources })
+        }
+        "iptv.list" => {
+            let group = params.get("group").and_then(Value::as_str).map(str::to_string);
+            let query = params.get("query").and_then(Value::as_str).map(str::to_string);
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let db_c = db.clone();
+            let (channels, groups, total) = tokio::task::spawn_blocking(move || {
+                db_c.list_iptv(group.as_deref(), query.as_deref(), limit, offset)
+                    .unwrap_or_else(|_| (Vec::new(), vec!["全部".into()], 0))
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), vec!["全部".into()], 0));
+            json!({ "channels": channels, "groups": groups, "total": total })
+        }
+        "iptv.import" => {
+            let input = params.get("source").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let content_res: Result<String, String> = if input.starts_with("http://") || input.starts_with("https://") {
+                vfs::fetch_text_url(&input).await
+            } else if input.starts_with("#EXTM3U") || input.starts_with("#EXTINF") {
+                Ok(input)
+            } else {
+                let clean_path = input.strip_prefix("file://").unwrap_or(&input).to_string();
+                tokio::task::spawn_blocking(move || {
+                    std::fs::read_to_string(&clean_path).map_err(|e| format!("无法读取 M3U 文件: {}", e))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            };
+
+            match content_res {
+                Ok(content) => {
+                    let db_c = db.clone();
+                    let imported = tokio::task::spawn_blocking(move || db_c.import_m3u_content(&content).unwrap_or(0))
+                        .await
+                        .unwrap_or(0);
+                    json!({ "ok": imported > 0, "imported": imported, "error": if imported == 0 { "未解析到有效频道条目" } else { "" } })
+                }
+                Err(e) => json!({ "ok": false, "imported": 0, "error": e }),
+            }
+        }
+        "iptv.toggle_fav" => {
+            let cid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let db_c = db.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.toggle_iptv_fav(cid)).await;
+            json!({ "ok": true })
+        }
+        "iptv.clear" => {
+            let db_c = db.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.clear_iptv()).await;
+            json!({ "ok": true })
+        }
+        "settings.get" => {
+            let db_c = db.clone();
+            let settings = tokio::task::spawn_blocking(move || db_c.get_all_settings())
+                .await
+                .unwrap_or_default();
+            json!({ "settings": settings })
+        }
+        "settings.set" => {
+            let key = params.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+            let value = params.get("value").and_then(Value::as_str).unwrap_or("").to_string();
+            if !key.is_empty() {
+                let db_c = db.clone();
+                let _ = tokio::task::spawn_blocking(move || db_c.set_setting(&key, &value)).await;
+            }
+            json!({ "ok": true })
+        }
+        _ => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Unknown method: {}", method) }
+            });
+        }
+    };
+
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}

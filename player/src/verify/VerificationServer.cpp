@@ -1,0 +1,219 @@
+#include "verify/VerificationServer.hpp"
+#include "backend/MpvPlayerController.hpp"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QJsonDocument>
+#include <QLocalSocket>
+#include <algorithm>
+
+namespace luma {
+
+VerificationServer::VerificationServer(MpvPlayerController *player,
+                                       bool enabled,
+                                       const QString &socketPath,
+                                       QObject *parent)
+    : QObject(parent), m_player(player), m_enabled(enabled) {
+    QString outDir = qEnvironmentVariable("LUMA_VERIFY_OUT_DIR");
+    if (outDir.isEmpty()) {
+        outDir = QDir::tempPath() + QStringLiteral("/lumacinema-verify");
+    }
+    m_sandboxDir = QDir::cleanPath(outDir);
+
+    if (!m_enabled) {
+        return;
+    }
+
+    if (!socketPath.isEmpty()) {
+        m_socketPath = socketPath;
+    } else {
+        QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
+        if (runtimeDir.isEmpty()) runtimeDir = QDir::tempPath();
+        m_socketPath = runtimeDir + QStringLiteral("/lumacinema-verify.sock");
+    }
+
+    QDir().mkpath(m_sandboxDir);
+    QLocalServer::removeServer(m_socketPath);
+    m_server.setSocketOptions(QLocalServer::UserAccessOption);
+    connect(&m_server, &QLocalServer::newConnection, this, &VerificationServer::onNewConnection);
+    m_server.listen(m_socketPath);
+}
+
+VerificationServer::~VerificationServer() {
+    if (m_enabled) {
+        m_server.close();
+        QFile::remove(m_socketPath);
+    }
+}
+
+void VerificationServer::setWindow(QQuickWindow *window) {
+    m_window = window;
+}
+
+void VerificationServer::onNewConnection() {
+    while (QLocalSocket *sock = m_server.nextPendingConnection()) {
+        connect(sock, &QLocalSocket::readyRead, this, [this, sock]() {
+            while (sock->canReadLine()) {
+                const QByteArray line = sock->readLine().trimmed();
+                if (line.isEmpty()) continue;
+
+                QJsonParseError err{};
+                const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
+                QJsonObject resp;
+                resp[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+
+                if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+                    resp[QStringLiteral("error")] = QJsonObject{{QStringLiteral("code"), -32700},
+                                                                {QStringLiteral("message"), QStringLiteral("Invalid JSON")}};
+                } else {
+                    const QJsonObject req = doc.object();
+                    resp[QStringLiteral("id")] = req.value(QStringLiteral("id"));
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    resp[QStringLiteral("result")] = handleRequest(method, params);
+                }
+
+                QByteArray out = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+                out.append('\n');
+                sock->write(out);
+                sock->flush();
+            }
+        });
+        connect(sock, &QLocalSocket::disconnected, sock, &QLocalSocket::deleteLater);
+    }
+}
+
+QJsonObject VerificationServer::captureCompositedFrame(const QJsonObject &params) {
+    QJsonObject out;
+    if (!m_window) {
+        out[QStringLiteral("ok")] = false;
+        out[QStringLiteral("error")] = QStringLiteral("No active QQuickWindow");
+        return out;
+    }
+
+    // Strict basename-only sandboxing: prevents arbitrary file overwrite (e.g. ~/.bashrc)!
+    QString rawName = params.value(QStringLiteral("filename")).toString();
+    if (rawName.isEmpty()) rawName = params.value(QStringLiteral("path")).toString();
+    QString safeBase = QFileInfo(rawName).fileName();
+    if (safeBase.isEmpty() || safeBase == QStringLiteral(".") || safeBase == QStringLiteral("..")) {
+        safeBase = QStringLiteral("frame.png");
+    }
+    if (!safeBase.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive)) {
+        safeBase.append(QStringLiteral(".png"));
+    }
+    QDir().mkpath(m_sandboxDir);
+    const QString savePath = m_sandboxDir + QLatin1Char('/') + safeBase;
+
+    const QImage img = m_window->grabWindow();
+    if (img.isNull()) {
+        out[QStringLiteral("ok")] = false;
+        out[QStringLiteral("error")] = QStringLiteral("grabWindow returned null image");
+        return out;
+    }
+
+    const QImage rgb = img.convertToFormat(QImage::Format_RGBA8888);
+    const bool saved = rgb.save(savePath, "PNG");
+
+    // Compute left-half vs right-half luminance stats so tests can quantitatively verify A/B split!
+    double lumaSum = 0.0, leftLuma = 0.0, rightLuma = 0.0;
+    uint64_t nonBlack = 0, samples = 0, leftN = 0, rightN = 0;
+    const int step = std::max(1, rgb.width() / 240);
+    const int midX = rgb.width() / 2;
+    for (int y = 0; y < rgb.height(); y += step) {
+        const uchar *row = rgb.constScanLine(y);
+        for (int x = 0; x < rgb.width(); x += step) {
+            const double r = row[x * 4 + 0] / 255.0;
+            const double g = row[x * 4 + 1] / 255.0;
+            const double b = row[x * 4 + 2] / 255.0;
+            const double yLuma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            lumaSum += yLuma;
+            if (y > rgb.height() * 0.15 && y < rgb.height() * 0.80) {
+                if (x < midX - 20) { leftLuma += yLuma; ++leftN; }
+                else if (x > midX + 20) { rightLuma += yLuma; ++rightN; }
+            }
+            if (yLuma > 0.02) ++nonBlack;
+            ++samples;
+        }
+    }
+
+    out[QStringLiteral("ok")] = saved;
+    out[QStringLiteral("path")] = savePath;
+    out[QStringLiteral("width")] = rgb.width();
+    out[QStringLiteral("height")] = rgb.height();
+    out[QStringLiteral("meanLuminance")] = samples > 0 ? (lumaSum / static_cast<double>(samples)) : 0.0;
+    out[QStringLiteral("leftMeanLuminance")] = leftN > 0 ? (leftLuma / static_cast<double>(leftN)) : 0.0;
+    out[QStringLiteral("rightMeanLuminance")] = rightN > 0 ? (rightLuma / static_cast<double>(rightN)) : 0.0;
+    out[QStringLiteral("nonBlackRatio")] = samples > 0 ? (static_cast<double>(nonBlack) / static_cast<double>(samples)) : 0.0;
+    return out;
+}
+
+QJsonObject VerificationServer::handleRequest(const QString &method, const QJsonObject &params) {
+    if (method == QStringLiteral("capture_composited_frame")) {
+        return captureCompositedFrame(params);
+    }
+    if (method == QStringLiteral("dump_frame_timings")) {
+        return m_player ? QJsonObject::fromVariantMap(m_player->dumpFrameTimings()) : QJsonObject{};
+    }
+    if (method == QStringLiteral("inspect_color_pipeline")) {
+        return m_player ? QJsonObject::fromVariantMap(m_player->inspectColorPipeline()) : QJsonObject{};
+    }
+    if (method == QStringLiteral("player_command") && m_player) {
+        const QString action = params.value(QStringLiteral("action")).toString();
+        if (action == QStringLiteral("load")) {
+            m_player->loadMedia(params.value(QStringLiteral("path")).toString(),
+                                params.value(QStringLiteral("resume")).toDouble(0.0));
+        } else if (action == QStringLiteral("play")) {
+            m_player->setPaused(false);
+        } else if (action == QStringLiteral("pause")) {
+            m_player->setPaused(true);
+        } else if (action == QStringLiteral("toggle_pause")) {
+            m_player->togglePause();
+        } else if (action == QStringLiteral("seek")) {
+            m_player->seekAbsolute(params.value(QStringLiteral("position")).toDouble());
+        } else if (action == QStringLiteral("tone_mode")) {
+            m_player->setToneMode(params.value(QStringLiteral("mode")).toString());
+        } else if (action == QStringLiteral("hdr_analysis")) {
+            m_player->setHdrAnalysisMode(params.value(QStringLiteral("mode")).toInt());
+        } else if (action == QStringLiteral("ab_split")) {
+            m_player->setAbSplitEnabled(params.value(QStringLiteral("enabled")).toBool());
+            if (params.contains(QStringLiteral("pos"))) {
+                m_player->setAbSplitPos(params.value(QStringLiteral("pos")).toDouble());
+            }
+        } else if (action == QStringLiteral("enhance")) {
+            m_player->setEnhanceEnabled(params.value(QStringLiteral("enabled")).toBool());
+            if (params.contains(QStringLiteral("strength"))) {
+                m_player->setEnhanceStrength(params.value(QStringLiteral("strength")).toDouble());
+            }
+        } else if (action == QStringLiteral("select_sub")) {
+            m_player->selectSubtitleTrack(params.value(QStringLiteral("id")).toInt());
+        } else if (action == QStringLiteral("tone_mapping")) {
+            m_player->setToneMapping(params.value(QStringLiteral("curve")).toString());
+        } else if (action == QStringLiteral("direct_hdr")) {
+            if (params.value(QStringLiteral("enabled")).toBool(true)) m_player->launchCinemaDirectHdr();
+            else m_player->stopCinemaDirectHdr();
+        } else if (action == QStringLiteral("ui_route")) {
+            emit uiRouteRequested(params.value(QStringLiteral("route")).toString());
+        } else if (action == QStringLiteral("ui_overlay")) {
+            emit uiOverlayRequested(params.value(QStringLiteral("overlay")).toString(),
+                                    params.value(QStringLiteral("visible")).toBool(true));
+        }
+
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("hasMedia"), m_player->hasMedia()},
+            {QStringLiteral("paused"), m_player->paused()},
+            {QStringLiteral("position"), m_player->position()},
+            {QStringLiteral("duration"), m_player->duration()},
+            {QStringLiteral("title"), m_player->mediaTitle()},
+            {QStringLiteral("activeSubtitleTrack"), m_player->activeSubtitleTrack()},
+            {QStringLiteral("toneMode"), m_player->toneMode()},
+            {QStringLiteral("toneLiftFactor"), m_player->toneLiftFactor()},
+        };
+    }
+
+    return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Unknown method: ") + method}};
+}
+
+} // namespace luma

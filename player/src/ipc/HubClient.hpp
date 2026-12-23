@@ -1,0 +1,166 @@
+#pragma once
+
+#include <QObject>
+#include <QString>
+#include <QStringList>
+#include <QVariantList>
+#include <QVariantMap>
+#include <atomic>
+#include <functional>
+
+namespace luma {
+
+// 100% NON-BLOCKING asynchronous HubClient:
+// Every Unix socket RPC runs off the Qt GUI thread on a background worker thread,
+// delivering results back via QueuedConnection. Zero main-thread freezes ever!
+class HubClient : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
+    Q_PROPERTY(QString socketPath READ socketPath CONSTANT)
+    Q_PROPERTY(QVariantList libraryItems READ libraryItems NOTIFY libraryChanged)
+    Q_PROPERTY(QVariantList historyItems READ historyItems NOTIFY historyChanged)
+    Q_PROPERTY(QVariantList favoriteItems READ favoriteItems NOTIFY favoritesChanged)
+    Q_PROPERTY(QVariantList folderBookmarks READ folderBookmarks NOTIFY foldersChanged)
+    Q_PROPERTY(QVariantList tickets READ tickets NOTIFY ticketsChanged)
+    Q_PROPERTY(QVariantList sources READ sources NOTIFY sourcesChanged)
+    Q_PROPERTY(QVariantList remoteBrowseEntries READ remoteBrowseEntries NOTIFY remoteBrowseChanged)
+    Q_PROPERTY(QString remoteBrowseTitle READ remoteBrowseTitle NOTIFY remoteBrowseChanged)
+    Q_PROPERTY(QString remoteBrowseSubpath READ remoteBrowseSubpath NOTIFY remoteBrowseChanged)
+    Q_PROPERTY(int remoteBrowseSourceId READ remoteBrowseSourceId NOTIFY remoteBrowseChanged)
+    Q_PROPERTY(QString remoteBrowseError READ remoteBrowseError NOTIFY remoteBrowseChanged)
+    Q_PROPERTY(QVariantList iptvChannels READ iptvChannels NOTIFY iptvChanged)
+    Q_PROPERTY(QStringList iptvGroups READ iptvGroups NOTIFY iptvChanged)
+    Q_PROPERTY(int iptvTotal READ iptvTotal NOTIFY iptvChanged)
+    Q_PROPERTY(QString browsePath READ browsePath NOTIFY browseChanged)
+    Q_PROPERTY(QString browseParent READ browseParent NOTIFY browseChanged)
+    Q_PROPERTY(QVariantList browseEntries READ browseEntries NOTIFY browseChanged)
+    Q_PROPERTY(QVariantMap settings READ settings NOTIFY settingsChanged)
+    Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
+    Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusChanged)
+    Q_PROPERTY(QString defaultVideosDir READ defaultVideosDir CONSTANT)
+
+public:
+    explicit HubClient(QObject *parent = nullptr);
+    ~HubClient() override;
+
+    bool connected() const { return m_connected; }
+    QString socketPath() const { return m_socketPath; }
+    QVariantList libraryItems() const { return m_libraryItems; }
+    QVariantList historyItems() const { return m_historyItems; }
+    QVariantList favoriteItems() const { return m_favoriteItems; }
+    QVariantList folderBookmarks() const { return m_folderBookmarks; }
+    QVariantList tickets() const { return m_tickets; }
+    QVariantList sources() const { return m_sources; }
+    QVariantList remoteBrowseEntries() const { return m_remoteBrowseEntries; }
+    QString remoteBrowseTitle() const { return m_remoteBrowseTitle; }
+    QString remoteBrowseSubpath() const { return m_remoteBrowseSubpath; }
+    int remoteBrowseSourceId() const { return m_remoteBrowseSourceId; }
+    QString remoteBrowseError() const { return m_remoteBrowseError; }
+    QVariantList iptvChannels() const { return m_iptvChannels; }
+    QStringList iptvGroups() const { return m_iptvGroups; }
+    int iptvTotal() const { return m_iptvTotal; }
+    QString browsePath() const { return m_browsePath; }
+    QString browseParent() const { return m_browseParent; }
+    QVariantList browseEntries() const { return m_browseEntries; }
+    QVariantMap settings() const { return m_settings; }
+    bool scanning() const { return m_scanning; }
+    QString statusMessage() const { return m_statusMessage; }
+    QString defaultVideosDir() const { return m_defaultVideosDir; }
+
+    Q_INVOKABLE void ping();
+    Q_INVOKABLE void refreshAll();
+    Q_INVOKABLE void refreshLibrary(const QString &query = QString(),
+                                    const QString &filter = QStringLiteral("all"),
+                                    const QString &folder = QString());
+    Q_INVOKABLE void refreshCurrentLibrary();
+    Q_INVOKABLE void deleteMediaItem(const QString &path);
+    Q_INVOKABLE void scanFolder(const QString &folderPath);
+    Q_INVOKABLE void browseFolder(const QString &folderPath);
+    Q_INVOKABLE void addFolderBookmark(const QString &name, const QString &path);
+    Q_INVOKABLE void removeFolderBookmark(const QString &path, bool deleteItems = true);
+    Q_INVOKABLE void refreshFolders();
+
+    Q_INVOKABLE void saveProgress(const QString &path, const QString &title, double position, double duration);
+    Q_INVOKABLE void refreshHistory();
+    Q_INVOKABLE void removeHistory(const QString &path);
+    Q_INVOKABLE void clearHistory();
+
+    Q_INVOKABLE void toggleFavorite(const QString &path);
+    Q_INVOKABLE void refreshFavorites();
+
+    Q_INVOKABLE void generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs = QString());
+    Q_INVOKABLE void deleteTicket(int id);
+    Q_INVOKABLE void refreshTickets();
+
+    Q_INVOKABLE void addRemoteSource(const QString &name, const QString &protocol, const QString &url, const QString &username = QString(), const QString &secret = QString());
+    Q_INVOKABLE void testRemoteSource(int id);
+    Q_INVOKABLE void browseRemoteSource(int id, const QString &subpath = QString());
+    Q_INVOKABLE void closeRemoteBrowser();
+    Q_INVOKABLE void deleteRemoteSource(int id);
+    Q_INVOKABLE void refreshSources();
+
+    Q_INVOKABLE void importIptv(const QString &sourceOrContent);
+    Q_INVOKABLE void refreshIptv(const QString &group = QString(), const QString &query = QString());
+    Q_INVOKABLE void toggleIptvFavorite(int id);
+    Q_INVOKABLE void clearIptv();
+
+    Q_INVOKABLE void refreshSettings();
+    Q_INVOKABLE void setSetting(const QString &key, const QString &value);
+    Q_INVOKABLE QString getSetting(const QString &key, const QString &fallback = QString()) const;
+
+signals:
+    void connectionChanged();
+    void libraryChanged();
+    void historyChanged();
+    void favoritesChanged();
+    void foldersChanged();
+    void ticketsChanged();
+    void sourcesChanged();
+    void remoteBrowseChanged();
+    void iptvChanged();
+    void browseChanged();
+    void settingsChanged();
+    void scanningChanged();
+    void statusChanged();
+    void toastMessage(const QString &msg, bool isError);
+
+private:
+    using Callback = std::function<void(bool ok, const QVariantMap &result)>;
+    void callRpcAsync(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
+    void setConnectedState(bool connected);
+
+    QString m_socketPath;
+    QString m_defaultVideosDir;
+    bool m_connected = false;
+    bool m_scanning = false;
+    QString m_statusMessage = QStringLiteral("独立模式（luma-hub 未连接）");
+
+    // Remember active library filters so background progress saves NEVER clobber user search/filters!
+    QString m_lastLibQuery;
+    QString m_lastLibFilter = QStringLiteral("all");
+    QString m_lastLibFolder;
+    QString m_lastIptvGroup;
+    QString m_lastIptvQuery;
+
+    QVariantList m_libraryItems;
+    QVariantList m_historyItems;
+    QVariantList m_favoriteItems;
+    QVariantList m_folderBookmarks;
+    QVariantList m_tickets;
+    QVariantList m_sources;
+    QVariantList m_remoteBrowseEntries;
+    QString m_remoteBrowseTitle;
+    QString m_remoteBrowseSubpath;
+    int m_remoteBrowseSourceId = 0;
+    QString m_remoteBrowseError;
+    QVariantList m_iptvChannels;
+    QStringList m_iptvGroups{QStringLiteral("全部")};
+    int m_iptvTotal = 0;
+    QString m_browsePath;
+    QString m_browseParent;
+    QVariantList m_browseEntries;
+    QVariantMap m_settings;
+    std::atomic<int> m_nextId{1};
+};
+
+} // namespace luma

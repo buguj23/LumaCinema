@@ -1,0 +1,40 @@
+#pragma once
+
+#include <QDBusAbstractAdaptor>
+#include <QDBusObjectPath>
+#include <QObject>
+#include <QPointer>
+#include <QQuickWindow>
+#include <QVariantMap>
+
+namespace luma {
+
+class MpvPlayerController;
+
+class MprisService : public QObject {
+    Q_OBJECT
+
+public:
+    explicit MprisService(MpvPlayerController *player, QObject *parent = nullptr);
+    ~MprisService() override;
+
+    void setWindow(QQuickWindow *window);
+    void raiseWindow();
+    void quitApplication();
+
+private slots:
+    void onPlaybackChanged();
+    void onMediaChanged();
+    void onAudioChanged();
+
+private:
+    void updateScreenSaverInhibit(bool playing);
+    void emitPropertiesChanged(const QString &iface, const QVariantMap &changed);
+
+    MpvPlayerController *m_player = nullptr;
+    QPointer<QQuickWindow> m_window;
+    uint32_t m_inhibitCookie = 0;
+    bool m_registered = false;
+};
+
+} // namespace luma

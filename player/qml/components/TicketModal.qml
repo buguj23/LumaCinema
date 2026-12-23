@@ -1,0 +1,116 @@
+import QtQuick
+
+// Interactive Cinema Ticket creation modal (rate 1-5 stars + write short review + extracts real video barcode)
+Item {
+    id: modal
+    anchors.fill: parent
+    z: 88
+    visible: open
+
+    property bool open: false
+    property string mediaPath: ""
+    property string mediaTitle: ""
+    property string mediaSpecs: ""
+    property int rating: 5
+
+    function openFor(path, title, specs) {
+        mediaPath = path || ""
+        mediaTitle = title || ""
+        mediaSpecs = specs || ""
+        titleInput.text = mediaTitle
+        noteInput.text = ""
+        rating = 5
+        open = true
+        noteInput.forceActiveFocus()
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        color: "#aa050608"
+        MouseArea { anchors.fill: parent; onClicked: modal.open = false }
+    }
+
+    Rectangle {
+        anchors.centerIn: parent
+        width: 440
+        height: col.implicitHeight + 44
+        radius: 16
+        color: Theme.bgRaised
+        border.width: 1; border.color: Theme.borderStrong
+
+        Column {
+            id: col
+            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+            anchors.margins: 22
+            spacing: 14
+
+            Row {
+                width: parent.width
+                Text { text: "生成观影纪念票根"; color: Theme.ink1; font.pixelSize: 16; font.weight: Font.DemiBold; width: parent.width - 30 }
+                IconButton { iconName: "close"; compact: true; onClicked: modal.open = false }
+            }
+
+            Column {
+                width: parent.width; spacing: 4
+                Text { text: "影片标题"; color: Theme.ink2; font.pixelSize: 12 }
+                Rectangle {
+                    width: parent.width; height: 34; radius: 8; color: Theme.fieldBg; border.width: 1; border.color: Theme.borderSubtle
+                    TextInput { id: titleInput; anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 13; clip: true }
+                }
+            }
+
+            Row {
+                spacing: 8
+                Text { text: "评分"; color: Theme.ink2; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                Row {
+                    spacing: 4
+                    Repeater {
+                        model: 5
+                        Text {
+                            required property int index
+                            text: "★"
+                            font.pixelSize: 20
+                            color: (index + 1) <= modal.rating ? Theme.badgeHdr : Theme.ink4
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: modal.rating = index + 1 }
+                        }
+                    }
+                }
+            }
+
+            Column {
+                width: parent.width; spacing: 4
+                Text { text: "观影短评"; color: Theme.ink2; font.pixelSize: 12 }
+                Rectangle {
+                    width: parent.width; height: 68; radius: 8; color: Theme.fieldBg; border.width: 1; border.color: Theme.borderSubtle
+                    TextEdit {
+                        id: noteInput
+                        anchors.fill: parent; anchors.margins: 8
+                        color: Theme.ink1; font.pixelSize: 13; wrapMode: TextEdit.Wrap; clip: true
+                    }
+                }
+            }
+
+            Text {
+                text: modal.mediaPath.length > 0 ? "将自动从本地影片抽帧提取真实 12 段 Movie Barcode 色彩条形码。" : "纯手动纪念票根（未绑定视频文件）。"
+                color: Theme.ink3; font.pixelSize: 11; wrapMode: Text.Wrap; width: parent.width
+            }
+
+            Row {
+                anchors.right: parent.right; spacing: 8
+                IconButton { label: "取消"; compact: true; onClicked: modal.open = false }
+                IconButton {
+                    iconName: "ticket"
+                    label: "保存票根"
+                    compact: true
+                    accentFilled: true
+                    onClicked: {
+                        var t = titleInput.text.trim() || "未命名影片"
+                        var n = noteInput.text.trim() || "LumaCinema 观影留念"
+                        hub.generateTicket(modal.mediaPath, t, modal.rating, n, modal.mediaSpecs)
+                        modal.open = false
+                    }
+                }
+            }
+        }
+    }
+}
