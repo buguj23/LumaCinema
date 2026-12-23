@@ -1,17 +1,18 @@
 import QtQuick
 import "../components"
 
-// Virtualized GridView Favorites Wall (100x faster than Flow+Repeater!)
+// Virtualized GridView Favorites Wall with proper 180x294 spacing around 164x278 PosterCard (zero overlap!)
 Item {
     id: favView
     signal playMedia(string path, double resumeSec, bool directHdr)
+    signal confirmDeleteMedia(string path, string title)
     property var selectedDetail: null
 
     Column {
         anchors.fill: parent
         anchors.topMargin: 64
         anchors.leftMargin: 24
-        anchors.rightMargin: 24
+        anchors.rightMargin: 14
         anchors.bottomMargin: 16
         spacing: 16
 
@@ -25,7 +26,7 @@ Item {
 
         Rectangle {
             visible: hub.favoriteItems.length === 0
-            width: parent.width; height: 150; radius: Theme.radiusCard
+            width: parent.width - 10; height: 150; radius: Theme.radiusCard
             color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
             Text {
                 anchors.centerIn: parent
@@ -40,13 +41,14 @@ Item {
             height: Math.max(200, parent.height - 40)
             clip: true
             model: hub.favoriteItems
-            cellWidth: 166
-            cellHeight: 274
+            cellWidth: 180
+            cellHeight: 294
             cacheBuffer: 400
+            boundsBehavior: Flickable.StopAtBounds
 
             delegate: Item {
                 required property var modelData
-                width: 166; height: 274
+                width: 180; height: 294
                 PosterCard {
                     itemData: modelData
                     onClicked: function(item) { favView.selectedDetail = item }
@@ -62,5 +64,6 @@ Item {
         itemData: favView.selectedDetail
         onClosed: favView.selectedDetail = null
         onPlayItem: function(item, directHdr) { favView.playMedia(item.path, item.resumeSec || 0, directHdr) }
+        onConfirmDeleteItem: function(item) { favView.confirmDeleteMedia(item.path, item.title || "未命名影片") }
     }
 }

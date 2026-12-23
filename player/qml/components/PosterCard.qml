@@ -1,5 +1,6 @@
 import QtQuick
 
+// 1:1 MyPlayerGO Poster Card with TRUE rounded-corner artwork mask & proper z-order!
 Item {
     id: card
     width: 164
@@ -10,91 +11,106 @@ Item {
     signal playClicked(var item)
     signal favoriteToggled(var item)
 
-    function hashHue(str) {
+    readonly property bool hovered: cardMa.containsMouse || heartMa.containsMouse || playMa.containsMouse
+    readonly property string posterUrl: (itemData && itemData.posterPath && itemData.posterPath.length > 0)
+                                        ? ("file://" + itemData.posterPath) : ""
+
+    function hueGradient(seed) {
+        var palettes = [
+            ["#1a2333", "#2b3b54"],
+            ["#241d31", "#3b2c52"],
+            ["#192826", "#254440"],
+            ["#2f211a", "#523526"],
+            ["#26242c", "#3e3b47"],
+            ["#1c2530", "#2f4156"]
+        ]
         var h = 0
-        for (var i = 0; i < str.length; ++i) h = (h * 31 + str.charCodeAt(i)) % 360
-        return h / 360.0
+        var s = seed || "Luma"
+        for (var i = 0; i < s.length; ++i) h = ((h << 5) - h + s.charCodeAt(i)) | 0
+        return palettes[Math.abs(h) % palettes.length]
     }
 
-    readonly property real hue: hashHue(itemData.title || "Luma")
-    readonly property string posterUrl: (itemData.posterPath && itemData.posterPath.length > 0) ? ("file://" + itemData.posterPath) : ""
-
-    // P0 FIX (#1): Card background MouseArea sits at z: 0 BEFORE top buttons (z: 10),
-    // so Favorite Heart and Hover Play buttons are 100% clickable!
-    MouseArea {
-        id: ma
-        anchors.fill: parent
-        z: 0
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
-        onClicked: card.clicked(card.itemData)
-        onDoubleClicked: card.playClicked(card.itemData)
-    }
+    readonly property var grad: hueGradient(itemData.title)
 
     Column {
         anchors.fill: parent
-        z: 1
-        spacing: 7
+        spacing: 8
 
         Item {
+            id: posterWrap
             width: parent.width
-            height: 226
-            scale: (ma.containsMouse || heartMa.containsMouse || playMa.containsMouse) ? 1.03 : 1.0
-            Behavior on scale { NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutCubic } }
+            height: 230
+
+            // Base card MouseArea sits at z: 0 BELOW heart & play buttons (z: 10)!
+            MouseArea {
+                id: cardMa
+                z: 0
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: card.clicked(card.itemData)
+            }
 
             Rectangle {
+                id: posterBox
+                z: 1
                 anchors.fill: parent
                 radius: 11
-                clip: true
-                border.width: 1
-                border.color: (ma.containsMouse || heartMa.containsMouse || playMa.containsMouse) ? Theme.accent : Theme.borderSubtle
+                border.width: card.hovered ? 1.5 : 1
+                border.color: card.hovered ? Theme.accent : Theme.borderSubtle
+                scale: card.hovered ? 1.022 : 1.0
+                Behavior on scale { NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutCubic } }
 
                 gradient: Gradient {
-                    GradientStop { position: 0.0; color: Qt.hsla(card.hue, 0.34, 0.24, 1.0) }
-                    GradientStop { position: 0.55; color: Qt.hsla((card.hue + 0.08) % 1.0, 0.28, 0.14, 1.0) }
-                    GradientStop { position: 1.0; color: "#0e1015" }
+                    GradientStop { position: 0.0; color: card.grad[0] }
+                    GradientStop { position: 1.0; color: card.grad[1] }
                 }
 
-                // Real local poster.jpg or ffmpeg-extracted video frame thumbnail
-                Image {
+                // TRUE rounded-corner masked artwork (zero sharp corners poking out!)
+                RoundedImage {
                     id: posterImg
                     anchors.fill: parent
+                    anchors.margins: 1
+                    radius: 10
                     source: card.posterUrl
-                    fillMode: Image.PreserveAspectCrop
-                    asynchronous: true
-                    cache: true
-                    smooth: true
-                    sourceSize.width: 328
-                    visible: status === Image.Ready
+                    maxDecodeWidth: 360
                 }
 
-                // Subtle bottom readability gradient over real poster art
+                // Subtle bottom readability scrim when artwork is present
                 Rectangle {
-                    visible: posterImg.visible
+                    visible: posterImg.ready
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                    height: 64
+                    anchors.margins: 1
+                    height: 58; radius: 10
                     gradient: Gradient {
                         GradientStop { position: 0.0; color: "#00000000" }
-                        GradientStop { position: 1.0; color: "#a8080a0e" }
+                        GradientStop { position: 1.0; color: "#cc090b0f" }
                     }
                 }
 
-                // Fallback typography ONLY when no poster/thumbnail exists
+                // Fallback monogram + title ONLY when no artwork exists
                 Text {
-                    visible: !posterImg.visible
+                    visible: !posterImg.ready
                     anchors.centerIn: parent
-                    width: parent.width - 22
-                    text: card.itemData.title || "Untitled"
-                    color: "#f2f4f8"
-                    font.pixelSize: 15
-                    font.weight: Font.DemiBold
-                    horizontalAlignment: Text.AlignHCenter
-                    wrapMode: Text.Wrap
-                    maximumLineCount: 3
-                    elide: Text.ElideRight
+                    anchors.verticalCenterOffset: -10
+                    text: (card.itemData.title || "L").substring(0, 1).toUpperCase()
+                    color: "#22ffffff"
+                    font.family: Theme.fontSans
+                    font.pixelSize: 64
+                    font.weight: Font.Bold
                 }
 
-                // Top-Left spec badges
+                Text {
+                    visible: !posterImg.ready
+                    anchors.left: parent.left; anchors.right: parent.right
+                    anchors.bottom: parent.bottom; anchors.margins: 10
+                    text: card.itemData.title || "Untitled"
+                    color: "#f0f2f6"
+                    font.pixelSize: 12; font.weight: Font.DemiBold
+                    maximumLineCount: 2; wrapMode: Text.Wrap; elide: Text.ElideRight
+                }
+
+                // Top-left crisp spec badges
                 Row {
                     anchors.top: parent.top; anchors.left: parent.left; anchors.margins: 8
                     spacing: 4
@@ -102,70 +118,73 @@ Item {
                         model: (card.itemData.badges || []).slice(0, 2)
                         Rectangle {
                             required property string modelData
-                            height: 18; width: bTxt.implicitWidth + 10; radius: 5
-                            color: "#c4101217"; border.width: 1; border.color: "#28ffffff"
-                            Text { id: bTxt; anchors.centerIn: parent; text: modelData; color: "#ffffff"; font.pixelSize: 10; font.weight: Font.Bold; font.family: Theme.fontMono }
+                            height: 17; width: bTxt.implicitWidth + 9; radius: 4
+                            color: "#cc101218"
+                            border.width: 1; border.color: "#2effffff"
+                            Text {
+                                id: bTxt
+                                anchors.centerIn: parent
+                                text: modelData
+                                color: "#f3f5f8"
+                                font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold
+                            }
                         }
                     }
                 }
 
-                // Top-Right Clickable Favorite Heart (z: 10 above card MouseArea!)
-                Rectangle {
-                    z: 10
-                    visible: ma.containsMouse || heartMa.containsMouse || playMa.containsMouse || !!card.itemData.isFavorite
-                    anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 8
-                    width: 28; height: 28; radius: 14
-                    color: heartMa.containsMouse ? "#e6101217" : "#bc101217"
-                    border.width: 1; border.color: "#32ffffff"
-
-                    VectorIcon {
-                        anchors.centerIn: parent
-                        name: "heart"
-                        size: 13
-                        filled: !!card.itemData.isFavorite
-                        color: card.itemData.isFavorite ? "#ef4444" : "#f3f5f8"
-                    }
-
-                    MouseArea {
-                        id: heartMa
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: function(mouse) {
-                            mouse.accepted = true
-                            card.favoriteToggled(card.itemData)
-                        }
-                    }
-                }
-
-                // Bottom-Right Clickable Instant Play Pill (z: 10 above card MouseArea!)
-                Rectangle {
-                    z: 10
-                    visible: ma.containsMouse || heartMa.containsMouse || playMa.containsMouse
-                    anchors.bottom: parent.bottom; anchors.right: parent.right; anchors.margins: 9
-                    width: 34; height: 34; radius: 17
-                    color: playMa.containsMouse ? "#ffffff" : "#ebffffff"
-
-                    VectorIcon { anchors.centerIn: parent; name: "play"; size: 12; color: "#111214" }
-
-                    MouseArea {
-                        id: playMa
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: function(mouse) {
-                            mouse.accepted = true
-                            card.playClicked(card.itemData)
-                        }
-                    }
-                }
-
-                // Resume progress bar
+                // Progress bar
                 Rectangle {
                     visible: (card.itemData.progress || 0) > 0.01
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                    height: 3; color: "#55000000"
-                    Rectangle { height: parent.height; width: parent.width * Math.min(1.0, card.itemData.progress || 0); color: "#ffffff" }
+                    anchors.leftMargin: 6; anchors.rightMargin: 6; anchors.bottomMargin: 5
+                    height: 3; radius: 1.5; color: "#44000000"
+                    Rectangle {
+                        height: parent.height; radius: 1.5
+                        width: parent.width * Math.min(1.0, card.itemData.progress || 0)
+                        color: "#ffffff"
+                    }
+                }
+            }
+
+            // Heart favorite button at z: 10
+            Rectangle {
+                z: 10
+                anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 8
+                width: 28; height: 28; radius: 14
+                visible: card.hovered || !!card.itemData.isFavorite
+                color: !!card.itemData.isFavorite ? "#e0e11d48" : "#c8101218"
+                border.width: 1; border.color: "#40ffffff"
+
+                VectorIcon {
+                    anchors.centerIn: parent
+                    name: "heart"
+                    size: 13
+                    filled: !!card.itemData.isFavorite
+                    color: "#ffffff"
+                }
+                MouseArea {
+                    id: heartMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: card.favoriteToggled(card.itemData)
+                }
+            }
+
+            // Quick play button at z: 10
+            Rectangle {
+                z: 10
+                anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 10
+                width: 34; height: 34; radius: 17
+                visible: card.hovered
+                color: "#f2ffffff"
+                VectorIcon { anchors.centerIn: parent; name: "play"; size: 13; color: "#0c0d10" }
+                MouseArea {
+                    id: playMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: card.playClicked(card.itemData)
                 }
             }
         }
@@ -175,20 +194,28 @@ Item {
             spacing: 2
             Text {
                 width: parent.width
-                text: card.itemData.title || "Unknown"
-                color: Theme.ink1; font.pixelSize: 13; font.weight: Font.Medium; elide: Text.ElideRight
+                text: card.itemData.title || "Untitled"
+                color: Theme.ink1
+                font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.Medium
+                elide: Text.ElideRight
             }
-            Text {
-                width: parent.width
-                text: {
-                    var parts = []
-                    if (card.itemData.year) parts.push("" + card.itemData.year)
-                    if (card.itemData.seasonEpisode) parts.push(card.itemData.seasonEpisode)
-                    var sz = Theme.formatBytes(card.itemData.sizeBytes)
-                    if (sz.length > 0) parts.push(sz)
-                    return parts.join("  ") || (card.itemData.container || "MEDIA").toUpperCase()
+            Row {
+                spacing: 6
+                Text {
+                    visible: !!(card.itemData.year && card.itemData.year > 0)
+                    text: card.itemData.year ? String(card.itemData.year) : ""
+                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
                 }
-                color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11; elide: Text.ElideRight
+                Text {
+                    visible: !!(card.itemData.seasonEpisode && card.itemData.seasonEpisode.length > 0)
+                    text: card.itemData.seasonEpisode || ""
+                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                }
+                Text {
+                    visible: (card.itemData.sizeBytes || 0) > 0
+                    text: Theme.formatSize(card.itemData.sizeBytes)
+                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                }
             }
         }
     }

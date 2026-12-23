@@ -1,6 +1,5 @@
 import QtQuick
 
-// Interactive Cinema Ticket creation modal (rate 1-5 stars + write short review + extracts real video barcode)
 Item {
     id: modal
     anchors.fill: parent
@@ -32,11 +31,14 @@ Item {
 
     Rectangle {
         anchors.centerIn: parent
-        width: 440
+        width: Math.min(440, parent.width - 48)
         height: col.implicitHeight + 44
         radius: 16
         color: Theme.bgRaised
         border.width: 1; border.color: Theme.borderStrong
+
+        // Absorb clicks on modal card so clicking beside stars or text inputs NEVER closes and wipes user notes!
+        MouseArea { anchors.fill: parent }
 
         Column {
             id: col
@@ -91,7 +93,7 @@ Item {
             }
 
             Text {
-                text: modal.mediaPath.length > 0 ? "将自动从本地影片抽帧提取真实 12 段 Movie Barcode 色彩条形码。" : "纯手动纪念票根（未绑定视频文件）。"
+                text: modal.mediaPath.length > 0 ? "将按全片总时长均匀抽取 12 个时间点生成真实 Movie Barcode 色彩条形码。" : "纯手动纪念票根（未绑定视频文件）。"
                 color: Theme.ink3; font.pixelSize: 11; wrapMode: Text.Wrap; width: parent.width
             }
 

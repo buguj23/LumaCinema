@@ -15,10 +15,15 @@ GlassIsland {
     signal loadExternalSubtitleRequested()
 
     Flickable {
+        id: trackFlick
         anchors.fill: parent
-        anchors.margins: 18
+        anchors.leftMargin: 18
+        anchors.rightMargin: 22
+        anchors.topMargin: 18
+        anchors.bottomMargin: 18
         contentWidth: width
         contentHeight: trackCol.implicitHeight
+        boundsBehavior: Flickable.StopAtBounds
         clip: true
 
         Column {
@@ -126,10 +131,10 @@ GlassIsland {
                     Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "字幕字号"; color: "#cfd5e0"; font.pixelSize: 12 }
                     Row {
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                        IconButton { label: "A-"; compact: true; onDarkSurface: true; onClicked: player.setSubScale(player.subScale - 0.1) }
+                        IconButton { label: "A-"; compact: true; onDarkSurface: true; onClicked: { player.setSubScale(player.subScale - 0.1); hub.setSetting("subScale", player.subScale.toFixed(2)) } }
                         Text { text: Math.round(player.subScale * 100) + "%"; color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 12; width: 44; horizontalAlignment: Text.AlignHCenter; anchors.verticalCenter: parent.verticalCenter }
-                        IconButton { label: "A+"; compact: true; onDarkSurface: true; onClicked: player.setSubScale(player.subScale + 0.1) }
-                        IconButton { label: "默认"; compact: true; onDarkSurface: true; onClicked: player.setSubScale(1.0) }
+                        IconButton { label: "A+"; compact: true; onDarkSurface: true; onClicked: { player.setSubScale(player.subScale + 0.1); hub.setSetting("subScale", player.subScale.toFixed(2)) } }
+                        IconButton { label: "默认"; compact: true; onDarkSurface: true; onClicked: { player.setSubScale(1.0); hub.setSetting("subScale", "1.00") } }
                     }
                 }
 
@@ -138,10 +143,10 @@ GlassIsland {
                     Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "垂直位置"; color: "#cfd5e0"; font.pixelSize: 12 }
                     Row {
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                        IconButton { label: "上移"; compact: true; onDarkSurface: true; onClicked: player.setSubPos(player.subPos - 4) }
+                        IconButton { label: "上移"; compact: true; onDarkSurface: true; onClicked: { player.setSubPos(player.subPos - 4); hub.setSetting("subPos", String(player.subPos)) } }
                         Text { text: player.subPos + "%"; color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 12; width: 44; horizontalAlignment: Text.AlignHCenter; anchors.verticalCenter: parent.verticalCenter }
-                        IconButton { label: "下移"; compact: true; onDarkSurface: true; onClicked: player.setSubPos(player.subPos + 4) }
-                        IconButton { label: "默认"; compact: true; onDarkSurface: true; onClicked: player.setSubPos(96) }
+                        IconButton { label: "下移"; compact: true; onDarkSurface: true; onClicked: { player.setSubPos(player.subPos + 4); hub.setSetting("subPos", String(player.subPos)) } }
+                        IconButton { label: "默认"; compact: true; onDarkSurface: true; onClicked: { player.setSubPos(96); hub.setSetting("subPos", "96") } }
                     }
                 }
             }
@@ -240,6 +245,20 @@ GlassIsland {
                     }
                 }
             }
+        }
+    }
+
+    Rectangle {
+        visible: trackFlick.contentHeight > trackFlick.height + 2
+        anchors.right: parent.right; anchors.rightMargin: 6
+        anchors.top: parent.top; anchors.topMargin: 18
+        anchors.bottom: parent.bottom; anchors.bottomMargin: 18
+        width: 4; radius: 2; color: "#20ffffff"
+        Rectangle {
+            width: parent.width; radius: 2; color: "#88ffffff"
+            height: Math.max(28, parent.height * (trackFlick.height / Math.max(1, trackFlick.contentHeight)))
+            y: Math.max(0, Math.min(parent.height - height,
+                (trackFlick.contentY / Math.max(1, trackFlick.contentHeight - trackFlick.height)) * (parent.height - height)))
         }
     }
 }

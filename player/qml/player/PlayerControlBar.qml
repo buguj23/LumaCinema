@@ -28,6 +28,13 @@ Item {
     signal generateTicket()
 
     Timer {
+        id: scrubHoldTimer
+        interval: 180
+        repeat: false
+        onTriggered: bar.scrubbing = false
+    }
+
+    Timer {
         id: seekThrottle
         interval: 60
         repeat: false
@@ -172,6 +179,7 @@ Item {
                     cursorShape: Qt.PointingHandCursor
                     onPressed: function(mouse) {
                         if (player.duration <= 0) return
+                        scrubHoldTimer.stop()
                         var r = Math.min(1.0, Math.max(0.0, mouse.x / Math.max(1, width)))
                         bar.scrubbing = true
                         bar.scrubRatio = r
@@ -189,11 +197,15 @@ Item {
                     onReleased: function(mouse) {
                         if (bar.scrubbing && player.duration > 0) {
                             var r = Math.min(1.0, Math.max(0.0, mouse.x / Math.max(1, width)))
+                            bar.scrubRatio = r
                             seekThrottle.stop()
                             bar.pendingSeekSec = -1
                             player.seekAbsolute(r * player.duration)
+                            // Hold visual scrubber briefly so thumb never bounces back before async mpv seek ack!
+                            scrubHoldTimer.restart()
+                        } else {
+                            bar.scrubbing = false
                         }
-                        bar.scrubbing = false
                     }
                 }
             }
@@ -327,12 +339,12 @@ Item {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
                                 onPressed: function(mouse) {
-                                    player.setMuted(false)
+                                    if (player.muted) player.setMuted(false)
                                     player.setVolume((mouse.x / Math.max(1, width)) * 150.0)
                                 }
                                 onPositionChanged: function(mouse) {
                                     if (pressed) {
-                                        player.setMuted(false)
+                                        if (player.muted) player.setMuted(false)
                                         player.setVolume((mouse.x / Math.max(1, width)) * 150.0)
                                     }
                                 }
@@ -367,8 +379,8 @@ Item {
                         var parts = [player.mediaInfo.width + "×" + player.mediaInfo.height, player.hwdecActive || "software"]
                         if (player.chapters.length > 0 && player.chapterIndex >= 0) {
                             parts.unshift("第 " + (player.chapterIndex + 1) + "/" + player.chapters.length + " 章")
-                        } else if ((player.mediaInfo.videoBitrateKbps || 0) > 0) {
-                            parts.push((player.mediaInfo.videoBitrateKbps / 1000.0).toFixed(1) + " Mbps")
+                        } else if (player.videoBitrateKbps > 0) {
+                            parts.push((player.videoBitrateKbps / 1000.0).toFixed(1) + " Mbps")
                         }
                         return parts.join(" · ")
                     }
@@ -388,11 +400,18 @@ Item {
 
                 Rectangle {
                     width: 38; height: 38; radius: 19
-                    color: (player.hasActiveEnhancement || player.hdrAnalysisMode > 0 || bar.activeDrawer === "hdr") ? "#3c3b82f6" : Theme.theaterPill
+                    color: (player.hasActiveEnhancement || player.hdrAnalysisMode > 0 || bar.activeDrawer === "hdr")
+                           ? "#3c3b82f6" : (enhMa.containsMouse ? "#28ffffff" : Theme.theaterPill)
                     border.width: 1
                     border.color: (player.hasActiveEnhancement || player.hdrAnalysisMode > 0 || bar.activeDrawer === "hdr") ? "#60a5fa" : Theme.theaterPillBorder
                     VectorIcon { anchors.centerIn: parent; name: "sparkles"; size: 15; color: "#ffffff" }
-                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: bar.toggleHdrDrawer() }
+                    Rectangle {
+                        visible: enhMa.containsMouse; z: 99
+                        anchors.bottom: parent.top; anchors.bottomMargin: 8; anchors.horizontalCenter: parent.horizontalCenter
+                        width: enhTip.implicitWidth + 16; height: 24; radius: 6; color: "#f414161c"; border.width: 1; border.color: "#38ffffff"
+                        Text { id: enhTip; anchors.centerIn: parent; text: "画质增强与 HDR (H)"; color: "#f3f5f8"; font.pixelSize: 11 }
+                    }
+                    MouseArea { id: enhMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: bar.toggleHdrDrawer() }
                 }
 
                 Rectangle {
@@ -447,11 +466,17 @@ Item {
 
                 Rectangle {
                     width: 38; height: 38; radius: 19
-                    color: Theme.theaterPill
+                    color: fsMa.containsMouse ? "#28ffffff" : Theme.theaterPill
                     border.width: 1
                     border.color: Theme.theaterPillBorder
                     VectorIcon { anchors.centerIn: parent; name: "fullscreen"; size: 15; color: "#ffffff" }
-                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: bar.toggleFullscreen() }
+                    Rectangle {
+                        visible: fsMa.containsMouse; z: 99
+                        anchors.bottom: parent.top; anchors.bottomMargin: 8; anchors.right: parent.right
+                        width: fsTip.implicitWidth + 16; height: 24; radius: 6; color: "#f414161c"; border.width: 1; border.color: "#38ffffff"
+                        Text { id: fsTip; anchors.centerIn: parent; text: bar.fullscreenMode ? "退出全屏 (F)" : "全屏播放 (F)"; color: "#f3f5f8"; font.pixelSize: 11 }
+                    }
+                    MouseArea { id: fsMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: bar.toggleFullscreen() }
                 }
             }
         }

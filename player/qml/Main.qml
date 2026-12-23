@@ -19,14 +19,20 @@ Window {
 
     property string currentRoute: player.hasMedia ? "player" : "library"
     property string activeFolderFilter: ""
+    property string activeLibFilter: "all"
     property string lastLoadedMediaPath: ""
     property bool isFullscreen: win.visibility === Window.FullScreen
 
-    // Toast notification state
     property string toastText: ""
     property bool toastError: false
 
-    // Reliable check for whether a text field currently holds keyboard focus (P0 FIX #6!)
+    // Pause background video whenever leaving "player" route via ANY path (Back, Sidebar, Ctrl+K, route switch)!
+    onCurrentRouteChanged: {
+        if (currentRoute !== "player" && player.hasMedia && !player.paused && !player.directHdrActive) {
+            player.setPaused(true)
+        }
+    }
+
     readonly property bool isEditingText: {
         var f = win.activeFocusItem
         if (!f) return false
@@ -49,9 +55,9 @@ Window {
         else win.showFullScreen()
     }
 
-    function openAndPlay(path, resumeSec, directHdr, displayTitle) {
+    function openAndPlay(path, resumeSec, directHdr, displayTitle, httpHeaders) {
         currentRoute = "player"
-        player.loadMedia(path, resumeSec || 0, displayTitle || "")
+        player.loadMedia(path, resumeSec || 0, displayTitle || "", httpHeaders || [])
         if (directHdr) directLaunchDelay.restart()
     }
 
@@ -86,11 +92,32 @@ Window {
         var tm = hub.getSetting("toneMapping", "")
         if (tm.length > 0) player.setToneMapping(tm)
 
+        var gm = hub.getSetting("gamutMode", "")
+        if (gm.length > 0) player.setGamutMode(gm)
+
+        var enh = hub.getSetting("enhanceEnabled", "")
+        if (enh === "1" || enh === "0") player.setEnhanceEnabled(enh === "1")
+        var enhStr = parseFloat(hub.getSetting("enhanceStrength", ""))
+        if (!isNaN(enhStr)) player.setEnhanceStrength(enhStr)
+
+        var sdr = hub.getSetting("sdrToHdrEnabled", "")
+        if (sdr === "1" || sdr === "0") player.setSdrToHdrEnabled(sdr === "1")
+        var sdrPeak = parseInt(hub.getSetting("sdrToHdrPeak", ""))
+        if (!isNaN(sdrPeak)) player.setSdrToHdrPeak(sdrPeak)
+
+        var sat = parseInt(hub.getSetting("hdrSaturation", ""))
+        if (!isNaN(sat)) player.setHdrSaturation(sat)
+
         var step = parseInt(hub.getSetting("seekStepSec", "10"))
         if (!isNaN(step) && step >= 2) player.setSeekStepSec(step)
 
         var dim = hub.getSetting("hdrSubtitleDim", "")
         if (dim === "1" || dim === "0") player.setHdrSubtitleDim(dim === "1")
+
+        var sc = parseFloat(hub.getSetting("subScale", ""))
+        if (!isNaN(sc) && sc >= 0.4) player.setSubScale(sc)
+        var spPos = parseInt(hub.getSetting("subPos", ""))
+        if (!isNaN(spPos) && spPos >= 10) player.setSubPos(spPos)
 
         var hw = hub.getSetting("hwdecEnabled", "")
         if (hw === "1" || hw === "0") player.setHwdecEnabled(hw === "1")
@@ -98,7 +125,6 @@ Window {
         var autoNext = hub.getSetting("autoPlayNext", "")
         if (autoNext === "1" || autoNext === "0") player.setAutoPlayNext(autoNext === "1")
 
-        // PipeWire & audio persistence (Audit #25 fix!)
         var adev = hub.getSetting("audioDevice", "")
         if (adev.length > 0) player.selectAudioDevice(adev)
 
@@ -109,10 +135,10 @@ Window {
         if (pt === "1" || pt === "0") pipewire.passthroughEnabled = (pt === "1")
 
         var nm = hub.getSetting("nightMode", "")
-        if (nm === "1" || nm === "0") {
-            pipewire.nightModeEnabled = (nm === "1")
-            pipewire.dialogueBoostDb = (nm === "1") ? 4.0 : 0.0
-        }
+        if (nm === "1" || nm === "0") pipewire.nightModeEnabled = (nm === "1")
+
+        var db = parseFloat(hub.getSetting("dialogueBoostDb", ""))
+        if (!isNaN(db)) pipewire.dialogueBoostDb = db
     }
 
     Timer {
@@ -136,7 +162,11 @@ Window {
     Connections {
         target: player
         function onMediaStateChanged() {
-            if (player.hasMedia && player.currentPath !== win.lastLoadedMediaPath) {
+            if (!player.hasMedia) {
+                win.lastLoadedMediaPath = ""
+                return
+            }
+            if (player.currentPath !== win.lastLoadedMediaPath) {
                 win.lastLoadedMediaPath = player.currentPath
                 win.currentRoute = "player"
             }
@@ -156,17 +186,12 @@ Window {
         }
     }
 
-    // =========================================================================
-    // P0 FIX (#6): Window-level Shortcuts — NEVER lost after clicking any input!
-    // =========================================================================
+    // Window-level Shortcuts (never lost after focusing any text input!)
     Shortcut {
         sequence: "Ctrl+K"
         enabled: !confirmDlg.open && !ticketModal.open
         onActivated: {
-            if (win.currentRoute === "player") {
-                player.setPaused(true)
-                win.currentRoute = "library"
-            }
+            if (win.currentRoute === "player") win.currentRoute = "library"
             topBarShell.focusSearchInput()
         }
     }
@@ -206,10 +231,9 @@ Window {
         id: fileDialog
         title: "选择视频、音频或蓝光 ISO 文件"
         nameFilters: ["Media Files (*.mkv *.mp4 *.m4v *.mov *.ts *.m2ts *.webm *.avi *.iso *.flac *.wav *.mp3)", "All Files (*)"]
-        onAccepted: win.openAndPlay(selectedFile.toString(), 0, false, "")
+        onAccepted: win.openAndPlay(selectedFile.toString(), 0, false, "", [])
     }
 
-    // P0 FIX (#9): Drag-and-drop distinguishes subtitle files from video files!
     DropArea {
         anchors.fill: parent
         onDropped: function(drop) {
@@ -219,7 +243,7 @@ Window {
                 player.addExternalSubtitle(first)
                 win.showToast("已加载外挂字幕", false)
             } else {
-                win.openAndPlay(first, 0, false, "")
+                win.openAndPlay(first, 0, false, "", [])
             }
         }
     }
@@ -228,7 +252,7 @@ Window {
         id: rootScope
         anchors.fill: parent
 
-        // LAYER 0 (ALWAYS MOUNTED): PlayerView keeps OpenGL libmpv render context alive
+        // LAYER 0: PlayerView (MpvVideoItem inside is lazily mounted only once player.engineActive is true!)
         PlayerView {
             id: playerView
             anchors.fill: parent
@@ -236,17 +260,13 @@ Window {
             fullscreen: win.isFullscreen
             targetWindow: win
             enabled: win.currentRoute === "player"
-            onBackToLibrary: {
-                // Pause active video when returning to library so 4K decoding doesn't burn GPU hidden!
-                if (!player.paused && !player.directHdrActive) player.setPaused(true)
-                win.currentRoute = "library"
-            }
+            onBackToLibrary: win.currentRoute = "library"
             onToggleFullscreen: win.toggleFullscreenMode()
             onOpenFileRequested: fileDialog.open()
             onOpenTicketModal: function(path, title, specs) { ticketModal.openFor(path, title, specs) }
         }
 
-        // LAYER 1: 1:1 MyPlayerGO Two-Column Shell (Sidebar + Rounded Canvas Card)
+        // LAYER 1: Two-Column Shell (Sidebar + Rounded Canvas Card)
         Item {
             id: shellView
             anchors.fill: parent
@@ -298,7 +318,8 @@ Window {
                     anchors.fill: parent
                     visible: win.currentRoute === "library"
                     folderFilter: win.activeFolderFilter
-                    onPlayMedia: function(path, resumeSec, directHdr) { win.openAndPlay(path, resumeSec, directHdr, "") }
+                    activeFilter: win.activeLibFilter
+                    onPlayMedia: function(path, resumeSec, directHdr) { win.openAndPlay(path, resumeSec, directHdr, "", []) }
                     onPlayQueue: function(items, startIdx) {
                         var paths = [], titles = []
                         for (var i = 0; i < items.length; ++i) {
@@ -311,22 +332,28 @@ Window {
                             var idx = Math.max(0, Math.min(startIdx, paths.length - 1))
                             player.setQueue(paths, titles, idx)
                             var chosen = items[idx]
-                            win.openAndPlay(chosen.path, chosen.resumeSec || 0, false, chosen.title || "")
+                            win.openAndPlay(chosen.path, chosen.resumeSec || 0, false, chosen.title || "", [])
                         }
                     }
                     onScanRequested: function(folderPath) { hub.scanFolder(folderPath) }
                     onOpenFileRequested: fileDialog.open()
                     onOpenHistoryRequested: win.currentRoute = "history"
                     onOpenFavoritesRequested: win.currentRoute = "favorites"
-                    // P0 FIX (#5): Never overwrite folderFilter binding directly — update source property!
                     onClearFolderFilterRequested: win.activeFolderFilter = ""
-                    onFilterChanged: function(f) { topBarShell.activeFilter = f }
+                    onFilterChanged: function(f) { win.activeLibFilter = f }
+                    onConfirmDeleteMedia: function(path, title) {
+                        confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
+                            hub.deleteMediaItem(path)
+                        })
+                    }
                 }
 
                 ServersView {
                     anchors.fill: parent
                     visible: win.currentRoute === "servers"
-                    onPlayMedia: function(path, resumeSec, directHdr, title) { win.openAndPlay(path, resumeSec, directHdr, title) }
+                    onPlayMedia: function(path, resumeSec, directHdr, title, httpHeaders) {
+                        win.openAndPlay(path, resumeSec, directHdr, title, httpHeaders)
+                    }
                     onConfirmDeleteSource: function(id, name) {
                         confirmDlg.ask("删除媒体服务器", "确定删除服务器「" + name + "」及其保存的认证凭据？", "删除", function() {
                             hub.deleteRemoteSource(id)
@@ -337,7 +364,7 @@ Window {
                 HistoryView {
                     anchors.fill: parent
                     visible: win.currentRoute === "history"
-                    onPlayMedia: function(path, resumeSec, directHdr) { win.openAndPlay(path, resumeSec, directHdr, "") }
+                    onPlayMedia: function(path, resumeSec, directHdr) { win.openAndPlay(path, resumeSec, directHdr, "", []) }
                     onConfirmClearHistory: confirmDlg.ask("清空播放记录", "确定清空所有历史观看进度？此操作不可撤销。", "全部清空", function() {
                         hub.clearHistory()
                     })
@@ -346,7 +373,12 @@ Window {
                 FavoritesView {
                     anchors.fill: parent
                     visible: win.currentRoute === "favorites"
-                    onPlayMedia: function(path, resumeSec, directHdr) { win.openAndPlay(path, resumeSec, directHdr, "") }
+                    onPlayMedia: function(path, resumeSec, directHdr) { win.openAndPlay(path, resumeSec, directHdr, "", []) }
+                    onConfirmDeleteMedia: function(path, title) {
+                        confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
+                            hub.deleteMediaItem(path)
+                        })
+                    }
                 }
 
                 TicketWalletView {
@@ -358,13 +390,14 @@ Window {
                             hub.deleteTicket(id)
                         })
                     }
+                    onPlayMedia: function(path, resumeSec, directHdr, title) { win.openAndPlay(path, resumeSec, directHdr, title, []) }
                 }
 
                 IptvView {
+                    id: iptvViewPage
                     anchors.fill: parent
                     visible: win.currentRoute === "iptv"
-                    // Preserve real IPTV channel name as player title!
-                    onPlayChannel: function(url, name) { win.openAndPlay(url, 0, false, name) }
+                    onPlayChannel: function(url, name) { win.openAndPlay(url, 0, false, name, []) }
                     onConfirmClearIptv: confirmDlg.ask("清空直播频道", "确定清空全部已导入的 IPTV 频道？", "全部清空", function() {
                         hub.clearIptv()
                     })
@@ -382,15 +415,19 @@ Window {
                     anchors.right: parent.right
                     anchors.top: parent.top
                     currentRoute: win.currentRoute
-                    activeFilter: libViewPage.activeFilter
+                    activeFilter: win.activeLibFilter
                     targetWindow: win
                     onSearchSubmitted: function(q) {
-                        libViewPage.searchQuery = q
-                        libViewPage.reloadFiltered()
-                        if (q.length > 0 && win.currentRoute !== "library") win.currentRoute = "library"
+                        if (win.currentRoute === "iptv") {
+                            iptvViewPage.applyExternalSearch(q)
+                        } else {
+                            libViewPage.searchQuery = q
+                            libViewPage.reloadFiltered()
+                            if (q.length > 0 && win.currentRoute !== "library") win.currentRoute = "library"
+                        }
                     }
                     onFilterPicked: function(f) {
-                        libViewPage.activeFilter = f
+                        win.activeLibFilter = f
                         if (win.currentRoute !== "library") win.currentRoute = "library"
                     }
                     onOpenFileRequested: fileDialog.open()
@@ -399,11 +436,9 @@ Window {
         }
     }
 
-    // Global Confirmation Dialog & Interactive Ticket Modal
     ConfirmDialog { id: confirmDlg }
     TicketModal { id: ticketModal }
 
-    // Global Floating Toast Feedback
     Rectangle {
         z: 92
         visible: win.toastText.length > 0
@@ -428,9 +463,7 @@ Window {
         }
     }
 
-    // =========================================================================
-    // P0 FIX (#4): 8-Direction Frameless Window Resize Handles!
-    // =========================================================================
+    // 8-Direction Frameless Window Resize Handles
     Item {
         id: resizeHandles
         anchors.fill: parent
@@ -440,13 +473,11 @@ Window {
         readonly property int edgeSize: 6
         readonly property int cornerSize: 12
 
-        // Edges
         MouseArea { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.topMargin: resizeHandles.cornerSize; anchors.bottomMargin: resizeHandles.cornerSize; width: resizeHandles.edgeSize; cursorShape: Qt.SizeHorCursor; onPressed: win.startSystemResize(Qt.LeftEdge) }
         MouseArea { anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.topMargin: resizeHandles.cornerSize; anchors.bottomMargin: resizeHandles.cornerSize; width: resizeHandles.edgeSize; cursorShape: Qt.SizeHorCursor; onPressed: win.startSystemResize(Qt.RightEdge) }
         MouseArea { anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right; anchors.leftMargin: resizeHandles.cornerSize; anchors.rightMargin: resizeHandles.cornerSize; height: resizeHandles.edgeSize; cursorShape: Qt.SizeVerCursor; onPressed: win.startSystemResize(Qt.TopEdge) }
         MouseArea { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right; anchors.leftMargin: resizeHandles.cornerSize; anchors.rightMargin: resizeHandles.cornerSize; height: resizeHandles.edgeSize; cursorShape: Qt.SizeVerCursor; onPressed: win.startSystemResize(Qt.BottomEdge) }
 
-        // Corners
         MouseArea { anchors.left: parent.left; anchors.top: parent.top; width: resizeHandles.cornerSize; height: resizeHandles.cornerSize; cursorShape: Qt.SizeFDiagCursor; onPressed: win.startSystemResize(Qt.LeftEdge | Qt.TopEdge) }
         MouseArea { anchors.right: parent.right; anchors.top: parent.top; width: resizeHandles.cornerSize; height: resizeHandles.cornerSize; cursorShape: Qt.SizeBDiagCursor; onPressed: win.startSystemResize(Qt.RightEdge | Qt.TopEdge) }
         MouseArea { anchors.left: parent.left; anchors.bottom: parent.bottom; width: resizeHandles.cornerSize; height: resizeHandles.cornerSize; cursorShape: Qt.SizeBDiagCursor; onPressed: win.startSystemResize(Qt.LeftEdge | Qt.BottomEdge) }

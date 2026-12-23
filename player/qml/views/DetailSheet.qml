@@ -7,8 +7,12 @@ Item {
     visible: itemData !== null
 
     property var itemData: null
+    property bool localFav: false
+    onItemDataChanged: localFav = !!(itemData && itemData.isFavorite)
+
     signal closed()
     signal playItem(var item, bool directHdr)
+    signal confirmDeleteItem(var item)
 
     readonly property string artUrl: {
         if (!itemData) return ""
@@ -32,7 +36,6 @@ Item {
         border.width: 1
         border.color: Theme.borderStrong
 
-        // Absorb clicks inside modal so background backdrop doesn't accidentally dismiss
         MouseArea { anchors.fill: parent }
 
         Row {
@@ -41,19 +44,17 @@ Item {
             anchors.margins: 24
             spacing: 18
 
-            // Real poster / thumbnail preview when available
             Rectangle {
                 visible: modal.artUrl.length > 0
                 width: 120; height: 174; radius: 12
                 color: Theme.bgSunken
                 border.width: 1; border.color: Theme.borderSubtle
-                clip: true
-                Image {
+                RoundedImage {
                     anchors.fill: parent
+                    anchors.margins: 1
+                    radius: 11
                     source: modal.artUrl
-                    fillMode: Image.PreserveAspectCrop
-                    asynchronous: true
-                    cache: true
+                    maxDecodeWidth: 320
                 }
             }
 
@@ -122,25 +123,26 @@ Item {
                             if (item && item.path) modal.playItem(item, true)
                         }
                     }
+                    // Toggle favorite in-place WITHOUT closing the modal!
                     IconButton {
                         iconName: "heart"
-                        label: (modal.itemData && modal.itemData.isFavorite) ? "已收藏" : "收藏"
-                        active: !!(modal.itemData && modal.itemData.isFavorite)
+                        label: modal.localFav ? "已收藏" : "收藏"
+                        active: modal.localFav
                         onClicked: {
                             if (modal.itemData && modal.itemData.path) {
+                                modal.localFav = !modal.localFav
                                 hub.toggleFavorite(modal.itemData.path)
-                                modal.closed()
                             }
                         }
                     }
+                    // Destructive remove routes through global ConfirmDialog!
                     IconButton {
                         iconName: "trash"
                         label: "移出片库"
                         onClicked: {
-                            if (modal.itemData && modal.itemData.path) {
-                                hub.deleteMediaItem(modal.itemData.path)
-                                modal.closed()
-                            }
+                            var item = modal.itemData
+                            modal.closed()
+                            if (item && item.path) modal.confirmDeleteItem(item)
                         }
                     }
                 }

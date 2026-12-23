@@ -18,6 +18,7 @@ Item {
     signal openFavoritesRequested()
     signal clearFolderFilterRequested()
     signal filterChanged(string filterId)
+    signal confirmDeleteMedia(string path, string title)
 
     function reloadFiltered() {
         hub.refreshLibrary(searchQuery, activeFilter, folderFilter)
@@ -87,13 +88,12 @@ Item {
                     }
                 }
 
-                Image {
+                RoundedImage {
                     anchors.fill: parent
+                    anchors.margins: 1
+                    radius: 15
                     source: libView.heroArtUrl
-                    fillMode: Image.PreserveAspectCrop
-                    asynchronous: true
-                    smooth: true
-                    visible: status === Image.Ready
+                    maxDecodeWidth: 1200
                 }
 
                 Rectangle {
@@ -125,10 +125,7 @@ Item {
                                 Text { id: fLbl; anchors.centerIn: parent; text: modelData.label; color: sel ? "#111214" : "#d8dce4"; font.pixelSize: 12; font.weight: sel ? Font.DemiBold : Font.Normal }
                                 MouseArea {
                                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        libView.activeFilter = modelData.id
-                                        libView.filterChanged(modelData.id)
-                                    }
+                                    onClicked: libView.filterChanged(modelData.id)
                                 }
                             }
                         }
@@ -262,11 +259,12 @@ Item {
                             GradientStop { position: 1.0; color: "#0e1117" }
                         }
 
-                        Image {
+                        RoundedImage {
                             anchors.fill: parent
+                            anchors.margins: 1
+                            radius: 11
                             source: (modelData.backdropPath || modelData.posterPath) ? ("file://" + (modelData.backdropPath || modelData.posterPath)) : ""
-                            fillMode: Image.PreserveAspectCrop; asynchronous: true; smooth: true; sourceSize.width: 360
-                            visible: status === Image.Ready
+                            maxDecodeWidth: 360
                         }
 
                         Rectangle {
@@ -376,6 +374,9 @@ Item {
         onClosed: libView.selectedDetail = null
         onPlayItem: function(item, directHdr) {
             libView.playMedia(item.path, item.resumeSec || 0, directHdr)
+        }
+        onConfirmDeleteItem: function(item) {
+            libView.confirmDeleteMedia(item.path, item.title || "未命名影片")
         }
     }
 }

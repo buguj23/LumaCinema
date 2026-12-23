@@ -25,7 +25,7 @@ GlassIsland {
                 { k: "渲染后端", v: player.backendMode },
                 { k: "硬件解码", v: (player.hwdecActive || "software") + " · " + (player.mediaInfo.pixelFormat || "-") },
                 { k: "视频规格", v: ((player.mediaInfo.videoCodec || "-").toUpperCase()) + " · " + (player.mediaInfo.width || 0) + "×" + (player.mediaInfo.height || 0) + " @ " + ((player.mediaInfo.fps || 0).toFixed(2)) + "fps" },
-                { k: "视频码率", v: (player.mediaInfo.videoBitrateKbps || 0) > 0 ? ((player.mediaInfo.videoBitrateKbps / 1000.0).toFixed(2) + " Mbps") : "测量中 / VBR" },
+                { k: "视频码率", v: player.videoBitrateKbps > 0 ? ((player.videoBitrateKbps / 1000.0).toFixed(2) + " Mbps") : "测量中 / VBR" },
                 { k: "色彩空间", v: (player.mediaInfo.primaries || "bt.709") + " / " + (player.mediaInfo.gamma || "bt.1886") },
                 { k: "HDR 观感", v: player.toneMode + " · " + player.toneMapping + " · Lift " + player.toneLiftFactor.toFixed(2) + "×" },
                 { k: "HDR 峰值", v: player.mediaInfo.isHdr ? ("HDR · Peak " + ((player.mediaInfo.maxCll || (player.mediaInfo.sigPeak || 1) * 203).toFixed(0)) + " nits") : "SDR" },

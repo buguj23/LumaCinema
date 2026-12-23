@@ -284,21 +284,22 @@ Item {
         anchors.bottom: playerRoot.fullscreen ? parent.bottom : controlBar.top
         clip: true
 
-        MpvVideoItem {
-            id: videoSurface
+        // LAZY MpvVideoItem Loader: avoids allocating libmpv & GL_RGBA16F FBO until first media plays!
+        Loader {
+            id: videoLoader
             anchors.fill: parent
-            controller: player
-            visible: !player.directHdrActive
-            opacity: 1.0
+            active: player.engineActive && !player.directHdrActive
+            sourceComponent: MpvVideoItem {
+                controller: player
+            }
         }
 
         // Only engages offscreen FBO + ShaderEffect when enhancement, A/B split, or HDR scope is active!
-        // Standard playback runs zero-overhead straight through MpvVideoItem!
         ShaderEffectSource {
             id: videoSrc
-            sourceItem: videoSurface
-            live: postEffect.visible
-            hideSource: postEffect.visible
+            sourceItem: videoLoader.item
+            live: postEffect.visible && videoLoader.item !== null
+            hideSource: postEffect.visible && videoLoader.item !== null
             visible: false
             smooth: true
         }
@@ -306,7 +307,7 @@ Item {
         ShaderEffect {
             id: postEffect
             anchors.fill: parent
-            visible: player.hasMedia && !player.directHdrActive && player.postShaderNeeded
+            visible: player.hasMedia && !player.directHdrActive && player.postShaderNeeded && videoLoader.item !== null
             fragmentShader: "qrc:/luma/luma_post.frag.qsb"
 
             property variant source: videoSrc
@@ -575,8 +576,9 @@ Item {
             }
         }
 
-        // Live GPU Island Glass Drawers (sample postEffect when active, otherwise videoSurface!)
-        readonly property Item liveBackdrop: (player.hasMedia && !player.directHdrActive) ? (postEffect.visible ? postEffect : videoSurface) : null
+        // Live GPU Island Glass Drawers (sample postEffect when active, otherwise lazy videoLoader.item!)
+        readonly property Item liveBackdrop: (player.hasMedia && !player.directHdrActive && videoLoader.item !== null)
+                                             ? (postEffect.visible ? postEffect : videoLoader.item) : null
 
         HdrEnhanceDrawer {
             z: 30

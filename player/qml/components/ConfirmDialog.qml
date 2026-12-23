@@ -1,6 +1,5 @@
 import QtQuick
 
-// Reusable confirmation modal for all destructive operations (clear history, clear IPTV, delete folder/ticket)
 Item {
     id: dlg
     anchors.fill: parent
@@ -29,12 +28,15 @@ Item {
 
     Rectangle {
         anchors.centerIn: parent
-        width: 390
+        width: Math.min(390, parent.width - 48)
         height: col.implicitHeight + 44
         radius: 16
         color: Theme.bgRaised
         border.width: 1
         border.color: Theme.borderStrong
+
+        // Absorb clicks on dialog body so clicking blank space NEVER accidentally dismisses!
+        MouseArea { anchors.fill: parent }
 
         Column {
             id: col
@@ -42,7 +44,7 @@ Item {
             anchors.margins: 22
             spacing: 14
 
-            Text { text: dlg.titleText; color: Theme.ink1; font.pixelSize: 16; font.weight: Font.DemiBold }
+            Text { text: dlg.titleText; color: Theme.ink1; font.pixelSize: 16; font.weight: Font.DemiBold; width: parent.width; wrapMode: Text.Wrap }
             Text { text: dlg.messageText; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width; lineHeight: 1.45 }
 
             Row {

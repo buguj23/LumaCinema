@@ -1,120 +1,133 @@
 pragma Singleton
 import QtQuick
 
+// 1:1 MyPlayerGO Graphite Design System (Dual Light & Dark Theme)
+// Uses C++ QFontDatabase-probed font families (appFonts.sans / appFonts.mono)
+// so Linux systems NEVER fall back to NSimSun (新宋体)!
 QtObject {
     id: theme
 
-    property bool darkMode: true
+    property bool darkMode: false
     property string accentName: "graphite"
     property string customAccentHex: "#3b82f6"
     property bool blurDisabled: false
     property bool reducedMotion: false
 
     readonly property var accentSwatches: [
-        { id: "graphite", label: "石墨",   hex: "#1d1f24", darkHex: "#eeeff2" },
-        { id: "slate",    label: "岩灰",   hex: "#526071", darkHex: "#7e8ea3" },
-        { id: "sky",      label: "晴空",   hex: "#0284c7", darkHex: "#38bdf8" },
-        { id: "cobalt",   label: "钴蓝",   hex: "#2563eb", darkHex: "#3b82f6" },
+        { id: "graphite", label: "石墨",   hex: "#1d1f24", darkHex: "#e4e6eb" },
+        { id: "slate",    label: "灰蓝",   hex: "#64748b", darkHex: "#94a3b8" },
+        { id: "sky",      label: "天蓝",   hex: "#0284c7", darkHex: "#38bdf8" },
+        { id: "blue",     label: "宝石蓝", hex: "#2563eb", darkHex: "#3b82f6" },
         { id: "indigo",   label: "靛蓝",   hex: "#4f46e5", darkHex: "#6366f1" },
         { id: "violet",   label: "紫罗兰", hex: "#7c3aed", darkHex: "#8b5cf6" },
-        { id: "rose",     label: "玫红",   hex: "#db2777", darkHex: "#ec4899" },
-        { id: "crimson",  label: "绯红",   hex: "#dc2626", darkHex: "#ef4444" },
-        { id: "ember",    label: "炽橙",   hex: "#ea580c", darkHex: "#f97316" },
-        { id: "amber",    label: "琥珀",   hex: "#ca8a04", darkHex: "#eab308" },
-        { id: "jade",     label: "翡翠",   hex: "#16a34a", darkHex: "#22c55e" },
-        { id: "teal",     label: "松绿",   hex: "#0d9488", darkHex: "#14b8a6" }
+        { id: "pink",     label: "玫红",   hex: "#db2777", darkHex: "#ec4899" },
+        { id: "red",      label: "绯红",   hex: "#dc2626", darkHex: "#ef4444" },
+        { id: "orange",   label: "琥珀橙", hex: "#ea580c", darkHex: "#f97316" },
+        { id: "amber",    label: "暖金",   hex: "#d97706", darkHex: "#f59e0b" },
+        { id: "green",    label: "翡翠绿", hex: "#16a34a", darkHex: "#22c55e" },
+        { id: "teal",     label: "青碧",   hex: "#0d9488", darkHex: "#14b8a6" }
     ]
 
-    function currentSwatch() {
+    readonly property color accent: {
+        if (accentName === "custom") return customAccentHex
         for (var i = 0; i < accentSwatches.length; ++i) {
-            if (accentSwatches[i].id === accentName) return accentSwatches[i]
+            if (accentSwatches[i].id === accentName) {
+                return darkMode ? accentSwatches[i].darkHex : accentSwatches[i].hex
+            }
         }
-        return accentSwatches[0]
+        return darkMode ? "#e4e6eb" : "#1d1f24"
     }
 
     readonly property string activeAccentHex: {
         if (accentName === "custom") return customAccentHex
-        var s = currentSwatch()
-        return darkMode ? s.darkHex : s.hex
+        for (var i = 0; i < accentSwatches.length; ++i) {
+            if (accentSwatches[i].id === accentName) {
+                return darkMode ? accentSwatches[i].darkHex : accentSwatches[i].hex
+            }
+        }
+        return darkMode ? "#e4e6eb" : "#1d1f24"
     }
 
-    readonly property color accent: activeAccentHex
-
-    // WCAG relative luminance check: automatically selects dark ink on light accents (e.g. #facc15, #ffffff)!
+    // Automatic WCAG relative-luminance contrast foreground
     readonly property color accentFg: {
-        var c = accent
-        var luma = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
-        return luma > 0.58 ? "#111214" : "#ffffff"
+        var c = Qt.color(activeAccentHex)
+        var lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+        return lum > 0.56 ? "#0e1014" : "#ffffff"
     }
 
-    readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, darkMode ? 0.18 : 0.11)
-    readonly property string accentLabel: accentName === "custom" ? "自定义" : currentSwatch().label
+    readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, darkMode ? 0.20 : 0.12)
 
-    // Exact MyPlayerGO tokens.css surface hierarchy
-    readonly property color bgWindow: darkMode ? "#111214" : "#ececee"
-    readonly property color bgCanvas: darkMode ? "#18191c" : "#f8f8f9"
-    readonly property color bgRaised: darkMode ? "#202226" : "#ffffff"
-    readonly property color bgSunken: darkMode ? "#141517" : "#f0f0f2"
-    readonly property color bgCard: bgRaised
+    readonly property string accentLabel: {
+        if (accentName === "custom") return "自定义"
+        for (var i = 0; i < accentSwatches.length; ++i) {
+            if (accentSwatches[i].id === accentName) return accentSwatches[i].label
+        }
+        return "石墨"
+    }
 
-    readonly property color bgControl: darkMode ? "#14ffffff" : "#0e17191f"
-    readonly property color bgControlHover: darkMode ? "#1fffffff" : "#1717191f"
-    readonly property color fieldBg: darkMode ? "#10ffffff" : "#f3f3f5"
+    // Shell Surfaces
+    readonly property color bgWindow:        darkMode ? "#111214" : "#eff0f2"
+    readonly property color bgSidebar:       darkMode ? "#111214" : "#eff0f2"
+    readonly property color bgCanvas:        darkMode ? "#18191c" : "#f8f8f9"
+    readonly property color bgRaised:        darkMode ? "#202226" : "#ffffff"
+    readonly property color bgSunken:        darkMode ? "#141518" : "#eceef1"
+    readonly property color bgControl:       darkMode ? "#1cffffff" : "#10000000"
+    readonly property color bgControlHover:  darkMode ? "#2cffffff" : "#1c000000"
+    readonly property color bgControlActive: darkMode ? "#ffffff"   : "#ffffff"
+    readonly property color fieldBg:         darkMode ? "#141518" : "#f3f4f6"
 
-    // Dedicated ALWAYS-DARK theater surfaces (100% immune to Light Mode)
-    readonly property color theaterBg: "#0a0b0d"
-    readonly property color theaterPill: "#1c1e24"
-    readonly property color theaterPillHover: "#2a2d36"
-    readonly property color theaterPillBorder: "#24ffffff"
-    readonly property color theaterInk1: "#f3f5f8"
-    readonly property color theaterInk2: "#c2c8d4"
-    readonly property color theaterInk3: "#8991a0"
-    readonly property color theaterGlassTint: "#9c12141a"
-    readonly property color theaterGlassSolid: "#f014161c"
-    readonly property color theaterGlassBorder: "#34ffffff"
+    // Borders
+    readonly property color borderSubtle:    darkMode ? "#1effffff" : "#16000000"
+    readonly property color borderStrong:    darkMode ? "#36ffffff" : "#26000000"
+    readonly property color borderFocus:     accent
 
-    // Shell ink
-    readonly property color ink1: darkMode ? "#eeeff2" : "#16181d"
-    readonly property color ink2: darkMode ? "#a3a8b3" : "#555b67"
-    readonly property color ink3: darkMode ? "#6f7581" : "#8a909b"
-    readonly property color ink4: darkMode ? "#4b505a" : "#b4b8c0"
+    // Ink / Typography
+    readonly property color ink1: darkMode ? "#f3f4f6" : "#15171c"
+    readonly property color ink2: darkMode ? "#a6adbb" : "#525866"
+    readonly property color ink3: darkMode ? "#757c8a" : "#7c8391"
+    readonly property color ink4: darkMode ? "#505662" : "#a1a7b3"
 
-    readonly property color borderSubtle: darkMode ? "#15ffffff" : "#1717191f"
-    readonly property color borderStrong: darkMode ? "#26ffffff" : "#2617191f"
+    // Player Theater Palette (100% Immune to Light Mode)
+    readonly property color theaterBg:          "#07080a"
+    readonly property color theaterPill:        "#eb1c1e24"
+    readonly property color theaterPillBorder:  "#34ffffff"
+    readonly property color theaterInk1:        "#f5f7fa"
+    readonly property color theaterInk2:        "#b4bac6"
+    readonly property color theaterGlassTint:   "#9e12141a"
+    readonly property color theaterGlassSolid:  "#f214161c"
+    readonly property color theaterGlassBorder: "#32ffffff"
 
-    // Semantic status
-    readonly property color badgeHdr: "#f59e0b"
-    readonly property color badgeDv: "#9333ea"
-    readonly property color badgeOk: darkMode ? "#4ade80" : "#16a34a"
-    readonly property color badgeWarn: darkMode ? "#f87171" : "#dc2626"
+    // Spec Badge & Status Colors
+    readonly property color badge4k:    "#3b82f6"
+    readonly property color badgeHdr:   "#f59e0b"
+    readonly property color badgeDv:    "#a855f7"
+    readonly property color badgeAtmos: "#10b981"
+    readonly property color badgeOk:    "#22c55e"
+    readonly property color badgeWarn:  "#ef4444"
 
-    // Geometry
-    readonly property int radiusWindow: 14
-    readonly property int radiusCanvas: 14
-    readonly property int radiusCard: 12
-    readonly property int radiusField: 10
-    readonly property int radiusNav: 10
-    readonly property int radiusControl: 8
-    readonly property int radiusPill: 999
+    // Radii & Motion
+    readonly property int radiusCanvas:  14
+    readonly property int radiusCard:    12
+    readonly property int radiusNav:     10
+    readonly property int radiusControl: 9
+    readonly property int radiusPill:    999
 
-    // Type scale
-    readonly property int textXs: 12
-    readonly property int textSm: 13
-    readonly property int textBase: 14
-    readonly property int textLg: 20
-    readonly property int textXl: 28
+    readonly property int durFast: reducedMotion ? 0 : 110
+    readonly property int durBase: reducedMotion ? 0 : 180
+    readonly property int durSlow: reducedMotion ? 0 : 280
 
-    // Motion
-    readonly property int durFast: reducedMotion ? 1 : 120
-    readonly property int durBase: reducedMotion ? 1 : 200
-    readonly property int durSlow: reducedMotion ? 1 : 300
+    // Dynamically resolved modern sans-serif & monospace fonts (ZERO NSimSun fallback!)
+    readonly property string fontSans: (typeof appFonts !== "undefined" && appFonts && appFonts.sans) ? appFonts.sans : "Noto Sans CJK SC"
+    readonly property string fontMono: (typeof appFonts !== "undefined" && appFonts && appFonts.mono) ? appFonts.mono : "DejaVu Sans Mono"
 
-    // Portable Linux-native font stacks (inherits QGuiApplication portable CJK sans chain)
-    readonly property string fontSans: ""
-    readonly property string fontMono: "monospace"
+    readonly property int textXs:  11
+    readonly property int textSm:  13
+    readonly property int textMd:  15
+    readonly property int textLg:  18
+    readonly property int textXl:  24
 
     function formatTime(sec) {
-        if (!sec || sec < 0 || isNaN(sec)) return "00:00"
+        if (!sec || sec < 0 || !isFinite(sec)) return "00:00"
         var total = Math.floor(sec)
         var h = Math.floor(total / 3600)
         var m = Math.floor((total % 3600) / 60)
@@ -126,18 +139,22 @@ QtObject {
 
     function formatRemaining(pos, dur) {
         if (!dur || dur <= 0) return "-00:00"
-        return "-" + formatTime(Math.max(0, dur - (pos || 0)))
+        return "-" + formatTime(Math.max(0, dur - pos))
     }
 
-    function formatSpeed(s) {
-        var r = Math.round(s * 100) / 100
-        return (Math.floor(r) === r ? r.toFixed(1) : String(r)) + "×"
+    function formatSpeed(spd) {
+        if (!spd || !isFinite(spd)) return "1.0×"
+        var rounded2 = Math.round(spd * 100) / 100
+        if (Math.round(rounded2 * 10) === rounded2 * 10) {
+            return rounded2.toFixed(1) + "×"
+        }
+        return rounded2.toFixed(2) + "×"
     }
 
-    function formatBytes(bytes) {
+    function formatSize(bytes) {
         if (!bytes || bytes <= 0) return ""
-        if (bytes >= 1073741824) return (bytes / 1073741824.0).toFixed(2) + " GB"
+        if (bytes >= 1073741824) return (bytes / 1073741824.0).toFixed(1) + " GB"
         if (bytes >= 1048576) return (bytes / 1048576.0).toFixed(0) + " MB"
-        return Math.round(bytes / 1024.0) + " KB"
+        return Math.max(1, Math.round(bytes / 1024.0)) + " KB"
     }
 }

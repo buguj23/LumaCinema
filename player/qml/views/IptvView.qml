@@ -2,11 +2,19 @@ import QtQuick
 import QtQuick.Dialogs
 import "../components"
 
+// Virtualized IPTV Channel Manager with HTTP/File/Multi-line M3U Import, Group Tabs & Live Channel Search!
 Item {
     id: iptvView
     property string selectedGroup: "全部"
+    property string searchQuery: ""
     signal playChannel(string url, string name)
     signal confirmClearIptv()
+
+    function applyExternalSearch(q) {
+        searchQuery = q
+        chanSearchIn.text = q
+        hub.refreshIptv(selectedGroup === "全部" ? "" : selectedGroup, q)
+    }
 
     FileDialog {
         id: m3uFileDialog
@@ -15,130 +23,170 @@ Item {
         onAccepted: hub.importIptv(selectedFile.toString())
     }
 
-    Flickable {
+    Timer {
+        id: chanSearchDebounce
+        interval: 180
+        onTriggered: hub.refreshIptv(iptvView.selectedGroup === "全部" ? "" : iptvView.selectedGroup, iptvView.searchQuery)
+    }
+
+    Column {
         anchors.fill: parent
-        contentWidth: width
-        contentHeight: col.implicitHeight + 60
-        clip: true
+        anchors.topMargin: 64
+        anchors.leftMargin: 24
+        anchors.rightMargin: 24
+        anchors.bottomMargin: 16
+        spacing: 14
 
-        Column {
-            id: col
-            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-            anchors.topMargin: 64; anchors.leftMargin: 24; anchors.rightMargin: 24
-            spacing: 16
+        // Import M3U Card
+        Rectangle {
+            width: parent.width; height: impCol.implicitHeight + 28; radius: Theme.radiusCard
+            color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
 
-            // Import M3U Card: supports HTTP(S) subscription URLs, local FileDialog, AND multi-line #EXTM3U!
-            Rectangle {
-                width: parent.width; height: impCol.implicitHeight + 32; radius: Theme.radiusCard
-                color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+            Column {
+                id: impCol
+                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                anchors.margins: 14; spacing: 8
 
-                Column {
-                    id: impCol
-                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                    anchors.margins: 16; spacing: 10
+                Text { text: "导入 M3U / M3U8 直播源（支持 HTTP/HTTPS 订阅链接、本地文件或多行 #EXTM3U）"; color: Theme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold; wrapMode: Text.Wrap; width: parent.width }
 
-                    Text { text: "导入 M3U / M3U8 直播源（支持 HTTP/HTTPS 订阅链接、本地文件或直接粘贴多行 #EXTM3U）"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold; wrapMode: Text.Wrap; width: parent.width }
-
-                    Rectangle {
-                        width: parent.width; height: 64; radius: 8; color: Theme.fieldBg; border.width: 1; border.color: Theme.borderSubtle
-                        TextEdit {
-                            id: m3uInput
-                            anchors.fill: parent; anchors.margins: 8
-                            color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 12
-                            wrapMode: TextEdit.WrapAnywhere; clip: true
-                            Text {
-                                visible: m3uInput.text.length === 0
-                                text: "粘贴 https://.../playlist.m3u 订阅地址，或多行 #EXTM3U 文本..."
-                                color: Theme.ink3; font.pixelSize: 12
-                            }
-                        }
-                    }
-
-                    Row {
-                        spacing: 8
-                        IconButton {
-                            iconName: "plus"; label: "导入链接 / 文本"; compact: true; accentFilled: true
-                            onClicked: { hub.importIptv(m3uInput.text); m3uInput.text = "" }
-                        }
-                        IconButton {
-                            iconName: "folder"; label: "选择本地 M3U 文件"; compact: true
-                            onClicked: m3uFileDialog.open()
-                        }
-                        IconButton {
-                            visible: hub.iptvTotal > 0
-                            iconName: "trash"; label: "清空频道"; compact: true
-                            onClicked: iptvView.confirmClearIptv()
+                Rectangle {
+                    width: parent.width; height: 54; radius: 8; color: Theme.fieldBg; border.width: 1; border.color: Theme.borderSubtle
+                    TextEdit {
+                        id: m3uInput
+                        anchors.fill: parent; anchors.margins: 8
+                        color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11
+                        wrapMode: TextEdit.WrapAnywhere; clip: true
+                        Text {
+                            visible: m3uInput.text.length === 0
+                            text: "https://example.com/playlist.m3u  或直接粘贴多行 #EXTM3U 文本"
+                            color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
                         }
                     }
                 }
-            }
 
-            // Real Group Filter Tabs
-            Flow {
-                visible: hub.iptvGroups.length > 1
-                width: parent.width; spacing: 6
-                Repeater {
-                    model: hub.iptvGroups
+                Flow {
+                    width: parent.width; spacing: 8
                     IconButton {
-                        required property string modelData
-                        label: modelData; compact: true
-                        active: iptvView.selectedGroup === modelData
+                        iconName: "plus"; label: "导入订阅 / 文本"; compact: true; accentFilled: true
                         onClicked: {
-                            iptvView.selectedGroup = modelData
-                            hub.refreshIptv(modelData, "")
+                            if (m3uInput.text.trim().length > 0) {
+                                hub.importIptv(m3uInput.text)
+                                m3uInput.text = ""
+                            }
                         }
+                    }
+                    IconButton { iconName: "folder"; label: "选择本地 M3U 文件"; compact: true; onClicked: m3uFileDialog.open() }
+                    IconButton {
+                        visible: hub.iptvTotal > 0
+                        iconName: "trash"; label: "清空频道"; compact: true
+                        onClicked: iptvView.confirmClearIptv()
                     }
                 }
             }
+        }
 
-            Text { text: "频道列表 (" + hub.iptvChannels.length + " / 共 " + hub.iptvTotal + " 个)"; color: Theme.ink1; font.pixelSize: 16; font.weight: Font.DemiBold }
-
-            Rectangle {
-                visible: hub.iptvChannels.length === 0
-                width: parent.width; height: 140; radius: Theme.radiusCard
-                color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
-                Text { anchors.centerIn: parent; text: "暂无直播频道 · 在上方导入订阅链接或本地 M3U 文件即可观看"; color: Theme.ink3; font.pixelSize: 13 }
+        // Group Filter + Inline Channel Search
+        Item {
+            width: parent.width; height: 34
+            Text {
+                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                text: "直播频道 (" + hub.iptvChannels.length + " / 共 " + hub.iptvTotal + ")"
+                color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
             }
-
-            Flow {
-                width: parent.width; spacing: 12
-                Repeater {
-                    model: hub.iptvChannels
-                    Rectangle {
-                        required property var modelData
-                        width: 244; height: 64; radius: 12
-                        color: Theme.bgRaised; border.width: 1; border.color: chMa.containsMouse ? Theme.accent : Theme.borderSubtle
-
-                        MouseArea {
-                            id: chMa
-                            anchors.fill: parent; z: 0; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            onClicked: iptvView.playChannel(modelData.url, modelData.name)
+            Rectangle {
+                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(260, parent.width * 0.45); height: 30; radius: Theme.radiusPill
+                color: Theme.bgRaised; border.width: 1; border.color: chanSearchIn.activeFocus ? Theme.accent : Theme.borderSubtle
+                Row {
+                    anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 6
+                    VectorIcon { name: "search"; size: 12; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
+                    TextInput {
+                        id: chanSearchIn
+                        width: parent.width - 22; anchors.verticalCenter: parent.verticalCenter
+                        color: Theme.ink1; font.pixelSize: 12; clip: true
+                        onTextChanged: {
+                            iptvView.searchQuery = text
+                            chanSearchDebounce.restart()
                         }
-
-                        Column {
-                            z: 1
-                            anchors.left: parent.left; anchors.leftMargin: 14; anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 56; spacing: 3
-                            Text { text: modelData.name; color: Theme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight; width: parent.width }
-                            Text { text: modelData.groupName; color: Theme.ink3; font.pixelSize: 11; elide: Text.ElideRight; width: parent.width }
-                        }
-
-                        Rectangle {
-                            z: 5
-                            anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter
-                            width: 28; height: 28; radius: 14; color: favChMa.containsMouse ? Theme.bgControl : "transparent"
-                            VectorIcon {
-                                anchors.centerIn: parent; name: "heart"; size: 14
-                                filled: !!modelData.isFavorite
-                                color: modelData.isFavorite ? "#ef4444" : Theme.ink3
-                            }
-                            MouseArea {
-                                id: favChMa
-                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: function(m) { m.accepted = true; hub.toggleIptvFavorite(modelData.id) }
-                            }
-                        }
+                        Text { visible: chanSearchIn.text.length === 0; text: "搜索直播频道名..."; color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                     }
+                }
+            }
+        }
+
+        Flow {
+            visible: hub.iptvGroups.length > 1
+            width: parent.width; spacing: 6
+            Repeater {
+                model: hub.iptvGroups
+                IconButton {
+                    required property string modelData
+                    label: modelData; compact: true
+                    active: iptvView.selectedGroup === modelData
+                    onClicked: {
+                        iptvView.selectedGroup = modelData
+                        hub.refreshIptv(modelData === "全部" ? "" : modelData, iptvView.searchQuery)
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            visible: hub.iptvChannels.length === 0
+            width: parent.width; height: 110; radius: Theme.radiusCard
+            color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+            Text { anchors.centerIn: parent; text: "暂无匹配直播频道 · 支持 HTTP/HTTPS M3U 订阅链接与本地文件导入"; color: Theme.ink3; font.pixelSize: 13 }
+        }
+
+        // Virtualized Channel ListView (handles 500+ channels with zero UI stall!)
+        ListView {
+            visible: hub.iptvChannels.length > 0
+            width: parent.width
+            height: Math.max(160, parent.height - 235)
+            spacing: 8
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            model: hub.iptvChannels
+
+            delegate: Rectangle {
+                required property var modelData
+                width: ListView.view.width; height: 50; radius: 10
+                color: Theme.bgRaised
+                border.width: 1; border.color: chMa.containsMouse ? Theme.accent : Theme.borderSubtle
+
+                MouseArea {
+                    id: chMa
+                    z: 0
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: iptvView.playChannel(modelData.url, modelData.name)
+                }
+
+                Row {
+                    anchors.left: parent.left; anchors.leftMargin: 14; anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width - 132
+                    spacing: 10
+                    VectorIcon { name: "tv"; size: 15; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                    Text {
+                        text: modelData.name
+                        color: Theme.ink1; font.pixelSize: 13; font.weight: Font.Medium
+                        elide: Text.ElideRight; width: Math.max(80, parent.width - grpBadge.width - 40)
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Rectangle {
+                        id: grpBadge
+                        height: 20; width: Math.min(110, gTxt.implicitWidth + 12); radius: 5; color: Theme.bgSunken
+                        anchors.verticalCenter: parent.verticalCenter
+                        Text { id: gTxt; anchors.centerIn: parent; width: parent.width - 8; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: modelData.groupName || "默认"; color: Theme.ink3; font.pixelSize: 10 }
+                    }
+                }
+
+                Row {
+                    z: 5
+                    anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 6
+                    IconButton { iconName: "heart"; active: !!modelData.isFavorite; compact: true; onClicked: hub.toggleIptvFavorite(modelData.id) }
+                    IconButton { iconName: "play"; label: "播放"; compact: true; accentFilled: true; onClicked: iptvView.playChannel(modelData.url, modelData.name) }
                 }
             }
         }
