@@ -1,8 +1,8 @@
 [package]
 name = "luma-hub"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
-description = "LumaCinema Rust Media Hub Daemon — High-Speed SQLite WAL/FTS5 Library, Artwork, WebDAV/Jellyfin/Emby VFS, IPTV & Secure MCP Server"
+description = "LumaCinema Rust Media Hub Daemon — SQLite WAL/FTS5 Library, Async Artwork Queue, WebDAV/Jellyfin/Emby VFS, IPTV & Hardened MCP Server"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal", "process"] }
@@ -13,3 +13,7 @@ walkdir = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
 urlencoding = "2"
+roxmltree = "0.20"
+base64 = "0.22"
+subtle = "2"
+url = "2"

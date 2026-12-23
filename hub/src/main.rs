@@ -4,30 +4,52 @@ mod mcp;
 mod scanner;
 mod vfs;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn runtime_dir() -> PathBuf {
-    std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir())
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg);
+    }
+    #[cfg(unix)]
+    {
+        let uid = std::fs::metadata("/proc/self")
+            .map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                m.uid()
+            })
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("lumacinema-uid-{uid}"));
+        let _ = std::fs::create_dir_all(&dir);
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        dir
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
 }
 
 fn data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("lumacinema");
-        }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("lumacinema");
     }
     std::env::var("HOME")
         .map(|h| PathBuf::from(h).join(".local/share/lumacinema"))
         .unwrap_or_else(|_| PathBuf::from(".lumacinema"))
 }
 
+/// Atomically creates `mcp.token` with strict `0600` permissions from creation (zero TOCTOU window!).
 fn load_or_create_mcp_token(dir: &Path) -> String {
-    if let Ok(env_tok) = std::env::var("LUMA_MCP_TOKEN") {
-        if !env_tok.trim().is_empty() {
-            return env_tok.trim().to_string();
-        }
+    if let Ok(env_tok) = std::env::var("LUMA_MCP_TOKEN")
+        && !env_tok.trim().is_empty()
+    {
+        return env_tok.trim().to_string();
     }
     let _ = std::fs::create_dir_all(dir);
     let token_path = dir.join("mcp.token");
@@ -38,7 +60,6 @@ fn load_or_create_mcp_token(dir: &Path) -> String {
         }
     }
 
-    // Generate cryptographic random 256-bit hex token from /dev/urandom
     let mut bytes = [0u8; 32];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         use std::io::Read;
@@ -49,15 +70,40 @@ fn load_or_create_mcp_token(dir: &Path) -> String {
             *b = ts.wrapping_mul(6364136223846793005).rotate_left((i * 7) as u32) as u8;
         }
     }
-    let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-    if std::fs::write(&token_path, format!("{}\n", token)).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+
+    let tmp_path = dir.join(format!(".mcp.token.tmp.{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&tmp_path) {
+        if file.write_all(format!("{token}\n").as_bytes()).is_ok() && file.sync_all().is_ok() {
+            let _ = std::fs::rename(&tmp_path, &token_path);
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
         }
     }
     token
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[tokio::main]
@@ -82,29 +128,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let token = load_or_create_mcp_token(&ddir);
     let mcp_port = std::env::var("LUMA_MCP_PORT").unwrap_or_else(|_| "47800".into());
-    let mcp_bind = format!("127.0.0.1:{}", mcp_port);
+    let mcp_bind = format!("127.0.0.1:{mcp_port}");
 
-    // Spawn MCP HTTP server independently so a busy MCP port NEVER kills the core Unix RPC server!
     let db_mcp = db.clone();
     let td_mcp = thumb_dir.clone();
     tokio::spawn(async move {
         if let Err(e) = mcp::run_mcp_http_server(&mcp_bind, db_mcp, verify_sock, td_mcp, token).await {
-            eprintln!("[luma-hub] Warning: MCP HTTP server unavailable on {}: {}", mcp_bind, e);
+            eprintln!("[luma-hub] Warning: MCP HTTP server unavailable on {mcp_bind}: {e}");
         }
     });
 
     tokio::select! {
         res = api::run_unix_rpc_server(hub_sock.clone(), db, thumb_dir) => {
             if let Err(e) = res {
-                eprintln!("[luma-hub] Fatal Unix RPC error: {}", e);
+                eprintln!("[luma-hub] Fatal Unix RPC error: {e}");
                 return Err(e.into());
             }
         }
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!("[luma-hub] Shutting down cleanly...");
+        _ = wait_for_shutdown_signal() => {
+            eprintln!("[luma-hub] Received shutdown signal (SIGINT/SIGTERM), cleaning up socket...");
         }
     }
 
     let _ = std::fs::remove_file(&hub_sock);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_token_created_atomically_with_0600_perms() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("luma_tok_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tok = load_or_create_mcp_token(&dir);
+        assert_eq!(tok.len(), 64);
+        let meta = std::fs::metadata(dir.join("mcp.token")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

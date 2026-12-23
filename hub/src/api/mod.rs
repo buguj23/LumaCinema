@@ -2,7 +2,7 @@ use crate::db::LibraryDb;
 use crate::scanner;
 use crate::vfs;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -55,7 +55,7 @@ async fn handle_client(stream: UnixStream, db: LibraryDb, thumb_dir: PathBuf) ->
     Ok(())
 }
 
-pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &PathBuf) -> Value {
+pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path) -> Value {
     let req: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(_) => {
@@ -98,14 +98,18 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &PathBuf) -> Val
         "library.scan" => {
             let folder = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
             let db_c = db.clone();
-            let td = thumb_dir.clone();
-            let (indexed, pruned, total) = tokio::task::spawn_blocking(move || {
-                let (idx, pr) = scanner::scan_directory(&db_c, &PathBuf::from(&folder), &td);
-                (idx, pr, db_c.item_count())
+            let td = thumb_dir.to_path_buf();
+            let (indexed, pruned, pending, total) = tokio::task::spawn_blocking(move || {
+                let (idx, pr, pend) = scanner::scan_directory(&db_c, &PathBuf::from(&folder), &td);
+                (idx, pr, pend, db_c.item_count())
             })
             .await
-            .unwrap_or((0, 0, 0));
-            json!({ "indexed": indexed, "pruned": pruned, "total": total })
+            .unwrap_or((0, 0, Vec::new(), 0));
+            let pending_count = pending.len();
+            if pending_count > 0 {
+                scanner::spawn_background_thumbnails(db.clone(), pending, thumb_dir.to_path_buf());
+            }
+            json!({ "indexed": indexed, "pruned": pruned, "pendingThumbs": pending_count, "total": total })
         }
         "library.delete" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
@@ -191,10 +195,10 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &PathBuf) -> Val
             let rating = params.get("rating").and_then(Value::as_i64).unwrap_or(5) as i32;
             let note = params.get("note").and_then(Value::as_str).unwrap_or("").to_string();
             let specs = params.get("specs").and_then(Value::as_str).unwrap_or("").to_string();
+            // Extract TRUE full-duration 12-point Movie Barcode asynchronously via ffprobe + ffmpeg
+            let barcode = scanner::extract_real_movie_barcode_async(std::path::Path::new(&path)).await;
             let db_c = db.clone();
             let res = tokio::task::spawn_blocking(move || {
-                // Extract REAL 12-frame Movie Barcode colors from video file via ffmpeg when available
-                let barcode = scanner::extract_real_movie_barcode(std::path::Path::new(&path));
                 db_c.create_ticket(&path, &title, rating, &note, &specs, barcode)
             })
             .await;

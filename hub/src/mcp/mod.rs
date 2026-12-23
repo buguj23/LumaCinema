@@ -1,10 +1,15 @@
 use crate::db::LibraryDb;
 use crate::scanner;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
+
+const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_HEADERS: usize = 64;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 pub async fn run_mcp_http_server(
     bind_addr: &str,
@@ -15,8 +20,7 @@ pub async fn run_mcp_http_server(
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
     eprintln!(
-        "[luma-hub] Secure MCP Streamable HTTP listening on http://{}/mcp (Bearer token required)",
-        bind_addr
+        "[luma-hub] Secure MCP Streamable HTTP listening on http://{bind_addr}/mcp (Bearer token required)"
     );
 
     loop {
@@ -31,12 +35,129 @@ pub async fn run_mcp_http_server(
     }
 }
 
+/// Strictly validates Host header against loopback hostnames only (prevents DNS Rebinding!).
+/// Accepts `localhost`, `127.0.0.1`, `[::1]` with an optional `:port` (1..=65535).
+/// Rejects `localhost.attacker.com`, `127.0.0.1.nip.io`, or malformed ports.
+pub fn is_valid_loopback_host(raw: &str) -> bool {
+    let host = raw.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix("[::1]") {
+        if rest.is_empty() {
+            return true;
+        }
+        return rest
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_some_and(|p| p > 0);
+    }
+    let (name, port_opt) = match host.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (host.as_str(), None),
+    };
+    if name != "127.0.0.1" && name != "localhost" {
+        return false;
+    }
+    match port_opt {
+        None => true,
+        Some(p) => p.parse::<u16>().ok().is_some_and(|n| n > 0),
+    }
+}
+
+fn constant_time_auth_eq(actual: &str, expected: &str) -> bool {
+    let a = actual.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    bool::from(a.ct_eq(b))
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Option<String>, &'static str> {
+    let mut buf = Vec::with_capacity(256);
+    let fut = async {
+        loop {
+            let available = reader.fill_buf().await.map_err(|_| "io")?;
+            if available.is_empty() {
+                return Ok(if buf.is_empty() { None } else { Some(buf) });
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let take_len = pos + 1;
+                if buf.len() + take_len > max_len {
+                    return Err("line_too_long");
+                }
+                buf.extend_from_slice(&available[..take_len]);
+                reader.consume(take_len);
+                return Ok(Some(buf));
+            }
+            let avail_len = available.len();
+            if buf.len() + avail_len > max_len {
+                return Err("line_too_long");
+            }
+            buf.extend_from_slice(available);
+            reader.consume(avail_len);
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(5), fut).await {
+        Ok(Ok(Some(bytes))) => String::from_utf8(bytes).map(Some).map_err(|_| "utf8"),
+        Ok(Ok(None)) => Ok(None),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("timeout"),
+    }
+}
+
+async fn read_chunked_body<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    loop {
+        let Some(size_line) = read_bounded_line(reader, 256).await? else {
+            return Err("unexpected_eof");
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| "bad_chunk_size")?;
+        if chunk_size == 0 {
+            // Drain trailing headers until empty CRLF line
+            for _ in 0..16 {
+                match read_bounded_line(reader, 1024).await? {
+                    Some(l) if l == "\r\n" || l == "\n" => break,
+                    None => break,
+                    _ => {}
+                }
+            }
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_size) > max_bytes {
+            return Err("body_too_large");
+        }
+        let start = out.len();
+        out.resize(start + chunk_size, 0);
+        tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut out[start..]))
+            .await
+            .map_err(|_| "timeout")?
+            .map_err(|_| "io")?;
+
+        // Consume trailing CRLF after chunk payload
+        let mut crlf = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut crlf))
+            .await
+            .map_err(|_| "timeout")?
+            .map_err(|_| "io")?;
+        if &crlf != b"\r\n" {
+            return Err("bad_chunk_crlf");
+        }
+    }
+}
+
 async fn write_http(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
     let resp = format!(
-        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
-        status,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len(),
-        body
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await
@@ -50,45 +171,78 @@ async fn handle_http_conn(
     auth_token: String,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    if tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut req_line))
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or(0)
-        == 0
-    {
-        return Ok(());
-    }
+    let req_line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES).await {
+        Ok(Some(l)) => l,
+        Ok(None) => return Ok(()),
+        Err("line_too_long") => {
+            return write_http(reader.get_mut(), "414 URI Too Long", r#"{"error":"Request line too long"}"#).await;
+        }
+        Err(_) => return Ok(()),
+    };
 
-    let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
         return write_http(reader.get_mut(), "400 Bad Request", r#"{"error":"Malformed request line"}"#).await;
     }
     let http_method = parts[0];
     let http_path = parts[1];
 
-    let mut content_len = 0usize;
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
     let mut host_hdr = String::new();
     let mut origin_hdr = String::new();
     let mut content_type = String::new();
     let mut auth_hdr = String::new();
+    let mut header_count = 0usize;
+    let mut saw_end_of_headers = false;
 
-    for _ in 0..64 {
-        let mut hline = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut hline))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(0);
-        if n == 0 || hline == "\r\n" || hline == "\n" {
+    while header_count <= MAX_HEADERS {
+        let hline = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES).await {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err("line_too_long") => {
+                return write_http(
+                    reader.get_mut(),
+                    "431 Request Header Fields Too Large",
+                    r#"{"error":"Header line too large"}"#,
+                )
+                .await;
+            }
+            Err(_) => return Ok(()),
+        };
+        if hline == "\r\n" || hline == "\n" {
+            saw_end_of_headers = true;
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return write_http(
+                reader.get_mut(),
+                "431 Request Header Fields Too Large",
+                r#"{"error":"Too many HTTP headers"}"#,
+            )
+            .await;
         }
         if let Some((k, v)) = hline.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             match kl.as_str() {
-                "content-length" => content_len = val.parse().unwrap_or(0),
+                "content-length" => {
+                    match val.parse::<usize>() {
+                        Ok(n) => content_len = Some(n),
+                        Err(_) => {
+                            return write_http(
+                                reader.get_mut(),
+                                "400 Bad Request",
+                                r#"{"error":"Invalid Content-Length"}"#,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
+                    is_chunked = true;
+                }
                 "host" => host_hdr = val,
                 "origin" => origin_hdr = val,
                 "content-type" => content_type = val,
@@ -98,34 +252,71 @@ async fn handle_http_conn(
         }
     }
 
-    // Strict CSRF, DNS rebinding, and Bearer Token authentication enforcement
-    if http_method != "POST" || http_path != "/mcp" {
-        return write_http(reader.get_mut(), "405 Method Not Allowed", r#"{"error":"Only POST /mcp is accepted"}"#).await;
+    if !saw_end_of_headers {
+        return write_http(reader.get_mut(), "400 Bad Request", r#"{"error":"Incomplete HTTP headers"}"#).await;
     }
-    let valid_host = host_hdr.starts_with("127.0.0.1") || host_hdr.starts_with("localhost") || host_hdr.starts_with("[::1]");
-    if !valid_host {
+
+    // Strict CSRF, DNS rebinding, and constant-time Bearer Token enforcement
+    if http_method != "POST" || http_path != "/mcp" {
+        return write_http(
+            reader.get_mut(),
+            "405 Method Not Allowed",
+            r#"{"error":"Only POST /mcp is accepted"}"#,
+        )
+        .await;
+    }
+    if !is_valid_loopback_host(&host_hdr) {
         return write_http(reader.get_mut(), "403 Forbidden", r#"{"error":"Invalid Host header"}"#).await;
     }
     if !origin_hdr.is_empty() {
-        return write_http(reader.get_mut(), "403 Forbidden", r#"{"error":"Cross-origin browser requests are blocked"}"#).await;
+        return write_http(
+            reader.get_mut(),
+            "403 Forbidden",
+            r#"{"error":"Cross-origin browser requests are blocked"}"#,
+        )
+        .await;
     }
     if !content_type.to_ascii_lowercase().starts_with("application/json") {
-        return write_http(reader.get_mut(), "415 Unsupported Media Type", r#"{"error":"Content-Type must be application/json"}"#).await;
+        return write_http(
+            reader.get_mut(),
+            "415 Unsupported Media Type",
+            r#"{"error":"Content-Type must be application/json"}"#,
+        )
+        .await;
     }
-    let expected_auth = format!("Bearer {}", auth_token);
-    if auth_hdr != expected_auth {
-        return write_http(reader.get_mut(), "401 Unauthorized", r#"{"error":"Missing or invalid Bearer token"}"#).await;
-    }
-    if content_len > 1024 * 1024 {
-        return write_http(reader.get_mut(), "413 Payload Too Large", r#"{"error":"Body too large"}"#).await;
+    let expected_auth = format!("Bearer {auth_token}");
+    if !constant_time_auth_eq(&auth_hdr, &expected_auth) {
+        return write_http(
+            reader.get_mut(),
+            "401 Unauthorized",
+            r#"{"error":"Missing or invalid Bearer token"}"#,
+        )
+        .await;
     }
 
-    let mut body = vec![0u8; content_len];
-    if !body.is_empty() {
-        tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut body))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Body timeout"))??;
-    }
+    let body = if is_chunked {
+        match read_chunked_body(&mut reader, MAX_BODY_BYTES).await {
+            Ok(b) => b,
+            Err("body_too_large") => {
+                return write_http(reader.get_mut(), "413 Payload Too Large", r#"{"error":"Body too large"}"#).await;
+            }
+            Err(_) => {
+                return write_http(reader.get_mut(), "400 Bad Request", r#"{"error":"Invalid chunked body"}"#).await;
+            }
+        }
+    } else {
+        let len = content_len.unwrap_or(0);
+        if len > MAX_BODY_BYTES {
+            return write_http(reader.get_mut(), "413 Payload Too Large", r#"{"error":"Body too large"}"#).await;
+        }
+        let mut buf = vec![0u8; len];
+        if !buf.is_empty() {
+            tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut buf))
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Body timeout"))??;
+        }
+        buf
+    };
 
     let req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -160,31 +351,37 @@ pub async fn run_mcp_stdio(db: LibraryDb, verify_sock: PathBuf, thumb_dir: PathB
 
     while reader.read_line(&mut line).await? > 0 {
         let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            if let Ok(req) = serde_json::from_str::<Value>(trimmed) {
-                // Per JSON-RPC 2.0 / MCP stdio spec: notifications (no id) MUST NOT emit a response!
-                if req.get("id").is_some() {
-                    let resp = handle_mcp_jsonrpc(&req, &db, &verify_sock, &thumb_dir).await;
-                    let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
-                    out.push('\n');
-                    stdout.write_all(out.as_bytes()).await?;
-                    stdout.flush().await?;
-                }
-            }
+        if !trimmed.is_empty()
+            && let Ok(req) = serde_json::from_str::<Value>(trimmed)
+            && req.get("id").is_some()
+        {
+            let resp = handle_mcp_jsonrpc(&req, &db, &verify_sock, &thumb_dir).await;
+            let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+            out.push('\n');
+            stdout.write_all(out.as_bytes()).await?;
+            stdout.flush().await?;
         }
         line.clear();
     }
     Ok(())
 }
 
-async fn call_player_verify(sock_path: &PathBuf, method: &str, params: Value) -> (Value, bool) {
+async fn call_player_verify(sock_path: &Path, method: &str, params: Value) -> (Value, bool) {
     let connect_res = tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(sock_path)).await;
     let mut stream = match connect_res {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            return (json!({ "ok": false, "error": format!("luma-cinema verify server offline ({}): {}", sock_path.display(), e) }), true);
+            return (
+                json!({ "ok": false, "error": format!("luma-cinema verify server offline ({}): {}", sock_path.display(), e) }),
+                true,
+            );
         }
-        Err(_) => return (json!({ "ok": false, "error": "Timeout connecting to luma-cinema verify server" }), true),
+        Err(_) => {
+            return (
+                json!({ "ok": false, "error": "Timeout connecting to luma-cinema verify server" }),
+                true,
+            );
+        }
     };
 
     let req = json!({
@@ -193,7 +390,7 @@ async fn call_player_verify(sock_path: &PathBuf, method: &str, params: Value) ->
         "method": method,
         "params": params
     });
-    let mut line = serde_json::to_string(&req).unwrap();
+    let mut line = serde_json::to_string(&req).unwrap_or_else(|_| "{}".into());
     line.push('\n');
     if stream.write_all(line.as_bytes()).await.is_err() {
         return (json!({ "ok": false, "error": "Failed writing to player verify socket" }), true);
@@ -219,7 +416,7 @@ async fn call_player_verify(sock_path: &PathBuf, method: &str, params: Value) ->
     }
 }
 
-async fn handle_mcp_jsonrpc(req: &Value, db: &LibraryDb, verify_sock: &PathBuf, thumb_dir: &PathBuf) -> Value {
+async fn handle_mcp_jsonrpc(req: &Value, db: &LibraryDb, verify_sock: &Path, thumb_dir: &Path) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -247,7 +444,7 @@ async fn handle_mcp_jsonrpc(req: &Value, db: &LibraryDb, verify_sock: &PathBuf, 
                     },
                     {
                         "name": "scan_folder",
-                        "description": "Scan a local media folder into SQLite WAL/FTS5 library (batched + ghost cleanup)",
+                        "description": "Scan a local media folder into SQLite WAL/FTS5 library (batched + async thumbnails)",
                         "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } }
                     },
                     {
@@ -291,20 +488,27 @@ async fn handle_mcp_jsonrpc(req: &Value, db: &LibraryDb, verify_sock: &PathBuf, 
                 "scan_folder" => {
                     let p = PathBuf::from(args.get("path").and_then(Value::as_str).unwrap_or(""));
                     let db_c = db.clone();
-                    let td = thumb_dir.clone();
-                    let (indexed, pruned, total) = tokio::task::spawn_blocking(move || {
-                        let (i, pr) = scanner::scan_directory(&db_c, &p, &td);
-                        (i, pr, db_c.item_count())
+                    let td = thumb_dir.to_path_buf();
+                    let (indexed, pruned, pending, total) = tokio::task::spawn_blocking(move || {
+                        let (i, pr, pend) = scanner::scan_directory(&db_c, &p, &td);
+                        (i, pr, pend, db_c.item_count())
                     })
                     .await
-                    .unwrap_or((0, 0, 0));
-                    (json!({ "indexed": indexed, "pruned": pruned, "total": total }), false)
+                    .unwrap_or((0, 0, Vec::new(), 0));
+                    let pending_count = pending.len();
+                    if pending_count > 0 {
+                        scanner::spawn_background_thumbnails(db.clone(), pending, thumb_dir.to_path_buf());
+                    }
+                    (
+                        json!({ "indexed": indexed, "pruned": pruned, "pendingThumbs": pending_count, "total": total }),
+                        false,
+                    )
                 }
                 "player_control" => call_player_verify(verify_sock, "player_command", args).await,
                 "capture_composited_frame" => call_player_verify(verify_sock, "capture_composited_frame", args).await,
                 "dump_frame_timings" => call_player_verify(verify_sock, "dump_frame_timings", args).await,
                 "inspect_color_pipeline" => call_player_verify(verify_sock, "inspect_color_pipeline", args).await,
-                _ => (json!({ "ok": false, "error": format!("Unknown tool: {}", name) }), true),
+                _ => (json!({ "ok": false, "error": format!("Unknown tool: {name}") }), true),
             };
 
             json!({
@@ -322,7 +526,97 @@ async fn handle_mcp_jsonrpc(req: &Value, db: &LibraryDb, verify_sock: &PathBuf, 
         _ => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {}", method) }
+            "error": { "code": -32601, "message": format!("Method not found: {method}") }
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_validation_blocks_dns_rebinding() {
+        assert!(is_valid_loopback_host("127.0.0.1"));
+        assert!(is_valid_loopback_host("127.0.0.1:47800"));
+        assert!(is_valid_loopback_host("localhost"));
+        assert!(is_valid_loopback_host("localhost:47800"));
+        assert!(is_valid_loopback_host("[::1]"));
+        assert!(is_valid_loopback_host("[::1]:47800"));
+
+        // DNS Rebinding attack vectors MUST be rejected!
+        assert!(!is_valid_loopback_host("localhost.attacker.com:47800"));
+        assert!(!is_valid_loopback_host("127.0.0.1.nip.io:47800"));
+        assert!(!is_valid_loopback_host("evil.com"));
+        assert!(!is_valid_loopback_host("127.0.0.1:0"));
+        assert!(!is_valid_loopback_host("127.0.0.1:99999"));
+        assert!(!is_valid_loopback_host(""));
+    }
+
+    #[tokio::test]
+    async fn mcp_http_supports_chunked_rejects_rebinding_and_excess_headers() {
+        let db_path = std::env::temp_dir().join(format!("luma_mcp_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        let db = LibraryDb::open(&db_path).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "test_secret_token_0123456789abcdef".to_string();
+
+        let db_s = db.clone();
+        let tok_s = token.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (s, _) = listener.accept().await.unwrap();
+                let _ = handle_http_conn(s, db_s.clone(), PathBuf::new(), PathBuf::new(), tok_s.clone()).await;
+            }
+        });
+
+        // 1. DNS Rebinding Host -> 403
+        {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost.attacker.com:{}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}",
+                addr.port()
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 403"), "Expected 403 for DNS rebinding, got: {resp}");
+        }
+
+        // 2. Standard HTTP/1.1 Transfer-Encoding: chunked -> 200 OK
+        {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let payload = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                addr.port(),
+                payload.len(),
+                payload
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200"), "Expected 200 for chunked POST, got: {resp}");
+            assert!(resp.contains(r#""id":7"#), "Missing JSON-RPC response in chunked reply: {resp}");
+        }
+
+        // 3. >64 headers -> 431 Request Header Fields Too Large
+        {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let mut req = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n", addr.port());
+            for i in 0..70 {
+                req.push_str(&format!("X-Pad-{i}: value\r\n"));
+            }
+            req.push_str("\r\n");
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 431"), "Expected 431 for >64 headers, got: {resp}");
+        }
+
+        srv.await.unwrap();
+        let _ = std::fs::remove_file(&db_path);
     }
 }
