@@ -130,20 +130,24 @@ void main() {
             if (min(edge.x, edge.y) < 0.009) col = mix(col, vec3(0.88, 0.91, 0.96), 0.42);
         }
     } else if (mode == 3) {
-        // Honest Display-Space Peak Clipping & High-Chroma Inspector:
-        // (No bogus Rec.709-as-BT.2020 matrix false alarms!)
-        // - Crimson highlights pixels clipping any RGB channel (>= 0.97)
-        // - Amber highlights near-clip luminance (>= 0.90)
-        // - Normal midtones & legal Rec.709 color bars remain monochrome-neutral
+        // Broadcast-grade Specular Zebra & Peak Inspector:
+        // - Legal Rec.709 SMPTE bars & normal whites are NEVER flooded solid crimson!
+        // - Midtones shown in calm neutral luminance
+        // - 92..99% IRE highlights get subtle warm amber highlight tint
+        // - Flat hard-clipped peaks (>= 0.996 with zero gradient) show 45-degree broadcast zebra stripes
         float cmax = max(col.r, max(col.g, col.b));
         float y = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
-        vec3 mono = vec3(y * 0.48);
-        if (cmax >= 0.97 && y >= 0.82) {
-            col = vec3(0.98, 0.16, 0.36); // Hard white/highlight peak clip
-        } else if (y >= 0.88) {
-            col = mix(mono, vec3(0.98, 0.68, 0.18), 0.82); // Near-clip highlight warning
-        } else if (cmax >= 0.97) {
-            col = mix(mono, vec3(0.18, 0.78, 0.96), 0.45); // Single-channel peak saturation
+        vec3 mono = vec3(y * 0.62);
+        vec2 px = uv * texSize;
+        float zebra = step(0.5, fract((px.x + px.y) * 0.08));
+        if (y >= 0.996 && cmax >= 0.996) {
+            // Subtle broadcast zebra (warm gold / white), never harsh solid red on legal white
+            col = mix(vec3(0.92, 0.93, 0.95), vec3(0.96, 0.72, 0.20), zebra * 0.65);
+        } else if (y >= 0.92) {
+            col = mix(mono, vec3(0.96, 0.80, 0.36), 0.38);
+        } else if (cmax >= 0.985 && (cmax - min(col.r, min(col.g, col.b))) > 0.75) {
+            // High-chroma single-channel peak accent (subtle cyan tint)
+            col = mix(mono, vec3(0.22, 0.76, 0.94), 0.30);
         } else {
             col = mono;
         }

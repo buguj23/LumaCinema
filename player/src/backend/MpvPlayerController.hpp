@@ -74,21 +74,30 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(bool engineActive READ engineActive NOTIFY engineStateChanged)
     Q_PROPERTY(bool hasMedia READ hasMedia NOTIFY mediaStateChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY playbackStateChanged)
+    Q_PROPERTY(bool eofReached READ eofReached NOTIFY playbackStateChanged)
+    Q_PROPERTY(bool isAudioOnly READ isAudioOnly NOTIFY mediaInfoChanged)
+    Q_PROPERTY(bool isLiveStream READ isLiveStream NOTIFY mediaStateChanged)
+    Q_PROPERTY(QString hdrFormatTag READ hdrFormatTag NOTIFY mediaInfoChanged)
+    Q_PROPERTY(double resumedFromSec READ resumedFromSec NOTIFY mediaStateChanged)
     Q_PROPERTY(double position READ position NOTIFY positionChanged)
     Q_PROPERTY(double duration READ duration NOTIFY mediaStateChanged)
     Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY audioStateChanged)
     Q_PROPERTY(bool muted READ muted WRITE setMuted NOTIFY audioStateChanged)
     Q_PROPERTY(double speed READ speed WRITE setSpeed NOTIFY playbackStateChanged)
     Q_PROPERTY(QString currentPath READ currentPath NOTIFY mediaStateChanged)
+    Q_PROPERTY(int currentSourceId READ currentSourceId NOTIFY mediaStateChanged)
     Q_PROPERTY(QString mediaTitle READ mediaTitle NOTIFY mediaStateChanged)
     Q_PROPERTY(QString backendMode READ backendMode NOTIFY backendChanged)
     Q_PROPERTY(bool directHdrActive READ directHdrActive NOTIFY backendChanged)
     Q_PROPERTY(bool hwdecEnabled READ hwdecEnabled WRITE setHwdecEnabled NOTIFY mediaInfoChanged)
+    Q_PROPERTY(QString endAction READ endAction WRITE setEndAction NOTIFY playbackStateChanged)
+    Q_PROPERTY(QString screenshotMode READ screenshotMode WRITE setScreenshotMode NOTIFY playbackStateChanged)
 
     // MyPlayerGO HDR Tone-Mapping, Look & Real Post-Processing Properties
     Q_PROPERTY(QString toneMode READ toneMode WRITE setToneMode NOTIFY enhanceChanged)
     Q_PROPERTY(QString toneMapping READ toneMapping WRITE setToneMapping NOTIFY enhanceChanged)
     Q_PROPERTY(QString gamutMode READ gamutMode WRITE setGamutMode NOTIFY enhanceChanged)
+    Q_PROPERTY(QString shaderPreset READ shaderPreset WRITE setShaderPreset NOTIFY enhanceChanged)
     Q_PROPERTY(double toneLiftFactor READ toneLiftFactor NOTIFY enhanceChanged)
     Q_PROPERTY(int hdrAnalysisMode READ hdrAnalysisMode WRITE setHdrAnalysisMode NOTIFY enhanceChanged)
     Q_PROPERTY(bool abSplitEnabled READ abSplitEnabled WRITE setAbSplitEnabled NOTIFY enhanceChanged)
@@ -103,7 +112,7 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(bool islandGlassEnabled READ islandGlassEnabled WRITE setIslandGlassEnabled NOTIFY enhanceChanged)
     Q_PROPERTY(bool hdrSubtitleDim READ hdrSubtitleDim WRITE setHdrSubtitleDim NOTIFY enhanceChanged)
 
-    // Picture geometry, subtitles, delays & queue
+    // Picture geometry, full subtitle style panel, delays & queue
     Q_PROPERTY(QRectF videoRect READ videoRect NOTIFY videoRectChanged)
     Q_PROPERTY(QString aspectMode READ aspectMode WRITE setAspectMode NOTIFY pictureChanged)
     Q_PROPERTY(double videoZoom READ videoZoom WRITE setVideoZoom NOTIFY pictureChanged)
@@ -112,6 +121,12 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(double audioDelay READ audioDelay WRITE setAudioDelay NOTIFY timingOffsetChanged)
     Q_PROPERTY(double subScale READ subScale WRITE setSubScale NOTIFY timingOffsetChanged)
     Q_PROPERTY(int subPos READ subPos WRITE setSubPos NOTIFY timingOffsetChanged)
+    Q_PROPERTY(QString subFont READ subFont WRITE setSubFont NOTIFY timingOffsetChanged)
+    Q_PROPERTY(QString subColor READ subColor WRITE setSubColor NOTIFY timingOffsetChanged)
+    Q_PROPERTY(double subBorderSize READ subBorderSize WRITE setSubBorderSize NOTIFY timingOffsetChanged)
+    Q_PROPERTY(double subBgOpacity READ subBgOpacity WRITE setSubBgOpacity NOTIFY timingOffsetChanged)
+    Q_PROPERTY(bool subAssPreserve READ subAssPreserve WRITE setSubAssPreserve NOTIFY timingOffsetChanged)
+    Q_PROPERTY(QString secondarySubPos READ secondarySubPos WRITE setSecondarySubPos NOTIFY timingOffsetChanged)
     Q_PROPERTY(int seekStepSec READ seekStepSec WRITE setSeekStepSec NOTIFY timingOffsetChanged)
     Q_PROPERTY(int chapterIndex READ chapterIndex NOTIFY tracksChanged)
     Q_PROPERTY(QString chapterTitle READ chapterTitle NOTIFY tracksChanged)
@@ -121,9 +136,11 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(int queueCount READ queueCount NOTIFY queueChanged)
     Q_PROPERTY(int queueIndex READ queueIndex NOTIFY queueChanged)
 
-    // MediaInfo & Tracks
+    // MediaInfo, Live Stats & Tracks
     Q_PROPERTY(QVariantMap mediaInfo READ mediaInfo NOTIFY mediaInfoChanged)
     Q_PROPERTY(double videoBitrateKbps READ videoBitrateKbps NOTIFY bitrateChanged)
+    Q_PROPERTY(QVariantList bitrateHistory READ bitrateHistory NOTIFY bitrateChanged)
+    Q_PROPERTY(QVariantMap liveStats READ liveStats NOTIFY bitrateChanged)
     Q_PROPERTY(QVariantList audioTracks READ audioTracks NOTIFY tracksChanged)
     Q_PROPERTY(QVariantList subtitleTracks READ subtitleTracks NOTIFY tracksChanged)
     Q_PROPERTY(QVariantList chapters READ chapters NOTIFY tracksChanged)
@@ -146,21 +163,30 @@ public:
 
     bool engineActive() const { return m_engineActive; }
     bool hasMedia() const { return !m_currentPath.isEmpty(); }
-    bool paused() const { return m_paused; }
+    bool paused() const { return m_directHdrActive ? m_directLauncher->isPaused() : m_paused; }
+    bool eofReached() const { return m_eofReached; }
+    bool isAudioOnly() const { return m_isAudioOnly; }
+    bool isLiveStream() const { return m_isLiveStream; }
+    QString hdrFormatTag() const { return m_hdrFormatTag; }
+    double resumedFromSec() const { return m_resumedFromSec; }
     double position() const { return m_position; }
     double duration() const { return m_duration; }
     double volume() const { return m_volume; }
     bool muted() const { return m_muted; }
     double speed() const { return m_speed; }
     QString currentPath() const { return m_currentPath; }
+    int currentSourceId() const { return m_currentSourceId; }
     QString mediaTitle() const { return m_mediaTitle; }
     QString backendMode() const { return m_directHdrActive ? QStringLiteral("cinema-direct-waylandvk") : QStringLiteral("embedded-qt-gl-16f"); }
     bool directHdrActive() const { return m_directHdrActive; }
     bool hwdecEnabled() const { return m_hwdecEnabled; }
+    QString endAction() const { return m_endAction; }
+    QString screenshotMode() const { return m_screenshotMode; }
 
     QString toneMode() const { return m_toneMode; }
     QString toneMapping() const { return m_toneMapping; }
     QString gamutMode() const { return m_gamutMode; }
+    QString shaderPreset() const { return m_shaderPreset; }
     double toneLiftFactor() const;
     int hdrAnalysisMode() const { return m_hdrAnalysisMode; }
     bool abSplitEnabled() const { return m_abSplitEnabled; }
@@ -183,6 +209,12 @@ public:
     double audioDelay() const { return m_audioDelay; }
     double subScale() const { return m_subScale; }
     int subPos() const { return m_subPos; }
+    QString subFont() const { return m_subFont; }
+    QString subColor() const { return m_subColor; }
+    double subBorderSize() const { return m_subBorderSize; }
+    double subBgOpacity() const { return m_subBgOpacity; }
+    bool subAssPreserve() const { return m_subAssPreserve; }
+    QString secondarySubPos() const { return m_secondarySubPos; }
     int seekStepSec() const { return m_seekStepSec; }
     int chapterIndex() const { return m_chapterIndex; }
     QString chapterTitle() const { return m_chapterTitle; }
@@ -194,6 +226,8 @@ public:
 
     QVariantMap mediaInfo() const { return m_mediaInfo; }
     double videoBitrateKbps() const { return m_videoBitrateKbps; }
+    QVariantList bitrateHistory() const { return m_bitrateHistory; }
+    QVariantMap liveStats() const { return m_liveStats; }
     QVariantList audioTracks() const { return m_audioTracks; }
     QVariantList subtitleTracks() const { return m_subtitleTracks; }
     QVariantList chapters() const { return m_chapters; }
@@ -204,25 +238,40 @@ public:
     QString hwdecReason() const { return m_hwdecReason; }
     QString lastError() const { return m_lastError; }
 
+    // Silent settings restore bracket (prevents OSD popups & redundant mpv writes on startup)
+    Q_INVOKABLE void beginSettingsRestore() { m_suppressOsd = true; }
+    Q_INVOKABLE void endSettingsRestore() { m_suppressOsd = false; }
+
     // Playback commands (httpHeaders passed strictly in-memory via mpv http-header-fields!)
     Q_INVOKABLE void loadMedia(const QString &pathOrUrl,
                                double resumeSec = 0.0,
                                const QString &displayTitle = QString(),
-                               const QStringList &httpHeaders = QStringList());
-    Q_INVOKABLE void setQueue(const QStringList &paths, const QStringList &titles, int startIndex);
+                               const QStringList &httpHeaders = QStringList(),
+                               int sourceId = 0,
+                               bool liveStream = false);
+    Q_INVOKABLE void loadLiveChannel(const QString &url, const QString &channelName);
+    Q_INVOKABLE void setQueue(const QStringList &paths,
+                              const QStringList &titles,
+                              int startIndex,
+                              const QVariantList &sourceIds = QVariantList(),
+                              const QVariantList &headersList = QVariantList());
     Q_INVOKABLE bool playNextInQueue();
     Q_INVOKABLE bool playPrevInQueue();
     Q_INVOKABLE void togglePause();
     Q_INVOKABLE void setPaused(bool pause);
+    Q_INVOKABLE void replayFromStart();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void seekAbsolute(double seconds);
     Q_INVOKABLE void seekRelative(double deltaSeconds);
+    Q_INVOKABLE void seekFraction(double frac);
     Q_INVOKABLE void frameStep();
     Q_INVOKABLE void frameBackStep();
     Q_INVOKABLE void setVolume(double vol);
     Q_INVOKABLE void setMuted(bool mute);
     Q_INVOKABLE void setSpeed(double spd);
     Q_INVOKABLE void setHwdecEnabled(bool enabled);
+    Q_INVOKABLE void setEndAction(const QString &action);
+    Q_INVOKABLE void setScreenshotMode(const QString &mode);
     Q_INVOKABLE void selectAudioTrack(int trackId);
     Q_INVOKABLE void selectSubtitleTrack(int trackId);
     Q_INVOKABLE void selectSecondarySubtitleTrack(int trackId);
@@ -233,6 +282,12 @@ public:
     Q_INVOKABLE void adjustAudioDelay(double delta);
     Q_INVOKABLE void setSubScale(double scale);
     Q_INVOKABLE void setSubPos(int pos);
+    Q_INVOKABLE void setSubFont(const QString &fontFamily);
+    Q_INVOKABLE void setSubColor(const QString &hexColor);
+    Q_INVOKABLE void setSubBorderSize(double px);
+    Q_INVOKABLE void setSubBgOpacity(double opacity);
+    Q_INVOKABLE void setSubAssPreserve(bool preserve);
+    Q_INVOKABLE void setSecondarySubPos(const QString &posMode);
     Q_INVOKABLE void setSeekStepSec(int sec);
     Q_INVOKABLE void setAspectMode(const QString &mode);
     Q_INVOKABLE void setVideoZoom(double zoom);
@@ -246,6 +301,7 @@ public:
     Q_INVOKABLE void showOsd(const QString &text);
     Q_INVOKABLE void clearError();
     Q_INVOKABLE void flushProgress();
+    Q_INVOKABLE void clearResumeHint();
 
     // Cinema Direct HDR native Wayland/Vulkan gpu-next handoff
     Q_INVOKABLE void launchCinemaDirectHdr();
@@ -255,6 +311,7 @@ public:
     Q_INVOKABLE void setToneMode(const QString &mode);
     Q_INVOKABLE void setToneMapping(const QString &curve);
     Q_INVOKABLE void setGamutMode(const QString &mode);
+    Q_INVOKABLE void setShaderPreset(const QString &preset);
     Q_INVOKABLE void setHdrAnalysisMode(int mode);
     Q_INVOKABLE void setAbSplitEnabled(bool enabled);
     Q_INVOKABLE void setAbSplitPos(double pos);
@@ -289,8 +346,10 @@ signals:
     void osdChanged();
     void queueChanged();
     void errorOccurred(const QString &msg);
-    void progressSnapshot(const QString &path, const QString &title, double position, double duration);
-    void playbackFinished(const QString &path, double position, double duration);
+    void hdrSplashTriggered(const QString &formatTag);
+    void progressSnapshot(const QString &path, const QString &title, double position, double duration, int sourceId);
+    void playbackFinished(const QString &path, double position, double duration, int sourceId);
+    void closePlayerRequested();
 
 private slots:
     void drainMpvEvents();
@@ -298,13 +357,17 @@ private slots:
 
 private:
     void initMpv();
+    void syncTimers();
     void applyMyPlayerGoToneCurve();
-    void applySubtitleDimming();
+    void applySubtitleStyle();
+    void applyShaderPreset();
     void refreshMediaInfo();
     void refreshTracksAndChapters();
     void refreshVideoRect();
     void applyHwDecRouting(const QString &codec);
     QString buildDirectShaderOpts() const;
+    static bool isAudioPath(const QString &path);
+    static bool detectLiveUrl(const QString &path);
 
     mpv_handle *m_mpv = nullptr;
     VulkanTelemetry *m_vulkan = nullptr;
@@ -315,15 +378,25 @@ private:
 
     bool m_engineActive = false;
     bool m_renderContextReady = false;
+    bool m_suppressOsd = false;
     QString m_currentPath;
+    int m_currentSourceId = 0;
     QStringList m_currentHttpHeaders;
     QString m_pendingPath;
     QString m_pendingTitle;
     QStringList m_pendingHeaders;
     double m_pendingResumeSec = 0.0;
+    int m_pendingSourceId = 0;
+    bool m_pendingLiveStream = false;
+    QString m_pendingScreenshotPath;
     QString m_mediaTitle;
     bool m_hasExplicitTitle = false;
     bool m_paused = true;
+    bool m_eofReached = false;
+    bool m_isAudioOnly = false;
+    bool m_isLiveStream = false;
+    QString m_hdrFormatTag;
+    double m_resumedFromSec = 0.0;
     double m_position = 0.0;
     double m_duration = 0.0;
     double m_volume = 100.0;
@@ -331,11 +404,14 @@ private:
     double m_speed = 1.0;
     bool m_directHdrActive = false;
     bool m_hwdecEnabled = true;
+    QString m_endAction = QStringLiteral("pause");
+    QString m_screenshotMode = QStringLiteral("save");
 
     // MyPlayerGO HDR Tone Look & Enhance state
     QString m_toneMode = QStringLiteral("standard");
     QString m_toneMapping = QStringLiteral("bt.2390");
     QString m_gamutMode = QStringLiteral("perceptual");
+    QString m_shaderPreset = QStringLiteral("none");
     int m_hdrAnalysisMode = 0;
     bool m_abSplitEnabled = false;
     double m_abSplitPos = 0.5;
@@ -354,6 +430,8 @@ private:
 
     QVariantMap m_mediaInfo;
     double m_videoBitrateKbps = 0.0;
+    QVariantList m_bitrateHistory;
+    QVariantMap m_liveStats;
     QVariantList m_audioTracks;
     QVariantList m_subtitleTracks;
     QVariantList m_chapters;
@@ -368,6 +446,12 @@ private:
     double m_audioDelay = 0.0;
     double m_subScale = 1.0;
     int m_subPos = 96;
+    QString m_subFont;
+    QString m_subColor = QStringLiteral("#FFFFFF");
+    double m_subBorderSize = 2.2;
+    double m_subBgOpacity = 0.0;
+    bool m_subAssPreserve = true;
+    QString m_secondarySubPos = QStringLiteral("top");
     int m_seekStepSec = 10;
     int m_chapterIndex = -1;
     QString m_chapterTitle;
@@ -376,6 +460,8 @@ private:
     bool m_autoPlayNext = true;
     QStringList m_queuePaths;
     QStringList m_queueTitles;
+    QList<int> m_queueSourceIds;
+    QList<QStringList> m_queueHeaders;
     int m_queueIndex = -1;
 
     QTimer *m_osdTimer = nullptr;

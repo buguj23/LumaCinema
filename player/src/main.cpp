@@ -1,6 +1,7 @@
 #include "audio/PipeWireController.hpp"
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvVideoItem.hpp"
+#include "core/DesktopBridge.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "ipc/HubClient.hpp"
 #include "ipc/MprisService.hpp"
@@ -122,15 +123,16 @@ int main(int argc, char *argv[]) {
     luma::MpvPlayerController player(&vulkan, &pipewire);
     luma::MprisService mpris(&player);
     luma::HubClient hub;
+    luma::DesktopBridge desktop;
     luma::VerificationServer verifyServer(&player, verifyEnabled, parser.value(verifySockOpt));
 
     QObject::connect(&player, &luma::MpvPlayerController::progressSnapshot,
-                     &hub, [&hub](const QString &path, const QString &title, double pos, double dur) {
-                         hub.saveProgress(path, title, pos, dur);
+                     &hub, [&hub](const QString &path, const QString &title, double pos, double dur, int sourceId) {
+                         hub.saveProgress(path, title, pos, dur, sourceId);
                      });
     QObject::connect(&player, &luma::MpvPlayerController::playbackFinished,
-                     &hub, [&hub, &player](const QString &path, double pos, double dur) {
-                         hub.saveProgress(path, player.mediaTitle(), pos, dur);
+                     &hub, [&hub, &player](const QString &path, double pos, double dur, int sourceId) {
+                         hub.saveProgress(path, player.mediaTitle(), pos, dur, sourceId);
                      });
 
     QQmlApplicationEngine engine;
@@ -139,6 +141,7 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty(QStringLiteral("vulkan"), &vulkan);
     engine.rootContext()->setContextProperty(QStringLiteral("pipewire"), &pipewire);
     engine.rootContext()->setContextProperty(QStringLiteral("hub"), &hub);
+    engine.rootContext()->setContextProperty(QStringLiteral("desktop"), &desktop);
     engine.rootContext()->setContextProperty(QStringLiteral("verifyServer"), &verifyServer);
 
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed,
@@ -162,7 +165,8 @@ int main(int argc, char *argv[]) {
         QTimer::singleShot(150, &player, [&player, firstMedia, launchDirect]() {
             player.loadMedia(firstMedia);
             if (launchDirect) {
-                QTimer::singleShot(250, &player, &luma::MpvPlayerController::launchCinemaDirectHdr);
+                // launchCinemaDirectHdr immediately clears any pending embedded load — zero dual-playback race!
+                player.launchCinemaDirectHdr();
             }
         });
     }

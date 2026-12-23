@@ -86,9 +86,10 @@ PipeWireController::~PipeWireController() {
             pw_main_loop_quit(m_scanState->activeLoop);
         }
     }
-    // 2. Drain dedicated scan pool BEFORE calling pw_deinit() — eliminates destructor race!
-    m_scanPool.waitForDone(2000);
-    pw_deinit();
+    // 2. Drain dedicated scan pool BEFORE calling pw_deinit() — only deinit if worker truly finished!
+    if (m_scanPool.waitForDone(2000)) {
+        pw_deinit();
+    }
 }
 
 void PipeWireController::refreshSinks() {

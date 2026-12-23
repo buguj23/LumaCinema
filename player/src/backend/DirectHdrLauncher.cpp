@@ -15,7 +15,9 @@
 #include <QTimer>
 
 #ifdef Q_OS_UNIX
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace luma {
@@ -23,18 +25,56 @@ namespace luma {
 DirectHdrLauncher::DirectHdrLauncher(QObject *parent)
     : QObject(parent), m_emitter(std::make_shared<SafeEmitter<DirectHdrLauncher>>(this)) {
     m_pollTimer = new QTimer(this);
-    m_pollTimer->setInterval(2000);
-    connect(m_pollTimer, &QTimer::timeout, this, &DirectHdrLauncher::pollPositionAsync);
+    m_pollTimer->setInterval(1500);
+    connect(m_pollTimer, &QTimer::timeout, this, &DirectHdrLauncher::pollStateAsync);
 }
 
 DirectHdrLauncher::~DirectHdrLauncher() {
     m_emitter->invalidate();
-    stop();
+    stop(true);
+}
+
+QString DirectHdrLauncher::sanitizeHeaderValue(const QString &raw) {
+    QString out = raw;
+    out.remove(QLatin1Char('\r'));
+    out.remove(QLatin1Char('\n'));
+    out.remove(QChar(0));
+    return out.trimmed();
+}
+
+bool DirectHdrLauncher::writePrivateFile0600(const QString &path, const QByteArray &data) {
+#ifdef Q_OS_UNIX
+    const QByteArray utf8 = path.toUtf8();
+    ::unlink(utf8.constData());
+    // Atomic 0600 permissions from creation — zero TOCTOU race window!
+    const int fd = ::open(utf8.constData(), O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    qint64 written = 0;
+    while (written < data.size()) {
+        const ssize_t n = ::write(fd, data.constData() + written, static_cast<size_t>(data.size() - written));
+        if (n <= 0) {
+            ::close(fd);
+            ::unlink(utf8.constData());
+            return false;
+        }
+        written += n;
+    }
+    ::close(fd);
+    return true;
+#else
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    return f.write(data) == data.size();
+#endif
 }
 
 QString DirectHdrLauncher::findWorkingMpvBinary(QString *diagOut) {
+    static QString s_cachedHealthyMpv;
+    if (!s_cachedHealthyMpv.isEmpty() && QFileInfo::exists(s_cachedHealthyMpv)) {
+        return s_cachedHealthyMpv;
+    }
+
     QStringList candidates;
-    // Prefer distro system mpv first so broken user-local builds (e.g. missing libplacebo.so.360) don't crash Direct HDR!
     if (QFileInfo::exists(QStringLiteral("/usr/bin/mpv"))) {
         candidates << QStringLiteral("/usr/bin/mpv");
     }
@@ -47,7 +87,8 @@ QString DirectHdrLauncher::findWorkingMpvBinary(QString *diagOut) {
     for (const QString &bin : candidates) {
         QProcess probe;
         probe.start(bin, {QStringLiteral("--version")});
-        if (probe.waitForFinished(1500) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
+        if (probe.waitForFinished(1200) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
+            s_cachedHealthyMpv = bin;
             return bin;
         }
         lastErr = QString::fromUtf8(probe.readAllStandardError()).trimmed();
@@ -76,7 +117,7 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     if (p.mediaPath.isEmpty()) {
         return false;
     }
-    stop();
+    stop(true);
 
     QString probeDiag;
     const QString mpvBin = findWorkingMpvBinary(&probeDiag);
@@ -113,23 +154,24 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
          << QStringLiteral("--speed=%1").arg(p.speed, 0, 'f', 3)
          << QStringLiteral("--sub-delay=%1").arg(p.subDelay, 0, 'f', 2)
          << QStringLiteral("--audio-delay=%1").arg(p.audioDelay, 0, 'f', 2)
-         << QStringLiteral("--sub-color=%1").arg(p.hdrSubtitleDim ? QStringLiteral("#D4D8E0") : QStringLiteral("#FFFFFF"))
+         << QStringLiteral("--sub-color=%1").arg((p.hdrSubtitleDim && p.isHdr) ? QStringLiteral("#D4D8E0") : QStringLiteral("#FFFFFF"))
          << QStringLiteral("--start=%1").arg(p.startPosition, 0, 'f', 2)
          << QStringLiteral("--input-ipc-server=%1").arg(m_ipcPath)
          << QStringLiteral("--title=LumaCinema · Direct HDR — %1").arg(p.mediaTitle);
 
-    // Pass remote HTTP auth headers strictly via a private 0600 include file (ZERO secrets in /proc/<pid>/cmdline!)
+    // Pass remote HTTP auth headers strictly via atomic 0600 temp include file (sanitized against \r\n injection!)
     if (!p.httpHeaders.isEmpty()) {
-        m_headerCfgPath = runtimeDir + QStringLiteral("/lumacinema-direct-%1-hdr.conf").arg(pid);
-        QFile cfg(m_headerCfgPath);
-        if (cfg.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-#ifdef Q_OS_UNIX
-            ::chmod(m_headerCfgPath.toUtf8().constData(), 0600);
-#endif
-            const QString joined = p.httpHeaders.join(QLatin1Char(','));
-            cfg.write(("http-header-fields=" + joined + "\n").toUtf8());
-            cfg.close();
-            args << QStringLiteral("--include=%1").arg(m_headerCfgPath);
+        QStringList cleanHdrs;
+        for (const QString &h : p.httpHeaders) {
+            const QString c = sanitizeHeaderValue(h);
+            if (!c.isEmpty()) cleanHdrs << c;
+        }
+        if (!cleanHdrs.isEmpty()) {
+            m_headerCfgPath = runtimeDir + QStringLiteral("/lumacinema-direct-%1-hdr.conf").arg(pid);
+            const QByteArray payload = ("http-header-fields=" + cleanHdrs.join(QLatin1Char(',')) + "\n").toUtf8();
+            if (writePrivateFile0600(m_headerCfgPath, payload)) {
+                args << QStringLiteral("--include=%1").arg(m_headerCfgPath);
+            }
         }
     }
 
@@ -148,10 +190,10 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
              << QStringLiteral("--glsl-shader-opts=%1").arg(p.shaderOpts);
     }
 
-    // Never pass embedded credentials on command line
     args << UrlSanitizer::redact(p.mediaPath);
 
     m_lastSyncedPos = p.startPosition;
+    m_paused = false;
     m_proc = new QProcess(this);
     m_proc->setProcessChannelMode(QProcess::SeparateChannels);
 
@@ -167,16 +209,16 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
 
         const bool wasActive = m_active;
         m_active = false;
+        m_paused = true;
         if (wasActive) {
+            emit pausedChanged(true);
             emit activeChanged(false);
         }
 
-        // Always restore the last synced timestamp when the external mpv window closes!
         if (m_lastSyncedPos >= 0.0) {
             emit positionSynced(m_lastSyncedPos, true);
         }
 
-        // Surface real errors when mpv crashes or exits abnormally (exitCode 0 or 4=quit-watch-later are normal)
         if (exitStatus != QProcess::NormalExit || (exitCode != 0 && exitCode != 4)) {
             QString summary = stderrText.section(QLatin1Char('\n'), -2).trimmed();
             if (summary.isEmpty()) {
@@ -187,7 +229,7 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     });
 
     m_proc->start(mpvBin, args);
-    m_active = m_proc->waitForStarted(3000);
+    m_active = m_proc->waitForStarted(2500);
     if (!m_active) {
         const QString msg = QStringLiteral("无法启动 Cinema Direct HDR (%1)").arg(mpvBin);
         cleanupTempFiles();
@@ -200,13 +242,13 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
 
     m_pollTimer->start();
     emit activeChanged(true);
+    emit pausedChanged(false);
     return true;
 }
 
-void DirectHdrLauncher::stop() {
+void DirectHdrLauncher::stop(bool waitSynchronously) {
     m_pollTimer->stop();
     if (m_proc) {
-        // Grab final position synchronously ONLY during explicit user stop (quick local IPC <=50ms)
         if (!m_ipcPath.isEmpty() && QFileInfo::exists(m_ipcPath)) {
             QLocalSocket sock;
             sock.connectToServer(m_ipcPath);
@@ -220,20 +262,43 @@ void DirectHdrLauncher::stop() {
                         m_lastSyncedPos = pos;
                     }
                 }
+                sock.write("{\"command\":[\"quit\"]}\n");
+                sock.flush();
+                sock.waitForBytesWritten(30);
             }
         }
-        m_proc->disconnect(this);
-        m_proc->terminate();
-        if (!m_proc->waitForFinished(1500)) {
-            m_proc->kill();
-            m_proc->waitForFinished(500);
+        if (waitSynchronously) {
+            m_proc->disconnect(this);
+            m_proc->terminate();
+            if (!m_proc->waitForFinished(800)) {
+                m_proc->kill();
+                m_proc->waitForFinished(300);
+            }
+            m_proc->deleteLater();
+            m_proc = nullptr;
+            cleanupTempFiles();
+        } else {
+            // Non-blocking GUI stop: terminate gracefully and kill via fallback timer if hung
+            QProcess *proc = m_proc;
+            m_proc->disconnect(this);
+            m_proc = nullptr;
+            proc->terminate();
+            connect(proc, &QProcess::finished, proc, &QObject::deleteLater);
+            QTimer::singleShot(1200, proc, [proc]() {
+                if (proc->state() != QProcess::NotRunning) {
+                    proc->kill();
+                }
+            });
+            cleanupTempFiles();
         }
-        m_proc->deleteLater();
-        m_proc = nullptr;
+    } else {
+        cleanupTempFiles();
     }
-    cleanupTempFiles();
+
     if (m_active) {
         m_active = false;
+        m_paused = true;
+        emit pausedChanged(true);
         emit activeChanged(false);
         if (m_lastSyncedPos >= 0.0) {
             emit positionSynced(m_lastSyncedPos, true);
@@ -241,7 +306,7 @@ void DirectHdrLauncher::stop() {
     }
 }
 
-void DirectHdrLauncher::pollPositionAsync() {
+void DirectHdrLauncher::pollStateAsync() {
     if (!m_active || m_ipcPath.isEmpty()) return;
     const QString ipc = m_ipcPath;
     auto emitter = m_emitter;
@@ -250,40 +315,89 @@ void DirectHdrLauncher::pollPositionAsync() {
         QLocalSocket sock;
         sock.connectToServer(ipc);
         if (!sock.waitForConnected(50)) return;
-        sock.write("{\"command\":[\"get_property\",\"time-pos\"]}\n");
+        sock.write("{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n"
+                   "{\"command\":[\"get_property\",\"pause\"],\"request_id\":2}\n");
         sock.flush();
-        if (sock.waitForReadyRead(80)) {
-            const QJsonDocument doc = QJsonDocument::fromJson(sock.readLine());
-            const double pos = doc.object().value(QStringLiteral("data")).toDouble(-1.0);
-            if (pos >= 0.0) {
-                emitter->post([pos](DirectHdrLauncher *self) {
+
+        double pos = -1.0;
+        int pauseState = -1;
+        for (int tries = 0; tries < 4 && (pos < 0.0 || pauseState < 0); ++tries) {
+            if (!sock.canReadLine() && !sock.waitForReadyRead(60)) break;
+            while (sock.canReadLine()) {
+                const QJsonObject obj = QJsonDocument::fromJson(sock.readLine()).object();
+                const int rid = obj.value(QStringLiteral("request_id")).toInt();
+                if (rid == 1 && obj.value(QStringLiteral("error")).toString() == QStringLiteral("success")) {
+                    pos = obj.value(QStringLiteral("data")).toDouble(-1.0);
+                } else if (rid == 2 && obj.value(QStringLiteral("error")).toString() == QStringLiteral("success")) {
+                    pauseState = obj.value(QStringLiteral("data")).toBool() ? 1 : 0;
+                }
+            }
+        }
+
+        if (pos >= 0.0 || pauseState >= 0) {
+            emitter->post([pos, pauseState](DirectHdrLauncher *self) {
+                if (!self->m_active) return;
+                if (pos >= 0.0) {
                     self->m_lastSyncedPos = pos;
                     emit self->positionSynced(pos, false);
-                });
-            }
+                }
+                if (pauseState >= 0) {
+                    const bool p = (pauseState == 1);
+                    if (self->m_paused != p) {
+                        self->m_paused = p;
+                        emit self->pausedChanged(p);
+                    }
+                }
+            });
         }
     });
 }
 
-void DirectHdrLauncher::pushShaderOptsAsync(const QString &shaderOpts) {
+void DirectHdrLauncher::sendCommandAsync(const QJsonArray &command) {
     if (!m_active || m_ipcPath.isEmpty()) return;
     const QString ipc = m_ipcPath;
-    QThreadPool::globalInstance()->start([ipc, shaderOpts]() {
+    QThreadPool::globalInstance()->start([ipc, command]() {
         if (!QFileInfo::exists(ipc)) return;
         QLocalSocket sock;
         sock.connectToServer(ipc);
         if (!sock.waitForConnected(40)) return;
-        const QJsonObject cmd{
-            {QStringLiteral("command"), QJsonArray{QStringLiteral("set_property"),
-                                                   QStringLiteral("glsl-shader-opts"),
-                                                   shaderOpts}}
-        };
+        const QJsonObject cmd{{QStringLiteral("command"), command}};
         QByteArray line = QJsonDocument(cmd).toJson(QJsonDocument::Compact);
         line.append('\n');
         sock.write(line);
         sock.flush();
         sock.waitForBytesWritten(40);
     });
+}
+
+void DirectHdrLauncher::pushShaderOptsAsync(const QString &shaderOpts) {
+    sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("glsl-shader-opts"), shaderOpts});
+}
+
+void DirectHdrLauncher::setPausedAsync(bool pause) {
+    m_paused = pause;
+    emit pausedChanged(pause);
+    sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("pause"), pause});
+}
+
+void DirectHdrLauncher::seekAbsoluteAsync(double seconds) {
+    sendCommandAsync(QJsonArray{QStringLiteral("seek"), std::max(0.0, seconds), QStringLiteral("absolute")});
+}
+
+void DirectHdrLauncher::seekRelativeAsync(double deltaSeconds) {
+    sendCommandAsync(QJsonArray{QStringLiteral("seek"), deltaSeconds, QStringLiteral("relative")});
+}
+
+void DirectHdrLauncher::setVolumeAsync(double vol) {
+    sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("volume"), vol});
+}
+
+void DirectHdrLauncher::setMutedAsync(bool mute) {
+    sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("mute"), mute});
+}
+
+void DirectHdrLauncher::setSpeedAsync(double spd) {
+    sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("speed"), spd});
 }
 
 } // namespace luma

@@ -5,25 +5,38 @@
 #include <QQuickFramebufferObject>
 #include <atomic>
 #include <chrono>
-#include <functional>
 #include <memory>
+#include <mutex>
 
 struct mpv_handle;
 
 namespace luma {
 
+class FrameTimingBuffer;
 class MpvPlayerController;
 
 // Thread-safe bridge shared between GUI-thread MpvVideoItem, Qt Render-thread
-// MpvFboRenderer, and mpv internal wakeup thread — ZERO cross-thread QPointer!
+// MpvFboRenderer, and mpv internal wakeup thread — ZERO cross-thread QPointer, ZERO std::function data race!
 struct MpvRenderBridge {
     std::atomic<mpv_handle *> mpv{nullptr};
     std::atomic<bool> alive{true};
     std::atomic<bool> paused{true};
     std::atomic<bool> hasNewFrame{false};
     std::shared_ptr<SafeEmitter<class MpvVideoItem>> emitter;
-    // Render-thread-safe callback that records GPU swap timestamps directly into the controller's mutex-guarded ring buffer
-    std::function<void()> recordSwapOnRenderThread;
+
+    void setTimingBuffer(std::shared_ptr<FrameTimingBuffer> buf) {
+        std::lock_guard<std::mutex> lock(m_timingMutex);
+        m_timingBuf = std::move(buf);
+    }
+
+    std::shared_ptr<FrameTimingBuffer> timingBuffer() const {
+        std::lock_guard<std::mutex> lock(m_timingMutex);
+        return m_timingBuf;
+    }
+
+private:
+    mutable std::mutex m_timingMutex;
+    std::shared_ptr<FrameTimingBuffer> m_timingBuf;
 };
 
 class MpvVideoItem : public QQuickFramebufferObject {

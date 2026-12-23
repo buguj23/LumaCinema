@@ -133,9 +133,11 @@ public:
         mpv_render_context_render(m_renderCtx, params);
         mpv_render_context_report_swap(m_renderCtx);
 
-        // Measure REAL GPU swap cadence directly on the render thread (zero GUI-thread QueuedConnection jitter!)
-        if (isFreshVideoFrame && !m_bridge->paused.load(std::memory_order_relaxed) && m_bridge->recordSwapOnRenderThread) {
-            m_bridge->recordSwapOnRenderThread();
+        // Measure REAL GPU swap cadence directly on the render thread (mutex-guarded shared_ptr, ZERO UB!)
+        if (isFreshVideoFrame && !m_bridge->paused.load(std::memory_order_relaxed)) {
+            if (auto buf = m_bridge->timingBuffer()) {
+                buf->record();
+            }
         }
     }
 
@@ -184,17 +186,15 @@ void MpvVideoItem::setController(QObject *ctrl) {
     if (m_controller == typed) {
         return;
     }
+    if (m_controller) {
+        disconnect(m_controller, nullptr, this, nullptr);
+    }
     m_controller = typed;
     if (m_controller) {
         m_controller->ensureInitialized();
         m_bridge->mpv.store(m_controller->rawHandle(), std::memory_order_release);
         m_bridge->paused.store(m_controller->paused(), std::memory_order_relaxed);
-        auto timingBuf = m_controller->timingBuffer();
-        m_bridge->recordSwapOnRenderThread = [timingBuf]() {
-            if (timingBuf) {
-                timingBuf->record();
-            }
-        };
+        m_bridge->setTimingBuffer(m_controller->timingBuffer());
         connect(m_controller, &MpvPlayerController::playbackStateChanged, this, [this]() {
             if (m_controller) {
                 m_bridge->paused.store(m_controller->paused(), std::memory_order_relaxed);
@@ -208,7 +208,7 @@ void MpvVideoItem::setController(QObject *ctrl) {
         });
     } else {
         m_bridge->mpv.store(nullptr, std::memory_order_release);
-        m_bridge->recordSwapOnRenderThread = nullptr;
+        m_bridge->setTimingBuffer(nullptr);
     }
     emit controllerChanged();
     update();

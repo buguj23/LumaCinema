@@ -31,6 +31,7 @@ public:
 signals:
     void uiRouteRequested(const QString &route);
     void uiOverlayRequested(const QString &overlay, bool visible);
+    void uiThemeRequested(const QString &themeMode);
 
 private slots:
     void onNewConnection();

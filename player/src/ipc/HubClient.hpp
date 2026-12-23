@@ -12,12 +12,16 @@
 #include <functional>
 #include <memory>
 
+class QTimer;
+
 namespace luma {
 
 // 100% NON-BLOCKING asynchronous HubClient:
 // - Uses SafeEmitter (ZERO cross-thread QPointer UAF risk!)
 // - Uses wall-clock QElapsedTimer loop (fixes the 1.0s early-break timeout bug!)
 // - Tracks per-domain monotonic sequence numbers so slow stale responses NEVER overwrite newer UI state!
+// - Polls real `library.thumb_status` until pending == 0 (no blind 1.2s/3.5s timers!)
+// - Resolves ephemeral same-origin auth headers via `sources.resolve_headers` for authenticated replay!
 class HubClient : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
@@ -40,6 +44,8 @@ class HubClient : public QObject {
     Q_PROPERTY(QString browseParent READ browseParent NOTIFY browseChanged)
     Q_PROPERTY(QVariantList browseEntries READ browseEntries NOTIFY browseChanged)
     Q_PROPERTY(QVariantMap settings READ settings NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantMap mcpInfo READ mcpInfo NOTIFY mcpInfoChanged)
+    Q_PROPERTY(int pendingThumbs READ pendingThumbs NOTIFY thumbStatusChanged)
     Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusChanged)
     Q_PROPERTY(QString defaultVideosDir READ defaultVideosDir CONSTANT)
@@ -50,7 +56,6 @@ public:
     explicit HubClient(QObject *parent = nullptr);
     ~HubClient() override;
 
-    // Allows CTest unit tests to point HubClient at an ephemeral test Unix socket
     void setSocketPath(const QString &path) { m_socketPath = path; }
     void callRpcRawForTest(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
 
@@ -74,6 +79,8 @@ public:
     QString browseParent() const { return m_browseParent; }
     QVariantList browseEntries() const { return m_browseEntries; }
     QVariantMap settings() const { return m_settings; }
+    QVariantMap mcpInfo() const { return m_mcpInfo; }
+    int pendingThumbs() const { return m_pendingThumbs; }
     bool scanning() const { return m_scanning; }
     QString statusMessage() const { return m_statusMessage; }
     QString defaultVideosDir() const { return m_defaultVideosDir; }
@@ -91,15 +98,16 @@ public:
     Q_INVOKABLE void removeFolderBookmark(const QString &path, bool deleteItems = true);
     Q_INVOKABLE void refreshFolders();
 
-    Q_INVOKABLE void saveProgress(const QString &path, const QString &title, double position, double duration);
+    Q_INVOKABLE void saveProgress(const QString &path, const QString &title, double position, double duration, int sourceId = 0);
     Q_INVOKABLE void refreshHistory();
     Q_INVOKABLE void removeHistory(const QString &path);
     Q_INVOKABLE void clearHistory();
 
-    Q_INVOKABLE void toggleFavorite(const QString &path);
+    Q_INVOKABLE void toggleFavorite(const QString &path, int sourceId = 0);
+    Q_INVOKABLE void toggleWatched(const QString &path);
     Q_INVOKABLE void refreshFavorites();
 
-    Q_INVOKABLE void generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs = QString());
+    Q_INVOKABLE void generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs = QString(), int sourceId = 0);
     Q_INVOKABLE void deleteTicket(int id);
     Q_INVOKABLE void refreshTickets();
 
@@ -110,6 +118,7 @@ public:
     Q_INVOKABLE void closeRemoteBrowser();
     Q_INVOKABLE void deleteRemoteSource(int id);
     Q_INVOKABLE void refreshSources();
+    Q_INVOKABLE void resolveAndPlay(const QString &path, double resumeSec = 0.0, const QString &title = QString(), int sourceId = 0);
 
     Q_INVOKABLE void importIptv(const QString &sourceOrContent);
     Q_INVOKABLE void refreshIptv(const QString &group = QString(), const QString &query = QString());
@@ -118,7 +127,10 @@ public:
 
     Q_INVOKABLE void refreshSettings();
     Q_INVOKABLE void setSetting(const QString &key, const QString &value);
+    Q_INVOKABLE void resetSettings();
     Q_INVOKABLE QString getSetting(const QString &key, const QString &fallback = QString()) const;
+    Q_INVOKABLE void refreshMcpInfo();
+    Q_INVOKABLE void requestFramePreview(const QString &path, double timestampSec);
 
 signals:
     void connectionChanged();
@@ -132,18 +144,30 @@ signals:
     void iptvChanged();
     void browseChanged();
     void settingsChanged();
+    void settingsLoaded();
+    void settingUpdated(const QString &key, const QString &value);
+    void mcpInfoChanged();
+    void thumbStatusChanged();
     void scanningChanged();
     void statusChanged();
     void toastMessage(const QString &msg, bool isError);
+    void resolvedStreamReady(const QString &path, double resumeSec, const QString &title, const QStringList &httpHeaders, int sourceId);
+    void framePreviewReady(const QString &imagePath, double timestampSec);
 
 private:
     void callRpcAsync(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
     void setConnectedState(bool connected);
+    void startThumbPolling(int initialPending);
+    void pollThumbStatus();
+    void patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll = false);
 
     QString m_socketPath;
     QString m_defaultVideosDir;
     bool m_connected = false;
     bool m_scanning = false;
+    int m_pendingThumbs = 0;
+    int m_lastPolledPending = 0;
+    QTimer *m_thumbPollTimer = nullptr;
     QString m_statusMessage = QStringLiteral("独立模式（luma-hub 未连接）");
 
     QString m_lastLibQuery;
@@ -171,12 +195,14 @@ private:
     QString m_browseParent;
     QVariantList m_browseEntries;
     QVariantMap m_settings;
+    QVariantMap m_mcpInfo;
 
     std::atomic<int> m_nextId{1};
     uint64_t m_libSeq = 0;
     uint64_t m_remoteBrowseSeq = 0;
     uint64_t m_iptvSeq = 0;
     uint64_t m_localBrowseSeq = 0;
+    uint64_t m_previewSeq = 0;
     std::shared_ptr<SafeEmitter<HubClient>> m_emitter;
 };
 

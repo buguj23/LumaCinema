@@ -187,31 +187,54 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
         const QString action = params.value(QStringLiteral("action")).toString();
         bool recognized = true;
 
-        if (action == QStringLiteral("load")) {
+        if (action == QStringLiteral("load") || action == QStringLiteral("open")) {
             m_player->loadMedia(params.value(QStringLiteral("path")).toString(),
-                                params.value(QStringLiteral("resume")).toDouble(0.0));
+                                params.value(QStringLiteral("resume")).toDouble(0.0),
+                                params.value(QStringLiteral("title")).toString());
+        } else if (action == QStringLiteral("load_live")) {
+            m_player->loadLiveChannel(params.value(QStringLiteral("path")).toString(),
+                                      params.value(QStringLiteral("title")).toString());
         } else if (action == QStringLiteral("play")) {
             m_player->setPaused(false);
         } else if (action == QStringLiteral("pause")) {
             m_player->setPaused(true);
+        } else if (action == QStringLiteral("stop")) {
+            m_player->stop();
         } else if (action == QStringLiteral("toggle_pause")) {
             m_player->togglePause();
         } else if (action == QStringLiteral("seek")) {
             m_player->seekAbsolute(params.value(QStringLiteral("position")).toDouble());
-        } else if (action == QStringLiteral("tone_mode")) {
+        } else if (action == QStringLiteral("set_volume")) {
+            m_player->setVolume(params.value(QStringLiteral("value")).toDouble(100.0));
+        } else if (action == QStringLiteral("set_speed")) {
+            m_player->setSpeed(params.value(QStringLiteral("value")).toDouble(1.0));
+        } else if (action == QStringLiteral("tone_mode") || action == QStringLiteral("set_hdr_tone_mode")) {
             m_player->setToneMode(params.value(QStringLiteral("mode")).toString());
-        } else if (action == QStringLiteral("hdr_analysis")) {
-            m_player->setHdrAnalysisMode(params.value(QStringLiteral("mode")).toInt());
-        } else if (action == QStringLiteral("ab_split")) {
+        } else if (action == QStringLiteral("hdr_analysis") || action == QStringLiteral("set_hdr_analysis_mode")) {
+            const int m = params.contains(QStringLiteral("value")) ? params.value(QStringLiteral("value")).toInt()
+                                                                   : params.value(QStringLiteral("mode")).toInt();
+            m_player->setHdrAnalysisMode(m);
+        } else if (action == QStringLiteral("ab_split") || action == QStringLiteral("set_ab_compare")) {
             m_player->setAbSplitEnabled(params.value(QStringLiteral("enabled")).toBool());
             if (params.contains(QStringLiteral("pos"))) {
                 m_player->setAbSplitPos(params.value(QStringLiteral("pos")).toDouble());
+            } else if (params.contains(QStringLiteral("position"))) {
+                m_player->setAbSplitPos(params.value(QStringLiteral("position")).toDouble());
             }
-        } else if (action == QStringLiteral("enhance")) {
-            m_player->setEnhanceEnabled(params.value(QStringLiteral("enabled")).toBool());
+        } else if (action == QStringLiteral("enhance") || action == QStringLiteral("set_cas_strength")) {
+            if (params.contains(QStringLiteral("enabled"))) {
+                m_player->setEnhanceEnabled(params.value(QStringLiteral("enabled")).toBool());
+            }
             if (params.contains(QStringLiteral("strength"))) {
                 m_player->setEnhanceStrength(params.value(QStringLiteral("strength")).toDouble());
+            } else if (params.contains(QStringLiteral("value"))) {
+                m_player->setEnhanceEnabled(params.value(QStringLiteral("value")).toDouble() > 0.01);
+                m_player->setEnhanceStrength(params.value(QStringLiteral("value")).toDouble());
             }
+        } else if (action == QStringLiteral("set_shader_preset")) {
+            m_player->setShaderPreset(params.value(QStringLiteral("mode")).toString());
+        } else if (action == QStringLiteral("set_aspect_mode")) {
+            m_player->setAspectMode(params.value(QStringLiteral("mode")).toString());
         } else if (action == QStringLiteral("select_sub")) {
             m_player->selectSubtitleTrack(params.value(QStringLiteral("id")).toInt());
         } else if (action == QStringLiteral("tone_mapping")) {
@@ -219,11 +242,15 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
         } else if (action == QStringLiteral("direct_hdr")) {
             if (params.value(QStringLiteral("enabled")).toBool(true)) m_player->launchCinemaDirectHdr();
             else m_player->stopCinemaDirectHdr();
-        } else if (action == QStringLiteral("ui_route")) {
+        } else if (action == QStringLiteral("ui_route") || action == QStringLiteral("set_route")) {
             emit uiRouteRequested(params.value(QStringLiteral("route")).toString());
-        } else if (action == QStringLiteral("ui_overlay")) {
+        } else if (action == QStringLiteral("ui_overlay") || action == QStringLiteral("set_overlay") || action == QStringLiteral("set_drawer")) {
             emit uiOverlayRequested(params.value(QStringLiteral("overlay")).toString(),
                                     params.value(QStringLiteral("visible")).toBool(true));
+        } else if (action == QStringLiteral("set_theme")) {
+            emit uiThemeRequested(params.value(QStringLiteral("mode")).toString());
+        } else if (action == QStringLiteral("toggle_stats")) {
+            emit uiOverlayRequested(QStringLiteral("stats"), params.value(QStringLiteral("visible")).toBool(true));
         } else if (action == QStringLiteral("resize_window") && m_window) {
             m_window->resize(params.value(QStringLiteral("width")).toInt(1280),
                              params.value(QStringLiteral("height")).toInt(780));

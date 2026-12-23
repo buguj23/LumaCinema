@@ -2,6 +2,7 @@
 
 #include "core/SafeDispatch.hpp"
 
+#include <QJsonArray>
 #include <QObject>
 #include <QProcess>
 #include <QString>
@@ -29,6 +30,7 @@ struct DirectHdrLaunchParams {
     double subDelay = 0.0;
     double audioDelay = 0.0;
     bool hdrSubtitleDim = true;
+    bool isHdr = false;
     double startPosition = 0.0;
     int activeAudioTrack = 0;
     int activeSubtitleTrack = 0;
@@ -39,12 +41,11 @@ struct DirectHdrLaunchParams {
     QString shaderOpts;
 };
 
-// Dedicated subprocess & IPC manager for Cinema Direct HDR (mpv --vo=gpu-next).
-// Extracted from MpvPlayerController to uphold single responsibility:
-// - Probes healthy system mpv binary (avoids broken ~/.local/bin/mpv linked against missing libs)
-// - Passes HTTP auth headers strictly via a 0600 temp include file (ZERO secrets in /proc/pid/cmdline!)
-// - Captures stderr & non-zero exit codes to surface clear error messages
-// - Polls time-pos asynchronously off the GUI thread so closing the external window directly syncs progress
+// Dedicated subprocess & IPC manager for Cinema Direct HDR (mpv --vo=gpu-next):
+// - Probes & caches healthy system mpv binary (avoids broken ~/.local/bin/mpv)
+// - Passes HTTP auth headers strictly via atomic 0600 temp include file (ZERO TOCTOU, ZERO config injection!)
+// - Forwards playback controls (pause/seek/volume/mute/speed) via async IPC
+// - Polls time-pos + pause asynchronously off the GUI thread so MPRIS & progress stay accurate
 class DirectHdrLauncher : public QObject {
     Q_OBJECT
 
@@ -53,20 +54,31 @@ public:
     ~DirectHdrLauncher() override;
 
     bool isActive() const { return m_active; }
+    bool isPaused() const { return m_paused; }
     QString lastHwdecReason() const { return m_hwdecReason; }
 
     bool launch(const DirectHdrLaunchParams &params, QString *errorOut = nullptr);
-    void stop();
+    void stop(bool waitSynchronously = false);
     void pushShaderOptsAsync(const QString &shaderOpts);
+    void sendCommandAsync(const QJsonArray &command);
+    void setPausedAsync(bool pause);
+    void seekAbsoluteAsync(double seconds);
+    void seekRelativeAsync(double deltaSeconds);
+    void setVolumeAsync(double vol);
+    void setMutedAsync(bool mute);
+    void setSpeedAsync(double spd);
 
 signals:
     void activeChanged(bool active);
+    void pausedChanged(bool paused);
     void positionSynced(double positionSec, bool finalSync);
     void processError(const QString &message);
 
 private:
     static QString findWorkingMpvBinary(QString *diagOut = nullptr);
-    void pollPositionAsync();
+    static QString sanitizeHeaderValue(const QString &raw);
+    static bool writePrivateFile0600(const QString &path, const QByteArray &data);
+    void pollStateAsync();
     void cleanupTempFiles();
 
     QProcess *m_proc = nullptr;
@@ -76,6 +88,7 @@ private:
     QString m_hwdecReason;
     double m_lastSyncedPos = -1.0;
     bool m_active = false;
+    bool m_paused = false;
     std::shared_ptr<SafeEmitter<DirectHdrLauncher>> m_emitter;
 };
 

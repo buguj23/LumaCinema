@@ -117,6 +117,12 @@ vec4 hook() {
     vec2 uv = HOOKED_pos;
     vec4 src = HOOKED_tex(uv);
 
+    // Zero-overhead fast bypass when all enhancements, A/B split, and analysis overlays are off
+    if (abActive < 0.5 && toneLift <= 1.001 && casStrength <= 0.001 && sdrBoost <= 0.001 && hdrSat <= 0.001 && haMode < 0.5) {
+        return src;
+    }
+
+    vec3 lumaCoeff = (isPq > 0.5) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
     vec3 col = src.rgb;
     if (abActive > 0.5) {
         float pxDist = abs(uv.x - abSplitX) * HOOKED_size.x;
@@ -131,7 +137,7 @@ vec4 hook() {
 
     int mode = int(haMode + 0.5);
     if (mode == 1) {
-        float y = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        float y = dot(clamp(col, 0.0, 1.0), lumaCoeff);
         col = mix(col, falseColorLut(y), 0.78);
     } else if (mode == 2) {
         vec2 boxMin = vec2(0.03, 0.64);
@@ -144,8 +150,9 @@ vec4 hook() {
             float trace = 0.0;
             for (int i = 0; i < 24; ++i) {
                 float sy = (float(i) + 0.5) / 24.0;
-                vec3 s = applyToneAndColor(clamp(HOOKED_tex(vec2(local.x, sy)).rgb, 0.0, 1.0));
-                float sl = dot(s, vec3(0.2126, 0.7152, 0.0722));
+                vec3 rawS = clamp(HOOKED_tex(vec2(local.x, sy)).rgb, 0.0, 1.0);
+                vec3 s = (abActive > 0.5 && local.x < abSplitX) ? rawS : applyToneAndColor(rawS);
+                float sl = dot(s, lumaCoeff);
                 trace += smoothstep(0.042, 0.0, abs(sl - targetY)) * 0.22;
             }
             vec3 traceCol = mix(vec3(0.20, 0.88, 0.64), vec3(0.98, 0.72, 0.22), smoothstep(0.65, 0.95, targetY));
@@ -155,12 +162,19 @@ vec4 hook() {
         }
     } else if (mode == 3) {
         float cmax = max(col.r, max(col.g, col.b));
-        float y = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
-        vec3 mono = vec3(y * 0.48);
-        if (cmax >= 0.97 && y >= 0.82) col = vec3(0.98, 0.16, 0.36);
-        else if (y >= 0.88) col = mix(mono, vec3(0.98, 0.68, 0.18), 0.82);
-        else if (cmax >= 0.97) col = mix(mono, vec3(0.18, 0.78, 0.96), 0.45);
-        else col = mono;
+        float y = dot(clamp(col, 0.0, 1.0), lumaCoeff);
+        vec3 mono = vec3(y * 0.62);
+        vec2 px = uv * HOOKED_size;
+        float zebra = step(0.5, fract((px.x + px.y) * 0.08));
+        if (y >= 0.996 && cmax >= 0.996) {
+            col = mix(vec3(0.92, 0.93, 0.95), vec3(0.96, 0.72, 0.20), zebra * 0.65);
+        } else if (y >= 0.92) {
+            col = mix(mono, vec3(0.96, 0.80, 0.36), 0.38);
+        } else if (cmax >= 0.985 && (cmax - min(col.r, min(col.g, col.b))) > 0.75) {
+            col = mix(mono, vec3(0.22, 0.76, 0.94), 0.30);
+        } else {
+            col = mono;
+        }
     }
 
     return vec4(clamp(col, 0.0, 1.0), src.a);

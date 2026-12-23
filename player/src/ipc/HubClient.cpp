@@ -22,6 +22,10 @@ HubClient::HubClient(QObject *parent)
         m_defaultVideosDir = QDir::homePath();
     }
     m_browsePath = m_defaultVideosDir;
+
+    m_thumbPollTimer = new QTimer(this);
+    m_thumbPollTimer->setInterval(900);
+    connect(m_thumbPollTimer, &QTimer::timeout, this, &HubClient::pollThumbStatus);
 }
 
 HubClient::~HubClient() {
@@ -69,7 +73,6 @@ void HubClient::callRpcAsync(const QString &method, const QVariantMap &params, i
             sock.write(payload);
             sock.flush();
 
-            // Wall-clock elapsed timeout loop (FIXES P0 #1: NEVER aborts early at 1.0s on SocketTimeoutError!)
             QElapsedTimer timer;
             timer.start();
             QByteArray respData;
@@ -86,10 +89,8 @@ void HubClient::callRpcAsync(const QString &method, const QVariantMap &params, i
                 if (!sock.waitForReadyRead(step)) {
                     if (sock.error() == QLocalSocket::SocketTimeoutError &&
                         sock.state() == QLocalSocket::ConnectedState) {
-                        // Normal idle wait while hub is still processing (e.g. scan / barcode / WebDAV)
                         continue;
                     }
-                    // Peer disconnected or real I/O error
                     respData.append(sock.readAll());
                     break;
                 }
@@ -122,6 +123,68 @@ void HubClient::callRpcAsync(const QString &method, const QVariantMap &params, i
     });
 }
 
+void HubClient::startThumbPolling(int initialPending) {
+    m_pendingThumbs = initialPending;
+    m_lastPolledPending = initialPending;
+    emit thumbStatusChanged();
+    if (initialPending > 0) {
+        if (!m_thumbPollTimer->isActive()) {
+            m_thumbPollTimer->start();
+        }
+    } else {
+        m_thumbPollTimer->stop();
+    }
+}
+
+void HubClient::pollThumbStatus() {
+    callRpcAsync(QStringLiteral("library.thumb_status"), {}, 3000, [this](bool ok, const QVariantMap &res) {
+        if (!ok) {
+            m_thumbPollTimer->stop();
+            return;
+        }
+        const int pending = res.value(QStringLiteral("pending")).toInt();
+        const bool progressed = (pending < m_lastPolledPending);
+        m_pendingThumbs = pending;
+        m_lastPolledPending = pending;
+        emit thumbStatusChanged();
+
+        if (progressed || pending == 0) {
+            refreshCurrentLibrary();
+        }
+        if (pending == 0) {
+            m_thumbPollTimer->stop();
+        }
+    });
+}
+
+void HubClient::patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll) {
+    bool mutated = false;
+    for (int i = 0; i < m_libraryItems.size(); ++i) {
+        QVariantMap item = m_libraryItems[i].toMap();
+        if (clearAll || item.value(QStringLiteral("path")).toString() == path) {
+            const double dur = clearAll ? item.value(QStringLiteral("durationSec")).toDouble() : durationSec;
+            const bool finished = (!clearAll && dur > 10.0 && (resumeSec >= dur * 0.95 || (dur - resumeSec) <= 2.0));
+            const double storedPos = (clearAll || (dur > 10.0 && (resumeSec >= dur * 0.98 || (dur - resumeSec) <= 2.0)))
+                                         ? 0.0
+                                         : std::max(0.0, resumeSec);
+            item[QStringLiteral("resumeSec")] = storedPos;
+            if (!clearAll && dur > 1.0) {
+                item[QStringLiteral("durationSec")] = dur;
+            }
+            item[QStringLiteral("progress")] = (dur > 1.0) ? std::clamp(storedPos / dur, 0.0, 1.0) : 0.0;
+            if (finished) {
+                item[QStringLiteral("isWatched")] = true;
+            }
+            m_libraryItems[i] = item;
+            mutated = true;
+            if (!clearAll) break;
+        }
+    }
+    if (mutated) {
+        emit libraryChanged();
+    }
+}
+
 void HubClient::ping() {
     callRpcAsync(QStringLiteral("hub.ping"), {}, 3000, [this](bool ok, const QVariantMap &res) {
         if (ok) {
@@ -129,6 +192,8 @@ void HubClient::ping() {
                                   .arg(res.value(QStringLiteral("version")).toString(),
                                        QString::number(res.value(QStringLiteral("itemCount")).toInt()));
             emit statusChanged();
+            const int pending = res.value(QStringLiteral("pendingThumbs")).toInt();
+            if (pending > 0) startThumbPolling(pending);
             refreshAll();
         }
     });
@@ -136,6 +201,7 @@ void HubClient::ping() {
 
 void HubClient::refreshAll() {
     refreshSettings();
+    refreshMcpInfo();
     refreshCurrentLibrary();
     refreshHistory();
     refreshFavorites();
@@ -202,10 +268,9 @@ void HubClient::scanFolder(const QString &folderPath) {
                          emit toastMessage(m_statusMessage, false);
                          refreshCurrentLibrary();
                          refreshFolders();
-                         // If thumbnails are generating in background, refresh posters gently when ready
+                         // Real pending-count status polling (replaces blind 1.2s/3.5s timers!)
                          if (pendingThumbs > 0) {
-                             QTimer::singleShot(1200, this, &HubClient::refreshCurrentLibrary);
-                             QTimer::singleShot(3500, this, &HubClient::refreshCurrentLibrary);
+                             startThumbPolling(pendingThumbs);
                          }
                      } else {
                          emit toastMessage(QStringLiteral("扫描失败：请检查 luma-hub 连接与目录权限"), true);
@@ -264,7 +329,7 @@ void HubClient::refreshFolders() {
     });
 }
 
-void HubClient::saveProgress(const QString &path, const QString &title, double position, double duration) {
+void HubClient::saveProgress(const QString &path, const QString &title, double position, double duration, int sourceId) {
     const QString cleanPath = UrlSanitizer::redact(path);
     if (cleanPath.isEmpty() || duration <= 1.0) return;
     QVariantMap params;
@@ -272,9 +337,10 @@ void HubClient::saveProgress(const QString &path, const QString &title, double p
     params[QStringLiteral("title")] = title;
     params[QStringLiteral("position")] = position;
     params[QStringLiteral("duration")] = duration;
-    // Refreshes history ONLY — NEVER replaces m_libraryItems (prevents GridView scroll jump every 5s!)
-    callRpcAsync(QStringLiteral("history.save"), params, 5000, [this](bool ok, const QVariantMap &) {
+    params[QStringLiteral("sourceId")] = sourceId;
+    callRpcAsync(QStringLiteral("history.save"), params, 5000, [this, cleanPath, position, duration](bool ok, const QVariantMap &) {
         if (ok) {
+            patchLibraryProgressInPlace(cleanPath, position, duration, false);
             refreshHistory();
         }
     });
@@ -290,8 +356,9 @@ void HubClient::refreshHistory() {
 }
 
 void HubClient::removeHistory(const QString &path) {
-    callRpcAsync(QStringLiteral("history.remove"), {{QStringLiteral("path"), path}}, 5000, [this](bool ok, const QVariantMap &) {
+    callRpcAsync(QStringLiteral("history.remove"), {{QStringLiteral("path"), path}}, 5000, [this, path](bool ok, const QVariantMap &) {
         if (ok) {
+            patchLibraryProgressInPlace(path, 0.0, 0.0, false);
             refreshHistory();
         }
     });
@@ -300,26 +367,31 @@ void HubClient::removeHistory(const QString &path) {
 void HubClient::clearHistory() {
     callRpcAsync(QStringLiteral("history.clear"), {}, 5000, [this](bool ok, const QVariantMap &) {
         if (ok) {
+            patchLibraryProgressInPlace(QString(), 0.0, 0.0, true);
             refreshHistory();
             emit toastMessage(QStringLiteral("播放记录已清空"), false);
         }
     });
 }
 
-void HubClient::toggleFavorite(const QString &path) {
+void HubClient::toggleFavorite(const QString &path, int sourceId) {
     if (path.isEmpty()) return;
-    callRpcAsync(QStringLiteral("favorites.toggle"), {{QStringLiteral("path"), path}}, 5000,
+    callRpcAsync(QStringLiteral("favorites.toggle"),
+                 {{QStringLiteral("path"), path}, {QStringLiteral("sourceId"), sourceId}}, 5000,
                  [this, path](bool ok, const QVariantMap &res) {
                      if (ok) {
                          const bool fav = res.value(QStringLiteral("isFavorite")).toBool();
                          emit toastMessage(fav ? QStringLiteral("已加入收藏") : QStringLiteral("已取消收藏"), false);
-                         // Update matching item in m_libraryItems in-place so posters reflect heart state without refetching
                          bool mutated = false;
                          for (int i = 0; i < m_libraryItems.size(); ++i) {
                              QVariantMap item = m_libraryItems[i].toMap();
                              if (item.value(QStringLiteral("path")).toString() == path) {
-                                 item[QStringLiteral("isFavorite")] = fav;
-                                 m_libraryItems[i] = item;
+                                 if (!fav && m_lastLibFilter == QStringLiteral("favorites")) {
+                                     m_libraryItems.removeAt(i);
+                                 } else {
+                                     item[QStringLiteral("isFavorite")] = fav;
+                                     m_libraryItems[i] = item;
+                                 }
                                  mutated = true;
                                  break;
                              }
@@ -328,6 +400,32 @@ void HubClient::toggleFavorite(const QString &path) {
                          refreshFavorites();
                      } else {
                          emit toastMessage(QStringLiteral("收藏操作失败：luma-hub 未连接"), true);
+                     }
+                 });
+}
+
+void HubClient::toggleWatched(const QString &path) {
+    if (path.isEmpty()) return;
+    callRpcAsync(QStringLiteral("library.toggle_watched"), {{QStringLiteral("path"), path}}, 5000,
+                 [this, path](bool ok, const QVariantMap &res) {
+                     if (ok) {
+                         const bool watched = res.value(QStringLiteral("isWatched")).toBool();
+                         emit toastMessage(watched ? QStringLiteral("已标记为已看") : QStringLiteral("已标记为未看"), false);
+                         bool mutated = false;
+                         for (int i = 0; i < m_libraryItems.size(); ++i) {
+                             QVariantMap item = m_libraryItems[i].toMap();
+                             if (item.value(QStringLiteral("path")).toString() == path) {
+                                 if (watched && m_lastLibFilter == QStringLiteral("unwatched")) {
+                                     m_libraryItems.removeAt(i);
+                                 } else {
+                                     item[QStringLiteral("isWatched")] = watched;
+                                     m_libraryItems[i] = item;
+                                 }
+                                 mutated = true;
+                                 break;
+                             }
+                         }
+                         if (mutated) emit libraryChanged();
                      }
                  });
 }
@@ -341,14 +439,14 @@ void HubClient::refreshFavorites() {
     });
 }
 
-void HubClient::generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs) {
+void HubClient::generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs, int sourceId) {
     QVariantMap params;
     params[QStringLiteral("path")] = UrlSanitizer::redact(path);
     params[QStringLiteral("title")] = title;
     params[QStringLiteral("rating")] = rating;
     params[QStringLiteral("note")] = note;
     params[QStringLiteral("specs")] = specs;
-    // True 25s wall-clock timeout for full-duration 12-point Movie Barcode extraction!
+    params[QStringLiteral("sourceId")] = sourceId;
     callRpcAsync(QStringLiteral("tickets.create"), params, 25000, [this](bool ok, const QVariantMap &res) {
         if (ok && res.value(QStringLiteral("ok")).toBool()) {
             refreshTickets();
@@ -496,6 +594,28 @@ void HubClient::refreshSources() {
     });
 }
 
+void HubClient::resolveAndPlay(const QString &path, double resumeSec, const QString &title, int sourceId) {
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) return;
+    if (!(trimmed.startsWith(QStringLiteral("http://")) || trimmed.startsWith(QStringLiteral("https://")))) {
+        emit resolvedStreamReady(trimmed, resumeSec, title, QStringList{}, sourceId);
+        return;
+    }
+    callRpcAsync(QStringLiteral("sources.resolve_headers"),
+                 {{QStringLiteral("path"), trimmed}, {QStringLiteral("sourceId"), sourceId}}, 4000,
+                 [this, trimmed, resumeSec, title, sourceId](bool ok, const QVariantMap &res) {
+                     QStringList headers;
+                     int sid = sourceId;
+                     if (ok) {
+                         sid = res.value(QStringLiteral("sourceId"), sourceId).toInt();
+                         for (const QVariant &v : res.value(QStringLiteral("httpHeaders")).toList()) {
+                             headers << v.toString();
+                         }
+                     }
+                     emit resolvedStreamReady(trimmed, resumeSec, title, headers, sid);
+                 });
+}
+
 void HubClient::importIptv(const QString &sourceOrContent) {
     if (sourceOrContent.trimmed().isEmpty()) return;
     callRpcAsync(QStringLiteral("iptv.import"), {{QStringLiteral("source"), sourceOrContent.trimmed()}}, 20000,
@@ -554,19 +674,61 @@ void HubClient::refreshSettings() {
         if (ok) {
             m_settings = res.value(QStringLiteral("settings")).toMap();
             emit settingsChanged();
+            emit settingsLoaded();
         }
     });
 }
 
 void HubClient::setSetting(const QString &key, const QString &value) {
     if (key.isEmpty()) return;
+    if (m_settings.value(key).toString() == value) return;
     m_settings[key] = value;
-    emit settingsChanged();
-    callRpcAsync(QStringLiteral("settings.set"), {{QStringLiteral("key"), key}, {QStringLiteral("value"), value}}, 5000, nullptr);
+    // Emit targeted settingUpdated (NOT full settingsLoaded!) so changing 1 toggle NEVER replays 20+ settings!
+    emit settingUpdated(key, value);
+    callRpcAsync(QStringLiteral("settings.set"), {{QStringLiteral("key"), key}, {QStringLiteral("value"), value}}, 5000,
+                 [this, key](bool ok, const QVariantMap &) {
+                     if (ok && key == QStringLiteral("mcp_read_only")) {
+                         refreshMcpInfo();
+                     }
+                 });
+}
+
+void HubClient::resetSettings() {
+    callRpcAsync(QStringLiteral("settings.reset"), {}, 5000, [this](bool ok, const QVariantMap &) {
+        if (ok) {
+            m_settings.clear();
+            emit settingsChanged();
+            emit settingsLoaded();
+            refreshMcpInfo();
+            emit toastMessage(QStringLiteral("所有设置已恢复默认值"), false);
+        }
+    });
 }
 
 QString HubClient::getSetting(const QString &key, const QString &fallback) const {
     return m_settings.contains(key) ? m_settings.value(key).toString() : fallback;
+}
+
+void HubClient::refreshMcpInfo() {
+    callRpcAsync(QStringLiteral("hub.mcp_info"), {}, 4000, [this](bool ok, const QVariantMap &res) {
+        if (ok) {
+            m_mcpInfo = res;
+            emit mcpInfoChanged();
+        }
+    });
+}
+
+void HubClient::requestFramePreview(const QString &path, double timestampSec) {
+    if (path.isEmpty() || path.contains(QStringLiteral("://"))) return;
+    const uint64_t seq = ++m_previewSeq;
+    callRpcAsync(QStringLiteral("player.frame_preview"),
+                 {{QStringLiteral("path"), path}, {QStringLiteral("timestamp"), timestampSec}}, 4000,
+                 [this, seq](bool ok, const QVariantMap &res) {
+                     if (ok && seq == m_previewSeq && res.value(QStringLiteral("ok")).toBool()) {
+                         emit framePreviewReady(res.value(QStringLiteral("imagePath")).toString(),
+                                                res.value(QStringLiteral("timestamp")).toDouble());
+                     }
+                 });
 }
 
 } // namespace luma
