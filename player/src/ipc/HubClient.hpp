@@ -1,18 +1,23 @@
 #pragma once
 
+#include "core/SafeDispatch.hpp"
+
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
 #include <atomic>
+#include <cstdint>
 #include <functional>
+#include <memory>
 
 namespace luma {
 
 // 100% NON-BLOCKING asynchronous HubClient:
-// Every Unix socket RPC runs off the Qt GUI thread on a background worker thread,
-// delivering results back via QueuedConnection. Zero main-thread freezes ever!
+// - Uses SafeEmitter (ZERO cross-thread QPointer UAF risk!)
+// - Uses wall-clock QElapsedTimer loop (fixes the 1.0s early-break timeout bug!)
+// - Tracks per-domain monotonic sequence numbers so slow stale responses NEVER overwrite newer UI state!
 class HubClient : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
@@ -40,8 +45,14 @@ class HubClient : public QObject {
     Q_PROPERTY(QString defaultVideosDir READ defaultVideosDir CONSTANT)
 
 public:
+    using Callback = std::function<void(bool ok, const QVariantMap &result)>;
+
     explicit HubClient(QObject *parent = nullptr);
     ~HubClient() override;
+
+    // Allows CTest unit tests to point HubClient at an ephemeral test Unix socket
+    void setSocketPath(const QString &path) { m_socketPath = path; }
+    void callRpcRawForTest(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
 
     bool connected() const { return m_connected; }
     QString socketPath() const { return m_socketPath; }
@@ -95,6 +106,7 @@ public:
     Q_INVOKABLE void addRemoteSource(const QString &name, const QString &protocol, const QString &url, const QString &username = QString(), const QString &secret = QString());
     Q_INVOKABLE void testRemoteSource(int id);
     Q_INVOKABLE void browseRemoteSource(int id, const QString &subpath = QString());
+    Q_INVOKABLE void browseRemoteParent();
     Q_INVOKABLE void closeRemoteBrowser();
     Q_INVOKABLE void deleteRemoteSource(int id);
     Q_INVOKABLE void refreshSources();
@@ -125,7 +137,6 @@ signals:
     void toastMessage(const QString &msg, bool isError);
 
 private:
-    using Callback = std::function<void(bool ok, const QVariantMap &result)>;
     void callRpcAsync(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
     void setConnectedState(bool connected);
 
@@ -135,7 +146,6 @@ private:
     bool m_scanning = false;
     QString m_statusMessage = QStringLiteral("独立模式（luma-hub 未连接）");
 
-    // Remember active library filters so background progress saves NEVER clobber user search/filters!
     QString m_lastLibQuery;
     QString m_lastLibFilter = QStringLiteral("all");
     QString m_lastLibFolder;
@@ -151,6 +161,7 @@ private:
     QVariantList m_remoteBrowseEntries;
     QString m_remoteBrowseTitle;
     QString m_remoteBrowseSubpath;
+    QStringList m_remoteBrowseStack;
     int m_remoteBrowseSourceId = 0;
     QString m_remoteBrowseError;
     QVariantList m_iptvChannels;
@@ -160,7 +171,13 @@ private:
     QString m_browseParent;
     QVariantList m_browseEntries;
     QVariantMap m_settings;
+
     std::atomic<int> m_nextId{1};
+    uint64_t m_libSeq = 0;
+    uint64_t m_remoteBrowseSeq = 0;
+    uint64_t m_iptvSeq = 0;
+    uint64_t m_localBrowseSeq = 0;
+    std::shared_ptr<SafeEmitter<HubClient>> m_emitter;
 };
 
 } // namespace luma

@@ -1,8 +1,16 @@
 #pragma once
 
+#include "core/SafeDispatch.hpp"
+
 #include <QObject>
 #include <QString>
+#include <QThreadPool>
 #include <QVariantList>
+#include <atomic>
+#include <memory>
+#include <mutex>
+
+struct pw_main_loop;
 
 namespace luma {
 
@@ -35,7 +43,6 @@ public:
 
     Q_INVOKABLE void refreshSinks();
 
-    // Returns mpv audio filter chain reflecting night mode / dialogue clarity / spatial downmix
     QString buildMpvAudioFilter() const;
     QString buildMpvSpdifOption() const;
 
@@ -44,13 +51,23 @@ signals:
     void audioConfigChanged();
 
 private:
+    struct ScanState {
+        std::atomic<bool> shuttingDown{false};
+        std::mutex loopMutex;
+        pw_main_loop *activeLoop = nullptr;
+    };
+
     bool m_available = false;
     QString m_runtimeVersion;
     QVariantList m_audioSinks;
     bool m_passthroughEnabled = false;
     bool m_nightModeEnabled = false;
     double m_dialogueBoostDb = 0.0;
-    QString m_spatialProfile = QStringLiteral("stereo"); // stereo | headphones-hrtf | theater-5.1 | theater-7.1 | passthrough
+    QString m_spatialProfile = QStringLiteral("stereo");
+
+    QThreadPool m_scanPool;
+    std::shared_ptr<ScanState> m_scanState;
+    std::shared_ptr<SafeEmitter<PipeWireController>> m_emitter;
 };
 
 } // namespace luma

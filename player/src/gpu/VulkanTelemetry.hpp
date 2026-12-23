@@ -7,6 +7,9 @@
 
 namespace luma {
 
+// Lazy-initialized Vulkan telemetry:
+// Does NOT load the Vulkan ICD or wake laptop dGPUs during idle library browsing!
+// Initializes on first explicit refresh() (e.g. opening Hardware Settings or starting playback).
 class VulkanTelemetry : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString primaryGpuName READ primaryGpuName NOTIFY telemetryChanged)
@@ -19,6 +22,7 @@ class VulkanTelemetry : public QObject {
     Q_PROPERTY(QString budgetTier READ budgetTier NOTIFY telemetryChanged)
     Q_PROPERTY(bool supportsVulkanVideo READ supportsVulkanVideo NOTIFY telemetryChanged)
     Q_PROPERTY(bool heavyAiAllowed READ heavyAiAllowed NOTIFY telemetryChanged)
+    Q_PROPERTY(bool initialized READ initialized NOTIFY telemetryChanged)
     Q_PROPERTY(QVariantList gpuList READ gpuList NOTIFY telemetryChanged)
 
 public:
@@ -35,9 +39,10 @@ public:
     QString budgetTier() const { return m_budgetTier; }
     bool supportsVulkanVideo() const { return m_supportsVulkanVideo; }
     bool heavyAiAllowed() const { return m_heavyAiAllowed; }
+    bool initialized() const { return m_initialized; }
     QVariantList gpuList() const { return m_gpuList; }
 
-    // On-demand refresh ONLY (no 2s wake timer, allowing laptop dGPUs to enter RTD3 sleep!)
+    Q_INVOKABLE void ensureInitialized();
     Q_INVOKABLE void refresh();
     Q_INVOKABLE QVariantMap snapshot() const;
 
@@ -48,13 +53,14 @@ private:
     struct Impl;
     Impl *m_impl = nullptr;
 
-    QString m_primaryGpuName = QStringLiteral("Detecting...");
+    bool m_initialized = false;
+    QString m_primaryGpuName = QStringLiteral("GPU 按需探测（待机节能中）");
     QString m_driverInfo;
     QString m_vulkanApiVersion = QStringLiteral("Vulkan");
     double m_vramUsedMB = 0.0;
     double m_vramBudgetMB = 0.0;
     double m_vramTotalMB = 0.0;
-    QString m_budgetTier = QStringLiteral("unknown");
+    QString m_budgetTier = QStringLiteral("idle");
     bool m_supportsVulkanVideo = false;
     bool m_heavyAiAllowed = false;
     QVariantList m_gpuList;

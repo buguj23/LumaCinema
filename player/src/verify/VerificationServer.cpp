@@ -1,5 +1,6 @@
 #include "verify/VerificationServer.hpp"
 #include "backend/MpvPlayerController.hpp"
+#include "core/UrlSanitizer.hpp"
 
 #include <QDir>
 #include <QFile>
@@ -11,6 +12,24 @@
 
 namespace luma {
 
+namespace {
+
+qint64 readVmRssKB() {
+    QFile f(QStringLiteral("/proc/self/status"));
+    if (!f.open(QIODevice::ReadOnly)) return 0;
+    const QList<QByteArray> lines = f.readAll().split('\n');
+    for (const QByteArray &line : lines) {
+        if (line.startsWith("VmRSS:")) {
+            const QByteArray rest = line.mid(6).trimmed();
+            const int sp = rest.indexOf(' ');
+            return (sp > 0 ? rest.left(sp) : rest).toLongLong();
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
 VerificationServer::VerificationServer(MpvPlayerController *player,
                                        bool enabled,
                                        const QString &socketPath,
@@ -18,7 +37,7 @@ VerificationServer::VerificationServer(MpvPlayerController *player,
     : QObject(parent), m_player(player), m_enabled(enabled) {
     QString outDir = qEnvironmentVariable("LUMA_VERIFY_OUT_DIR");
     if (outDir.isEmpty()) {
-        outDir = QDir::tempPath() + QStringLiteral("/lumacinema-verify");
+        outDir = UrlSanitizer::privateRuntimeDir() + QStringLiteral("/lumacinema-verify");
     }
     m_sandboxDir = QDir::cleanPath(outDir);
 
@@ -29,9 +48,7 @@ VerificationServer::VerificationServer(MpvPlayerController *player,
     if (!socketPath.isEmpty()) {
         m_socketPath = socketPath;
     } else {
-        QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
-        if (runtimeDir.isEmpty()) runtimeDir = QDir::tempPath();
-        m_socketPath = runtimeDir + QStringLiteral("/lumacinema-verify.sock");
+        m_socketPath = UrlSanitizer::privateRuntimeDir() + QStringLiteral("/lumacinema-verify.sock");
     }
 
     QDir().mkpath(m_sandboxDir);
@@ -93,7 +110,7 @@ QJsonObject VerificationServer::captureCompositedFrame(const QJsonObject &params
         return out;
     }
 
-    // Strict basename-only sandboxing: prevents arbitrary file overwrite (e.g. ~/.bashrc)!
+    // Strict basename-only sandboxing inside m_sandboxDir
     QString rawName = params.value(QStringLiteral("filename")).toString();
     if (rawName.isEmpty()) rawName = params.value(QStringLiteral("path")).toString();
     QString safeBase = QFileInfo(rawName).fileName();
@@ -116,7 +133,6 @@ QJsonObject VerificationServer::captureCompositedFrame(const QJsonObject &params
     const QImage rgb = img.convertToFormat(QImage::Format_RGBA8888);
     const bool saved = rgb.save(savePath, "PNG");
 
-    // Compute left-half vs right-half luminance stats so tests can quantitatively verify A/B split!
     double lumaSum = 0.0, leftLuma = 0.0, rightLuma = 0.0;
     uint64_t nonBlack = 0, samples = 0, leftN = 0, rightN = 0;
     const int step = std::max(1, rgb.width() / 240);
@@ -159,8 +175,18 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
     if (method == QStringLiteral("inspect_color_pipeline")) {
         return m_player ? QJsonObject::fromVariantMap(m_player->inspectColorPipeline()) : QJsonObject{};
     }
+    if (method == QStringLiteral("dump_process_stats")) {
+        const qint64 rssKB = readVmRssKB();
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("rssMB"), static_cast<double>(rssKB) / 1024.0},
+            {QStringLiteral("engineActive"), m_player ? m_player->engineActive() : false},
+        };
+    }
     if (method == QStringLiteral("player_command") && m_player) {
         const QString action = params.value(QStringLiteral("action")).toString();
+        bool recognized = true;
+
         if (action == QStringLiteral("load")) {
             m_player->loadMedia(params.value(QStringLiteral("path")).toString(),
                                 params.value(QStringLiteral("resume")).toDouble(0.0));
@@ -198,10 +224,23 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
         } else if (action == QStringLiteral("ui_overlay")) {
             emit uiOverlayRequested(params.value(QStringLiteral("overlay")).toString(),
                                     params.value(QStringLiteral("visible")).toBool(true));
+        } else if (action == QStringLiteral("resize_window") && m_window) {
+            m_window->resize(params.value(QStringLiteral("width")).toInt(1280),
+                             params.value(QStringLiteral("height")).toInt(780));
+        } else {
+            recognized = false;
+        }
+
+        if (!recognized) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("Unknown player_command action: ") + action},
+            };
         }
 
         return QJsonObject{
             {QStringLiteral("ok"), true},
+            {QStringLiteral("engineActive"), m_player->engineActive()},
             {QStringLiteral("hasMedia"), m_player->hasMedia()},
             {QStringLiteral("paused"), m_player->paused()},
             {QStringLiteral("position"), m_player->position()},

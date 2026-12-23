@@ -3,9 +3,6 @@
 #include <pipewire/pipewire.h>
 #include <spa/utils/dict.h>
 
-#include <QMetaObject>
-#include <QPointer>
-#include <QThreadPool>
 #include <QVariantMap>
 #include <algorithm>
 #include <cstring>
@@ -65,7 +62,11 @@ void onTimeout(void *data, uint64_t /*expirations*/) {
 
 } // namespace
 
-PipeWireController::PipeWireController(QObject *parent) : QObject(parent) {
+PipeWireController::PipeWireController(QObject *parent)
+    : QObject(parent),
+      m_scanState(std::make_shared<ScanState>()),
+      m_emitter(std::make_shared<SafeEmitter<PipeWireController>>(this)) {
+    m_scanPool.setMaxThreadCount(1);
     pw_init(nullptr, nullptr);
     const char *ver = pw_get_library_version();
     if (ver) {
@@ -76,19 +77,44 @@ PipeWireController::PipeWireController(QObject *parent) : QObject(parent) {
 }
 
 PipeWireController::~PipeWireController() {
+    // 1. Stop dispatching GUI callbacks & signal active scan loop to quit cleanly
+    m_emitter->invalidate();
+    m_scanState->shuttingDown.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(m_scanState->loopMutex);
+        if (m_scanState->activeLoop) {
+            pw_main_loop_quit(m_scanState->activeLoop);
+        }
+    }
+    // 2. Drain dedicated scan pool BEFORE calling pw_deinit() — eliminates destructor race!
+    m_scanPool.waitForDone(2000);
     pw_deinit();
 }
 
 void PipeWireController::refreshSinks() {
-    QPointer<PipeWireController> self(this);
+    if (m_scanState->shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto state = m_scanState;
+    auto emitter = m_emitter;
 
-    // Run PipeWire registry scan off the GUI thread with a hard 1.5s timer + error handler (ZERO deadlock risk!)
-    QThreadPool::globalInstance()->start([self]() {
+    m_scanPool.start([state, emitter]() {
+        if (state->shuttingDown.load(std::memory_order_acquire)) {
+            return;
+        }
         SinkScanCtx scan;
         bool ok = false;
 
         pw_main_loop *loop = pw_main_loop_new(nullptr);
         if (loop) {
+            {
+                std::lock_guard<std::mutex> lock(state->loopMutex);
+                if (state->shuttingDown.load(std::memory_order_acquire)) {
+                    pw_main_loop_destroy(loop);
+                    return;
+                }
+                state->activeLoop = loop;
+            }
             scan.loop = loop;
             pw_loop *pwLoop = pw_main_loop_get_loop(loop);
             pw_context *context = pw_context_new(pwLoop, nullptr, 0);
@@ -119,7 +145,6 @@ void PipeWireController::refreshSinks() {
                 };
                 pw_core_add_listener(core, &coreListener, &coreEvents, &scan);
 
-                // Hard 1500ms timeout guarantees pw_main_loop_run NEVER hangs even if PipeWire crashes
                 spa_source *timerSrc = pw_loop_add_timer(pwLoop, onTimeout, &scan);
                 if (timerSrc) {
                     timespec timeout{};
@@ -130,7 +155,9 @@ void PipeWireController::refreshSinks() {
                 }
 
                 scan.syncSeq = pw_core_sync(core, PW_ID_CORE, 0);
-                pw_main_loop_run(loop);
+                if (!state->shuttingDown.load(std::memory_order_acquire)) {
+                    pw_main_loop_run(loop);
+                }
 
                 if (timerSrc) {
                     pw_loop_destroy_source(pwLoop, timerSrc);
@@ -144,16 +171,18 @@ void PipeWireController::refreshSinks() {
             if (context) {
                 pw_context_destroy(context);
             }
+            {
+                std::lock_guard<std::mutex> lock(state->loopMutex);
+                state->activeLoop = nullptr;
+            }
             pw_main_loop_destroy(loop);
         }
 
-        if (!self) return;
-        QMetaObject::invokeMethod(self, [self, ok, sinks = scan.sinks]() {
-            if (!self) return;
+        emitter->post([ok, sinks = std::move(scan.sinks)](PipeWireController *self) {
             self->m_available = ok;
             self->m_audioSinks = sinks;
             emit self->stateChanged();
-        }, Qt::QueuedConnection);
+        });
     });
 }
 
@@ -200,7 +229,6 @@ QString PipeWireController::buildMpvAudioFilter() const {
                      .arg(m_dialogueBoostDb, 0, 'f', 1);
     }
     if (m_spatialProfile == QStringLiteral("headphones-hrtf")) {
-        // Safely downmix 5.1/7.1 to stereo before bs2b so surround tracks NEVER fail bs2b!
         chain << QStringLiteral("lavfi=[aformat=channel_layouts=stereo,bs2b=profile=cmoy]");
     }
     return chain.join(QLatin1Char(','));

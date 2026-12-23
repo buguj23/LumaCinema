@@ -1,11 +1,12 @@
 #pragma once
 
 #include "audio/PipeWireController.hpp"
+#include "backend/DirectHdrLauncher.hpp"
 #include "core/HwDecRouter.hpp"
+#include "core/SafeDispatch.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 
 #include <QObject>
-#include <QProcess>
 #include <QRectF>
 #include <QString>
 #include <QStringList>
@@ -13,15 +14,64 @@
 #include <QVariantMap>
 #include <array>
 #include <chrono>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 struct mpv_handle;
 class QTimer;
 
 namespace luma {
 
+// Lock-guarded render-thread frame timing ring buffer (shared directly with MpvFboRenderer)
+class FrameTimingBuffer {
+public:
+    static constexpr size_t kWindow = 300;
+
+    void record() {
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_hasLast) {
+            const double ms = std::chrono::duration<double, std::milli>(now - m_last).count();
+            if (ms > 0.2 && ms < 500.0) {
+                m_intervals[m_head] = ms;
+                m_head = (m_head + 1) % kWindow;
+                if (m_count < kWindow) ++m_count;
+            }
+        }
+        m_last = now;
+        m_hasLast = true;
+    }
+
+    void reset() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_head = 0;
+        m_count = 0;
+        m_hasLast = false;
+    }
+
+    std::vector<double> snapshot() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<double> out;
+        out.reserve(m_count);
+        for (size_t i = 0; i < m_count; ++i) {
+            out.push_back(m_intervals[i]);
+        }
+        return out;
+    }
+
+private:
+    mutable std::mutex m_mutex;
+    std::array<double, kWindow> m_intervals{};
+    size_t m_head = 0;
+    size_t m_count = 0;
+    std::chrono::steady_clock::time_point m_last{};
+    bool m_hasLast = false;
+};
+
 class MpvPlayerController : public QObject {
     Q_OBJECT
+    Q_PROPERTY(bool engineActive READ engineActive NOTIFY engineStateChanged)
     Q_PROPERTY(bool hasMedia READ hasMedia NOTIFY mediaStateChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY playbackStateChanged)
     Q_PROPERTY(double position READ position NOTIFY positionChanged)
@@ -36,9 +86,9 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(bool hwdecEnabled READ hwdecEnabled WRITE setHwdecEnabled NOTIFY mediaInfoChanged)
 
     // MyPlayerGO HDR Tone-Mapping, Look & Real Post-Processing Properties
-    Q_PROPERTY(QString toneMode READ toneMode WRITE setToneMode NOTIFY enhanceChanged)       // standard | detail | bright | dynamic
+    Q_PROPERTY(QString toneMode READ toneMode WRITE setToneMode NOTIFY enhanceChanged)
     Q_PROPERTY(QString toneMapping READ toneMapping WRITE setToneMapping NOTIFY enhanceChanged)
-    Q_PROPERTY(QString gamutMode READ gamutMode WRITE setGamutMode NOTIFY enhanceChanged)    // perceptual | relative | saturation | clip
+    Q_PROPERTY(QString gamutMode READ gamutMode WRITE setGamutMode NOTIFY enhanceChanged)
     Q_PROPERTY(double toneLiftFactor READ toneLiftFactor NOTIFY enhanceChanged)
     Q_PROPERTY(int hdrAnalysisMode READ hdrAnalysisMode WRITE setHdrAnalysisMode NOTIFY enhanceChanged)
     Q_PROPERTY(bool abSplitEnabled READ abSplitEnabled WRITE setAbSplitEnabled NOTIFY enhanceChanged)
@@ -73,6 +123,7 @@ class MpvPlayerController : public QObject {
 
     // MediaInfo & Tracks
     Q_PROPERTY(QVariantMap mediaInfo READ mediaInfo NOTIFY mediaInfoChanged)
+    Q_PROPERTY(double videoBitrateKbps READ videoBitrateKbps NOTIFY bitrateChanged)
     Q_PROPERTY(QVariantList audioTracks READ audioTracks NOTIFY tracksChanged)
     Q_PROPERTY(QVariantList subtitleTracks READ subtitleTracks NOTIFY tracksChanged)
     Q_PROPERTY(QVariantList chapters READ chapters NOTIFY tracksChanged)
@@ -90,7 +141,10 @@ public:
     ~MpvPlayerController() override;
 
     mpv_handle *rawHandle() const { return m_mpv; }
+    std::shared_ptr<FrameTimingBuffer> timingBuffer() const { return m_timingBuf; }
+    void ensureInitialized();
 
+    bool engineActive() const { return m_engineActive; }
     bool hasMedia() const { return !m_currentPath.isEmpty(); }
     bool paused() const { return m_paused; }
     double position() const { return m_position; }
@@ -139,6 +193,7 @@ public:
     int queueIndex() const { return m_queueIndex; }
 
     QVariantMap mediaInfo() const { return m_mediaInfo; }
+    double videoBitrateKbps() const { return m_videoBitrateKbps; }
     QVariantList audioTracks() const { return m_audioTracks; }
     QVariantList subtitleTracks() const { return m_subtitleTracks; }
     QVariantList chapters() const { return m_chapters; }
@@ -149,8 +204,11 @@ public:
     QString hwdecReason() const { return m_hwdecReason; }
     QString lastError() const { return m_lastError; }
 
-    // Playback commands
-    Q_INVOKABLE void loadMedia(const QString &pathOrUrl, double resumeSec = 0.0, const QString &displayTitle = QString());
+    // Playback commands (httpHeaders passed strictly in-memory via mpv http-header-fields!)
+    Q_INVOKABLE void loadMedia(const QString &pathOrUrl,
+                               double resumeSec = 0.0,
+                               const QString &displayTitle = QString(),
+                               const QStringList &httpHeaders = QStringList());
     Q_INVOKABLE void setQueue(const QStringList &paths, const QStringList &titles, int startIndex);
     Q_INVOKABLE bool playNextInQueue();
     Q_INVOKABLE bool playPrevInQueue();
@@ -210,12 +268,12 @@ public:
 
     // Instrumentation
     void setRenderContextReady(bool ready);
-    void recordPresentedFrame();
     QVariantMap dumpFrameTimings() const;
     QVariantMap inspectColorPipeline() const;
     QString shaderPath(const QString &filename) const;
 
 signals:
+    void engineStateChanged();
     void mediaStateChanged();
     void playbackStateChanged();
     void positionChanged();
@@ -225,6 +283,7 @@ signals:
     void pictureChanged();
     void videoRectChanged();
     void mediaInfoChanged();
+    void bitrateChanged();
     void tracksChanged();
     void timingOffsetChanged();
     void osdChanged();
@@ -240,26 +299,30 @@ private slots:
 private:
     void initMpv();
     void applyMyPlayerGoToneCurve();
+    void applySubtitleDimming();
     void refreshMediaInfo();
     void refreshTracksAndChapters();
     void refreshVideoRect();
     void applyHwDecRouting(const QString &codec);
-    void syncDirectHdrPositionBack(bool seekEmbedded = false);
-    void pushDirectShaderOptsLive();
     QString buildDirectShaderOpts() const;
 
     mpv_handle *m_mpv = nullptr;
     VulkanTelemetry *m_vulkan = nullptr;
     PipeWireController *m_pipewire = nullptr;
-    QProcess *m_directProc = nullptr;
-    QString m_directIpcPath;
+    DirectHdrLauncher *m_directLauncher = nullptr;
+    std::shared_ptr<SafeEmitter<MpvPlayerController>> m_emitter;
+    std::shared_ptr<FrameTimingBuffer> m_timingBuf;
 
+    bool m_engineActive = false;
+    bool m_renderContextReady = false;
     QString m_currentPath;
+    QStringList m_currentHttpHeaders;
     QString m_pendingPath;
     QString m_pendingTitle;
+    QStringList m_pendingHeaders;
     double m_pendingResumeSec = 0.0;
-    bool m_renderContextReady = false;
     QString m_mediaTitle;
+    bool m_hasExplicitTitle = false;
     bool m_paused = true;
     double m_position = 0.0;
     double m_duration = 0.0;
@@ -270,17 +333,17 @@ private:
     bool m_hwdecEnabled = true;
 
     // MyPlayerGO HDR Tone Look & Enhance state
-    QString m_toneMode = QStringLiteral("standard"); // standard | detail | bright | dynamic
+    QString m_toneMode = QStringLiteral("standard");
     QString m_toneMapping = QStringLiteral("bt.2390");
     QString m_gamutMode = QStringLiteral("perceptual");
-    int m_hdrAnalysisMode = 0; // 0=off, 1=false-color, 2=waveform, 3=gamut
+    int m_hdrAnalysisMode = 0;
     bool m_abSplitEnabled = false;
     double m_abSplitPos = 0.5;
     bool m_enhanceEnabled = false;
     double m_enhanceStrength = 0.50;
     bool m_sdrToHdrEnabled = false;
     int m_sdrToHdrPeak = 500;
-    int m_hdrSaturation = 0; // 0..30%
+    int m_hdrSaturation = 0;
     bool m_islandGlassEnabled = true;
     bool m_hdrSubtitleDim = true;
 
@@ -290,6 +353,7 @@ private:
     int m_videoRotate = 0;
 
     QVariantMap m_mediaInfo;
+    double m_videoBitrateKbps = 0.0;
     QVariantList m_audioTracks;
     QVariantList m_subtitleTracks;
     QVariantList m_chapters;
@@ -317,15 +381,6 @@ private:
     QTimer *m_osdTimer = nullptr;
     QTimer *m_progressTimer = nullptr;
     QTimer *m_bitrateTimer = nullptr;
-
-    // 300-frame timing ring buffer (strictly real playback deltas <= 500ms)
-    mutable std::mutex m_timingMutex;
-    static constexpr size_t kTimingWindow = 300;
-    std::array<double, kTimingWindow> m_frameIntervalsMs{};
-    size_t m_timingHead = 0;
-    size_t m_timingCount = 0;
-    std::chrono::steady_clock::time_point m_lastFrameTime{};
-    bool m_hasLastFrame = false;
 };
 
 } // namespace luma

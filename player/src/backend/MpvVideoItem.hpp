@@ -1,7 +1,11 @@
 #pragma once
 
+#include "core/SafeDispatch.hpp"
+
 #include <QQuickFramebufferObject>
 #include <atomic>
+#include <chrono>
+#include <functional>
 #include <memory>
 
 struct mpv_handle;
@@ -11,12 +15,15 @@ namespace luma {
 class MpvPlayerController;
 
 // Thread-safe bridge shared between GUI-thread MpvVideoItem, Qt Render-thread
-// MpvFboRenderer, and mpv internal wakeup thread — eliminates all raw-pointer UAF!
+// MpvFboRenderer, and mpv internal wakeup thread — ZERO cross-thread QPointer!
 struct MpvRenderBridge {
     std::atomic<mpv_handle *> mpv{nullptr};
     std::atomic<bool> alive{true};
     std::atomic<bool> paused{true};
     std::atomic<bool> hasNewFrame{false};
+    std::shared_ptr<SafeEmitter<class MpvVideoItem>> emitter;
+    // Render-thread-safe callback that records GPU swap timestamps directly into the controller's mutex-guarded ring buffer
+    std::function<void()> recordSwapOnRenderThread;
 };
 
 class MpvVideoItem : public QQuickFramebufferObject {
@@ -36,7 +43,6 @@ public:
 
     std::shared_ptr<MpvRenderBridge> bridge() const { return m_bridge; }
     void notifyRenderReady();
-    void recordFrameRendered();
 
 signals:
     void controllerChanged();

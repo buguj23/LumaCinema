@@ -1,5 +1,6 @@
 #include "ipc/MprisService.hpp"
 #include "backend/MpvPlayerController.hpp"
+#include "core/UrlSanitizer.hpp"
 
 #include <QCoreApplication>
 #include <QDBusConnection>
@@ -30,7 +31,7 @@ public:
     QString desktopEntry() const { return QStringLiteral("lumacinema"); }
     QStringList supportedUriSchemes() const {
         return {QStringLiteral("file"), QStringLiteral("http"), QStringLiteral("https"),
-                QStringLiteral("smb"), QStringLiteral("dav"), QStringLiteral("davs")};
+                QStringLiteral("dav"), QStringLiteral("davs")};
     }
     QStringList supportedMimeTypes() const {
         return {QStringLiteral("video/x-matroska"), QStringLiteral("video/mp4"),
@@ -78,7 +79,7 @@ public:
         meta[QStringLiteral("mpris:trackid")] = QVariant::fromValue(QDBusObjectPath(QStringLiteral("/org/lumacinema/track/1")));
         meta[QStringLiteral("mpris:length")] = static_cast<qlonglong>(m_player->duration() * 1e6);
         meta[QStringLiteral("xesam:title")] = m_player->mediaTitle();
-        const QString p = m_player->currentPath();
+        const QString p = UrlSanitizer::redact(m_player->currentPath());
         const QString uri = p.contains(QStringLiteral("://")) ? p : QUrl::fromLocalFile(p).toString();
         meta[QStringLiteral("xesam:url")] = uri;
         return meta;
@@ -127,7 +128,11 @@ MprisService::MprisService(MpvPlayerController *player, QObject *parent)
 }
 
 MprisService::~MprisService() {
-    updateScreenSaverInhibit(false);
+    m_wantInhibit = false;
+    if (m_inhibitCookie != 0) {
+        sendUnInhibit(m_inhibitCookie);
+        m_inhibitCookie = 0;
+    }
     if (m_registered) {
         auto bus = QDBusConnection::sessionBus();
         bus.unregisterObject(QStringLiteral("/org/mpris/MediaPlayer2"));
@@ -172,7 +177,7 @@ void MprisService::onMediaChanged() {
         meta[QStringLiteral("mpris:trackid")] = QVariant::fromValue(QDBusObjectPath(QStringLiteral("/org/lumacinema/track/1")));
         meta[QStringLiteral("mpris:length")] = static_cast<qlonglong>(m_player->duration() * 1e6);
         meta[QStringLiteral("xesam:title")] = m_player->mediaTitle();
-        const QString p = m_player->currentPath();
+        const QString p = UrlSanitizer::redact(m_player->currentPath());
         meta[QStringLiteral("xesam:url")] = p.contains(QStringLiteral("://")) ? p : QUrl::fromLocalFile(p).toString();
         changed[QStringLiteral("Metadata")] = meta;
     } else {
@@ -189,12 +194,31 @@ void MprisService::onAudioChanged() {
     emitPropertiesChanged(QStringLiteral("org.mpris.MediaPlayer2.Player"), changed);
 }
 
+void MprisService::sendUnInhibit(uint32_t cookie) {
+    if (cookie == 0) return;
+    auto bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) return;
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.ScreenSaver"),
+        QStringLiteral("/ScreenSaver"),
+        QStringLiteral("org.freedesktop.ScreenSaver"),
+        QStringLiteral("UnInhibit"));
+    call << cookie;
+    bus.asyncCall(call);
+}
+
 void MprisService::updateScreenSaverInhibit(bool playing) {
+    m_wantInhibit = playing;
     auto bus = QDBusConnection::sessionBus();
     if (!bus.isConnected()) return;
 
-    // 100% async non-blocking D-Bus calls (ZERO GUI thread stall!)
-    if (playing && m_inhibitCookie == 0) {
+    // Proper in-flight state machine: NEVER issues duplicate concurrent Inhibit calls
+    // and immediately UnInhibits if paused before the async reply arrives!
+    if (playing) {
+        if (m_inhibitCookie != 0 || m_inhibitInFlight) {
+            return;
+        }
+        m_inhibitInFlight = true;
         QDBusMessage call = QDBusMessage::createMethodCall(
             QStringLiteral("org.freedesktop.ScreenSaver"),
             QStringLiteral("/ScreenSaver"),
@@ -204,21 +228,23 @@ void MprisService::updateScreenSaverInhibit(bool playing) {
         QDBusPendingCall pending = bus.asyncCall(call);
         auto *watcher = new QDBusPendingCallWatcher(pending, this);
         connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+            m_inhibitInFlight = false;
             QDBusPendingReply<uint32_t> reply = *w;
             if (reply.isValid()) {
-                m_inhibitCookie = reply.value();
+                const uint32_t cookie = reply.value();
+                if (m_wantInhibit) {
+                    m_inhibitCookie = cookie;
+                } else {
+                    // User already paused/stopped while Inhibit was in-flight -> release immediately!
+                    sendUnInhibit(cookie);
+                }
             }
             w->deleteLater();
         });
-    } else if (!playing && m_inhibitCookie != 0) {
-        QDBusMessage call = QDBusMessage::createMethodCall(
-            QStringLiteral("org.freedesktop.ScreenSaver"),
-            QStringLiteral("/ScreenSaver"),
-            QStringLiteral("org.freedesktop.ScreenSaver"),
-            QStringLiteral("UnInhibit"));
-        call << m_inhibitCookie;
-        bus.asyncCall(call);
+    } else if (m_inhibitCookie != 0) {
+        const uint32_t cookie = m_inhibitCookie;
         m_inhibitCookie = 0;
+        sendUnInhibit(cookie);
     }
 }
 

@@ -1,3 +1,5 @@
+include(GNUInstallDirs)
+
 find_package(Qt6 6.8 REQUIRED COMPONENTS
     Core
     Gui
@@ -17,12 +19,26 @@ pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 
 qt_standard_project_setup(REQUIRES 6.8)
 
-qt_add_executable(luma-cinema
-    src/main.cpp
+# Shared core library so both luma-cinema and CTest unit tests link cleanly
+add_library(luma-core STATIC
     src/core/HwDecRouter.hpp
     src/core/HwDecRouter.cpp
+    src/core/SafeDispatch.hpp
+    src/core/UrlSanitizer.hpp
+    src/core/UrlSanitizer.cpp
+    src/ipc/HubClient.hpp
+    src/ipc/HubClient.cpp
+)
+target_include_directories(luma-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(luma-core PUBLIC Qt6::Core Qt6::Network)
+target_compile_options(luma-core PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+qt_add_executable(luma-cinema
+    src/main.cpp
     src/gpu/VulkanTelemetry.hpp
     src/gpu/VulkanTelemetry.cpp
+    src/backend/DirectHdrLauncher.hpp
+    src/backend/DirectHdrLauncher.cpp
     src/backend/MpvVideoItem.hpp
     src/backend/MpvVideoItem.cpp
     src/backend/MpvPlayerController.hpp
@@ -31,8 +47,6 @@ qt_add_executable(luma-cinema
     src/audio/PipeWireController.cpp
     src/ipc/MprisService.hpp
     src/ipc/MprisService.cpp
-    src/ipc/HubClient.hpp
-    src/ipc/HubClient.cpp
     src/verify/VerificationServer.hpp
     src/verify/VerificationServer.cpp
 )
@@ -46,6 +60,7 @@ qt_add_qml_module(luma-cinema
         qml/Main.qml
         qml/theme/Theme.qml
         qml/components/VectorIcon.qml
+        qml/components/RoundedImage.qml
         qml/components/GlassIsland.qml
         qml/components/IconButton.qml
         qml/components/Sidebar.qml
@@ -79,7 +94,7 @@ qt_add_shaders(luma-cinema "luma_shaders"
         shaders/luma_post.frag
 )
 
-# Copy Direct HDR libplacebo shader alongside the binary so deployment is self-contained
+# Copy Direct HDR libplacebo shader alongside the binary (relocatable, no hardcoded build-tree paths!)
 add_custom_command(TARGET luma-cinema POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:luma-cinema>/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -87,16 +102,11 @@ add_custom_command(TARGET luma-cinema POST_BUILD
         "$<TARGET_FILE_DIR:luma-cinema>/shaders/luma_direct_pipeline.glsl"
 )
 
-target_include_directories(luma-cinema PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-
-target_compile_definitions(luma-cinema PRIVATE
-    LUMA_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
-    LUMA_APP_VERSION="${PROJECT_VERSION}"
-)
+target_include_directories(luma-cinema PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(luma-cinema PRIVATE LUMA_APP_VERSION="${PROJECT_VERSION}")
 
 target_link_libraries(luma-cinema PRIVATE
+    luma-core
     Qt6::Core
     Qt6::Gui
     Qt6::Qml
@@ -110,6 +120,15 @@ target_link_libraries(luma-cinema PRIVATE
     PkgConfig::PIPEWIRE
 )
 
-target_compile_options(luma-cinema PRIVATE
-    -Wall -Wextra -Wno-unused-parameter
-)
+target_compile_options(luma-cinema PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+# Relocatable standard GNUInstallDirs install rules
+install(TARGETS luma-cinema RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES "${CMAKE_SOURCE_DIR}/shaders/luma_direct_pipeline.glsl"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/lumacinema/shaders")
+
+# C++ Unit Tests (CTest)
+add_executable(luma_unit_tests tests/unit_tests.cpp)
+target_link_libraries(luma_unit_tests PRIVATE luma-core)
+target_compile_options(luma_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+add_test(NAME luma_unit_tests COMMAND luma_unit_tests)

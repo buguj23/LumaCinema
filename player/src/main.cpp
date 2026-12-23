@@ -8,13 +8,29 @@
 
 #include <QCommandLineParser>
 #include <QFont>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QTimer>
+#include <QVariantMap>
 #include <clocale>
+
+namespace {
+
+QString pickInstalledFont(const QStringList &candidates, const QString &fallback) {
+    const QStringList available = QFontDatabase::families();
+    for (const QString &c : candidates) {
+        if (available.contains(c, Qt::CaseInsensitive)) {
+            return c;
+        }
+    }
+    return fallback;
+}
+
+} // namespace
 
 int main(int argc, char *argv[]) {
     // Embedded libmpv QQuickFramebufferObject requires OpenGL QRhi backend.
@@ -29,19 +45,52 @@ int main(int argc, char *argv[]) {
     app.setOrganizationName(QStringLiteral("LumaCinema"));
     app.setApplicationVersion(QStringLiteral(LUMA_APP_VERSION));
 
-    // Portable Linux-first CJK sans-serif font fallback chain (works cleanly on any distro!)
+    // Probe real modern sans-serif and monospace fonts so CJK Linux NEVER falls back to NSimSun (新宋体)!
+    const QString sansFont = pickInstalledFont(
+        {
+            QStringLiteral("Noto Sans CJK SC"),
+            QStringLiteral("Source Han Sans SC"),
+            QStringLiteral("MiSans"),
+            QStringLiteral("HarmonyOS Sans SC"),
+            QStringLiteral("WenQuanYi Micro Hei"),
+            QStringLiteral("Inter"),
+            QStringLiteral("DejaVu Sans"),
+        },
+        QStringLiteral("sans-serif"));
+
+    const QString monoFont = pickInstalledFont(
+        {
+            QStringLiteral("JetBrains Mono"),
+            QStringLiteral("JetBrainsMono Nerd Font Mono"),
+            QStringLiteral("JetBrainsMono Nerd Font"),
+            QStringLiteral("Fira Code"),
+            QStringLiteral("Cascadia Mono"),
+            QStringLiteral("CaskaydiaCove Nerd Font Mono"),
+            QStringLiteral("Adwaita Mono"),
+            QStringLiteral("Noto Sans Mono"),
+            QStringLiteral("DejaVu Sans Mono"),
+            QStringLiteral("Liberation Mono"),
+            QStringLiteral("Hack"),
+            QStringLiteral("Ubuntu Mono"),
+            QStringLiteral("Bitstream Vera Sans Mono"),
+            QStringLiteral("Consolas"),
+        },
+        sansFont);
+
     QFont appFont;
     appFont.setFamilies({
+        sansFont,
         QStringLiteral("Noto Sans CJK SC"),
         QStringLiteral("Source Han Sans SC"),
-        QStringLiteral("WenQuanYi Micro Hei"),
-        QStringLiteral("Microsoft YaHei"),
-        QStringLiteral("Inter"),
         QStringLiteral("DejaVu Sans"),
     });
     appFont.setStyleHint(QFont::SansSerif);
     appFont.setPixelSize(14);
     app.setFont(appFont);
+
+    QVariantMap appFonts;
+    appFonts[QStringLiteral("sans")] = sansFont;
+    appFonts[QStringLiteral("mono")] = monoFont;
 
     std::setlocale(LC_NUMERIC, "C");
     QQuickStyle::setStyle(QStringLiteral("Basic"));
@@ -85,6 +134,7 @@ int main(int argc, char *argv[]) {
                      });
 
     QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("appFonts"), appFonts);
     engine.rootContext()->setContextProperty(QStringLiteral("player"), &player);
     engine.rootContext()->setContextProperty(QStringLiteral("vulkan"), &vulkan);
     engine.rootContext()->setContextProperty(QStringLiteral("pipewire"), &pipewire);

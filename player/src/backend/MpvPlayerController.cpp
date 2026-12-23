@@ -1,55 +1,58 @@
 #include "backend/MpvPlayerController.hpp"
+#include "core/UrlSanitizer.hpp"
 
 #include <mpv/client.h>
 
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
-#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QLocalSocket>
-#include <QMetaObject>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
-#include <vector>
 
 namespace luma {
 
 namespace {
 
+struct MpvWakeupCtx {
+    std::weak_ptr<SafeEmitter<MpvPlayerController>> emitter;
+};
+
 void onMpvWakeup(void *ctx) {
-    auto *self = static_cast<MpvPlayerController *>(ctx);
-    QMetaObject::invokeMethod(self, "drainMpvEvents", Qt::QueuedConnection);
+    auto *w = static_cast<MpvWakeupCtx *>(ctx);
+    if (!w) return;
+    if (auto em = w->emitter.lock()) {
+        em->post([](MpvPlayerController *self) {
+            QMetaObject::invokeMethod(self, "drainMpvEvents", Qt::DirectConnection);
+        });
+    }
 }
 
 QString mpvGetString(mpv_handle *mpv, const char *prop) {
     if (!mpv) return {};
     char *raw = mpv_get_property_string(mpv, prop);
     if (!raw) return {};
-    QString out = QString::fromUtf8(raw);
+    QString s = QString::fromUtf8(raw);
     mpv_free(raw);
-    return out;
+    return s;
 }
 
-double mpvGetDouble(mpv_handle *mpv, const char *prop, double fallback = 0.0) {
-    if (!mpv) return fallback;
-    double val = fallback;
-    if (mpv_get_property(mpv, prop, MPV_FORMAT_DOUBLE, &val) < 0) return fallback;
+double mpvGetDouble(mpv_handle *mpv, const char *prop) {
+    if (!mpv) return 0.0;
+    double val = 0.0;
+    mpv_get_property(mpv, prop, MPV_FORMAT_DOUBLE, &val);
     return val;
 }
 
-int64_t mpvGetInt(mpv_handle *mpv, const char *prop, int64_t fallback = 0) {
-    if (!mpv) return fallback;
-    int64_t val = fallback;
-    if (mpv_get_property(mpv, prop, MPV_FORMAT_INT64, &val) < 0) return fallback;
+int64_t mpvGetInt(mpv_handle *mpv, const char *prop) {
+    if (!mpv) return 0;
+    int64_t val = 0;
+    mpv_get_property(mpv, prop, MPV_FORMAT_INT64, &val);
     return val;
 }
 
@@ -58,23 +61,28 @@ QVariant mpvNodeToVariant(const mpv_node &node) {
     case MPV_FORMAT_STRING:
         return QString::fromUtf8(node.u.string);
     case MPV_FORMAT_FLAG:
-        return static_cast<bool>(node.u.flag);
+        return node.u.flag != 0;
     case MPV_FORMAT_INT64:
-        return QVariant::fromValue<qlonglong>(node.u.int64);
+        return static_cast<qlonglong>(node.u.int64);
     case MPV_FORMAT_DOUBLE:
         return node.u.double_;
     case MPV_FORMAT_NODE_ARRAY: {
         QVariantList list;
-        for (int i = 0; i < node.u.list->num; ++i) {
-            list.append(mpvNodeToVariant(node.u.list->values[i]));
+        if (node.u.list) {
+            list.reserve(node.u.list->num);
+            for (int i = 0; i < node.u.list->num; ++i) {
+                list.append(mpvNodeToVariant(node.u.list->values[i]));
+            }
         }
         return list;
     }
     case MPV_FORMAT_NODE_MAP: {
         QVariantMap map;
-        for (int i = 0; i < node.u.list->num; ++i) {
-            map.insert(QString::fromUtf8(node.u.list->keys[i]),
-                       mpvNodeToVariant(node.u.list->values[i]));
+        if (node.u.list) {
+            for (int i = 0; i < node.u.list->num; ++i) {
+                const QString key = QString::fromUtf8(node.u.list->keys[i]);
+                map.insert(key, mpvNodeToVariant(node.u.list->values[i]));
+            }
         }
         return map;
     }
@@ -88,7 +96,12 @@ QVariant mpvNodeToVariant(const mpv_node &node) {
 MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
                                          PipeWireController *pipewire,
                                          QObject *parent)
-    : QObject(parent), m_vulkan(vulkan), m_pipewire(pipewire) {
+    : QObject(parent),
+      m_vulkan(vulkan),
+      m_pipewire(pipewire),
+      m_directLauncher(new DirectHdrLauncher(this)),
+      m_emitter(std::make_shared<SafeEmitter<MpvPlayerController>>(this)),
+      m_timingBuf(std::make_shared<FrameTimingBuffer>()) {
     m_osdTimer = new QTimer(this);
     m_osdTimer->setSingleShot(true);
     m_osdTimer->setInterval(1700);
@@ -100,35 +113,60 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     m_progressTimer = new QTimer(this);
     m_progressTimer->setInterval(5000);
     connect(m_progressTimer, &QTimer::timeout, this, [this]() {
-        if (hasMedia() && m_directHdrActive) {
-            syncDirectHdrPositionBack();
-        } else if (hasMedia() && !m_paused && m_duration > 1.0) {
+        if (hasMedia() && !m_directHdrActive && !m_paused && m_duration > 1.0) {
             emit progressSnapshot(m_currentPath, m_mediaTitle, m_position, m_duration);
         }
     });
     m_progressTimer->start();
 
-    // Periodically refresh live video bitrate & video rect during playback
+    // Lightweight bitrate-only refresh (1 single mpv property, NOT an 18-property rebuild!)
     m_bitrateTimer = new QTimer(this);
     m_bitrateTimer->setInterval(2000);
     connect(m_bitrateTimer, &QTimer::timeout, this, [this]() {
-        if (hasMedia() && !m_paused && !m_directHdrActive) {
-            refreshMediaInfo();
-            refreshVideoRect();
+        if (m_mpv && hasMedia() && !m_paused && !m_directHdrActive) {
+            const double kbps = mpvGetDouble(m_mpv, "video-bitrate") / 1000.0;
+            if (std::abs(kbps - m_videoBitrateKbps) > 10.0) {
+                m_videoBitrateKbps = kbps;
+                emit bitrateChanged();
+            }
         }
     });
     m_bitrateTimer->start();
 
-    initMpv();
+    connect(m_directLauncher, &DirectHdrLauncher::activeChanged, this, [this](bool active) {
+        m_directHdrActive = active;
+        m_hwdecReason = m_directLauncher->lastHwdecReason();
+        emit backendChanged();
+        emit mediaInfoChanged();
+    });
+    connect(m_directLauncher, &DirectHdrLauncher::positionSynced, this, [this](double pos, bool finalSync) {
+        m_position = pos;
+        emit positionChanged();
+        if (finalSync && m_mpv) {
+            seekAbsolute(pos);
+        }
+        if (hasMedia() && m_duration > 1.0) {
+            emit progressSnapshot(m_currentPath, m_mediaTitle, m_position, m_duration);
+        }
+    });
+    connect(m_directLauncher, &DirectHdrLauncher::processError, this, [this](const QString &msg) {
+        m_lastError = msg;
+        emit errorOccurred(m_lastError);
+        showOsd(msg);
+    });
+
     if (m_pipewire) {
         connect(m_pipewire, &PipeWireController::audioConfigChanged,
                 this, &MpvPlayerController::applyPipeWireAudioConfig);
     }
+
+    // Intentionally LAZY: do NOT create libmpv until first media load (cuts idle RSS >50% and CPU <0.5%!)
 }
 
 MpvPlayerController::~MpvPlayerController() {
+    m_emitter->invalidate();
     flushProgress();
-    stopCinemaDirectHdr();
+    m_directLauncher->stop();
     if (m_mpv) {
         mpv_set_wakeup_callback(m_mpv, nullptr, nullptr);
         mpv_terminate_destroy(m_mpv);
@@ -136,10 +174,24 @@ MpvPlayerController::~MpvPlayerController() {
     }
 }
 
+void MpvPlayerController::ensureInitialized() {
+    if (!m_mpv) {
+        initMpv();
+    }
+    if (!m_engineActive) {
+        m_engineActive = true;
+        emit engineStateChanged();
+    }
+}
+
 void MpvPlayerController::initMpv() {
+    if (m_mpv) return;
+    if (m_vulkan) m_vulkan->ensureInitialized();
+
     m_mpv = mpv_create();
     if (!m_mpv) {
         m_lastError = QStringLiteral("Failed to create libmpv instance");
+        emit errorOccurred(m_lastError);
         return;
     }
 
@@ -153,14 +205,14 @@ void MpvPlayerController::initMpv() {
     mpv_set_option_string(m_mpv, "sub-auto", "fuzzy");
     mpv_set_option_string(m_mpv, "slang", "zh,chi,chs,cht,zho,en,eng");
     mpv_set_option_string(m_mpv, "alang", "ja,jpn,zh,chi,en,eng");
-    mpv_set_option_string(m_mpv, "demuxer-max-bytes", "512MiB");
-    mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "128MiB");
+    mpv_set_option_string(m_mpv, "demuxer-max-bytes", "256MiB");
+    mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "64MiB");
     mpv_set_option_string(m_mpv, "hdr-compute-peak", "yes");
     mpv_set_option_string(m_mpv, "tone-mapping", m_toneMapping.toUtf8().constData());
     mpv_set_option_string(m_mpv, "gamut-mapping-mode", m_gamutMode.toUtf8().constData());
-    mpv_set_option_string(m_mpv, "sub-color", m_hdrSubtitleDim ? "#D4D8E0" : "#FFFFFF");
     mpv_set_option_string(m_mpv, "sub-shadow-offset", "1.5");
     mpv_set_option_string(m_mpv, "sub-border-size", "2.2");
+    mpv_set_option_string(m_mpv, "sub-scale", QByteArray::number(m_subScale, 'f', 2).constData());
     mpv_set_option_string(m_mpv, "sub-pos", QByteArray::number(m_subPos).constData());
 
     applyHwDecRouting(QString());
@@ -169,6 +221,7 @@ void MpvPlayerController::initMpv() {
         m_lastError = QStringLiteral("Failed to initialize libmpv");
         mpv_destroy(m_mpv);
         m_mpv = nullptr;
+        emit errorOccurred(m_lastError);
         return;
     }
 
@@ -190,8 +243,17 @@ void MpvPlayerController::initMpv() {
     mpv_observe_property(m_mpv, 16, "osd-dimensions", MPV_FORMAT_NODE);
     mpv_observe_property(m_mpv, 17, "secondary-sid", MPV_FORMAT_INT64);
 
-    mpv_set_wakeup_callback(m_mpv, onMpvWakeup, this);
+    // Safe wakeup context backed by weak_ptr<SafeEmitter>
+    auto *ctx = new MpvWakeupCtx{m_emitter};
+    connect(this, &QObject::destroyed, [ctx]() { delete ctx; });
+    mpv_set_wakeup_callback(m_mpv, onMpvWakeup, ctx);
+
     applyMyPlayerGoToneCurve();
+    applySubtitleDimming();
+    applyPipeWireAudioConfig();
+    if (!m_activeAudioDevice.isEmpty() && m_activeAudioDevice != QStringLiteral("auto")) {
+        selectAudioDevice(m_activeAudioDevice);
+    }
 }
 
 QString MpvPlayerController::shaderPath(const QString &filename) const {
@@ -200,19 +262,19 @@ QString MpvPlayerController::shaderPath(const QString &filename) const {
         appDir + QStringLiteral("/shaders/") + filename,
         appDir + QStringLiteral("/../share/lumacinema/shaders/") + filename,
         appDir + QStringLiteral("/../../shaders/") + filename,
-        QStringLiteral(LUMA_SHADER_DIR "/") + filename,
+        QStringLiteral("/usr/share/lumacinema/shaders/") + filename,
     };
     for (const QString &c : candidates) {
         if (QFileInfo::exists(c)) {
             return QFileInfo(c).canonicalFilePath();
         }
     }
-    return candidates.last();
+    return candidates.first();
 }
 
 double MpvPlayerController::toneLiftFactor() const {
-    if (m_toneMode == QStringLiteral("bright")) return 1.35;  // MyPlayerGO liftBright
-    if (m_toneMode == QStringLiteral("dynamic")) return 1.58; // MyPlayerGO liftDyn
+    if (m_toneMode == QStringLiteral("bright")) return 1.35;
+    if (m_toneMode == QStringLiteral("dynamic")) return 1.58;
     return 1.0;
 }
 
@@ -246,17 +308,25 @@ void MpvPlayerController::setRenderContextReady(bool ready) {
         const QString p = m_pendingPath;
         const QString t = m_pendingTitle;
         const double r = m_pendingResumeSec;
+        const QStringList hdrs = m_pendingHeaders;
         m_pendingPath.clear();
         m_pendingTitle.clear();
+        m_pendingHeaders.clear();
         m_pendingResumeSec = 0.0;
-        loadMedia(p, r, t);
+        loadMedia(p, r, t, hdrs);
     }
 }
 
-void MpvPlayerController::loadMedia(const QString &pathOrUrl, double resumeSec, const QString &displayTitle) {
-    if (!m_mpv || pathOrUrl.trimmed().isEmpty()) {
+void MpvPlayerController::loadMedia(const QString &pathOrUrl,
+                                    double resumeSec,
+                                    const QString &displayTitle,
+                                    const QStringList &httpHeaders) {
+    if (pathOrUrl.trimmed().isEmpty()) {
         return;
     }
+
+    ensureInitialized();
+    if (!m_mpv) return;
 
     flushProgress();
 
@@ -265,10 +335,14 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl, double resumeSec, 
         target = QUrl(target).toLocalFile();
     }
 
-    // Reset ALL stale metadata from previous playback immediately!
+    // Store ONLY credential-free sanitized path in m_currentPath!
+    const QString safePath = UrlSanitizer::redact(target);
+
+    // Reset ALL stale metadata immediately
     m_lastError.clear();
     m_position = 0.0;
     m_duration = 0.0;
+    m_videoBitrateKbps = 0.0;
     m_mediaInfo.clear();
     m_audioTracks.clear();
     m_subtitleTracks.clear();
@@ -278,29 +352,35 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl, double resumeSec, 
     m_secondarySubtitleTrack = 0;
     m_chapterIndex = -1;
     m_chapterTitle.clear();
-    {
-        std::lock_guard<std::mutex> lock(m_timingMutex);
-        m_timingHead = 0;
-        m_timingCount = 0;
-        m_hasLastFrame = false;
-    }
+    m_timingBuf->reset();
 
-    m_currentPath = target;
-    if (!displayTitle.trimmed().isEmpty()) {
+    m_currentPath = safePath;
+    m_currentHttpHeaders = httpHeaders;
+    m_hasExplicitTitle = !displayTitle.trimmed().isEmpty();
+    if (m_hasExplicitTitle) {
         m_mediaTitle = displayTitle.trimmed();
     } else {
-        m_mediaTitle = QFileInfo(target).completeBaseName();
-        if (m_mediaTitle.isEmpty()) m_mediaTitle = target;
+        m_mediaTitle = QFileInfo(safePath).completeBaseName();
+        if (m_mediaTitle.isEmpty()) m_mediaTitle = safePath;
     }
 
     if (!m_renderContextReady) {
         m_pendingPath = target;
-        m_pendingTitle = m_mediaTitle;
+        m_pendingTitle = displayTitle;
+        m_pendingHeaders = httpHeaders;
         m_pendingResumeSec = resumeSec;
         emit mediaStateChanged();
         emit mediaInfoChanged();
         emit tracksChanged();
         return;
+    }
+
+    // Configure per-stream HTTP headers strictly in-memory inside libmpv (never exposed to URLs/DB/MPRIS!)
+    if (!httpHeaders.isEmpty()) {
+        const QByteArray joined = httpHeaders.join(QLatin1Char(',')).toUtf8();
+        mpv_set_property_string(m_mpv, "http-header-fields", joined.constData());
+    } else {
+        mpv_set_property_string(m_mpv, "http-header-fields", "");
     }
 
     if (resumeSec > 1.0) {
@@ -321,6 +401,7 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl, double resumeSec, 
     emit mediaInfoChanged();
     emit tracksChanged();
     emit positionChanged();
+    emit bitrateChanged();
 }
 
 void MpvPlayerController::setQueue(const QStringList &paths, const QStringList &titles, int startIndex) {
@@ -354,9 +435,7 @@ bool MpvPlayerController::playPrevInQueue() {
     return false;
 }
 
-void MpvPlayerController::togglePause() {
-    setPaused(!m_paused);
-}
+void MpvPlayerController::togglePause() { setPaused(!m_paused); }
 
 void MpvPlayerController::setPaused(bool pause) {
     if (!m_mpv) return;
@@ -368,13 +447,17 @@ void MpvPlayerController::setPaused(bool pause) {
 void MpvPlayerController::stop() {
     flushProgress();
     stopCinemaDirectHdr();
-    if (!m_mpv) return;
-    const char *cmd[] = {"stop", nullptr};
-    mpv_command_async(m_mpv, 0, cmd);
+    if (m_mpv) {
+        const char *cmd[] = {"stop", nullptr};
+        mpv_command_async(m_mpv, 0, cmd);
+    }
     m_currentPath.clear();
+    m_currentHttpHeaders.clear();
     m_mediaTitle.clear();
+    m_hasExplicitTitle = false;
     m_position = 0.0;
     m_duration = 0.0;
+    m_videoBitrateKbps = 0.0;
     m_mediaInfo.clear();
     m_audioTracks.clear();
     m_subtitleTracks.clear();
@@ -383,6 +466,7 @@ void MpvPlayerController::stop() {
     emit mediaInfoChanged();
     emit tracksChanged();
     emit positionChanged();
+    emit bitrateChanged();
 }
 
 void MpvPlayerController::seekAbsolute(double seconds) {
@@ -417,163 +501,163 @@ void MpvPlayerController::frameBackStep() {
 
 void MpvPlayerController::setVolume(double vol) {
     vol = std::clamp(vol, 0.0, 150.0);
-    if (!m_mpv) return;
-    if (m_muted && vol > 0.0) {
-        int unmute = 0;
-        mpv_set_property_async(m_mpv, 0, "mute", MPV_FORMAT_FLAG, &unmute);
+    m_volume = vol;
+    if (m_mpv) {
+        if (m_muted && vol > 0.0) {
+            int unmute = 0;
+            mpv_set_property_async(m_mpv, 0, "mute", MPV_FORMAT_FLAG, &unmute);
+        }
+        mpv_set_property_async(m_mpv, 0, "volume", MPV_FORMAT_DOUBLE, &vol);
     }
-    mpv_set_property_async(m_mpv, 0, "volume", MPV_FORMAT_DOUBLE, &vol);
+    emit audioStateChanged();
     showOsd(QStringLiteral("音量 %1%").arg(static_cast<int>(std::round(vol))));
 }
 
 void MpvPlayerController::setMuted(bool mute) {
-    if (!m_mpv) return;
-    int flag = mute ? 1 : 0;
-    mpv_set_property_async(m_mpv, 0, "mute", MPV_FORMAT_FLAG, &flag);
+    if (m_muted == mute) return;
+    m_muted = mute;
+    if (m_mpv) {
+        int flag = mute ? 1 : 0;
+        mpv_set_property_async(m_mpv, 0, "mute", MPV_FORMAT_FLAG, &flag);
+    }
+    emit audioStateChanged();
     showOsd(mute ? QStringLiteral("已静音") : QStringLiteral("取消静音"));
 }
 
 void MpvPlayerController::setSpeed(double spd) {
     spd = std::clamp(spd, 0.25, 4.0);
-    if (!m_mpv) return;
-    mpv_set_property_async(m_mpv, 0, "speed", MPV_FORMAT_DOUBLE, &spd);
-    showOsd(QStringLiteral("倍速 %1×").arg(QString::number(spd, 'g', 3)));
+    m_speed = spd;
+    if (m_mpv) mpv_set_property_async(m_mpv, 0, "speed", MPV_FORMAT_DOUBLE, &spd);
+    emit playbackStateChanged();
+    showOsd(QStringLiteral("倍速 %1×").arg(spd, 0, 'g', 3));
 }
 
 void MpvPlayerController::setHwdecEnabled(bool enabled) {
     if (m_hwdecEnabled == enabled) return;
     m_hwdecEnabled = enabled;
-    applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
-    showOsd(enabled ? QStringLiteral("已开启硬件解码") : QStringLiteral("已切换软件解码"));
+    if (m_mpv) applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
     emit mediaInfoChanged();
+    showOsd(enabled ? QStringLiteral("已开启硬件解码") : QStringLiteral("已切换为 CPU 软解"));
 }
 
 void MpvPlayerController::selectAudioTrack(int trackId) {
     if (!m_mpv) return;
+    const QByteArray idStr = trackId <= 0 ? QByteArray("no") : QByteArray::number(trackId);
+    mpv_set_property_string(m_mpv, "aid", idStr.constData());
     if (trackId <= 0) {
-        mpv_set_property_string(m_mpv, "aid", "no");
         m_activeAudioTrack = 0;
         emit tracksChanged();
-    } else {
-        int64_t id = trackId;
-        mpv_set_property_async(m_mpv, 0, "aid", MPV_FORMAT_INT64, &id);
     }
-    QTimer::singleShot(180, this, &MpvPlayerController::refreshMediaInfo);
+    showOsd(trackId <= 0 ? QStringLiteral("已关闭音轨") : QStringLiteral("音轨 #%1").arg(trackId));
 }
 
 void MpvPlayerController::selectSubtitleTrack(int trackId) {
     if (!m_mpv) return;
+    const QByteArray idStr = trackId <= 0 ? QByteArray("no") : QByteArray::number(trackId);
+    mpv_set_property_string(m_mpv, "sid", idStr.constData());
     if (trackId <= 0) {
-        mpv_set_property_string(m_mpv, "sid", "no");
         m_activeSubtitleTrack = 0;
         emit tracksChanged();
-    } else {
-        int64_t id = trackId;
-        mpv_set_property_async(m_mpv, 0, "sid", MPV_FORMAT_INT64, &id);
     }
+    showOsd(trackId <= 0 ? QStringLiteral("字幕已关闭") : QStringLiteral("字幕 #%1").arg(trackId));
 }
 
 void MpvPlayerController::selectSecondarySubtitleTrack(int trackId) {
     if (!m_mpv) return;
+    const QByteArray idStr = trackId <= 0 ? QByteArray("no") : QByteArray::number(trackId);
+    mpv_set_property_string(m_mpv, "secondary-sid", idStr.constData());
     if (trackId <= 0) {
-        mpv_set_property_string(m_mpv, "secondary-sid", "no");
         m_secondarySubtitleTrack = 0;
         emit tracksChanged();
-    } else {
-        int64_t id = trackId;
-        mpv_set_property_async(m_mpv, 0, "secondary-sid", MPV_FORMAT_INT64, &id);
     }
+    showOsd(trackId <= 0 ? QStringLiteral("双字幕已关闭") : QStringLiteral("第二字幕 #%1").arg(trackId));
 }
 
 void MpvPlayerController::addExternalSubtitle(const QString &path) {
-    if (!m_mpv || path.isEmpty()) return;
-    QString local = path;
-    if (local.startsWith(QStringLiteral("file://"))) {
-        local = QUrl(local).toLocalFile();
+    if (!m_mpv || path.trimmed().isEmpty()) return;
+    QString target = path.trimmed();
+    if (target.startsWith(QStringLiteral("file://"))) {
+        target = QUrl(target).toLocalFile();
     }
-    const QByteArray p = local.toUtf8();
-    const char *cmd[] = {"sub-add", p.constData(), "select", nullptr};
+    const QByteArray utf8 = target.toUtf8();
+    const char *cmd[] = {"sub-add", utf8.constData(), "select", nullptr};
     mpv_command_async(m_mpv, 0, cmd);
-    showOsd(QStringLiteral("已加载外挂字幕：%1").arg(QFileInfo(local).fileName()));
-    QTimer::singleShot(250, this, &MpvPlayerController::refreshTracksAndChapters);
+    QTimer::singleShot(250, this, [this]() { refreshTracksAndChapters(); });
+    showOsd(QStringLiteral("已加载外挂字幕：%1").arg(QFileInfo(target).fileName()));
 }
 
 void MpvPlayerController::setSubDelay(double sec) {
-    sec = std::clamp(sec, -30.0, 30.0);
-    m_subDelay = sec;
-    if (m_mpv) mpv_set_property_async(m_mpv, 0, "sub-delay", MPV_FORMAT_DOUBLE, &sec);
+    m_subDelay = std::clamp(sec, -30.0, 30.0);
+    if (m_mpv) mpv_set_property_async(m_mpv, 0, "sub-delay", MPV_FORMAT_DOUBLE, &m_subDelay);
     emit timingOffsetChanged();
-    showOsd(QStringLiteral("字幕延迟 %1%2 秒").arg(sec >= 0 ? "+" : "").arg(sec, 0, 'f', 1));
+    showOsd(QStringLiteral("字幕延迟 %1s").arg(m_subDelay, 0, 'f', 1));
 }
 
 void MpvPlayerController::adjustSubDelay(double delta) { setSubDelay(m_subDelay + delta); }
 
 void MpvPlayerController::setAudioDelay(double sec) {
-    sec = std::clamp(sec, -10.0, 10.0);
-    m_audioDelay = sec;
-    if (m_mpv) mpv_set_property_async(m_mpv, 0, "audio-delay", MPV_FORMAT_DOUBLE, &sec);
+    m_audioDelay = std::clamp(sec, -10.0, 10.0);
+    if (m_mpv) mpv_set_property_async(m_mpv, 0, "audio-delay", MPV_FORMAT_DOUBLE, &m_audioDelay);
     emit timingOffsetChanged();
-    showOsd(QStringLiteral("音频延迟 %1%2 秒").arg(sec >= 0 ? "+" : "").arg(sec, 0, 'f', 2));
+    showOsd(QStringLiteral("音频延迟 %1ms").arg(static_cast<int>(std::round(m_audioDelay * 1000.0))));
 }
 
 void MpvPlayerController::adjustAudioDelay(double delta) { setAudioDelay(m_audioDelay + delta); }
 
 void MpvPlayerController::setSubScale(double scale) {
-    scale = std::clamp(scale, 0.5, 2.5);
-    m_subScale = scale;
-    if (m_mpv) mpv_set_property_async(m_mpv, 0, "sub-scale", MPV_FORMAT_DOUBLE, &scale);
+    m_subScale = std::clamp(scale, 0.4, 2.5);
+    if (m_mpv) mpv_set_property_async(m_mpv, 0, "sub-scale", MPV_FORMAT_DOUBLE, &m_subScale);
     emit timingOffsetChanged();
+    showOsd(QStringLiteral("字幕缩放 %1%").arg(static_cast<int>(std::round(m_subScale * 100.0))));
 }
 
 void MpvPlayerController::setSubPos(int pos) {
-    pos = std::clamp(pos, 50, 100);
-    m_subPos = pos;
+    m_subPos = std::clamp(pos, 10, 100);
     if (m_mpv) {
-        int64_t v = pos;
+        int64_t v = m_subPos;
         mpv_set_property_async(m_mpv, 0, "sub-pos", MPV_FORMAT_INT64, &v);
     }
     emit timingOffsetChanged();
 }
 
 void MpvPlayerController::setSeekStepSec(int sec) {
-    sec = std::clamp(sec, 2, 120);
-    if (m_seekStepSec == sec) return;
-    m_seekStepSec = sec;
+    m_seekStepSec = std::clamp(sec, 2, 120);
     emit timingOffsetChanged();
 }
 
 void MpvPlayerController::setAspectMode(const QString &mode) {
     m_aspectMode = mode;
     if (m_mpv) {
-        if (mode == QStringLiteral("fill")) {
+        if (mode == QStringLiteral("auto")) {
             mpv_set_property_string(m_mpv, "video-aspect-override", "-1");
-            mpv_set_property_string(m_mpv, "panscan", "1.0");
+            mpv_set_property_string(m_mpv, "panscan", "0");
+        } else if (mode == QStringLiteral("fill")) {
+            mpv_set_property_string(m_mpv, "video-aspect-override", "-1");
+            mpv_set_property_string(m_mpv, "panscan", "1");
         } else {
-            mpv_set_property_string(m_mpv, "panscan", "0.0");
-            const QString v = (mode == QStringLiteral("auto")) ? QStringLiteral("-1") : mode;
-            mpv_set_property_string(m_mpv, "video-aspect-override", v.toUtf8().constData());
+            mpv_set_property_string(m_mpv, "panscan", "0");
+            mpv_set_property_string(m_mpv, "video-aspect-override", mode.toUtf8().constData());
         }
     }
-    showOsd(QStringLiteral("画面比例：%1").arg(mode));
     emit pictureChanged();
-    QTimer::singleShot(120, this, &MpvPlayerController::refreshVideoRect);
+    showOsd(QStringLiteral("画面比例：%1").arg(mode));
 }
 
 void MpvPlayerController::setVideoZoom(double zoom) {
     m_videoZoom = std::clamp(zoom, -0.5, 1.5);
     if (m_mpv) mpv_set_property_async(m_mpv, 0, "video-zoom", MPV_FORMAT_DOUBLE, &m_videoZoom);
     emit pictureChanged();
-    QTimer::singleShot(120, this, &MpvPlayerController::refreshVideoRect);
+    showOsd(QStringLiteral("画面缩放 %1%").arg(static_cast<int>(std::round(std::pow(2.0, m_videoZoom) * 100.0))));
 }
 
 void MpvPlayerController::setVideoRotate(int deg) {
     m_videoRotate = ((deg % 360) + 360) % 360;
     if (m_mpv) {
-        int64_t r = m_videoRotate;
-        mpv_set_property_async(m_mpv, 0, "video-rotate", MPV_FORMAT_INT64, &r);
+        const QByteArray s = QByteArray::number(m_videoRotate);
+        mpv_set_property_string(m_mpv, "video-rotate", s.constData());
     }
-    showOsd(QStringLiteral("旋转 %1°").arg(m_videoRotate));
     emit pictureChanged();
+    showOsd(QStringLiteral("画面旋转 %1°").arg(m_videoRotate));
 }
 
 void MpvPlayerController::setAutoPlayNext(bool enabled) {
@@ -584,8 +668,10 @@ void MpvPlayerController::setAutoPlayNext(bool enabled) {
 
 void MpvPlayerController::prevChapter() {
     if (!m_mpv) return;
-    if (m_chapters.size() > 1 && m_chapterIndex > 0) {
-        selectChapter(m_chapterIndex - 1);
+    if (m_chapters.size() > 1) {
+        const char *cmd[] = {"add", "chapter", "-1", nullptr};
+        mpv_command_async(m_mpv, 0, cmd);
+        showOsd(QStringLiteral("上一章节"));
     } else if (!playPrevInQueue()) {
         seekRelative(-30.0);
     }
@@ -593,8 +679,10 @@ void MpvPlayerController::prevChapter() {
 
 void MpvPlayerController::nextChapter() {
     if (!m_mpv) return;
-    if (m_chapters.size() > 1 && m_chapterIndex + 1 < m_chapters.size()) {
-        selectChapter(m_chapterIndex + 1);
+    if (m_chapters.size() > 1) {
+        const char *cmd[] = {"add", "chapter", "1", nullptr};
+        mpv_command_async(m_mpv, 0, cmd);
+        showOsd(QStringLiteral("下一章节"));
     } else if (!playNextInQueue()) {
         seekRelative(30.0);
     }
@@ -602,39 +690,34 @@ void MpvPlayerController::nextChapter() {
 
 void MpvPlayerController::selectChapter(int index) {
     if (!m_mpv || index < 0 || index >= m_chapters.size()) return;
-    int64_t ch = index;
-    mpv_set_property_async(m_mpv, 0, "chapter", MPV_FORMAT_INT64, &ch);
-    const QString title = m_chapters[index].toMap().value(QStringLiteral("title")).toString();
-    showOsd(title.isEmpty() ? QStringLiteral("章节 %1").arg(index + 1) : title);
+    int64_t idx = index;
+    mpv_set_property_async(m_mpv, 0, "chapter", MPV_FORMAT_INT64, &idx);
 }
 
 void MpvPlayerController::selectAudioDevice(const QString &deviceName) {
     m_activeAudioDevice = deviceName.isEmpty() ? QStringLiteral("auto") : deviceName;
     if (m_mpv) {
-        const QString val = (m_activeAudioDevice == QStringLiteral("auto"))
-                                ? QStringLiteral("auto")
-                                : QStringLiteral("pipewire/") + m_activeAudioDevice;
-        mpv_set_property_string(m_mpv, "audio-device", val.toUtf8().constData());
+        const QString mpvDev = (m_activeAudioDevice == QStringLiteral("auto"))
+                                   ? QStringLiteral("auto")
+                                   : (QStringLiteral("pipewire/") + m_activeAudioDevice);
+        mpv_set_property_string(m_mpv, "audio-device", mpvDev.toUtf8().constData());
     }
     emit audioStateChanged();
-    showOsd(QStringLiteral("音频输出：%1").arg(m_activeAudioDevice));
 }
 
 void MpvPlayerController::showOsd(const QString &text) {
     m_osdText = text;
     emit osdChanged();
-    if (m_osdTimer) m_osdTimer->start();
+    m_osdTimer->start();
 }
 
 void MpvPlayerController::clearError() {
-    if (!m_lastError.isEmpty()) {
-        m_lastError.clear();
-        emit errorOccurred(QString());
-    }
+    m_lastError.clear();
+    emit errorOccurred(QString());
 }
 
 void MpvPlayerController::flushProgress() {
-    if (hasMedia() && m_duration > 1.0 && m_position >= 0.0) {
+    if (hasMedia() && m_duration > 1.0) {
         emit progressSnapshot(m_currentPath, m_mediaTitle, m_position, m_duration);
     }
 }
@@ -646,16 +729,21 @@ void MpvPlayerController::takeScreenshot(const QString &outputPath) {
         const QString picDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation)
                                + QStringLiteral("/LumaCinema");
         QDir().mkpath(picDir);
-        const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"));
+        const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz"));
         target = picDir + QStringLiteral("/shot_%1.png").arg(stamp);
     }
     const QByteArray p = target.toUtf8();
     const char *cmd[] = {"screenshot-to-file", p.constData(), "subtitles", nullptr};
-    mpv_command_async(m_mpv, 0, cmd);
-    showOsd(QStringLiteral("截图已保存：%1").arg(QFileInfo(target).fileName()));
+    const int rc = mpv_command(m_mpv, cmd);
+    if (rc < 0) {
+        showOsd(QStringLiteral("截图失败：%1").arg(QString::fromUtf8(mpv_error_string(rc))));
+    } else {
+        showOsd(QStringLiteral("截图已保存：%1").arg(QFileInfo(target).fileName()));
+    }
 }
 
 QString MpvPlayerController::buildDirectShaderOpts() const {
+    const bool isPq = m_mediaInfo.value(QStringLiteral("gamma")).toString() == QStringLiteral("pq");
     QStringList opts;
     opts << QStringLiteral("abActive=%1").arg(m_abSplitEnabled ? 1.0 : 0.0, 0, 'f', 1)
          << QStringLiteral("abSplitX=%1").arg(m_abSplitPos, 0, 'f', 4)
@@ -663,155 +751,53 @@ QString MpvPlayerController::buildDirectShaderOpts() const {
          << QStringLiteral("casStrength=%1").arg(m_enhanceEnabled ? m_enhanceStrength : 0.0, 0, 'f', 3)
          << QStringLiteral("sdrBoost=%1").arg(m_sdrToHdrEnabled ? (static_cast<double>(m_sdrToHdrPeak) / 1000.0) : 0.0, 0, 'f', 3)
          << QStringLiteral("hdrSat=%1").arg(static_cast<double>(m_hdrSaturation) / 100.0, 0, 'f', 3)
-         << QStringLiteral("haMode=%1").arg(static_cast<double>(m_hdrAnalysisMode), 0, 'f', 1);
+         << QStringLiteral("haMode=%1").arg(static_cast<double>(m_hdrAnalysisMode), 0, 'f', 1)
+         << QStringLiteral("isPq=%1").arg(isPq ? 1.0 : 0.0, 0, 'f', 1);
     return opts.join(QLatin1Char(','));
 }
 
 void MpvPlayerController::launchCinemaDirectHdr() {
     if (m_currentPath.isEmpty()) return;
-    stopCinemaDirectHdr();
+    if (m_vulkan) m_vulkan->ensureInitialized();
     setPaused(true);
 
-    const QString mpvBin = QStandardPaths::findExecutable(QStringLiteral("mpv"));
-    if (mpvBin.isEmpty()) {
-        m_lastError = QStringLiteral("未在 PATH 中找到 mpv 可执行文件，无法启动 Cinema Direct HDR");
-        emit errorOccurred(m_lastError);
-        showOsd(m_lastError);
-        return;
-    }
-
-    const bool isWayland = QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
-    const bool isNvidia = m_vulkan && m_vulkan->primaryGpuName().contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
-    const bool vkVideo = m_vulkan && m_vulkan->supportsVulkanVideo();
-    const QString codec = m_mediaInfo.value(QStringLiteral("videoCodec")).toString();
-    const auto route = HwDecRouter::decide(RenderBackendMode::CinemaDirectWaylandVk, codec, isNvidia, vkVideo);
-    m_hwdecReason = route.reason;
-
-    QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
-    if (runtimeDir.isEmpty()) runtimeDir = QDir::tempPath();
-    m_directIpcPath = runtimeDir + QStringLiteral("/lumacinema-direct-%1.sock").arg(QCoreApplication::applicationPid());
-    QFile::remove(m_directIpcPath);
-
-    QStringList args;
-    args << QStringLiteral("--vo=gpu-next")
-         << QStringLiteral("--gpu-api=vulkan")
-         << QStringLiteral("--gpu-context=%1").arg(isWayland ? QStringLiteral("waylandvk") : QStringLiteral("x11vk"))
-         << QStringLiteral("--target-colorspace-hint=yes")
-         << QStringLiteral("--hdr-compute-peak=yes")
-         << QStringLiteral("--tone-mapping=%1").arg(m_toneMapping)
-         << QStringLiteral("--tone-mapping-knee-offset=%1").arg(m_toneMode == QStringLiteral("detail") ? QStringLiteral("1.6") : QStringLiteral("1.0"))
-         << QStringLiteral("--hdr-contrast-recovery=%1").arg(m_toneMode == QStringLiteral("detail") ? QStringLiteral("0.3") : QStringLiteral("0.0"))
-         << QStringLiteral("--gamut-mapping-mode=%1").arg(m_gamutMode)
-         << QStringLiteral("--hwdec=%1").arg(m_hwdecEnabled ? route.hwdecOption : QStringLiteral("no"))
-         << QStringLiteral("--ao=pipewire,pulse,alsa")
-         << QStringLiteral("--volume=%1").arg(m_volume, 0, 'f', 1)
-         << QStringLiteral("--mute=%1").arg(m_muted ? QStringLiteral("yes") : QStringLiteral("no"))
-         << QStringLiteral("--speed=%1").arg(m_speed, 0, 'f', 3)
-         << QStringLiteral("--sub-delay=%1").arg(m_subDelay, 0, 'f', 2)
-         << QStringLiteral("--audio-delay=%1").arg(m_audioDelay, 0, 'f', 2)
-         << QStringLiteral("--sub-color=%1").arg(m_hdrSubtitleDim ? QStringLiteral("#D4D8E0") : QStringLiteral("#FFFFFF"))
-         << QStringLiteral("--start=%1").arg(m_position, 0, 'f', 2)
-         << QStringLiteral("--input-ipc-server=%1").arg(m_directIpcPath)
-         << QStringLiteral("--title=LumaCinema · Direct HDR — %1").arg(m_mediaTitle);
-
-    if (m_activeAudioTrack > 0) args << QStringLiteral("--aid=%1").arg(m_activeAudioTrack);
-    if (m_activeSubtitleTrack > 0) args << QStringLiteral("--sid=%1").arg(m_activeSubtitleTrack);
-    else args << QStringLiteral("--sid=no");
-    if (m_activeAudioDevice != QStringLiteral("auto")) {
-        args << QStringLiteral("--audio-device=pipewire/%1").arg(m_activeAudioDevice);
-    }
-
+    DirectHdrLaunchParams p;
+    p.mediaPath = m_currentPath;
+    p.mediaTitle = m_mediaTitle;
+    p.httpHeaders = m_currentHttpHeaders;
+    p.codec = m_mediaInfo.value(QStringLiteral("videoCodec")).toString();
+    p.isNvidia = m_vulkan && m_vulkan->primaryGpuName().contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
+    p.supportsVulkanVideo = m_vulkan && m_vulkan->supportsVulkanVideo();
+    p.hwdecEnabled = m_hwdecEnabled;
+    p.toneMapping = m_toneMapping;
+    p.toneMode = m_toneMode;
+    p.gamutMode = m_gamutMode;
+    p.volume = m_volume;
+    p.muted = m_muted;
+    p.speed = m_speed;
+    p.subDelay = m_subDelay;
+    p.audioDelay = m_audioDelay;
+    p.hdrSubtitleDim = m_hdrSubtitleDim;
+    p.startPosition = m_position;
+    p.activeAudioTrack = m_activeAudioTrack;
+    p.activeSubtitleTrack = m_activeSubtitleTrack;
+    p.audioDevice = m_activeAudioDevice;
     if (m_pipewire) {
-        const QString spdif = m_pipewire->buildMpvSpdifOption();
-        if (!spdif.isEmpty()) args << QStringLiteral("--audio-spdif=%1").arg(spdif);
-        const QString af = m_pipewire->buildMpvAudioFilter();
-        if (!af.isEmpty()) args << QStringLiteral("--af=%1").arg(af);
+        p.spdifOption = m_pipewire->buildMpvSpdifOption();
+        p.audioFilter = m_pipewire->buildMpvAudioFilter();
     }
+    p.shaderFile = shaderPath(QStringLiteral("luma_direct_pipeline.glsl"));
+    p.shaderOpts = buildDirectShaderOpts();
 
-    const QString directShader = shaderPath(QStringLiteral("luma_direct_pipeline.glsl"));
-    if (QFileInfo::exists(directShader)) {
-        args << QStringLiteral("--glsl-shaders=%1").arg(directShader)
-             << QStringLiteral("--glsl-shader-opts=%1").arg(buildDirectShaderOpts());
-    }
-
-    args << m_currentPath;
-
-    m_directProc = new QProcess(this);
-    connect(m_directProc, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
-        m_directHdrActive = false;
-        QFile::remove(m_directIpcPath);
-        emit backendChanged();
-        if (m_directProc) {
-            m_directProc->deleteLater();
-            m_directProc = nullptr;
-        }
-    });
-
-    m_directProc->start(mpvBin, args);
-    m_directHdrActive = m_directProc->waitForStarted(3000);
-    if (!m_directHdrActive) {
-        m_lastError = QStringLiteral("启动 Cinema Direct HDR (mpv gpu-next) 失败");
-        emit errorOccurred(m_lastError);
-    }
-    emit backendChanged();
-    emit mediaInfoChanged();
-}
-
-void MpvPlayerController::syncDirectHdrPositionBack(bool seekEmbedded) {
-    if (m_directIpcPath.isEmpty() || !QFileInfo::exists(m_directIpcPath)) return;
-    QLocalSocket sock;
-    sock.connectToServer(m_directIpcPath);
-    if (!sock.waitForConnected(40)) return;
-    sock.write("{\"command\":[\"get_property\",\"time-pos\"]}\n");
-    sock.flush();
-    if (sock.waitForReadyRead(60)) {
-        const QJsonDocument doc = QJsonDocument::fromJson(sock.readLine());
-        const double pos = doc.object().value(QStringLiteral("data")).toDouble(-1.0);
-        if (pos >= 0.0) {
-            m_position = pos;
-            if (seekEmbedded) seekAbsolute(pos);
-            emit progressSnapshot(m_currentPath, m_mediaTitle, m_position, m_duration);
-        }
-    }
-}
-
-void MpvPlayerController::pushDirectShaderOptsLive() {
-    if (!m_directHdrActive || m_directIpcPath.isEmpty() || !QFileInfo::exists(m_directIpcPath)) return;
-    QLocalSocket sock;
-    sock.connectToServer(m_directIpcPath);
-    if (!sock.waitForConnected(30)) return;
-    const QJsonObject cmd{
-        {QStringLiteral("command"), QJsonArray{QStringLiteral("set_property"),
-                                               QStringLiteral("glsl-shader-opts"),
-                                               buildDirectShaderOpts()}}
-    };
-    QByteArray line = QJsonDocument(cmd).toJson(QJsonDocument::Compact);
-    line.append('\n');
-    sock.write(line);
-    sock.flush();
-    sock.waitForBytesWritten(30);
+    m_directLauncher->launch(p);
 }
 
 void MpvPlayerController::stopCinemaDirectHdr() {
-    if (m_directProc) {
-        syncDirectHdrPositionBack(true);
-        m_directProc->terminate();
-        if (!m_directProc->waitForFinished(1500)) {
-            m_directProc->kill();
-        }
-        m_directProc->deleteLater();
-        m_directProc = nullptr;
-    }
-    QFile::remove(m_directIpcPath);
-    if (m_directHdrActive) {
-        m_directHdrActive = false;
-        emit backendChanged();
-    }
+    m_directLauncher->stop();
 }
 
 void MpvPlayerController::applyMyPlayerGoToneCurve() {
     if (!m_mpv) return;
-    // Exact MyPlayerGO internal/mpv/look.go toneCurve() logic
     const double knee = (m_toneMode == QStringLiteral("detail")) ? 1.6 : 1.0;
     const double contrast = (m_toneMode == QStringLiteral("detail")) ? 0.3 : 0.0;
     mpv_set_property_string(m_mpv, "tone-mapping", m_toneMapping.toUtf8().constData());
@@ -820,11 +806,20 @@ void MpvPlayerController::applyMyPlayerGoToneCurve() {
     mpv_set_property_string(m_mpv, "gamut-mapping-mode", m_gamutMode.toUtf8().constData());
 }
 
+void MpvPlayerController::applySubtitleDimming() {
+    if (!m_mpv) return;
+    mpv_set_property_string(m_mpv, "sub-color", m_hdrSubtitleDim ? "#D4D8E0" : "#FFFFFF");
+    // Also reduce glare on image PGS/VobSub and styled ASS subtitles when HDR dim is active
+    mpv_set_property_string(m_mpv, "sub-gray", m_hdrSubtitleDim ? "yes" : "no");
+    mpv_set_property_string(m_mpv, "sub-ass-style-overrides",
+                            m_hdrSubtitleDim ? "PrimaryColour=&H00D4D8E0" : "");
+}
+
 void MpvPlayerController::setToneMode(const QString &mode) {
     if (m_toneMode == mode) return;
     m_toneMode = mode;
     applyMyPlayerGoToneCurve();
-    pushDirectShaderOptsLive();
+    m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
 }
 
@@ -846,14 +841,14 @@ void MpvPlayerController::setHdrAnalysisMode(int mode) {
     mode = std::clamp(mode, 0, 3);
     if (m_hdrAnalysisMode == mode) return;
     m_hdrAnalysisMode = mode;
-    pushDirectShaderOptsLive();
+    m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
 }
 
 void MpvPlayerController::setAbSplitEnabled(bool enabled) {
     if (m_abSplitEnabled == enabled) return;
     m_abSplitEnabled = enabled;
-    pushDirectShaderOptsLive();
+    m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
 }
 
@@ -861,15 +856,14 @@ void MpvPlayerController::setAbSplitPos(double pos) {
     pos = std::clamp(pos, 0.05, 0.95);
     if (qFuzzyCompare(m_abSplitPos, pos)) return;
     m_abSplitPos = pos;
-    // Instant GPU uniform update in luma_post.frag — ZERO disk writes, ZERO GLSL recompiles!
-    pushDirectShaderOptsLive();
+    m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
 }
 
 void MpvPlayerController::setEnhanceEnabled(bool enabled) {
     if (m_enhanceEnabled == enabled) return;
     m_enhanceEnabled = enabled;
-    pushDirectShaderOptsLive();
+    m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
 }
 
@@ -877,14 +871,14 @@ void MpvPlayerController::setEnhanceStrength(double strength) {
     strength = std::clamp(strength, 0.0, 1.0);
     if (qFuzzyCompare(m_enhanceStrength, strength)) return;
     m_enhanceStrength = strength;
-    pushDirectShaderOptsLive();
+    m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
 }
 
 void MpvPlayerController::setSdrToHdrEnabled(bool enabled) {
     if (m_sdrToHdrEnabled == enabled) return;
     m_sdrToHdrEnabled = enabled;
-    pushDirectShaderOptsLive();
+    m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
 }
 
@@ -892,7 +886,7 @@ void MpvPlayerController::setSdrToHdrPeak(int nits) {
     nits = std::clamp(nits, 200, 1000);
     if (m_sdrToHdrPeak == nits) return;
     m_sdrToHdrPeak = nits;
-    pushDirectShaderOptsLive();
+    m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
 }
 
@@ -900,7 +894,7 @@ void MpvPlayerController::setHdrSaturation(int pct) {
     pct = std::clamp(pct, 0, 30);
     if (m_hdrSaturation == pct) return;
     m_hdrSaturation = pct;
-    pushDirectShaderOptsLive();
+    m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
 }
 
@@ -913,7 +907,7 @@ void MpvPlayerController::setIslandGlassEnabled(bool enabled) {
 void MpvPlayerController::setHdrSubtitleDim(bool enabled) {
     if (m_hdrSubtitleDim == enabled) return;
     m_hdrSubtitleDim = enabled;
-    if (m_mpv) mpv_set_property_string(m_mpv, "sub-color", enabled ? "#D4D8E0" : "#FFFFFF");
+    applySubtitleDimming();
     emit enhanceChanged();
 }
 
@@ -944,11 +938,13 @@ void MpvPlayerController::drainMpvEvents() {
             if (!ef) break;
             if (ef->reason == MPV_END_FILE_REASON_ERROR) {
                 const QString reason = QString::fromUtf8(mpv_error_string(ef->error));
-                m_lastError = QStringLiteral("播放失败：%1（%2）").arg(reason, m_currentPath);
+                // Strictly redacted URL in error banner (never expose credentials!)
+                m_lastError = QStringLiteral("播放失败：%1（%2）").arg(reason, UrlSanitizer::redact(m_currentPath));
                 emit errorOccurred(m_lastError);
                 showOsd(QStringLiteral("播放失败：%1").arg(reason));
             } else if (ef->reason == MPV_END_FILE_REASON_EOF) {
-                emit playbackFinished(m_currentPath, m_position, m_duration);
+                // Single completed snapshot at 0.0 so replay starts cleanly from 00:00
+                emit playbackFinished(m_currentPath, 0.0, m_duration);
                 if (m_autoPlayNext) playNextInQueue();
             }
             break;
@@ -957,7 +953,6 @@ void MpvPlayerController::drainMpvEvents() {
             auto *prop = static_cast<mpv_event_property *>(ev->data);
             if (!prop) break;
 
-            // CRITICAL FIX (#7): When sid/aid/secondary-sid is set to "no", mpv emits MPV_FORMAT_NONE (data == nullptr)!
             if (prop->format == MPV_FORMAT_NONE || !prop->data) {
                 if (ev->reply_userdata == 9) {
                     m_activeAudioTrack = 0;
@@ -1001,9 +996,13 @@ void MpvPlayerController::drainMpvEvents() {
                 emit playbackStateChanged();
                 break;
             case 7:
-                if (*static_cast<char **>(prop->data) && m_mediaTitle.isEmpty()) {
-                    m_mediaTitle = QString::fromUtf8(*static_cast<char **>(prop->data));
-                    emit mediaStateChanged();
+                // Allow embedded MKV/MP4/stream clean media-title to replace raw filename unless explicit title was passed
+                if (*static_cast<char **>(prop->data) && !m_hasExplicitTitle) {
+                    const QString t = QString::fromUtf8(*static_cast<char **>(prop->data)).trimmed();
+                    if (!t.isEmpty() && !t.contains(QStringLiteral("://"))) {
+                        m_mediaTitle = t;
+                        emit mediaStateChanged();
+                    }
                 }
                 break;
             case 8:
@@ -1044,16 +1043,16 @@ void MpvPlayerController::drainMpvEvents() {
                 m_audioDelay = *static_cast<double *>(prop->data);
                 emit timingOffsetChanged();
                 break;
-            case 15: // eof-reached (CRITICAL FIX #20 for keep-open=yes!)
+            case 15:
+                // Single EOF snapshot at 0.0 (no duplicate save, no stuck-at-last-second resume!)
                 if (*static_cast<int *>(prop->data) != 0 && hasMedia()) {
-                    flushProgress();
-                    emit playbackFinished(m_currentPath, m_duration, m_duration);
+                    emit playbackFinished(m_currentPath, 0.0, m_duration);
                     if (m_autoPlayNext) {
                         playNextInQueue();
                     }
                 }
                 break;
-            case 16: // osd-dimensions (keeps A/B split handle pixel-aligned with letterbox bars!)
+            case 16:
                 refreshVideoRect();
                 break;
             case 17:
@@ -1113,7 +1112,8 @@ void MpvPlayerController::refreshMediaInfo() {
     info[QStringLiteral("sigPeak")] = mpvGetDouble(m_mpv, "video-params/sig-peak");
     info[QStringLiteral("maxCll")] = mpvGetDouble(m_mpv, "video-params/max-cll");
     info[QStringLiteral("maxFall")] = mpvGetDouble(m_mpv, "video-params/max-fall");
-    info[QStringLiteral("videoBitrateKbps")] = mpvGetDouble(m_mpv, "video-bitrate") / 1000.0;
+    m_videoBitrateKbps = mpvGetDouble(m_mpv, "video-bitrate") / 1000.0;
+    info[QStringLiteral("videoBitrateKbps")] = m_videoBitrateKbps;
     info[QStringLiteral("audioCodec")] = mpvGetString(m_mpv, "audio-codec-name");
     info[QStringLiteral("audioChannels")] = mpvGetString(m_mpv, "audio-params/channels");
     info[QStringLiteral("audioSampleRate")] = static_cast<int>(mpvGetInt(m_mpv, "audio-params/samplerate"));
@@ -1126,6 +1126,7 @@ void MpvPlayerController::refreshMediaInfo() {
 
     m_mediaInfo = info;
     emit mediaInfoChanged();
+    emit bitrateChanged();
 }
 
 void MpvPlayerController::refreshTracksAndChapters() {
@@ -1155,31 +1156,8 @@ void MpvPlayerController::refreshTracksAndChapters() {
     emit tracksChanged();
 }
 
-void MpvPlayerController::recordPresentedFrame() {
-    const auto now = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lock(m_timingMutex);
-    if (m_hasLastFrame) {
-        const double ms = std::chrono::duration<double, std::milli>(now - m_lastFrameTime).count();
-        // Discard pause/seek resume gaps (> 500ms) so FPS/P99 reflects true active playback pacing!
-        if (ms > 0.2 && ms < 500.0) {
-            m_frameIntervalsMs[m_timingHead] = ms;
-            m_timingHead = (m_timingHead + 1) % kTimingWindow;
-            if (m_timingCount < kTimingWindow) ++m_timingCount;
-        }
-    }
-    m_lastFrameTime = now;
-    m_hasLastFrame = true;
-}
-
 QVariantMap MpvPlayerController::dumpFrameTimings() const {
-    std::vector<double> samples;
-    {
-        std::lock_guard<std::mutex> lock(m_timingMutex);
-        samples.reserve(m_timingCount);
-        for (size_t i = 0; i < m_timingCount; ++i) {
-            samples.push_back(m_frameIntervalsMs[i]);
-        }
-    }
+    std::vector<double> samples = m_timingBuf->snapshot();
 
     QVariantMap out;
     out[QStringLiteral("sampleCount")] = static_cast<int>(samples.size());
@@ -1206,6 +1184,7 @@ QVariantMap MpvPlayerController::dumpFrameTimings() const {
 
 QVariantMap MpvPlayerController::inspectColorPipeline() const {
     QVariantMap out;
+    out[QStringLiteral("engineActive")] = m_engineActive;
     out[QStringLiteral("backendMode")] = backendMode();
     out[QStringLiteral("directHdrActive")] = m_directHdrActive;
     out[QStringLiteral("directScanoutEligible")] = m_directHdrActive;

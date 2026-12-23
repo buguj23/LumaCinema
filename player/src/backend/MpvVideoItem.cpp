@@ -6,11 +6,9 @@
 #include <mpv/render_gl.h>
 
 #include <QDebug>
-#include <QMetaObject>
 #include <QOpenGLContext>
 #include <QOpenGLFramebufferObject>
 #include <QOpenGLFramebufferObjectFormat>
-#include <QPointer>
 #include <QQuickWindow>
 
 namespace luma {
@@ -19,7 +17,6 @@ namespace {
 
 struct CallbackContext {
     std::weak_ptr<MpvRenderBridge> bridge;
-    QPointer<MpvVideoItem> item;
 };
 
 void *getGlProcAddress(void * /*ctx*/, const char *name) {
@@ -30,6 +27,7 @@ void *getGlProcAddress(void * /*ctx*/, const char *name) {
     return reinterpret_cast<void *>(glctx->getProcAddress(QByteArray(name)));
 }
 
+// Called from mpv's internal thread: ZERO QPointer access — posts strictly via SafeEmitter!
 void onMpvRenderUpdate(void *ctx) {
     auto *cb = static_cast<CallbackContext *>(ctx);
     if (!cb) return;
@@ -38,17 +36,16 @@ void onMpvRenderUpdate(void *ctx) {
             return;
         }
         br->hasNewFrame.store(true, std::memory_order_release);
-        QPointer<MpvVideoItem> target = cb->item;
-        if (target) {
-            QMetaObject::invokeMethod(target, &MpvVideoItem::onMpvUpdateRequested, Qt::QueuedConnection);
+        if (br->emitter) {
+            br->emitter->post([](MpvVideoItem *item) { item->onMpvUpdateRequested(); });
         }
     }
 }
 
 class MpvFboRenderer : public QQuickFramebufferObject::Renderer {
 public:
-    explicit MpvFboRenderer(MpvVideoItem *item)
-        : m_item(item), m_bridge(item ? item->bridge() : nullptr) {}
+    explicit MpvFboRenderer(std::shared_ptr<MpvRenderBridge> bridge)
+        : m_bridge(std::move(bridge)) {}
 
     ~MpvFboRenderer() override {
         if (m_renderCtx) {
@@ -61,7 +58,6 @@ public:
     }
 
     QOpenGLFramebufferObject *createFramebufferObject(const QSize &size) override {
-        // High-precision 16-bit float FBO eliminates 8-bit shadow banding in HDR/10-bit content
         QOpenGLFramebufferObjectFormat fmt;
         fmt.setAttachment(QOpenGLFramebufferObject::NoAttachment);
         fmt.setInternalTextureFormat(GL_RGBA16F);
@@ -94,10 +90,10 @@ public:
 
         const int rc = mpv_render_context_create(&m_renderCtx, mpv, params);
         if (rc >= 0) {
-            m_cbCtx = new CallbackContext{m_bridge, m_item};
+            m_cbCtx = new CallbackContext{m_bridge};
             mpv_render_context_set_update_callback(m_renderCtx, onMpvRenderUpdate, m_cbCtx);
-            if (m_item) {
-                QMetaObject::invokeMethod(m_item, &MpvVideoItem::notifyRenderReady, Qt::QueuedConnection);
+            if (m_bridge->emitter) {
+                m_bridge->emitter->post([](MpvVideoItem *item) { item->notifyRenderReady(); });
             }
             qInfo() << "[LumaCinema] mpv_render_context_create OK (GL_RGBA16F + ADVANCED_CONTROL)";
         } else {
@@ -137,22 +133,20 @@ public:
         mpv_render_context_render(m_renderCtx, params);
         mpv_render_context_report_swap(m_renderCtx);
 
-        // Only record genuine presented video frames while actively playing (never UI mouse hover redraws!)
-        if (isFreshVideoFrame && !m_bridge->paused.load(std::memory_order_relaxed) && m_item) {
-            QMetaObject::invokeMethod(m_item, &MpvVideoItem::recordFrameRendered, Qt::QueuedConnection);
+        // Measure REAL GPU swap cadence directly on the render thread (zero GUI-thread QueuedConnection jitter!)
+        if (isFreshVideoFrame && !m_bridge->paused.load(std::memory_order_relaxed) && m_bridge->recordSwapOnRenderThread) {
+            m_bridge->recordSwapOnRenderThread();
         }
     }
 
     void synchronize(QQuickFramebufferObject *item) override {
         auto *typed = static_cast<MpvVideoItem *>(item);
-        m_item = typed;
         if (typed) {
             m_bridge = typed->bridge();
         }
     }
 
 private:
-    QPointer<MpvVideoItem> m_item;
     std::shared_ptr<MpvRenderBridge> m_bridge;
     mpv_render_context *m_renderCtx = nullptr;
     CallbackContext *m_cbCtx = nullptr;
@@ -162,16 +156,23 @@ private:
 
 MpvVideoItem::MpvVideoItem(QQuickItem *parent)
     : QQuickFramebufferObject(parent), m_bridge(std::make_shared<MpvRenderBridge>()) {
+    m_bridge->emitter = std::make_shared<SafeEmitter<MpvVideoItem>>(this);
     setMirrorVertically(false);
     setTextureFollowsItemSize(true);
 }
 
 MpvVideoItem::~MpvVideoItem() {
     m_bridge->alive.store(false, std::memory_order_release);
+    if (m_bridge->emitter) {
+        m_bridge->emitter->invalidate();
+    }
+    if (m_controller) {
+        m_controller->setRenderContextReady(false);
+    }
 }
 
 QQuickFramebufferObject::Renderer *MpvVideoItem::createRenderer() const {
-    return new MpvFboRenderer(const_cast<MpvVideoItem *>(this));
+    return new MpvFboRenderer(m_bridge);
 }
 
 QObject *MpvVideoItem::controller() const {
@@ -184,14 +185,30 @@ void MpvVideoItem::setController(QObject *ctrl) {
         return;
     }
     m_controller = typed;
-    m_bridge->mpv.store(m_controller ? m_controller->rawHandle() : nullptr, std::memory_order_release);
     if (m_controller) {
+        m_controller->ensureInitialized();
+        m_bridge->mpv.store(m_controller->rawHandle(), std::memory_order_release);
         m_bridge->paused.store(m_controller->paused(), std::memory_order_relaxed);
+        auto timingBuf = m_controller->timingBuffer();
+        m_bridge->recordSwapOnRenderThread = [timingBuf]() {
+            if (timingBuf) {
+                timingBuf->record();
+            }
+        };
         connect(m_controller, &MpvPlayerController::playbackStateChanged, this, [this]() {
             if (m_controller) {
                 m_bridge->paused.store(m_controller->paused(), std::memory_order_relaxed);
             }
         });
+        connect(m_controller, &MpvPlayerController::engineStateChanged, this, [this]() {
+            if (m_controller) {
+                m_bridge->mpv.store(m_controller->rawHandle(), std::memory_order_release);
+                update();
+            }
+        });
+    } else {
+        m_bridge->mpv.store(nullptr, std::memory_order_release);
+        m_bridge->recordSwapOnRenderThread = nullptr;
     }
     emit controllerChanged();
     update();
@@ -204,12 +221,6 @@ void MpvVideoItem::notifyRenderReady() {
     }
     if (m_controller) {
         m_controller->setRenderContextReady(true);
-    }
-}
-
-void MpvVideoItem::recordFrameRendered() {
-    if (m_controller) {
-        m_controller->recordPresentedFrame();
     }
 }
 

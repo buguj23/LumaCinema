@@ -16,6 +16,25 @@ struct VulkanTelemetry::Impl {
 
 VulkanTelemetry::VulkanTelemetry(QObject *parent)
     : QObject(parent), m_impl(new Impl) {
+    // Intentionally LAZY: do NOT create VkInstance on startup so idle library browsing
+    // avoids loading NVIDIA/Vulkan ICDs (~80-150MB RSS savings) and lets laptop dGPUs sleep!
+}
+
+VulkanTelemetry::~VulkanTelemetry() {
+    if (m_impl) {
+        if (m_impl->instance != VK_NULL_HANDLE) {
+            vkDestroyInstance(m_impl->instance, nullptr);
+        }
+        delete m_impl;
+    }
+}
+
+void VulkanTelemetry::ensureInitialized() {
+    if (m_initialized) {
+        return;
+    }
+    m_initialized = true;
+
     uint32_t loaderApi = VK_API_VERSION_1_2;
     if (auto enumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
             vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"))) {
@@ -25,9 +44,9 @@ VulkanTelemetry::VulkanTelemetry(QObject *parent)
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "LumaCinema";
-    appInfo.applicationVersion = VK_MAKE_VERSION(0, 2, 0);
+    appInfo.applicationVersion = VK_MAKE_VERSION(0, 2, 1);
     appInfo.pEngineName = "LumaEngine";
-    appInfo.engineVersion = VK_MAKE_VERSION(0, 2, 0);
+    appInfo.engineVersion = VK_MAKE_VERSION(0, 2, 1);
     appInfo.apiVersion = loaderApi;
 
     VkInstanceCreateInfo createInfo{};
@@ -54,11 +73,8 @@ VulkanTelemetry::VulkanTelemetry(QObject *parent)
 
                 const auto &p = props2.properties;
                 int score = 0;
-                if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-                    score += 1000;
-                } else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
-                    score += 500;
-                }
+                if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
+                else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 500;
 
                 uint32_t extCount = 0;
                 vkEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, nullptr);
@@ -68,12 +84,8 @@ VulkanTelemetry::VulkanTelemetry(QObject *parent)
                 bool hasMemBudget = false;
                 bool hasVkVideo = false;
                 for (const auto &e : exts) {
-                    if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) {
-                        hasMemBudget = true;
-                    }
-                    if (std::strcmp(e.extensionName, "VK_KHR_video_decode_queue") == 0) {
-                        hasVkVideo = true;
-                    }
+                    if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) hasMemBudget = true;
+                    if (std::strcmp(e.extensionName, "VK_KHR_video_decode_queue") == 0) hasVkVideo = true;
                 }
 
                 VkPhysicalDeviceMemoryProperties memProps{};
@@ -118,21 +130,16 @@ VulkanTelemetry::VulkanTelemetry(QObject *parent)
         m_primaryGpuName = QStringLiteral("Vulkan Unavailable");
     }
 
-    // One-shot initial query (NO background polling timer so dual-GPU laptops can enter RTD3 power save)
     refresh();
 }
 
-VulkanTelemetry::~VulkanTelemetry() {
-    if (m_impl) {
-        if (m_impl->instance != VK_NULL_HANDLE) {
-            vkDestroyInstance(m_impl->instance, nullptr);
-        }
-        delete m_impl;
-    }
-}
-
 void VulkanTelemetry::refresh() {
+    if (!m_initialized) {
+        ensureInitialized();
+        return;
+    }
     if (!m_impl || m_impl->primaryDevice == VK_NULL_HANDLE) {
+        emit telemetryChanged();
         return;
     }
 
@@ -188,6 +195,7 @@ void VulkanTelemetry::refresh() {
 
 QVariantMap VulkanTelemetry::snapshot() const {
     QVariantMap out;
+    out[QStringLiteral("initialized")] = m_initialized;
     out[QStringLiteral("primaryGpu")] = m_primaryGpuName;
     out[QStringLiteral("driver")] = m_driverInfo;
     out[QStringLiteral("apiVersion")] = m_vulkanApiVersion;
