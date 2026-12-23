@@ -3,10 +3,25 @@ use crate::scanner;
 use crate::vfs;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
-pub async fn run_unix_rpc_server(sock_path: PathBuf, db: LibraryDb, thumb_dir: PathBuf) -> std::io::Result<()> {
+#[derive(Clone)]
+pub struct McpRuntimeInfo {
+    pub endpoint: String,
+    pub token_path: String,
+    pub token: String,
+    pub read_only: Arc<AtomicBool>,
+}
+
+pub async fn run_unix_rpc_server(
+    sock_path: PathBuf,
+    db: LibraryDb,
+    thumb_dir: PathBuf,
+    mcp_info: McpRuntimeInfo,
+) -> std::io::Result<()> {
     // Refuse to clobber a live running luma-hub instance!
     if sock_path.exists() {
         if UnixStream::connect(&sock_path).await.is_ok() {
@@ -30,13 +45,19 @@ pub async fn run_unix_rpc_server(sock_path: PathBuf, db: LibraryDb, thumb_dir: P
         let (stream, _) = listener.accept().await?;
         let db_clone = db.clone();
         let td_clone = thumb_dir.clone();
+        let mcp_clone = mcp_info.clone();
         tokio::spawn(async move {
-            let _ = handle_client(stream, db_clone, td_clone).await;
+            let _ = handle_client(stream, db_clone, td_clone, mcp_clone).await;
         });
     }
 }
 
-async fn handle_client(stream: UnixStream, db: LibraryDb, thumb_dir: PathBuf) -> std::io::Result<()> {
+async fn handle_client(
+    stream: UnixStream,
+    db: LibraryDb,
+    thumb_dir: PathBuf,
+    mcp_info: McpRuntimeInfo,
+) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -44,7 +65,7 @@ async fn handle_client(stream: UnixStream, db: LibraryDb, thumb_dir: PathBuf) ->
     while reader.read_line(&mut line).await? > 0 {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
-            let resp = dispatch_rpc(trimmed, &db, &thumb_dir).await;
+            let resp = dispatch_rpc(trimmed, &db, &thumb_dir, &mcp_info).await;
             let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
             out.push('\n');
             write_half.write_all(out.as_bytes()).await?;
@@ -55,7 +76,7 @@ async fn handle_client(stream: UnixStream, db: LibraryDb, thumb_dir: PathBuf) ->
     Ok(())
 }
 
-pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path) -> Value {
+pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path, mcp_info: &McpRuntimeInfo) -> Value {
     let req: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(_) => {
@@ -78,8 +99,38 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path) -> Value 
             json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "itemCount": count,
+                "pendingThumbs": scanner::pending_thumb_count(),
                 "status": "ok"
             })
+        }
+        "hub.mcp_info" => {
+            json!({
+                "endpoint": mcp_info.endpoint,
+                "tokenPath": mcp_info.token_path,
+                "token": mcp_info.token,
+                "readOnly": mcp_info.read_only.load(Ordering::Acquire)
+            })
+        }
+        "library.thumb_status" => {
+            json!({
+                "pending": scanner::pending_thumb_count()
+            })
+        }
+        "library.toggle_watched" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let db_c = db.clone();
+            let watched = tokio::task::spawn_blocking(move || db_c.toggle_watched(&path).unwrap_or(false))
+                .await
+                .unwrap_or(false);
+            json!({ "ok": true, "isWatched": watched })
+        }
+        "player.frame_preview" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let ts = params.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0);
+            let preview = scanner::generate_scrubber_frame_async(Path::new(&path), ts, thumb_dir)
+                .await
+                .unwrap_or_default();
+            json!({ "ok": !preview.is_empty(), "imagePath": preview, "timestamp": ts })
         }
         "library.list" => {
             let db_c = db.clone();
@@ -138,8 +189,9 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path) -> Value 
             let title = params.get("title").and_then(Value::as_str).unwrap_or("").to_string();
             let pos = params.get("position").and_then(Value::as_f64).unwrap_or(0.0);
             let dur = params.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+            let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
             let db_c = db.clone();
-            let _ = tokio::task::spawn_blocking(move || db_c.save_progress(&path, &title, pos, dur)).await;
+            let _ = tokio::task::spawn_blocking(move || db_c.save_progress(&path, &title, pos, dur, source_id)).await;
             json!({ "ok": true })
         }
         "history.remove" => {
@@ -162,8 +214,9 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path) -> Value 
         }
         "favorites.toggle" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
             let db_c = db.clone();
-            let fav = tokio::task::spawn_blocking(move || db_c.toggle_favorite(&path).unwrap_or(false))
+            let fav = tokio::task::spawn_blocking(move || db_c.toggle_favorite(&path, source_id).unwrap_or(false))
                 .await
                 .unwrap_or(false);
             json!({ "ok": true, "isFavorite": fav })
@@ -195,11 +248,20 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path) -> Value 
             let rating = params.get("rating").and_then(Value::as_i64).unwrap_or(5) as i32;
             let note = params.get("note").and_then(Value::as_str).unwrap_or("").to_string();
             let specs = params.get("specs").and_then(Value::as_str).unwrap_or("").to_string();
-            // Extract TRUE full-duration 12-point Movie Barcode asynchronously via ffprobe + ffmpeg
+            let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
+            // Extract TRUE full-duration 12-point Movie Barcode asynchronously via ffprobe + ffmpeg (with HDR tone-map!)
             let barcode = scanner::extract_real_movie_barcode_async(std::path::Path::new(&path)).await;
             let db_c = db.clone();
             let res = tokio::task::spawn_blocking(move || {
-                db_c.create_ticket(&path, &title, rating, &note, &specs, barcode)
+                db_c.create_ticket(crate::db::NewTicket {
+                    path: &path,
+                    title: &title,
+                    rating,
+                    note: &note,
+                    specs: &specs,
+                    barcode,
+                    source_id,
+                })
             })
             .await;
             match res {
@@ -304,6 +366,16 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path) -> Value 
                 .unwrap_or_default();
             json!({ "sources": sources })
         }
+        "sources.resolve_headers" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
+            let db_c = db.clone();
+            let (resolved_sid, headers) =
+                tokio::task::spawn_blocking(move || db_c.resolve_headers_for_url(&path, source_id))
+                    .await
+                    .unwrap_or((0, Vec::new()));
+            json!({ "ok": true, "sourceId": resolved_sid, "httpHeaders": headers })
+        }
         "iptv.list" => {
             let group = params.get("group").and_then(Value::as_str).map(str::to_string);
             let query = params.get("query").and_then(Value::as_str).map(str::to_string);
@@ -365,10 +437,21 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path) -> Value 
         "settings.set" => {
             let key = params.get("key").and_then(Value::as_str).unwrap_or("").to_string();
             let value = params.get("value").and_then(Value::as_str).unwrap_or("").to_string();
+            if key == "mcp_read_only" {
+                mcp_info
+                    .read_only
+                    .store(value == "true" || value == "1", Ordering::Release);
+            }
             if !key.is_empty() {
                 let db_c = db.clone();
                 let _ = tokio::task::spawn_blocking(move || db_c.set_setting(&key, &value)).await;
             }
+            json!({ "ok": true })
+        }
+        "settings.reset" => {
+            mcp_info.read_only.store(false, Ordering::Release);
+            let db_c = db.clone();
+            let _ = tokio::task::spawn_blocking(move || db_c.reset_settings()).await;
             json!({ "ok": true })
         }
         _ => {

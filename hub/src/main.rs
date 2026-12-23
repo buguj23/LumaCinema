@@ -6,6 +6,8 @@ mod vfs;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn runtime_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
@@ -106,7 +108,7 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let stdio_mcp = args.iter().any(|a| a == "--mcp-stdio");
@@ -121,25 +123,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hub_sock = rdir.join("lumacinema-hub.sock");
     let verify_sock = rdir.join("lumacinema-verify.sock");
 
+    let init_ro = db
+        .get_all_settings()
+        .get("mcp_read_only")
+        .is_some_and(|v| v == "true" || v == "1");
+    let mcp_read_only = Arc::new(AtomicBool::new(init_ro));
+
     if stdio_mcp {
-        mcp::run_mcp_stdio(db, verify_sock, thumb_dir).await?;
+        mcp::run_mcp_stdio(db, verify_sock, thumb_dir, mcp_read_only).await?;
         return Ok(());
     }
 
     let token = load_or_create_mcp_token(&ddir);
+    let token_path = ddir.join("mcp.token");
     let mcp_port = std::env::var("LUMA_MCP_PORT").unwrap_or_else(|_| "47800".into());
     let mcp_bind = format!("127.0.0.1:{mcp_port}");
 
     let db_mcp = db.clone();
     let td_mcp = thumb_dir.clone();
+    let tok_mcp = token.clone();
+    let ro_mcp = mcp_read_only.clone();
+    let bind_mcp = mcp_bind.clone();
     tokio::spawn(async move {
-        if let Err(e) = mcp::run_mcp_http_server(&mcp_bind, db_mcp, verify_sock, td_mcp, token).await {
-            eprintln!("[luma-hub] Warning: MCP HTTP server unavailable on {mcp_bind}: {e}");
+        if let Err(e) = mcp::run_mcp_http_server(&bind_mcp, db_mcp, verify_sock, td_mcp, tok_mcp, ro_mcp).await {
+            eprintln!("[luma-hub] Warning: MCP HTTP server unavailable on {bind_mcp}: {e}");
         }
     });
 
+    let mcp_ctx = api::McpRuntimeInfo {
+        endpoint: format!("http://{mcp_bind}/mcp"),
+        token_path: token_path.to_string_lossy().to_string(),
+        token,
+        read_only: mcp_read_only.clone(),
+    };
+    let _ = mcp_read_only.load(Ordering::Relaxed);
+
     tokio::select! {
-        res = api::run_unix_rpc_server(hub_sock.clone(), db, thumb_dir) => {
+        res = api::run_unix_rpc_server(hub_sock.clone(), db, thumb_dir, mcp_ctx) => {
             if let Err(e) = res {
                 eprintln!("[luma-hub] Fatal Unix RPC error: {e}");
                 return Err(e.into());

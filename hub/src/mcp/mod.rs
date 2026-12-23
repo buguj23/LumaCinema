@@ -2,6 +2,8 @@ use crate::db::LibraryDb;
 use crate::scanner;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -17,6 +19,7 @@ pub async fn run_mcp_http_server(
     verify_sock: PathBuf,
     thumb_dir: PathBuf,
     auth_token: String,
+    read_only: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
     eprintln!(
@@ -29,8 +32,9 @@ pub async fn run_mcp_http_server(
         let vs_c = verify_sock.clone();
         let td_c = thumb_dir.clone();
         let tok_c = auth_token.clone();
+        let ro_c = read_only.clone();
         tokio::spawn(async move {
-            let _ = handle_http_conn(stream, db_c, vs_c, td_c, tok_c).await;
+            let _ = handle_http_conn(stream, db_c, vs_c, td_c, tok_c, ro_c).await;
         });
     }
 }
@@ -169,6 +173,7 @@ async fn handle_http_conn(
     verify_sock: PathBuf,
     thumb_dir: PathBuf,
     auth_token: String,
+    read_only: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
     let req_line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES).await {
@@ -338,12 +343,17 @@ async fn handle_http_conn(
         return Ok(());
     }
 
-    let resp = handle_mcp_jsonrpc(&req, &db, &verify_sock, &thumb_dir).await;
+    let resp = handle_mcp_jsonrpc(&req, &db, &verify_sock, &thumb_dir, &read_only).await;
     let payload = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
     write_http(reader.get_mut(), "200 OK", &payload).await
 }
 
-pub async fn run_mcp_stdio(db: LibraryDb, verify_sock: PathBuf, thumb_dir: PathBuf) -> std::io::Result<()> {
+pub async fn run_mcp_stdio(
+    db: LibraryDb,
+    verify_sock: PathBuf,
+    thumb_dir: PathBuf,
+    read_only: Arc<AtomicBool>,
+) -> std::io::Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
@@ -355,7 +365,7 @@ pub async fn run_mcp_stdio(db: LibraryDb, verify_sock: PathBuf, thumb_dir: PathB
             && let Ok(req) = serde_json::from_str::<Value>(trimmed)
             && req.get("id").is_some()
         {
-            let resp = handle_mcp_jsonrpc(&req, &db, &verify_sock, &thumb_dir).await;
+            let resp = handle_mcp_jsonrpc(&req, &db, &verify_sock, &thumb_dir, &read_only).await;
             let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
             out.push('\n');
             stdout.write_all(out.as_bytes()).await?;
@@ -416,7 +426,13 @@ async fn call_player_verify(sock_path: &Path, method: &str, params: Value) -> (V
     }
 }
 
-async fn handle_mcp_jsonrpc(req: &Value, db: &LibraryDb, verify_sock: &Path, thumb_dir: &Path) -> Value {
+async fn handle_mcp_jsonrpc(
+    req: &Value,
+    db: &LibraryDb,
+    verify_sock: &Path,
+    thumb_dir: &Path,
+    read_only: &AtomicBool,
+) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -449,8 +465,34 @@ async fn handle_mcp_jsonrpc(req: &Value, db: &LibraryDb, verify_sock: &Path, thu
                     },
                     {
                         "name": "player_control",
-                        "description": "Control LumaCinema playback, MyPlayerGO HDR tone looks, A/B split, or UI routes",
-                        "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string" } } }
+                        "description": "Control LumaCinema playback, MyPlayerGO HDR tone looks, A/B split, scope, or UI routes",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["action"],
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": [
+                                        "open", "play", "pause", "toggle_pause", "stop", "seek",
+                                        "set_volume", "set_speed", "set_hdr_tone_mode", "set_cas_strength",
+                                        "set_ab_compare", "set_hdr_analysis_mode", "set_aspect_mode",
+                                        "set_shader_preset", "set_route", "set_theme", "set_drawer",
+                                        "set_overlay", "resize_window", "toggle_stats"
+                                    ]
+                                },
+                                "path": { "type": "string", "description": "Media file path or stream URL for action=open" },
+                                "title": { "type": "string", "description": "Optional display title for action=open" },
+                                "mode": { "type": "string", "description": "Mode identifier (e.g. standard/layered/bright/dynamic, dark/light/system, aspect mode, shader preset)" },
+                                "position": { "type": "number", "description": "Seek position in seconds or A/B split ratio [0.05..0.95]" },
+                                "value": { "type": "number", "description": "Numeric parameter (volume 0..150, speed 0.25..4.0, strength 0..1, scope mode 0..3)" },
+                                "enabled": { "type": "boolean", "description": "Boolean toggle for A/B compare, overlays, or drawers" },
+                                "route": { "type": "string", "description": "Target UI route (library/favorites/servers/history/tickets/iptv/settings/player)" },
+                                "overlay": { "type": "string", "description": "Drawer or overlay name (hdr/tracks/mediainfo/stats/channels/none)" },
+                                "visible": { "type": "boolean", "description": "Visibility toggle for overlays" },
+                                "width": { "type": "integer", "description": "Window width in logical pixels for resize_window" },
+                                "height": { "type": "integer", "description": "Window height in logical pixels for resize_window" }
+                            }
+                        }
                     },
                     {
                         "name": "capture_composited_frame",
@@ -486,25 +528,35 @@ async fn handle_mcp_jsonrpc(req: &Value, db: &LibraryDb, verify_sock: &Path, thu
                     (json!({ "items": items }), false)
                 }
                 "scan_folder" => {
-                    let p = PathBuf::from(args.get("path").and_then(Value::as_str).unwrap_or(""));
-                    let db_c = db.clone();
-                    let td = thumb_dir.to_path_buf();
-                    let (indexed, pruned, pending, total) = tokio::task::spawn_blocking(move || {
-                        let (i, pr, pend) = scanner::scan_directory(&db_c, &p, &td);
-                        (i, pr, pend, db_c.item_count())
-                    })
-                    .await
-                    .unwrap_or((0, 0, Vec::new(), 0));
-                    let pending_count = pending.len();
-                    if pending_count > 0 {
-                        scanner::spawn_background_thumbnails(db.clone(), pending, thumb_dir.to_path_buf());
+                    if read_only.load(Ordering::Acquire) {
+                        (json!({ "ok": false, "error": "MCP is in Read-Only mode (toggle in Settings -> AI MCP Console)" }), true)
+                    } else {
+                        let p = PathBuf::from(args.get("path").and_then(Value::as_str).unwrap_or(""));
+                        let db_c = db.clone();
+                        let td = thumb_dir.to_path_buf();
+                        let (indexed, pruned, pending, total) = tokio::task::spawn_blocking(move || {
+                            let (i, pr, pend) = scanner::scan_directory(&db_c, &p, &td);
+                            (i, pr, pend, db_c.item_count())
+                        })
+                        .await
+                        .unwrap_or((0, 0, Vec::new(), 0));
+                        let pending_count = pending.len();
+                        if pending_count > 0 {
+                            scanner::spawn_background_thumbnails(db.clone(), pending, thumb_dir.to_path_buf());
+                        }
+                        (
+                            json!({ "indexed": indexed, "pruned": pruned, "pendingThumbs": pending_count, "total": total }),
+                            false,
+                        )
                     }
-                    (
-                        json!({ "indexed": indexed, "pruned": pruned, "pendingThumbs": pending_count, "total": total }),
-                        false,
-                    )
                 }
-                "player_control" => call_player_verify(verify_sock, "player_command", args).await,
+                "player_control" => {
+                    if read_only.load(Ordering::Acquire) {
+                        (json!({ "ok": false, "error": "MCP is in Read-Only mode (toggle in Settings -> AI MCP Console)" }), true)
+                    } else {
+                        call_player_verify(verify_sock, "player_command", args).await
+                    }
+                }
                 "capture_composited_frame" => call_player_verify(verify_sock, "capture_composited_frame", args).await,
                 "dump_frame_timings" => call_player_verify(verify_sock, "dump_frame_timings", args).await,
                 "inspect_color_pipeline" => call_player_verify(verify_sock, "inspect_color_pipeline", args).await,
@@ -565,10 +617,11 @@ mod tests {
 
         let db_s = db.clone();
         let tok_s = token.clone();
+        let ro_s = Arc::new(AtomicBool::new(false));
         let srv = tokio::spawn(async move {
             for _ in 0..3 {
                 let (s, _) = listener.accept().await.unwrap();
-                let _ = handle_http_conn(s, db_s.clone(), PathBuf::new(), PathBuf::new(), tok_s.clone()).await;
+                let _ = handle_http_conn(s, db_s.clone(), PathBuf::new(), PathBuf::new(), tok_s.clone(), ro_s.clone()).await;
             }
         });
 

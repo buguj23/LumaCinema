@@ -2,8 +2,11 @@ use crate::db::RemoteSource;
 use base64::Engine;
 use reqwest::Method;
 use serde::Serialize;
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
+
+const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB response body cap
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,16 +17,37 @@ pub struct RemoteEntry {
     pub play_url: String,
     /// Ephemeral HTTP headers passed strictly in-memory to mpv http-header-fields
     pub http_headers: Vec<String>,
+    pub source_id: i64,
     pub is_dir: bool,
     pub size_bytes: u64,
 }
 
-fn build_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent("LumaCinema/0.2")
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+fn shared_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .pool_max_idle_per_host(4)
+            .user_agent("LumaCinema/0.3")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+async fn read_body_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length()
+        && cl as usize > max_bytes
+    {
+        return Err(format!("远程响应体过大 ({cl} bytes > {max_bytes} bytes 限制)"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("远程响应体超过 {max_bytes} bytes 上限"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 fn encode_subpath_segments(subpath: &str) -> String {
@@ -51,8 +75,27 @@ fn jellyfin_auth_headers(secret: &str) -> Vec<String> {
     vec![format!("X-Emby-Token: {secret}")]
 }
 
+/// Strictly returns ephemeral auth headers ONLY when `target_url` shares the exact same origin
+/// (scheme + host + port) as the registered `RemoteSource`. Prevents any cross-origin credential leak.
+pub fn auth_headers_for_source(src: &RemoteSource, target_url: &str) -> Vec<String> {
+    let Ok(base_parsed) = Url::parse(&src.url) else {
+        return Vec::new();
+    };
+    let Ok(target_parsed) = Url::parse(target_url) else {
+        return Vec::new();
+    };
+    if base_parsed.origin() != target_parsed.origin() {
+        return Vec::new();
+    }
+    match src.protocol.as_str() {
+        "webdav" => webdav_auth_headers(&src.username, &src.secret),
+        "jellyfin" | "emby" => jellyfin_auth_headers(&src.secret),
+        _ => Vec::new(),
+    }
+}
+
 pub async fn test_source(src: &RemoteSource) -> Result<String, String> {
-    let client = build_client();
+    let client = shared_client();
     let base = src.url.trim_end_matches('/');
 
     match src.protocol.as_str() {
@@ -96,7 +139,12 @@ pub async fn test_source(src: &RemoteSource) -> Result<String, String> {
     }
 }
 
-async fn discover_jellyfin_user_id(client: &reqwest::Client, base: &str, token: &str, preferred_user: &str) -> Option<String> {
+async fn discover_jellyfin_user_id(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    preferred_user: &str,
+) -> Option<String> {
     let resp = client
         .get(format!("{base}/Users"))
         .header("X-Emby-Token", token)
@@ -106,7 +154,8 @@ async fn discover_jellyfin_user_id(client: &reqwest::Client, base: &str, token: 
     if !resp.status().is_success() {
         return None;
     }
-    let users: serde_json::Value = resp.json().await.ok()?;
+    let bytes = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await.ok()?;
+    let users: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let arr = users.as_array()?;
     if !preferred_user.is_empty() {
         for u in arr {
@@ -125,7 +174,7 @@ async fn discover_jellyfin_user_id(client: &reqwest::Client, base: &str, token: 
 }
 
 pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<RemoteEntry>, String> {
-    let client = build_client();
+    let client = shared_client();
     let base = src.url.trim_end_matches('/');
 
     match src.protocol.as_str() {
@@ -146,45 +195,59 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
             if !resp.status().is_success() && resp.status().as_u16() != 207 {
                 return Err(format!("WebDAV PROPFIND failed: HTTP {}", resp.status()));
             }
-            let xml = resp.text().await.map_err(|e| e.to_string())?;
-            parse_webdav_multistatus(&xml, base, clean_sub, &src.username, &src.secret)
+            let bytes = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await?;
+            let xml = String::from_utf8(bytes).map_err(|e| format!("WebDAV UTF-8 解码失败: {e}"))?;
+            parse_webdav_multistatus(&xml, base, clean_sub, &src.username, &src.secret, src.id)
         }
         "jellyfin" | "emby" => {
             if src.secret.is_empty() {
                 return Err("请在添加服务器时填写 API Key / Access Token".into());
             }
-            let user_id = discover_jellyfin_user_id(&client, base, &src.secret, &src.username).await;
+            let user_id = discover_jellyfin_user_id(client, base, &src.secret, &src.username).await;
             let parent_q = if subpath.trim().is_empty() {
                 String::new()
             } else {
                 format!("&ParentId={}", urlencoding::encode(subpath.trim()))
             };
-            let endpoint = match &user_id {
-                Some(uid) => format!(
-                    "{base}/Users/{uid}/Items?Recursive=false&IncludeItemTypes=Folder,CollectionFolder,Movie,Series,Season,Episode{parent_q}&Limit=200"
-                ),
-                None => format!(
-                    "{base}/Items?Recursive=false&IncludeItemTypes=Folder,CollectionFolder,Movie,Series,Season,Episode{parent_q}&Limit=200"
-                ),
-            };
-            let resp = client
-                .get(&endpoint)
-                .header("X-Emby-Token", &src.secret)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!("Jellyfin/Emby HTTP {}", resp.status()));
-            }
-            let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+
             let headers = jellyfin_auth_headers(&src.secret);
             let mut out = Vec::new();
-            if let Some(arr) = json.get("Items").and_then(|v| v.as_array()) {
+            let page_size: usize = 200;
+            let max_items: usize = 2000;
+            let mut start_index: usize = 0;
+
+            while start_index < max_items {
+                let endpoint = match &user_id {
+                    Some(uid) => format!(
+                        "{base}/Users/{uid}/Items?Recursive=false&IncludeItemTypes=Folder,CollectionFolder,Movie,Series,Season,Episode{parent_q}&StartIndex={start_index}&Limit={page_size}"
+                    ),
+                    None => format!(
+                        "{base}/Items?Recursive=false&IncludeItemTypes=Folder,CollectionFolder,Movie,Series,Season,Episode{parent_q}&StartIndex={start_index}&Limit={page_size}"
+                    ),
+                };
+                let resp = client
+                    .get(&endpoint)
+                    .header("X-Emby-Token", &src.secret)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    return Err(format!("Jellyfin/Emby HTTP {}", resp.status()));
+                }
+                let bytes = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await?;
+                let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                let total_records = json
+                    .get("TotalRecordCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let arr = match json.get("Items").and_then(|v| v.as_array()) {
+                    Some(a) if !a.is_empty() => a,
+                    _ => break,
+                };
                 for item in arr {
                     let id = item.get("Id").and_then(|v| v.as_str()).unwrap_or("");
                     let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("Untitled");
                     let is_folder = item.get("IsFolder").and_then(|v| v.as_bool()).unwrap_or(false);
-                    // Clean credential-free play URL: token is passed strictly via X-Emby-Token header!
                     let play_url = if is_folder {
                         String::new()
                     } else {
@@ -195,11 +258,17 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
                         path: id.to_string(),
                         play_url,
                         http_headers: if is_folder { Vec::new() } else { headers.clone() },
+                        source_id: src.id,
                         is_dir: is_folder,
                         size_bytes: 0,
                     });
                 }
+                start_index += arr.len();
+                if arr.len() < page_size || (total_records > 0 && start_index >= total_records) {
+                    break;
+                }
             }
+
             out.sort_by(|a, b| {
                 b.is_dir
                     .cmp(&a.is_dir)
@@ -212,25 +281,63 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
 }
 
 pub async fn fetch_text_url(url: &str) -> Result<String, String> {
-    let client = build_client();
+    let client = shared_client();
     let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.text().await.map_err(|e| e.to_string())
+    let bytes = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await?;
+    String::from_utf8(bytes).map_err(|e| format!("响应 UTF-8 编码错误: {e}"))
+}
+
+fn strip_base_prefix<'a>(decoded_norm: &'a str, base_norm: &str) -> &'a str {
+    if base_norm.is_empty() {
+        return decoded_norm;
+    }
+    if decoded_norm == base_norm {
+        return "";
+    }
+    if let Some(rest) = decoded_norm.strip_prefix(base_norm)
+        && let Some(after_slash) = rest.strip_prefix('/')
+    {
+        return after_slash;
+    }
+    decoded_norm
+}
+
+fn is_path_under_base(decoded_norm: &str, base_norm: &str) -> bool {
+    if base_norm.is_empty() {
+        return false;
+    }
+    decoded_norm == base_norm
+        || decoded_norm
+            .strip_prefix(base_norm)
+            .is_some_and(|r| r.starts_with('/'))
+}
+
+fn is_private_or_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost") || d.ends_with(".local"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 /// Namespace-agnostic, UTF-8-safe WebDAV PROPFIND multistatus parser built on `roxmltree`.
+/// Security & correctness invariants:
 /// - Handles any XML namespace prefix (`D:`, `d:`, `lp1:`, `ns0:`, default `DAV:`)
 /// - Decodes XML entities (`&amp;`, `&lt;`, etc.) cleanly
-/// - Normalizes both relative and absolute `<href>` values without self-nesting loops
-/// - Never embeds plaintext credentials into `play_url` (passes them via `http_headers`)
+/// - Strict `/` segment boundary in `strip_base_prefix` (`/dav` never truncates `/dav2/...`)
+/// - NEVER attaches `Authorization: Basic` to any origin different from `base_url`'s origin (blocks SSRF/credential theft!)
+/// - Rewrites reverse-proxy internal loopback/RFC1918 backend hrefs back to `base_url`'s origin cleanly
 pub fn parse_webdav_multistatus(
     xml: &str,
     base_url: &str,
     current_sub: &str,
     user: &str,
     pass: &str,
+    source_id: i64,
 ) -> Result<Vec<RemoteEntry>, String> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| format!("WebDAV XML 解析失败: {e}"))?;
     let base_parsed = Url::parse(base_url).map_err(|e| format!("无效 WebDAV URL: {e}"))?;
@@ -266,14 +373,11 @@ pub fn parse_webdav_multistatus(
             continue;
         }
 
-        // Extract path component cleanly whether href is absolute (http://host/dav/a) or relative (/dav/a)
-        let (href_path_raw, resolved_base) = if let Ok(abs) = Url::parse(href_raw) {
-            let mut clean_abs = abs.clone();
-            let _ = clean_abs.set_username("");
-            let _ = clean_abs.set_password(None);
-            (abs.path().to_string(), Some(clean_abs.origin().ascii_serialization()))
-        } else {
-            (href_raw.to_string(), None)
+        // Inspect absolute vs relative <href> with strict origin boundary enforcement
+        let parsed_abs = Url::parse(href_raw).ok();
+        let href_path_raw = match &parsed_abs {
+            Some(abs) => abs.path().to_string(),
+            None => href_raw.to_string(),
         };
 
         let decoded_path = urlencoding::decode(&href_path_raw)
@@ -305,18 +409,8 @@ pub fn parse_webdav_multistatus(
             continue;
         }
 
-        // Compute decoded relative path under base_url (for browsing subdirectories cleanly)
-        let rel_path = if !base_norm.is_empty() {
-            decoded_norm
-                .strip_prefix(base_norm)
-                .unwrap_or(decoded_norm)
-                .trim_matches('/')
-                .to_string()
-        } else {
-            decoded_norm.to_string()
-        };
+        let rel_path = strip_base_prefix(decoded_norm, base_norm).to_string();
 
-        // Re-encode each decoded path segment cleanly so entities like `&` become `%26` (never 404!)
         let encoded_full_path = decoded_norm
             .split('/')
             .filter(|s| !s.is_empty())
@@ -324,11 +418,46 @@ pub fn parse_webdav_multistatus(
             .collect::<Vec<_>>()
             .join("/");
 
-        let effective_origin = resolved_base.as_deref().unwrap_or(&origin);
+        // Cross-origin & reverse-proxy origin decision:
+        // 1. Relative href or same origin -> use `origin`, allow auth headers
+        // 2. Different origin that looks like a reverse-proxy backend (private/loopback backend
+        //    under same `base_norm` or same hostname with http<->https) -> rewrite to `origin`, allow auth headers
+        // 3. Untrusted third-party origin (e.g. `http://attacker.evil:9999/steal.mkv`) -> NEVER attach auth headers!
+        let (effective_origin, allow_auth_headers) = match &parsed_abs {
+            None => (origin.clone(), true),
+            Some(abs) => {
+                let mut clean_abs = abs.clone();
+                let _ = clean_abs.set_username("");
+                let _ = clean_abs.set_password(None);
+                let abs_origin = clean_abs.origin().ascii_serialization();
+                if abs_origin == origin {
+                    (origin.clone(), true)
+                } else {
+                    let same_host = abs.host_str().is_some()
+                        && abs.host_str() == base_parsed.host_str();
+                    let reverse_proxy_backend = same_host
+                        || (is_private_or_loopback_host(abs)
+                            && !is_private_or_loopback_host(&base_parsed)
+                            && is_path_under_base(decoded_norm, base_norm));
+                    if reverse_proxy_backend {
+                        (origin.clone(), true)
+                    } else {
+                        (abs_origin, false)
+                    }
+                }
+            }
+        };
+
         let play_url = if is_dir {
             String::new()
         } else {
             format!("{effective_origin}/{encoded_full_path}")
+        };
+
+        let entry_headers = if is_dir || !allow_auth_headers {
+            Vec::new()
+        } else {
+            headers.clone()
         };
 
         let size_bytes = resp_node
@@ -342,7 +471,8 @@ pub fn parse_webdav_multistatus(
             name,
             path: rel_path,
             play_url,
-            http_headers: if is_dir { Vec::new() } else { headers.clone() },
+            http_headers: entry_headers,
+            source_id: if allow_auth_headers { source_id } else { 0 },
             is_dir,
             size_bytes,
         });
@@ -362,13 +492,13 @@ mod tests {
 
     #[test]
     fn webdav_utf8_no_panic_after_short_response_tag() {
-        // Previously panicked when `</response>` (11 bytes) was sliced with +13 into '中'!
         let xml = r#"<?xml version="1.0" encoding="utf-8"?>
 <multistatus xmlns="DAV:"><response><href>/dav/</href><propstat><prop><resourcetype><collection/></resourcetype></prop></propstat></response><!--中文注释--><response><href>/dav/%E4%B8%AD%E6%96%87%E7%94%B5%E5%BD%B1.mkv</href><propstat><prop><getcontentlength>12345</getcontentlength></prop></propstat></response></multistatus>"#;
-        let res = parse_webdav_multistatus(xml, "http://127.0.0.1:5244/dav", "", "alice", "s3cr3t").unwrap();
+        let res = parse_webdav_multistatus(xml, "http://127.0.0.1:5244/dav", "", "alice", "s3cr3t", 42).unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].name, "中文电影.mkv");
         assert_eq!(res[0].size_bytes, 12345);
+        assert_eq!(res[0].source_id, 42);
         assert!(!res[0].play_url.contains("s3cr3t"), "Credentials leaked into play_url!");
         assert!(!res[0].play_url.contains("alice"), "Username leaked into play_url!");
         assert_eq!(res[0].http_headers.len(), 1);
@@ -388,12 +518,56 @@ mod tests {
     <D:propstat><D:prop><lp1:getcontentlength>999999</lp1:getcontentlength><lp1:resourcetype/></D:prop></D:propstat>
   </D:response>
 </D:multistatus>"#;
-        let res = parse_webdav_multistatus(xml, "http://127.0.0.1:8080/abs", "", "u", "p").unwrap();
-        // Self directory /abs/ MUST be filtered out (no infinite self-nesting!)
+        let res = parse_webdav_multistatus(xml, "http://127.0.0.1:8080/abs", "", "u", "p", 7).unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].name, "Movie & 2.mkv");
         assert_eq!(res[0].size_bytes, 999999);
         assert_eq!(res[0].play_url, "http://127.0.0.1:8080/abs/Movie%20%26%202.mkv");
         assert_eq!(res[0].http_headers.len(), 1);
+    }
+
+    #[test]
+    fn webdav_blocks_cross_origin_auth_leak_and_prefix_collision() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>http://attacker.evil:9999/steal.mkv</D:href>
+    <D:propstat><D:prop><D:getcontentlength>100</D:getcontentlength></D:prop></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav2/sub/film.mkv</D:href>
+    <D:propstat><D:prop><D:getcontentlength>200</D:getcontentlength></D:prop></D:propstat>
+  </D:response>
+</D:multistatus>"#;
+        let res = parse_webdav_multistatus(xml, "http://127.0.0.1:5244/dav", "", "alice", "SuperSecret123", 9).unwrap();
+        let evil = res.iter().find(|e| e.name == "steal.mkv").expect("steal.mkv present");
+        assert!(
+            evil.http_headers.is_empty(),
+            "Cross-origin href MUST NOT receive Authorization headers! Got {:?}",
+            evil.http_headers
+        );
+        assert_eq!(evil.source_id, 0);
+
+        let dav2 = res.iter().find(|e| e.name == "film.mkv").expect("film.mkv present");
+        assert_eq!(
+            dav2.path, "dav2/sub/film.mkv",
+            "Prefix /dav must NOT strip /dav2 into 2/sub/film.mkv!"
+        );
+    }
+
+    #[test]
+    fn webdav_rewrites_reverse_proxy_internal_origin_safely() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>http://127.0.0.1:8080/dav/Movies/Dune.mkv</D:href>
+    <D:propstat><D:prop><D:getcontentlength>500</D:getcontentlength></D:prop></D:propstat>
+  </D:response>
+</D:multistatus>"#;
+        let res = parse_webdav_multistatus(xml, "https://nas.example.com/dav", "", "alice", "pw", 3).unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].play_url, "https://nas.example.com/dav/Movies/Dune.mkv");
+        assert_eq!(res[0].http_headers.len(), 1);
+        assert_eq!(res[0].source_id, 3);
     }
 }

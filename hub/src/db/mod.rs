@@ -19,10 +19,22 @@ pub struct MediaItem {
     pub duration_sec: f64,
     pub progress: f64,
     pub is_favorite: bool,
+    pub is_watched: bool,
     pub last_played_at: Option<String>,
     pub folder_root: String,
     pub poster_path: String,
     pub backdrop_path: String,
+    pub source_id: i64,
+}
+
+pub struct NewTicket<'a> {
+    pub path: &'a str,
+    pub title: &'a str,
+    pub rating: i32,
+    pub note: &'a str,
+    pub specs: &'a str,
+    pub barcode: Vec<String>,
+    pub source_id: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +48,7 @@ pub struct TicketItem {
     pub watched_at: String,
     pub specs: String,
     pub barcode: Vec<String>,
+    pub source_id: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,10 +120,12 @@ impl LibraryDb {
                 resume_sec REAL NOT NULL DEFAULT 0.0,
                 duration_sec REAL NOT NULL DEFAULT 0.0,
                 is_favorite INTEGER NOT NULL DEFAULT 0,
+                is_watched INTEGER NOT NULL DEFAULT 0,
                 last_played_at TEXT,
                 folder_root TEXT NOT NULL DEFAULT '',
                 poster_path TEXT NOT NULL DEFAULT '',
                 backdrop_path TEXT NOT NULL DEFAULT '',
+                source_id INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
 
@@ -127,7 +142,8 @@ impl LibraryDb {
                 note TEXT NOT NULL DEFAULT '',
                 watched_at TEXT NOT NULL,
                 specs TEXT NOT NULL DEFAULT '',
-                barcode_json TEXT NOT NULL
+                barcode_json TEXT NOT NULL,
+                source_id INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS remote_sources (
@@ -163,12 +179,15 @@ impl LibraryDb {
             "#,
         )?;
 
-        // Safe migrations for existing v0.1 databases
+        // Safe migrations for existing v0.1/v0.2 databases
         let _ = conn.execute("ALTER TABLE media_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE media_items ADD COLUMN is_watched INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE media_items ADD COLUMN last_played_at TEXT", []);
         let _ = conn.execute("ALTER TABLE media_items ADD COLUMN folder_root TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE media_items ADD COLUMN poster_path TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE media_items ADD COLUMN backdrop_path TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE media_items ADD COLUMN source_id INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE tickets ADD COLUMN source_id INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE remote_sources ADD COLUMN username TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE remote_sources ADD COLUMN secret TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE remote_sources ADD COLUMN online INTEGER NOT NULL DEFAULT 0", []);
@@ -253,6 +272,8 @@ impl LibraryDb {
             folder_root: row.get(12)?,
             poster_path: row.get(13)?,
             backdrop_path: row.get(14)?,
+            source_id: row.get(15)?,
+            is_watched: row.get::<_, i64>(16)? != 0,
         })
     }
 
@@ -301,11 +322,17 @@ impl LibraryDb {
             }
         }
 
-        // Prune deleted / moved ghost files under this folder_root
+        // Prune deleted / moved ghost files under this folder_root AND any previously scanned subdirectories
+        let norm_root = folder_root.trim_end_matches('/');
+        let subdir_prefix = format!("{}/%", escape_like(norm_root));
         let mut stale_ids: Vec<i64> = Vec::new();
         {
-            let mut q = tx.prepare("SELECT id, path FROM media_items WHERE folder_root = ?1")?;
-            let rows = q.query_map(params![folder_root], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            let mut q = tx.prepare(
+                "SELECT id, path FROM media_items WHERE folder_root = ?1 OR path LIKE ?2 ESCAPE '\\'",
+            )?;
+            let rows = q.query_map(params![norm_root, subdir_prefix], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
             for row in rows.flatten() {
                 if !seen.contains(&row.1) && !Path::new(&row.1).exists() {
                     stale_ids.push(row.0);
@@ -373,16 +400,17 @@ impl LibraryDb {
         force_like_fallback: bool,
     ) -> (String, Vec<String>, bool) {
         let mut sql = String::from(
-            "SELECT m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path FROM media_items m",
+            "SELECT m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched FROM media_items m",
         );
         let mut where_clauses: Vec<String> = Vec::new();
         let mut bind_vals: Vec<String> = Vec::new();
         let mut used_fts = false;
 
         if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            // Split on ANY non-alphanumeric separator (e.g. '-', '.', '_') to match SQLite FTS5 unicode61 tokenization!
+            // "Spider-Man" -> `"Spider"* AND "Man"*`, "WALL-E" -> `"WALL"* AND "E"*`
             let fts_tokens: Vec<String> = q
-                .split_whitespace()
-                .map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>())
+                .split(|c: char| !c.is_alphanumeric())
                 .filter(|w| !w.is_empty())
                 .map(|w| format!("\"{w}\"*"))
                 .collect();
@@ -394,14 +422,18 @@ impl LibraryDb {
                 bind_vals.push(fts_tokens.join(" AND "));
                 used_fts = true;
             } else {
-                let like = format!("%{}%", escape_like(q));
-                where_clauses.push(
-                    "(m.title LIKE ? ESCAPE '\\' OR m.path LIKE ? ESCAPE '\\' OR m.badges_json LIKE ? ESCAPE '\\' OR m.season_episode LIKE ? ESCAPE '\\')".into(),
-                );
-                bind_vals.push(like.clone());
-                bind_vals.push(like.clone());
-                bind_vals.push(like.clone());
-                bind_vals.push(like);
+                // Multi-token AND LIKE fallback so mixed CJK + badge queries (e.g. "地球 4K") match across columns!
+                let like_tokens: Vec<&str> = q.split_whitespace().filter(|w| !w.is_empty()).collect();
+                for tok in like_tokens {
+                    let like = format!("%{}%", escape_like(tok));
+                    where_clauses.push(
+                        "(m.title LIKE ? ESCAPE '\\' OR m.path LIKE ? ESCAPE '\\' OR m.badges_json LIKE ? ESCAPE '\\' OR m.season_episode LIKE ? ESCAPE '\\')".into(),
+                    );
+                    bind_vals.push(like.clone());
+                    bind_vals.push(like.clone());
+                    bind_vals.push(like.clone());
+                    bind_vals.push(like);
+                }
             }
         }
 
@@ -419,6 +451,7 @@ impl LibraryDb {
             ),
             "series" => where_clauses.push("(m.season_episode IS NOT NULL AND m.season_episode != '')".into()),
             "favorites" => where_clauses.push("m.is_favorite = 1".into()),
+            "unwatched" => where_clauses.push("m.is_watched = 0".into()),
             _ => {}
         }
 
@@ -448,8 +481,11 @@ impl LibraryDb {
         let params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
         let items: Vec<MediaItem> = stmt.query_map(params_refs.as_slice(), Self::map_media_row)?.flatten().collect();
 
-        // Only fall back to substring LIKE when a non-ASCII/CJK mid-word query matched 0 FTS5 tokens
-        if items.is_empty() && used_fts && query.is_some_and(|q| !q.is_ascii()) {
+        // Fall back to multi-token LIKE when a non-ASCII/CJK mid-word or punctuated query matched 0 FTS5 tokens
+        if items.is_empty()
+            && used_fts
+            && query.is_some_and(|q| !q.is_ascii() || q.chars().any(|c| !c.is_alphanumeric() && !c.is_whitespace()))
+        {
             let (fb_sql, fb_vals, _) = Self::build_media_query(query, filter, folder, limit, offset, true);
             let mut fb_stmt = conn.prepare(&fb_sql)?;
             let fb_refs: Vec<&dyn rusqlite::ToSql> = fb_vals.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
@@ -479,7 +515,7 @@ impl LibraryDb {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             r#"
-            SELECT id, path, title, year, season_episode, container, badges_json, size_bytes, resume_sec, duration_sec, is_favorite, last_played_at, folder_root, poster_path, backdrop_path
+            SELECT id, path, title, year, season_episode, container, badges_json, size_bytes, resume_sec, duration_sec, is_favorite, last_played_at, folder_root, poster_path, backdrop_path, source_id, is_watched
             FROM media_items
             WHERE last_played_at IS NOT NULL
             ORDER BY last_played_at DESC LIMIT 200
@@ -489,7 +525,14 @@ impl LibraryDb {
         Ok(rows.flatten().collect())
     }
 
-    pub fn save_progress(&self, path: &str, title: &str, position: f64, duration: f64) -> rusqlite::Result<()> {
+    pub fn save_progress(
+        &self,
+        path: &str,
+        title: &str,
+        position: f64,
+        duration: f64,
+        source_id: i64,
+    ) -> rusqlite::Result<()> {
         // Never pollute local movie library with live IPTV / HLS streams (even with ?token=... query params!)
         let clean_path = redact_url_credentials(path);
         if clean_path.is_empty() || duration <= 1.0 || is_live_stream_url(&clean_path) {
@@ -508,7 +551,8 @@ impl LibraryDb {
             return Ok(());
         }
 
-        // Clamp completed/EOF playback to resume_sec = 0.0 so replaying starts from 00:00!
+        // Clamp completed/EOF playback to resume_sec = 0.0 and mark watched!
+        let finished = duration > 10.0 && (position >= duration * 0.95 || (duration - position) <= 2.0);
         let stored_pos = if duration > 10.0 && (position >= duration * 0.98 || (duration - position) <= 2.0) {
             0.0
         } else {
@@ -517,8 +561,16 @@ impl LibraryDb {
 
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let affected = conn.execute(
-            "UPDATE media_items SET resume_sec = ?2, duration_sec = ?3, last_played_at = ?4 WHERE path = ?1",
-            params![&clean_path, stored_pos, duration, now],
+            r#"
+            UPDATE media_items
+            SET resume_sec = ?2,
+                duration_sec = ?3,
+                last_played_at = ?4,
+                source_id = CASE WHEN ?5 > 0 THEN ?5 ELSE source_id END,
+                is_watched = CASE WHEN ?6 = 1 THEN 1 ELSE is_watched END
+            WHERE path = ?1
+            "#,
+            params![&clean_path, stored_pos, duration, now, source_id, if finished { 1 } else { 0 }],
         )?;
         if affected == 0 {
             let clean_title = if title.is_empty() {
@@ -536,13 +588,39 @@ impl LibraryDb {
                 .to_ascii_lowercase();
             let _ = conn.execute(
                 r#"
-                INSERT INTO media_items (path, title, container, badges_json, size_bytes, resume_sec, duration_sec, last_played_at, folder_root, poster_path, backdrop_path, updated_at)
-                VALUES (?1, ?2, ?3, '[]', 0, ?4, ?5, ?6, '', '', '', ?6)
+                INSERT INTO media_items (path, title, container, badges_json, size_bytes, resume_sec, duration_sec, is_watched, last_played_at, folder_root, poster_path, backdrop_path, source_id, updated_at)
+                VALUES (?1, ?2, ?3, '[]', 0, ?4, ?5, ?6, ?7, '', '', '', ?8, ?7)
                 "#,
-                params![&clean_path, clean_title, ext, stored_pos, duration, now],
+                params![
+                    &clean_path,
+                    clean_title,
+                    ext,
+                    stored_pos,
+                    duration,
+                    if finished { 1 } else { 0 },
+                    now,
+                    source_id
+                ],
             );
         }
         Ok(())
+    }
+
+    pub fn toggle_watched(&self, path: &str) -> rusqlite::Result<bool> {
+        let conn = self.lock_conn();
+        let cur: i64 = conn
+            .query_row(
+                "SELECT is_watched FROM media_items WHERE path = ?1",
+                params![path],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let next = if cur == 0 { 1 } else { 0 };
+        conn.execute(
+            "UPDATE media_items SET is_watched = ?2 WHERE path = ?1",
+            params![path, next],
+        )?;
+        Ok(next != 0)
     }
 
     pub fn remove_history_item(&self, path: &str) -> rusqlite::Result<()> {
@@ -560,33 +638,44 @@ impl LibraryDb {
         Ok(())
     }
 
-    pub fn toggle_favorite(&self, path: &str) -> rusqlite::Result<bool> {
+    pub fn toggle_favorite(&self, path: &str, source_id: i64) -> rusqlite::Result<bool> {
         if path.is_empty() {
             return Ok(false);
         }
+        let clean_path = redact_url_credentials(path);
         let conn = self.lock_conn();
         let existing: rusqlite::Result<i64> = conn.query_row(
             "SELECT is_favorite FROM media_items WHERE path = ?1",
-            params![path],
+            params![&clean_path],
             |r| r.get(0),
         );
         match existing {
             Ok(cur) => {
                 let next = if cur == 0 { 1 } else { 0 };
-                conn.execute("UPDATE media_items SET is_favorite = ?2 WHERE path = ?1", params![path, next])?;
+                conn.execute(
+                    "UPDATE media_items SET is_favorite = ?2, source_id = CASE WHEN ?3 > 0 THEN ?3 ELSE source_id END WHERE path = ?1",
+                    params![&clean_path, next, source_id],
+                )?;
                 Ok(next != 0)
             }
             Err(_) => {
-                // Upsert unscanned local file so favorite never silently fails
-                let title = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(path);
-                let ext = Path::new(path).extension().and_then(|s| s.to_str()).unwrap_or("mkv").to_ascii_lowercase();
+                // Upsert unscanned local/remote file so favorite never silently fails
+                let title = Path::new(&clean_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&clean_path);
+                let ext = Path::new(clean_path.split('?').next().unwrap_or(&clean_path))
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("mkv")
+                    .to_ascii_lowercase();
                 let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 conn.execute(
                     r#"
-                    INSERT INTO media_items (path, title, container, badges_json, size_bytes, is_favorite, folder_root, poster_path, backdrop_path, updated_at)
-                    VALUES (?1, ?2, ?3, '[]', 0, 1, '', '', '', ?4)
+                    INSERT INTO media_items (path, title, container, badges_json, size_bytes, is_favorite, folder_root, poster_path, backdrop_path, source_id, updated_at)
+                    VALUES (?1, ?2, ?3, '[]', 0, 1, '', '', '', ?4, ?5)
                     "#,
-                    params![path, title, ext, now],
+                    params![&clean_path, title, ext, source_id, now],
                 )?;
                 Ok(true)
             }
@@ -640,62 +729,75 @@ impl LibraryDb {
 
     pub fn list_folder_bookmarks(&self) -> rusqlite::Result<Vec<FolderBookmark>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT fb.id, fb.name, fb.path,
-                   (SELECT COUNT(*) FROM media_items m
-                    WHERE m.folder_root = fb.path
-                       OR m.path LIKE fb.path || '/%')
-            FROM folder_bookmarks fb
-            ORDER BY fb.id ASC
-            "#,
+        let mut stmt = conn.prepare("SELECT id, name, path FROM folder_bookmarks ORDER BY id ASC")?;
+        let raw_bookmarks: Vec<(i64, String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .flatten()
+            .collect();
+
+        let mut count_stmt = conn.prepare_cached(
+            "SELECT COUNT(*) FROM media_items WHERE folder_root = ?1 OR path LIKE ?2 ESCAPE '\\'",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(FolderBookmark {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                path: row.get(2)?,
-                item_count: row.get(3)?,
-            })
-        })?;
-        Ok(rows.flatten().collect())
+        let mut out = Vec::with_capacity(raw_bookmarks.len());
+        for (id, name, path) in raw_bookmarks {
+            let norm = path.trim_end_matches('/');
+            let escaped_prefix = format!("{}/%", escape_like(norm));
+            let item_count: i64 = count_stmt
+                .query_row(params![norm, escaped_prefix], |r| r.get(0))
+                .unwrap_or(0);
+            out.push(FolderBookmark {
+                id,
+                name,
+                path,
+                item_count,
+            });
+        }
+        Ok(out)
     }
 
     // Tickets (accepts real ffmpeg-extracted barcode palette if provided)
-    pub fn create_ticket(
-        &self,
-        path: &str,
-        title: &str,
-        rating: i32,
-        note: &str,
-        specs: &str,
-        barcode: Vec<String>,
-    ) -> rusqlite::Result<TicketItem> {
+    pub fn create_ticket(&self, req: NewTicket<'_>) -> rusqlite::Result<TicketItem> {
         let conn = self.lock_conn();
         let watched_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-        let final_barcode = if barcode.len() >= 6 { barcode } else { fallback_palette(title) };
+        let final_barcode = if req.barcode.len() >= 6 {
+            req.barcode
+        } else {
+            fallback_palette(req.title)
+        };
         let barcode_json = serde_json::to_string(&final_barcode).unwrap_or_else(|_| "[]".into());
-        let specs_final = if specs.trim().is_empty() {
+        let specs_final = if req.specs.trim().is_empty() {
             "Linux Wayland HDR · PipeWire · mpv 0.42".to_string()
         } else {
-            specs.trim().to_string()
+            req.specs.trim().to_string()
         };
 
-        let clean_path = redact_url_credentials(path);
+        let clean_path = redact_url_credentials(req.path);
+        // Inherit source_id from media_items if not passed explicitly
+        let resolved_sid = if req.source_id > 0 {
+            req.source_id
+        } else {
+            conn.query_row(
+                "SELECT source_id FROM media_items WHERE path = ?1",
+                params![&clean_path],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+        };
         conn.execute(
-            "INSERT INTO tickets (path, title, rating, note, watched_at, specs, barcode_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![&clean_path, title, rating.clamp(1, 5), note, watched_at, specs_final, barcode_json],
+            "INSERT INTO tickets (path, title, rating, note, watched_at, specs, barcode_json, source_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![&clean_path, req.title, req.rating.clamp(1, 5), req.note, watched_at, specs_final, barcode_json, resolved_sid],
         )?;
         let id = conn.last_insert_rowid();
         Ok(TicketItem {
             id,
             path: clean_path,
-            title: title.to_string(),
-            rating: rating.clamp(1, 5),
-            note: note.to_string(),
+            title: req.title.to_string(),
+            rating: req.rating.clamp(1, 5),
+            note: req.note.to_string(),
             watched_at,
             specs: specs_final,
             barcode: final_barcode,
+            source_id: resolved_sid,
         })
     }
 
@@ -708,7 +810,7 @@ impl LibraryDb {
     pub fn list_tickets(&self) -> rusqlite::Result<Vec<TicketItem>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, path, title, rating, note, watched_at, specs, barcode_json FROM tickets ORDER BY id DESC LIMIT 100",
+            "SELECT id, path, title, rating, note, watched_at, specs, barcode_json, source_id FROM tickets ORDER BY id DESC LIMIT 100",
         )?;
         let rows = stmt.query_map([], |row| {
             let bc_str: String = row.get(7)?;
@@ -721,9 +823,54 @@ impl LibraryDb {
                 watched_at: row.get(5)?,
                 specs: row.get(6)?,
                 barcode: serde_json::from_str(&bc_str).unwrap_or_default(),
+                source_id: row.get(8)?,
             })
         })?;
         Ok(rows.flatten().collect())
+    }
+
+    /// Resolves ephemeral auth headers strictly for a matching registered source & origin so
+    /// remote WebDAV/Jellyfin streams replay cleanly from History, Favorites, Tickets, or Queue.
+    pub fn resolve_headers_for_url(&self, target_url: &str, source_id: i64) -> (i64, Vec<String>) {
+        if !(target_url.starts_with("http://") || target_url.starts_with("https://")) {
+            return (0, Vec::new());
+        }
+        if source_id > 0
+            && let Ok(src) = self.get_source(source_id)
+        {
+            let hdrs = crate::vfs::auth_headers_for_source(&src, target_url);
+            if !hdrs.is_empty() {
+                return (src.id, hdrs);
+            }
+        }
+        // Fallback: check media_items.source_id or match by exact registered origin & URL prefix
+        let stored_sid: i64 = {
+            let conn = self.lock_conn();
+            conn.query_row(
+                "SELECT source_id FROM media_items WHERE path = ?1",
+                params![redact_url_credentials(target_url)],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        };
+        if stored_sid > 0
+            && stored_sid != source_id
+            && let Ok(src) = self.get_source(stored_sid)
+        {
+            let hdrs = crate::vfs::auth_headers_for_source(&src, target_url);
+            if !hdrs.is_empty() {
+                return (src.id, hdrs);
+            }
+        }
+        if let Ok(sources) = self.list_sources() {
+            for src in sources {
+                let hdrs = crate::vfs::auth_headers_for_source(&src, target_url);
+                if !hdrs.is_empty() {
+                    return (src.id, hdrs);
+                }
+            }
+        }
+        (0, Vec::new())
     }
 
     // Remote sources (real credentials + real online status)
@@ -931,6 +1078,12 @@ impl LibraryDb {
         )?;
         Ok(())
     }
+
+    pub fn reset_settings(&self) -> rusqlite::Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM app_settings", [])?;
+        Ok(())
+    }
 }
 
 fn escape_like(s: &str) -> String {
@@ -1060,10 +1213,12 @@ mod tests {
                 duration_sec: 7200.0,
                 progress: 0.0,
                 is_favorite: false,
+                is_watched: false,
                 last_played_at: None,
                 folder_root: "/media/movies".into(),
                 poster_path: String::new(),
                 backdrop_path: String::new(),
+                source_id: 0,
             });
         }
         db.batch_sync_folder("/media/movies", &items).unwrap();
@@ -1097,20 +1252,122 @@ mod tests {
             "Live CH1",
             45.0,
             3600.0,
+            0,
         )
         .unwrap();
         assert_eq!(db.item_count(), 0, "Live stream with ?token polluted media_items!");
 
-        // EOF clamp: finishing >=98% stores resume_sec = 0.0
-        db.save_progress("/media/film.mkv", "Film", 7199.0, 7200.0).unwrap();
+        // EOF clamp: finishing >=98% stores resume_sec = 0.0 and marks watched
+        db.save_progress("/media/film.mkv", "Film", 7199.0, 7200.0, 0).unwrap();
         let hist = db.list_history().unwrap();
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0].resume_sec, 0.0, "EOF should reset resume_sec to 0.0");
+        assert!(hist[0].is_watched, "Completed film should be marked watched");
 
         // Credential redaction strips user:pass@ and api_key=
         let cleaned = redact_url_credentials("https://admin:hunter2@nas.local:5244/dav/a.mkv?api_key=abc&static=true");
         assert_eq!(cleaned, "https://nas.local:5244/dav/a.mkv?static=true");
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fts5_hyphenated_and_mixed_cjk_badge_queries_hit() {
+        let (db, path) = temp_db("fts_hyphen_cjk");
+        let make = |p: &str, t: &str, badges: Vec<&str>| MediaItem {
+            id: 0,
+            path: p.into(),
+            title: t.into(),
+            year: Some(2023),
+            season_episode: None,
+            container: "mkv".into(),
+            badges: badges.into_iter().map(str::to_string).collect(),
+            size_bytes: 100,
+            resume_sec: 0.0,
+            duration_sec: 120.0,
+            progress: 0.0,
+            is_favorite: false,
+            is_watched: false,
+            last_played_at: None,
+            folder_root: "/movies".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            source_id: 0,
+        };
+        let items = vec![
+            make("/movies/Spider-Man.Across.the.Spider-Verse.2023.mkv", "Spider-Man Across the Spider-Verse", vec!["4K", "HDR"]),
+            make("/movies/WALL-E.2008.mkv", "WALL-E", vec!["1080P"]),
+            make("/movies/流浪地球2.2023.2160p.HDR.mkv", "流浪地球2", vec!["4K", "HDR"]),
+        ];
+        db.batch_sync_folder("/movies", &items).unwrap();
+
+        assert_eq!(db.list_media(Some("Spider-Man"), None, None, 50, 0).unwrap().len(), 1);
+        assert_eq!(db.list_media(Some("WALL-E"), None, None, 50, 0).unwrap().len(), 1);
+        assert_eq!(db.list_media(Some("地球 4K"), None, None, 50, 0).unwrap().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn folder_bookmark_escapes_wildcards_and_parent_scan_prunes_nested_ghosts() {
+        let (db, path) = temp_db("wildcards_prune");
+        let root = std::env::temp_dir().join(format!("luma_prune_dir_{}", std::process::id()));
+        let sub = root.join("action");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_file = sub.join("SubFilm.mkv");
+        std::fs::write(&sub_file, b"demo").unwrap();
+
+        let mk = |p: &str, fr: &str| MediaItem {
+            id: 0,
+            path: p.into(),
+            title: "Film".into(),
+            year: Some(2024),
+            season_episode: None,
+            container: "mkv".into(),
+            badges: vec![],
+            size_bytes: 4,
+            resume_sec: 0.0,
+            duration_sec: 0.0,
+            progress: 0.0,
+            is_favorite: false,
+            is_watched: false,
+            last_played_at: None,
+            folder_root: fr.into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            source_id: 0,
+        };
+
+        // 1. Folder bookmark wildcard escaping: 100%_movies must NOT match 100_other_movies
+        db.add_folder_bookmark("Pct", "/media/100%_movies").unwrap();
+        db.batch_sync_folder("/media/100%_movies", &[mk("/media/100%_movies/a.mkv", "/media/100%_movies")]).unwrap();
+        db.batch_sync_folder("/media/100_other_movies", &[mk("/media/100_other_movies/b.mkv", "/media/100_other_movies")]).unwrap();
+        let bms = db.list_folder_bookmarks().unwrap();
+        let pct_bm = bms.iter().find(|b| b.path == "/media/100%_movies").unwrap();
+        assert_eq!(pct_bm.item_count, 1, "Unescaped LIKE wildcard matched 100_other_movies!");
+
+        // 2. Nested subdir ghost pruning: scan parent -> scan subdir (overwriting folder_root) -> delete file -> rescan parent
+        let root_str = root.to_string_lossy().to_string();
+        let sub_str = sub.to_string_lossy().to_string();
+        let sf_str = sub_file.to_string_lossy().to_string();
+        db.batch_sync_folder(&root_str, &[mk(&sf_str, &root_str)]).unwrap();
+        db.batch_sync_folder(&sub_str, &[mk(&sf_str, &sub_str)]).unwrap();
+        std::fs::remove_file(&sub_file).unwrap();
+        let (_, pruned) = db.batch_sync_folder(&root_str, &[]).unwrap();
+        assert_eq!(pruned, 1, "Rescanning parent folder MUST prune deleted file from previously scanned subdir!");
+
+        // 3. Authenticated source_id replay header resolution
+        let sid = db.add_source("MyDAV", "webdav", "http://127.0.0.1:5244/dav", "alice", "pw").unwrap();
+        db.save_progress("http://127.0.0.1:5244/dav/Film.mkv", "Film", 120.0, 3600.0, sid).unwrap();
+        let (resolved_sid, hdrs) = db.resolve_headers_for_url("http://127.0.0.1:5244/dav/Film.mkv", 0);
+        assert_eq!(resolved_sid, sid);
+        assert_eq!(hdrs.len(), 1);
+        assert!(hdrs[0].starts_with("Authorization: Basic "));
+        // Cross-origin URL must NEVER get headers even if source_id passed
+        let (_, bad_hdrs) = db.resolve_headers_for_url("http://evil.host:9999/dav/Film.mkv", sid);
+        assert!(bad_hdrs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_file(&path);
     }
 }
