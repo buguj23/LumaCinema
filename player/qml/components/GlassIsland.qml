@@ -16,7 +16,7 @@ Item {
     property color borderColor: Theme.theaterGlassBorder
     default property alias contentData: contentLayer.data
 
-    readonly property bool blurActive: root.liveBlur && !Theme.blurDisabled && root.backdropItem !== null
+    readonly property bool blurActive: root.liveBlur && !Theme.blurDisabled && root.backdropItem !== null && root.visible && root.opacity > 0.01
 
     readonly property rect liveSourceRect: {
         var _deps = root.x + root.y + root.width + root.height
@@ -32,14 +32,14 @@ Item {
         anchors.fill: parent
         radius: root.radius
         visible: false
-        layer.enabled: true
+        layer.enabled: root.blurActive
     }
 
     Item {
         id: blurContainer
         anchors.fill: parent
         visible: root.blurActive
-        layer.enabled: true
+        layer.enabled: root.blurActive
         layer.effect: MultiEffect {
             maskEnabled: true
             maskSource: clipMask

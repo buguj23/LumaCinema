@@ -10,12 +10,14 @@ Item {
     property string mediaPath: ""
     property string mediaTitle: ""
     property string mediaSpecs: ""
+    property int mediaSourceId: 0
     property int rating: 5
 
-    function openFor(path, title, specs) {
+    function openFor(path, title, specs, sourceId) {
         mediaPath = path || ""
         mediaTitle = title || ""
         mediaSpecs = specs || ""
+        mediaSourceId = sourceId || 0
         titleInput.text = mediaTitle
         noteInput.text = ""
         rating = 5
@@ -108,7 +110,7 @@ Item {
                     onClicked: {
                         var t = titleInput.text.trim() || "未命名影片"
                         var n = noteInput.text.trim() || "LumaCinema 观影留念"
-                        hub.generateTicket(modal.mediaPath, t, modal.rating, n, modal.mediaSpecs)
+                        hub.generateTicket(modal.mediaPath, t, modal.rating, n, modal.mediaSpecs, modal.mediaSourceId)
                         modal.open = false
                     }
                 }

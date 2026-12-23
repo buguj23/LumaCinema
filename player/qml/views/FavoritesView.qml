@@ -4,7 +4,7 @@ import "../components"
 // Virtualized GridView Favorites Wall with proper 180x294 spacing around 164x278 PosterCard (zero overlap!)
 Item {
     id: favView
-    signal playMedia(string path, double resumeSec, bool directHdr)
+    signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
     signal confirmDeleteMedia(string path, string title)
     property var selectedDetail: null
 
@@ -52,8 +52,8 @@ Item {
                 PosterCard {
                     itemData: modelData
                     onClicked: function(item) { favView.selectedDetail = item }
-                    onPlayClicked: function(item) { favView.playMedia(item.path, item.resumeSec || 0, false) }
-                    onFavoriteToggled: function(item) { hub.toggleFavorite(item.path) }
+                    onPlayClicked: function(item) { favView.playMedia(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0) }
+                    onFavoriteToggled: function(item) { hub.toggleFavorite(item.path, item.sourceId || 0) }
                 }
             }
         }
@@ -63,7 +63,7 @@ Item {
         z: 40
         itemData: favView.selectedDetail
         onClosed: favView.selectedDetail = null
-        onPlayItem: function(item, directHdr) { favView.playMedia(item.path, item.resumeSec || 0, directHdr) }
+        onPlayItem: function(item, directHdr) { favView.playMedia(item.path, item.resumeSec || 0, directHdr, item.title || "", item.sourceId || 0) }
         onConfirmDeleteItem: function(item) { favView.confirmDeleteMedia(item.path, item.title || "未命名影片") }
     }
 }

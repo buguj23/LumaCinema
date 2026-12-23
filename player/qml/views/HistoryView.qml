@@ -4,7 +4,7 @@ import "../components"
 // Virtualized ListView History with ENTIRE row clickable to resume playback!
 Item {
     id: histView
-    signal playMedia(string path, double resumeSec, bool directHdr)
+    signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
     signal confirmClearHistory()
 
     Column {
@@ -56,7 +56,7 @@ Item {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: histView.playMedia(modelData.path, modelData.resumeSec || 0, false)
+                    onClicked: histView.playMedia(modelData.path, modelData.resumeSec || 0, false, modelData.title || "", modelData.sourceId || 0)
                 }
 
                 Column {
@@ -87,7 +87,7 @@ Item {
                         iconName: "play"
                         label: (modelData.resumeSec || 0) > 1 ? "继续" : "重播"
                         compact: true; accentFilled: true
-                        onClicked: histView.playMedia(modelData.path, modelData.resumeSec || 0, false)
+                        onClicked: histView.playMedia(modelData.path, modelData.resumeSec || 0, false, modelData.title || "", modelData.sourceId || 0)
                     }
                     IconButton { iconName: "trash"; compact: true; tooltip: "删除记录"; onClicked: hub.removeHistory(modelData.path) }
                 }

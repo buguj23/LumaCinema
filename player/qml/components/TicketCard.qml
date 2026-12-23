@@ -7,7 +7,7 @@ Item {
 
     property var ticketData: ({})
     signal deleteRequested(int id)
-    signal playRequested(string path, string title)
+    signal playRequested(string path, string title, int sourceId)
 
     readonly property var barcodeList: ticketData.barcode || []
     readonly property bool hasPlayablePath: !!(ticketData.path && ticketData.path.length > 0)
@@ -26,7 +26,7 @@ Item {
             cursorShape: ticket.hasPlayablePath ? Qt.PointingHandCursor : Qt.ArrowCursor
             onClicked: {
                 if (ticket.hasPlayablePath) {
-                    ticket.playRequested(ticket.ticketData.path, ticket.ticketData.title || "")
+                    ticket.playRequested(ticket.ticketData.path, ticket.ticketData.title || "", ticket.ticketData.sourceId || 0)
                 }
             }
         }
@@ -45,7 +45,7 @@ Item {
                     font.pixelSize: 15
                     font.weight: Font.Bold
                     elide: Text.ElideRight
-                    width: parent.width - 68
+                    width: parent.width - 86
                 }
                 Row {
                     spacing: 4
@@ -91,27 +91,46 @@ Item {
                 wrapMode: Text.Wrap
             }
 
-            // Dynamic Movie Barcode Strip (strictly divides by barcodeList.length!)
-            Rectangle {
+            // Dynamic Movie Barcode Strip with TRUE rounded corners (ShaderEffect, zero extra FBO!)
+            Item {
                 width: parent.width
                 height: 22
-                radius: 6
-                clip: true
-                color: Theme.bgSunken
-                border.width: 1
-                border.color: Theme.borderSubtle
 
-                Row {
+                Item {
+                    id: bcRaw
                     anchors.fill: parent
-                    Repeater {
-                        model: ticket.barcodeList
-                        Rectangle {
-                            required property string modelData
-                            width: parent.width / Math.max(1, ticket.barcodeList.length)
-                            height: parent.height
-                            color: modelData
+                    visible: false
+                    layer.enabled: true
+                    layer.smooth: true
+                    Row {
+                        anchors.fill: parent
+                        Repeater {
+                            model: ticket.barcodeList
+                            Rectangle {
+                                required property string modelData
+                                width: parent.width / Math.max(1, ticket.barcodeList.length)
+                                height: parent.height
+                                color: modelData
+                            }
                         }
                     }
+                }
+
+                ShaderEffect {
+                    anchors.fill: parent
+                    fragmentShader: "qrc:/luma/rounded_image.frag.qsb"
+                    property variant source: bcRaw
+                    property vector2d itemSize: Qt.vector2d(Math.max(1, width), Math.max(1, height))
+                    property vector2d texSize: Qt.vector2d(Math.max(1, width), Math.max(1, height))
+                    property real radius: 6.0
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 6
+                    color: "transparent"
+                    border.width: 1
+                    border.color: Theme.borderSubtle
                 }
             }
 

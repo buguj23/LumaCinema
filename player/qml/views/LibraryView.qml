@@ -10,7 +10,7 @@ Item {
     property int heroIndex: 0
     property var selectedDetail: null
 
-    signal playMedia(string path, double resumeSec, bool directHdr)
+    signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
     signal playQueue(var items, int startIdx)
     signal scanRequested(string folderPath)
     signal openFileRequested()
@@ -153,7 +153,7 @@ Item {
                                 if (libView.heroItem.year) p.push("" + libView.heroItem.year)
                                 if (libView.heroItem.seasonEpisode) p.push(libView.heroItem.seasonEpisode)
                                 if (libView.heroItem.container) p.push(libView.heroItem.container.toUpperCase())
-                                var sz = Theme.formatBytes(libView.heroItem.sizeBytes)
+                                var sz = Theme.formatSize(libView.heroItem.sizeBytes)
                                 if (sz.length > 0) p.push(sz)
                                 return p.join(" · ") || "本地媒体库"
                             }
@@ -192,7 +192,7 @@ Item {
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     if (libView.heroItem.path && libView.heroItem.path.length > 0) {
-                                        libView.playMedia(libView.heroItem.path, libView.heroItem.resumeSec || 0, false)
+                                        libView.playMedia(libView.heroItem.path, libView.heroItem.resumeSec || 0, false, libView.heroItem.title || "", libView.heroItem.sourceId || 0)
                                     } else {
                                         libView.openFileRequested()
                                     }
@@ -291,7 +291,7 @@ Item {
                         MouseArea {
                             id: cwMa
                             anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            onClicked: libView.playMedia(modelData.path, modelData.resumeSec || 0, false)
+                            onClicked: libView.playMedia(modelData.path, modelData.resumeSec || 0, false, modelData.title || "", modelData.sourceId || 0)
                         }
                     }
                 }
@@ -363,7 +363,7 @@ Item {
                 itemData: modelData
                 onClicked: function(item) { libView.selectedDetail = item }
                 onPlayClicked: function(item) { libView.playQueue(hub.libraryItems, index) }
-                onFavoriteToggled: function(item) { hub.toggleFavorite(item.path) }
+                onFavoriteToggled: function(item) { hub.toggleFavorite(item.path, item.sourceId || 0) }
             }
         }
     }
@@ -373,7 +373,7 @@ Item {
         itemData: libView.selectedDetail
         onClosed: libView.selectedDetail = null
         onPlayItem: function(item, directHdr) {
-            libView.playMedia(item.path, item.resumeSec || 0, directHdr)
+            libView.playMedia(item.path, item.resumeSec || 0, directHdr, item.title || "", item.sourceId || 0)
         }
         onConfirmDeleteItem: function(item) {
             libView.confirmDeleteMedia(item.path, item.title || "未命名影片")

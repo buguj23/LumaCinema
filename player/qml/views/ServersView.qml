@@ -8,7 +8,7 @@ import "../components"
 // - Virtualized ListViews for fast browsing of large directories
 Item {
     id: serversView
-    signal playMedia(string path, double resumeSec, bool directHdr, string title, var httpHeaders)
+    signal playMedia(string path, double resumeSec, bool directHdr, string title, var httpHeaders, int sourceId)
     signal confirmDeleteSource(int id, string name)
 
     property string selectedProto: "webdav" // webdav | jellyfin | emby | http
@@ -171,7 +171,7 @@ Item {
                                 compact: true; accentFilled: true
                                 onClicked: {
                                     if (modelData.protocol === "http") {
-                                        serversView.playMedia(modelData.url, 0, false, modelData.name, [])
+                                        serversView.playMedia(modelData.url, 0, false, modelData.name, [], modelData.id || 0)
                                     } else {
                                         hub.browseRemoteSource(modelData.id, "")
                                     }
@@ -261,7 +261,7 @@ Item {
                                     if (modelData.isDir) {
                                         hub.browseRemoteSource(hub.remoteBrowseSourceId, modelData.path)
                                     } else if (modelData.playUrl && modelData.playUrl.length > 0) {
-                                        serversView.playMedia(modelData.playUrl, 0, false, modelData.name, modelData.httpHeaders || [])
+                                        serversView.playMedia(modelData.playUrl, 0, false, modelData.name, modelData.httpHeaders || [], modelData.sourceId || hub.remoteBrowseSourceId || 0)
                                     }
                                 }
                             }
@@ -329,7 +329,7 @@ Item {
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     if (modelData.isDir) hub.browseFolder(modelData.path)
-                                    else serversView.playMedia(modelData.path, 0, false, "", [])
+                                    else serversView.playMedia(modelData.path, 0, false, "", [], 0)
                                 }
                             }
                         }

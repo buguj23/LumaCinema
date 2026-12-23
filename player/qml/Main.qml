@@ -20,13 +20,15 @@ Window {
     property string currentRoute: player.hasMedia ? "player" : "library"
     property string activeFolderFilter: ""
     property string activeLibFilter: "all"
+    property string activeSearchQuery: ""
     property string lastLoadedMediaPath: ""
+    property bool pendingDirectHdr: false
     property bool isFullscreen: win.visibility === Window.FullScreen
 
     property string toastText: ""
     property bool toastError: false
 
-    // Pause background video whenever leaving "player" route via ANY path (Back, Sidebar, Ctrl+K, route switch)!
+    // Pause background video whenever leaving "player" route via ANY path!
     onCurrentRouteChanged: {
         if (currentRoute !== "player" && player.hasMedia && !player.paused && !player.directHdrActive) {
             player.setPaused(true)
@@ -55,10 +57,21 @@ Window {
         else win.showFullScreen()
     }
 
-    function openAndPlay(path, resumeSec, directHdr, displayTitle, httpHeaders) {
+    function openAndPlay(path, resumeSec, directHdr, displayTitle, httpHeaders, sourceId, liveStream) {
         currentRoute = "player"
-        player.loadMedia(path, resumeSec || 0, displayTitle || "", httpHeaders || [])
+        player.loadMedia(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream)
         if (directHdr) directLaunchDelay.restart()
+    }
+
+    // Replays local OR authenticated remote WebDAV/Jellyfin streams cleanly from Library/History/Favorites/Tickets!
+    function playMediaSmart(path, resumeSec, directHdr, displayTitle, sourceId) {
+        if (!path || path.length === 0) return
+        if (path.indexOf("http://") === 0 || path.indexOf("https://") === 0) {
+            pendingDirectHdr = !!directHdr
+            hub.resolveAndPlay(path, resumeSec || 0, displayTitle || "", sourceId || 0)
+        } else {
+            openAndPlay(path, resumeSec || 0, !!directHdr, displayTitle || "", [], sourceId || 0, false)
+        }
     }
 
     function isSubtitleFile(urlOrPath) {
@@ -66,16 +79,30 @@ Window {
         return /\.(srt|ass|ssa|vtt|sup|sub|idx)(\?.*)?$/.test(lower)
     }
 
+    // Only runs on startup settings load or reset (NEVER replayed on individual setSetting writes -> ZERO OSD spam!)
     function applyPersistedSettings() {
-        var dm = hub.getSetting("darkMode", "")
-        if (dm === "0") Theme.darkMode = false
-        else if (dm === "1") Theme.darkMode = true
+        player.beginSettingsRestore()
+
+        var tp = hub.getSetting("themePreference", "")
+        if (tp.length > 0) {
+            Theme.applyThemePreference(tp, desktop.systemDark)
+        } else {
+            var dm = hub.getSetting("darkMode", "")
+            if (dm === "0") Theme.applyThemePreference("light", desktop.systemDark)
+            else if (dm === "1") Theme.applyThemePreference("dark", desktop.systemDark)
+        }
 
         var acc = hub.getSetting("accentName", "")
         if (acc.length > 0) Theme.accentName = acc
 
         var hex = hub.getSetting("customAccentHex", "")
         if (hex.length > 0) Theme.customAccentHex = hex
+
+        var hs = hub.getSetting("homeStyle", "")
+        if (hs.length > 0) Theme.homeStyle = hs
+
+        var hudMs = parseInt(hub.getSetting("hudHideDelayMs", ""))
+        if (!isNaN(hudMs)) Theme.hudHideDelayMs = hudMs
 
         var bd = hub.getSetting("blurDisabled", "")
         if (bd === "1" || bd === "0") {
@@ -95,6 +122,9 @@ Window {
         var gm = hub.getSetting("gamutMode", "")
         if (gm.length > 0) player.setGamutMode(gm)
 
+        var spreset = hub.getSetting("shaderPreset", "")
+        if (spreset.length > 0) player.setShaderPreset(spreset)
+
         var enh = hub.getSetting("enhanceEnabled", "")
         if (enh === "1" || enh === "0") player.setEnhanceEnabled(enh === "1")
         var enhStr = parseFloat(hub.getSetting("enhanceStrength", ""))
@@ -111,13 +141,32 @@ Window {
         var step = parseInt(hub.getSetting("seekStepSec", "10"))
         if (!isNaN(step) && step >= 2) player.setSeekStepSec(step)
 
+        var ea = hub.getSetting("endAction", "")
+        if (ea.length > 0) player.setEndAction(ea)
+
+        var sm = hub.getSetting("screenshotMode", "")
+        if (sm.length > 0) player.setScreenshotMode(sm)
+
         var dim = hub.getSetting("hdrSubtitleDim", "")
         if (dim === "1" || dim === "0") player.setHdrSubtitleDim(dim === "1")
+
+        var assPres = hub.getSetting("subAssPreserve", "")
+        if (assPres === "1" || assPres === "0") player.setSubAssPreserve(assPres === "1")
 
         var sc = parseFloat(hub.getSetting("subScale", ""))
         if (!isNaN(sc) && sc >= 0.4) player.setSubScale(sc)
         var spPos = parseInt(hub.getSetting("subPos", ""))
         if (!isNaN(spPos) && spPos >= 10) player.setSubPos(spPos)
+        var sFont = hub.getSetting("subFont", "")
+        if (sFont.length > 0) player.setSubFont(sFont)
+        var sCol = hub.getSetting("subColor", "")
+        if (sCol.length > 0) player.setSubColor(sCol)
+        var sBorder = parseFloat(hub.getSetting("subBorderSize", ""))
+        if (!isNaN(sBorder)) player.setSubBorderSize(sBorder)
+        var sBg = parseFloat(hub.getSetting("subBgOpacity", ""))
+        if (!isNaN(sBg)) player.setSubBgOpacity(sBg)
+        var secSubPos = hub.getSetting("secondarySubPos", "")
+        if (secSubPos.length > 0) player.setSecondarySubPos(secSubPos)
 
         var hw = hub.getSetting("hwdecEnabled", "")
         if (hw === "1" || hw === "0") player.setHwdecEnabled(hw === "1")
@@ -139,6 +188,8 @@ Window {
 
         var db = parseFloat(hub.getSetting("dialogueBoostDb", ""))
         if (!isNaN(db)) pipewire.dialogueBoostDb = db
+
+        player.endSettingsRestore()
     }
 
     Timer {
@@ -154,9 +205,25 @@ Window {
     }
 
     Connections {
+        target: desktop
+        function onSystemDarkChanged() {
+            if (Theme.themePreference === "system") {
+                Theme.darkMode = desktop.systemDark
+            }
+        }
+        function onActionMessage(msg, isError) { win.showToast(msg, isError) }
+    }
+
+    Connections {
         target: hub
-        function onSettingsChanged() { win.applyPersistedSettings() }
+        // Strictly listens to settingsLoaded (startup & reset), NEVER replays 20+ settings on local toggles!
+        function onSettingsLoaded() { win.applyPersistedSettings() }
         function onToastMessage(msg, isError) { win.showToast(msg, isError) }
+        function onResolvedStreamReady(path, resumeSec, title, httpHeaders, sourceId) {
+            var direct = win.pendingDirectHdr
+            win.pendingDirectHdr = false
+            win.openAndPlay(path, resumeSec, direct, title, httpHeaders, sourceId, false)
+        }
     }
 
     Connections {
@@ -171,14 +238,22 @@ Window {
                 win.currentRoute = "player"
             }
         }
+        function onClosePlayerRequested() {
+            player.stop()
+            win.currentRoute = "library"
+        }
     }
 
     Connections {
         target: verifyServer
         function onUiRouteRequested(route) {
-            if (route === "theme:light") { Theme.darkMode = false; return }
-            if (route === "theme:dark") { Theme.darkMode = true; return }
+            if (route === "theme:light") { Theme.applyThemePreference("light", desktop.systemDark); return }
+            if (route === "theme:dark") { Theme.applyThemePreference("dark", desktop.systemDark); return }
+            if (route === "theme:system") { Theme.applyThemePreference("system", desktop.systemDark); return }
             if (route.length > 0) win.currentRoute = route
+        }
+        function onUiThemeRequested(mode) {
+            Theme.applyThemePreference(mode, desktop.systemDark)
         }
         function onUiOverlayRequested(overlay, visible) {
             if (overlay === "chrome") playerView.chromeVisible = visible
@@ -186,7 +261,7 @@ Window {
         }
     }
 
-    // Window-level Shortcuts (never lost after focusing any text input!)
+    // Window-level Shortcuts (MyPlayerGO full keyboard layout!)
     Shortcut {
         sequence: "Ctrl+K"
         enabled: !confirmDlg.open && !ticketModal.open
@@ -195,23 +270,50 @@ Window {
             topBarShell.focusSearchInput()
         }
     }
-    Shortcut { sequence: "Space"; enabled: win.playerShortcutsReady; onActivated: { player.togglePause(); playerView.pokeChrome() } }
-    Shortcut { sequence: "Left";  enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "Right"; enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "Up";    enabled: win.playerShortcutsReady; onActivated: { player.setVolume(player.volume + 5); playerView.pokeChrome() } }
-    Shortcut { sequence: "Down";  enabled: win.playerShortcutsReady; onActivated: { player.setVolume(player.volume - 5); playerView.pokeChrome() } }
-    Shortcut { sequence: "F";     enabled: win.playerShortcutsReady; onActivated: win.toggleFullscreenMode() }
-    Shortcut { sequence: "M";     enabled: win.playerShortcutsReady; onActivated: { player.setMuted(!player.muted); playerView.pokeChrome() } }
-    Shortcut { sequence: "I";     enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("info") }
-    Shortcut { sequence: "H";     enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("hdr") }
-    Shortcut { sequence: "B";     enabled: win.playerShortcutsReady; onActivated: { player.setAbSplitEnabled(!player.abSplitEnabled); playerView.pokeChrome() } }
-    Shortcut { sequence: "S";     enabled: win.playerShortcutsReady; onActivated: player.takeScreenshot("") }
-    Shortcut { sequence: ".";     enabled: win.playerShortcutsReady; onActivated: { player.frameStep(); playerView.pokeChrome() } }
-    Shortcut { sequence: ",";     enabled: win.playerShortcutsReady; onActivated: { player.frameBackStep(); playerView.pokeChrome() } }
-    Shortcut { sequence: "0";     enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(0) }
-    Shortcut { sequence: "1";     enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(1) }
-    Shortcut { sequence: "2";     enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(2) }
-    Shortcut { sequence: "3";     enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(3) }
+    Shortcut {
+        sequence: "Ctrl+O"
+        enabled: !confirmDlg.open && !ticketModal.open
+        onActivated: fileDialog.open()
+    }
+    Shortcut { sequence: "Space";       enabled: win.playerShortcutsReady; onActivated: { player.togglePause(); playerView.pokeChrome() } }
+    Shortcut { sequence: "K";           enabled: win.playerShortcutsReady; onActivated: { player.togglePause(); playerView.pokeChrome() } }
+    Shortcut { sequence: "J";           enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "L";           enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "Left";        enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "Right";       enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "Shift+Left";  enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec * 3); playerView.pokeChrome() } }
+    Shortcut { sequence: "Shift+Right"; enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec * 3); playerView.pokeChrome() } }
+    Shortcut { sequence: "Home";        enabled: win.playerShortcutsReady; onActivated: { player.seekAbsolute(0); player.clearResumeHint(); playerView.pokeChrome() } }
+    Shortcut { sequence: "End";         enabled: win.playerShortcutsReady; onActivated: { if (player.duration > 10) player.seekAbsolute(player.duration - 5); playerView.pokeChrome() } }
+    Shortcut { sequence: "Up";          enabled: win.playerShortcutsReady; onActivated: { player.setVolume(player.volume + 5); playerView.pokeChrome() } }
+    Shortcut { sequence: "Down";        enabled: win.playerShortcutsReady; onActivated: { player.setVolume(player.volume - 5); playerView.pokeChrome() } }
+    Shortcut { sequence: "[";           enabled: win.playerShortcutsReady; onActivated: { player.setSpeed(Math.round((player.speed - 0.1) * 10) / 10); playerView.pokeChrome() } }
+    Shortcut { sequence: "]";           enabled: win.playerShortcutsReady; onActivated: { player.setSpeed(Math.round((player.speed + 0.1) * 10) / 10); playerView.pokeChrome() } }
+    Shortcut { sequence: "Backspace";   enabled: win.playerShortcutsReady; onActivated: { player.setSpeed(1.0); playerView.pokeChrome() } }
+    Shortcut { sequence: "F";           enabled: win.playerShortcutsReady; onActivated: win.toggleFullscreenMode() }
+    Shortcut { sequence: "M";           enabled: win.playerShortcutsReady; onActivated: { player.setMuted(!player.muted); playerView.pokeChrome() } }
+    Shortcut { sequence: "I";           enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("info") }
+    Shortcut { sequence: "H";           enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("hdr") }
+    Shortcut { sequence: "B";           enabled: win.playerShortcutsReady; onActivated: { player.setAbSplitEnabled(!player.abSplitEnabled); playerView.pokeChrome() } }
+    Shortcut { sequence: "G";           enabled: win.playerShortcutsReady; onActivated: { player.setHdrAnalysisMode((player.hdrAnalysisMode + 1) % 4); playerView.pokeChrome() } }
+    Shortcut { sequence: "S";           enabled: win.playerShortcutsReady; onActivated: player.takeScreenshot("") }
+    Shortcut { sequence: ".";           enabled: win.playerShortcutsReady; onActivated: { player.frameStep(); playerView.pokeChrome() } }
+    Shortcut { sequence: ",";           enabled: win.playerShortcutsReady; onActivated: { player.frameBackStep(); playerView.pokeChrome() } }
+    // MyPlayerGO 0..9 jump to 0%..90% of video; Alt+0..3 select HDR scope modes directly
+    Shortcut { sequence: "0"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.0) }
+    Shortcut { sequence: "1"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.1) }
+    Shortcut { sequence: "2"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.2) }
+    Shortcut { sequence: "3"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.3) }
+    Shortcut { sequence: "4"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.4) }
+    Shortcut { sequence: "5"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.5) }
+    Shortcut { sequence: "6"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.6) }
+    Shortcut { sequence: "7"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.7) }
+    Shortcut { sequence: "8"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.8) }
+    Shortcut { sequence: "9"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.9) }
+    Shortcut { sequence: "Alt+0"; enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(0) }
+    Shortcut { sequence: "Alt+1"; enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(1) }
+    Shortcut { sequence: "Alt+2"; enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(2) }
+    Shortcut { sequence: "Alt+3"; enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(3) }
     Shortcut {
         sequence: "Escape"
         onActivated: {
@@ -230,11 +332,12 @@ Window {
     FileDialog {
         id: fileDialog
         title: "选择视频、音频或蓝光 ISO 文件"
-        nameFilters: ["Media Files (*.mkv *.mp4 *.m4v *.mov *.ts *.m2ts *.webm *.avi *.iso *.flac *.wav *.mp3)", "All Files (*)"]
-        onAccepted: win.openAndPlay(selectedFile.toString(), 0, false, "", [])
+        nameFilters: ["Media Files (*.mkv *.mp4 *.m4v *.mov *.ts *.m2ts *.webm *.avi *.iso *.flac *.wav *.mp3 *.opus *.aac *.m4a)", "All Files (*)"]
+        onAccepted: win.openAndPlay(selectedFile.toString(), 0, false, "", [], 0, false)
     }
 
     DropArea {
+        id: globalDropArea
         anchors.fill: parent
         onDropped: function(drop) {
             if (!drop.hasUrls || drop.urls.length === 0) return
@@ -243,7 +346,7 @@ Window {
                 player.addExternalSubtitle(first)
                 win.showToast("已加载外挂字幕", false)
             } else {
-                win.openAndPlay(first, 0, false, "", [])
+                win.openAndPlay(first, 0, false, "", [], 0, false)
             }
         }
     }
@@ -263,10 +366,10 @@ Window {
             onBackToLibrary: win.currentRoute = "library"
             onToggleFullscreen: win.toggleFullscreenMode()
             onOpenFileRequested: fileDialog.open()
-            onOpenTicketModal: function(path, title, specs) { ticketModal.openFor(path, title, specs) }
+            onOpenTicketModal: function(path, title, specs, sourceId) { ticketModal.openFor(path, title, specs, sourceId) }
         }
 
-        // LAYER 1: Two-Column Shell (Sidebar + Rounded Canvas Card)
+        // LAYER 1: Two-Column Shell (Sidebar + Rounded Canvas Card with ON-DEMAND Lazy Loaders!)
         Item {
             id: shellView
             anchors.fill: parent
@@ -313,99 +416,134 @@ Window {
                 border.color: Theme.borderSubtle
                 clip: true
 
-                LibraryView {
-                    id: libViewPage
+                // S1 MEMORY OPTIMIZATION: On-demand Loaders — only the active route is instantiated (0 MB for inactive views!)
+                Loader {
+                    id: libLoader
                     anchors.fill: parent
-                    visible: win.currentRoute === "library"
-                    folderFilter: win.activeFolderFilter
-                    activeFilter: win.activeLibFilter
-                    onPlayMedia: function(path, resumeSec, directHdr) { win.openAndPlay(path, resumeSec, directHdr, "", []) }
-                    onPlayQueue: function(items, startIdx) {
-                        var paths = [], titles = []
-                        for (var i = 0; i < items.length; ++i) {
-                            if (items[i] && items[i].path) {
-                                paths.push(items[i].path)
-                                titles.push(items[i].title || "")
+                    active: win.currentRoute === "library"
+                    sourceComponent: LibraryView {
+                        folderFilter: win.activeFolderFilter
+                        activeFilter: win.activeLibFilter
+                        searchQuery: win.activeSearchQuery
+                        onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
+                            win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                        }
+                        onPlayQueue: function(items, startIdx) {
+                            var paths = [], titles = [], sids = []
+                            for (var i = 0; i < items.length; ++i) {
+                                if (items[i] && items[i].path) {
+                                    paths.push(items[i].path)
+                                    titles.push(items[i].title || "")
+                                    sids.push(items[i].sourceId || 0)
+                                }
+                            }
+                            if (paths.length > 0) {
+                                var idx = Math.max(0, Math.min(startIdx, paths.length - 1))
+                                player.setQueue(paths, titles, idx, sids, [])
+                                var chosen = items[idx]
+                                win.playMediaSmart(chosen.path, chosen.resumeSec || 0, false, chosen.title || "", chosen.sourceId || 0)
                             }
                         }
-                        if (paths.length > 0) {
-                            var idx = Math.max(0, Math.min(startIdx, paths.length - 1))
-                            player.setQueue(paths, titles, idx)
-                            var chosen = items[idx]
-                            win.openAndPlay(chosen.path, chosen.resumeSec || 0, false, chosen.title || "", [])
+                        onScanRequested: function(folderPath) { hub.scanFolder(folderPath) }
+                        onOpenFileRequested: fileDialog.open()
+                        onOpenHistoryRequested: win.currentRoute = "history"
+                        onOpenFavoritesRequested: win.currentRoute = "favorites"
+                        onClearFolderFilterRequested: win.activeFolderFilter = ""
+                        onFilterChanged: function(f) { win.activeLibFilter = f }
+                        onConfirmDeleteMedia: function(path, title) {
+                            confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
+                                hub.deleteMediaItem(path)
+                            })
                         }
                     }
-                    onScanRequested: function(folderPath) { hub.scanFolder(folderPath) }
-                    onOpenFileRequested: fileDialog.open()
-                    onOpenHistoryRequested: win.currentRoute = "history"
-                    onOpenFavoritesRequested: win.currentRoute = "favorites"
-                    onClearFolderFilterRequested: win.activeFolderFilter = ""
-                    onFilterChanged: function(f) { win.activeLibFilter = f }
-                    onConfirmDeleteMedia: function(path, title) {
-                        confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
-                            hub.deleteMediaItem(path)
+                }
+
+                Loader {
+                    anchors.fill: parent
+                    active: win.currentRoute === "servers"
+                    sourceComponent: ServersView {
+                        onPlayMedia: function(path, resumeSec, directHdr, title, httpHeaders, sourceId) {
+                            win.openAndPlay(path, resumeSec, directHdr, title, httpHeaders, sourceId, false)
+                        }
+                        onConfirmDeleteSource: function(id, name) {
+                            confirmDlg.ask("删除媒体服务器", "确定删除服务器「" + name + "」及其保存的认证凭据？", "删除", function() {
+                                hub.deleteRemoteSource(id)
+                            })
+                        }
+                    }
+                }
+
+                Loader {
+                    anchors.fill: parent
+                    active: win.currentRoute === "history"
+                    sourceComponent: HistoryView {
+                        onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
+                            win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                        }
+                        onConfirmClearHistory: confirmDlg.ask("清空播放记录", "确定清空所有历史观看进度？此操作不可撤销。", "全部清空", function() {
+                            hub.clearHistory()
                         })
                     }
                 }
 
-                ServersView {
+                Loader {
                     anchors.fill: parent
-                    visible: win.currentRoute === "servers"
-                    onPlayMedia: function(path, resumeSec, directHdr, title, httpHeaders) {
-                        win.openAndPlay(path, resumeSec, directHdr, title, httpHeaders)
+                    active: win.currentRoute === "favorites"
+                    sourceComponent: FavoritesView {
+                        onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
+                            win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                        }
+                        onConfirmDeleteMedia: function(path, title) {
+                            confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
+                                hub.deleteMediaItem(path)
+                            })
+                        }
                     }
-                    onConfirmDeleteSource: function(id, name) {
-                        confirmDlg.ask("删除媒体服务器", "确定删除服务器「" + name + "」及其保存的认证凭据？", "删除", function() {
-                            hub.deleteRemoteSource(id)
+                }
+
+                Loader {
+                    anchors.fill: parent
+                    active: win.currentRoute === "tickets"
+                    sourceComponent: TicketWalletView {
+                        onOpenNewTicketModal: ticketModal.openFor("", "", "", 0)
+                        onConfirmDeleteTicket: function(id, title) {
+                            confirmDlg.ask("删除观影票根", "确定删除纪念票根「" + title + "」？", "删除", function() {
+                                hub.deleteTicket(id)
+                            })
+                        }
+                        onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
+                            win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                        }
+                    }
+                }
+
+                Loader {
+                    id: iptvLoader
+                    anchors.fill: parent
+                    active: win.currentRoute === "iptv"
+                    sourceComponent: IptvView {
+                        onPlayChannel: function(url, name) {
+                            // Build channel queue so user can switch channels inside the player!
+                            var chPaths = [], chTitles = [], startIdx = 0
+                            for (var i = 0; i < hub.iptvChannels.length; ++i) {
+                                var ch = hub.iptvChannels[i]
+                                chPaths.push(ch.url)
+                                chTitles.push(ch.name)
+                                if (ch.url === url) startIdx = i
+                            }
+                            if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], [])
+                            win.openAndPlay(url, 0, false, name, [], 0, true)
+                        }
+                        onConfirmClearIptv: confirmDlg.ask("清空直播频道", "确定清空全部已导入的 IPTV 频道？", "全部清空", function() {
+                            hub.clearIptv()
                         })
                     }
                 }
 
-                HistoryView {
+                Loader {
                     anchors.fill: parent
-                    visible: win.currentRoute === "history"
-                    onPlayMedia: function(path, resumeSec, directHdr) { win.openAndPlay(path, resumeSec, directHdr, "", []) }
-                    onConfirmClearHistory: confirmDlg.ask("清空播放记录", "确定清空所有历史观看进度？此操作不可撤销。", "全部清空", function() {
-                        hub.clearHistory()
-                    })
-                }
-
-                FavoritesView {
-                    anchors.fill: parent
-                    visible: win.currentRoute === "favorites"
-                    onPlayMedia: function(path, resumeSec, directHdr) { win.openAndPlay(path, resumeSec, directHdr, "", []) }
-                    onConfirmDeleteMedia: function(path, title) {
-                        confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
-                            hub.deleteMediaItem(path)
-                        })
-                    }
-                }
-
-                TicketWalletView {
-                    anchors.fill: parent
-                    visible: win.currentRoute === "tickets"
-                    onOpenNewTicketModal: ticketModal.openFor("", "", "")
-                    onConfirmDeleteTicket: function(id, title) {
-                        confirmDlg.ask("删除观影票根", "确定删除纪念票根「" + title + "」？", "删除", function() {
-                            hub.deleteTicket(id)
-                        })
-                    }
-                    onPlayMedia: function(path, resumeSec, directHdr, title) { win.openAndPlay(path, resumeSec, directHdr, title, []) }
-                }
-
-                IptvView {
-                    id: iptvViewPage
-                    anchors.fill: parent
-                    visible: win.currentRoute === "iptv"
-                    onPlayChannel: function(url, name) { win.openAndPlay(url, 0, false, name, []) }
-                    onConfirmClearIptv: confirmDlg.ask("清空直播频道", "确定清空全部已导入的 IPTV 频道？", "全部清空", function() {
-                        hub.clearIptv()
-                    })
-                }
-
-                SettingsView {
-                    anchors.fill: parent
-                    visible: win.currentRoute === "settings"
+                    active: win.currentRoute === "settings"
+                    sourceComponent: SettingsView {}
                 }
 
                 ProgressiveTopBar {
@@ -418,11 +556,11 @@ Window {
                     activeFilter: win.activeLibFilter
                     targetWindow: win
                     onSearchSubmitted: function(q) {
-                        if (win.currentRoute === "iptv") {
-                            iptvViewPage.applyExternalSearch(q)
+                        if (win.currentRoute === "iptv" && iptvLoader.item) {
+                            iptvLoader.item.applyExternalSearch(q)
                         } else {
-                            libViewPage.searchQuery = q
-                            libViewPage.reloadFiltered()
+                            win.activeSearchQuery = q
+                            hub.refreshLibrary(q, win.activeLibFilter, win.activeFolderFilter)
                             if (q.length > 0 && win.currentRoute !== "library") win.currentRoute = "library"
                         }
                     }

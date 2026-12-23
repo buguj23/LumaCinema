@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Layouts
 
 Item {
     id: sidebar
@@ -19,15 +20,15 @@ Item {
         onPressed: if (sidebar.targetWindow) sidebar.targetWindow.startSystemMove()
     }
 
-    Column {
+    ColumnLayout {
         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: bottomPinned.top
         anchors.leftMargin: 12; anchors.rightMargin: 10; anchors.topMargin: 14; anchors.bottomMargin: 8
-        spacing: 14
+        spacing: 12
 
         // Brand Header — P0 FIX (#3): clicking brand icon while collapsed EXPANDS sidebar cleanly!
         Item {
-            width: parent.width
-            height: 36
+            Layout.fillWidth: true
+            Layout.preferredHeight: 36
 
             Row {
                 anchors.left: parent.left; anchors.leftMargin: 4; anchors.verticalCenter: parent.verticalCenter
@@ -79,7 +80,7 @@ Item {
 
         // Primary Navigation
         Column {
-            width: parent.width
+            Layout.fillWidth: true
             spacing: 2
 
             Repeater {
@@ -135,7 +136,7 @@ Item {
         // Now Playing pill with Play/Pause toggle button
         Rectangle {
             visible: player.hasMedia
-            width: parent.width; height: 38; radius: Theme.radiusNav
+            Layout.fillWidth: true; Layout.preferredHeight: 38; radius: Theme.radiusNav
             color: Theme.accentSoft
             border.width: 1; border.color: Theme.accent
 
@@ -175,12 +176,14 @@ Item {
             }
         }
 
-        // Scrollable real Remote Sources & Folder Bookmarks
+        // Scrollable real Remote Sources & Folder Bookmarks (ColumnLayout fillHeight -> ZERO 600px overlap!)
         Flickable {
             visible: !sidebar.collapsed
-            width: parent.width
-            height: Math.max(80, parent.height - 328)
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            contentWidth: width
             contentHeight: secCol.implicitHeight
+            boundsBehavior: Flickable.StopAtBounds
             clip: true
 
             Column {
@@ -309,6 +312,11 @@ Item {
                 }
             }
         }
+
+        Item {
+            visible: sidebar.collapsed
+            Layout.fillHeight: true
+        }
     }
 
     // Bottom Pinned Settings + Hardware Badge
@@ -357,7 +365,16 @@ Item {
                     visible: !sidebar.collapsed
                     anchors.verticalCenter: parent.verticalCenter; spacing: 1
                     Text { text: "Luma Theater"; color: Theme.ink1; font.pixelSize: 12; font.weight: Font.DemiBold }
-                    Text { text: vulkan.primaryGpuName.replace("NVIDIA GeForce ", ""); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10; width: 144; elide: Text.ElideRight }
+                    Text {
+                        text: {
+                            var gpu = vulkan.primaryGpuName || ""
+                            if (gpu.length === 0 || gpu.indexOf("按需探测") >= 0 || gpu.indexOf("待机") >= 0) {
+                                return "Wayland HDR · PipeWire"
+                            }
+                            return gpu.replace("NVIDIA GeForce ", "")
+                        }
+                        color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10; width: 144; elide: Text.ElideRight
+                    }
                 }
             }
         }

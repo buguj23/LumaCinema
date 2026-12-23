@@ -7,11 +7,20 @@ import QtQuick
 QtObject {
     id: theme
 
+    property string themePreference: "light" // "light" | "dark" | "system"
     property bool darkMode: false
     property string accentName: "graphite"
     property string customAccentHex: "#3b82f6"
     property bool blurDisabled: false
     property bool reducedMotion: false
+    property string homeStyle: "library" // "welcome" | "library" | "hub"
+    property int hudHideDelayMs: 3000    // 0 = never hide, >0 = ms, -1 = edge-only
+
+    function applyThemePreference(pref, sysDark) {
+        themePreference = pref || "light"
+        if (themePreference === "system") darkMode = !!sysDark
+        else darkMode = (themePreference === "dark")
+    }
 
     readonly property var accentSwatches: [
         { id: "graphite", label: "石墨",   hex: "#1d1f24", darkHex: "#e4e6eb" },
@@ -156,5 +165,14 @@ QtObject {
         if (bytes >= 1073741824) return (bytes / 1073741824.0).toFixed(1) + " GB"
         if (bytes >= 1048576) return (bytes / 1048576.0).toFixed(0) + " MB"
         return Math.max(1, Math.round(bytes / 1024.0)) + " KB"
+    }
+
+    function formatEndsAt(durationSec, positionSec) {
+        var rem = Math.max(0, (durationSec || 0) - (positionSec || 0))
+        if (rem < 60) return ""
+        var end = new Date(Date.now() + rem * 1000)
+        var hh = (end.getHours() < 10 ? "0" : "") + end.getHours()
+        var mm = (end.getMinutes() < 10 ? "0" : "") + end.getMinutes()
+        return hh + ":" + mm
     }
 }

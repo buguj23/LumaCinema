@@ -7,6 +7,7 @@ Item {
     property string glyph: ""
     property string label: ""
     property string tooltip: ""
+    property string shortcutHint: ""
     property bool tooltipBelow: false
     property bool active: false
     property bool compact: false
@@ -23,10 +24,23 @@ Item {
     readonly property color fgColor: {
         if (btn.accentFilled) return Theme.accentFg
         if (btn.onDarkSurface) {
-            return btn.active ? "#ffffff" : (ma.containsMouse ? "#ffffff" : "#e2e6ef")
+            return btn.active ? "#ffffff" : (ma.containsMouse ? "#ffffff" : "#e6eaf2")
         }
         if (btn.active) return Theme.accent
         return Theme.ink1
+    }
+
+    property bool showTip: false
+
+    Timer {
+        id: tipDelay
+        interval: 340
+        repeat: false
+        onTriggered: {
+            if (ma.containsMouse && btn.tooltip.length > 0) {
+                btn.showTip = true
+            }
+        }
     }
 
     Rectangle {
@@ -89,28 +103,60 @@ Item {
         }
     }
 
-    // Auto-flipping Tooltip (tooltipBelow: true prevents top-bar clipping!)
+    // Delayed, window-edge-clamped Tooltip with optional shortcut keycap pill
     Rectangle {
-        visible: btn.tooltip.length > 0 && ma.containsMouse
-        z: 99
-        anchors.bottom: btn.tooltipBelow ? undefined : parent.top
-        anchors.bottomMargin: btn.tooltipBelow ? 0 : 8
-        anchors.top: btn.tooltipBelow ? parent.bottom : undefined
-        anchors.topMargin: btn.tooltipBelow ? 8 : 0
-        anchors.horizontalCenter: parent.horizontalCenter
-        width: tipText.implicitWidth + 16
-        height: 24
-        radius: 6
+        id: tipBox
+        visible: btn.showTip && btn.tooltip.length > 0
+        z: 120
+        y: btn.tooltipBelow ? (btn.height + 8) : (-height - 8)
+        x: {
+            var desired = (btn.width - width) * 0.5
+            if (!btn.Window.window) return desired
+            var pt = btn.mapToItem(null, 0, 0)
+            var minX = 8 - pt.x
+            var maxX = btn.Window.window.width - width - 8 - pt.x
+            return Math.max(minX, Math.min(maxX, desired))
+        }
+        width: tipRow.implicitWidth + 16
+        height: 26
+        radius: 7
         color: "#f414161c"
         border.width: 1
-        border.color: "#38ffffff"
+        border.color: "#3dffffff"
 
-        Text {
-            id: tipText
+        Row {
+            id: tipRow
             anchors.centerIn: parent
-            text: btn.tooltip
-            color: "#f3f5f8"
-            font.pixelSize: 11
+            spacing: 6
+
+            Text {
+                text: btn.tooltip
+                color: "#f3f5f8"
+                font.family: Theme.fontSans
+                font.pixelSize: 11
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Rectangle {
+                visible: btn.shortcutHint.length > 0
+                height: 17
+                width: scTxt.implicitWidth + 10
+                radius: 4
+                color: "#2affffff"
+                border.width: 1
+                border.color: "#38ffffff"
+                anchors.verticalCenter: parent.verticalCenter
+
+                Text {
+                    id: scTxt
+                    anchors.centerIn: parent
+                    text: btn.shortcutHint
+                    color: "#e2e6ef"
+                    font.family: Theme.fontMono
+                    font.pixelSize: 10
+                    font.weight: Font.Medium
+                }
+            }
         }
     }
 
@@ -119,6 +165,17 @@ Item {
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onClicked: btn.clicked()
+        onEntered: {
+            if (btn.tooltip.length > 0) tipDelay.restart()
+        }
+        onExited: {
+            tipDelay.stop()
+            btn.showTip = false
+        }
+        onClicked: {
+            tipDelay.stop()
+            btn.showTip = false
+            btn.clicked()
+        }
     }
 }

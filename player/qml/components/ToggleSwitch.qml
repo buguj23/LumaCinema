@@ -23,7 +23,7 @@ Item {
             radius: 9
             y: 2
             x: sw.checked ? (parent.width - width - 2) : 2
-            color: (sw.checked && !sw.onDarkSurface && Theme.accentName === "graphite" && Theme.darkMode) ? "#111214" : "#ffffff"
+            color: sw.checked ? (sw.onDarkSurface ? "#ffffff" : Theme.accentFg) : "#ffffff"
             Behavior on x { NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutCubic } }
         }
     }

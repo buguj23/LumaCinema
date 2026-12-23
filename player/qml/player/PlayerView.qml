@@ -21,7 +21,7 @@ Item {
     signal backToLibrary()
     signal toggleFullscreen()
     signal openFileRequested()
-    signal openTicketModal(string path, string title, string specs)
+    signal openTicketModal(string path, string title, string specs, int sourceId)
 
     function toggleDrawer(name) {
         contextMenuOpen = false
@@ -400,7 +400,7 @@ Item {
                         wrapMode: Text.Wrap
                         text: player.directHdrActive
                               ? "原生 mpv 0.42 (vo=gpu-next · libplacebo · wp_color_manager_v1) 正在独立窗口零拷贝输出 10-bit HDR 与 Direct Scanout；退出后将自动同步观看进度。"
-                              : "拖放本地视频 / 蓝光 ISO 或外挂字幕 (.srt/.ass/.sup) 到窗口，或点击下方打开影片；支持 MyPlayerGO HDR 观感、真实前后 A/B 分屏与 64 线亮度示波器。"
+                              : "拖放本地视频 / 蓝光 ISO 或外挂字幕 (.srt/.ass/.sup) 到窗口，或点击下方打开影片；支持 MyPlayerGO HDR 观感、真实前后 A/B 分屏与实时亮度示波器。"
                         color: "#c5cbd6"
                         font.family: Theme.fontSans; font.pixelSize: 13; lineHeight: 1.45
                     }
@@ -447,7 +447,9 @@ Item {
                 Text { id: lblA; anchors.centerIn: parent; text: "A · 原始画面"; color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 11; font.weight: Font.DemiBold }
             }
 
+            // Hide right B-label pill while any right-side drawer is open so sharp text NEVER bleeds through GlassIsland!
             Rectangle {
+                visible: playerRoot.activeDrawer === ""
                 x: Math.min(abOverlay.width - width - 16, abOverlay.videoLeftPx + abOverlay.videoWidthPx - width - 14)
                 y: Math.max(16, abOverlay.videoTopPx + 14)
                 width: lblB.implicitWidth + 22; height: 24; radius: 12
@@ -642,7 +644,7 @@ Item {
                 var specs = ((player.mediaInfo.videoCodec || "").toUpperCase())
                           + " · " + (player.mediaInfo.width || 0) + "×" + (player.mediaInfo.height || 0)
                           + " · " + (player.hwdecActive || "gpu")
-                playerRoot.openTicketModal(player.currentPath, player.mediaTitle, specs)
+                playerRoot.openTicketModal(player.currentPath, player.mediaTitle, specs, player.currentSourceId)
             }
         }
     }

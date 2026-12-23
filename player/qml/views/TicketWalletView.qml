@@ -6,7 +6,7 @@ Item {
     id: walletView
     signal openNewTicketModal()
     signal confirmDeleteTicket(int id, string title)
-    signal playMedia(string path, double resumeSec, bool directHdr, string title)
+    signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
 
     Column {
         anchors.fill: parent
@@ -49,7 +49,7 @@ Item {
                 TicketCard {
                     ticketData: modelData
                     onDeleteRequested: function(id) { walletView.confirmDeleteTicket(id, modelData.title) }
-                    onPlayRequested: function(path, title) { walletView.playMedia(path, 0, false, title) }
+                    onPlayRequested: function(path, title, sourceId) { walletView.playMedia(path, 0, false, title, sourceId || 0) }
                 }
             }
         }

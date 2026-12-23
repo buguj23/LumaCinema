@@ -8,7 +8,7 @@ import "../components"
 GlassIsland {
     id: drawer
     width: 376
-    height: Math.min(540, contentCol.implicitHeight + 36)
+    height: Math.min(540, Math.min(parent ? Math.max(220, parent.height - 28) : 540, contentCol.implicitHeight + 36))
     radius: 16
     liveBlur: player.islandGlassEnabled
 
@@ -235,7 +235,7 @@ GlassIsland {
                     text: player.hdrAnalysisMode === 0 ? "关闭分析层（标准播放零额外着色 Pass）"
                         : player.hdrAnalysisMode === 1 ? "实时亮度伪色分区（暗部 / 肤色 / 高光峰值）"
                         : player.hdrAnalysisMode === 2 ? "左下角实时 Luma 波形示波器（与右侧抽屉互不遮挡，实时反映提亮/增强变化）"
-                        : "显示空间高光裁切与单通道峰值监测（红=过曝裁切，琥珀=近裁切，青=单通道满幅）"
+                        : "广播级高光斑马纹监测（92% IRE 暖金提示，硬裁切峰值显示 45° 斑马纹，合法白块不误报红斑）"
                     color: "#c0c7d4"; font.pixelSize: 11
                 }
             }

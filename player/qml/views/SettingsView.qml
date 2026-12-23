@@ -9,6 +9,13 @@ Item {
 
     onActiveSectionChanged: {
         if (activeSection === "library") vulkan.ensureInitialized()
+        if (activeSection === "ai") hub.refreshMcpInfo()
+    }
+    onShowHardwareChanged: {
+        if (showHardware) vulkan.ensureInitialized()
+    }
+    onShowAiChanged: {
+        if (showAi) hub.refreshMcpInfo()
     }
 
     readonly property bool searching: filterText.trim().length > 0
@@ -183,7 +190,7 @@ Item {
                                             width: 86; anchors.verticalCenter: parent.verticalCenter
                                             color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 12
                                             text: Theme.activeAccentHex
-                                            onAccepted: {
+                                            function commitHex() {
                                                 if (/^#[0-9a-fA-F]{6}$/.test(text.trim())) {
                                                     Theme.customAccentHex = text.trim()
                                                     Theme.accentName = "custom"
@@ -191,8 +198,15 @@ Item {
                                                     hub.setSetting("customAccentHex", Theme.customAccentHex)
                                                 }
                                             }
+                                            onAccepted: commitHex()
                                         }
                                     }
+                                }
+                                IconButton {
+                                    label: "应用"
+                                    compact: true
+                                    accentFilled: /^#[0-9a-fA-F]{6}$/.test(hexIn.text.trim()) && hexIn.text.trim().toLowerCase() !== Theme.activeAccentHex.toLowerCase()
+                                    onClicked: hexIn.commitHex()
                                 }
                                 Text { text: "当前：" + Theme.accentLabel + " (" + Theme.activeAccentHex + ")"; color: Theme.ink3; font.pixelSize: 12; height: 32; verticalAlignment: Text.AlignVCenter }
                             }
@@ -328,7 +342,7 @@ Item {
                                 id: pb5Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                                 width: Math.max(120, parent.width - 68)
                                 Text { text: "HDR 字幕防刺眼压暗"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
-                                Text { text: "降低纯白字幕亮度，同时压暗 ASS 主色与 PGS 蓝光图形字幕"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                Text { text: "仅在播放真实 HDR 片源时柔化纯白字幕亮度，默认保留彩色 ASS 特效字幕"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             }
                             ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; checked: player.hdrSubtitleDim; onToggled: function(v) { player.setHdrSubtitleDim(v); hub.setSetting("hdrSubtitleDim", v ? "1" : "0") } }
                         }

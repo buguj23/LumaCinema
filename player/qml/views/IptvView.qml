@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Layouts
 import QtQuick.Dialogs
 import "../components"
 
@@ -29,7 +30,7 @@ Item {
         onTriggered: hub.refreshIptv(iptvView.selectedGroup === "全部" ? "" : iptvView.selectedGroup, iptvView.searchQuery)
     }
 
-    Column {
+    ColumnLayout {
         anchors.fill: parent
         anchors.topMargin: 64
         anchors.leftMargin: 24
@@ -39,7 +40,7 @@ Item {
 
         // Import M3U Card
         Rectangle {
-            width: parent.width; height: impCol.implicitHeight + 28; radius: Theme.radiusCard
+            Layout.fillWidth: true; Layout.preferredHeight: impCol.implicitHeight + 28; radius: Theme.radiusCard
             color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
 
             Column {
@@ -87,7 +88,7 @@ Item {
 
         // Group Filter + Inline Channel Search
         Item {
-            width: parent.width; height: 34
+            Layout.fillWidth: true; Layout.preferredHeight: 34
             Text {
                 anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                 text: "直播频道 (" + hub.iptvChannels.length + " / 共 " + hub.iptvTotal + ")"
@@ -116,7 +117,7 @@ Item {
 
         Flow {
             visible: hub.iptvGroups.length > 1
-            width: parent.width; spacing: 6
+            Layout.fillWidth: true; spacing: 6
             Repeater {
                 model: hub.iptvGroups
                 IconButton {
@@ -133,16 +134,16 @@ Item {
 
         Rectangle {
             visible: hub.iptvChannels.length === 0
-            width: parent.width; height: 110; radius: Theme.radiusCard
+            Layout.fillWidth: true; Layout.preferredHeight: 110; radius: Theme.radiusCard
             color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
             Text { anchors.centerIn: parent; text: "暂无匹配直播频道 · 支持 HTTP/HTTPS M3U 订阅链接与本地文件导入"; color: Theme.ink3; font.pixelSize: 13 }
         }
 
-        // Virtualized Channel ListView (handles 500+ channels with zero UI stall!)
+        // Virtualized Channel ListView — ColumnLayout fillHeight guarantees ZERO overflow even with 15+ groups!
         ListView {
             visible: hub.iptvChannels.length > 0
-            width: parent.width
-            height: Math.max(160, parent.height - 235)
+            Layout.fillWidth: true
+            Layout.fillHeight: true
             spacing: 8
             clip: true
             boundsBehavior: Flickable.StopAtBounds

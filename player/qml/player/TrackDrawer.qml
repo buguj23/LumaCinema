@@ -6,7 +6,7 @@ import "../components"
 GlassIsland {
     id: drawer
     width: 360
-    height: Math.min(500, trackCol.implicitHeight + 36)
+    height: Math.min(500, Math.min(parent ? Math.max(220, parent.height - 28) : 500, trackCol.implicitHeight + 36))
     radius: 16
     liveBlur: player.islandGlassEnabled
 
