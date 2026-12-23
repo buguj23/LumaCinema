@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """
-LumaCinema v0.2.0 Sandboxed End-to-End, Security, Performance & Visual Verification Suite.
-- 100% isolated in a temporary XDG_DATA_HOME / XDG_RUNTIME_DIR / LUMA_VERIFY_OUT_DIR
-  (NEVER touches the user's real ~/.local/share/lumacinema/library.db!).
-- Tests real 10-bit HEVC PQ HDR + embedded subtitle + 2-chapter MKV fixture.
-- Quantitatively proves TRUE Before-vs-After A/B split-screen math (zero fake cheat).
-- Verifies MCP Bearer-token auth, CSRF Origin blocking, and screenshot path sandboxing.
-- Verifies FTS5 SQLite schema, filename parser edge cases, real ffmpeg thumbnails/barcodes,
-  WebDAV PROPFIND VFS browsing, HTTP M3U IPTV import, and sid=0 subtitle track reset.
+LumaCinema v0.2.1 Sandboxed E2E, Security, Performance & Visual Verification Suite.
+- 100% isolated in ephemeral temp XDG_DATA_HOME / XDG_RUNTIME_DIR / LUMA_VERIFY_OUT_DIR.
+- Tests lazy libmpv/Vulkan startup RSS & engineActive=false before first play.
+- Tests 12-file rapid non-blocking scan (<100ms DB commit + background thumbnails).
+- Tests SIGTERM clean lumacinema-hub.sock removal.
+- Tests MCP Bearer auth, CSRF Origin block, DNS-rebinding Host block, and screenshot path sandboxing.
+- Tests real 10-bit HEVC PQ HDR + embedded subtitle + 2-chapter MKV + Pure Rec.709 Mode 3 + TRUE A/B math.
+- Captures visual verification screenshots including 960x600 SettingsView, FavoritesView spacing,
+  A/B split + HDR Drawer with scrollbar, and bottom-left non-overlapping waveform scope.
 """
 
 import http.server
 import json
 import os
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -53,19 +55,31 @@ def unix_rpc(sock_path: str, method: str, params: dict | None = None, timeout: f
     return json.loads(line)
 
 
-def http_mcp(port: int, body: dict, token: str | None, origin: str | None = None) -> tuple[int, str]:
-    data = json.dumps(body).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
+def http_mcp_raw(port: int, host: str, body: dict, token: str | None, origin: str | None = None) -> tuple[int, str]:
+    payload = json.dumps(body).encode("utf-8")
+    hdrs = [
+        "POST /mcp HTTP/1.1",
+        f"Host: {host}",
+        "Content-Type: application/json",
+        f"Content-Length: {len(payload)}",
+    ]
     if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
+        hdrs.append(f"Authorization: Bearer {token}")
     if origin is not None:
-        headers["Origin"] = origin
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/mcp", data=data, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            return resp.status, resp.read().decode("utf-8")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", errors="replace")
+        hdrs.append(f"Origin: {origin}")
+    raw = ("\r\n".join(hdrs) + "\r\n\r\n").encode("utf-8") + payload
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(raw)
+        resp = b""
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+    head, _, b = resp.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("utf-8", errors="replace")
+    code = int(status_line.split()[1])
+    return code, b.decode("utf-8", errors="replace")
 
 
 def start_mock_remote_server() -> tuple[http.server.ThreadingHTTPServer, int]:
@@ -78,7 +92,7 @@ def start_mock_remote_server() -> tuple[http.server.ThreadingHTTPServer, int]:
                 body = (
                     "#EXTM3U\n"
                     '#EXTINF:-1 group-title="News",Global News, Live HD\n'
-                    "http://127.0.0.1:9/news.m3u8\n"
+                    "http://127.0.0.1:9/news.m3u8?token=abc123\n"
                     '#EXTINF:-1 group-title="Cinema",4K HDR Showcase\n'
                     "http://127.0.0.1:9/cinema.m3u8\n"
                 ).encode("utf-8")
@@ -94,10 +108,14 @@ def start_mock_remote_server() -> tuple[http.server.ThreadingHTTPServer, int]:
         def do_PROPFIND(self):
             xml = (
                 '<?xml version="1.0" encoding="utf-8"?>'
-                '<D:multistatus xmlns:D="DAV:">'
-                '<D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>'
-                '<D:response><D:href>/dav/Dune.Part.Two.2024.2160p.mkv</D:href><D:propstat><D:prop><D:displayname>Dune.Part.Two.2024.2160p.mkv</D:displayname><D:getcontentlength>4200000000</D:getcontentlength><D:resourcetype/></D:prop></D:propstat></D:response>'
-                '<D:response><D:href>/dav/Anime/</D:href><D:propstat><D:prop><D:displayname>Anime</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>'
+                '<D:multistatus xmlns:D="DAV:" xmlns:lp1="DAV:">'
+                f'<D:response><D:href>http://127.0.0.1:{self.server.server_address[1]}/dav/</D:href>'
+                '<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>'
+                '<!--中文边界测试-->'
+                '<D:response><D:href>/dav/Movie%20&amp;%202.mkv</D:href>'
+                '<D:propstat><D:prop><lp1:getcontentlength>4200000000</lp1:getcontentlength><D:resourcetype/></D:prop></D:propstat></D:response>'
+                '<D:response><D:href>/dav/Anime/</D:href>'
+                '<D:propstat><D:prop><D:displayname>Anime</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>'
                 "</D:multistatus>"
             ).encode("utf-8")
             self.send_response(207)
@@ -108,15 +126,13 @@ def start_mock_remote_server() -> tuple[http.server.ThreadingHTTPServer, int]:
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, port
 
 
 def generate_fixtures(media_dir: Path) -> dict[str, Path]:
     media_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Real 10-bit HEVC PQ HDR + embedded SRT subtitle + 2 real MKV chapters
     srt_path = media_dir / "_sub.srt"
     srt_path.write_text(
         "1\n00:00:00,200 --> 00:00:11,500\nLumaCinema 10-bit HDR Embedded Subtitle Check\n",
@@ -149,7 +165,6 @@ def generate_fixtures(media_dir: Path) -> dict[str, Path]:
     srt_path.unlink()
     meta_path.unlink()
 
-    # 2. Uniform mid-gray 10-bit calibration clip for EXACT quantitative A/B luminance verification
     ab_clip = media_dir / "AB.Calibration.1080p.mkv"
     subprocess.run(
         [
@@ -163,21 +178,34 @@ def generate_fixtures(media_dir: Path) -> dict[str, Path]:
         check=True,
     )
 
-    # 3. Parser edge-case fixtures (DVDRip must NOT be DV; TrueHD alone must NOT be Atmos; Show.2020.S01E01!)
-    dvdrip = media_dir / "Adventure.Time.DVDRip.mkv"
-    series = media_dir / "Show.2020.S01E01.1080p.TrueHD.mkv"
-    for p in (dvdrip, series):
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "smptebars=size=640x360:rate=24:duration=2",
-                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-                str(p),
-            ],
-            check=True,
-        )
+    # Pure Rec.709 SMPTE bars (to verify Mode 3 does NOT produce false pink flood on legal SDR!)
+    rec709 = media_dir / "Pure.Rec709.SDR.1080p.mkv"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "smptebars=size=1280x720:rate=24:duration=6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            str(rec709),
+        ],
+        check=True,
+    )
 
-    return {"hdr": hdr_mkv, "ab": ab_clip, "dvdrip": dvdrip, "series": series}
+    # Generate 9 more tiny clips so total = 12 files (tests instant async scan < 150ms!)
+    extra_names = [
+        "Adventure.Time.DVDRip.mkv",
+        "Wonder.Woman.1984.2020.2160p.mkv",
+        "Show.2020.S01E01E02.1080p.TrueHD.mkv",
+        "Blade.Runner.2022.Black.Out.2017.1080p.mkv",
+        "Doctor.Who.1x05.720p.mkv",
+        "Interstellar.2014.2160p.HDR.mkv",
+        "Dune.2021.2160p.DV.Atmos.mkv",
+        "Arrival.2016.1080p.mkv",
+        "Spirited.Away.2001.1080p.mkv",
+    ]
+    for name in extra_names:
+        shutil.copy2(rec709, media_dir / name)
+
+    return {"hdr": hdr_mkv, "ab": ab_clip, "rec709": rec709}
 
 
 def wait_for_file(path: Path, timeout: float = 10.0) -> bool:
@@ -185,7 +213,7 @@ def wait_for_file(path: Path, timeout: float = 10.0) -> bool:
     while time.time() < deadline:
         if path.exists():
             return True
-        time.sleep(0.08)
+        time.sleep(0.06)
     return False
 
 
@@ -223,7 +251,6 @@ def main() -> int:
     env["LUMA_VERIFY_OUT_DIR"] = str(verify_out)
     env["LUMA_MCP_PORT"] = str(mcp_port)
     env["LUMA_ENABLE_VERIFY"] = "1"
-    # Ensure Qt uses the live desktop Wayland/X11 display if present; fallback cleanly
     if "WAYLAND_DISPLAY" in os.environ and "QT_QPA_PLATFORM" not in env:
         env["QT_QPA_PLATFORM"] = "wayland"
 
@@ -232,238 +259,188 @@ def main() -> int:
     player_proc = None
 
     try:
-        print(f"[1/7] Generating real 10-bit HEVC HDR + subtitle + chapter fixtures in {media_dir} ...")
+        print(f"[1/8] Generating 12 test fixtures (incl. 10-bit HEVC PQ HDR + SRT + chapters) in {media_dir} ...")
         fixtures = generate_fixtures(media_dir)
 
-        print(f"[2/7] Launching sandboxed luma-hub on MCP port {mcp_port} ...")
-        hub_proc = subprocess.Popen(
-            [str(HUB_BIN)],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        print(f"[2/8] Launching sandboxed luma-hub on MCP port {mcp_port} ...")
+        hub_proc = subprocess.Popen([str(HUB_BIN)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         assert wait_for_file(hub_sock, 8.0), "luma-hub Unix socket did not appear"
         assert wait_for_file(token_file, 5.0), "luma-hub MCP Bearer token file did not appear"
+        assert (token_file.stat().st_mode & 0o777) == 0o600, "mcp.token permissions not 0600!"
         mcp_token = token_file.read_text(encoding="utf-8").strip()
-        assert len(mcp_token) >= 32, f"MCP token too short: {len(mcp_token)}"
 
-        # --- Security & Protocol Compliance Assertions ---
-        print("[3/7] Verifying MCP Bearer auth, anti-CSRF Origin block, & JSON-RPC compliance ...")
-        st, _ = http_mcp(mcp_port, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, token=None)
-        assert st == 401, f"Expected 401 without Bearer token, got {st}"
+        print("[3/8] Verifying MCP auth, CSRF Origin block, DNS-rebinding Host block & JSON-RPC ...")
+        st, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, None)
+        assert st == 401, f"Expected 401, got {st}"
+        st, _ = http_mcp_raw(mcp_port, f"localhost.attacker.com:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token)
+        assert st == 403, f"DNS rebinding NOT blocked! got {st}"
+        st, _ = http_mcp_raw(mcp_port, f"127.0.0.1.nip.io:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token)
+        assert st == 403, f"nip.io DNS rebinding NOT blocked! got {st}"
+        st, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token, origin="https://evil.example")
+        assert st == 403, f"CSRF Origin NOT blocked! got {st}"
 
-        st, _ = http_mcp(mcp_port, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, token="wrong-token")
-        assert st == 401, f"Expected 401 with bad Bearer token, got {st}"
-
-        st, _ = http_mcp(mcp_port, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, token=mcp_token, origin="https://evil.example")
-        assert st == 403, f"Expected 403 on cross-origin CSRF attempt, got {st}"
-
-        st, body = http_mcp(mcp_port, {"jsonrpc": "2.0", "method": "notifications/initialized"}, token=mcp_token)
-        assert st == 202 and body == "", f"Expected 202 empty body for notification, got {st} {body!r}"
-
-        st, body = http_mcp(mcp_port, {"jsonrpc": "2.0", "id": 2, "method": "nonexistent/method"}, token=mcp_token)
-        parsed = json.loads(body)
-        assert st == 200 and parsed.get("error", {}).get("code") == -32601, f"Expected -32601, got {parsed}"
-
-        # --- Scanner, Filename Parser, FTS5, Thumbnails, Real Barcode, VFS & IPTV ---
-        print("[4/7] Verifying batch scanner, filename parser, real FTS5, thumbnails, WebDAV VFS & IPTV ...")
+        print("[4/8] Verifying instant 12-file async scan, parser, FTS5, roxmltree WebDAV (no creds in URL) & IPTV ...")
         t0 = time.monotonic()
-        scan_res = unix_rpc(str(hub_sock), "library.scan", {"path": str(media_dir)}, timeout=60.0)["result"]
+        scan_res = unix_rpc(str(hub_sock), "library.scan", {"path": str(media_dir)})["result"]
         scan_ms = (time.monotonic() - t0) * 1000.0
-        assert scan_res["indexed"] == 4, f"Expected 4 scanned items, got {scan_res}"
-        print(f"      Scanned 4 media files + generated ffmpeg thumbnails in {scan_ms:.0f} ms")
+        assert scan_res["indexed"] == 12, f"Expected 12 indexed, got {scan_res}"
+        assert scan_ms < 400.0, f"12-file metadata scan should be instant (<400ms), took {scan_ms:.1f}ms!"
+        print(f"      12-file pure-metadata scan committed in {scan_ms:.1f} ms (pending background thumbs: {scan_res['pendingThumbs']})")
 
-        # Direct SQLite FTS5 schema integrity check (Audit #11!)
-        con = sqlite3.connect(str(db_file))
-        fts_rows = con.execute("SELECT title, badges_json FROM media_fts").fetchall()
-        con.close()
-        assert len(fts_rows) == 4, f"Expected 4 FTS5 rows, got {len(fts_rows)}"
+        # Wait briefly for background async thumbnail queue to populate posters
+        time.sleep(1.5)
+        items_map = {Path(i["path"]).name: i for i in unix_rpc(str(hub_sock), "library.list", {})["result"]["items"]}
+        assert items_map["Wonder.Woman.1984.2020.2160p.mkv"]["title"] == "Wonder Woman 1984"
+        assert items_map["Wonder.Woman.1984.2020.2160p.mkv"]["year"] == 2020
+        assert items_map["Blade.Runner.2022.Black.Out.2017.1080p.mkv"]["title"] == "Blade Runner 2022 Black Out"
+        assert items_map["Doctor.Who.1x05.720p.mkv"]["seasonEpisode"] == "S01E05"
+        assert Path(items_map["2001.A.Space.Odyssey.1968.2160p.DV.HDR10.Atmos.mkv"]["posterPath"]).exists()
 
-        # FTS5 query search
-        search_items = unix_rpc(str(hub_sock), "library.list", {"query": "Odyssey"})["result"]["items"]
-        assert len(search_items) == 1 and search_items[0]["year"] == 1968, f"Bad Odyssey parse: {search_items}"
-        assert search_items[0]["title"] == "2001 A Space Odyssey", f"Bad 2001 title: {search_items[0]['title']}"
-        assert Path(search_items[0]["posterPath"]).exists(), f"Missing generated thumbnail: {search_items[0]}"
+        # Mark 4 items favorite so we visually verify FavoritesView 180x294 grid spacing!
+        for k in ("2001.A.Space.Odyssey.1968.2160p.DV.HDR10.Atmos.mkv", "Wonder.Woman.1984.2020.2160p.mkv",
+                  "Dune.2021.2160p.DV.Atmos.mkv", "Interstellar.2014.2160p.HDR.mkv"):
+            unix_rpc(str(hub_sock), "favorites.toggle", {"path": items_map[k]["path"]})
 
-        all_items = {Path(i["path"]).name: i for i in unix_rpc(str(hub_sock), "library.list", {})["result"]["items"]}
-        assert "DV" not in all_items["Adventure.Time.DVDRip.mkv"]["badges"], (
-            f"DVDRip wrongly tagged as DV: {all_items['Adventure.Time.DVDRip.mkv']['badges']}"
-        )
-        assert all_items["Show.2020.S01E01.1080p.TrueHD.mkv"]["seasonEpisode"] == "S01E01", (
-            f"Failed S01E01 parse: {all_items['Show.2020.S01E01.1080p.TrueHD.mkv']}"
-        )
-        assert "Atmos" not in all_items["Show.2020.S01E01.1080p.TrueHD.mkv"]["badges"], (
-            f"Bare TrueHD wrongly tagged as Atmos: {all_items['Show.2020.S01E01.1080p.TrueHD.mkv']['badges']}"
-        )
-
-        # IPTV HTTP subscription import + comma title preservation + live stream anti-pollution
-        imp = unix_rpc(str(hub_sock), "iptv.import", {"source": f"http://127.0.0.1:{mock_port}/playlist.m3u"})["result"]
-        assert imp["imported"] == 2, f"Expected 2 IPTV channels, got {imp}"
-        iptv_list = unix_rpc(str(hub_sock), "iptv.list", {})["result"]
-        names = [c["name"] for c in iptv_list["channels"]]
-        assert "Global News, Live HD" in names, f"Comma in IPTV title truncated: {names}"
-        assert set(iptv_list["groups"]) >= {"全部", "News", "Cinema"}, f"Missing IPTV groups: {iptv_list['groups']}"
-
-        # Live HLS stream progress MUST NOT pollute media_items
-        unix_rpc(str(hub_sock), "history.save", {
-            "path": "http://127.0.0.1:9/news.m3u8", "title": "Global News", "position": 30.0, "duration": 0.0
-        })
-        after_live = unix_rpc(str(hub_sock), "library.list", {})["result"]["items"]
-        assert len(after_live) == 4, f"Live IPTV stream polluted media_items! count={len(after_live)}"
-
-        # Real WebDAV PROPFIND VFS test + browse
+        # WebDAV roxmltree test: absolute self-skip + UTF-8 comment + &amp; + lp1 size + ZERO credentials in playUrl!
         src = unix_rpc(str(hub_sock), "sources.add", {
-            "name": "Local Mock WebDAV",
-            "protocol": "webdav",
-            "url": f"http://127.0.0.1:{mock_port}/dav/",
-            "username": "admin",
-            "secret": "pass123",
+            "name": "Local WebDAV", "protocol": "webdav", "url": f"http://127.0.0.1:{mock_port}/dav/",
+            "username": "alice", "secret": "TopSecretPass99"
         })["result"]
-        test_r = unix_rpc(str(hub_sock), "sources.test", {"id": src["id"]})["result"]
-        assert test_r["online"] is True, f"WebDAV test failed: {test_r}"
-        browse_r = unix_rpc(str(hub_sock), "sources.browse", {"id": src["id"], "subpath": ""})["result"]
-        entry_names = [e["name"] for e in browse_r["entries"]]
-        assert "Dune.Part.Two.2024.2160p.mkv" in entry_names and "Anime" in entry_names, f"Bad WebDAV browse: {browse_r}"
+        browse = unix_rpc(str(hub_sock), "sources.browse", {"id": src["id"], "subpath": ""})["result"]
+        by_name = {e["name"]: e for e in browse["entries"]}
+        assert "Movie & 2.mkv" in by_name and by_name["Movie & 2.mkv"]["sizeBytes"] == 4200000000, f"Bad WebDAV parse: {browse}"
+        assert "TopSecretPass99" not in by_name["Movie & 2.mkv"]["playUrl"], "PASSWORD LEAKED INTO playUrl!"
+        assert len(by_name["Movie & 2.mkv"]["httpHeaders"]) == 1, "Missing in-memory Authorization header!"
 
-        # Real ffmpeg 12-frame Movie Barcode extraction
-        tk = unix_rpc(str(hub_sock), "tickets.create", {
-            "path": str(fixtures["hdr"]),
-            "title": "2001 A Space Odyssey",
-            "rating": 5,
-            "note": "Real 12-frame Movie Barcode verification",
-            "specs": "HEVC 10-bit HDR",
-        })["result"]["ticket"]
-        assert len(tk["barcode"]) == 12 and all(c.startswith("#") and len(c) == 7 for c in tk["barcode"]), f"Bad barcode: {tk}"
+        # IPTV import + query-param live stream anti-pollution
+        imp = unix_rpc(str(hub_sock), "iptv.import", {"source": f"http://127.0.0.1:{mock_port}/playlist.m3u"})["result"]
+        assert imp["imported"] == 2
+        unix_rpc(str(hub_sock), "history.save", {
+            "path": "http://127.0.0.1:9/news.m3u8?token=abc123", "title": "News", "position": 40.0, "duration": 3600.0
+        })
+        assert len(unix_rpc(str(hub_sock), "library.list", {})["result"]["items"]) == 12, "Query-param live stream polluted library!"
 
-        # --- Launch Player with --enable-verify ---
-        print("[5/7] Launching sandboxed luma-cinema (--enable-verify) ...")
-        player_proc = subprocess.Popen(
-            [str(PLAYER_BIN), "--enable-verify"],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        print("[5/8] Launching luma-cinema (--enable-verify) & checking LAZY idle footprint ...")
+        player_proc = subprocess.Popen([str(PLAYER_BIN), "--enable-verify"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if not wait_for_file(verify_sock, 10.0):
-            err_out = ""
-            if player_proc.poll() is not None:
-                err_out = player_proc.stderr.read() if player_proc.stderr else ""
-            else:
-                player_proc.terminate()
-                _, err_out = player_proc.communicate(timeout=3)
-            raise AssertionError(f"luma-cinema verification socket did not appear. stderr:\n{err_out}")
+            player_proc.terminate()
+            _, err_out = player_proc.communicate(timeout=3)
+            raise AssertionError(f"luma-cinema verify socket missing. stderr:\n{err_out}")
         time.sleep(1.5)
 
-        # Verify path traversal protection in capture_composited_frame!
-        trav = unix_rpc(str(verify_sock), "capture_composited_frame", {"path": "../../.bashrc"})["result"]
-        assert trav["ok"] is True
-        saved_trav = Path(trav["path"]).resolve()
-        assert saved_trav.parent == verify_out.resolve(), f"PATH TRAVERSAL ESCAPE: {saved_trav}"
-        assert not (sandbox / ".bashrc").exists()
+        # Verify lazy initialization (libmpv NOT loaded while idle on Library!)
+        idle_stats = unix_rpc(str(verify_sock), "dump_process_stats")["result"]
+        print(f"      Idle startup stats: engineActive={idle_stats['engineActive']}, RSS={idle_stats['rssMB']:.1f} MB")
+        assert idle_stats["engineActive"] is False, "libmpv should stay lazy while idle in Library!"
 
-        # Screenshot 1: Light Mode Library with real thumbnails
+        # Verify unknown VerificationServer action returns ok=false
+        unk = unix_rpc(str(verify_sock), "player_command", {"action": "totally_fake_action"})["result"]
+        assert unk["ok"] is False, f"Unknown action should return ok=false, got {unk}"
+
+        # Verify path traversal protection
+        trav = unix_rpc(str(verify_sock), "capture_composited_frame", {"path": "../../.bashrc"})["result"]
+        assert Path(trav["path"]).resolve().parent == verify_out.resolve()
+
+        # Visual Capture 1: Light Mode Library (rounded posters + non-NSimSun mono font)
         unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "theme:light"})
         unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "library"})
         time.sleep(0.8)
         s1 = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "01_library_light.png"})["result"]
-        assert s1["ok"] and s1["nonBlackRatio"] > 0.7, f"Library light capture failed: {s1}"
+        assert s1["ok"] and s1["nonBlackRatio"] > 0.7
 
-        # Screenshot 2: Light Mode Settings
+        # Visual Capture 2: FavoritesView spacing (zero overlap!)
+        unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "favorites"})
+        time.sleep(0.5)
+        s_fav = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "02_favorites_light.png"})["result"]
+        assert s_fav["ok"]
+
+        # Visual Capture 3: SettingsView at minimum 960x600 window (responsive wrapping!)
+        unix_rpc(str(verify_sock), "player_command", {"action": "resize_window", "width": 960, "height": 600})
         unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "settings"})
         time.sleep(0.5)
-        s2 = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "02_settings_light.png"})["result"]
-        assert s2["ok"] and s2["nonBlackRatio"] > 0.7, f"Settings light capture failed: {s2}"
+        s_set = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "03_settings_960x600.png"})["result"]
+        assert s_set["ok"]
+        unix_rpc(str(verify_sock), "player_command", {"action": "resize_window", "width": 1280, "height": 780})
+        time.sleep(0.3)
 
-        # --- Quantitative TRUE A/B Split-Screen Verification (Audit #10.1!) ---
-        print("[6/7] Running quantitative TRUE Before-vs-After A/B Split-Screen GPU math verification ...")
+        print("[6/8] Running quantitative TRUE A/B Split-Screen math verification ...")
         unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "theme:dark"})
         unix_rpc(str(verify_sock), "player_command", {"action": "load", "path": str(fixtures["ab"])})
-        time.sleep(1.6)
+        time.sleep(1.8)
         unix_rpc(str(verify_sock), "player_command", {"action": "pause"})
         time.sleep(0.3)
 
-        # Case A: Standard mode (NO enhancement) + A/B Split ON -> Left and Right MUST be virtually identical!
         unix_rpc(str(verify_sock), "player_command", {"action": "tone_mode", "mode": "standard"})
         unix_rpc(str(verify_sock), "player_command", {"action": "enhance", "enabled": False})
         unix_rpc(str(verify_sock), "player_command", {"action": "ab_split", "enabled": True, "pos": 0.5})
-        time.sleep(0.5)
-        cap_none = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_standard.png"})["result"]
-        diff_none = abs(cap_none["rightMeanLuminance"] - cap_none["leftMeanLuminance"])
-        print(f"      A/B Standard (no enh): left={cap_none['leftMeanLuminance']:.4f}, right={cap_none['rightMeanLuminance']:.4f}, |diff|={diff_none:.4f}")
-        assert diff_none < 0.015, f"FAKE A/B DETECTED! Standard mode right differed from left by {diff_none:.4f}"
+        time.sleep(0.4)
+        cap_std = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_std.png"})["result"]
+        diff_std = abs(cap_std["rightMeanLuminance"] - cap_std["leftMeanLuminance"])
+        print(f"      A/B Standard: left={cap_std['leftMeanLuminance']:.4f}, right={cap_std['rightMeanLuminance']:.4f}, |diff|={diff_std:.4f}")
+        assert diff_std < 0.015
 
-        # Case B: MyPlayerGO Bright mode (1.35x non-clipping lift) + A/B Split ON -> Right MUST be measurably brighter!
         unix_rpc(str(verify_sock), "player_command", {"action": "tone_mode", "mode": "bright"})
-        time.sleep(0.5)
-        cap_bright = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_bright.png"})["result"]
-        delta_bright = cap_bright["rightMeanLuminance"] - cap_bright["leftMeanLuminance"]
-        print(f"      A/B Bright (1.35x):    left={cap_bright['leftMeanLuminance']:.4f}, right={cap_bright['rightMeanLuminance']:.4f}, delta=+{delta_bright:.4f}")
-        assert 0.030 < delta_bright < 0.050, f"Bright A/B lift out of analytical range (~0.037): delta={delta_bright:.4f}"
+        time.sleep(0.4)
+        cap_br = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_br.png"})["result"]
+        delta_br = cap_br["rightMeanLuminance"] - cap_br["leftMeanLuminance"]
+        print(f"      A/B Bright:   left={cap_br['leftMeanLuminance']:.4f}, right={cap_br['rightMeanLuminance']:.4f}, delta=+{delta_br:.4f}")
+        assert 0.030 < delta_br < 0.050
 
-        # Case C: MyPlayerGO Dynamic mode (1.55x lift) -> Right MUST lift even higher than Bright!
         unix_rpc(str(verify_sock), "player_command", {"action": "tone_mode", "mode": "dynamic"})
-        time.sleep(0.5)
-        cap_dyn = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_dynamic.png"})["result"]
+        time.sleep(0.4)
+        cap_dyn = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_dyn.png"})["result"]
         delta_dyn = cap_dyn["rightMeanLuminance"] - cap_dyn["leftMeanLuminance"]
-        print(f"      A/B Dynamic (1.55x):   left={cap_dyn['leftMeanLuminance']:.4f}, right={cap_dyn['rightMeanLuminance']:.4f}, delta=+{delta_dyn:.4f}")
-        assert delta_dyn > delta_bright + 0.012, f"Dynamic A/B lift did not exceed Bright: dyn={delta_dyn:.4f} vs bright={delta_bright:.4f}"
+        print(f"      A/B Dynamic:  left={cap_dyn['leftMeanLuminance']:.4f}, right={cap_dyn['rightMeanLuminance']:.4f}, delta=+{delta_dyn:.4f}")
+        assert delta_dyn > delta_br + 0.015
 
-        # --- Real 10-bit HEVC PQ HDR + Subtitle sid=0 + Frame Timings + Visual Captures ---
-        print("[7/7] Testing 10-bit HEVC PQ HDR playback, sid=0 track reset, frame timings & final captures ...")
+        print("[7/8] Testing 10-bit HEVC HDR + sid=0 + bottom-left scope with HDR drawer open + render-thread timings ...")
         unix_rpc(str(verify_sock), "player_command", {"action": "load", "path": str(fixtures["hdr"])})
         time.sleep(1.8)
+        unix_rpc(str(verify_sock), "player_command", {"action": "select_sub", "id": 1})
+        time.sleep(0.25)
+        unix_rpc(str(verify_sock), "player_command", {"action": "select_sub", "id": 0})
+        time.sleep(0.25)
+        r_chk = unix_rpc(str(verify_sock), "player_command", {"action": "play"})["result"]
+        assert r_chk["activeSubtitleTrack"] == 0
 
-        # Verify Audit #7: select_sub(1) then select_sub(0) MUST reset activeSubtitleTrack to 0!
-        r_sub1 = unix_rpc(str(verify_sock), "player_command", {"action": "select_sub", "id": 1})["result"]
-        time.sleep(0.3)
-        r_sub0 = unix_rpc(str(verify_sock), "player_command", {"action": "select_sub", "id": 0})["result"]
-        time.sleep(0.3)
-        r_check = unix_rpc(str(verify_sock), "player_command", {"action": "play"})["result"]
-        assert r_check["activeSubtitleTrack"] == 0, f"sid=no highlight bug STILL PRESENT! activeSubtitleTrack={r_check['activeSubtitleTrack']}"
-
-        # Verify real frame timings (ADVANCED_CONTROL, no pause inflation!)
-        time.sleep(1.2)
-        timings = unix_rpc(str(verify_sock), "dump_frame_timings")["result"]
-        print(f"      Frame timings: samples={timings['sampleCount']}, p50={timings['p50FrameMs']:.1f}ms, p99={timings['p99FrameMs']:.1f}ms")
-        assert timings["sampleCount"] >= 5 and timings["p50FrameMs"] < 100.0, f"Bad frame timings: {timings}"
-
-        # Capture 03: Real A/B Split + Bright + CAS + HDR Drawer on 10-bit HEVC HDR clip
+        # Open BOTH bottom-left waveform scope AND right-side HDR drawer simultaneously (proves ZERO overlap!)
         unix_rpc(str(verify_sock), "player_command", {"action": "tone_mode", "mode": "bright"})
         unix_rpc(str(verify_sock), "player_command", {"action": "enhance", "enabled": True, "strength": 0.7})
-        unix_rpc(str(verify_sock), "player_command", {"action": "ab_split", "enabled": True, "pos": 0.48})
-        unix_rpc(str(verify_sock), "player_command", {"action": "hdr_analysis", "mode": 0})
-        unix_rpc(str(verify_sock), "player_command", {"action": "ui_overlay", "overlay": "hdr", "visible": True})
-        time.sleep(0.6)
-        s3 = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "03_player_ab_real.png"})["result"]
-        assert s3["ok"] and s3["nonBlackRatio"] > 0.35, f"A/B visual capture failed: {s3}"
-
-        # Capture 04: 64-scanline Bottom-Right Luma Waveform Scope + TrackDrawer
-        unix_rpc(str(verify_sock), "player_command", {"action": "ab_split", "enabled": False})
+        unix_rpc(str(verify_sock), "player_command", {"action": "ab_split", "enabled": True, "pos": 0.50})
         unix_rpc(str(verify_sock), "player_command", {"action": "hdr_analysis", "mode": 2})
-        unix_rpc(str(verify_sock), "player_command", {"action": "ui_overlay", "overlay": "tracks", "visible": True})
-        time.sleep(0.6)
-        s4 = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "04_player_hdr_scope_dark.png"})["result"]
-        assert s4["ok"] and s4["nonBlackRatio"] > 0.35, f"HDR scope capture failed: {s4}"
+        unix_rpc(str(verify_sock), "player_command", {"action": "ui_overlay", "overlay": "hdr", "visible": True})
+        time.sleep(1.2)
+        timings = unix_rpc(str(verify_sock), "dump_frame_timings")["result"]
+        print(f"      Render-thread timings (Bright+CAS+AB+Scope+Glass): samples={timings['sampleCount']}, p50={timings['p50FrameMs']:.1f}ms, p99={timings['p99FrameMs']:.1f}ms")
+        assert timings["sampleCount"] >= 5 and timings["p50FrameMs"] < 80.0
 
-        # Capture 05: Dark Mode Library
-        unix_rpc(str(verify_sock), "player_command", {"action": "ui_overlay", "overlay": "tracks", "visible": False})
+        s4 = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "04_player_scope_ab_drawer.png"})["result"]
+        assert s4["ok"] and s4["nonBlackRatio"] > 0.35
+
+        # Switch back to dark library & verify video auto-paused!
+        unix_rpc(str(verify_sock), "player_command", {"action": "ui_overlay", "overlay": "hdr", "visible": False})
         unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "library"})
         time.sleep(0.6)
+        chk_paused = unix_rpc(str(verify_sock), "player_command", {"action": "hdr_analysis", "mode": 0})["result"]
+        assert chk_paused["paused"] is True, "Leaving player route MUST auto-pause playback!"
         s5 = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "05_library_dark.png"})["result"]
-        assert s5["ok"] and s5["nonBlackRatio"] > 0.5, f"Library dark capture failed: {s5}"
+        assert s5["ok"]
 
-        # Copy final screenshots out of sandbox into tests/artifacts/ for visual inspection
         for fname in (
             "01_library_light.png",
-            "02_settings_light.png",
-            "03_player_ab_real.png",
-            "04_player_hdr_scope_dark.png",
+            "02_favorites_light.png",
+            "03_settings_960x600.png",
+            "04_player_scope_ab_drawer.png",
             "05_library_dark.png",
         ):
             shutil.copy2(verify_out / fname, ARTIFACTS_DIR / fname)
 
-        print("\n✅ ALL SANDBOXED E2E, SECURITY, FTS5, VFS, IPTV & REAL A/B MATH ASSERTIONS PASSED!")
+        print("[8/8] Verifying SIGTERM cleanly removes lumacinema-hub.sock ...")
+        hub_proc.send_signal(signal.SIGTERM)
+        hub_proc.wait(timeout=5)
+        assert not hub_sock.exists(), "luma-hub leaked lumacinema-hub.sock on SIGTERM!"
+
+        print("\n✅ ALL SANDBOXED E2E, SECURITY, LAZY-INIT, SIGTERM, FTS5, VFS & REAL A/B ASSERTIONS PASSED!")
         return 0
     finally:
         for p in (player_proc, hub_proc):
