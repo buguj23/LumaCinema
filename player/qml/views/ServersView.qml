@@ -240,8 +240,14 @@ Item {
                     }
 
                     Text {
-                        visible: hub.remoteBrowseError.length === 0 && hub.remoteBrowseEntries.length === 0
-                        text: "正在加载或当前远程目录为空..."
+                        visible: hub.remoteBrowseLoading && hub.remoteBrowseError.length === 0
+                        text: "正在读取远程目录…"
+                        color: Theme.ink3; font.pixelSize: 12
+                    }
+
+                    Text {
+                        visible: !hub.remoteBrowseLoading && hub.remoteBrowseError.length === 0 && hub.remoteBrowseEntries.length === 0
+                        text: "当前目录暂无可播放媒体"
                         color: Theme.ink3; font.pixelSize: 12
                     }
 

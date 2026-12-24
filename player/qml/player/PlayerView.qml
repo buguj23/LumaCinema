@@ -216,6 +216,7 @@ Item {
         height: 52
         opacity: playerRoot.effectiveChromeVisible ? 1.0 : 0.0
         visible: opacity > 0.01
+        enabled: playerRoot.effectiveChromeVisible
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
 
         Rectangle {
@@ -844,7 +845,7 @@ Item {
                 IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "split"; label: player.abSplitEnabled ? "关闭 A/B 对比 (B)" : "开启 A/B 对比 (B)"; active: player.abSplitEnabled; onClicked: { player.setAbSplitEnabled(!player.abSplitEnabled); playerRoot.contextMenuOpen = false } }
                 IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "refresh"; label: player.abLoopActive ? "取消 A-B 片段循环 (Shift+L)" : (player.abLoopA >= 0 ? "设定循环终点 B (Shift+L)" : "设定 A-B 循环起点 (Shift+L)"); active: player.abLoopA >= 0; onClicked: { player.cycleAbLoop(); playerRoot.contextMenuOpen = false } }
                 IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "sparkles"; label: "画质与 HDR 面板 (H)"; onClicked: playerRoot.toggleDrawer("hdr") }
-                IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "subtitles"; label: "加载外挂字幕..."; onClicked: { playerRoot.contextMenuOpen = false; subDialog.open() } }
+                IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "subtitles"; label: "加载外挂字幕…"; onClicked: { playerRoot.contextMenuOpen = false; subDialog.open() } }
                 IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "rotate"; label: "画面顺时针旋转 90°"; onClicked: { player.setVideoRotate(player.videoRotate + 90); playerRoot.contextMenuOpen = false } }
                 IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "camera"; label: "截取当前画面 (S)"; onClicked: { player.takeScreenshot(""); playerRoot.contextMenuOpen = false } }
                 IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "info"; label: "MediaInfo 规格 (I)"; onClicked: playerRoot.toggleDrawer("info") }
@@ -933,6 +934,7 @@ Item {
             id: nextEpCard
             z: 29
             visible: opacity > 0.01
+            enabled: playerRoot.nextEpCountdownActive
             opacity: playerRoot.nextEpCountdownActive ? 1.0 : 0.0
             anchors.right: parent.right
             anchors.bottom: parent.bottom
@@ -1049,6 +1051,7 @@ Item {
             coordinateRoot: videoStage
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
+            enabled: drawerOpen
             transform: Translate {
                 x: hdrDrawer.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !hdrDrawer.swappingAway; NumberAnimation { duration: hdrDrawer.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1070,6 +1073,7 @@ Item {
             activeTab: playerRoot.activeDrawer === "audio" ? "audio" : "subtitle"
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
+            enabled: drawerOpen
             transform: Translate {
                 x: trackDrawer.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !trackDrawer.swappingAway; NumberAnimation { duration: trackDrawer.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1092,6 +1096,7 @@ Item {
             coordinateRoot: videoStage
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
+            enabled: drawerOpen
             transform: Translate {
                 x: mediaInfoSheet.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !mediaInfoSheet.swappingAway; NumberAnimation { duration: mediaInfoSheet.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1112,6 +1117,7 @@ Item {
             coordinateRoot: videoStage
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
+            enabled: drawerOpen
             transform: Translate {
                 x: channelsCard.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !channelsCard.swappingAway; NumberAnimation { duration: channelsCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1135,6 +1141,7 @@ Item {
             coordinateRoot: videoStage
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
+            enabled: drawerOpen
             transform: Translate {
                 x: queueCard.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !queueCard.swappingAway; NumberAnimation { duration: queueCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1156,6 +1163,7 @@ Item {
         activeDrawer: playerRoot.activeDrawer
         opacity: playerRoot.effectiveChromeVisible ? 1.0 : 0.0
         visible: opacity > 0.01
+        enabled: playerRoot.effectiveChromeVisible
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
         onBarHoveredChanged: {
             playerRoot.chromeHovered = barHovered

@@ -39,6 +39,7 @@ class HubClient : public QObject {
     Q_PROPERTY(QString remoteBrowseSubpath READ remoteBrowseSubpath NOTIFY remoteBrowseChanged)
     Q_PROPERTY(int remoteBrowseSourceId READ remoteBrowseSourceId NOTIFY remoteBrowseChanged)
     Q_PROPERTY(QString remoteBrowseError READ remoteBrowseError NOTIFY remoteBrowseChanged)
+    Q_PROPERTY(bool remoteBrowseLoading READ remoteBrowseLoading NOTIFY remoteBrowseChanged)
     Q_PROPERTY(QVariantList iptvChannels READ iptvChannels NOTIFY iptvChanged)
     Q_PROPERTY(QStringList iptvGroups READ iptvGroups NOTIFY iptvChanged)
     Q_PROPERTY(int iptvTotal READ iptvTotal NOTIFY iptvChanged)
@@ -76,6 +77,7 @@ public:
     QString remoteBrowseSubpath() const { return m_remoteBrowseSubpath; }
     int remoteBrowseSourceId() const { return m_remoteBrowseSourceId; }
     QString remoteBrowseError() const { return m_remoteBrowseError; }
+    bool remoteBrowseLoading() const { return m_remoteBrowseLoading; }
     QVariantList iptvChannels() const { return m_iptvChannels; }
     QStringList iptvGroups() const { return m_iptvGroups; }
     int iptvTotal() const { return m_iptvTotal; }
@@ -199,6 +201,7 @@ private:
     QStringList m_remoteBrowseStack;
     int m_remoteBrowseSourceId = 0;
     QString m_remoteBrowseError;
+    bool m_remoteBrowseLoading = false;
     QVariantList m_iptvChannels;
     QStringList m_iptvGroups{QStringLiteral("全部")};
     int m_iptvTotal = 0;

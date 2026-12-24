@@ -109,7 +109,7 @@ Item {
                             iptvView.searchQuery = text
                             chanSearchDebounce.restart()
                         }
-                        Text { visible: chanSearchIn.text.length === 0; text: "搜索直播频道名..."; color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                        Text { visible: chanSearchIn.text.length === 0; text: "搜索直播频道名…"; color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                     }
                 }
             }

@@ -341,6 +341,8 @@ Window {
             if (ticketModal.open) { ticketModal.open = false; return }
             if (openUrlModal.open) { openUrlModal.open = false; return }
             if (ctxMenu.open) { ctxMenu.dismiss(); return }
+            if (libLoader.item && libLoader.item.detailOpen) { libLoader.item.closeDetail(); return }
+            if (favLoader.item && favLoader.item.detailOpen) { favLoader.item.closeDetail(); return }
             if (win.currentRoute === "player") {
                 if (playerView.activeDrawer !== "" || playerView.contextMenuOpen || playerView.showStatsOverlay) {
                     playerView.closeAllOverlays()
@@ -535,6 +537,7 @@ Window {
                 }
 
                 Loader {
+                    id: favLoader
                     anchors.fill: parent
                     active: win.currentRoute === "favorites"
                     sourceComponent: FavoritesView {
@@ -667,8 +670,13 @@ Window {
     DropGuide { active: globalDropArea.containsDrag }
 
     Rectangle {
+        id: toastPill
         z: 92
-        visible: win.toastText.length > 0
+        readonly property bool showing: win.toastText.length > 0
+        property string cachedText: ""
+        opacity: showing ? 1.0 : 0.0
+        visible: opacity > 0.01
+        enabled: showing
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 28
         anchors.horizontalCenter: parent.horizontalCenter
@@ -678,13 +686,33 @@ Window {
         color: win.toastError ? "#ee991b1b" : "#eb181a20"
         border.width: 1
         border.color: win.toastError ? "#f87171" : "#3dffffff"
+        transform: Translate {
+            y: toastPill.showing ? 0 : 8
+            Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: toastPill.showing ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
+        }
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: toastPill.showing ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
+
+        Connections {
+            target: win
+            function onToastTextChanged() {
+                if (win.toastText.length > 0) toastPill.cachedText = win.toastText
+            }
+        }
+
+        HoverHandler {
+            onHoveredChanged: {
+                if (!toastPill.showing) return
+                if (hovered) toastTimer.stop()
+                else toastTimer.restart()
+            }
+        }
 
         Text {
             id: toastLbl
             anchors.centerIn: parent
             width: Math.min(implicitWidth, parent.width - 24)
             elide: Text.ElideRight
-            text: win.toastText
+            text: toastPill.showing ? win.toastText : toastPill.cachedText
             color: "#ffffff"
             font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
         }

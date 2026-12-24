@@ -22,6 +22,12 @@ Item {
     implicitHeight: buttonHeight
     implicitWidth: label.length > 0 ? Math.max(buttonHeight, row.implicitWidth + (compact ? 18 : 22)) : buttonHeight
     opacity: enabled ? 1.0 : 0.42
+    activeFocusOnTab: enabled
+    Accessible.role: Accessible.Button
+    Accessible.name: label.length > 0 ? label : (tooltip.length > 0 ? tooltip : iconName)
+    Keys.onReturnPressed: if (btn.enabled) btn.clicked()
+    Keys.onEnterPressed: if (btn.enabled) btn.clicked()
+    Keys.onSpacePressed: if (btn.enabled) btn.clicked()
     Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
 
     readonly property color fgColor: {
@@ -78,8 +84,9 @@ Item {
                 if (ma.containsMouse) return Theme.bgControl
                 return btn.outlined ? Theme.bgRaised : "transparent"
             }
-            border.width: (btn.active && !btn.accentFilled) || btn.outlined ? 1 : 0
+            border.width: btn.activeFocus ? 1.5 : (((btn.active && !btn.accentFilled) || btn.outlined) ? 1 : 0)
             border.color: {
+                if (btn.activeFocus) return btn.onDarkSurface ? "#93c5fd" : Theme.accent
                 if (btn.active && !btn.accentFilled) return btn.onDarkSurface ? "#7c60a5fa" : Theme.accent
                 return btn.onDarkSurface ? "#28ffffff" : Theme.borderSubtle
             }
@@ -132,6 +139,7 @@ Item {
         visible: opacity > 0.01 && btn.tooltip.length > 0
         opacity: btn.showTip ? 1.0 : 0.0
         scale: btn.showTip ? 1.0 : 0.96
+        transformOrigin: btn.tooltipBelow ? Item.Top : Item.Bottom
         z: 120
         y: btn.tooltipBelow ? (btn.height + 8) : (-height - 8)
         x: {
@@ -151,11 +159,11 @@ Item {
 
         Behavior on opacity {
             enabled: !Theme.reducedMotion && !btn.instantTip
-            NumberAnimation { duration: 110; easing.type: Easing.OutQuint }
+            NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint }
         }
         Behavior on scale {
             enabled: !Theme.reducedMotion && !btn.instantTip
-            NumberAnimation { duration: 110; easing.type: Easing.OutQuint }
+            NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint }
         }
 
         Row {

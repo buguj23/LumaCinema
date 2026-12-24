@@ -5,14 +5,27 @@ import "../components"
 Item {
     id: modal
     anchors.fill: parent
-    visible: itemData !== null
+    readonly property bool isOpen: itemData !== null
+    opacity: isOpen ? 1.0 : 0.0
+    visible: opacity > 0.01
+    enabled: isOpen
+    Accessible.role: Accessible.Dialog
+    Accessible.name: displayItem ? (displayItem.title || "影片详情") : "影片详情"
+    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: modal.isOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
 
     property var itemData: null
+    property var displayItem: null
     property bool localFav: false
     property bool localWatched: false
     onItemDataChanged: {
-        localFav = !!(itemData && itemData.isFavorite)
-        localWatched = !!(itemData && itemData.isWatched)
+        if (itemData !== null) {
+            displayItem = itemData
+            localFav = !!itemData.isFavorite
+            localWatched = !!itemData.isWatched
+        }
+    }
+    onVisibleChanged: {
+        if (!visible && itemData === null) displayItem = null
     }
 
     signal closed()
@@ -20,41 +33,40 @@ Item {
     signal playEpisodeQueue(var episodes, int startIdx)
     signal confirmDeleteItem(var item)
 
-    readonly property var episodeList: (itemData && itemData.episodes && itemData.episodes.length > 1) ? itemData.episodes : []
+    readonly property var activeItem: itemData !== null ? itemData : displayItem
+    readonly property var episodeList: (activeItem && activeItem.episodes && activeItem.episodes.length > 1) ? activeItem.episodes : []
     readonly property string artUrl: {
-        if (!itemData) return ""
-        if (itemData.posterPath && itemData.posterPath.length > 0) return "file://" + itemData.posterPath
-        if (itemData.backdropPath && itemData.backdropPath.length > 0) return "file://" + itemData.backdropPath
+        if (!activeItem) return ""
+        if (activeItem.posterPath && activeItem.posterPath.length > 0) return "file://" + activeItem.posterPath
+        if (activeItem.backdropPath && activeItem.backdropPath.length > 0) return "file://" + activeItem.backdropPath
         return ""
     }
-    readonly property string endsAtText: (itemData && (itemData.durationSec || 0) > 60)
-                                         ? Theme.formatEndsAt(itemData.durationSec, itemData.resumeSec || 0) : ""
+    readonly property string endsAtText: (activeItem && (activeItem.durationSec || 0) > 60)
+                                         ? Theme.formatEndsAt(activeItem.durationSec, activeItem.resumeSec || 0) : ""
 
     Rectangle {
         anchors.fill: parent
         color: Theme.darkMode ? "#b806080b" : "#7814161c"
-        MouseArea { anchors.fill: parent; onClicked: modal.closed() }
+        MouseArea { anchors.fill: parent; enabled: modal.isOpen; onClicked: modal.closed() }
     }
 
     Rectangle {
         id: sheetCard
         anchors.centerIn: parent
         width: Math.min(680, parent.width - 56)
-        height: Math.min(parent.height - 64, outerCol.implicitHeight + 44)
+        height: Math.min(parent.height - 64, outerCol.implicitHeight + 48)
         radius: 18
         color: Theme.bgRaised
         border.width: 1
         border.color: Theme.borderStrong
-        scale: modal.visible ? 1.0 : 0.96
-        opacity: modal.visible ? 1.0 : 0.0
-        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
-        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+        scale: modal.isOpen ? 1.0 : 0.96
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: modal.isOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
 
         MouseArea { anchors.fill: parent }
 
         Flickable {
             anchors.fill: parent
-            anchors.margins: 22
+            anchors.margins: 24
             contentWidth: width
             contentHeight: outerCol.implicitHeight
             clip: true
@@ -90,12 +102,12 @@ Item {
                         Row {
                             width: parent.width
                             Text {
-                                text: modal.itemData ? (modal.itemData.title || "Untitled") : ""
+                                text: modal.activeItem ? (modal.activeItem.title || "Untitled") : ""
                                 color: Theme.ink1
                                 font.family: Theme.fontSans; font.pixelSize: 20; font.weight: Font.Bold
                                 width: parent.width - 36; elide: Text.ElideRight
                             }
-                            IconButton { iconName: "close"; compact: true; onClicked: modal.closed() }
+                            IconButton { iconName: "close"; compact: true; tooltip: "关闭 (Esc)"; onClicked: modal.closed() }
                         }
 
                         // Metadata strip: Year · Container · Size · Duration · Ends At HH:MM
@@ -103,15 +115,15 @@ Item {
                             width: parent.width; wrapMode: Text.Wrap
                             color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11
                             text: {
-                                if (!modal.itemData) return ""
+                                if (!modal.activeItem) return ""
                                 var p = []
-                                if (modal.itemData.year) p.push(String(modal.itemData.year))
+                                if (modal.activeItem.year) p.push(String(modal.activeItem.year))
                                 if (modal.episodeList.length > 1) p.push("共 " + modal.episodeList.length + " 集")
-                                else if (modal.itemData.seasonEpisode) p.push(modal.itemData.seasonEpisode)
-                                if (modal.itemData.container) p.push(modal.itemData.container.toUpperCase())
-                                var sz = Theme.formatSize(modal.itemData.sizeBytes)
+                                else if (modal.activeItem.seasonEpisode) p.push(modal.activeItem.seasonEpisode)
+                                if (modal.activeItem.container) p.push(modal.activeItem.container.toUpperCase())
+                                var sz = Theme.formatSize(modal.activeItem.sizeBytes)
                                 if (sz.length > 0) p.push(sz)
-                                if ((modal.itemData.durationSec || 0) > 60) p.push(Theme.formatTime(modal.itemData.durationSec))
+                                if ((modal.activeItem.durationSec || 0) > 60) p.push(Theme.formatTime(modal.activeItem.durationSec))
                                 if (modal.endsAtText.length > 0) p.push("预计 " + modal.endsAtText + " 看完")
                                 return p.join(" · ")
                             }
@@ -120,17 +132,17 @@ Item {
                         Flow {
                             width: parent.width; spacing: 6
                             Rectangle {
-                                visible: !!(modal.itemData && (modal.itemData.rating || 0) > 0.05)
+                                visible: !!(modal.activeItem && (modal.activeItem.rating || 0) > 0.05)
                                 height: 22; width: rateTxt.implicitWidth + 14; radius: 6
                                 color: "#22f59e0b"; border.width: 1; border.color: "#66f59e0b"
                                 Text {
                                     id: rateTxt; anchors.centerIn: parent
-                                    text: "★ " + Number((modal.itemData && modal.itemData.rating) || 0).toFixed(1)
+                                    text: "★ " + Number((modal.activeItem && modal.activeItem.rating) || 0).toFixed(1)
                                     color: Theme.badgeHdr; font.pixelSize: 11; font.family: Theme.fontMono; font.weight: Font.Bold
                                 }
                             }
                             Repeater {
-                                model: modal.itemData ? (modal.itemData.badges || []) : []
+                                model: modal.activeItem ? (modal.activeItem.badges || []) : []
                                 Rectangle {
                                     required property string modelData
                                     height: 22; width: bt.implicitWidth + 14; radius: 6
@@ -141,9 +153,9 @@ Item {
                         }
 
                         Text {
-                            visible: !!(modal.itemData && modal.itemData.overview && modal.itemData.overview.length > 0)
+                            visible: !!(modal.activeItem && modal.activeItem.overview && modal.activeItem.overview.length > 0)
                             width: parent.width
-                            text: (modal.itemData && modal.itemData.overview) ? modal.itemData.overview : ""
+                            text: (modal.activeItem && modal.activeItem.overview) ? modal.activeItem.overview : ""
                             color: Theme.ink2
                             font.family: Theme.fontSans; font.pixelSize: 12; lineHeight: 1.5
                             wrapMode: Text.Wrap; maximumLineCount: 4; elide: Text.ElideRight
@@ -151,7 +163,7 @@ Item {
 
                         Text {
                             width: parent.width
-                            text: modal.itemData ? (modal.itemData.path || "未关联本地文件") : ""
+                            text: modal.activeItem ? (modal.activeItem.path || "未关联本地文件") : ""
                             color: Theme.ink3; font.pixelSize: 11; font.family: Theme.fontMono
                             wrapMode: Text.WrapAnywhere
                         }

@@ -130,7 +130,6 @@ QtObject {
     readonly property int durPress:  reducedMotion ? 0 : 95
     readonly property int durFast:   reducedMotion ? 0 : 120
     readonly property int durBase:   reducedMotion ? 0 : 190
-    readonly property int durDrawer: reducedMotion ? 0 : 210
     readonly property int durSlow:   reducedMotion ? 0 : 280
 
     // Dynamically resolved modern sans-serif & monospace fonts (ZERO NSimSun fallback!)

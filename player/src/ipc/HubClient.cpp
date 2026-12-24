@@ -616,12 +616,15 @@ void HubClient::browseRemoteSource(int id, const QString &subpath) {
     }
     m_remoteBrowseSourceId = id;
     m_remoteBrowseSubpath = subpath;
+    m_remoteBrowseEntries.clear();
     m_remoteBrowseError.clear();
+    m_remoteBrowseLoading = true;
     emit remoteBrowseChanged();
 
     callRpcAsync(QStringLiteral("sources.browse"), {{QStringLiteral("id"), id}, {QStringLiteral("subpath"), subpath}}, 20000,
                  [this, seq](bool ok, const QVariantMap &res) {
                      if (seq != m_remoteBrowseSeq) return;
+                     m_remoteBrowseLoading = false;
                      refreshSources();
                      if (ok && res.value(QStringLiteral("ok")).toBool()) {
                          m_remoteBrowseTitle = res.value(QStringLiteral("sourceName")).toString();
@@ -646,13 +649,16 @@ void HubClient::browseRemoteParent() {
     }
     const uint64_t seq = ++m_remoteBrowseSeq;
     m_remoteBrowseSubpath = parentSub;
+    m_remoteBrowseEntries.clear();
     m_remoteBrowseError.clear();
+    m_remoteBrowseLoading = true;
     emit remoteBrowseChanged();
 
     callRpcAsync(QStringLiteral("sources.browse"),
                  {{QStringLiteral("id"), m_remoteBrowseSourceId}, {QStringLiteral("subpath"), parentSub}}, 20000,
                  [this, seq](bool ok, const QVariantMap &res) {
                      if (seq != m_remoteBrowseSeq) return;
+                     m_remoteBrowseLoading = false;
                      if (ok && res.value(QStringLiteral("ok")).toBool()) {
                          m_remoteBrowseTitle = res.value(QStringLiteral("sourceName")).toString();
                          m_remoteBrowseEntries = res.value(QStringLiteral("entries")).toList();
@@ -673,6 +679,7 @@ void HubClient::closeRemoteBrowser() {
     m_remoteBrowseStack.clear();
     m_remoteBrowseEntries.clear();
     m_remoteBrowseError.clear();
+    m_remoteBrowseLoading = false;
     emit remoteBrowseChanged();
 }
 

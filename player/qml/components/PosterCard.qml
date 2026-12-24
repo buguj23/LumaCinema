@@ -8,6 +8,12 @@ Item {
     id: card
     width: 164
     height: artHeight + 48
+    activeFocusOnTab: true
+    Accessible.role: Accessible.Button
+    Accessible.name: (itemData && itemData.title) ? String(itemData.title) : "媒体项目"
+    Keys.onReturnPressed: card.clicked(card.itemData)
+    Keys.onEnterPressed: card.clicked(card.itemData)
+    Keys.onSpacePressed: card.playClicked(card.itemData)
 
     property var itemData: ({})
     property bool landscapeMode: false
@@ -96,17 +102,20 @@ Item {
             width: parent.width
             height: card.artHeight
 
-            // Subtle neutral elevation shadow (gives white anime frames crisp edges on light canvas)
+            // Subtle neutral elevation shadow (GPU Translate — zero layout reflow!)
             Rectangle {
                 z: 0
                 x: 4
-                y: card.hovered ? 7 : 3
+                y: 3
                 width: parent.width - 8
                 height: parent.height - 2
                 radius: 12
                 color: Theme.darkMode ? (card.hovered ? "#54000000" : "#2c000000")
                                       : (card.hovered ? "#240f172a" : "#140f172a")
-                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
+                transform: Translate {
+                    y: (card.hovered && !Theme.reducedMotion) ? 4 : 0
+                    Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
+                }
             }
 
             MouseArea {
@@ -131,13 +140,15 @@ Item {
                 z: 1
                 width: parent.width
                 height: parent.height
-                y: (card.hovered && !Theme.reducedMotion) ? -2 : 0
                 radius: 12
-                border.width: card.hovered ? 1.5 : 1
-                border.color: card.hovered ? Theme.accent : (Theme.darkMode ? "#20ffffff" : "#1c0f172a")
+                border.width: (card.hovered || card.activeFocus) ? 1.5 : 1
+                border.color: (card.hovered || card.activeFocus) ? Theme.accent : (Theme.darkMode ? "#20ffffff" : "#1c0f172a")
                 scale: (cardMa.pressed && !Theme.reducedMotion) ? 0.98 : 1.0
+                transform: Translate {
+                    y: (card.hovered && !Theme.reducedMotion) ? -2 : 0
+                    Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
+                }
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
-                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
                 Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
 
                 gradient: Gradient {
@@ -236,10 +247,12 @@ Item {
                     maximumLineCount: 2; wrapMode: Text.Wrap; elide: Text.ElideRight
                 }
 
-                // Top-left refined spec badges (max 2 high-signal badges)
+                // Top-left refined spec badges (clamped away from top-right favorite heart!)
                 Row {
-                    anchors.top: parent.top; anchors.left: parent.left; anchors.margins: 8
+                    anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
+                    anchors.topMargin: 8; anchors.leftMargin: 8; anchors.rightMargin: 40
                     spacing: 4
+                    clip: true
                     Repeater {
                         model: {
                             var sorted = card.prioritizedBadges(card.itemData.badges)
@@ -295,24 +308,23 @@ Item {
                 }
             }
 
-            // Tasteful Favorite Heart (subtle 22px pill when resting, 28px interactive button on hover)
+            // Tasteful Favorite Heart (fixed 28x28 GPU-scaled pill: 0.785 resting -> 1.0 hover, zero layout thrash!)
             Rectangle {
                 z: 10
                 anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 8
-                width: card.hovered ? 28 : 22
-                height: width
-                radius: width / 2
+                width: 28
+                height: 28
+                radius: 14
                 visible: card.hovered || !!card.itemData.isFavorite
                 color: !!card.itemData.isFavorite ? (card.hovered ? "#e8e11d48" : "#c4be123c") : "#c4101218"
                 border.width: 1; border.color: "#38ffffff"
-                scale: (heartMa.pressed && !Theme.reducedMotion) ? 0.90 : 1.0
-                Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
-                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                scale: (heartMa.pressed && !Theme.reducedMotion) ? 0.90 : (card.hovered ? 1.0 : 0.785)
+                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
 
                 VectorIcon {
                     anchors.centerIn: parent
                     name: "heart"
-                    size: card.hovered ? 13 : 11
+                    size: 13
                     filled: !!card.itemData.isFavorite
                     color: "#ffffff"
                 }
@@ -359,6 +371,8 @@ Item {
                 elide: Text.ElideRight
             }
             Row {
+                width: parent.width
+                clip: true
                 spacing: 6
                 Text {
                     visible: (card.itemData.rating || 0) > 0.05

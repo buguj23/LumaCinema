@@ -15,6 +15,8 @@ Item {
     }
     property int heroIndex: 0
     property var selectedDetail: null
+    readonly property bool detailOpen: selectedDetail !== null
+    function closeDetail() { selectedDetail = null }
     property bool scanBarOpen: false
     property bool sortMenuOpen: false
 
@@ -109,14 +111,6 @@ Item {
 
     onFolderFilterChanged: reloadFiltered()
     onActiveFilterChanged: reloadFiltered()
-
-    readonly property string timeGreeting: {
-        var h = new Date().getHours()
-        if (h < 6) return "夜深了"
-        if (h < 12) return "早上好"
-        if (h < 18) return "下午好"
-        return "晚上好"
-    }
 
     readonly property var displayItems: {
         var _dep1 = hub.libraryItems
@@ -231,7 +225,7 @@ Item {
                 Column {
                     anchors.left: parent.left; anchors.leftMargin: 24; anchors.verticalCenter: parent.verticalCenter
                     spacing: 4
-                    Text { text: libView.timeGreeting + "，欢迎回到 LumaCinema"; color: Theme.ink1; font.pixelSize: 20; font.weight: Font.Bold }
+                    Text { text: "我的影院"; color: Theme.ink1; font.pixelSize: 20; font.weight: Font.Bold }
                     Text { text: "已索引 " + hub.libraryItems.length + " 部媒体 · " + hub.sources.length + " 个媒体服务器 · " + hub.tickets.length + " 张观影票根"; color: Theme.ink3; font.pixelSize: 12 }
                 }
                 Row {
@@ -796,7 +790,7 @@ Item {
                         // Clean On-Demand Scan Folder Button (replaces permanent debug path box!)
                         IconButton {
                             iconName: hub.scanning ? "refresh" : "folder-open"
-                            label: hub.scanning ? "扫描中..." : "扫描目录"
+                            label: hub.scanning ? "扫描中…" : "扫描目录"
                             compact: true; buttonHeight: 28
                             accentFilled: libView.scanBarOpen || hub.libraryItems.length === 0
                             outlined: !(libView.scanBarOpen || hub.libraryItems.length === 0)
@@ -849,7 +843,7 @@ Item {
                             }
                         }
                         IconButton {
-                            iconName: "folder-open"; label: "选择..."; compact: true; buttonHeight: 30; outlined: true
+                            iconName: "folder-open"; label: "选择…"; compact: true; buttonHeight: 30; outlined: true
                             anchors.verticalCenter: parent.verticalCenter
                             onClicked: scanFolderDialog.open()
                         }

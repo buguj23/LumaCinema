@@ -159,9 +159,17 @@ Item {
                         model: drop.recentQueries
                         Rectangle {
                             required property string modelData
-                            height: 24; width: rqTxt.implicitWidth + 16; radius: 12
+                            height: 24
+                            width: Math.min(parent.width, rqTxt.implicitWidth + 16)
+                            radius: 12
                             color: rqMa.containsMouse ? Theme.bgControlHover : Theme.bgSunken
-                            Text { id: rqTxt; anchors.centerIn: parent; text: modelData; color: Theme.ink2; font.pixelSize: 11 }
+                            Text {
+                                id: rqTxt
+                                anchors.centerIn: parent
+                                width: Math.min(implicitWidth, parent.width - 16)
+                                elide: Text.ElideRight
+                                text: modelData; color: Theme.ink2; font.pixelSize: 11
+                            }
                             MouseArea { id: rqMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: drop.queryPicked(modelData) }
                         }
                     }
@@ -187,11 +195,13 @@ Item {
                                 Text {
                                     text: modelData.title + (modelData.seasonEpisode ? (" · " + modelData.seasonEpisode) : "")
                                     color: Theme.ink1; font.pixelSize: 13; font.weight: Font.Medium
-                                    elide: Text.ElideRight; width: parent.width - 110; anchors.verticalCenter: parent.verticalCenter
+                                    elide: Text.ElideRight; width: Math.max(80, parent.width - 128); anchors.verticalCenter: parent.verticalCenter
                                 }
                                 Text {
                                     text: (modelData.year ? String(modelData.year) : "") + (modelData.badges && modelData.badges.length > 0 ? (" " + modelData.badges[0]) : "")
-                                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; width: 84; anchors.verticalCenter: parent.verticalCenter
+                                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10
+                                    horizontalAlignment: Text.AlignRight; elide: Text.ElideRight
+                                    width: 96; anchors.verticalCenter: parent.verticalCenter
                                 }
                             }
                             MouseArea {
@@ -253,7 +263,7 @@ Item {
                             Row {
                                 anchors.left: parent.left; anchors.leftMargin: 8; anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 10
                                 VectorIcon { name: modelData.icon; size: 13; color: Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
-                                Text { text: modelData.label; color: Theme.ink1; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: modelData.label; color: Theme.ink1; font.pixelSize: 12; width: Math.max(60, parent.width - 28); elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
                             }
                             MouseArea {
                                 id: cmdMa

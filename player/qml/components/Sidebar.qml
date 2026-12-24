@@ -3,8 +3,8 @@ import QtQuick.Layouts
 
 Item {
     id: sidebar
-    width: collapsed ? 66 : 226
-    Behavior on width { NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutCubic } }
+    width: collapsed ? 64 : 224
+    Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutCubic } }
 
     property bool collapsed: false
     property string currentRoute: "library"
@@ -22,7 +22,7 @@ Item {
 
     ColumnLayout {
         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: bottomPinned.top
-        anchors.leftMargin: 12; anchors.rightMargin: 10; anchors.topMargin: 14; anchors.bottomMargin: 8
+        anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.topMargin: 16; anchors.bottomMargin: 8
         spacing: 12
 
         // Brand Header — P0 FIX (#3): clicking brand icon while collapsed EXPANDS sidebar cleanly!
@@ -99,7 +99,13 @@ Item {
                     readonly property bool isActive: sidebar.currentRoute === modelData.id && sidebar.activeFolderFilter === ""
                     width: parent.width; height: 36; radius: Theme.radiusNav
                     color: navItem.isActive ? Theme.bgRaised : (navMa.containsMouse ? Theme.bgControl : "transparent")
-                    border.width: navItem.isActive ? 1 : 0; border.color: Theme.borderSubtle
+                    border.width: navItem.activeFocus ? 1.5 : (navItem.isActive ? 1 : 0)
+                    border.color: navItem.activeFocus ? Theme.accent : Theme.borderSubtle
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Button
+                    Accessible.name: modelData.label
+                    Keys.onReturnPressed: { sidebar.folderSelected(""); sidebar.routeSelected(modelData.id) }
+                    Keys.onSpacePressed: { sidebar.folderSelected(""); sidebar.routeSelected(modelData.id) }
                     scale: (navMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
                     Behavior on color { ColorAnimation { duration: Theme.durFast } }
                     Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
@@ -222,7 +228,9 @@ Item {
                             color: rsMa.containsMouse ? Theme.bgControl : "transparent"
 
                             Row {
-                                anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 8
+                                anchors.left: parent.left; anchors.leftMargin: 12
+                                anchors.right: parent.right; anchors.rightMargin: 26
+                                anchors.verticalCenter: parent.verticalCenter; spacing: 8
                                 Rectangle {
                                     width: 16; height: 16; radius: 4
                                     color: modelData.protocol === "jellyfin" ? "#307c3aed"
@@ -231,7 +239,7 @@ Item {
                                     anchors.verticalCenter: parent.verticalCenter
                                     Text { anchors.centerIn: parent; text: (modelData.protocol || "W").slice(0, 1).toUpperCase(); color: Theme.ink1; font.pixelSize: 9; font.weight: Font.Bold }
                                 }
-                                Text { text: modelData.name; color: Theme.ink2; font.pixelSize: 13; width: 136; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: modelData.name; color: Theme.ink2; font.pixelSize: 13; width: Math.max(40, parent.width - 24); elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
                             }
                             Rectangle {
                                 anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter
@@ -282,9 +290,11 @@ Item {
                             }
 
                             Row {
-                                anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 8; z: 1
+                                anchors.left: parent.left; anchors.leftMargin: 12
+                                anchors.right: parent.right; anchors.rightMargin: 34
+                                anchors.verticalCenter: parent.verticalCenter; spacing: 8; z: 1
                                 VectorIcon { name: "folder"; size: 14; color: fbRow.sel ? Theme.ink1 : Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
-                                Text { text: modelData.name; color: fbRow.sel ? Theme.ink1 : Theme.ink2; font.pixelSize: 13; width: 112; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: modelData.name; color: fbRow.sel ? Theme.ink1 : Theme.ink2; font.pixelSize: 13; width: Math.max(40, parent.width - 22); elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
                             }
 
                             Text {
@@ -325,7 +335,7 @@ Item {
     Column {
         id: bottomPinned
         anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-        anchors.leftMargin: 12; anchors.rightMargin: 10; anchors.bottomMargin: 12
+        anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.bottomMargin: 12
         spacing: 8
 
         Rectangle {
@@ -333,7 +343,16 @@ Item {
             readonly property bool isSettings: sidebar.currentRoute === "settings"
             width: parent.width; height: 36; radius: Theme.radiusNav
             color: settingsBtn.isSettings ? Theme.bgRaised : (setMa.containsMouse ? Theme.bgControl : "transparent")
-            border.width: settingsBtn.isSettings ? 1 : 0; border.color: Theme.borderSubtle
+            border.width: settingsBtn.activeFocus ? 1.5 : (settingsBtn.isSettings ? 1 : 0)
+            border.color: settingsBtn.activeFocus ? Theme.accent : Theme.borderSubtle
+            activeFocusOnTab: true
+            Accessible.role: Accessible.Button
+            Accessible.name: "设置"
+            Keys.onReturnPressed: sidebar.routeSelected("settings")
+            Keys.onSpacePressed: sidebar.routeSelected("settings")
+            scale: (setMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
+            Behavior on color { ColorAnimation { duration: Theme.durFast } }
+            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
             Row {
                 anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 10

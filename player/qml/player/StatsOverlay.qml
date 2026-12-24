@@ -105,7 +105,7 @@ Rectangle {
                             var aK = player.liveStats.audioBitrateKbps || player.mediaInfo.audioBitrateKbps || 0
                             if (aK >= 1000.0) return (aK / 1000.0).toFixed(2) + " Mbps (音频)"
                             if (aK > 0.1) return Math.round(aK) + " kbps (音频)"
-                            return "采样中..."
+                            return "采样中…"
                         }
                         var liveK = player.liveStats.videoBitrateKbps !== undefined ? player.liveStats.videoBitrateKbps : (player.mediaInfo.videoBitrateKbps || 0)
                         var estFlag = (player.liveStats.bitrateEstimated !== undefined) ? !!player.liveStats.bitrateEstimated : !!player.mediaInfo.bitrateEstimated
@@ -115,7 +115,7 @@ Rectangle {
                         var avg = player.liveStats.avgVideoBitrateKbps || player.mediaInfo.avgVideoBitrateKbps || player.videoBitrateKbps || 0
                         if (avg >= 1000.0) return "平均 ~" + (avg / 1000.0).toFixed(2) + " Mbps"
                         if (avg > 0.1) return "平均 ~" + Math.round(avg) + " kbps"
-                        return "采样中..."
+                        return "采样中…"
                     }
                     color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.DemiBold
                 }

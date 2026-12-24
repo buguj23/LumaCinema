@@ -363,7 +363,7 @@ Item {
                             font.pixelSize: parent.isCurrent ? 14 : 12
                             font.weight: parent.isCurrent ? Font.DemiBold : Font.Normal
                             wrapMode: Text.Wrap
-                            Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: 180 } }
+                            Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durBase } }
                         }
 
                         MouseArea {

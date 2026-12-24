@@ -7,6 +7,8 @@ Item {
     signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
     signal confirmDeleteMedia(string path, string title)
     property var selectedDetail: null
+    readonly property bool detailOpen: selectedDetail !== null
+    function closeDetail() { selectedDetail = null }
 
     Column {
         anchors.fill: parent

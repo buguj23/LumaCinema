@@ -4,7 +4,12 @@ Item {
     id: modal
     anchors.fill: parent
     z: 88
-    visible: open
+    opacity: open ? 1.0 : 0.0
+    visible: opacity > 0.01
+    enabled: open
+    Accessible.role: Accessible.Dialog
+    Accessible.name: "生成观影纪念票根"
+    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: modal.open ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
 
     property bool open: false
     property string mediaPath: ""
@@ -37,20 +42,18 @@ Item {
     Rectangle {
         anchors.fill: parent
         color: "#aa050608"
-        MouseArea { anchors.fill: parent; onClicked: if (!hub.generatingTicket) modal.open = false }
+        MouseArea { anchors.fill: parent; enabled: modal.open; onClicked: if (!hub.generatingTicket) modal.open = false }
     }
 
     Rectangle {
         anchors.centerIn: parent
         width: Math.min(440, parent.width - 48)
-        height: col.implicitHeight + 44
+        height: col.implicitHeight + 48
         radius: 16
         color: Theme.bgRaised
         border.width: 1; border.color: Theme.borderStrong
         scale: modal.open ? 1.0 : 0.96
-        opacity: modal.open ? 1.0 : 0.0
-        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
-        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: modal.open ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
 
         // Absorb clicks on modal card so clicking beside stars or text inputs NEVER closes and wipes user notes!
         MouseArea { anchors.fill: parent }
@@ -58,7 +61,7 @@ Item {
         Column {
             id: col
             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-            anchors.margins: 22
+            anchors.margins: 24
             spacing: 14
 
             Row {

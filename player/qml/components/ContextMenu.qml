@@ -5,27 +5,62 @@ Item {
     id: menuRoot
     anchors.fill: parent
     z: 94
-    visible: open
+    opacity: open ? 1.0 : 0.0
+    visible: opacity > 0.01
+    enabled: open
+    focus: open
+    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: menuRoot.open ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
 
     property bool open: false
     property real menuX: 0
     property real menuY: 0
     property var actions: [] // [{ icon, label, danger, separator, callback }]
+    property int selectedIndex: -1
+
+    function moveSelection(delta) {
+        var n = actions.length
+        if (n <= 0) { selectedIndex = -1; return }
+        var start = selectedIndex < 0 ? (delta > 0 ? -1 : n) : selectedIndex
+        for (var step = 1; step <= n; ++step) {
+            var idx = (start + delta * step + n * 4) % n
+            if (actions[idx] && !actions[idx].separator) {
+                selectedIndex = idx
+                return
+            }
+        }
+    }
+
+    function activateSelected() {
+        if (selectedIndex < 0 || selectedIndex >= actions.length) return
+        var item = actions[selectedIndex]
+        if (!item || item.separator) return
+        var fn = item.callback
+        dismiss()
+        if (fn) fn()
+    }
 
     function popup(gx, gy, actionList) {
         actions = actionList || []
+        selectedIndex = -1
         var estH = Math.max(48, actions.length * 32 + 16)
         menuX = Math.max(8, Math.min(gx, width - 216))
         menuY = Math.max(8, Math.min(gy, height - estH - 8))
         open = true
+        menuRoot.forceActiveFocus()
     }
 
     function dismiss() {
         open = false
     }
 
+    Keys.onUpPressed: moveSelection(-1)
+    Keys.onDownPressed: moveSelection(1)
+    Keys.onReturnPressed: activateSelected()
+    Keys.onEnterPressed: activateSelected()
+
     MouseArea {
         anchors.fill: parent
+        enabled: menuRoot.open
         acceptedButtons: Qt.LeftButton | Qt.RightButton
         onPressed: menuRoot.dismiss()
     }
@@ -39,6 +74,9 @@ Item {
         color: Theme.bgRaised
         border.width: 1
         border.color: Theme.borderStrong
+        transformOrigin: Item.TopLeft
+        scale: menuRoot.open ? 1.0 : 0.96
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: menuRoot.open ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
 
         MouseArea { anchors.fill: parent }
 
@@ -51,7 +89,9 @@ Item {
             Repeater {
                 model: menuRoot.actions
                 Item {
+                    required property int index
                     required property var modelData
+                    readonly property bool highlighted: actMa.containsMouse || menuRoot.selectedIndex === index
                     width: menuCol.width
                     height: modelData.separator ? 9 : 30
 
@@ -68,7 +108,7 @@ Item {
                         visible: !modelData.separator
                         anchors.fill: parent
                         radius: 7
-                        color: actMa.containsMouse ? (modelData.danger ? "#26ef4444" : Theme.bgControl) : "transparent"
+                        color: parent.highlighted ? (modelData.danger ? "#26ef4444" : Theme.bgControl) : "transparent"
 
                         Row {
                             anchors.left: parent.left; anchors.leftMargin: 10
@@ -98,6 +138,7 @@ Item {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
+                            onEntered: menuRoot.selectedIndex = index
                             onClicked: {
                                 var fn = modelData.callback
                                 menuRoot.dismiss()

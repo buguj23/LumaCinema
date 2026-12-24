@@ -146,6 +146,8 @@ Item {
                 Text {
                     text: player.mediaTitle + (player.queueCount > 1 ? ("  (" + (player.queueIndex + 1) + "/" + player.queueCount + ")") : "")
                     color: "#f3f5f8"; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
+                    width: Math.max(80, parent.parent.width - 320)
+                    elide: Text.ElideRight
                     anchors.verticalCenter: parent.verticalCenter
                 }
             }
@@ -222,10 +224,14 @@ Item {
                 Rectangle {
                     anchors.verticalCenter: parent.verticalCenter
                     width: parent.width
-                    height: (scrubMa.containsMouse || bar.scrubbing) ? 5 : 3.5
+                    height: 4
                     radius: 2
                     color: "#32ffffff"
-                    Behavior on height { NumberAnimation { duration: 100 } }
+                    transform: Scale {
+                        origin.y: 2
+                        yScale: (scrubMa.containsMouse || bar.scrubbing) ? 1.35 : 0.88
+                        Behavior on yScale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
+                    }
 
                     Rectangle {
                         height: parent.height
@@ -368,8 +374,16 @@ Item {
 
                         // Signature PURE WHITE circular Play/Pause button with tactile press scale
                         Rectangle {
+                            id: playPauseBtn
                             width: 30; height: 30; radius: 15
                             color: ppMa.containsMouse ? "#ffffff" : "#eef0f4"
+                            border.width: playPauseBtn.activeFocus ? 2 : 0
+                            border.color: "#60a5fa"
+                            activeFocusOnTab: true
+                            Accessible.role: Accessible.Button
+                            Accessible.name: player.paused ? "播放" : "暂停"
+                            Keys.onReturnPressed: player.togglePause()
+                            Keys.onSpacePressed: player.togglePause()
                             scale: (ppMa.pressed && !Theme.reducedMotion) ? 0.92 : 1.0
                             Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                             anchors.verticalCenter: parent.verticalCenter
@@ -525,12 +539,20 @@ Item {
                 spacing: 8
 
                 Rectangle {
+                    id: enhPillBtn
                     visible: !player.isAudioOnly
                     width: 38; height: 38; radius: 19
                     color: (player.hasActiveEnhancement || player.hdrAnalysisMode > 0 || bar.activeDrawer === "hdr")
                            ? "#3c3b82f6" : (enhMa.containsMouse ? "#28ffffff" : Theme.theaterPill)
-                    border.width: 1
-                    border.color: (player.hasActiveEnhancement || player.hdrAnalysisMode > 0 || bar.activeDrawer === "hdr") ? "#60a5fa" : Theme.theaterPillBorder
+                    border.width: enhPillBtn.activeFocus ? 1.5 : 1
+                    border.color: (enhPillBtn.activeFocus || player.hasActiveEnhancement || player.hdrAnalysisMode > 0 || bar.activeDrawer === "hdr") ? "#60a5fa" : Theme.theaterPillBorder
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "画质增强与 HDR"
+                    Keys.onReturnPressed: bar.toggleHdrDrawer()
+                    Keys.onSpacePressed: bar.toggleHdrDrawer()
+                    scale: (enhMa.pressed && !Theme.reducedMotion) ? 0.94 : 1.0
+                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                     VectorIcon { anchors.centerIn: parent; name: "sparkles"; size: 15; color: "#ffffff" }
                     Rectangle {
                         visible: enhMa.containsMouse; z: 99
@@ -596,10 +618,18 @@ Item {
                 }
 
                 Rectangle {
+                    id: fsPillBtn
                     width: 38; height: 38; radius: 19
                     color: fsMa.containsMouse ? "#28ffffff" : Theme.theaterPill
-                    border.width: 1
-                    border.color: Theme.theaterPillBorder
+                    border.width: fsPillBtn.activeFocus ? 1.5 : 1
+                    border.color: fsPillBtn.activeFocus ? "#60a5fa" : Theme.theaterPillBorder
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Button
+                    Accessible.name: bar.fullscreenMode ? "退出全屏" : "全屏播放"
+                    Keys.onReturnPressed: bar.toggleFullscreen()
+                    Keys.onSpacePressed: bar.toggleFullscreen()
+                    scale: (fsMa.pressed && !Theme.reducedMotion) ? 0.94 : 1.0
+                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                     VectorIcon { anchors.centerIn: parent; name: "fullscreen"; size: 15; color: "#ffffff" }
                     Rectangle {
                         visible: fsMa.containsMouse; z: 99
