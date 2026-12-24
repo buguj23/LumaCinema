@@ -6,6 +6,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QSet>
 #include <QStandardPaths>
 #include <QThreadPool>
 #include <QTimer>
@@ -14,7 +15,9 @@
 namespace luma {
 
 HubClient::HubClient(QObject *parent)
-    : QObject(parent), m_emitter(std::make_shared<SafeEmitter<HubClient>>(this)) {
+    : QObject(parent),
+      m_libraryModel(new MediaLibraryModel(this)),
+      m_emitter(std::make_shared<SafeEmitter<HubClient>>(this)) {
     m_socketPath = UrlSanitizer::privateRuntimeDir() + QStringLiteral("/lumacinema-hub.sock");
 
     m_defaultVideosDir = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
@@ -157,14 +160,14 @@ void HubClient::pollThumbStatus() {
     });
 }
 
-void HubClient::patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll) {
+void HubClient::patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll, bool completed) {
     bool mutated = false;
     for (int i = 0; i < m_libraryItems.size(); ++i) {
         QVariantMap item = m_libraryItems[i].toMap();
         if (clearAll || item.value(QStringLiteral("path")).toString() == path) {
             const double dur = clearAll ? item.value(QStringLiteral("durationSec")).toDouble() : durationSec;
-            const bool finished = (!clearAll && dur > 10.0 && (resumeSec >= dur * 0.95 || (dur - resumeSec) <= 2.0));
-            const double storedPos = (clearAll || (dur > 10.0 && (resumeSec >= dur * 0.98 || (dur - resumeSec) <= 2.0)))
+            const bool finished = (!clearAll && (completed || (dur > 10.0 && (resumeSec >= dur * 0.95 || (dur - resumeSec) <= 2.0))));
+            const double storedPos = (clearAll || finished || (dur > 10.0 && (resumeSec >= dur * 0.98 || (dur - resumeSec) <= 2.0)))
                                          ? 0.0
                                          : std::max(0.0, resumeSec);
             item[QStringLiteral("resumeSec")] = storedPos;
@@ -181,6 +184,7 @@ void HubClient::patchLibraryProgressInPlace(const QString &path, double resumeSe
         }
     }
     if (mutated) {
+        m_libraryModel->patchProgress(path, resumeSec, durationSec, clearAll, completed);
         emit libraryChanged();
     }
 }
@@ -228,6 +232,7 @@ void HubClient::refreshCurrentLibrary() {
     callRpcAsync(QStringLiteral("library.list"), params, 8000, [this, seq](bool ok, const QVariantMap &res) {
         if (ok && seq == m_libSeq) {
             m_libraryItems = res.value(QStringLiteral("items")).toList();
+            m_libraryModel->setRawItems(m_libraryItems);
             emit libraryChanged();
         }
     });
@@ -329,7 +334,7 @@ void HubClient::refreshFolders() {
     });
 }
 
-void HubClient::saveProgress(const QString &path, const QString &title, double position, double duration, int sourceId) {
+void HubClient::saveProgress(const QString &path, const QString &title, double position, double duration, int sourceId, bool completed) {
     const QString cleanPath = UrlSanitizer::redact(path);
     if (cleanPath.isEmpty() || duration <= 1.0) return;
     QVariantMap params;
@@ -338,9 +343,10 @@ void HubClient::saveProgress(const QString &path, const QString &title, double p
     params[QStringLiteral("position")] = position;
     params[QStringLiteral("duration")] = duration;
     params[QStringLiteral("sourceId")] = sourceId;
-    callRpcAsync(QStringLiteral("history.save"), params, 5000, [this, cleanPath, position, duration](bool ok, const QVariantMap &) {
+    params[QStringLiteral("completed")] = completed;
+    callRpcAsync(QStringLiteral("history.save"), params, 5000, [this, cleanPath, position, duration, completed](bool ok, const QVariantMap &) {
         if (ok) {
-            patchLibraryProgressInPlace(cleanPath, position, duration, false);
+            patchLibraryProgressInPlace(cleanPath, position, duration, false, completed);
             refreshHistory();
         }
     });
@@ -396,10 +402,55 @@ void HubClient::toggleFavorite(const QString &path, int sourceId) {
                                  break;
                              }
                          }
-                         if (mutated) emit libraryChanged();
+                         if (mutated) {
+                             m_libraryModel->patchFavorite({path}, fav, m_lastLibFilter == QStringLiteral("favorites"));
+                             emit libraryChanged();
+                         }
                          refreshFavorites();
                      } else {
                          emit toastMessage(QStringLiteral("收藏操作失败：luma-hub 未连接"), true);
+                     }
+                 });
+}
+
+void HubClient::setFavoriteBatch(const QStringList &paths, bool favorite, int sourceId) {
+    if (paths.isEmpty()) return;
+    QVariantList pathList;
+    pathList.reserve(paths.size());
+    for (const QString &p : paths) pathList.append(p);
+    callRpcAsync(QStringLiteral("favorites.set_batch"),
+                 {{QStringLiteral("paths"), pathList},
+                  {QStringLiteral("favorite"), favorite},
+                  {QStringLiteral("sourceId"), sourceId}},
+                 5000,
+                 [this, paths, favorite](bool ok, const QVariantMap &res) {
+                     if (ok) {
+                         const int count = res.value(QStringLiteral("updated")).toInt();
+                         const int n = count > 0 ? count : static_cast<int>(paths.size());
+                         emit toastMessage(favorite ? QStringLiteral("已收藏全部 %1 集").arg(n)
+                                                    : QStringLiteral("已取消全部 %1 集收藏").arg(n),
+                                           false);
+                         QSet<QString> pathSet(paths.begin(), paths.end());
+                         bool mutated = false;
+                         for (int i = m_libraryItems.size() - 1; i >= 0; --i) {
+                             QVariantMap item = m_libraryItems[i].toMap();
+                             if (pathSet.contains(item.value(QStringLiteral("path")).toString())) {
+                                 if (!favorite && m_lastLibFilter == QStringLiteral("favorites")) {
+                                     m_libraryItems.removeAt(i);
+                                 } else {
+                                     item[QStringLiteral("isFavorite")] = favorite;
+                                     m_libraryItems[i] = item;
+                                 }
+                                 mutated = true;
+                             }
+                         }
+                         if (mutated) {
+                             m_libraryModel->patchFavorite(pathSet, favorite, m_lastLibFilter == QStringLiteral("favorites"));
+                             emit libraryChanged();
+                         }
+                         refreshFavorites();
+                     } else {
+                         emit toastMessage(QStringLiteral("批量收藏操作失败：luma-hub 未连接"), true);
                      }
                  });
 }
@@ -425,7 +476,49 @@ void HubClient::toggleWatched(const QString &path) {
                                  break;
                              }
                          }
-                         if (mutated) emit libraryChanged();
+                         if (mutated) {
+                             m_libraryModel->patchWatched({path}, watched, m_lastLibFilter == QStringLiteral("unwatched"));
+                             emit libraryChanged();
+                         }
+                     }
+                 });
+}
+
+void HubClient::setWatchedBatch(const QStringList &paths, bool watched) {
+    if (paths.isEmpty()) return;
+    QVariantList pathList;
+    pathList.reserve(paths.size());
+    for (const QString &p : paths) pathList.append(p);
+    callRpcAsync(QStringLiteral("library.set_watched_batch"),
+                 {{QStringLiteral("paths"), pathList}, {QStringLiteral("watched"), watched}},
+                 5000,
+                 [this, paths, watched](bool ok, const QVariantMap &res) {
+                     if (ok) {
+                         const int count = res.value(QStringLiteral("updated")).toInt();
+                         const int n = count > 0 ? count : static_cast<int>(paths.size());
+                         emit toastMessage(watched ? QStringLiteral("已将全部 %1 集标为已看").arg(n)
+                                                   : QStringLiteral("已将全部 %1 集标为未看").arg(n),
+                                           false);
+                         QSet<QString> pathSet(paths.begin(), paths.end());
+                         bool mutated = false;
+                         for (int i = m_libraryItems.size() - 1; i >= 0; --i) {
+                             QVariantMap item = m_libraryItems[i].toMap();
+                             if (pathSet.contains(item.value(QStringLiteral("path")).toString())) {
+                                 if (watched && m_lastLibFilter == QStringLiteral("unwatched")) {
+                                     m_libraryItems.removeAt(i);
+                                 } else {
+                                     item[QStringLiteral("isWatched")] = watched;
+                                     m_libraryItems[i] = item;
+                                 }
+                                 mutated = true;
+                             }
+                         }
+                         if (mutated) {
+                             m_libraryModel->patchWatched(pathSet, watched, m_lastLibFilter == QStringLiteral("unwatched"));
+                             emit libraryChanged();
+                         }
+                     } else {
+                         emit toastMessage(QStringLiteral("批量已看操作失败：luma-hub 未连接"), true);
                      }
                  });
 }
@@ -440,6 +533,9 @@ void HubClient::refreshFavorites() {
 }
 
 void HubClient::generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs, int sourceId) {
+    if (m_generatingTicket) return;
+    m_generatingTicket = true;
+    emit ticketGenerationChanged();
     QVariantMap params;
     params[QStringLiteral("path")] = UrlSanitizer::redact(path);
     params[QStringLiteral("title")] = title;
@@ -448,12 +544,16 @@ void HubClient::generateTicket(const QString &path, const QString &title, int ra
     params[QStringLiteral("specs")] = specs;
     params[QStringLiteral("sourceId")] = sourceId;
     callRpcAsync(QStringLiteral("tickets.create"), params, 25000, [this](bool ok, const QVariantMap &res) {
-        if (ok && res.value(QStringLiteral("ok")).toBool()) {
+        m_generatingTicket = false;
+        emit ticketGenerationChanged();
+        const bool created = ok && res.value(QStringLiteral("ok")).toBool();
+        if (created) {
             refreshTickets();
             emit toastMessage(QStringLiteral("已生成纪念票根并提取全片色彩条形码"), false);
         } else {
             emit toastMessage(QStringLiteral("生成票根失败：luma-hub 未连接或抽帧超时"), true);
         }
+        emit ticketCreated(created);
     });
 }
 

@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=LumaCinema
+GenericName=HDR Cinema Player & Media Library
+GenericName[zh_CN]=HDR 影院级播放器与媒体库
+Comment=Linux-first Wayland/Vulkan HDR cinema player and local media library
+Comment[zh_CN]=面向 Linux Wayland/Vulkan 的 HDR 影院播放器与私人媒体库
+Exec=luma-cinema %U
+Icon=io.lumacinema.LumaCinema
+Terminal=false
+Categories=AudioVideo;Video;Player;Qt;
+Keywords=video;movie;cinema;hdr;dolby;mpv;vulkan;media;player;iptv;jellyfin;webdav;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/mp2t;video/ogg;video/x-flv;video/3gpp;video/x-ogm+ogg;video/vnd.rn-realvideo;audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/mp4;audio/x-wav;audio/aac;audio/x-ape;audio/x-wavpack;audio/x-m4a;application/x-cd-image;audio/x-mpegurl;application/vnd.apple.mpegurl;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/rtsp;
+StartupNotify=true
+StartupWMClass=LumaCinema
+SingleMainWindow=true
+Actions=NewWindow;DirectHdr;
+
+[Desktop Action NewWindow]
+Name=Open New Window
+Name[zh_CN]=新建独立窗口
+Exec=luma-cinema --new-instance
+
+[Desktop Action DirectHdr]
+Name=Launch in Direct Vulkan HDR Mode
+Name[zh_CN]=以直通 Vulkan HDR 模式打开
+Exec=luma-cinema --direct-hdr %U

@@ -465,7 +465,7 @@ async fn handle_mcp_jsonrpc(
                     },
                     {
                         "name": "player_control",
-                        "description": "Control LumaCinema playback, MyPlayerGO HDR tone looks, A/B split, scope, or UI routes",
+                        "description": "Control LumaCinema playback, HDR tone looks, A/B split, scope, or UI routes",
                         "inputSchema": {
                             "type": "object",
                             "required": ["action"],
@@ -482,7 +482,7 @@ async fn handle_mcp_jsonrpc(
                                 },
                                 "path": { "type": "string", "description": "Media file path or stream URL for action=open" },
                                 "title": { "type": "string", "description": "Optional display title for action=open" },
-                                "mode": { "type": "string", "description": "Mode identifier (e.g. standard/layered/bright/dynamic, dark/light/system, aspect mode, shader preset)" },
+                                "mode": { "type": "string", "description": "Mode identifier (e.g. standard/detail/bright/dynamic, dark/light/system, aspect mode, shader preset)" },
                                 "position": { "type": "number", "description": "Seek position in seconds or A/B split ratio [0.05..0.95]" },
                                 "value": { "type": "number", "description": "Numeric parameter (volume 0..150, speed 0.25..4.0, strength 0..1, scope mode 0..3)" },
                                 "enabled": { "type": "boolean", "description": "Boolean toggle for A/B compare, overlays, or drawers" },
@@ -670,6 +670,9 @@ mod tests {
         }
 
         srv.await.unwrap();
+        drop(db);
         let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.to_string_lossy()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.to_string_lossy()));
     }
 }

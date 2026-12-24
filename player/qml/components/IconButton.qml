@@ -12,6 +12,7 @@ Item {
     property bool active: false
     property bool compact: false
     property bool accentFilled: false
+    property bool outlined: false
     property bool onDarkSurface: false
     property bool fullWidth: false
     property int buttonHeight: compact ? 30 : 34
@@ -20,6 +21,8 @@ Item {
 
     implicitHeight: buttonHeight
     implicitWidth: label.length > 0 ? Math.max(buttonHeight, row.implicitWidth + (compact ? 18 : 22)) : buttonHeight
+    opacity: enabled ? 1.0 : 0.42
+    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
 
     readonly property color fgColor: {
         if (btn.accentFilled) return Theme.accentFg
@@ -31,82 +34,104 @@ Item {
     }
 
     property bool showTip: false
+    property bool instantTip: false
 
     Timer {
         id: tipDelay
-        interval: 340
+        interval: 360
         repeat: false
         onTriggered: {
             if (ma.containsMouse && btn.tooltip.length > 0) {
+                btn.instantTip = false
                 btn.showTip = true
+                Theme.markTooltipWarm()
             }
         }
     }
 
-    Rectangle {
+    // Tactile press-scaled surface (Emil Kowalski / Apple pointer-down response)
+    Item {
+        id: surfaceWrap
         anchors.fill: parent
-        radius: Theme.radiusControl
-        color: {
-            if (btn.accentFilled) return ma.containsMouse ? Qt.lighter(Theme.accent, 1.08) : Theme.accent
-            if (btn.onDarkSurface) {
-                if (btn.active) return "#3c3b82f6"
-                if (ma.pressed) return "#28ffffff"
-                if (ma.containsMouse) return "#1cffffff"
-                return "transparent"
+        scale: (ma.pressed && btn.enabled && !Theme.reducedMotion) ? 0.96 : 1.0
+        Behavior on scale {
+            enabled: !Theme.reducedMotion
+            NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic }
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            radius: Theme.radiusControl
+            color: {
+                if (btn.accentFilled) {
+                    if (ma.pressed) return Qt.darker(Theme.accent, 1.06)
+                    return ma.containsMouse ? Qt.lighter(Theme.accent, 1.08) : Theme.accent
+                }
+                if (btn.onDarkSurface) {
+                    if (btn.active) return "#3e3b82f6"
+                    if (ma.pressed) return "#2effffff"
+                    if (ma.containsMouse) return "#1effffff"
+                    return btn.outlined ? "#14ffffff" : "transparent"
+                }
+                if (btn.active) return Theme.accentSoft
+                if (ma.pressed) return Theme.bgControlHover
+                if (ma.containsMouse) return Theme.bgControl
+                return btn.outlined ? Theme.bgRaised : "transparent"
             }
-            if (btn.active) return Theme.accentSoft
-            if (ma.pressed) return Theme.bgControlHover
-            if (ma.containsMouse) return Theme.bgControl
-            return "transparent"
-        }
-        border.width: btn.active && !btn.accentFilled ? 1 : 0
-        border.color: btn.onDarkSurface ? "#7860a5fa" : Theme.accent
+            border.width: (btn.active && !btn.accentFilled) || btn.outlined ? 1 : 0
+            border.color: {
+                if (btn.active && !btn.accentFilled) return btn.onDarkSurface ? "#7c60a5fa" : Theme.accent
+                return btn.onDarkSurface ? "#28ffffff" : Theme.borderSubtle
+            }
 
-        Behavior on color { ColorAnimation { duration: Theme.durFast } }
+            Behavior on color { ColorAnimation { duration: Theme.durFast } }
+        }
+
+        Row {
+            id: row
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.horizontalCenter: btn.fullWidth ? undefined : parent.horizontalCenter
+            anchors.left: btn.fullWidth ? parent.left : undefined
+            anchors.right: btn.fullWidth ? parent.right : undefined
+            anchors.leftMargin: btn.fullWidth ? 10 : 0
+            anchors.rightMargin: btn.fullWidth ? 10 : 0
+            spacing: 6
+
+            VectorIcon {
+                visible: btn.iconName.length > 0
+                name: btn.iconName
+                color: btn.fgColor
+                size: btn.compact ? 14 : 16
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+                visible: btn.iconName.length === 0 && btn.glyph.length > 0
+                text: btn.glyph
+                color: btn.fgColor
+                font.pixelSize: btn.compact ? 13 : 15
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+                visible: btn.label.length > 0
+                text: btn.label
+                color: btn.fgColor
+                font.pixelSize: btn.compact ? Theme.textXs : Theme.textSm
+                font.weight: btn.active || btn.accentFilled ? Font.DemiBold : Font.Medium
+                elide: Text.ElideRight
+                width: btn.fullWidth ? (parent.width - (btn.iconName.length > 0 ? 22 : 0)) : implicitWidth
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
     }
 
-    Row {
-        id: row
-        anchors.verticalCenter: parent.verticalCenter
-        anchors.horizontalCenter: btn.fullWidth ? undefined : parent.horizontalCenter
-        anchors.left: btn.fullWidth ? parent.left : undefined
-        anchors.right: btn.fullWidth ? parent.right : undefined
-        anchors.leftMargin: btn.fullWidth ? 10 : 0
-        anchors.rightMargin: btn.fullWidth ? 10 : 0
-        spacing: 6
-
-        VectorIcon {
-            visible: btn.iconName.length > 0
-            name: btn.iconName
-            color: btn.fgColor
-            size: btn.compact ? 15 : 16
-            anchors.verticalCenter: parent.verticalCenter
-        }
-
-        Text {
-            visible: btn.iconName.length === 0 && btn.glyph.length > 0
-            text: btn.glyph
-            color: btn.fgColor
-            font.pixelSize: btn.compact ? 13 : 15
-            anchors.verticalCenter: parent.verticalCenter
-        }
-
-        Text {
-            visible: btn.label.length > 0
-            text: btn.label
-            color: btn.fgColor
-            font.pixelSize: btn.compact ? Theme.textXs : Theme.textSm
-            font.weight: btn.active || btn.accentFilled ? Font.DemiBold : Font.Medium
-            elide: Text.ElideRight
-            width: btn.fullWidth ? (parent.width - (btn.iconName.length > 0 ? 22 : 0)) : implicitWidth
-            anchors.verticalCenter: parent.verticalCenter
-        }
-    }
-
-    // Delayed, window-edge-clamped Tooltip with optional shortcut keycap pill
+    // Warm-group, window-edge-clamped Tooltip with shortcut keycap (0ms on adjacent hover!)
     Rectangle {
         id: tipBox
-        visible: btn.showTip && btn.tooltip.length > 0
+        visible: opacity > 0.01 && btn.tooltip.length > 0
+        opacity: btn.showTip ? 1.0 : 0.0
+        scale: btn.showTip ? 1.0 : 0.96
         z: 120
         y: btn.tooltipBelow ? (btn.height + 8) : (-height - 8)
         x: {
@@ -120,9 +145,18 @@ Item {
         width: tipRow.implicitWidth + 16
         height: 26
         radius: 7
-        color: "#f414161c"
+        color: "#f4111319"
         border.width: 1
-        border.color: "#3dffffff"
+        border.color: "#38ffffff"
+
+        Behavior on opacity {
+            enabled: !Theme.reducedMotion && !btn.instantTip
+            NumberAnimation { duration: 110; easing.type: Easing.OutQuint }
+        }
+        Behavior on scale {
+            enabled: !Theme.reducedMotion && !btn.instantTip
+            NumberAnimation { duration: 110; easing.type: Easing.OutQuint }
+        }
 
         Row {
             id: tipRow
@@ -142,9 +176,9 @@ Item {
                 height: 17
                 width: scTxt.implicitWidth + 10
                 radius: 4
-                color: "#2affffff"
+                color: "#26ffffff"
                 border.width: 1
-                border.color: "#38ffffff"
+                border.color: "#36ffffff"
                 anchors.verticalCenter: parent.verticalCenter
 
                 Text {
@@ -163,13 +197,23 @@ Item {
     MouseArea {
         id: ma
         anchors.fill: parent
+        enabled: btn.enabled
         hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
+        cursorShape: btn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
         onEntered: {
-            if (btn.tooltip.length > 0) tipDelay.restart()
+            if (btn.tooltip.length > 0) {
+                if (Theme.isTooltipWarm()) {
+                    btn.instantTip = true
+                    btn.showTip = true
+                    Theme.markTooltipWarm()
+                } else {
+                    tipDelay.restart()
+                }
+            }
         }
         onExited: {
             tipDelay.stop()
+            if (btn.showTip) Theme.markTooltipWarm()
             btn.showTip = false
         }
         onClicked: {

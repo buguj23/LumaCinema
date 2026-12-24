@@ -80,15 +80,19 @@ Item {
 
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-            anchors.margins: 1; height: 1; radius: 1
+            anchors.leftMargin: root.radius
+            anchors.rightMargin: root.radius
+            anchors.topMargin: 1
+            height: 1; radius: 1
             color: "#3dffffff"
             opacity: 0.5
         }
     }
 
-    // Swallow clicks & wheel inside the island so clicks on empty drawer space NEVER pass through to stageMouseArea!
+    // Swallow clicks & wheel inside the island ONLY while visible (never block behind while fading out!)
     MouseArea {
         anchors.fill: parent
+        enabled: root.visible && root.opacity > 0.12
         acceptedButtons: Qt.LeftButton | Qt.RightButton
         onClicked: function(m) { m.accepted = true }
         onWheel: function(w) { w.accepted = true }

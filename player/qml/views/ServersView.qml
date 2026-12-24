@@ -13,6 +13,18 @@ Item {
 
     property string selectedProto: "webdav" // webdav | jellyfin | emby | http
 
+    function buildBreadcrumbs(p) {
+        var raw = String(p || "/")
+        var parts = raw.split("/").filter(function(s) { return s.length > 0 })
+        var out = [{ label: "/", fullPath: "/" }]
+        var acc = ""
+        for (var i = 0; i < parts.length; ++i) {
+            acc += "/" + parts[i]
+            out.push({ label: parts[i], fullPath: acc })
+        }
+        return out
+    }
+
     Flickable {
         anchors.fill: parent
         contentWidth: width
@@ -36,30 +48,29 @@ Item {
                     anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                     anchors.margins: 16; spacing: 12
 
-                    Text { text: "添加媒体服务器与 WebDAV / OpenList（认证头仅内存传递，绝不写入明文播放链接）"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold; width: parent.width; wrapMode: Text.Wrap }
+                    Item {
+                        width: parent.width; height: 26
+                        Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "添加媒体服务器"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
+                        Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "凭据仅内存鉴权 · 零明文落盘"; color: Theme.ink3; font.pixelSize: 11 }
+                    }
 
-                    Flow {
-                        width: parent.width; spacing: 6
-                        Repeater {
-                            model: [
-                                { id: "webdav",   label: "WebDAV / OpenList" },
-                                { id: "jellyfin", label: "Jellyfin" },
-                                { id: "emby",     label: "Emby" },
-                                { id: "http",     label: "HTTP 直链" }
-                            ]
-                            IconButton {
-                                required property var modelData
-                                label: modelData.label; compact: true
-                                active: serversView.selectedProto === modelData.id
-                                onClicked: serversView.selectedProto = modelData.id
-                            }
-                        }
+                    SegmentedControl {
+                        width: Math.min(440, parent.width); onDarkSurface: false
+                        currentValue: serversView.selectedProto
+                        options: [
+                            { value: "webdav",   label: "WebDAV / OpenList" },
+                            { value: "jellyfin", label: "Jellyfin" },
+                            { value: "emby",     label: "Emby" },
+                            { value: "http",     label: "HTTP 直链" }
+                        ]
+                        onSelected: function(v) { serversView.selectedProto = v }
                     }
 
                     Row {
                         width: parent.width; spacing: 8
                         Rectangle {
-                            width: Math.min(180, parent.width * 0.28); height: 34; radius: 8; color: Theme.fieldBg; border.width: 1; border.color: Theme.borderSubtle
+                            width: Math.min(180, parent.width * 0.28); height: 34; radius: 8; color: Theme.fieldBg
+                            border.width: 1; border.color: nameInput.activeFocus ? Theme.accent : Theme.borderSubtle
                             TextInput {
                                 id: nameInput
                                 anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 12; clip: true
@@ -67,7 +78,8 @@ Item {
                             }
                         }
                         Rectangle {
-                            width: parent.width - Math.min(180, parent.width * 0.28) - 8; height: 34; radius: 8; color: Theme.fieldBg; border.width: 1; border.color: Theme.borderSubtle
+                            width: parent.width - Math.min(180, parent.width * 0.28) - 8; height: 34; radius: 8; color: Theme.fieldBg
+                            border.width: 1; border.color: urlInput.activeFocus ? Theme.accent : Theme.borderSubtle
                             TextInput {
                                 id: urlInput
                                 anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11; clip: true
@@ -85,7 +97,8 @@ Item {
                         width: parent.width; spacing: 8
                         Rectangle {
                             visible: serversView.selectedProto === "webdav" || serversView.selectedProto === "jellyfin" || serversView.selectedProto === "emby"
-                            width: Math.min(180, parent.width * 0.28); height: 34; radius: 8; color: Theme.fieldBg; border.width: 1; border.color: Theme.borderSubtle
+                            width: Math.min(180, parent.width * 0.28); height: 34; radius: 8; color: Theme.fieldBg
+                            border.width: 1; border.color: userInput.activeFocus ? Theme.accent : Theme.borderSubtle
                             TextInput {
                                 id: userInput
                                 anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 12; clip: true
@@ -94,7 +107,8 @@ Item {
                         }
                         Rectangle {
                             visible: serversView.selectedProto !== "http"
-                            width: Math.max(120, parent.width - Math.min(180, parent.width * 0.28) - 122); height: 34; radius: 8; color: Theme.fieldBg; border.width: 1; border.color: Theme.borderSubtle
+                            width: Math.max(120, parent.width - Math.min(180, parent.width * 0.28) - 122); height: 34; radius: 8; color: Theme.fieldBg
+                            border.width: 1; border.color: secretInput.activeFocus ? Theme.accent : Theme.borderSubtle
                             TextInput {
                                 id: secretInput
                                 anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11; clip: true
@@ -283,19 +297,55 @@ Item {
                         Row {
                             anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                             width: Math.max(120, parent.width - locBtns.implicitWidth - 12)
-                            spacing: 8
-                            IconButton { iconName: "back"; compact: true; tooltip: "上一级目录"; onClicked: if (hub.browseParent.length > 0) hub.browseFolder(hub.browseParent) }
-                            Text {
-                                text: hub.browsePath
-                                color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 12
-                                width: Math.max(80, parent.width - 42); elide: Text.ElideMiddle
+                            spacing: 6
+                            IconButton { iconName: "back"; compact: true; outlined: true; tooltip: "上一级目录"; onClicked: if (hub.browseParent.length > 0) hub.browseFolder(hub.browseParent) }
+
+                            // Interactive Clickable Path Breadcrumbs
+                            Flickable {
+                                width: Math.max(80, parent.width - 42); height: 28
+                                contentWidth: crumbRow.implicitWidth; contentHeight: height
+                                clip: true; boundsBehavior: Flickable.StopAtBounds
                                 anchors.verticalCenter: parent.verticalCenter
+                                Row {
+                                    id: crumbRow
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 2
+                                    Repeater {
+                                        model: serversView.buildBreadcrumbs(hub.browsePath)
+                                        Row {
+                                            required property int index
+                                            required property var modelData
+                                            readonly property bool isLast: index === serversView.buildBreadcrumbs(hub.browsePath).length - 1
+                                            spacing: 2; anchors.verticalCenter: parent.verticalCenter
+                                            Text {
+                                                visible: index > 0
+                                                text: "›"; color: Theme.ink4; font.pixelSize: 12
+                                                anchors.verticalCenter: parent.verticalCenter
+                                            }
+                                            Rectangle {
+                                                height: 24; width: cLbl.implicitWidth + 12; radius: 6
+                                                color: cMa.containsMouse ? Theme.bgControl : "transparent"
+                                                Text {
+                                                    id: cLbl; anchors.centerIn: parent
+                                                    text: modelData.label
+                                                    color: parent.parent.isLast ? Theme.ink1 : Theme.ink2
+                                                    font.family: Theme.fontMono; font.pixelSize: 11
+                                                    font.weight: parent.parent.isLast ? Font.DemiBold : Font.Normal
+                                                }
+                                                MouseArea {
+                                                    id: cMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                    onClicked: hub.browseFolder(modelData.fullPath)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         Row {
                             id: locBtns
                             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                            IconButton { iconName: "folder"; label: "收藏此目录"; compact: true; onClicked: hub.addFolderBookmark("", hub.browsePath) }
+                            IconButton { iconName: "folder"; label: "收藏此目录"; compact: true; outlined: true; onClicked: hub.addFolderBookmark("", hub.browsePath) }
                             IconButton { iconName: "refresh"; label: "扫描入库"; compact: true; accentFilled: true; onClicked: hub.scanFolder(hub.browsePath) }
                         }
                     }

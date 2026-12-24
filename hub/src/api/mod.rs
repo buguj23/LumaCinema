@@ -124,6 +124,19 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path, mcp_info:
                 .unwrap_or(false);
             json!({ "ok": true, "isWatched": watched })
         }
+        "library.set_watched_batch" => {
+            let paths: Vec<String> = params
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let watched = params.get("watched").and_then(Value::as_bool).unwrap_or(true);
+            let db_c = db.clone();
+            let updated = tokio::task::spawn_blocking(move || db_c.set_watched_batch(&paths, watched).unwrap_or(0))
+                .await
+                .unwrap_or(0);
+            json!({ "ok": true, "isWatched": watched, "updated": updated })
+        }
         "player.frame_preview" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
             let ts = params.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0);
@@ -190,8 +203,9 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path, mcp_info:
             let pos = params.get("position").and_then(Value::as_f64).unwrap_or(0.0);
             let dur = params.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
             let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
+            let completed = params.get("completed").and_then(Value::as_bool).unwrap_or(false);
             let db_c = db.clone();
-            let _ = tokio::task::spawn_blocking(move || db_c.save_progress(&path, &title, pos, dur, source_id)).await;
+            let _ = tokio::task::spawn_blocking(move || db_c.save_progress(&path, &title, pos, dur, source_id, completed)).await;
             json!({ "ok": true })
         }
         "history.remove" => {
@@ -220,6 +234,22 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path, mcp_info:
                 .await
                 .unwrap_or(false);
             json!({ "ok": true, "isFavorite": fav })
+        }
+        "favorites.set_batch" => {
+            let paths: Vec<String> = params
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let favorite = params.get("favorite").and_then(Value::as_bool).unwrap_or(true);
+            let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
+            let db_c = db.clone();
+            let updated = tokio::task::spawn_blocking(move || {
+                db_c.set_favorite_batch(&paths, favorite, source_id).unwrap_or(0)
+            })
+            .await
+            .unwrap_or(0);
+            json!({ "ok": true, "isFavorite": favorite, "updated": updated })
         }
         "folders.list" => {
             let db_c = db.clone();

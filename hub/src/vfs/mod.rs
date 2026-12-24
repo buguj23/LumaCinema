@@ -219,10 +219,10 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
             while start_index < max_items {
                 let endpoint = match &user_id {
                     Some(uid) => format!(
-                        "{base}/Users/{uid}/Items?Recursive=false&IncludeItemTypes=Folder,CollectionFolder,Movie,Series,Season,Episode{parent_q}&StartIndex={start_index}&Limit={page_size}"
+                        "{base}/Users/{uid}/Items?Recursive=false&IncludeItemTypes=Folder,CollectionFolder,BoxSet,Movie,Series,Season,Episode,MusicAlbum,Audio{parent_q}&StartIndex={start_index}&Limit={page_size}"
                     ),
                     None => format!(
-                        "{base}/Items?Recursive=false&IncludeItemTypes=Folder,CollectionFolder,Movie,Series,Season,Episode{parent_q}&StartIndex={start_index}&Limit={page_size}"
+                        "{base}/Items?Recursive=false&IncludeItemTypes=Folder,CollectionFolder,BoxSet,Movie,Series,Season,Episode,MusicAlbum,Audio{parent_q}&StartIndex={start_index}&Limit={page_size}"
                     ),
                 };
                 let resp = client
@@ -247,9 +247,13 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
                 for item in arr {
                     let id = item.get("Id").and_then(|v| v.as_str()).unwrap_or("");
                     let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("Untitled");
-                    let is_folder = item.get("IsFolder").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let item_type = item.get("Type").and_then(|v| v.as_str()).unwrap_or("");
+                    let is_folder = item.get("IsFolder").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || matches!(item_type, "BoxSet" | "MusicAlbum" | "Folder" | "CollectionFolder" | "Series" | "Season");
                     let play_url = if is_folder {
                         String::new()
+                    } else if item_type == "Audio" {
+                        format!("{base}/Audio/{id}/stream?static=true")
                     } else {
                         format!("{base}/Videos/{id}/stream?static=true")
                     };
@@ -435,10 +439,10 @@ pub fn parse_webdav_multistatus(
                 } else {
                     let same_host = abs.host_str().is_some()
                         && abs.host_str() == base_parsed.host_str();
-                    let reverse_proxy_backend = same_host
-                        || (is_private_or_loopback_host(abs)
-                            && !is_private_or_loopback_host(&base_parsed)
-                            && is_path_under_base(decoded_norm, base_norm));
+                    // Allow rewriting internal loopback/private reverse-proxy backends (both WAN->LAN and LAN/Docker/localhost->127.0.0.1:port!)
+                    // strictly when the path stays under `base_norm`. Rewriting to `origin` ensures credentials NEVER leave `base_url`'s origin.
+                    let reverse_proxy_backend = (same_host && (base_norm.is_empty() || is_path_under_base(decoded_norm, base_norm)))
+                        || (is_private_or_loopback_host(abs) && is_path_under_base(decoded_norm, base_norm));
                     if reverse_proxy_backend {
                         (origin.clone(), true)
                     } else {
@@ -569,5 +573,12 @@ mod tests {
         assert_eq!(res[0].play_url, "https://nas.example.com/dav/Movies/Dune.mkv");
         assert_eq!(res[0].http_headers.len(), 1);
         assert_eq!(res[0].source_id, 3);
+
+        // LAN / localhost reverse proxy (e.g. 192.168.1.10/dav or localhost:8081/dav proxying 127.0.0.1:8080/dav)
+        let lan_res = parse_webdav_multistatus(xml, "http://192.168.1.10:8081/dav", "", "alice", "pw", 4).unwrap();
+        assert_eq!(lan_res.len(), 1);
+        assert_eq!(lan_res[0].play_url, "http://192.168.1.10:8081/dav/Movies/Dune.mkv");
+        assert_eq!(lan_res[0].http_headers.len(), 1);
+        assert_eq!(lan_res[0].source_id, 4);
     }
 }

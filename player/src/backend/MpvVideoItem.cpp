@@ -80,7 +80,11 @@ public:
         }
 
         mpv_opengl_init_params glParams{getGlProcAddress, nullptr};
-        int advanced = 1;
+        // IMPORTANT: Keep ADVANCED_CONTROL disabled (0) per libmpv render.h contract!
+        // Enabling ADVANCED_CONTROL=1 forbids synchronous mpv_get_property()/mpv_set_property()
+        // on the main thread that schedules mpv_render_context_update(), causing a 3-thread
+        // deadlock during codec probing / video reconfig (100% reproducible on MJPEG AVI).
+        int advanced = 0;
         mpv_render_param params[] = {
             {MPV_RENDER_PARAM_API_TYPE, const_cast<char *>(MPV_RENDER_API_TYPE_OPENGL)},
             {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &glParams},
@@ -95,7 +99,7 @@ public:
             if (m_bridge->emitter) {
                 m_bridge->emitter->post([](MpvVideoItem *item) { item->notifyRenderReady(); });
             }
-            qInfo() << "[LumaCinema] mpv_render_context_create OK (GL_RGBA16F + ADVANCED_CONTROL)";
+            qInfo() << "[LumaCinema] mpv_render_context_create OK (GL_RGBA16F, deadlock-free mode)";
         } else {
             qWarning() << "[LumaCinema] mpv_render_context_create FAILED:" << rc << mpv_error_string(rc);
         }
@@ -112,8 +116,9 @@ public:
             return;
         }
 
+        const bool hadCallback = m_bridge->hasNewFrame.exchange(false, std::memory_order_acq_rel);
         const uint64_t flags = mpv_render_context_update(m_renderCtx);
-        const bool isFreshVideoFrame = (flags & MPV_RENDER_UPDATE_FRAME) != 0;
+        const bool isFreshVideoFrame = hadCallback || ((flags & MPV_RENDER_UPDATE_FRAME) != 0);
 
         mpv_opengl_fbo mpvFbo{
             .fbo = static_cast<int>(fbo->handle()),

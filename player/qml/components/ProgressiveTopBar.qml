@@ -150,6 +150,7 @@ Item {
                         { id: "all",       label: "全部影片" },
                         { id: "4k",        label: "4K / HDR / DV" },
                         { id: "series",    label: "剧集 (SxxExx)" },
+                        { id: "extras",    label: "仅看特典" },
                         { id: "favorites", label: "仅看收藏" },
                         { id: "unwatched", label: "仅看未看" }
                     ]
@@ -188,105 +189,132 @@ Item {
         }
     }
 
-    // Center: Global Search Capsule + Live Categorized Dropdown (MyPlayerGO SearchPanel!)
+    // Center: Global Search Capsule dynamically anchored between left title & right controls (ZERO 960x600 overlap!)
     Item {
-        id: searchAnchor
-        anchors.centerIn: parent
-        width: Math.min(360, Math.max(200, parent.width - 490))
+        id: searchZone
+        anchors.left: leftTitleWrap.right
+        anchors.leftMargin: 12
+        anchors.right: rightCluster.left
+        anchors.rightMargin: 12
+        anchors.verticalCenter: parent.verticalCenter
         height: 32
         z: 55
 
-        Rectangle {
-            anchors.fill: parent
-            radius: Theme.radiusPill
-            color: Theme.bgRaised
-            border.width: 1
-            border.color: searchInput.activeFocus ? Theme.accent : Theme.borderSubtle
+        Item {
+            id: searchAnchor
+            anchors.centerIn: parent
+            width: Math.min(360, Math.max(140, parent.width))
+            height: 32
 
-            Row {
+            Rectangle {
                 anchors.fill: parent
-                anchors.leftMargin: 12
-                anchors.rightMargin: 10
-                spacing: 8
+                radius: Theme.radiusPill
+                color: Theme.bgRaised
+                border.width: 1
+                border.color: searchInput.activeFocus ? Theme.accent : Theme.borderSubtle
 
-                VectorIcon { name: "search"; size: 13; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
+                Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 10
+                    spacing: 8
 
-                TextInput {
-                    id: searchInput
-                    width: parent.width - 74
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: Theme.ink1
-                    font.family: Theme.fontSans
-                    font.pixelSize: 12
-                    clip: true
-                    onActiveFocusChanged: {
-                        if (activeFocus) {
-                            bar.styleMenuOpen = false
-                            bar.searchDropOpen = true
-                        }
-                    }
-                    onTextChanged: {
-                        bar.searchText = text
-                        searchDebounce.restart()
-                    }
-                    onAccepted: {
-                        searchDebounce.stop()
-                        bar.recordSearchQuery(text)
-                        bar.searchSubmitted(text)
-                        bar.searchDropOpen = false
-                    }
-                    Keys.onEscapePressed: {
-                        bar.searchDropOpen = false
-                        searchInput.focus = false
-                    }
+                    VectorIcon { name: "search"; size: 13; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
 
-                    Text {
-                        visible: searchInput.text.length === 0
-                        text: bar.currentRoute === "iptv" ? "搜索电视直播频道或分组" : "搜索影片、频道、设置或快捷操作"
-                        color: Theme.ink3
+                    TextInput {
+                        id: searchInput
+                        width: parent.width - (shortcutChip.visible ? 74 : 26)
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: Theme.ink1
                         font.family: Theme.fontSans
                         font.pixelSize: 12
+                        clip: true
+                        onActiveFocusChanged: {
+                            if (activeFocus) {
+                                bar.styleMenuOpen = false
+                                bar.searchDropOpen = true
+                            }
+                        }
+                        onTextChanged: {
+                            bar.searchText = text
+                            searchDropdown.resetSelection()
+                            searchDebounce.restart()
+                        }
+                        onAccepted: {
+                            searchDebounce.stop()
+                            if (bar.searchDropOpen && searchDropdown.activateSelected()) {
+                                return
+                            }
+                            bar.recordSearchQuery(text)
+                            bar.searchSubmitted(text)
+                            bar.searchDropOpen = false
+                        }
+                        Keys.onDownPressed: function(ev) {
+                            ev.accepted = true
+                            if (!bar.searchDropOpen) bar.searchDropOpen = true
+                            searchDropdown.moveSelection(1)
+                        }
+                        Keys.onUpPressed: function(ev) {
+                            ev.accepted = true
+                            if (!bar.searchDropOpen) bar.searchDropOpen = true
+                            searchDropdown.moveSelection(-1)
+                        }
+                        Keys.onEscapePressed: {
+                            bar.searchDropOpen = false
+                            searchInput.focus = false
+                        }
+
+                        Text {
+                            visible: searchInput.text.length === 0
+                            text: bar.currentRoute === "iptv" ? "搜索电视直播频道或分组" : "搜索影片、频道、设置或快捷操作"
+                            color: Theme.ink3
+                            font.family: Theme.fontSans
+                            font.pixelSize: 12
+                            anchors.verticalCenter: parent.verticalCenter
+                            elide: Text.ElideRight
+                            width: parent.width
+                        }
+                    }
+
+                    Rectangle {
+                        id: shortcutChip
+                        visible: searchAnchor.width >= 210
+                        height: 20; width: 42; radius: 5
+                        color: Theme.bgSunken
+                        border.width: 1; border.color: Theme.borderSubtle
                         anchors.verticalCenter: parent.verticalCenter
-                        elide: Text.ElideRight
-                        width: parent.width
+                        Text { anchors.centerIn: parent; text: "Ctrl K"; color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10 }
                     }
                 }
-
-                Rectangle {
-                    height: 20; width: 42; radius: 5
-                    color: Theme.bgSunken
-                    border.width: 1; border.color: Theme.borderSubtle
-                    anchors.verticalCenter: parent.verticalCenter
-                    Text { anchors.centerIn: parent; text: "Ctrl K"; color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10 }
-                }
             }
-        }
 
-        SearchDropdown {
-            id: searchDropdown
-            open: bar.searchDropOpen
-            query: bar.searchText
-            recentQueries: bar.recentQueries
-            anchors.top: parent.bottom
-            anchors.topMargin: 8
-            anchors.horizontalCenter: parent.horizontalCenter
-            width: Math.max(parent.width + 64, 380)
-            height: Math.min(410, 380)
-            z: 65
-            onClosed: { bar.searchDropOpen = false; searchInput.focus = false }
-            onPlayMedia: function(item) { bar.recordSearchQuery(bar.searchText); bar.quickPlayMedia(item) }
-            onPlayChannel: function(ch) { bar.recordSearchQuery(bar.searchText); bar.quickPlayChannel(ch) }
-            onFilterPicked: function(f) { bar.filterPicked(f) }
-            onCommandTriggered: function(cmdId) { bar.commandTriggered(cmdId) }
-            onQueryPicked: function(q) {
-                searchInput.text = q
-                bar.searchSubmitted(q)
+            SearchDropdown {
+                id: searchDropdown
+                open: bar.searchDropOpen
+                query: bar.searchText
+                recentQueries: bar.recentQueries
+                anchors.top: parent.bottom
+                anchors.topMargin: 8
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: Math.min(bar.width - 32, Math.max(parent.width + 64, 380))
+                height: Math.min(410, 380)
+                z: 65
+                onClosed: { bar.searchDropOpen = false; searchInput.focus = false }
+                onPlayMedia: function(item) { bar.recordSearchQuery(bar.searchText); bar.quickPlayMedia(item) }
+                onPlayChannel: function(ch) { bar.recordSearchQuery(bar.searchText); bar.quickPlayChannel(ch) }
+                onFilterPicked: function(f) { bar.filterPicked(f) }
+                onCommandTriggered: function(cmdId) { bar.commandTriggered(cmdId) }
+                onQueryPicked: function(q) {
+                    searchInput.text = q
+                    bar.searchSubmitted(q)
+                }
             }
         }
     }
 
     // Right: Open File + Open URL + Theme Cycle + Accent Cycle + Window Controls
     Row {
+        id: rightCluster
         anchors.right: parent.right
         anchors.rightMargin: 12
         anchors.verticalCenter: parent.verticalCenter

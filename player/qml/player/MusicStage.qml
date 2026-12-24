@@ -1,22 +1,44 @@
 import QtQuick
+import "../components"
 
-// MyPlayerGO-inspired Spinning Vinyl Record Turntable + Animated Tonearm for Audio-Only Playback (FLAC/WAV/MP3/OPUS/DSF)
+// MyPlayerGO-inspired Spinning Vinyl Record Turntable + Real Album Cover + Animated Tonearm for Audio-Only Playback
 Item {
     id: stage
     anchors.fill: parent
 
-    readonly property bool spinning: visible && player.hasMedia && !player.paused && !player.eofReached
+    readonly property bool spinning: visible && player.hasMedia && !player.paused && !player.eofReached && !Theme.reducedMotion
     readonly property string codecUpper: (player.mediaInfo.audioCodec || "AUDIO").toUpperCase()
     readonly property bool isLossless: codecUpper === "FLAC" || codecUpper === "ALAC" || codecUpper === "PCM_S16LE"
                                     || codecUpper === "PCM_S24LE" || codecUpper === "WAV" || codecUpper === "DSD"
                                     || codecUpper === "APE" || codecUpper === "WAVPACK"
+    readonly property bool isHiRes: !!player.mediaInfo.isHiResAudio
+
+    readonly property var matchedLibraryItem: {
+        var cur = player.currentPath || ""
+        if (cur.length === 0 || !hub.libraryItems) return null
+        for (var i = 0; i < hub.libraryItems.length; ++i) {
+            if (hub.libraryItems[i].path === cur) return hub.libraryItems[i]
+        }
+        return null
+    }
+    readonly property string albumArtUrl: {
+        if (matchedLibraryItem && matchedLibraryItem.posterPath && matchedLibraryItem.posterPath.length > 0) {
+            return "file://" + matchedLibraryItem.posterPath
+        }
+        return ""
+    }
+    readonly property color stageAccent: {
+        var hex = (matchedLibraryItem && matchedLibraryItem.accentColor) ? String(matchedLibraryItem.accentColor) : ""
+        if (/^#[0-9a-fA-F]{6}$/.test(hex)) return hex
+        return isLossless ? "#d97706" : Theme.accent
+    }
 
     Rectangle {
         anchors.fill: parent
         gradient: Gradient {
-            GradientStop { position: 0.0; color: "#0c0e13" }
-            GradientStop { position: 0.55; color: "#12151e" }
-            GradientStop { position: 1.0; color: "#090a0e" }
+            GradientStop { position: 0.0; color: "#0b0d12" }
+            GradientStop { position: 0.5; color: Qt.rgba(stage.stageAccent.r * 0.22, stage.stageAccent.g * 0.22, stage.stageAccent.b * 0.26, 1.0) }
+            GradientStop { position: 1.0; color: "#08090d" }
         }
     }
 
@@ -30,27 +52,46 @@ Item {
             height: width
             anchors.verticalCenter: parent.verticalCenter
 
-            // Outer Platter Shadow Ring
-            Rectangle {
+            // Outer Platter Shadow Ring + Click Vinyl to Toggle Play/Pause!
+            Item {
                 anchors.fill: parent
-                radius: width / 2
-                color: "#08090c"
-                border.width: 2
-                border.color: "#22ffffff"
+                scale: (vinylClickMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
+                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: width / 2
+                    color: "#08090c"
+                    border.width: 2
+                    border.color: vinylClickMa.containsMouse ? "#44ffffff" : "#22ffffff"
+                    Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+                }
+
+                MouseArea {
+                    id: vinylClickMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: player.togglePause()
+                }
             }
 
-            // Rotating Vinyl Disc
+            // Rotating Vinyl Disc (pauses cleanly in-place without snapping to 0°; respects Theme.reducedMotion!)
             Item {
                 id: vinylDisc
                 anchors.fill: parent
                 anchors.margins: 8
 
-                RotationAnimation on rotation {
+                NumberAnimation {
+                    id: discSpinAnim
+                    target: vinylDisc
+                    property: "rotation"
                     from: 0
                     to: 360
                     duration: 12000
                     loops: Animation.Infinite
-                    running: stage.spinning
+                    running: stage.visible && !Theme.reducedMotion
+                    paused: discSpinAnim.running && !stage.spinning
                 }
 
                 Rectangle {
@@ -79,18 +120,29 @@ Item {
                         }
                     }
 
-                    // Center Album Label
+                    // Center Album Label (uses albumArtUrl check so RoundedImage.ready NEVER creates a size binding loop!)
                     Rectangle {
+                        id: centerLabel
                         anchors.centerIn: parent
-                        width: parent.width * 0.36
+                        width: parent.width * (stage.albumArtUrl.length > 0 ? 0.48 : 0.36)
                         height: width
                         radius: width / 2
                         color: stage.isLossless ? "#d97706" : Theme.accent
                         border.width: 2
-                        border.color: "#44ffffff"
+                        border.color: coverImg.ready ? "#66ffffff" : "#44ffffff"
 
-                        // Inner engraved ring
+                        RoundedImage {
+                            id: coverImg
+                            anchors.fill: parent
+                            anchors.margins: 2
+                            radius: width / 2
+                            source: stage.albumArtUrl
+                            maxDecodeWidth: 320
+                        }
+
+                        // Inner engraved ring (shown only when no album cover exists)
                         Rectangle {
+                            visible: !coverImg.ready
                             anchors.centerIn: parent
                             width: parent.width * 0.78
                             height: width
@@ -101,10 +153,11 @@ Item {
                         }
 
                         Text {
+                            visible: !coverImg.ready
                             anchors.horizontalCenter: parent.horizontalCenter
                             anchors.top: parent.top
                             anchors.topMargin: Math.round(parent.height * 0.17)
-                            text: stage.isLossless ? "HI-RES" : "LUMA"
+                            text: stage.isHiRes ? "HI-RES" : (stage.isLossless ? "LOSSLESS" : "LUMA")
                             color: "#f8fafc"
                             font.family: Theme.fontMono
                             font.pixelSize: Math.max(8, Math.round(parent.width * 0.12))
@@ -112,6 +165,7 @@ Item {
                         }
 
                         Text {
+                            visible: !coverImg.ready
                             anchors.horizontalCenter: parent.horizontalCenter
                             anchors.bottom: parent.bottom
                             anchors.bottomMargin: Math.round(parent.height * 0.17)
@@ -126,7 +180,7 @@ Item {
                             anchors.centerIn: parent
                             width: 14; height: 14; radius: 7
                             color: "#090a0d"
-                            border.width: 2; border.color: "#b8c0ce"
+                            border.width: 2; border.color: "#d4dce8"
                         }
                     }
                 }
@@ -177,13 +231,13 @@ Item {
                 spacing: 6
                 Rectangle {
                     height: 22; width: hrTxt.implicitWidth + 14; radius: 6
-                    color: stage.isLossless ? "#30f59e0b" : "#24ffffff"
-                    border.width: 1; border.color: stage.isLossless ? "#f59e0b" : "#38ffffff"
+                    color: stage.isHiRes ? "#30f59e0b" : (stage.isLossless ? "#283b82f6" : "#24ffffff")
+                    border.width: 1; border.color: stage.isHiRes ? "#f59e0b" : (stage.isLossless ? "#60a5fa" : "#38ffffff")
                     Text {
                         id: hrTxt
                         anchors.centerIn: parent
-                        text: stage.isLossless ? "HI-RES LOSSLESS" : stage.codecUpper
-                        color: stage.isLossless ? "#fbbf24" : "#e2e6ef"
+                        text: stage.isHiRes ? "HI-RES LOSSLESS" : (stage.isLossless ? "CD LOSSLESS" : stage.codecUpper)
+                        color: stage.isHiRes ? "#fbbf24" : (stage.isLossless ? "#93c5fd" : "#e2e6ef")
                         font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Bold
                     }
                 }
@@ -194,9 +248,39 @@ Item {
                     Text {
                         id: srTxt
                         anchors.centerIn: parent
-                        text: ((player.mediaInfo.audioSampleRate || 48000) / 1000.0).toFixed(1) + " kHz · " + (player.mediaInfo.audioChannels || "stereo")
+                        text: ((player.mediaInfo.audioSampleRate || 48000) / 1000.0).toFixed(1) + " kHz"
+                            + ((player.mediaInfo.audioBitDepth || 0) > 0 ? (" · " + player.mediaInfo.audioBitDepth + "-bit") : "")
+                            + " · " + (player.mediaInfo.audioChannels || "stereo")
                         color: "#cfd5e0"
                         font.family: Theme.fontMono; font.pixelSize: 10
+                    }
+                }
+                // Subtle animated 4-bar playback level indicator (pauses cleanly when paused or reducedMotion)
+                Row {
+                    visible: player.hasMedia
+                    spacing: 3
+                    anchors.verticalCenter: parent.verticalCenter
+                    Repeater {
+                        model: [
+                            { lo: 4, hi: 13, dur: 520 },
+                            { lo: 6, hi: 16, dur: 430 },
+                            { lo: 5, hi: 12, dur: 610 },
+                            { lo: 4, hi: 15, dur: 470 }
+                        ]
+                        Rectangle {
+                            required property var modelData
+                            width: 2.5
+                            height: stage.spinning ? modelData.hi : modelData.lo
+                            radius: 1.25
+                            color: stage.isHiRes ? "#fbbf24" : "#93c5fd"
+                            anchors.verticalCenter: parent.verticalCenter
+                            SequentialAnimation on height {
+                                running: stage.spinning
+                                loops: Animation.Infinite
+                                NumberAnimation { from: modelData.lo; to: modelData.hi; duration: modelData.dur; easing.type: Easing.InOutSine }
+                                NumberAnimation { from: modelData.hi; to: modelData.lo; duration: modelData.dur; easing.type: Easing.InOutSine }
+                            }
+                        }
                     }
                 }
             }
@@ -210,12 +294,85 @@ Item {
             }
 
             Text {
+                visible: (player.mediaInfo.audioArtist || "").length > 0 || (player.mediaInfo.audioAlbum || "").length > 0
                 width: parent.width
-                text: "PipeWire 原生音频链路 · "
-                    + (pipewire.passthroughEnabled ? "HDMI 源码直通"
-                       : (pipewire.spatialProfile === "headphones-hrtf" ? "耳机双耳交叉声场" : "直通立体声"))
+                text: {
+                    var parts = []
+                    if (player.mediaInfo.audioArtist) parts.push(player.mediaInfo.audioArtist)
+                    if (player.mediaInfo.audioAlbum) parts.push(player.mediaInfo.audioAlbum)
+                    if ((player.mediaInfo.audioBitrateKbps || 0) > 0) parts.push(Math.round(player.mediaInfo.audioBitrateKbps) + " kbps")
+                    return parts.join(" · ")
+                }
+                color: "#cfd5e0"
+                font.family: Theme.fontSans; font.pixelSize: 13; elide: Text.ElideRight
+            }
+
+            Text {
+                width: parent.width
+                text: {
+                    var ch = String(player.mediaInfo.audioChannels || "").toLowerCase()
+                    var chDesc = (ch === "mono" || ch === "1") ? "单声道直通"
+                               : (ch.indexOf("5.1") >= 0 || ch.indexOf("7.1") >= 0 ? (ch + " 环绕直通") : "立体声直通")
+                    return "PipeWire 原生音频链路 · "
+                        + (pipewire.passthroughEnabled ? "HDMI 源码直通"
+                           : (pipewire.spatialProfile === "headphones-hrtf" ? "耳机双耳交叉声场" : chDesc))
+                }
                 color: "#9aa2b1"
                 font.family: Theme.fontSans; font.pixelSize: 12; wrapMode: Text.Wrap
+            }
+
+            // Synced Rolling .lrc / Embedded Lyrics Stage (click any line to seek!)
+            Rectangle {
+                visible: player.hasLyrics
+                width: parent.width
+                height: Math.min(184, Math.max(116, stage.height * 0.28))
+                radius: 12
+                color: "#22ffffff"
+                border.width: 1; border.color: "#1effffff"
+                clip: true
+
+                ListView {
+                    id: lyricsList
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    spacing: 6
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    highlightFollowsCurrentItem: true
+                    highlightMoveDuration: Theme.reducedMotion ? 0 : 280
+                    preferredHighlightBegin: height * 0.35
+                    preferredHighlightEnd: height * 0.55
+                    highlightRangeMode: ListView.ApplyRange
+                    currentIndex: player.currentLyricIndex >= 0 ? player.currentLyricIndex : 0
+                    model: player.lyricsLines
+
+                    delegate: Item {
+                        required property int index
+                        required property var modelData
+                        readonly property bool isCurrent: index === player.currentLyricIndex
+                        width: lyricsList.width
+                        height: Math.max(24, lyrTxt.implicitHeight + 4)
+
+                        Text {
+                            id: lyrTxt
+                            anchors.left: parent.left; anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: modelData.text || ""
+                            color: parent.isCurrent ? "#ffffff" : "#80cfd5e0"
+                            font.family: Theme.fontSans
+                            font.pixelSize: parent.isCurrent ? 14 : 12
+                            font.weight: parent.isCurrent ? Font.DemiBold : Font.Normal
+                            wrapMode: Text.Wrap
+                            Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: 180 } }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: player.seekAbsolute(modelData.timeSec || 0)
+                        }
+                    }
+                }
             }
         }
     }

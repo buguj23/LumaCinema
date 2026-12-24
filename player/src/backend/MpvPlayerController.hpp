@@ -6,6 +6,7 @@
 #include "core/SafeDispatch.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 
+#include <QHash>
 #include <QObject>
 #include <QRectF>
 #include <QString>
@@ -77,12 +78,14 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(bool eofReached READ eofReached NOTIFY playbackStateChanged)
     Q_PROPERTY(bool isAudioOnly READ isAudioOnly NOTIFY mediaInfoChanged)
     Q_PROPERTY(bool isLiveStream READ isLiveStream NOTIFY mediaStateChanged)
+    Q_PROPERTY(bool hasVideoFrame READ hasVideoFrame NOTIFY videoFrameChanged)
     Q_PROPERTY(QString hdrFormatTag READ hdrFormatTag NOTIFY mediaInfoChanged)
-    Q_PROPERTY(double resumedFromSec READ resumedFromSec NOTIFY mediaStateChanged)
+    Q_PROPERTY(double resumedFromSec READ resumedFromSec NOTIFY resumeHintChanged)
     Q_PROPERTY(double position READ position NOTIFY positionChanged)
     Q_PROPERTY(double duration READ duration NOTIFY mediaStateChanged)
     Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY audioStateChanged)
     Q_PROPERTY(bool muted READ muted WRITE setMuted NOTIFY audioStateChanged)
+    Q_PROPERTY(QString replayGainMode READ replayGainMode WRITE setReplayGainMode NOTIFY audioStateChanged)
     Q_PROPERTY(double speed READ speed WRITE setSpeed NOTIFY playbackStateChanged)
     Q_PROPERTY(QString currentPath READ currentPath NOTIFY mediaStateChanged)
     Q_PROPERTY(int currentSourceId READ currentSourceId NOTIFY mediaStateChanged)
@@ -135,6 +138,22 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(bool autoPlayNext READ autoPlayNext WRITE setAutoPlayNext NOTIFY queueChanged)
     Q_PROPERTY(int queueCount READ queueCount NOTIFY queueChanged)
     Q_PROPERTY(int queueIndex READ queueIndex NOTIFY queueChanged)
+    Q_PROPERTY(QStringList queueTitles READ queueTitles NOTIFY queueChanged)
+    Q_PROPERTY(bool hasNextInQueue READ hasNextInQueue NOTIFY queueChanged)
+    Q_PROPERTY(QString nextQueueTitle READ nextQueueTitle NOTIFY queueChanged)
+
+    // Custom GLSL Shader Chain (~/.local/share/lumacinema/shaders/) & A-B Loop
+    Q_PROPERTY(QString customShadersDir READ customShadersDir CONSTANT)
+    Q_PROPERTY(QStringList availableCustomShaders READ availableCustomShaders NOTIFY customShadersChanged)
+    Q_PROPERTY(QStringList activeCustomShaders READ activeCustomShaders NOTIFY customShadersChanged)
+    Q_PROPERTY(double abLoopA READ abLoopA NOTIFY abLoopChanged)
+    Q_PROPERTY(double abLoopB READ abLoopB NOTIFY abLoopChanged)
+    Q_PROPERTY(bool abLoopActive READ abLoopActive NOTIFY abLoopChanged)
+
+    // Synced .lrc / embedded lyrics for Audio Stage
+    Q_PROPERTY(QVariantList lyricsLines READ lyricsLines NOTIFY lyricsChanged)
+    Q_PROPERTY(int currentLyricIndex READ currentLyricIndex NOTIFY currentLyricIndexChanged)
+    Q_PROPERTY(bool hasLyrics READ hasLyrics NOTIFY lyricsChanged)
 
     // MediaInfo, Live Stats & Tracks
     Q_PROPERTY(QVariantMap mediaInfo READ mediaInfo NOTIFY mediaInfoChanged)
@@ -167,12 +186,14 @@ public:
     bool eofReached() const { return m_eofReached; }
     bool isAudioOnly() const { return m_isAudioOnly; }
     bool isLiveStream() const { return m_isLiveStream; }
+    bool hasVideoFrame() const { return m_hasVideoFrame; }
     QString hdrFormatTag() const { return m_hdrFormatTag; }
     double resumedFromSec() const { return m_resumedFromSec; }
     double position() const { return m_position; }
     double duration() const { return m_duration; }
     double volume() const { return m_volume; }
     bool muted() const { return m_muted; }
+    QString replayGainMode() const { return m_replayGainMode; }
     double speed() const { return m_speed; }
     QString currentPath() const { return m_currentPath; }
     int currentSourceId() const { return m_currentSourceId; }
@@ -223,8 +244,20 @@ public:
     bool autoPlayNext() const { return m_autoPlayNext; }
     int queueCount() const { return static_cast<int>(m_queuePaths.size()); }
     int queueIndex() const { return m_queueIndex; }
+    QStringList queueTitles() const { return m_queueTitles; }
+    bool hasNextInQueue() const { return m_queueIndex >= 0 && m_queueIndex + 1 < m_queuePaths.size(); }
+    QString nextQueueTitle() const;
+    QString customShadersDir() const;
+    QStringList availableCustomShaders() const { return m_availableCustomShaders; }
+    QStringList activeCustomShaders() const { return m_activeCustomShaders; }
+    double abLoopA() const { return m_abLoopA; }
+    double abLoopB() const { return m_abLoopB; }
+    bool abLoopActive() const { return m_abLoopA >= 0.0 && m_abLoopB > m_abLoopA; }
 
     QVariantMap mediaInfo() const { return m_mediaInfo; }
+    QVariantList lyricsLines() const { return m_lyricsLines; }
+    int currentLyricIndex() const { return m_currentLyricIndex; }
+    bool hasLyrics() const { return !m_lyricsLines.isEmpty(); }
     double videoBitrateKbps() const { return m_videoBitrateKbps; }
     QVariantList bitrateHistory() const { return m_bitrateHistory; }
     QVariantMap liveStats() const { return m_liveStats; }
@@ -257,6 +290,7 @@ public:
                               const QVariantList &headersList = QVariantList());
     Q_INVOKABLE bool playNextInQueue();
     Q_INVOKABLE bool playPrevInQueue();
+    Q_INVOKABLE bool playQueueIndex(int index);
     Q_INVOKABLE void togglePause();
     Q_INVOKABLE void setPaused(bool pause);
     Q_INVOKABLE void replayFromStart();
@@ -268,6 +302,7 @@ public:
     Q_INVOKABLE void frameBackStep();
     Q_INVOKABLE void setVolume(double vol);
     Q_INVOKABLE void setMuted(bool mute);
+    Q_INVOKABLE void setReplayGainMode(const QString &mode);
     Q_INVOKABLE void setSpeed(double spd);
     Q_INVOKABLE void setHwdecEnabled(bool enabled);
     Q_INVOKABLE void setEndAction(const QString &action);
@@ -293,6 +328,7 @@ public:
     Q_INVOKABLE void setVideoZoom(double zoom);
     Q_INVOKABLE void setVideoRotate(int deg);
     Q_INVOKABLE void setAutoPlayNext(bool enabled);
+    Q_INVOKABLE void suppressAutoPlayForCurrent();
     Q_INVOKABLE void prevChapter();
     Q_INVOKABLE void nextChapter();
     Q_INVOKABLE void selectChapter(int index);
@@ -323,6 +359,21 @@ public:
     Q_INVOKABLE void setIslandGlassEnabled(bool enabled);
     Q_INVOKABLE void setHdrSubtitleDim(bool enabled);
 
+    // Custom GLSL Shader Manager & A-B Loop
+    Q_INVOKABLE void refreshCustomShaders();
+    Q_INVOKABLE void toggleCustomShader(const QString &name);
+    Q_INVOKABLE void moveCustomShader(const QString &name, int delta);
+    Q_INVOKABLE void setActiveCustomShaders(const QStringList &names);
+    Q_INVOKABLE void clearCustomShaders();
+    Q_INVOKABLE void openCustomShadersFolder();
+    Q_INVOKABLE void cycleAbLoop();
+    Q_INVOKABLE void clearAbLoop();
+
+    // Static helpers (exposed for unit tests)
+    static int scoreSubtitleLanguage(const QString &filename);
+    static QStringList discoverExternalSubtitles(const QString &mediaPath);
+    static bool isSafeShaderFilename(const QString &name);
+
     // Instrumentation
     void setRenderContextReady(bool ready);
     QVariantMap dumpFrameTimings() const;
@@ -332,6 +383,8 @@ public:
 signals:
     void engineStateChanged();
     void mediaStateChanged();
+    void resumeHintChanged();
+    void videoFrameChanged();
     void playbackStateChanged();
     void positionChanged();
     void audioStateChanged();
@@ -345,10 +398,15 @@ signals:
     void timingOffsetChanged();
     void osdChanged();
     void queueChanged();
+    void customShadersChanged();
+    void abLoopChanged();
+    void lyricsChanged();
+    void currentLyricIndexChanged();
     void errorOccurred(const QString &msg);
     void hdrSplashTriggered(const QString &formatTag);
     void progressSnapshot(const QString &path, const QString &title, double position, double duration, int sourceId);
     void playbackFinished(const QString &path, double position, double duration, int sourceId);
+    void queueRemoteItemRequested(const QString &path, const QString &title, int sourceId);
     void closePlayerRequested();
 
 private slots:
@@ -361,6 +419,12 @@ private:
     void applyMyPlayerGoToneCurve();
     void applySubtitleStyle();
     void applyShaderPreset();
+    void applyCustomShaders();
+    void autoDiscoverExternalSubtitles();
+    void loadSyncedLyrics(const QString &mediaPath);
+    void updateCurrentLyricIndex();
+    QStringList resolveActiveCustomShaderPaths() const;
+    void resetAbLoopSilent();
     void refreshMediaInfo();
     void refreshTracksAndChapters();
     void refreshVideoRect();
@@ -388,19 +452,27 @@ private:
     double m_pendingResumeSec = 0.0;
     int m_pendingSourceId = 0;
     bool m_pendingLiveStream = false;
-    QString m_pendingScreenshotPath;
+    struct PendingScreenshot {
+        QString path;
+        QString mode;
+    };
+    QHash<uint64_t, PendingScreenshot> m_pendingScreenshots;
+    uint64_t m_nextScreenshotReplyId = 1001;
     QString m_mediaTitle;
     bool m_hasExplicitTitle = false;
     bool m_paused = true;
     bool m_eofReached = false;
+    bool m_eofReported = false;
     bool m_isAudioOnly = false;
     bool m_isLiveStream = false;
+    bool m_hasVideoFrame = false;
     QString m_hdrFormatTag;
     double m_resumedFromSec = 0.0;
     double m_position = 0.0;
     double m_duration = 0.0;
     double m_volume = 100.0;
     bool m_muted = false;
+    QString m_replayGainMode = QStringLiteral("no");
     double m_speed = 1.0;
     bool m_directHdrActive = false;
     bool m_hwdecEnabled = true;
@@ -458,11 +530,18 @@ private:
     QString m_activeAudioDevice = QStringLiteral("auto");
     QString m_osdText;
     bool m_autoPlayNext = true;
+    bool m_autoPlaySuppressedForCurrent = false;
     QStringList m_queuePaths;
     QStringList m_queueTitles;
     QList<int> m_queueSourceIds;
     QList<QStringList> m_queueHeaders;
     int m_queueIndex = -1;
+    QStringList m_availableCustomShaders;
+    QStringList m_activeCustomShaders;
+    double m_abLoopA = -1.0;
+    double m_abLoopB = -1.0;
+    QVariantList m_lyricsLines;
+    int m_currentLyricIndex = -1;
 
     QTimer *m_osdTimer = nullptr;
     QTimer *m_progressTimer = nullptr;

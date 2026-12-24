@@ -2,11 +2,85 @@
 
 #include <vulkan/vulkan.h>
 
+#include <QDir>
+#include <QFile>
 #include <algorithm>
 #include <cstring>
 #include <vector>
 
+#ifdef Q_OS_UNIX
+#include <dlfcn.h>
+#endif
+
 namespace luma {
+
+namespace {
+
+// Lightweight dynamic NVML / DRM sysfs VRAM probe so embedded Qt OpenGL + NVDEC
+// reports REAL live GPU VRAM usage instead of Vulkan-only 0 MB!
+bool probeSystemGpuVramMB(double &usedMB, double &totalMB) {
+#ifdef Q_OS_UNIX
+    struct NvmlMemInfo {
+        unsigned long long total;
+        unsigned long long free;
+        unsigned long long used;
+    };
+    using FnInit = int (*)();
+    using FnGetDev = int (*)(unsigned int, void **);
+    using FnGetMem = int (*)(void *, NvmlMemInfo *);
+
+    struct NvmlState {
+        bool probed = false;
+        bool ok = false;
+        void *handle = nullptr;
+        void *dev0 = nullptr;
+        FnGetMem getMem = nullptr;
+    };
+    static NvmlState nvml;
+    if (!nvml.probed) {
+        nvml.probed = true;
+        nvml.handle = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (nvml.handle) {
+            auto fnInit = reinterpret_cast<FnInit>(::dlsym(nvml.handle, "nvmlInit_v2"));
+            auto fnDev = reinterpret_cast<FnGetDev>(::dlsym(nvml.handle, "nvmlDeviceGetHandleByIndex_v2"));
+            auto fnMem = reinterpret_cast<FnGetMem>(::dlsym(nvml.handle, "nvmlDeviceGetMemoryInfo"));
+            if (fnInit && fnDev && fnMem && fnInit() == 0 && fnDev(0, &nvml.dev0) == 0) {
+                nvml.getMem = fnMem;
+                nvml.ok = true;
+            }
+        }
+    }
+    if (nvml.ok && nvml.getMem && nvml.dev0) {
+        NvmlMemInfo info{};
+        if (nvml.getMem(nvml.dev0, &info) == 0 && info.total > 0) {
+            usedMB = static_cast<double>(info.used) / (1024.0 * 1024.0);
+            totalMB = static_cast<double>(info.total) / (1024.0 * 1024.0);
+            return true;
+        }
+    }
+
+    // Fallback: AMD/Intel DRM sysfs mem_info_vram_used
+    QDir drmDir(QStringLiteral("/sys/class/drm"));
+    const QStringList cards = drmDir.entryList({QStringLiteral("card*")}, QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString &card : cards) {
+        if (card.contains(QLatin1Char('-'))) continue;
+        QFile fUsed(QStringLiteral("/sys/class/drm/%1/device/mem_info_vram_used").arg(card));
+        QFile fTot(QStringLiteral("/sys/class/drm/%1/device/mem_info_vram_total").arg(card));
+        if (fUsed.open(QIODevice::ReadOnly) && fTot.open(QIODevice::ReadOnly)) {
+            const qulonglong u = QString::fromLatin1(fUsed.readAll()).trimmed().toULongLong();
+            const qulonglong t = QString::fromLatin1(fTot.readAll()).trimmed().toULongLong();
+            if (t > 0) {
+                usedMB = static_cast<double>(u) / (1024.0 * 1024.0);
+                totalMB = static_cast<double>(t) / (1024.0 * 1024.0);
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
+}
+
+} // namespace
 
 struct VulkanTelemetry::Impl {
     VkInstance instance = VK_NULL_HANDLE;
@@ -176,6 +250,18 @@ void VulkanTelemetry::refresh() {
     } else {
         m_vramBudgetMB = m_vramTotalMB;
         m_vramUsedMB = 0.0;
+    }
+
+    // VK_EXT_memory_budget heapUsage only counts Vulkan allocations made by THIS process.
+    // Under Qt OpenGL + NVDEC/VAAPI playback, probe NVML / DRM sysfs for true GPU VRAM usage!
+    if (m_vramUsedMB < 1.0) {
+        double sysUsed = 0.0;
+        double sysTotal = 0.0;
+        if (probeSystemGpuVramMB(sysUsed, sysTotal) && sysTotal > 0.0) {
+            m_vramUsedMB = sysUsed;
+            if (m_vramTotalMB < 1.0) m_vramTotalMB = sysTotal;
+            if (m_vramBudgetMB < 1.0) m_vramBudgetMB = sysTotal;
+        }
     }
 
     const double freeMB = std::max(0.0, m_vramBudgetMB - m_vramUsedMB);

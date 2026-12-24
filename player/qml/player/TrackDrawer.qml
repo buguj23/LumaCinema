@@ -2,11 +2,11 @@ import QtQuick
 import "../components"
 
 // Tabbed Subtitle / Dual-Sub / Audio / Picture / Chapters Drawer
-// Uses fullWidth: true on every track/chapter button so long names elide cleanly without overflowing!
+// Uses tactile pill steppers, honest SDR/ASS hints, and friendly empty states!
 GlassIsland {
     id: drawer
-    width: 360
-    height: Math.min(500, Math.min(parent ? Math.max(220, parent.height - 28) : 500, trackCol.implicitHeight + 36))
+    width: 368
+    height: Math.min(548, Math.min(parent ? Math.max(240, parent.height - 124) : 548, trackCol.implicitHeight + 36))
     radius: 16
     liveBlur: player.islandGlassEnabled
 
@@ -14,53 +14,107 @@ GlassIsland {
     signal tabSelected(string tab)
     signal loadExternalSubtitleRequested()
 
+    // Reusable tactile stepper row (crisp outlined pill buttons + tabular mono readout)
+    component StepperRow: Item {
+        id: sr
+        property string label: ""
+        property string valueText: ""
+        property string minusLabel: "-"
+        property string plusLabel: "+"
+        property string resetLabel: "默认"
+        property bool showReset: true
+        signal minusClicked()
+        signal plusClicked()
+        signal resetClicked()
+        width: parent.width
+        height: 30
+
+        Text {
+            anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+            text: sr.label
+            color: "#cfd5e0"; font.pixelSize: 12
+        }
+
+        Row {
+            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+            spacing: 5
+
+            Rectangle {
+                height: 26; width: stepGrp.implicitWidth + 4; radius: 8
+                color: "#16ffffff"; border.width: 1; border.color: "#22ffffff"
+                Row {
+                    id: stepGrp
+                    anchors.centerIn: parent; spacing: 2
+                    IconButton { label: sr.minusLabel; compact: true; buttonHeight: 22; onDarkSurface: true; onClicked: sr.minusClicked() }
+                    Text {
+                        text: sr.valueText
+                        color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.Medium
+                        width: 48; horizontalAlignment: Text.AlignHCenter
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    IconButton { label: sr.plusLabel; compact: true; buttonHeight: 22; onDarkSurface: true; onClicked: sr.plusClicked() }
+                }
+            }
+
+            IconButton {
+                visible: sr.showReset
+                label: sr.resetLabel; compact: true; buttonHeight: 26; onDarkSurface: true; outlined: true
+                onClicked: sr.resetClicked()
+            }
+        }
+    }
+
     Flickable {
         id: trackFlick
         anchors.fill: parent
-        anchors.leftMargin: 18
-        anchors.rightMargin: 22
-        anchors.topMargin: 18
-        anchors.bottomMargin: 18
+        anchors.leftMargin: 16
+        anchors.rightMargin: 20
+        anchors.topMargin: 16
+        anchors.bottomMargin: 16
         contentWidth: width
-        contentHeight: trackCol.implicitHeight
+        contentHeight: trackCol.implicitHeight + 8
         boundsBehavior: Flickable.StopAtBounds
         clip: true
 
         Column {
             id: trackCol
             width: parent.width
-            spacing: 12
+            spacing: 11
 
             SegmentedControl {
                 width: parent.width; onDarkSurface: true
                 currentValue: drawer.activeTab
                 options: [
-                    { value: "subtitle", label: "字幕与双字幕" },
+                    { value: "subtitle", label: "字幕与样式" },
                     { value: "audio",    label: "音轨 · 画面 · 章节" }
                 ]
-                onSelected: function(v) { drawer.tabSelected(v) }
+                onSelected: function(v) { drawer.tabSelected(v); trackFlick.contentY = 0 }
             }
 
             // =================================================================
-            // TAB 1: SUBTITLES (Primary, Secondary Dual Sub, Delay, Scale, Pos)
+            // TAB 1: SUBTITLES (Primary, Secondary Dual Sub, Tactile Steppers)
             // =================================================================
             Column {
                 visible: drawer.activeTab === "subtitle"
                 width: parent.width
-                spacing: 10
+                spacing: 9
 
                 Item {
                     width: parent.width; height: 28
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "主字幕轨道"; color: "#ffffff"; font.pixelSize: 14; font.weight: Font.DemiBold }
+                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "字幕轨道"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
                     Row {
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
                         IconButton {
-                            label: player.hdrSubtitleDim ? "防刺眼:开" : "防刺眼:关"
-                            compact: true; onDarkSurface: true; active: player.hdrSubtitleDim
+                            label: player.mediaInfo.isHdr
+                                   ? (player.hdrSubtitleDim ? "HDR防刺眼:开" : "HDR防刺眼:关")
+                                   : "防刺眼 (HDR)"
+                            compact: true; buttonHeight: 26; onDarkSurface: true; outlined: true
+                            active: !!(player.mediaInfo.isHdr && player.hdrSubtitleDim)
+                            tooltip: player.mediaInfo.isHdr ? "降低 HDR 下纯白字幕亮度以保护眼睛" : "当前为 SDR 片源，HDR 字幕压暗将在播放 HDR 时自动生效"
                             onClicked: { player.setHdrSubtitleDim(!player.hdrSubtitleDim); hub.setSetting("hdrSubtitleDim", player.hdrSubtitleDim ? "1" : "0") }
                         }
                         IconButton {
-                            iconName: "folder"; label: "外挂"; compact: true; onDarkSurface: true
+                            iconName: "folder-open"; label: "外挂"; compact: true; buttonHeight: 26; onDarkSurface: true; outlined: true
                             onClicked: drawer.loadExternalSubtitleRequested()
                         }
                     }
@@ -69,7 +123,7 @@ GlassIsland {
                 Column {
                     width: parent.width; spacing: 4
                     IconButton {
-                        width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true
+                        width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                         active: player.activeSubtitleTrack <= 0
                         label: "关闭字幕"
                         onClicked: player.selectSubtitleTrack(0)
@@ -78,22 +132,34 @@ GlassIsland {
                         model: player.subtitleTracks
                         IconButton {
                             required property var modelData
-                            width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true
+                            width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                             active: player.activeSubtitleTrack === modelData.id
                             label: "#" + modelData.id + "  " + (modelData.title || modelData.lang || modelData.codec || "字幕")
                             onClicked: player.selectSubtitleTrack(modelData.id)
                         }
                     }
+
+                    // Helpful empty-state cue when file has no embedded subtitles (e.g. raw BDRip!)
+                    Rectangle {
+                        visible: player.subtitleTracks.length === 0
+                        width: parent.width; height: 34; radius: 8
+                        color: "#14ffffff"; border.width: 1; border.color: "#1affffff"
+                        Text {
+                            anchors.centerIn: parent
+                            text: "当前无内嵌字幕 · 点击「外挂」或将 .ass / .srt 拖入窗口"
+                            color: "#9aa2b1"; font.pixelSize: 11
+                        }
+                    }
                 }
 
-                // Dual Secondary Subtitle (only shown when >= 2 subtitle tracks exist)
+                // Dual Secondary Subtitle (when >= 2 tracks exist)
                 Column {
                     visible: player.subtitleTracks.length >= 2
                     width: parent.width; spacing: 4
-                    Rectangle { width: parent.width; height: 1; color: "#22ffffff" }
-                    Text { text: "第二字幕（双语顶部叠加）"; color: "#cfd5e0"; font.pixelSize: 12; font.weight: Font.Medium }
+                    Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
+                    Text { text: "第二字幕（双语叠加）"; color: "#cfd5e0"; font.pixelSize: 11; font.weight: Font.Medium }
                     IconButton {
-                        width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true
+                        width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                         active: player.secondarySubtitleTrack <= 0
                         label: "关闭第二字幕"
                         onClicked: player.selectSecondarySubtitleTrack(0)
@@ -103,7 +169,7 @@ GlassIsland {
                         IconButton {
                             required property var modelData
                             visible: modelData.id !== player.activeSubtitleTrack
-                            width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true
+                            width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                             active: player.secondarySubtitleTrack === modelData.id
                             label: "#" + modelData.id + "  " + (modelData.title || modelData.lang || modelData.codec || "字幕")
                             onClicked: player.selectSecondarySubtitleTrack(modelData.id)
@@ -111,53 +177,41 @@ GlassIsland {
                     }
                 }
 
-                Rectangle { width: parent.width; height: 1; color: "#22ffffff" }
+                Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
 
-                // Subtitle Delay / Scale / Vertical Position
-                Item {
-                    width: parent.width; height: 30
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "字幕延迟"; color: "#cfd5e0"; font.pixelSize: 12 }
-                    Row {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                        IconButton { label: "-0.2s"; compact: true; onDarkSurface: true; onClicked: player.adjustSubDelay(-0.2) }
-                        Text { text: player.subDelay.toFixed(1) + "s"; color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 12; width: 44; horizontalAlignment: Text.AlignHCenter; anchors.verticalCenter: parent.verticalCenter }
-                        IconButton { label: "+0.2s"; compact: true; onDarkSurface: true; onClicked: player.adjustSubDelay(0.2) }
-                        IconButton { label: "归零"; compact: true; onDarkSurface: true; onClicked: player.setSubDelay(0.0) }
-                    }
+                StepperRow {
+                    label: "字幕延迟"
+                    minusLabel: "-0.2s"; plusLabel: "+0.2s"; resetLabel: "归零"
+                    valueText: player.subDelay.toFixed(1) + "s"
+                    onMinusClicked: player.adjustSubDelay(-0.2)
+                    onPlusClicked: player.adjustSubDelay(0.2)
+                    onResetClicked: player.setSubDelay(0.0)
                 }
 
-                Item {
-                    width: parent.width; height: 30
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "字幕字号"; color: "#cfd5e0"; font.pixelSize: 12 }
-                    Row {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                        IconButton { label: "A-"; compact: true; onDarkSurface: true; onClicked: { player.setSubScale(player.subScale - 0.1); hub.setSetting("subScale", player.subScale.toFixed(2)) } }
-                        Text { text: Math.round(player.subScale * 100) + "%"; color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 12; width: 44; horizontalAlignment: Text.AlignHCenter; anchors.verticalCenter: parent.verticalCenter }
-                        IconButton { label: "A+"; compact: true; onDarkSurface: true; onClicked: { player.setSubScale(player.subScale + 0.1); hub.setSetting("subScale", player.subScale.toFixed(2)) } }
-                        IconButton { label: "默认"; compact: true; onDarkSurface: true; onClicked: { player.setSubScale(1.0); hub.setSetting("subScale", "1.00") } }
-                    }
+                StepperRow {
+                    label: "字幕字号"
+                    minusLabel: "A-"; plusLabel: "A+"; resetLabel: "默认"
+                    valueText: Math.round(player.subScale * 100) + "%"
+                    onMinusClicked: { player.setSubScale(player.subScale - 0.1); hub.setSetting("subScale", player.subScale.toFixed(2)) }
+                    onPlusClicked: { player.setSubScale(player.subScale + 0.1); hub.setSetting("subScale", player.subScale.toFixed(2)) }
+                    onResetClicked: { player.setSubScale(1.0); hub.setSetting("subScale", "1.00") }
                 }
 
-                Item {
-                    width: parent.width; height: 30
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "垂直位置"; color: "#cfd5e0"; font.pixelSize: 12 }
-                    Row {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                        IconButton { label: "上移"; compact: true; onDarkSurface: true; onClicked: { player.setSubPos(player.subPos - 4); hub.setSetting("subPos", String(player.subPos)) } }
-                        Text { text: player.subPos + "%"; color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 12; width: 44; horizontalAlignment: Text.AlignHCenter; anchors.verticalCenter: parent.verticalCenter }
-                        IconButton { label: "下移"; compact: true; onDarkSurface: true; onClicked: { player.setSubPos(player.subPos + 4); hub.setSetting("subPos", String(player.subPos)) } }
-                        IconButton { label: "默认"; compact: true; onDarkSurface: true; onClicked: { player.setSubPos(96); hub.setSetting("subPos", "96") } }
-                    }
+                StepperRow {
+                    label: "垂直位置"
+                    minusLabel: "上移"; plusLabel: "下移"; resetLabel: "默认"
+                    valueText: player.subPos + "%"
+                    onMinusClicked: { player.setSubPos(player.subPos - 4); hub.setSetting("subPos", String(player.subPos)) }
+                    onPlusClicked: { player.setSubPos(player.subPos + 4); hub.setSetting("subPos", String(player.subPos)) }
+                    onResetClicked: { player.setSubPos(96); hub.setSetting("subPos", "96") }
                 }
 
-                Rectangle { width: parent.width; height: 1; color: "#22ffffff" }
+                Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
 
-                // Full Subtitle Style Panel (ASS Preserve + Color + Border + Background Box + Dual-Sub Position)
-                Text { text: "字幕样式与 ASS 保留"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
-
+                // Subtitle Style & ASS Preserve
                 Item {
-                    width: parent.width; height: 28
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "保留 ASS 彩色特效原样"; color: "#cfd5e0"; font.pixelSize: 12 }
+                    width: parent.width; height: 26
+                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "保留 ASS 特效原样"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
                     ToggleSwitch {
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
                         checked: player.subAssPreserve
@@ -165,59 +219,72 @@ GlassIsland {
                     }
                 }
 
-                Item {
-                    width: parent.width; height: 28
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "文字颜色"; color: "#cfd5e0"; font.pixelSize: 12 }
-                    Row {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 8
-                        Repeater {
-                            model: ["#FFFFFF", "#FDE047", "#93C5FD", "#D4D8E0"]
-                            Rectangle {
-                                required property string modelData
-                                width: 20; height: 20; radius: 10; color: modelData
-                                border.width: player.subColor.toUpperCase() === modelData ? 2.5 : 1
-                                border.color: player.subColor.toUpperCase() === modelData ? "#3b82f6" : "#66ffffff"
-                                MouseArea {
-                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                    onClicked: { player.setSubColor(modelData); hub.setSetting("subColor", modelData) }
+                Text {
+                    visible: player.subAssPreserve
+                    text: "开启时保留 ASS 彩色特效，以下样式仅对 SRT / 纯文本字幕生效"
+                    color: "#8e96a6"; font.pixelSize: 10; width: parent.width; wrapMode: Text.Wrap
+                }
+
+                Column {
+                    width: parent.width; spacing: 8
+                    opacity: player.subAssPreserve ? 0.72 : 1.0
+
+                    Item {
+                        width: parent.width; height: 26
+                        Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "文字颜色"; color: "#cfd5e0"; font.pixelSize: 12 }
+                        Row {
+                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 8
+                            Repeater {
+                                model: ["#FFFFFF", "#FDE047", "#93C5FD", "#D4D8E0"]
+                                Rectangle {
+                                    required property string modelData
+                                    readonly property bool sel: player.subColor.toUpperCase() === modelData
+                                    width: 22; height: 22; radius: 11; color: modelData
+                                    border.width: sel ? 2.5 : 1
+                                    border.color: sel ? "#3b82f6" : "#66ffffff"
+                                    scale: (scMa.pressed && !Theme.reducedMotion) ? 0.92 : 1.0
+                                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress } }
+                                    VectorIcon { visible: parent.sel; anchors.centerIn: parent; name: "check"; size: 11; color: "#0c0d10" }
+                                    MouseArea {
+                                        id: scMa; anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                        onClicked: { player.setSubColor(modelData); hub.setSetting("subColor", modelData) }
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                Item {
-                    width: parent.width; height: 28
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "描边粗细"; color: "#cfd5e0"; font.pixelSize: 12 }
-                    Row {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                        IconButton { label: "-"; compact: true; onDarkSurface: true; onClicked: { player.setSubBorderSize(player.subBorderSize - 0.4); hub.setSetting("subBorderSize", player.subBorderSize.toFixed(1)) } }
-                        Text { text: player.subBorderSize.toFixed(1) + "px"; color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 11; width: 42; horizontalAlignment: Text.AlignHCenter; anchors.verticalCenter: parent.verticalCenter }
-                        IconButton { label: "+"; compact: true; onDarkSurface: true; onClicked: { player.setSubBorderSize(player.subBorderSize + 0.4); hub.setSetting("subBorderSize", player.subBorderSize.toFixed(1)) } }
+                    StepperRow {
+                        label: "描边粗细"
+                        minusLabel: "-"; plusLabel: "+"; showReset: false
+                        valueText: player.subBorderSize.toFixed(1) + "px"
+                        onMinusClicked: { player.setSubBorderSize(player.subBorderSize - 0.4); hub.setSetting("subBorderSize", player.subBorderSize.toFixed(1)) }
+                        onPlusClicked: { player.setSubBorderSize(player.subBorderSize + 0.4); hub.setSetting("subBorderSize", player.subBorderSize.toFixed(1)) }
                     }
-                }
 
-                Item {
-                    width: parent.width; height: 32
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "背景框透明度"; color: "#cfd5e0"; font.pixelSize: 12 }
-                    SegmentedControl {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                        width: 170; onDarkSurface: true
-                        currentValue: player.subBgOpacity < 0.1 ? 0.0 : (player.subBgOpacity < 0.5 ? 0.35 : 0.65)
-                        options: [{ value: 0.0, label: "无" }, { value: 0.35, label: "半透" }, { value: 0.65, label: "深底" }]
-                        onSelected: function(v) { player.setSubBgOpacity(v); hub.setSetting("subBgOpacity", v.toFixed(2)) }
+                    Item {
+                        width: parent.width; height: 32
+                        Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "背景框透明度"; color: "#cfd5e0"; font.pixelSize: 12 }
+                        SegmentedControl {
+                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                            width: 174; onDarkSurface: true
+                            currentValue: player.subBgOpacity < 0.1 ? 0.0 : (player.subBgOpacity < 0.5 ? 0.35 : 0.65)
+                            options: [{ value: 0.0, label: "无" }, { value: 0.35, label: "半透" }, { value: 0.65, label: "深底" }]
+                            onSelected: function(v) { player.setSubBgOpacity(v); hub.setSetting("subBgOpacity", v.toFixed(2)) }
+                        }
                     }
-                }
 
-                Item {
-                    width: parent.width; height: 32
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "第二字幕位置"; color: "#cfd5e0"; font.pixelSize: 12 }
-                    SegmentedControl {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                        width: 170; onDarkSurface: true
-                        currentValue: player.secondarySubPos
-                        options: [{ value: "top", label: "画面顶部" }, { value: "above", label: "主字幕上方" }]
-                        onSelected: function(v) { player.setSecondarySubPos(v); hub.setSetting("secondarySubPos", v) }
+                    Item {
+                        visible: player.subtitleTracks.length >= 2
+                        width: parent.width; height: 32
+                        Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "第二字幕位置"; color: "#cfd5e0"; font.pixelSize: 12 }
+                        SegmentedControl {
+                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                            width: 174; onDarkSurface: true
+                            currentValue: player.secondarySubPos
+                            options: [{ value: "top", label: "画面顶部" }, { value: "above", label: "主字幕上方" }]
+                            onSelected: function(v) { player.setSecondarySubPos(v); hub.setSetting("secondarySubPos", v) }
+                        }
                     }
                 }
             }
@@ -230,11 +297,11 @@ GlassIsland {
                 width: parent.width
                 spacing: 10
 
-                Text { text: "音轨选择"; color: "#ffffff"; font.pixelSize: 14; font.weight: Font.DemiBold }
+                Text { text: "音轨选择"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
                 Column {
                     width: parent.width; spacing: 4
                     IconButton {
-                        width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true
+                        width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                         active: player.activeAudioTrack <= 0
                         label: "静音 / 关闭音轨"
                         onClicked: player.selectAudioTrack(0)
@@ -243,7 +310,7 @@ GlassIsland {
                         model: player.audioTracks
                         IconButton {
                             required property var modelData
-                            width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true
+                            width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                             active: player.activeAudioTrack === modelData.id
                             label: "#" + modelData.id + "  " + (modelData.title || modelData.lang || modelData.codec || "音轨")
                             onClicked: player.selectAudioTrack(modelData.id)
@@ -251,21 +318,34 @@ GlassIsland {
                     }
                 }
 
+                StepperRow {
+                    label: "音频延迟"
+                    minusLabel: "-50ms"; plusLabel: "+50ms"; resetLabel: "归零"
+                    valueText: Math.round(player.audioDelay * 1000) + "ms"
+                    onMinusClicked: player.adjustAudioDelay(-0.05)
+                    onPlusClicked: player.adjustAudioDelay(0.05)
+                    onResetClicked: player.setAudioDelay(0.0)
+                }
+
                 Item {
-                    width: parent.width; height: 30
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "音频延迟"; color: "#cfd5e0"; font.pixelSize: 12 }
-                    Row {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                        IconButton { label: "-50ms"; compact: true; onDarkSurface: true; onClicked: player.adjustAudioDelay(-0.05) }
-                        Text { text: Math.round(player.audioDelay * 1000) + "ms"; color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 11; width: 48; horizontalAlignment: Text.AlignHCenter; anchors.verticalCenter: parent.verticalCenter }
-                        IconButton { label: "+50ms"; compact: true; onDarkSurface: true; onClicked: player.adjustAudioDelay(0.05) }
-                        IconButton { label: "归零"; compact: true; onDarkSurface: true; onClicked: player.setAudioDelay(0.0) }
+                    width: parent.width; height: 32
+                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "ReplayGain 均衡"; color: "#cfd5e0"; font.pixelSize: 12 }
+                    SegmentedControl {
+                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                        width: 164; onDarkSurface: true
+                        currentValue: player.replayGainMode
+                        options: [
+                            { value: "no",    label: "关" },
+                            { value: "track", label: "单曲" },
+                            { value: "album", label: "专辑" }
+                        ]
+                        onSelected: function(v) { player.setReplayGainMode(v); hub.setSetting("replayGainMode", v) }
                     }
                 }
 
-                Rectangle { width: parent.width; height: 1; color: "#22ffffff" }
+                Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
 
-                Text { text: "画面比例 · 缩放 · 解码"; color: "#ffffff"; font.pixelSize: 14; font.weight: Font.DemiBold }
+                Text { text: "画面比例 · 缩放 · 解码"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
                 SegmentedControl {
                     width: parent.width; onDarkSurface: true
                     currentValue: player.aspectMode
@@ -282,10 +362,10 @@ GlassIsland {
 
                 Row {
                     width: parent.width; spacing: 6
-                    IconButton { iconName: "rotate"; label: "旋转 (" + player.videoRotate + "°)"; compact: true; onDarkSurface: true; onClicked: player.setVideoRotate(player.videoRotate + 90) }
-                    IconButton { label: "缩小"; compact: true; onDarkSurface: true; onClicked: player.setVideoZoom(player.videoZoom - 0.1) }
-                    IconButton { label: "复位"; compact: true; onDarkSurface: true; onClicked: { player.setVideoZoom(0.0); player.setVideoRotate(0); player.setAspectMode("auto") } }
-                    IconButton { label: "放大"; compact: true; onDarkSurface: true; onClicked: player.setVideoZoom(player.videoZoom + 0.1) }
+                    IconButton { iconName: "rotate"; label: "旋转 " + player.videoRotate + "°"; compact: true; onDarkSurface: true; outlined: true; onClicked: player.setVideoRotate(player.videoRotate + 90) }
+                    IconButton { label: "缩小"; compact: true; onDarkSurface: true; outlined: true; onClicked: player.setVideoZoom(player.videoZoom - 0.1) }
+                    IconButton { label: "复位"; compact: true; onDarkSurface: true; outlined: true; onClicked: { player.setVideoZoom(0.0); player.setVideoRotate(0); player.setAspectMode("auto") } }
+                    IconButton { label: "放大"; compact: true; onDarkSurface: true; outlined: true; onClicked: player.setVideoZoom(player.videoZoom + 0.1) }
                 }
 
                 Item {
@@ -298,18 +378,17 @@ GlassIsland {
                     }
                 }
 
-                // Chapters (when present)
                 Column {
                     visible: player.chapters.length > 0
                     width: parent.width; spacing: 6
-                    Rectangle { width: parent.width; height: 1; color: "#22ffffff" }
-                    Text { text: "章节列表 (" + player.chapters.length + ")"; color: "#ffffff"; font.pixelSize: 14; font.weight: Font.DemiBold }
+                    Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
+                    Text { text: "章节列表 (" + player.chapters.length + ")"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
                     Repeater {
                         model: player.chapters
                         IconButton {
                             required property int index
                             required property var modelData
-                            width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true
+                            width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                             active: player.chapterIndex === index
                             label: Theme.formatTime(modelData.time || 0) + "  " + (modelData.title || ("Chapter " + (index + 1)))
                             onClicked: player.selectChapter(index)
@@ -323,11 +402,11 @@ GlassIsland {
     Rectangle {
         visible: trackFlick.contentHeight > trackFlick.height + 2
         anchors.right: parent.right; anchors.rightMargin: 6
-        anchors.top: parent.top; anchors.topMargin: 18
-        anchors.bottom: parent.bottom; anchors.bottomMargin: 18
-        width: 4; radius: 2; color: "#20ffffff"
+        anchors.top: parent.top; anchors.topMargin: 16
+        anchors.bottom: parent.bottom; anchors.bottomMargin: 16
+        width: 3; radius: 1.5; color: "#1cffffff"
         Rectangle {
-            width: parent.width; radius: 2; color: "#88ffffff"
+            width: parent.width; radius: 1.5; color: "#78ffffff"
             height: Math.max(28, parent.height * (trackFlick.height / Math.max(1, trackFlick.contentHeight)))
             y: Math.max(0, Math.min(parent.height - height,
                 (trackFlick.contentY / Math.max(1, trackFlick.contentHeight - trackFlick.height)) * (parent.height - height)))

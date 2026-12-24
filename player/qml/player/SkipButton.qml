@@ -15,9 +15,11 @@ Item {
     readonly property var skipAction: {
         if (!player.hasMedia || player.isLiveStream || player.isAudioOnly || player.duration < 30) return null
         if (player.chapters && player.chapters.length > 1 && player.chapterIndex >= 0 && player.chapterIndex < player.chapters.length) {
-            var title = (player.chapterTitle || "").toLowerCase()
-            var isIntro = /(^|\b)(op|opening|intro|recap|片头|前情)(\b|$)/.test(title)
-            var isOutro = /(^|\b)(ed|ending|outro|credits|preview|片尾|下集预告)(\b|$)/.test(title)
+            var title = (player.chapterTitle || "").trim().toLowerCase()
+            var isIntro = /(^|[\s\-_:\[\(])(op|op\d+|opening|intro|recap)($|[\s\-_:\]\)])/.test(title)
+                       || /(片头曲?|片頭曲?|前情提要|前情回顾|前情回顧|オープニング)/.test(title)
+            var isOutro = /(^|[\s\-_:\[\(])(ed|ed\d+|ending|outro|credits|preview)($|[\s\-_:\]\)])/.test(title)
+                       || /(片尾曲?|片尾|下集预告|下集預告|エンディング)/.test(title)
             if (isIntro && player.chapterIndex + 1 < player.chapters.length) {
                 var nextStart = player.chapters[player.chapterIndex + 1].time || 0
                 if (nextStart > player.position + 2) {

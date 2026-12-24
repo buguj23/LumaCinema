@@ -74,37 +74,43 @@ QtObject {
         return "石墨"
     }
 
-    // Shell Surfaces
-    readonly property color bgWindow:        darkMode ? "#111214" : "#eff0f2"
-    readonly property color bgSidebar:       darkMode ? "#111214" : "#eff0f2"
-    readonly property color bgCanvas:        darkMode ? "#18191c" : "#f8f8f9"
-    readonly property color bgRaised:        darkMode ? "#202226" : "#ffffff"
-    readonly property color bgSunken:        darkMode ? "#141518" : "#eceef1"
-    readonly property color bgControl:       darkMode ? "#1cffffff" : "#10000000"
-    readonly property color bgControlHover:  darkMode ? "#2cffffff" : "#1c000000"
+    // Shared Tooltip Warm-Group state (Emil Kowalski / Apple Toolbar feel:
+    // first hover waits 360ms, moving to adjacent button opens tooltip at 0ms!)
+    property double tooltipWarmUntilMs: 0
+    function isTooltipWarm() { return Date.now() < tooltipWarmUntilMs }
+    function markTooltipWarm() { tooltipWarmUntilMs = Date.now() + 650 }
+
+    // Shell Surfaces (Obsidian Cinema Graphite in Dark, Cool Gallery Paper in Light)
+    readonly property color bgWindow:        darkMode ? "#0d0e11" : "#ecedf0"
+    readonly property color bgSidebar:       darkMode ? "#0d0e11" : "#ecedf0"
+    readonly property color bgCanvas:        darkMode ? "#13151a" : "#f7f8fa"
+    readonly property color bgRaised:        darkMode ? "#1b1e25" : "#ffffff"
+    readonly property color bgSunken:        darkMode ? "#101216" : "#e8eaee"
+    readonly property color bgControl:       darkMode ? "#1affffff" : "#0e000000"
+    readonly property color bgControlHover:  darkMode ? "#28ffffff" : "#18000000"
     readonly property color bgControlActive: darkMode ? "#ffffff"   : "#ffffff"
-    readonly property color fieldBg:         darkMode ? "#141518" : "#f3f4f6"
+    readonly property color fieldBg:         darkMode ? "#101216" : "#f1f3f6"
 
     // Borders
-    readonly property color borderSubtle:    darkMode ? "#1effffff" : "#16000000"
-    readonly property color borderStrong:    darkMode ? "#36ffffff" : "#26000000"
+    readonly property color borderSubtle:    darkMode ? "#1affffff" : "#14000000"
+    readonly property color borderStrong:    darkMode ? "#30ffffff" : "#24000000"
     readonly property color borderFocus:     accent
 
     // Ink / Typography
-    readonly property color ink1: darkMode ? "#f3f4f6" : "#15171c"
-    readonly property color ink2: darkMode ? "#a6adbb" : "#525866"
-    readonly property color ink3: darkMode ? "#757c8a" : "#7c8391"
-    readonly property color ink4: darkMode ? "#505662" : "#a1a7b3"
+    readonly property color ink1: darkMode ? "#f3f5f8" : "#14161b"
+    readonly property color ink2: darkMode ? "#a4acb9" : "#4e5563"
+    readonly property color ink3: darkMode ? "#717988" : "#78808f"
+    readonly property color ink4: darkMode ? "#4c5360" : "#9ca3b0"
 
     // Player Theater Palette (100% Immune to Light Mode)
     readonly property color theaterBg:          "#07080a"
-    readonly property color theaterPill:        "#eb1c1e24"
-    readonly property color theaterPillBorder:  "#34ffffff"
+    readonly property color theaterPill:        "#e0181b22"
+    readonly property color theaterPillBorder:  "#2effffff"
     readonly property color theaterInk1:        "#f5f7fa"
     readonly property color theaterInk2:        "#b4bac6"
-    readonly property color theaterGlassTint:   "#9e12141a"
-    readonly property color theaterGlassSolid:  "#f214161c"
-    readonly property color theaterGlassBorder: "#32ffffff"
+    readonly property color theaterGlassTint:   "#a8101319"
+    readonly property color theaterGlassSolid:  "#f413161d"
+    readonly property color theaterGlassBorder: "#30ffffff"
 
     // Spec Badge & Status Colors
     readonly property color badge4k:    "#3b82f6"
@@ -121,9 +127,11 @@ QtObject {
     readonly property int radiusControl: 9
     readonly property int radiusPill:    999
 
-    readonly property int durFast: reducedMotion ? 0 : 110
-    readonly property int durBase: reducedMotion ? 0 : 180
-    readonly property int durSlow: reducedMotion ? 0 : 280
+    readonly property int durPress:  reducedMotion ? 0 : 95
+    readonly property int durFast:   reducedMotion ? 0 : 120
+    readonly property int durBase:   reducedMotion ? 0 : 190
+    readonly property int durDrawer: reducedMotion ? 0 : 210
+    readonly property int durSlow:   reducedMotion ? 0 : 280
 
     // Dynamically resolved modern sans-serif & monospace fonts (ZERO NSimSun fallback!)
     readonly property string fontSans: (typeof appFonts !== "undefined" && appFonts && appFonts.sans) ? appFonts.sans : "Noto Sans CJK SC"

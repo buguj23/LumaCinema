@@ -60,4 +60,27 @@ QString UrlSanitizer::privateRuntimeDir() {
 #endif
 }
 
+QString UrlSanitizer::sanitizeFileBaseName(const QString &baseName) {
+    QString safe;
+    safe.reserve(baseName.size());
+    for (const QChar ch : baseName) {
+        if (ch.unicode() < 32 || ch == QLatin1Char('/') || ch == QLatin1Char('\\') ||
+            ch == QLatin1Char(':') || ch == QLatin1Char('*') || ch == QLatin1Char('?') ||
+            ch == QLatin1Char('"') || ch == QLatin1Char('<') || ch == QLatin1Char('>') ||
+            ch == QLatin1Char('|') || ch.isSpace()) {
+            safe.append(QLatin1Char('_'));
+        } else {
+            safe.append(ch);
+        }
+    }
+    while (safe.contains(QStringLiteral(".."))) {
+        safe.replace(QStringLiteral(".."), QStringLiteral("_"));
+    }
+    while (safe.startsWith(QLatin1Char('.')) || safe.startsWith(QLatin1Char('_'))) {
+        safe.remove(0, 1);
+    }
+    if (safe.size() > 80) safe.truncate(80);
+    return safe.isEmpty() ? QStringLiteral("ticket") : safe;
+}
+
 } // namespace luma

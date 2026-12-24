@@ -67,18 +67,23 @@ Rectangle {
                     for (var i = 0; i < samples.length; ++i) {
                         if (samples[i] > maxV) maxV = samples[i]
                     }
-                    // Grid lines
+                    // Reserve top 16px headroom so top-right bitrate label NEVER overlaps the sparkline
+                    var topPad = 16
+                    var bottomPad = 3
+                    var plotH = Math.max(8, height - topPad - bottomPad)
+
+                    // Grid line at mid-range of plot area
                     ctx.strokeStyle = "rgba(255,255,255,0.10)"
                     ctx.lineWidth = 1
                     ctx.beginPath()
-                    ctx.moveTo(0, height * 0.5); ctx.lineTo(width, height * 0.5)
+                    ctx.moveTo(0, topPad + plotH * 0.5); ctx.lineTo(width, topPad + plotH * 0.5)
                     ctx.stroke()
 
-                    // Area fill
+                    // Sparkline
                     ctx.beginPath()
                     for (var j = 0; j < samples.length; ++j) {
                         var px = (j / Math.max(1, samples.length - 1)) * width
-                        var py = height - (Math.min(samples[j], maxV) / maxV) * (height - 6) - 3
+                        var py = topPad + plotH - (Math.min(samples[j], maxV) / maxV) * plotH
                         if (j === 0) ctx.moveTo(px, py)
                         else ctx.lineTo(px, py)
                     }
@@ -88,29 +93,52 @@ Rectangle {
                 }
             }
 
-            Text {
-                anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 5
-                text: {
-                    var samples = player.bitrateHistory || []
-                    var cur = player.videoBitrateKbps > 0.1
-                              ? player.videoBitrateKbps
-                              : (samples.length > 0 ? samples[samples.length - 1] : 0)
-                    if (cur >= 1000.0) return (cur / 1000.0).toFixed(2) + " Mbps"
-                    if (cur > 0.1) return Math.round(cur) + " kbps"
-                    return "采样中..."
+            Rectangle {
+                anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 4
+                height: 16; width: brValTxt.implicitWidth + 10; radius: 4
+                color: "#cc080a0f"
+                Text {
+                    id: brValTxt
+                    anchors.centerIn: parent
+                    text: {
+                        if (player.isAudioOnly) {
+                            var aK = player.liveStats.audioBitrateKbps || player.mediaInfo.audioBitrateKbps || 0
+                            if (aK >= 1000.0) return (aK / 1000.0).toFixed(2) + " Mbps (音频)"
+                            if (aK > 0.1) return Math.round(aK) + " kbps (音频)"
+                            return "采样中..."
+                        }
+                        var liveK = player.liveStats.videoBitrateKbps !== undefined ? player.liveStats.videoBitrateKbps : (player.mediaInfo.videoBitrateKbps || 0)
+                        var estFlag = (player.liveStats.bitrateEstimated !== undefined) ? !!player.liveStats.bitrateEstimated : !!player.mediaInfo.bitrateEstimated
+                        if (!estFlag && liveK > 0.1) {
+                            return liveK >= 1000.0 ? ((liveK / 1000.0).toFixed(2) + " Mbps") : (Math.round(liveK) + " kbps")
+                        }
+                        var avg = player.liveStats.avgVideoBitrateKbps || player.mediaInfo.avgVideoBitrateKbps || player.videoBitrateKbps || 0
+                        if (avg >= 1000.0) return "平均 ~" + (avg / 1000.0).toFixed(2) + " Mbps"
+                        if (avg > 0.1) return "平均 ~" + Math.round(avg) + " kbps"
+                        return "采样中..."
+                    }
+                    color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.DemiBold
                 }
-                color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.DemiBold
             }
         }
 
         Repeater {
             model: [
-                { k: "视频解码", v: ((player.mediaInfo.videoCodec || "-").toUpperCase()) + " · " + (player.mediaInfo.width || 0) + "×" + (player.mediaInfo.height || 0) + " · " + (player.hwdecActive || "sw") },
+                { k: "视频解码", v: player.isAudioOnly
+                                  ? "纯音频模式"
+                                  : (((player.mediaInfo.videoCodec || "-").toUpperCase())
+                                     + ((player.mediaInfo.bitDepth || 0) >= 10 ? (" " + player.mediaInfo.bitDepth + "-bit") : "")
+                                     + " · " + (player.mediaInfo.width || 0) + "×" + (player.mediaInfo.height || 0)
+                                     + " · " + (player.hwdecActive || "sw")
+                                     + (player.mediaInfo.pixelFormat ? (" (" + player.mediaInfo.pixelFormat + ")") : "")) },
                 { k: "帧率 / 丢帧", v: ((player.liveStats.estimatedFps || player.mediaInfo.fps || 0).toFixed(2)) + " fps · 丢帧 " + (player.liveStats.droppedFrames || 0) + " / VO " + (player.liveStats.voDroppedFrames || 0) },
                 { k: "音画同步", v: ((player.liveStats.avSyncMs || 0).toFixed(2)) + " ms · 缓存 " + ((player.liveStats.cacheDurationSec || 0).toFixed(1)) + "s (" + Math.round(player.liveStats.cacheSpeedKBps || 0) + " KB/s)" },
                 { k: "色彩管线", v: (player.mediaInfo.primaries || "bt.709") + " / " + (player.mediaInfo.gamma || "bt.1886") + (player.hdrFormatTag ? (" · " + player.hdrFormatTag) : " · SDR") },
                 { k: "色调 / 增强", v: player.toneMode + " (" + player.toneLiftFactor.toFixed(2) + "×) · " + player.shaderPreset + (player.enhanceEnabled ? (" + CAS " + Math.round(player.enhanceStrength * 100) + "%") : "") },
-                { k: "音频 / 显存", v: ((player.mediaInfo.audioCodec || "-").toUpperCase()) + " " + (player.mediaInfo.audioChannels || "") + " · VRAM " + Math.round(vulkan.vramUsedMB) + "/" + Math.round(vulkan.vramBudgetMB) + " MB" }
+                { k: "音频 / 显存", v: ((player.mediaInfo.audioCodec || "-").toUpperCase())
+                                  + ((player.mediaInfo.audioBitDepth || 0) >= 24 ? (" " + player.mediaInfo.audioBitDepth + "b") : "")
+                                  + " " + (player.mediaInfo.audioChannels || "")
+                                  + " · VRAM " + Math.round(vulkan.vramUsedMB) + "/" + Math.round(vulkan.vramBudgetMB) + " MB" }
             ]
             Row {
                 required property var modelData

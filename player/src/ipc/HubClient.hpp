@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/MediaLibraryModel.hpp"
 #include "core/SafeDispatch.hpp"
 
 #include <QObject>
@@ -27,6 +28,7 @@ class HubClient : public QObject {
     Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
     Q_PROPERTY(QString socketPath READ socketPath CONSTANT)
     Q_PROPERTY(QVariantList libraryItems READ libraryItems NOTIFY libraryChanged)
+    Q_PROPERTY(luma::MediaLibraryModel *libraryModel READ libraryModel CONSTANT)
     Q_PROPERTY(QVariantList historyItems READ historyItems NOTIFY historyChanged)
     Q_PROPERTY(QVariantList favoriteItems READ favoriteItems NOTIFY favoritesChanged)
     Q_PROPERTY(QVariantList folderBookmarks READ folderBookmarks NOTIFY foldersChanged)
@@ -47,6 +49,7 @@ class HubClient : public QObject {
     Q_PROPERTY(QVariantMap mcpInfo READ mcpInfo NOTIFY mcpInfoChanged)
     Q_PROPERTY(int pendingThumbs READ pendingThumbs NOTIFY thumbStatusChanged)
     Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
+    Q_PROPERTY(bool generatingTicket READ generatingTicket NOTIFY ticketGenerationChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusChanged)
     Q_PROPERTY(QString defaultVideosDir READ defaultVideosDir CONSTANT)
 
@@ -62,6 +65,7 @@ public:
     bool connected() const { return m_connected; }
     QString socketPath() const { return m_socketPath; }
     QVariantList libraryItems() const { return m_libraryItems; }
+    MediaLibraryModel *libraryModel() const { return m_libraryModel; }
     QVariantList historyItems() const { return m_historyItems; }
     QVariantList favoriteItems() const { return m_favoriteItems; }
     QVariantList folderBookmarks() const { return m_folderBookmarks; }
@@ -82,6 +86,7 @@ public:
     QVariantMap mcpInfo() const { return m_mcpInfo; }
     int pendingThumbs() const { return m_pendingThumbs; }
     bool scanning() const { return m_scanning; }
+    bool generatingTicket() const { return m_generatingTicket; }
     QString statusMessage() const { return m_statusMessage; }
     QString defaultVideosDir() const { return m_defaultVideosDir; }
 
@@ -98,13 +103,15 @@ public:
     Q_INVOKABLE void removeFolderBookmark(const QString &path, bool deleteItems = true);
     Q_INVOKABLE void refreshFolders();
 
-    Q_INVOKABLE void saveProgress(const QString &path, const QString &title, double position, double duration, int sourceId = 0);
+    Q_INVOKABLE void saveProgress(const QString &path, const QString &title, double position, double duration, int sourceId = 0, bool completed = false);
     Q_INVOKABLE void refreshHistory();
     Q_INVOKABLE void removeHistory(const QString &path);
     Q_INVOKABLE void clearHistory();
 
     Q_INVOKABLE void toggleFavorite(const QString &path, int sourceId = 0);
+    Q_INVOKABLE void setFavoriteBatch(const QStringList &paths, bool favorite, int sourceId = 0);
     Q_INVOKABLE void toggleWatched(const QString &path);
+    Q_INVOKABLE void setWatchedBatch(const QStringList &paths, bool watched);
     Q_INVOKABLE void refreshFavorites();
 
     Q_INVOKABLE void generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs = QString(), int sourceId = 0);
@@ -149,6 +156,8 @@ signals:
     void mcpInfoChanged();
     void thumbStatusChanged();
     void scanningChanged();
+    void ticketGenerationChanged();
+    void ticketCreated(bool ok);
     void statusChanged();
     void toastMessage(const QString &msg, bool isError);
     void resolvedStreamReady(const QString &path, double resumeSec, const QString &title, const QStringList &httpHeaders, int sourceId);
@@ -159,12 +168,13 @@ private:
     void setConnectedState(bool connected);
     void startThumbPolling(int initialPending);
     void pollThumbStatus();
-    void patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll = false);
+    void patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll = false, bool completed = false);
 
     QString m_socketPath;
     QString m_defaultVideosDir;
     bool m_connected = false;
     bool m_scanning = false;
+    bool m_generatingTicket = false;
     int m_pendingThumbs = 0;
     int m_lastPolledPending = 0;
     QTimer *m_thumbPollTimer = nullptr;
@@ -177,6 +187,7 @@ private:
     QString m_lastIptvQuery;
 
     QVariantList m_libraryItems;
+    MediaLibraryModel *m_libraryModel = nullptr;
     QVariantList m_historyItems;
     QVariantList m_favoriteItems;
     QVariantList m_folderBookmarks;

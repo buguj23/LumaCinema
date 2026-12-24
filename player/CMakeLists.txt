@@ -23,7 +23,12 @@ qt_standard_project_setup(REQUIRES 6.8)
 add_library(luma-core STATIC
     src/core/HwDecRouter.hpp
     src/core/HwDecRouter.cpp
+    src/core/MediaHelpers.hpp
+    src/core/MediaLibraryModel.hpp
+    src/core/MediaLibraryModel.cpp
     src/core/SafeDispatch.hpp
+    src/core/SingleInstanceGuard.hpp
+    src/core/SingleInstanceGuard.cpp
     src/core/UrlSanitizer.hpp
     src/core/UrlSanitizer.cpp
     src/ipc/HubClient.hpp
@@ -86,6 +91,7 @@ qt_add_qml_module(luma-cinema
         qml/player/MusicStage.qml
         qml/player/StatsOverlay.qml
         qml/player/ChannelsCard.qml
+        qml/player/QueueCard.qml
         qml/player/SkipButton.qml
         qml/views/LibraryView.qml
         qml/views/ServersView.qml
@@ -137,6 +143,12 @@ target_compile_options(luma-cinema PRIVATE -Wall -Wextra -Wno-unused-parameter)
 install(TARGETS luma-cinema RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES "${CMAKE_SOURCE_DIR}/shaders/luma_direct_pipeline.glsl"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/lumacinema/shaders")
+install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.lumacinema.LumaCinema.desktop"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.lumacinema.LumaCinema.svg"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.lumacinema.LumaCinema.metainfo.xml"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/metainfo")
 
 # C++ Unit Tests (CTest)
 add_executable(luma_unit_tests tests/unit_tests.cpp)

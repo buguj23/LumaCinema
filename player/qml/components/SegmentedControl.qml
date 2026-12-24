@@ -1,5 +1,6 @@
 import QtQuick
 
+// Tactile Gliding-Pill Segmented Control (smooth OutQuint sliding indicator + pointer-down feedback)
 Rectangle {
     id: seg
     height: 32
@@ -9,9 +10,48 @@ Rectangle {
     property var currentValue: null
     signal selected(var value)
 
-    color: onDarkSurface ? "#24ffffff" : Theme.bgSunken
+    readonly property int currentIndex: {
+        for (var i = 0; i < options.length; ++i) {
+            if (options[i].value === currentValue) return i
+        }
+        return -1
+    }
+    readonly property real itemWidth: (width - 6) / Math.max(1, options.length)
+
+    color: onDarkSurface ? "#1effffff" : Theme.bgSunken
     border.width: 1
-    border.color: onDarkSurface ? "#18ffffff" : Theme.borderSubtle
+    border.color: onDarkSurface ? "#1affffff" : Theme.borderSubtle
+
+    // Smoothly gliding active capsule indicator
+    Rectangle {
+        id: activePill
+        visible: seg.currentIndex >= 0
+        x: 3 + seg.currentIndex * seg.itemWidth
+        y: 3
+        width: Math.max(0, seg.itemWidth)
+        height: Math.max(0, seg.height - 6)
+        radius: Theme.radiusPill
+        color: seg.onDarkSurface ? "#3cffffff" : (Theme.darkMode ? "#2a2f3a" : "#ffffff")
+        border.width: 1
+        border.color: seg.onDarkSurface ? "#36ffffff" : (Theme.darkMode ? "#24ffffff" : Theme.borderSubtle)
+
+        Behavior on x {
+            enabled: !Theme.reducedMotion
+            NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint }
+        }
+        Behavior on width {
+            enabled: !Theme.reducedMotion
+            NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint }
+        }
+
+        // Subtle 1px top specular catch-light
+        Rectangle {
+            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+            anchors.leftMargin: 10; anchors.rightMargin: 10; anchors.topMargin: 1
+            height: 1; radius: 0.5
+            color: seg.onDarkSurface ? "#40ffffff" : (Theme.darkMode ? "#26ffffff" : "#ffffff")
+        }
+    }
 
     Row {
         anchors.fill: parent
@@ -20,28 +60,29 @@ Rectangle {
         Repeater {
             model: seg.options
 
-            Rectangle {
+            Item {
                 required property var modelData
                 readonly property bool isCurrent: seg.currentValue === modelData.value
-                width: (seg.width - 6) / Math.max(1, seg.options.length)
+                width: seg.itemWidth
                 height: parent.height
-                radius: Theme.radiusPill
-                color: {
-                    if (seg.onDarkSurface) {
-                        return isCurrent ? "#42ffffff" : (ma.containsMouse ? "#1affffff" : "transparent")
-                    }
-                    return isCurrent ? Theme.bgRaised : (ma.containsMouse ? Theme.bgControl : "transparent")
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: Theme.radiusPill
+                    color: (!isCurrent && ma.containsMouse)
+                           ? (seg.onDarkSurface ? "#14ffffff" : Theme.bgControl)
+                           : "transparent"
+                    Behavior on color { ColorAnimation { duration: Theme.durFast } }
                 }
-                border.width: (!seg.onDarkSurface && isCurrent) ? 1 : 0
-                border.color: Theme.borderSubtle
-                Behavior on color { ColorAnimation { duration: Theme.durFast } }
 
                 Text {
                     anchors.centerIn: parent
                     text: modelData.label
+                    scale: (ma.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
+                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                     color: {
-                        if (seg.onDarkSurface) return isCurrent ? "#ffffff" : "#cfd5df"
-                        return isCurrent ? Theme.ink1 : Theme.ink2
+                        if (seg.onDarkSurface) return isCurrent ? "#ffffff" : (ma.containsMouse ? "#eef2f8" : "#c4cbd8")
+                        return isCurrent ? Theme.ink1 : (ma.containsMouse ? Theme.ink1 : Theme.ink2)
                     }
                     font.family: Theme.fontSans
                     font.pixelSize: 12

@@ -1,6 +1,9 @@
+pub mod nfo;
+
 use crate::db::{LibraryDb, MediaItem};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -98,10 +101,18 @@ pub fn thumb_cache_path(media_path: &Path, cache_dir: &Path) -> PathBuf {
     cache_dir.join(format!("thumb_{h:016x}.jpg"))
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingEnrichJob {
+    pub path: PathBuf,
+    pub needs_thumb: bool,
+    pub existing_art_path: Option<PathBuf>,
+}
+
 /// Instant pure-metadata batch scan (NO synchronous ffmpeg fork inside the scan loop!).
-/// Returns `(indexed, pruned, missing_thumbnail_paths)` so thumbnails are generated
-/// asynchronously in a bounded, timeout-protected background worker queue.
-pub fn scan_directory(db: &LibraryDb, root: &Path, thumb_cache_dir: &Path) -> (usize, usize, Vec<PathBuf>) {
+/// Returns `(indexed, pruned, pending_enrichment_jobs)` so both ffprobe stream probing (even for
+/// files with local `poster.jpg` or audio-only tracks) and thumbnail generation run asynchronously
+/// in a bounded, timeout-protected background worker queue.
+pub fn scan_directory(db: &LibraryDb, root: &Path, thumb_cache_dir: &Path) -> (usize, usize, Vec<PendingEnrichJob>) {
     if !root.exists() {
         return (0, 0, Vec::new());
     }
@@ -110,7 +121,7 @@ pub fn scan_directory(db: &LibraryDb, root: &Path, thumb_cache_dir: &Path) -> (u
     let _ = db.add_folder_bookmark("", &root_str);
 
     let mut batch: Vec<MediaItem> = Vec::new();
-    let mut pending_thumbs: Vec<PathBuf> = Vec::new();
+    let mut needs_thumb_set: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for entry in WalkDir::new(root)
         .follow_links(true)
@@ -131,24 +142,62 @@ pub fn scan_directory(db: &LibraryDb, root: &Path, thumb_cache_dir: &Path) -> (u
         }
 
         let file_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled");
-        let meta = parse_filename_metadata(file_name, &ext);
+        let is_extra = is_extra_media_path(path, root, file_name);
+        let mut meta = parse_filename_metadata(file_name, &ext);
+        // For clean BDRip filenames (e.g. `Chou Kaguya-hime!.mkv` inside `[H-Enc] ... (BDRip 1080p HEVC FLAC)`),
+        // inherit technical badges from immediate parent folder ONLY for main features (never for Extra/Menu.mkv!)
+        if !is_extra && meta.badges.is_empty()
+            && let Some(parent_name) = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str())
+        {
+            let parent_meta = parse_filename_metadata(parent_name, &ext);
+            for b in parent_meta.badges {
+                if !meta.badges.iter().any(|x| x.eq_ignore_ascii_case(&b)) {
+                    meta.badges.push(b);
+                }
+            }
+            if meta.year.is_none() {
+                meta.year = parent_meta.year;
+            }
+        }
         let size_bytes = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
-        let (mut poster_path, backdrop_path) = find_local_artwork(path, file_name);
+        let (mut poster_path, backdrop_path, clearlogo_path) = find_local_artwork(path, file_name);
+        let nfo_meta = nfo::find_and_parse_nfo(path, file_name, is_extra);
+        // For TV episodes (`SxxExx` or `<episodedetails>`), keep the series title intact
+        // (`<showtitle>` / `tvshow.nfo` > parsed filename series name) so MediaLibraryModel
+        // groups all episodes of the show cleanly instead of splitting by per-episode title!
+        let title = if meta.season_episode.is_some() || nfo_meta.is_episode {
+            nfo_meta.show_title.unwrap_or(meta.title)
+        } else {
+            nfo_meta.title.unwrap_or(meta.title)
+        };
+        let overview = if let Some(ref ep_title) = nfo_meta.episode_title
+            && !ep_title.eq_ignore_ascii_case(&title)
+        {
+            if nfo_meta.overview.is_empty() {
+                ep_title.clone()
+            } else {
+                format!("{ep_title} — {}", nfo_meta.overview)
+            }
+        } else {
+            nfo_meta.overview
+        };
+        let year = nfo_meta.year.or(meta.year);
 
-        if poster_path.is_empty() && !NON_THUMB_EXTS.contains(&ext.as_str()) {
+        let path_str = path.to_string_lossy().to_string();
+        if poster_path.is_empty() {
             let cached = thumb_cache_path(path, thumb_cache_dir);
             if cached.is_file() && cached.metadata().map(|m| m.len() > 256).unwrap_or(false) {
                 poster_path = cached.to_string_lossy().to_string();
-            } else {
-                pending_thumbs.push(path.to_path_buf());
+            } else if !NON_THUMB_EXTS.contains(&ext.as_str()) {
+                needs_thumb_set.insert(path_str.clone());
             }
         }
 
         batch.push(MediaItem {
             id: 0,
-            path: path.to_string_lossy().to_string(),
-            title: meta.title,
-            year: meta.year,
+            path: path_str,
+            title,
+            year,
             season_episode: meta.season_episode,
             container: ext,
             badges: meta.badges,
@@ -163,29 +212,55 @@ pub fn scan_directory(db: &LibraryDb, root: &Path, thumb_cache_dir: &Path) -> (u
             poster_path,
             backdrop_path,
             source_id: 0,
+            is_extra,
+            overview,
+            rating: nfo_meta.rating,
+            clearlogo_path,
+            accent_color: String::new(),
         });
     }
 
     let (indexed, pruned) = db.batch_sync_folder(&root_str, &batch).unwrap_or((0, 0));
-    if pruned > 0 {
-        let _ = db.prune_orphan_thumbnails(thumb_cache_dir);
+    let _ = db.prune_orphan_thumbnails(thumb_cache_dir);
+
+    // Enqueue background ffprobe + ambient color extraction for ANY media file still missing
+    // duration_sec or accent_color (including videos with local poster.jpg and audio-only FLAC/MP3 tracks!).
+    let all_paths: Vec<String> = batch.iter().map(|m| m.path.clone()).collect();
+    let missing_enrich = db.paths_missing_duration(&all_paths);
+    let mut pending_jobs: Vec<PendingEnrichJob> = Vec::new();
+    for item in batch {
+        let needs_thumb = needs_thumb_set.contains(&item.path);
+        if needs_thumb || missing_enrich.contains(&item.path) {
+            let existing_art_path = if !item.backdrop_path.is_empty() {
+                Some(PathBuf::from(&item.backdrop_path))
+            } else if !item.poster_path.is_empty() {
+                Some(PathBuf::from(&item.poster_path))
+            } else {
+                None
+            };
+            pending_jobs.push(PendingEnrichJob {
+                path: PathBuf::from(item.path),
+                needs_thumb,
+                existing_art_path,
+            });
+        }
     }
-    (indexed, pruned, pending_thumbs)
+    (indexed, pruned, pending_jobs)
 }
 
-/// Spawns globally bounded background thumbnail generation (max 2 concurrent ffmpeg workers
-/// across ALL scans, atomic `.tmp` rename, 5s hard timeout each, live pending counter).
-pub fn spawn_background_thumbnails(db: LibraryDb, paths: Vec<PathBuf>, thumb_cache_dir: PathBuf) {
-    if paths.is_empty() {
+/// Spawns globally bounded background thumbnail + ffprobe metadata + embedded cover + ambient color enrichment
+/// (max 2 concurrent workers across ALL scans, atomic `.tmp` rename, duration-proportional seek, live pending counter).
+pub fn spawn_background_thumbnails(db: LibraryDb, jobs: Vec<PendingEnrichJob>, thumb_cache_dir: PathBuf) {
+    if jobs.is_empty() {
         return;
     }
-    PENDING_THUMBS.fetch_add(paths.len(), Ordering::AcqRel);
+    PENDING_THUMBS.fetch_add(jobs.len(), Ordering::AcqRel);
     tokio::spawn(async move {
         let _ = std::fs::create_dir_all(&thumb_cache_dir);
         let sem = thumb_semaphore();
-        let mut handles = Vec::with_capacity(paths.len());
+        let mut handles = Vec::with_capacity(jobs.len());
 
-        for media_path in paths {
+        for job in jobs {
             let db_c = db.clone();
             let cache_c = thumb_cache_dir.clone();
             let sem_c = sem.clone();
@@ -194,9 +269,39 @@ pub fn spawn_background_thumbnails(db: LibraryDb, paths: Vec<PathBuf>, thumb_cac
                 let Ok(_permit) = sem_c.acquire_owned().await else {
                     return;
                 };
-                if let Some(thumb) = generate_thumbnail_async(&media_path, &cache_c).await {
-                    let mp = media_path.to_string_lossy().to_string();
-                    let _ = tokio::task::spawn_blocking(move || db_c.update_poster_path(&mp, &thumb)).await;
+                let probe = probe_media_info(&job.path).await;
+                let mut thumb = if job.needs_thumb {
+                    generate_thumbnail_with_duration_async(&job.path, &cache_c, probe.duration_sec).await
+                } else {
+                    None
+                };
+                // Extract embedded album art (`attached_pic` stream index) for FLAC/MP3/M4A/MKV when no local poster exists!
+                if thumb.is_none()
+                    && job.existing_art_path.is_none()
+                    && let Some(pic_idx) = probe.attached_pic_stream_index
+                {
+                    thumb = extract_embedded_cover_async(&job.path, &cache_c, pic_idx).await;
+                }
+                let art_for_accent: Option<PathBuf> = job
+                    .existing_art_path
+                    .clone()
+                    .or_else(|| thumb.as_deref().map(PathBuf::from));
+                let accent = match art_for_accent {
+                    Some(ref ap) => extract_image_accent_hex(ap).await,
+                    None => None,
+                };
+                if thumb.is_some() || probe.duration_sec.is_some() || !probe.badges.is_empty() || accent.is_some() {
+                    let mp = job.path.to_string_lossy().to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        db_c.update_probed_metadata(
+                            &mp,
+                            thumb.as_deref(),
+                            probe.duration_sec,
+                            &probe.badges,
+                            accent.as_deref(),
+                        )
+                    })
+                    .await;
                 }
             }));
         }
@@ -207,6 +312,135 @@ pub fn spawn_background_thumbnails(db: LibraryDb, paths: Vec<PathBuf>, thumb_cac
     });
 }
 
+#[derive(Default)]
+struct ProbedMedia {
+    duration_sec: Option<f64>,
+    badges: Vec<String>,
+    attached_pic_stream_index: Option<u32>,
+}
+
+async fn probe_media_info(media_path: &Path) -> ProbedMedia {
+    let mut cmd = TokioCommand::new("ffprobe");
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=index,codec_type,codec_name,width,height,pix_fmt,color_transfer,bits_per_raw_sample,sample_rate,profile:stream_disposition=attached_pic",
+            "-of",
+            "json",
+            &media_path.to_string_lossy(),
+        ]);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
+        return ProbedMedia::default();
+    };
+    if !out.status.success() {
+        return ProbedMedia::default();
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return ProbedMedia::default();
+    };
+
+    let mut info = ProbedMedia::default();
+    if let Some(d) = json
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        && d.is_finite()
+        && d > 0.5
+    {
+        info.duration_sec = Some(d);
+    }
+
+    let mut push_badge = |b: &str| {
+        if !info.badges.iter().any(|x| x.eq_ignore_ascii_case(b)) {
+            info.badges.push(b.to_string());
+        }
+    };
+
+    if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
+        for s in streams {
+            let ctype = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+            let cname = s.get("codec_name").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+            let attached_pic = s
+                .get("disposition")
+                .and_then(|d| d.get("attached_pic"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                != 0;
+            if attached_pic && info.attached_pic_stream_index.is_none() {
+                info.attached_pic_stream_index = s.get("index").and_then(|v| v.as_u64()).map(|n| n as u32);
+            }
+            if ctype == "video" && !attached_pic {
+                let w = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                let h = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                if w >= 3600 || h >= 2000 {
+                    push_badge("4K");
+                } else if w >= 1800 || h >= 1000 {
+                    push_badge("1080P");
+                } else if w >= 1200 || h >= 700 {
+                    push_badge("720P");
+                }
+
+                match cname.as_str() {
+                    "hevc" | "h265" => push_badge("HEVC"),
+                    "av1" => push_badge("AV1"),
+                    "h264" => push_badge("AVC"),
+                    _ => {}
+                }
+
+                let pix = s.get("pix_fmt").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                let bits = s.get("bits_per_raw_sample").and_then(|v| v.as_str()).unwrap_or("");
+                if pix.contains("10le") || pix.contains("10be") || pix.contains("p010") || bits == "10" {
+                    push_badge("10-bit");
+                }
+
+                let ct = s.get("color_transfer").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                if ct == "smpte2084" || ct == "arib-std-b67" {
+                    push_badge("HDR");
+                }
+            } else if ctype == "audio" {
+                let profile = s.get("profile").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                let sample_rate = s
+                    .get("sample_rate")
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let bits_raw = s
+                    .get("bits_per_raw_sample")
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let is_lossless_codec = matches!(
+                    cname.as_str(),
+                    "flac" | "alac" | "ape" | "wavpack" | "dsd_lsbf" | "dsd_msbf" | "dsd_lsbf_planar" | "dsd_msbf_planar"
+                ) || cname.starts_with("pcm_");
+                // JAS Hi-Res Audio standard: lossless stream with sample_rate > 48 kHz OR bit depth >= 24-bit
+                if is_lossless_codec && (sample_rate > 48_000 || bits_raw >= 24 || cname.starts_with("dsd_")) {
+                    push_badge("Hi-Res");
+                }
+                match cname.as_str() {
+                    "flac" => push_badge("FLAC"),
+                    "truehd" => {
+                        if profile.contains("atmos") {
+                            push_badge("Atmos");
+                        } else {
+                            push_badge("TrueHD");
+                        }
+                    }
+                    "eac3" if profile.contains("atmos") => push_badge("Atmos"),
+                    "dts" if profile.contains("ma") || profile.contains("hd") => push_badge("DTS-HD"),
+                    _ => {}
+                }
+            }
+        }
+    }
+    info
+}
+
 async fn run_ffmpeg_thumb(media_path: &Path, out: &Path, seek_sec: Option<&str>, width: u32) -> bool {
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = out.with_extension(format!("tmp.{}.{seq}.jpg", std::process::id()));
@@ -214,6 +448,9 @@ async fn run_ffmpeg_thumb(media_path: &Path, out: &Path, seek_sec: Option<&str>,
 
     let mut cmd = TokioCommand::new("ffmpeg");
     cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .args(["-y", "-hide_banner", "-loglevel", "error"]);
     if let Some(ss) = seek_sec {
         cmd.args(["-ss", ss]);
@@ -230,7 +467,7 @@ async fn run_ffmpeg_thumb(media_path: &Path, out: &Path, seek_sec: Option<&str>,
         &tmp.to_string_lossy(),
     ]);
 
-    let ok = match tokio::time::timeout(Duration::from_secs(5), cmd.status()).await {
+    let ok = match tokio::time::timeout(Duration::from_secs(6), cmd.status()).await {
         Ok(Ok(st)) => st.success() && tmp.is_file() && tmp.metadata().map(|m| m.len() > 256).unwrap_or(false),
         _ => false,
     };
@@ -246,12 +483,27 @@ async fn run_ffmpeg_thumb(media_path: &Path, out: &Path, seek_sec: Option<&str>,
     false
 }
 
-pub async fn generate_thumbnail_async(media_path: &Path, cache_dir: &Path) -> Option<String> {
+async fn generate_thumbnail_with_duration_async(
+    media_path: &Path,
+    cache_dir: &Path,
+    duration_sec: Option<f64>,
+) -> Option<String> {
     let out = thumb_cache_path(media_path, cache_dir);
     if out.is_file() && out.metadata().map(|m| m.len() > 256).unwrap_or(false) {
         return Some(out.to_string_lossy().to_string());
     }
-    if run_ffmpeg_thumb(media_path, &out, Some("3"), 480).await {
+    // Duration-proportional seek avoids 3s studio logo / white fade-in on real movies & anime BDRips!
+    let target_sec = match duration_sec {
+        Some(d) if d >= 120.0 => (d * 0.12).clamp(15.0, 300.0),
+        Some(d) if d >= 20.0 => (d * 0.15).clamp(4.0, 20.0),
+        Some(d) if d > 2.0 => (d * 0.25).max(1.0),
+        _ => 3.0,
+    };
+    let ss = format!("{target_sec:.1}");
+    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 480).await {
+        return Some(out.to_string_lossy().to_string());
+    }
+    if target_sec > 3.5 && run_ffmpeg_thumb(media_path, &out, Some("3"), 480).await {
         return Some(out.to_string_lossy().to_string());
     }
     if run_ffmpeg_thumb(media_path, &out, None, 480).await {
@@ -260,7 +512,47 @@ pub async fn generate_thumbnail_async(media_path: &Path, cache_dir: &Path) -> Op
     None
 }
 
-/// Fast on-demand scrubber frame preview (cached by 2-second bucket in `cache_dir/scrub/`).
+/// LRU disk cap for `thumbs/scrub/` preview frames (prevents unbounded growth over time).
+pub fn prune_scrub_cache_dir(scrub_dir: &Path, max_bytes: u64, max_files: usize) -> usize {
+    if !scrub_dir.is_dir() {
+        return 0;
+    }
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(scrub_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && let Ok(meta) = ent.metadata()
+            {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                total_bytes = total_bytes.saturating_add(len);
+                entries.push((p, len, mtime));
+            }
+        }
+    }
+    if entries.len() <= max_files && total_bytes <= max_bytes {
+        return 0;
+    }
+    // Oldest first
+    entries.sort_by_key(|(_, _, mt)| *mt);
+    let mut removed = 0usize;
+    let mut remaining_files = entries.len();
+    for (p, len, _) in entries {
+        if remaining_files <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+            remaining_files = remaining_files.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+    removed
+}
+
+/// Fast on-demand scrubber frame preview (cached by 2-second bucket in `cache_dir/scrub/` with LRU cap).
 pub async fn generate_scrubber_frame_async(media_path: &Path, timestamp_sec: f64, cache_dir: &Path) -> Option<String> {
     if !media_path.is_file() {
         return None;
@@ -280,6 +572,7 @@ pub async fn generate_scrubber_frame_async(media_path: &Path, timestamp_sec: f64
     let _permit = preview_semaphore().acquire_owned().await.ok()?;
     let ss = format!("{bucket}");
     if run_ffmpeg_thumb(media_path, &out, Some(&ss), 240).await {
+        let _ = prune_scrub_cache_dir(&scrub_dir, 100 * 1024 * 1024, 300);
         return Some(out.to_string_lossy().to_string());
     }
     None
@@ -287,7 +580,10 @@ pub async fn generate_scrubber_frame_async(media_path: &Path, timestamp_sec: f64
 
 async fn probe_duration_and_hdr(media_path: &Path) -> (f64, bool) {
     let mut cmd = TokioCommand::new("ffprobe");
-    cmd.kill_on_drop(true).args([
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
         "-v",
         "error",
         "-select_streams",
@@ -326,6 +622,41 @@ async fn probe_duration_and_hdr(media_path: &Path) -> (f64, bool) {
     (dur, is_hdr)
 }
 
+/// Saturation-weighted dominant color from a small RGB24 thumbnail (`16x9`).
+/// Prevents rich multi-hue frames (like SMPTE bars or vivid anime) from collapsing into flat gray
+/// while preserving genuinely black, white, or monochrome scenes faithfully.
+fn dominant_rgb_hex(rgb: &[u8]) -> Option<String> {
+    if rgb.len() < 3 {
+        return None;
+    }
+    let mut wr = 0.0f64;
+    let mut wg = 0.0f64;
+    let mut wb = 0.0f64;
+    let mut wsum = 0.0f64;
+    for px in rgb.chunks_exact(3) {
+        let r = px[0] as f64;
+        let g = px[1] as f64;
+        let b = px[2] as f64;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let chroma = (max_c - min_c) / 255.0;
+        let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+        // Favor saturated, mid-to-bright pixels gently; still preserve pure black/white frames cleanly
+        let weight = 0.15 + chroma * chroma * 4.0 * (0.25 + luma.min(0.85));
+        wr += r * weight;
+        wg += g * weight;
+        wb += b * weight;
+        wsum += weight;
+    }
+    if wsum <= 0.0 {
+        return None;
+    }
+    let r = (wr / wsum).round().clamp(0.0, 255.0) as u8;
+    let g = (wg / wsum).round().clamp(0.0, 255.0) as u8;
+    let b = (wb / wsum).round().clamp(0.0, 255.0) as u8;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
 async fn sample_single_frame_color(media_path: &Path, timestamp_sec: f64, is_hdr: bool) -> Option<String> {
     let ts = format!("{timestamp_sec:.2}");
     let run = |vf: &'static str| {
@@ -333,46 +664,49 @@ async fn sample_single_frame_color(media_path: &Path, timestamp_sec: f64, is_hdr
         let ts_c = ts.clone();
         async move {
             let mut cmd = TokioCommand::new("ffmpeg");
-            cmd.kill_on_drop(true).args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                &ts_c,
-                "-i",
-                &mp.to_string_lossy(),
-                "-frames:v",
-                "1",
-                "-vf",
-                vf,
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "pipe:1",
-            ]);
+            cmd.kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    &ts_c,
+                    "-i",
+                    &mp.to_string_lossy(),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    vf,
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "pipe:1",
+                ]);
             let out = tokio::time::timeout(Duration::from_secs(3), cmd.output())
                 .await
                 .ok()?
                 .ok()?;
             if out.status.success() && out.stdout.len() >= 3 {
-                return Some(format!("#{:02x}{:02x}{:02x}", out.stdout[0], out.stdout[1], out.stdout[2]));
+                return dominant_rgb_hex(&out.stdout);
             }
             None
         }
     };
 
     if is_hdr {
-        // Tone-map PQ/HLG to SDR Rec.709 before averaging so HDR barcodes aren't washed-out gray
+        // Tone-map PQ/HLG to SDR Rec.709 before sampling so HDR barcodes aren't washed-out gray
         if let Some(hex) = run(
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=rgb24,scale=1:1:flags=area",
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=rgb24,scale=16:9:flags=area",
         )
         .await
         {
             return Some(hex);
         }
     }
-    run("scale=1:1:flags=area").await
+    run("scale=16:9:flags=area").await
 }
 
 /// Extracts TRUE full-duration 12-point Movie Barcode by probing duration + HDR transfer
@@ -412,14 +746,97 @@ pub async fn extract_real_movie_barcode_async(media_path: &Path) -> Vec<String> 
     colors
 }
 
-fn find_local_artwork(media_path: &Path, stem: &str) -> (String, String) {
+async fn extract_embedded_cover_async(media_path: &Path, cache_dir: &Path, attached_pic_stream_index: u32) -> Option<String> {
+    let out = thumb_cache_path(media_path, cache_dir);
+    if out.is_file() && out.metadata().map(|m| m.len() > 256).unwrap_or(false) {
+        return Some(out.to_string_lossy().to_string());
+    }
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = out.with_extension(format!("cover.{}.{seq}.jpg", std::process::id()));
+    let map_spec = format!("0:{attached_pic_stream_index}");
+    let mut cmd = TokioCommand::new("ffmpeg");
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            &media_path.to_string_lossy(),
+            "-an",
+            "-map",
+            &map_spec,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=512:-2:flags=lanczos,format=yuvj420p",
+            "-q:v",
+            "3",
+            &tmp.to_string_lossy(),
+        ]);
+    let ok = tokio::time::timeout(Duration::from_secs(4), cmd.status())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok
+        && tmp.is_file()
+        && tmp.metadata().map(|m| m.len() > 256).unwrap_or(false)
+        && std::fs::rename(&tmp, &out).is_ok()
+    {
+        return Some(out.to_string_lossy().to_string());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    None
+}
+
+async fn extract_image_accent_hex(image_path: &Path) -> Option<String> {
+    if !image_path.is_file() {
+        return None;
+    }
+    let mut cmd = TokioCommand::new("ffmpeg");
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            &image_path.to_string_lossy(),
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=16:9:flags=area",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]);
+    let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if out.status.success() && out.stdout.len() >= 3 {
+        return dominant_rgb_hex(&out.stdout);
+    }
+    None
+}
+
+fn find_local_artwork(media_path: &Path, stem: &str) -> (String, String, String) {
     let parent = match media_path.parent() {
         Some(p) => p,
-        None => return (String::new(), String::new()),
+        None => return (String::new(), String::new(), String::new()),
     };
     let exts = ["jpg", "jpeg", "png", "webp"];
     let mut poster = String::new();
     let mut backdrop = String::new();
+    let mut clearlogo = String::new();
 
     for name in [
         format!("{stem}-poster"),
@@ -453,7 +870,52 @@ fn find_local_artwork(media_path: &Path, stem: &str) -> (String, String) {
         }
     }
 
-    (poster, backdrop)
+    for name in [
+        format!("{stem}-clearlogo"),
+        format!("{stem}-logo"),
+        "clearlogo".into(),
+        "logo".into(),
+    ] {
+        for ext in ["png", "webp", "svg"] {
+            let p = parent.join(format!("{name}.{ext}"));
+            if p.is_file() {
+                clearlogo = p.to_string_lossy().to_string();
+                break;
+            }
+        }
+        if !clearlogo.is_empty() {
+            break;
+        }
+    }
+
+    (poster, backdrop, clearlogo)
+}
+
+fn is_extra_media_path(path: &Path, root: &Path, stem: &str) -> bool {
+    const EXTRA_DIRS: &[&str] = &[
+        "extra", "extras", "sp", "sps", "special", "specials", "bonus", "ncop", "nced", "pv",
+        "cm", "menu", "menus", "featurettes", "trailers", "scans", "cds", "ova", "oad",
+    ];
+    if let Ok(rel) = path.strip_prefix(root)
+        && let Some(parent) = rel.parent()
+    {
+        for comp in parent.components() {
+            if let Some(name) = comp.as_os_str().to_str() {
+                let low = name.trim().to_ascii_lowercase();
+                if EXTRA_DIRS.contains(&low.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    let low_stem = stem.trim().to_ascii_lowercase();
+    matches!(
+        low_stem.as_str(),
+        "menu" | "menus" | "ncop" | "nced" | "pv" | "cm" | "trailer" | "teaser"
+    ) || low_stem.starts_with("ncop ")
+        || low_stem.starts_with("nced ")
+        || low_stem.starts_with("pv ")
+        || low_stem.ends_with(" mv")
 }
 
 pub struct ParsedMeta {
@@ -463,8 +925,57 @@ pub struct ParsedMeta {
     pub badges: Vec<String>,
 }
 
+/// Strip leading release group tags `[H-Enc]` and trailing technical parentheticals `(BDRip 1080p HEVC FLAC)`
+/// for natural space-separated anime/BDRip filenames while keeping subtitles like `- Reply (かぐや＆彩葉 ver.) MV` intact!
+fn clean_natural_title(stem: &str) -> Option<String> {
+    // Only engage natural mode when stem already uses spaces (not dot-delimited scene releases like `A.B.C.2020.1080p`)
+    if !stem.contains(' ') {
+        return None;
+    }
+    let mut s = stem.trim().to_string();
+    // Strip leading [Group] tags
+    while s.starts_with('[')
+        && let Some(end) = s.find(']')
+    {
+        s = s[end + 1..].trim_start().to_string();
+    }
+    // Strip trailing [CRC]/[Tech] or (Tech...) blocks ONLY if they contain tech tags or 8-hex CRC
+    loop {
+        let trimmed = s.trim_end();
+        if trimmed.ends_with(']')
+            && let Some(open) = trimmed.rfind('[')
+        {
+            let inner = &trimmed[open + 1..trimmed.len() - 1];
+            let is_crc = inner.len() == 8 && inner.chars().all(|c| c.is_ascii_hexdigit());
+            let has_tech = inner
+                .split(|c: char| !c.is_alphanumeric() && c != '-')
+                .any(|w| is_tech_tag(&w.to_ascii_uppercase()) || matches!(w.to_ascii_uppercase().as_str(), "FLAC" | "AAC" | "10BIT" | "MA10P"));
+            if is_crc || has_tech {
+                s = trimmed[..open].trim_end().to_string();
+                continue;
+            }
+        }
+        if trimmed.ends_with(')')
+            && let Some(open) = trimmed.rfind('(')
+        {
+            let inner = &trimmed[open + 1..trimmed.len() - 1];
+            let has_tech = inner
+                .split(|c: char| !c.is_alphanumeric() && c != '-')
+                .any(|w| is_tech_tag(&w.to_ascii_uppercase()) || matches!(w.to_ascii_uppercase().as_str(), "FLAC" | "AAC" | "10BIT" | "MA10P"));
+            if has_tech {
+                s = trimmed[..open].trim_end().to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    let final_s = s.trim().to_string();
+    if final_s.is_empty() { None } else { Some(final_s) }
+}
+
 /// Token-boundary-aware filename parser:
 /// - Preserves intra-word hyphens in titles (`WALL-E`, `Spider-Man`, `Spider-Verse`)
+/// - Preserves natural anime subtitles (`Chou Kaguya-hime! - Reply (かぐや＆彩葉 ver.) MV`)
 /// - Never misclassifies DVDRip / Adventure / Advance as Dolby Vision
 /// - Never misclassifies bare TrueHD 5.1/7.1 as Atmos
 /// - Picks the LAST valid release year before technical tags, so titles containing years
@@ -482,7 +993,7 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
         }
         if t.contains('-') {
             let upper_whole = t.to_ascii_uppercase();
-            if upper_whole == "WEB-DL" || upper_whole == "BLU-RAY" || upper_whole == "DTS-HD" || upper_whole == "DTS-X" {
+            if upper_whole == "WEB-DL" || upper_whole == "BLU-RAY" || upper_whole == "DTS-HD" || upper_whole == "DTS-X" || upper_whole == "10-BIT" {
                 tokens.push(t);
                 continue;
             }
@@ -503,7 +1014,7 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
     }
     let upper_tokens: Vec<String> = tokens.iter().map(|t| t.to_ascii_uppercase()).collect();
 
-    let mut badges = Vec::new();
+    let mut badges: Vec<String> = Vec::new();
     let has_tok = |target: &str| upper_tokens.iter().any(|t| t == target);
 
     if has_tok("2160P") || has_tok("4K") || has_tok("UHD") {
@@ -529,14 +1040,34 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
         badges.push("HDR".into());
     }
 
+    if has_tok("HEVC") || has_tok("H265") || has_tok("X265") {
+        badges.push("HEVC".into());
+    } else if has_tok("AV1") {
+        badges.push("AV1".into());
+    }
+
+    if has_tok("10BIT") || has_tok("10-BIT") || has_tok("MA10P") {
+        badges.push("10-bit".into());
+    }
+
     if has_tok("ATMOS") || has_tok("DDPA") {
         badges.push("Atmos".into());
+    } else if has_tok("FLAC") {
+        badges.push("FLAC".into());
+    } else if has_tok("DTS-HD") || has_tok("DTS-X") {
+        badges.push("DTS-HD".into());
     }
     if has_tok("REMUX") || ext == "iso" {
         badges.push("Remux".into());
     }
-    if matches!(ext, "flac" | "alac" | "wav" | "ape" | "wv" | "dsf" | "dff") {
+    if matches!(ext, "dsf" | "dff") {
         badges.push("Hi-Res".into());
+    } else if ext == "flac" {
+        if !badges.iter().any(|b| b.eq_ignore_ascii_case("FLAC")) {
+            badges.push("FLAC".into());
+        }
+    } else if matches!(ext, "alac" | "wav" | "ape" | "wv") {
+        badges.push("Lossless".into());
     }
 
     let mut season_episode: Option<String> = None;
@@ -570,8 +1101,14 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
         }
     }
 
-    let title = if cut_index == 0 || tokens.is_empty() {
-        stem.replace('.', " ")
+    let title = if season_episode.is_none()
+        && year.is_none()
+        && tech_cut == tokens.len()
+        && let Some(nat) = clean_natural_title(stem)
+    {
+        nat
+    } else if cut_index == 0 || tokens.is_empty() {
+        clean_natural_title(stem).unwrap_or_else(|| stem.replace('.', " "))
     } else {
         tokens[..cut_index].join(" ")
     };
@@ -697,6 +1234,36 @@ mod tests {
         let we = parse_filename_metadata("WALL-E.2008.1080p", "mkv");
         assert_eq!(we.title, "WALL-E");
         assert_eq!(we.year, Some(2008));
+
+        // Natural anime BDRip subtitle preservation (hyphens, parens, ver.)
+        let mv = parse_filename_metadata("Chou Kaguya-hime! - Reply (かぐや＆彩葉 ver.) MV", "mkv");
+        assert_eq!(mv.title, "Chou Kaguya-hime! - Reply (かぐや＆彩葉 ver.) MV");
+
+        let bdrip = parse_filename_metadata("[H-Enc] Chou Kaguya-hime! (BDRip 1080p HEVC FLAC)", "mkv");
+        assert!(bdrip.badges.contains(&"1080P".to_string()));
+        assert!(bdrip.badges.contains(&"HEVC".to_string()));
+        assert!(bdrip.badges.contains(&"FLAC".to_string()));
+
+        // Extra directory recognition
+        let root = Path::new("/anime/[H-Enc] Chou Kaguya-hime! (BDRip 1080p HEVC FLAC)");
+        assert!(!is_extra_media_path(&root.join("Chou Kaguya-hime!.mkv"), root, "Chou Kaguya-hime!"));
+        assert!(is_extra_media_path(&root.join("Extra/Menu.mkv"), root, "Menu"));
+    }
+
+    #[test]
+    fn scrub_cache_lru_evicts_oldest_files_over_limit() {
+        let dir = std::env::temp_dir().join(format!("luma_scrub_lru_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..6 {
+            std::fs::write(dir.join(format!("scrub_{i}.jpg")), vec![0xAB; 1024]).unwrap();
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let removed = prune_scrub_cache_dir(&dir, 100 * 1024 * 1024, 3);
+        assert_eq!(removed, 3);
+        let remaining = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(remaining, 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

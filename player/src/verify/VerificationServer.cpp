@@ -233,6 +233,14 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             }
         } else if (action == QStringLiteral("set_shader_preset")) {
             m_player->setShaderPreset(params.value(QStringLiteral("mode")).toString());
+        } else if (action == QStringLiteral("refresh_custom_shaders")) {
+            m_player->refreshCustomShaders();
+        } else if (action == QStringLiteral("toggle_custom_shader")) {
+            m_player->toggleCustomShader(params.value(QStringLiteral("name")).toString());
+        } else if (action == QStringLiteral("clear_custom_shaders")) {
+            m_player->clearCustomShaders();
+        } else if (action == QStringLiteral("cycle_ab_loop")) {
+            m_player->cycleAbLoop();
         } else if (action == QStringLiteral("set_aspect_mode")) {
             m_player->setAspectMode(params.value(QStringLiteral("mode")).toString());
         } else if (action == QStringLiteral("select_sub")) {

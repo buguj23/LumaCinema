@@ -14,7 +14,7 @@ Window {
     minimumHeight: 600
     visible: true
     color: Theme.bgWindow
-    flags: Qt.Window | Qt.FramelessWindowHint
+    flags: Qt.Window | Qt.FramelessWindowHint | (alwaysOnTop ? Qt.WindowStaysOnTopHint : 0)
     title: player.hasMedia ? (player.mediaTitle + " — LumaCinema") : "LumaCinema"
 
     property string currentRoute: player.hasMedia ? "player" : "library"
@@ -23,6 +23,7 @@ Window {
     property string activeSearchQuery: ""
     property string lastLoadedMediaPath: ""
     property bool pendingDirectHdr: false
+    property bool alwaysOnTop: false
     property bool isFullscreen: win.visibility === Window.FullScreen
 
     property string activeSettingsSection: "appearance"
@@ -104,6 +105,7 @@ Window {
     }
 
     // Only runs on startup settings load or reset (NEVER replayed on individual setSetting writes -> ZERO OSD spam!)
+    // Always resets missing keys back to canonical defaults so "Reset All Defaults" takes effect immediately!
     function applyPersistedSettings() {
         player.beginSettingsRestore()
 
@@ -114,104 +116,80 @@ Window {
             var dm = hub.getSetting("darkMode", "")
             if (dm === "0") Theme.applyThemePreference("light", desktop.systemDark)
             else if (dm === "1") Theme.applyThemePreference("dark", desktop.systemDark)
+            else Theme.applyThemePreference("light", desktop.systemDark)
         }
 
-        var acc = hub.getSetting("accentName", "")
-        if (acc.length > 0) Theme.accentName = acc
+        Theme.accentName = hub.getSetting("accentName", "graphite") || "graphite"
+        Theme.customAccentHex = hub.getSetting("customAccentHex", "#3b82f6") || "#3b82f6"
+        Theme.homeStyle = hub.getSetting("homeStyle", "library") || "library"
 
-        var hex = hub.getSetting("customAccentHex", "")
-        if (hex.length > 0) Theme.customAccentHex = hex
+        var hudMs = parseInt(hub.getSetting("hudHideDelayMs", "3000"))
+        Theme.hudHideDelayMs = isNaN(hudMs) ? 3000 : hudMs
 
-        var hs = hub.getSetting("homeStyle", "")
-        if (hs.length > 0) Theme.homeStyle = hs
+        var bd = hub.getSetting("blurDisabled", "0")
+        Theme.blurDisabled = (bd === "1")
+        player.setIslandGlassEnabled(!Theme.blurDisabled)
 
-        var hudMs = parseInt(hub.getSetting("hudHideDelayMs", ""))
-        if (!isNaN(hudMs)) Theme.hudHideDelayMs = hudMs
+        var rm = hub.getSetting("reducedMotion", "0")
+        Theme.reducedMotion = (rm === "1")
 
-        var bd = hub.getSetting("blurDisabled", "")
-        if (bd === "1" || bd === "0") {
-            Theme.blurDisabled = (bd === "1")
-            player.setIslandGlassEnabled(!Theme.blurDisabled)
-        }
+        player.setToneMode(hub.getSetting("toneMode", "standard") || "standard")
+        player.setToneMapping(hub.getSetting("toneMapping", "bt.2390") || "bt.2390")
+        player.setGamutMode(hub.getSetting("gamutMode", "perceptual") || "perceptual")
+        player.setShaderPreset(hub.getSetting("shaderPreset", "none") || "none")
 
-        var rm = hub.getSetting("reducedMotion", "")
-        if (rm === "1" || rm === "0") Theme.reducedMotion = (rm === "1")
+        var enh = hub.getSetting("enhanceEnabled", "0")
+        player.setEnhanceEnabled(enh === "1")
+        var enhStr = parseFloat(hub.getSetting("enhanceStrength", "0.50"))
+        player.setEnhanceStrength(isNaN(enhStr) ? 0.50 : enhStr)
 
-        var tmode = hub.getSetting("toneMode", "")
-        if (tmode.length > 0) player.setToneMode(tmode)
+        var sdr = hub.getSetting("sdrToHdrEnabled", "0")
+        player.setSdrToHdrEnabled(sdr === "1")
+        var sdrPeak = parseInt(hub.getSetting("sdrToHdrPeak", "500"))
+        player.setSdrToHdrPeak(isNaN(sdrPeak) ? 500 : sdrPeak)
 
-        var tm = hub.getSetting("toneMapping", "")
-        if (tm.length > 0) player.setToneMapping(tm)
-
-        var gm = hub.getSetting("gamutMode", "")
-        if (gm.length > 0) player.setGamutMode(gm)
-
-        var spreset = hub.getSetting("shaderPreset", "")
-        if (spreset.length > 0) player.setShaderPreset(spreset)
-
-        var enh = hub.getSetting("enhanceEnabled", "")
-        if (enh === "1" || enh === "0") player.setEnhanceEnabled(enh === "1")
-        var enhStr = parseFloat(hub.getSetting("enhanceStrength", ""))
-        if (!isNaN(enhStr)) player.setEnhanceStrength(enhStr)
-
-        var sdr = hub.getSetting("sdrToHdrEnabled", "")
-        if (sdr === "1" || sdr === "0") player.setSdrToHdrEnabled(sdr === "1")
-        var sdrPeak = parseInt(hub.getSetting("sdrToHdrPeak", ""))
-        if (!isNaN(sdrPeak)) player.setSdrToHdrPeak(sdrPeak)
-
-        var sat = parseInt(hub.getSetting("hdrSaturation", ""))
-        if (!isNaN(sat)) player.setHdrSaturation(sat)
+        var sat = parseInt(hub.getSetting("hdrSaturation", "0"))
+        player.setHdrSaturation(isNaN(sat) ? 0 : sat)
 
         var step = parseInt(hub.getSetting("seekStepSec", "10"))
-        if (!isNaN(step) && step >= 2) player.setSeekStepSec(step)
+        player.setSeekStepSec((!isNaN(step) && step >= 2) ? step : 10)
 
-        var ea = hub.getSetting("endAction", "")
-        if (ea.length > 0) player.setEndAction(ea)
+        player.setEndAction(hub.getSetting("endAction", "pause") || "pause")
+        player.setScreenshotMode(hub.getSetting("screenshotMode", "save") || "save")
 
-        var sm = hub.getSetting("screenshotMode", "")
-        if (sm.length > 0) player.setScreenshotMode(sm)
+        player.setHdrSubtitleDim(hub.getSetting("hdrSubtitleDim", "1") !== "0")
+        player.setSubAssPreserve(hub.getSetting("subAssPreserve", "1") !== "0")
 
-        var dim = hub.getSetting("hdrSubtitleDim", "")
-        if (dim === "1" || dim === "0") player.setHdrSubtitleDim(dim === "1")
+        var sc = parseFloat(hub.getSetting("subScale", "1.0"))
+        player.setSubScale((!isNaN(sc) && sc >= 0.4) ? sc : 1.0)
+        var spPos = parseInt(hub.getSetting("subPos", "96"))
+        player.setSubPos((!isNaN(spPos) && spPos >= 10) ? spPos : 96)
+        player.setSubFont(hub.getSetting("subFont", "Noto Sans CJK SC") || "Noto Sans CJK SC")
+        player.setSubColor(hub.getSetting("subColor", "#FFFFFF") || "#FFFFFF")
+        var sBorder = parseFloat(hub.getSetting("subBorderSize", "2.5"))
+        player.setSubBorderSize(isNaN(sBorder) ? 2.5 : sBorder)
+        var sBg = parseFloat(hub.getSetting("subBgOpacity", "0.0"))
+        player.setSubBgOpacity(isNaN(sBg) ? 0.0 : sBg)
+        player.setSecondarySubPos(hub.getSetting("secondarySubPos", "top") || "top")
 
-        var assPres = hub.getSetting("subAssPreserve", "")
-        if (assPres === "1" || assPres === "0") player.setSubAssPreserve(assPres === "1")
+        player.setHwdecEnabled(hub.getSetting("hwdecEnabled", "1") !== "0")
+        player.setAutoPlayNext(hub.getSetting("autoPlayNext", "1") !== "0")
+        player.setReplayGainMode(hub.getSetting("replayGainMode", "no") || "no")
 
-        var sc = parseFloat(hub.getSetting("subScale", ""))
-        if (!isNaN(sc) && sc >= 0.4) player.setSubScale(sc)
-        var spPos = parseInt(hub.getSetting("subPos", ""))
-        if (!isNaN(spPos) && spPos >= 10) player.setSubPos(spPos)
-        var sFont = hub.getSetting("subFont", "")
-        if (sFont.length > 0) player.setSubFont(sFont)
-        var sCol = hub.getSetting("subColor", "")
-        if (sCol.length > 0) player.setSubColor(sCol)
-        var sBorder = parseFloat(hub.getSetting("subBorderSize", ""))
-        if (!isNaN(sBorder)) player.setSubBorderSize(sBorder)
-        var sBg = parseFloat(hub.getSetting("subBgOpacity", ""))
-        if (!isNaN(sBg)) player.setSubBgOpacity(sBg)
-        var secSubPos = hub.getSetting("secondarySubPos", "")
-        if (secSubPos.length > 0) player.setSecondarySubPos(secSubPos)
+        var savedShaders = hub.getSetting("activeCustomShaders", "")
+        if (savedShaders.length > 0) {
+            player.setActiveCustomShaders(savedShaders.split(",").filter(function(s) { return s.length > 0 }))
+        } else {
+            player.setActiveCustomShaders([])
+        }
 
-        var hw = hub.getSetting("hwdecEnabled", "")
-        if (hw === "1" || hw === "0") player.setHwdecEnabled(hw === "1")
+        player.selectAudioDevice(hub.getSetting("audioDevice", "auto") || "auto")
 
-        var autoNext = hub.getSetting("autoPlayNext", "")
-        if (autoNext === "1" || autoNext === "0") player.setAutoPlayNext(autoNext === "1")
-
-        var adev = hub.getSetting("audioDevice", "")
-        if (adev.length > 0) player.selectAudioDevice(adev)
-
-        var sp = hub.getSetting("spatialProfile", "")
-        if (sp.length > 0) pipewire.spatialProfile = sp
-
-        var pt = hub.getSetting("passthrough", "")
-        if (pt === "1" || pt === "0") pipewire.passthroughEnabled = (pt === "1")
-
-        var nm = hub.getSetting("nightMode", "")
-        if (nm === "1" || nm === "0") pipewire.nightModeEnabled = (nm === "1")
-
-        var db = parseFloat(hub.getSetting("dialogueBoostDb", ""))
-        if (!isNaN(db)) pipewire.dialogueBoostDb = db
+        pipewire.spatialProfile = hub.getSetting("spatialProfile", "stereo") || "stereo"
+        pipewire.passthroughEnabled = (hub.getSetting("passthrough", "0") === "1")
+        pipewire.nightModeEnabled = (hub.getSetting("nightMode", "0") === "1")
+        var db = parseFloat(hub.getSetting("dialogueBoostDb", "0.0"))
+        pipewire.dialogueBoostDb = isNaN(db) ? 0.0 : db
 
         player.endSettingsRestore()
     }
@@ -265,6 +243,9 @@ Window {
         function onClosePlayerRequested() {
             player.stop()
             win.currentRoute = "library"
+        }
+        function onQueueRemoteItemRequested(path, title, sourceId) {
+            win.playMediaSmart(path, 0, false, title, sourceId)
         }
     }
 
@@ -329,7 +310,11 @@ Window {
     Shortcut { sequence: "M";           enabled: win.playerShortcutsReady; onActivated: { player.setMuted(!player.muted); playerView.pokeChrome() } }
     Shortcut { sequence: "I";           enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("info") }
     Shortcut { sequence: "H";           enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("hdr") }
+    Shortcut { sequence: "P";           enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("queue") }
     Shortcut { sequence: "B";           enabled: win.playerShortcutsReady; onActivated: { player.setAbSplitEnabled(!player.abSplitEnabled); playerView.pokeChrome() } }
+    Shortcut { sequence: "Shift+L";     enabled: win.playerShortcutsReady; onActivated: { player.cycleAbLoop(); playerView.pokeChrome() } }
+    Shortcut { sequence: "Alt+L";       enabled: win.playerShortcutsReady; onActivated: { player.clearAbLoop(); playerView.pokeChrome() } }
+    Shortcut { sequence: "Alt+T";       enabled: win.playerShortcutsReady; onActivated: { win.alwaysOnTop = !win.alwaysOnTop; player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶") } }
     Shortcut { sequence: "G";           enabled: win.playerShortcutsReady; onActivated: { player.setHdrAnalysisMode((player.hdrAnalysisMode + 1) % 4); playerView.pokeChrome() } }
     Shortcut { sequence: "S";           enabled: win.playerShortcutsReady; onActivated: player.takeScreenshot("") }
     Shortcut { sequence: ".";           enabled: win.playerShortcutsReady; onActivated: { player.frameStep(); playerView.pokeChrome() } }
@@ -398,10 +383,15 @@ Window {
             anchors.fill: parent
             z: win.currentRoute === "player" ? 20 : 0
             fullscreen: win.isFullscreen
+            alwaysOnTop: win.alwaysOnTop
             targetWindow: win
             enabled: win.currentRoute === "player"
             onBackToLibrary: win.currentRoute = "library"
             onToggleFullscreen: win.toggleFullscreenMode()
+            onToggleAlwaysOnTop: {
+                win.alwaysOnTop = !win.alwaysOnTop
+                player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶")
+            }
             onOpenFileRequested: fileDialog.open()
             onOpenTicketModal: function(path, title, specs, sourceId) { ticketModal.openFor(path, title, specs, sourceId) }
         }
@@ -501,7 +491,7 @@ Window {
                             if (!item || !item.path) return
                             ctxMenu.popup(gx, gy, [
                                 { icon: "play",     label: "立即播放", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0) } },
-                                { icon: "sparkles", label: "Wayland HDR 直出", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, true, item.title || "", item.sourceId || 0) } },
+                                { icon: "sparkles", label: desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, true, item.title || "", item.sourceId || 0) } },
                                 { separator: true },
                                 { icon: "heart",    label: item.isFavorite ? "取消收藏" : "加入收藏", callback: function() { hub.toggleFavorite(item.path, item.sourceId || 0) } },
                                 { icon: "check",    label: item.isWatched ? "标为未看" : "标为已看", callback: function() { hub.toggleWatched(item.path) } },
@@ -640,7 +630,16 @@ Window {
                         if (item && item.path) win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
                     }
                     onQuickPlayChannel: function(ch) {
-                        if (ch && ch.url) win.openAndPlay(ch.url, 0, false, ch.name || "", [], 0, true)
+                        if (!ch || !ch.url) return
+                        var chPaths = [], chTitles = [], startIdx = 0
+                        for (var i = 0; i < hub.iptvChannels.length; ++i) {
+                            var c = hub.iptvChannels[i]
+                            chPaths.push(c.url)
+                            chTitles.push(c.name)
+                            if (c.url === ch.url) startIdx = i
+                        }
+                        if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], [])
+                        win.openAndPlay(ch.url, 0, false, ch.name || "", [], 0, true)
                     }
                     onCommandTriggered: function(cmdId) {
                         if (cmdId === "open_file") fileDialog.open()

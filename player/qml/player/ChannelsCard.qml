@@ -1,27 +1,47 @@
 import QtQuick
 import "../components"
 
-// In-Player Live TV Channel Switcher Glass Drawer (switch IPTV channels without leaving playback!)
+// In-Player Live TV Channel Switcher Glass Drawer with inline search & group filter!
 GlassIsland {
     id: drawer
-    width: 320
-    height: Math.min(500, Math.max(220, parent ? parent.height - 28 : 420))
+    width: 340
+    height: Math.min(520, Math.min(parent ? Math.max(240, parent.height - 24) : 480, Math.max(220, filteredChannels.length * 42 + 136)))
     radius: 16
     liveBlur: player.islandGlassEnabled
+
+    property string searchQuery: ""
+    property string selectedGroup: "全部"
+
+    readonly property var filteredChannels: {
+        var q = searchQuery.trim().toLowerCase()
+        var g = selectedGroup
+        var out = []
+        for (var i = 0; i < hub.iptvChannels.length; ++i) {
+            var ch = hub.iptvChannels[i]
+            if (g !== "全部" && g !== "" && (ch.groupName || "") !== g) continue
+            if (q.length > 0) {
+                var n = (ch.name || "").toLowerCase()
+                var gn = (ch.groupName || "").toLowerCase()
+                if (n.indexOf(q) < 0 && gn.indexOf(q) < 0) continue
+            }
+            out.push(ch)
+        }
+        return out
+    }
 
     signal channelPicked(string url, string name)
 
     Column {
         anchors.fill: parent
         anchors.margins: 16
-        spacing: 10
+        spacing: 8
 
         Row {
             width: parent.width
             Text {
-                text: "电视直播频道 (" + hub.iptvChannels.length + ")"
+                text: "电视直播频道 (" + drawer.filteredChannels.length + "/" + hub.iptvChannels.length + ")"
                 color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
-                width: parent.width - 60; anchors.verticalCenter: parent.verticalCenter
+                width: parent.width - 54; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter
             }
             Rectangle {
                 height: 20; width: 46; radius: 10; color: "#dc2626"
@@ -30,13 +50,58 @@ GlassIsland {
             }
         }
 
+        // Inline channel search box
+        Rectangle {
+            width: parent.width; height: 30; radius: 8
+            color: "#1effffff"; border.width: 1; border.color: chSearch.activeFocus ? "#60a5fa" : "#2affffff"
+            Row {
+                anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 6
+                VectorIcon { name: "search"; size: 12; color: "#9aa2b1"; anchors.verticalCenter: parent.verticalCenter }
+                TextInput {
+                    id: chSearch
+                    width: parent.width - 20; anchors.verticalCenter: parent.verticalCenter
+                    color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 12; clip: true
+                    onTextChanged: drawer.searchQuery = text
+                    Text {
+                        visible: chSearch.text.length === 0
+                        text: "搜索频道名称或分组…"
+                        color: "#8e96a6"; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+            }
+        }
+
+        // Group filter chips (when > 1 group)
+        Flickable {
+            visible: hub.iptvGroups.length > 1
+            width: parent.width; height: 26
+            contentWidth: grpRow.implicitWidth; contentHeight: 26
+            clip: true; boundsBehavior: Flickable.StopAtBounds
+            Row {
+                id: grpRow
+                spacing: 5
+                Repeater {
+                    model: hub.iptvGroups
+                    Rectangle {
+                        required property string modelData
+                        readonly property bool sel: drawer.selectedGroup === modelData
+                        height: 24; width: gLbl.implicitWidth + 16; radius: 12
+                        color: sel ? "#403b82f6" : "#18ffffff"
+                        border.width: 1; border.color: sel ? "#60a5fa" : "#22ffffff"
+                        Text { id: gLbl; anchors.centerIn: parent; text: modelData; color: sel ? "#ffffff" : "#cfd5e0"; font.pixelSize: 11 }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: drawer.selectedGroup = modelData }
+                    }
+                }
+            }
+        }
+
         ListView {
             width: parent.width
-            height: parent.height - 36
+            height: Math.max(80, parent.height - (hub.iptvGroups.length > 1 ? 104 : 72))
             spacing: 4
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            model: hub.iptvChannels
+            model: drawer.filteredChannels
 
             delegate: Rectangle {
                 required property var modelData

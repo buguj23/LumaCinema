@@ -100,7 +100,9 @@ Item {
                     width: parent.width; height: 36; radius: Theme.radiusNav
                     color: navItem.isActive ? Theme.bgRaised : (navMa.containsMouse ? Theme.bgControl : "transparent")
                     border.width: navItem.isActive ? 1 : 0; border.color: Theme.borderSubtle
+                    scale: (navMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
                     Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
                     Row {
                         anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter
@@ -369,7 +371,7 @@ Item {
                         text: {
                             var gpu = vulkan.primaryGpuName || ""
                             if (gpu.length === 0 || gpu.indexOf("按需探测") >= 0 || gpu.indexOf("待机") >= 0) {
-                                return "Wayland HDR · PipeWire"
+                                return (desktop.isWayland ? "Wayland HDR" : desktop.displayServer) + " · PipeWire"
                             }
                             return gpu.replace("NVIDIA GeForce ", "")
                         }

@@ -6,7 +6,7 @@ Item {
     property bool open: false
     property string query: ""
     property var recentQueries: []
-    property int selectedIndex: 0
+    property int selectedIndex: -1
 
     signal closed()
     signal playMedia(var item)
@@ -18,7 +18,17 @@ Item {
     readonly property var matchedMedia: {
         var q = query.trim().toLowerCase()
         if (q.length === 0) return hub.libraryItems.slice(0, 4)
-        return hub.libraryItems.slice(0, 6)
+        var out = []
+        for (var i = 0; i < hub.libraryItems.length && out.length < 6; ++i) {
+            var it = hub.libraryItems[i]
+            var title = (it.title || "").toLowerCase()
+            var se = (it.seasonEpisode || "").toLowerCase()
+            var badges = it.badges ? it.badges.join(" ").toLowerCase() : ""
+            if (title.indexOf(q) >= 0 || se.indexOf(q) >= 0 || badges.indexOf(q) >= 0) {
+                out.push(it)
+            }
+        }
+        return out
     }
 
     readonly property var matchedIptv: {
@@ -54,6 +64,46 @@ Item {
         }
         return out
     }
+
+    readonly property int totalNavigableCount: matchedMedia.length + matchedIptv.length + matchedCommands.length
+
+    function resetSelection() {
+        selectedIndex = query.trim().length > 0 && totalNavigableCount > 0 ? 0 : -1
+    }
+
+    function moveSelection(delta) {
+        if (totalNavigableCount <= 0) { selectedIndex = -1; return }
+        if (selectedIndex < 0) {
+            selectedIndex = delta > 0 ? 0 : (totalNavigableCount - 1)
+        } else {
+            selectedIndex = (selectedIndex + delta + totalNavigableCount) % totalNavigableCount
+        }
+    }
+
+    function activateSelected() {
+        if (selectedIndex < 0 || selectedIndex >= totalNavigableCount) return false
+        var idx = selectedIndex
+        if (idx < matchedMedia.length) {
+            closed()
+            playMedia(matchedMedia[idx])
+            return true
+        }
+        idx -= matchedMedia.length
+        if (idx < matchedIptv.length) {
+            closed()
+            playChannel(matchedIptv[idx])
+            return true
+        }
+        idx -= matchedIptv.length
+        if (idx < matchedCommands.length) {
+            closed()
+            commandTriggered(matchedCommands[idx].id)
+            return true
+        }
+        return false
+    }
+
+    onOpenChanged: { if (open) resetSelection() }
 
     visible: open
 
@@ -126,8 +176,11 @@ Item {
                         model: drop.matchedMedia
                         Rectangle {
                             required property var modelData
+                            required property int index
+                            readonly property bool kbSel: drop.selectedIndex === index
                             width: parent.width; height: 38; radius: 8
-                            color: mmMa.containsMouse ? Theme.bgControl : "transparent"
+                            color: (kbSel || mmMa.containsMouse) ? Theme.bgControl : "transparent"
+                            border.width: kbSel ? 1 : 0; border.color: Theme.accent
                             Row {
                                 anchors.left: parent.left; anchors.leftMargin: 8; anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 10
                                 VectorIcon { name: "play"; size: 12; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
@@ -144,6 +197,7 @@ Item {
                             MouseArea {
                                 id: mmMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onEntered: drop.selectedIndex = index
                                 onClicked: { drop.closed(); drop.playMedia(modelData) }
                             }
                         }
@@ -159,8 +213,12 @@ Item {
                         model: drop.matchedIptv
                         Rectangle {
                             required property var modelData
+                            required property int index
+                            readonly property int flatIdx: drop.matchedMedia.length + index
+                            readonly property bool kbSel: drop.selectedIndex === flatIdx
                             width: parent.width; height: 34; radius: 8
-                            color: chMa.containsMouse ? Theme.bgControl : "transparent"
+                            color: (kbSel || chMa.containsMouse) ? Theme.bgControl : "transparent"
+                            border.width: kbSel ? 1 : 0; border.color: Theme.accent
                             Row {
                                 anchors.left: parent.left; anchors.leftMargin: 8; anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 10
                                 VectorIcon { name: "tv"; size: 13; color: Theme.badgeOk; anchors.verticalCenter: parent.verticalCenter }
@@ -170,6 +228,7 @@ Item {
                             MouseArea {
                                 id: chMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onEntered: drop.selectedIndex = flatIdx
                                 onClicked: { drop.closed(); drop.playChannel(modelData) }
                             }
                         }
@@ -185,8 +244,12 @@ Item {
                         model: drop.matchedCommands
                         Rectangle {
                             required property var modelData
+                            required property int index
+                            readonly property int flatIdx: drop.matchedMedia.length + drop.matchedIptv.length + index
+                            readonly property bool kbSel: drop.selectedIndex === flatIdx
                             width: parent.width; height: 34; radius: 8
-                            color: cmdMa.containsMouse ? Theme.bgControl : "transparent"
+                            color: (kbSel || cmdMa.containsMouse) ? Theme.bgControl : "transparent"
+                            border.width: kbSel ? 1 : 0; border.color: Theme.accent
                             Row {
                                 anchors.left: parent.left; anchors.leftMargin: 8; anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 10
                                 VectorIcon { name: modelData.icon; size: 13; color: Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
@@ -195,6 +258,7 @@ Item {
                             MouseArea {
                                 id: cmdMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onEntered: drop.selectedIndex = flatIdx
                                 onClicked: { drop.closed(); drop.commandTriggered(modelData.id) }
                             }
                         }

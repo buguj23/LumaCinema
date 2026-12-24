@@ -1,4 +1,7 @@
 #include "core/HwDecRouter.hpp"
+#include "core/MediaHelpers.hpp"
+#include "core/MediaLibraryModel.hpp"
+#include "core/SingleInstanceGuard.hpp"
 #include "core/UrlSanitizer.hpp"
 #include "ipc/HubClient.hpp"
 
@@ -10,8 +13,10 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <iostream>
+#include <thread>
 
 using namespace luma;
 
@@ -142,12 +147,240 @@ void testHubClientDelayedResponseAndStaleOrder() {
     QFile::remove(sockPath);
 }
 
+void testDesktopBridgeSanitize() {
+    const QString trav = UrlSanitizer::sanitizeFileBaseName(QStringLiteral("../../etc/passwd"));
+    expect(!trav.contains(QLatin1Char('/')) && !trav.contains(QStringLiteral("..")) && !trav.startsWith(QLatin1Char('.')),
+           "UrlSanitizer::sanitizeFileBaseName strips path traversal and slashes");
+    expect(UrlSanitizer::sanitizeFileBaseName(QStringLiteral("...///")) == QStringLiteral("ticket"),
+           "UrlSanitizer::sanitizeFileBaseName falls back to 'ticket' on empty/unsafe names");
+    expect(UrlSanitizer::sanitizeFileBaseName(QStringLiteral("Chou Kaguya-hime! (ver.2)")) ==
+               QStringLiteral("Chou_Kaguya-hime!_(ver.2)"),
+           "UrlSanitizer::sanitizeFileBaseName preserves safe punctuation and replaces spaces");
+}
+
+void testMediaHelpersShadersAndSubtitles() {
+    expect(MediaHelpers::isSafeShaderFilename(QStringLiteral("Anime4K_Restore_CNN_M.glsl")),
+           "MediaHelpers allows valid .glsl shader filename");
+    expect(MediaHelpers::isSafeShaderFilename(QStringLiteral("FSRCNNX_x2_16-0-4-1.hook")),
+           "MediaHelpers allows valid .hook shader filename");
+    expect(!MediaHelpers::isSafeShaderFilename(QStringLiteral("../evil.glsl")),
+           "MediaHelpers blocks path traversal in shader filename");
+    expect(!MediaHelpers::isSafeShaderFilename(QStringLiteral("sub/Anime4K.glsl")),
+           "MediaHelpers blocks subdirectories in shader filename");
+    expect(!MediaHelpers::isSafeShaderFilename(QStringLiteral("notes.txt")),
+           "MediaHelpers rejects non-shader extensions");
+
+    expect(MediaHelpers::scoreSubtitleLanguage(QStringLiteral("Movie.chs.ass")) >
+               MediaHelpers::scoreSubtitleLanguage(QStringLiteral("Movie.cht.ass")),
+           "MediaHelpers ranks Simplified Chinese ASS above Traditional Chinese ASS");
+    expect(MediaHelpers::scoreSubtitleLanguage(QStringLiteral("Movie.cht.srt")) >
+               MediaHelpers::scoreSubtitleLanguage(QStringLiteral("Movie.eng.srt")),
+           "MediaHelpers ranks Traditional Chinese above English");
+    expect(MediaHelpers::scoreSubtitleLanguage(QStringLiteral("Movie.chs.ass")) >
+               MediaHelpers::scoreSubtitleLanguage(QStringLiteral("Movie.chs.srt")),
+           "MediaHelpers prefers ASS over SRT within same language tier");
+
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "QTemporaryDir creates sandbox for subtitle discovery test");
+    const QString videoPath = tmp.filePath(QStringLiteral("Kaguya_EP01.mkv"));
+    {
+        QFile f(videoPath);
+        if (f.open(QIODevice::WriteOnly)) f.write("dummy");
+    }
+    QDir(tmp.path()).mkpath(QStringLiteral("Subs/Kaguya_EP01"));
+    auto touch = [&](const QString &rel) {
+        QFile f(tmp.filePath(rel));
+        if (f.open(QIODevice::WriteOnly)) f.write("1\n00:00:01,000 --> 00:00:02,000\nHello\n");
+    };
+    touch(QStringLiteral("Subs/Kaguya_EP01/English.srt"));
+    touch(QStringLiteral("Subs/Kaguya_EP01/简体双语.ass"));
+    touch(QStringLiteral("Kaguya_EP01.jpn.srt"));
+
+    const QStringList subs = MediaHelpers::discoverExternalSubtitles(videoPath);
+    expect(subs.size() == 3, "MediaHelpers discovers subtitles in both Subs/<stem>/ and parent dir");
+    expect(subs.first().endsWith(QStringLiteral("简体双语.ass")),
+           "MediaHelpers sorts Simplified Chinese ASS first in discovery results");
+
+    // Synced .lrc lyrics parsing (BOM, offset, multi-timestamp expansion, chronological sort)
+    const QString lrcSample = QString::fromUtf8(
+        "\xEF\xBB\xBF[ar:Luma]\n"
+        "[offset:500]\n"
+        "[00:10.50][01:05.00]Chorus Line\n"
+        "[00:02.00]Intro Line\n");
+    const QVariantList lyrics = MediaHelpers::parseLrcText(lrcSample);
+    expect(lyrics.size() == 3, "MediaHelpers::parseLrcText expands multi-timestamp LRC lines");
+    expect(lyrics.at(0).toMap().value(QStringLiteral("text")).toString() == QStringLiteral("Intro Line") &&
+               qFuzzyCompare(lyrics.at(0).toMap().value(QStringLiteral("timeSec")).toDouble(), 1.5),
+           "MediaHelpers::parseLrcText applies [offset:ms] and sorts chronologically");
+    expect(lyrics.at(2).toMap().value(QStringLiteral("text")).toString() == QStringLiteral("Chorus Line") &&
+               qFuzzyCompare(lyrics.at(2).toMap().value(QStringLiteral("timeSec")).toDouble(), 64.5),
+           "MediaHelpers::parseLrcText preserves expanded second chorus timestamp");
+
+    const QString flacPath = tmp.filePath(QStringLiteral("Midnight_Jazz.flac"));
+    {
+        QFile f(flacPath);
+        if (f.open(QIODevice::WriteOnly)) f.write("fLaC");
+    }
+    {
+        QFile lf(tmp.filePath(QStringLiteral("Midnight_Jazz.lrc")));
+        if (lf.open(QIODevice::WriteOnly)) lf.write("[00:01.00]First Verse\n[00:05.25]Second Verse\n");
+    }
+    const QVariantList loadedLrc = MediaHelpers::loadSyncedLyricsForMedia(flacPath);
+    expect(loadedLrc.size() == 2 && loadedLrc.first().toMap().value(QStringLiteral("text")).toString() == QStringLiteral("First Verse"),
+           "MediaHelpers::loadSyncedLyricsForMedia discovers sidecar .lrc next to audio track");
+}
+
+void testMediaLibraryModel() {
+    MediaLibraryModel model;
+    int resetCount = 0;
+    int dataChangedCount = 0;
+    QObject::connect(&model, &QAbstractItemModel::modelReset, &model, [&]() { ++resetCount; });
+    QObject::connect(&model, &QAbstractItemModel::dataChanged, &model,
+                     [&](const QModelIndex &, const QModelIndex &, const QList<int> &) { ++dataChangedCount; });
+
+    auto makeItem = [](const QString &path, const QString &title, const QString &se) {
+        QVariantMap m;
+        m[QStringLiteral("path")] = path;
+        m[QStringLiteral("title")] = title;
+        m[QStringLiteral("seasonEpisode")] = se;
+        m[QStringLiteral("isFavorite")] = false;
+        m[QStringLiteral("isWatched")] = false;
+        m[QStringLiteral("durationSec")] = 1440.0;
+        m[QStringLiteral("resumeSec")] = 0.0;
+        m[QStringLiteral("progress")] = 0.0;
+        return m;
+    };
+
+    QVariantList raw;
+    raw.append(makeItem(QStringLiteral("/v/frieren_02.mkv"), QStringLiteral("Frieren"), QStringLiteral("S01E02")));
+    raw.append(makeItem(QStringLiteral("/v/dune.mkv"), QStringLiteral("Dune"), QString()));
+    raw.append(makeItem(QStringLiteral("/v/frieren_01.mkv"), QStringLiteral("Frieren"), QStringLiteral("S01E01")));
+
+    model.setRawItems(raw);
+    expect(model.rowCount() == 2, "MediaLibraryModel collapses 2 SxxExx episodes + 1 movie into 2 display rows");
+    expect(resetCount == 1, "MediaLibraryModel emits exactly 1 modelReset on initial setRawItems");
+
+    const QVariantMap seriesCard = model.itemAt(0);
+    const QVariantList eps = seriesCard.value(QStringLiteral("episodes")).toList();
+    expect(seriesCard.value(QStringLiteral("episodeCount")).toInt() == 2 && eps.size() == 2,
+           "MediaLibraryModel attaches grouped episodes array and episodeCount");
+    expect(eps.at(0).toMap().value(QStringLiteral("seasonEpisode")).toString() == QStringLiteral("S01E01") &&
+               eps.at(1).toMap().value(QStringLiteral("seasonEpisode")).toString() == QStringLiteral("S01E02"),
+           "MediaLibraryModel sorts grouped episodes ascending by SxxExx");
+    expect(seriesCard.value(QStringLiteral("seasonEpisode")).toString() == QStringLiteral("S01E01"),
+           "MediaLibraryModel selects S01E01 (first unwatched) as default representative even when raw order is reversed");
+
+    // Incremental mutations MUST emit dataChanged WITHOUT triggering modelReset!
+    const int resetsBeforePatch = resetCount;
+    model.patchFavorite(QSet<QString>{QStringLiteral("/v/dune.mkv")}, true, false);
+    model.patchWatched(QSet<QString>{QStringLiteral("/v/frieren_01.mkv")}, true, false);
+    model.patchProgress(QStringLiteral("/v/dune.mkv"), 720.0, 1440.0, false, false);
+    model.patchProgress(QStringLiteral("/v/frieren_02.mkv"), 360.0, 1440.0, false, false);
+
+    expect(resetCount == resetsBeforePatch,
+           "MediaLibraryModel incremental favorite/watched/progress patches trigger ZERO modelResets");
+    expect(dataChangedCount == 4,
+           "MediaLibraryModel incremental favorite/watched/progress patches emit 4 targeted dataChanged signals");
+    expect(model.itemAt(0).value(QStringLiteral("seasonEpisode")).toString() == QStringLiteral("S01E02") &&
+               qFuzzyCompare(model.data(model.index(0), MediaLibraryModel::ProgressRole).toDouble(), 0.25),
+           "MediaLibraryModel promotes in-progress episode S01E02 and syncs its progress onto parent series card");
+    expect(model.data(model.index(1), MediaLibraryModel::IsFavoriteRole).toBool(),
+           "MediaLibraryModel IsFavoriteRole updated in-place");
+    expect(qFuzzyCompare(model.data(model.index(1), MediaLibraryModel::ProgressRole).toDouble(), 0.5),
+           "MediaLibraryModel ProgressRole updated to 0.5 in-place");
+
+    // Toggling groupSeries off expands back to all 3 raw items
+    model.setGroupSeries(false);
+    expect(model.rowCount() == 3, "MediaLibraryModel expands back to 3 rows when groupSeries is disabled");
+
+    // Un-favoriting with removeWhenFalse removes the item cleanly (favorites view behavior)
+    model.patchFavorite(QSet<QString>{QStringLiteral("/v/dune.mkv")}, false, true);
+    expect(model.rowCount() == 2, "MediaLibraryModel removes item when patchFavorite(..., false, true)");
+
+    // Native C++ Sorting (title / rating / size / year)
+    QVariantMap a; a[QStringLiteral("path")] = QStringLiteral("/v/a.mkv"); a[QStringLiteral("title")] = QStringLiteral("Zeta"); a[QStringLiteral("rating")] = 9.4; a[QStringLiteral("year")] = 2020; a[QStringLiteral("sizeBytes")] = 1000LL;
+    QVariantMap b; b[QStringLiteral("path")] = QStringLiteral("/v/b.mkv"); b[QStringLiteral("title")] = QStringLiteral("Alpha"); b[QStringLiteral("rating")] = 7.2; b[QStringLiteral("year")] = 2025; b[QStringLiteral("sizeBytes")] = 9000LL;
+    model.setRawItems(QVariantList{a, b});
+    model.setSortBy(QStringLiteral("title"));
+    model.setSortAsc(true);
+    expect(model.itemAt(0).value(QStringLiteral("title")).toString() == QStringLiteral("Alpha"),
+           "MediaLibraryModel sorts by title ascending");
+    model.setSortBy(QStringLiteral("rating"));
+    model.setSortAsc(false);
+    expect(model.itemAt(0).value(QStringLiteral("title")).toString() == QStringLiteral("Zeta"),
+           "MediaLibraryModel sorts by rating descending");
+    model.setSortBy(QStringLiteral("size"));
+    model.setSortAsc(false);
+    expect(model.itemAt(0).value(QStringLiteral("title")).toString() == QStringLiteral("Alpha"),
+           "MediaLibraryModel sorts by file size descending");
+}
+
+void testSingleInstanceGuard() {
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "QTemporaryDir creates sandbox for SingleInstanceGuard test");
+
+    const QString sampleFile = tmp.filePath(QStringLiteral("sample.mkv"));
+    {
+        QFile f(sampleFile);
+        if (f.open(QIODevice::WriteOnly)) f.write("video");
+    }
+    expect(SingleInstanceGuard::normalizeMediaArg(QStringLiteral("file://") + sampleFile) == sampleFile,
+           "SingleInstanceGuard normalizes file:// URI to local absolute path");
+    expect(SingleInstanceGuard::normalizeMediaArg(QStringLiteral("https://cdn.example.com/live.m3u8")) ==
+               QStringLiteral("https://cdn.example.com/live.m3u8"),
+           "SingleInstanceGuard preserves remote https:// URL untouched");
+
+    const QString sockPath = tmp.filePath(QStringLiteral("instance.sock"));
+
+    // Plant a stale socket file to verify crash recovery
+    {
+        QFile stale(sockPath);
+        if (stale.open(QIODevice::WriteOnly)) stale.write("stale");
+    }
+
+    SingleInstanceGuard primary(sockPath);
+    expect(primary.startPrimary() && primary.isPrimary(),
+           "SingleInstanceGuard recovers stale socket file and binds primary listener");
+
+    QString receivedMedia;
+    bool receivedDirectHdr = false;
+    QEventLoop loop;
+    QTimer guardTimer;
+    guardTimer.setSingleShot(true);
+    QObject::connect(&guardTimer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    guardTimer.start(2500);
+
+    QObject::connect(&primary, &SingleInstanceGuard::activationRequested, &primary,
+                     [&](const QString &media, bool directHdr) {
+                         receivedMedia = media;
+                         receivedDirectHdr = directHdr;
+                         loop.quit();
+                     });
+
+    bool forwarded = false;
+    std::thread secondaryThread([&]() {
+        SingleInstanceGuard secondary(sockPath);
+        forwarded = secondary.tryForwardToPrimary(QStringLiteral("file://") + sampleFile, true, 1200);
+    });
+
+    loop.exec();
+    secondaryThread.join();
+
+    expect(forwarded, "Secondary SingleInstanceGuard forwards media to live primary and receives ACK");
+    expect(receivedMedia == sampleFile && receivedDirectHdr,
+           "Primary SingleInstanceGuard receives normalized media path and directHdr=true flag");
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
     QCoreApplication app(argc, argv);
     testUrlSanitizer();
     testHwDecRouter();
+    testDesktopBridgeSanitize();
+    testMediaHelpersShadersAndSubtitles();
+    testMediaLibraryModel();
+    testSingleInstanceGuard();
     testHubClientDelayedResponseAndStaleOrder();
     return g_failures == 0 ? 0 : 1;
 }

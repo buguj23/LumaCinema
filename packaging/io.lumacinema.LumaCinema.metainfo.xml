@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.lumacinema.LumaCinema</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>LumaCinema</name>
+  <summary>Linux-first Wayland/Vulkan HDR cinema player and local media library</summary>
+  <summary xml:lang="zh_CN">面向 Linux Wayland/Vulkan 的 HDR 影院播放器与私人媒体库</summary>
+  <developer id="io.lumacinema">
+    <name>LumaCinema Contributors</name>
+  </developer>
+  <url type="homepage">https://lumacinema.io</url>
+
+  <description>
+    <p>
+      LumaCinema is a high-performance Linux-first cinema player and media hub built with
+      Qt 6 / QML, libmpv, PipeWire, and a Rust SQLite WAL backend. It combines a refined
+      Infuse-inspired poster wall, local Kodi/Jellyfin NFO metadata &amp; artwork discovery,
+      real-time HDR tone mapping and custom GLSL shader chains, Hi-Fi lossless audio
+      playback with synced lyrics, and one-click Wayland/Vulkan Direct HDR passthrough.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.lumacinema.LumaCinema.desktop</launchable>
+
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+    <category>Player</category>
+  </categories>
+
+  <keywords>
+    <keyword>video</keyword>
+    <keyword>cinema</keyword>
+    <keyword>hdr</keyword>
+    <keyword>vulkan</keyword>
+    <keyword>mpv</keyword>
+    <keyword>pipewire</keyword>
+    <keyword>media library</keyword>
+  </keywords>
+
+  <provides>
+    <binary>luma-cinema</binary>
+    <binary>luma-hub</binary>
+  </provides>
+
+  <requires>
+    <display_length compare="ge">960</display_length>
+  </requires>
+
+  <recommends>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </recommends>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.3.0" date="2026-12-24">
+      <description>
+        <p>
+          Introduces SQLite WAL concurrent read pool, native C++ MediaLibraryModel with
+          incremental updates, single-instance desktop file handoff, Kodi/Jellyfin NFO &amp;
+          ClearLogo cinema showcase, custom GLSL shader chain ordering, A-B looping,
+          and Hi-Fi audio stage with synced .lrc lyrics.
+        </p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -37,6 +37,7 @@ Item {
     }
 
     Rectangle {
+        id: sheetCard
         anchors.centerIn: parent
         width: Math.min(680, parent.width - 56)
         height: Math.min(parent.height - 64, outerCol.implicitHeight + 44)
@@ -44,6 +45,10 @@ Item {
         color: Theme.bgRaised
         border.width: 1
         border.color: Theme.borderStrong
+        scale: modal.visible ? 1.0 : 0.96
+        opacity: modal.visible ? 1.0 : 0.0
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
 
         MouseArea { anchors.fill: parent }
 
@@ -114,6 +119,16 @@ Item {
 
                         Flow {
                             width: parent.width; spacing: 6
+                            Rectangle {
+                                visible: !!(modal.itemData && (modal.itemData.rating || 0) > 0.05)
+                                height: 22; width: rateTxt.implicitWidth + 14; radius: 6
+                                color: "#22f59e0b"; border.width: 1; border.color: "#66f59e0b"
+                                Text {
+                                    id: rateTxt; anchors.centerIn: parent
+                                    text: "★ " + Number((modal.itemData && modal.itemData.rating) || 0).toFixed(1)
+                                    color: Theme.badgeHdr; font.pixelSize: 11; font.family: Theme.fontMono; font.weight: Font.Bold
+                                }
+                            }
                             Repeater {
                                 model: modal.itemData ? (modal.itemData.badges || []) : []
                                 Rectangle {
@@ -123,6 +138,15 @@ Item {
                                     Text { id: bt; anchors.centerIn: parent; text: modelData; color: Theme.ink1; font.pixelSize: 11; font.family: Theme.fontMono }
                                 }
                             }
+                        }
+
+                        Text {
+                            visible: !!(modal.itemData && modal.itemData.overview && modal.itemData.overview.length > 0)
+                            width: parent.width
+                            text: (modal.itemData && modal.itemData.overview) ? modal.itemData.overview : ""
+                            color: Theme.ink2
+                            font.family: Theme.fontSans; font.pixelSize: 12; lineHeight: 1.5
+                            wrapMode: Text.Wrap; maximumLineCount: 4; elide: Text.ElideRight
                         }
 
                         Text {
@@ -148,7 +172,7 @@ Item {
                             }
                             IconButton {
                                 iconName: "sparkles"
-                                label: "Wayland HDR 直出"
+                                label: desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出"
                                 onClicked: {
                                     var item = modal.itemData
                                     modal.closed()
@@ -157,10 +181,23 @@ Item {
                             }
                             IconButton {
                                 iconName: "heart"
-                                label: modal.localFav ? "已收藏" : "收藏"
+                                label: modal.localFav ? (modal.episodeList.length > 1 ? "已收藏全集" : "已收藏") : (modal.episodeList.length > 1 ? "收藏全集" : "收藏")
                                 active: modal.localFav
                                 onClicked: {
-                                    if (modal.itemData && modal.itemData.path) {
+                                    if (modal.episodeList.length > 1) {
+                                        var targetFav = !modal.localFav
+                                        modal.localFav = targetFav
+                                        var favPaths = []
+                                        var sid = modal.itemData ? (modal.itemData.sourceId || 0) : 0
+                                        for (var i = 0; i < modal.episodeList.length; ++i) {
+                                            var ep = modal.episodeList[i]
+                                            if (ep && ep.path) {
+                                                favPaths.push(ep.path)
+                                                if (!sid && ep.sourceId) sid = ep.sourceId
+                                            }
+                                        }
+                                        if (favPaths.length > 0) hub.setFavoriteBatch(favPaths, targetFav, sid)
+                                    } else if (modal.itemData && modal.itemData.path) {
                                         modal.localFav = !modal.localFav
                                         hub.toggleFavorite(modal.itemData.path, modal.itemData.sourceId || 0)
                                     }
@@ -168,10 +205,19 @@ Item {
                             }
                             IconButton {
                                 iconName: "check"
-                                label: modal.localWatched ? "已看" : "标为已看"
+                                label: modal.localWatched ? (modal.episodeList.length > 1 ? "全集已看" : "已看") : (modal.episodeList.length > 1 ? "全集标为已看" : "标为已看")
                                 active: modal.localWatched
                                 onClicked: {
-                                    if (modal.itemData && modal.itemData.path) {
+                                    if (modal.episodeList.length > 1) {
+                                        var targetW = !modal.localWatched
+                                        modal.localWatched = targetW
+                                        var wPaths = []
+                                        for (var j = 0; j < modal.episodeList.length; ++j) {
+                                            var ep2 = modal.episodeList[j]
+                                            if (ep2 && ep2.path) wPaths.push(ep2.path)
+                                        }
+                                        if (wPaths.length > 0) hub.setWatchedBatch(wPaths, targetW)
+                                    } else if (modal.itemData && modal.itemData.path) {
                                         modal.localWatched = !modal.localWatched
                                         hub.toggleWatched(modal.itemData.path)
                                     }
@@ -188,7 +234,7 @@ Item {
                                 iconName: "copy"
                                 label: "复制路径"
                                 onClicked: {
-                                    desktop.copyText(modal.itemData.path)
+                                    desktop.copyText(modal.itemData.path, "文件路径已复制到剪贴板")
                                 }
                             }
                             IconButton {

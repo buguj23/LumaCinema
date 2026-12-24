@@ -204,10 +204,21 @@ Item {
                                     Rectangle {
                                         required property var modelData
                                         readonly property bool sel: Theme.accentName === modelData.id
+                                        readonly property color swatchCol: Theme.darkMode ? modelData.darkHex : modelData.hex
+                                        readonly property bool isLightSwatch: (0.2126 * swatchCol.r + 0.7152 * swatchCol.g + 0.0722 * swatchCol.b) > 0.56
                                         width: 34; height: 34; radius: 17
-                                        color: Theme.darkMode ? modelData.darkHex : modelData.hex
-                                        border.width: sel ? 3 : 1; border.color: sel ? Theme.ink1 : Theme.borderSubtle
+                                        color: swatchCol
+                                        border.width: sel ? 2 : 1; border.color: sel ? Theme.ink1 : Theme.borderSubtle
+                                        scale: (swMa.pressed && !Theme.reducedMotion) ? 0.92 : 1.0
+                                        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                                        VectorIcon {
+                                            visible: parent.sel
+                                            anchors.centerIn: parent
+                                            name: "check"; size: 15
+                                            color: parent.isLightSwatch ? "#0e1014" : "#ffffff"
+                                        }
                                         MouseArea {
+                                            id: swMa
                                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                             onClicked: { Theme.accentName = modelData.id; hub.setSetting("accentName", modelData.id) }
                                         }
@@ -215,9 +226,10 @@ Item {
                                 }
                             }
                             Flow {
-                                width: parent.width; spacing: 12
+                                width: parent.width; spacing: 10
                                 Rectangle {
-                                    width: 142; height: 32; radius: 8; color: Theme.fieldBg; border.width: 1; border.color: Theme.borderSubtle
+                                    width: 142; height: 32; radius: 8; color: Theme.fieldBg
+                                    border.width: 1; border.color: hexIn.activeFocus ? Theme.accent : Theme.borderSubtle
                                     Row {
                                         anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 8; spacing: 6
                                         Text { text: "HEX"; color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
@@ -240,7 +252,7 @@ Item {
                                 }
                                 IconButton {
                                     label: "应用"
-                                    compact: true
+                                    compact: true; buttonHeight: 32; outlined: true
                                     accentFilled: /^#[0-9a-fA-F]{6}$/.test(hexIn.text.trim()) && hexIn.text.trim().toLowerCase() !== Theme.activeAccentHex.toLowerCase()
                                     onClicked: hexIn.commitHex()
                                 }
@@ -315,7 +327,7 @@ Item {
                             Column {
                                 id: pb1Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                                 width: Math.max(120, parent.width - 234)
-                                Text { text: "HDR 观感模式 (MyPlayerGO)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "HDR 观感模式"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
                                 Text { text: "标准 / 层次(BT.2390+对比恢复) / 明亮(1.35×) / 动态(1.58×)"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             }
                             SegmentedControl {
@@ -456,7 +468,7 @@ Item {
                     Column {
                         id: scCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 8
-                        Text { text: "全局与影院播放快捷键（对齐 MyPlayerGO 键位）"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "全局与影院播放快捷键"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold; width: parent.width; wrapMode: Text.Wrap }
                         Repeater {
                             model: [
                                 { key: "Space / K",       desc: "播放 / 暂停（播完按 Space 重播）" },
@@ -470,6 +482,9 @@ Item {
                                 { key: "F / 双击画面",    desc: "进入 / 退出全屏播放" },
                                 { key: "H / B / G",       desc: "HDR 画质面板 / A/B 分屏对比 / 切换示波器与斑马纹" },
                                 { key: "I / Shift + I",   desc: "MediaInfo 规格 / 实时统计与码率曲线浮层" },
+                                { key: "P",               desc: "打开 / 关闭当前播放队列与剧集切换抽屉" },
+                                { key: "Shift+L / Alt+L", desc: "A-B 片段循环设点（A → B → 清除）/ 立即清除循环" },
+                                { key: "Alt + T",         desc: "切换窗口置顶迷你画中画模式" },
                                 { key: "S",               desc: "异步高清截图（带字幕）" },
                                 { key: "PageUp / PageDn", desc: "直播上一台 / 下一台（或章节切换）" },
                                 { key: "Ctrl+K / O / U",  desc: "全局搜索 / 打开本地文件 / 打开网络流 URL" }
@@ -673,7 +688,7 @@ Item {
                         id: abCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
                         Text { text: "LumaCinema v0.3.0"; color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
-                        Text { text: "Linux-First 家庭影院播放器与海报墙媒体库 · C++23 / Qt 6 Quick (零 FBO 圆角着色器 + 按需视图加载 + 16-bit FBO 预编译 RHI 后处理) / mpv 0.42 (gpu-next + libplacebo) / PipeWire / Rust Tokio (FTS5 + roxmltree VFS)"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width }
+                        Text { text: "Linux-First 家庭影院播放器与海报墙媒体库 · C++23 / Qt 6 Quick (异步原生圆角解码管线 RoundedImageProvider + 按需视图加载 + 16-bit FBO 预编译 RHI 后处理) / libmpv (gpu-next + libplacebo) / PipeWire / Rust Tokio (FTS5 + roxmltree VFS)"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width }
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
                         Row {
                             spacing: 10

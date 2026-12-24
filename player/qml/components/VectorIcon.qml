@@ -80,6 +80,15 @@ Image {
         case "list": return "<path d='M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01'/>"
         case "external": return "<path d='M14 4h6v6M10 14L20 4'/><path d='M18 13v6a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 19V7.5A1.5 1.5 0 0 1 5.5 6h6'/>"
         case "stats": return "<path d='M4 19V5M4 19h16'/><path d='M7 15l4-5 3.5 3L19 7'/>"
+        case "pin": return "<path d='M12 17v5M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5z'/>"
+        case "sort": return "<path d='M4 7h11M4 12h8M4 17h5'/><path d='M17 7v10m0 0l-2.5-2.5M17 17l2.5-2.5'/>"
+        case "grid": return "<rect x='4' y='4' width='6.5' height='6.5' rx='1.5'/><rect x='13.5' y='4' width='6.5' height='6.5' rx='1.5'/><rect x='4' y='13.5' width='6.5' height='6.5' rx='1.5'/><rect x='13.5' y='13.5' width='6.5' height='6.5' rx='1.5'/>"
+        case "gallery": return "<rect x='3.5' y='5' width='17' height='14' rx='2'/><path d='M12 5v14'/>"
+        case "chevron-left": return "<path d='M14.5 6.5L9 12l5.5 5.5'/>"
+        case "chevron-right": return "<path d='M9.5 6.5L15 12l-5.5 5.5'/>"
+        case "folder-open": return "<path d='M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z'/>"
+        case "clock": return "<circle cx='12' cy='12' r='8.5'/><path d='M12 7.5V12l3 2'/>"
+        case "filter": return "<path d='M4 6h16l-6 7v5l-4-2v-3z'/>"
         default: return "<circle cx='12' cy='12' r='5'/>"
         }
     }

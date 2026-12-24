@@ -13,6 +13,7 @@ Item {
 
     property bool fullscreenMode: false
     property string activeDrawer: ""
+    property bool barHovered: false
 
     // Scrubbing preview & throttle state
     property bool scrubbing: false
@@ -21,12 +22,15 @@ Item {
     property real pendingSeekSec: -1
     property bool showTotalTime: false
     property string previewThumbPath: ""
+    property real previewThumbTs: -1
+    property string previewMediaPath: ""
 
     signal toggleHdrDrawer()
     signal toggleSubDrawer()
     signal toggleAudioDrawer()
     signal toggleMediaInfo()
     signal toggleChannelsDrawer()
+    signal toggleQueueDrawer()
     signal toggleStatsHud()
     signal toggleFullscreen()
     signal generateTicket()
@@ -37,6 +41,7 @@ Item {
         repeat: false
         onTriggered: {
             if ((scrubMa.containsMouse || bar.scrubbing) && player.hasMedia && !player.isLiveStream && !player.isAudioOnly && player.duration > 1) {
+                bar.previewMediaPath = player.currentPath
                 hub.requestFramePreview(player.currentPath, bar.hoverRatio * player.duration)
             }
         }
@@ -45,13 +50,22 @@ Item {
     Connections {
         target: hub
         function onFramePreviewReady(imgPath, ts) {
-            bar.previewThumbPath = imgPath
+            if (player.currentPath === bar.previewMediaPath) {
+                bar.previewThumbPath = imgPath
+                bar.previewThumbTs = ts
+            }
         }
     }
 
     Connections {
         target: player
-        function onMediaStateChanged() { bar.previewThumbPath = "" }
+        function onMediaStateChanged() {
+            if (player.currentPath !== bar.previewMediaPath) {
+                bar.previewThumbPath = ""
+                bar.previewThumbTs = -1
+                bar.previewMediaPath = player.currentPath
+            }
+        }
     }
 
     Timer {
@@ -93,9 +107,19 @@ Item {
         return title
     }
 
+    // Translucent Cinema Bottom-Up Edge Vignette (lets full-bleed 16:9 video breathe underneath!)
     Rectangle {
         anchors.fill: parent
-        color: bar.fullscreenMode ? "#c80a0b0d" : Theme.theaterBg
+        anchors.topMargin: -28
+        gradient: Gradient {
+            GradientStop { position: 0.0;  color: "#0006070a" }
+            GradientStop { position: 0.35; color: "#a806070a" }
+            GradientStop { position: 1.0;  color: "#eb06070a" }
+        }
+    }
+
+    HoverHandler {
+        onHoveredChanged: bar.barHovered = hovered
     }
 
     Column {
@@ -159,7 +183,10 @@ Item {
                 Rectangle {
                     visible: (scrubMa.containsMouse || bar.scrubbing) && player.duration > 0
                     z: 40
-                    readonly property bool hasThumb: bar.previewThumbPath.length > 0 && !player.isAudioOnly
+                    readonly property real hoverSec: bar.hoverRatio * player.duration
+                    readonly property bool thumbFresh: bar.previewThumbPath.length > 0 && bar.previewThumbTs >= 0
+                        && Math.abs(bar.previewThumbTs - hoverSec) <= Math.max(5.0, player.duration * 0.04)
+                    readonly property bool hasThumb: thumbFresh && !player.isAudioOnly
                     width: hasThumb ? Math.max(168, previewTxt.implicitWidth + 20) : (previewTxt.implicitWidth + 16)
                     height: hasThumb ? 124 : 24
                     y: -height - 10
@@ -263,6 +290,9 @@ Item {
                             bar.queueSeek(r * player.duration)
                         }
                     }
+                    onExited: {
+                        previewDebounce.stop()
+                    }
                     onReleased: function(mouse) {
                         if (bar.scrubbing && player.duration > 0) {
                             var r = Math.min(1.0, Math.max(0.0, mouse.x / Math.max(1, width)))
@@ -314,30 +344,34 @@ Item {
 
                 Rectangle {
                     height: 38
-                    width: 174
+                    width: transportRow.implicitWidth + 16
                     radius: 19
                     color: Theme.theaterPill
                     border.width: 1
                     border.color: Theme.theaterPillBorder
 
                     Row {
+                        id: transportRow
                         anchors.centerIn: parent
                         spacing: 4
 
                         IconButton {
                             iconName: "prev"; compact: true; onDarkSurface: true
-                            tooltip: player.chapters.length > 1 ? "上一章节" : (player.queueCount > 1 ? "上一项" : "后退 30 秒")
+                            tooltip: player.isLiveStream ? "上一频道" : (player.chapters.length > 1 ? "上一章节" : (player.queueCount > 1 ? "上一项" : "后退 30 秒"))
                             onClicked: {
-                                if (player.chapters.length > 1) player.prevChapter()
+                                if (player.isLiveStream) player.playPrevInQueue()
+                                else if (player.chapters.length > 1) player.prevChapter()
                                 else if (!player.playPrevInQueue()) player.seekRelative(-30)
                             }
                         }
-                        IconButton { iconName: "back10"; compact: true; onDarkSurface: true; tooltip: "后退 " + player.seekStepSec + " 秒"; onClicked: player.seekRelative(-player.seekStepSec) }
+                        IconButton { visible: !player.isLiveStream; iconName: "back10"; compact: true; onDarkSurface: true; tooltip: "后退 " + player.seekStepSec + " 秒"; onClicked: player.seekRelative(-player.seekStepSec) }
 
-                        // Signature PURE WHITE circular Play/Pause button
+                        // Signature PURE WHITE circular Play/Pause button with tactile press scale
                         Rectangle {
                             width: 30; height: 30; radius: 15
                             color: ppMa.containsMouse ? "#ffffff" : "#eef0f4"
+                            scale: (ppMa.pressed && !Theme.reducedMotion) ? 0.92 : 1.0
+                            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                             anchors.verticalCenter: parent.verticalCenter
                             VectorIcon {
                                 anchors.centerIn: parent
@@ -354,12 +388,13 @@ Item {
                             }
                         }
 
-                        IconButton { iconName: "fwd10"; compact: true; onDarkSurface: true; tooltip: "前进 " + player.seekStepSec + " 秒"; onClicked: player.seekRelative(player.seekStepSec) }
+                        IconButton { visible: !player.isLiveStream; iconName: "fwd10"; compact: true; onDarkSurface: true; tooltip: "前进 " + player.seekStepSec + " 秒"; onClicked: player.seekRelative(player.seekStepSec) }
                         IconButton {
                             iconName: "next"; compact: true; onDarkSurface: true
-                            tooltip: player.chapters.length > 1 ? "下一章节" : (player.queueCount > 1 ? "下一项" : "前进 30 秒")
+                            tooltip: player.isLiveStream ? "下一频道" : (player.chapters.length > 1 ? "下一章节" : (player.queueCount > 1 ? "下一项" : "前进 30 秒"))
                             onClicked: {
-                                if (player.chapters.length > 1) player.nextChapter()
+                                if (player.isLiveStream) player.playNextInQueue()
+                                else if (player.chapters.length > 1) player.nextChapter()
                                 else if (!player.playNextInQueue()) player.seekRelative(30)
                             }
                         }
@@ -454,12 +489,24 @@ Item {
                     if (player.chapters.length > 0 && player.chapterTitle && player.chapterTitle.length > 0) {
                         return player.chapterTitle
                     }
+                    if (player.isAudioOnly) {
+                        var aParts = []
+                        if (player.mediaInfo.audioCodec) aParts.push(player.mediaInfo.audioCodec.toUpperCase())
+                        if ((player.mediaInfo.audioSampleRate || 0) > 0) aParts.push(((player.mediaInfo.audioSampleRate || 0) / 1000.0).toFixed(1) + " kHz")
+                        if ((player.mediaInfo.audioBitDepth || 0) > 0) aParts.push(player.mediaInfo.audioBitDepth + "-bit")
+                        if ((player.mediaInfo.audioBitrateKbps || 0) > 1) aParts.push(Math.round(player.mediaInfo.audioBitrateKbps) + " kbps")
+                        else if (player.mediaInfo.audioArtist) aParts.push(player.mediaInfo.audioArtist)
+                        return aParts.length > 0 ? aParts.join(" · ") : "Hi-Fi Audio"
+                    }
                     if ((player.mediaInfo.width || 0) > 0) {
                         var parts = [player.mediaInfo.width + "×" + player.mediaInfo.height, player.hwdecActive || "software"]
                         if (player.chapters.length > 0 && player.chapterIndex >= 0) {
                             parts.unshift("第 " + (player.chapterIndex + 1) + "/" + player.chapters.length + " 章")
-                        } else if (player.videoBitrateKbps > 0) {
-                            parts.push((player.videoBitrateKbps / 1000.0).toFixed(1) + " Mbps")
+                        } else if (player.videoBitrateKbps > 0.1) {
+                            var est = !!(player.liveStats.bitrateEstimated || player.mediaInfo.bitrateEstimated)
+                            parts.push((est ? "~" : "") + (player.videoBitrateKbps / 1000.0).toFixed(1) + " Mbps")
+                        } else if ((player.mediaInfo.avgVideoBitrateKbps || 0) > 0.1) {
+                            parts.push("~" + (player.mediaInfo.avgVideoBitrateKbps / 1000.0).toFixed(1) + " Mbps")
                         }
                         return parts.join(" · ")
                     }
@@ -470,7 +517,7 @@ Item {
                 font.pixelSize: 12
             }
 
-            // Right cluster: Enhance circle + [Speed | Sub | Audio] pill + [A/B | Scope | Shot | Ticket | Info] pill + Fullscreen circle
+            // Right cluster: mode-aware pills (automatically hides video-only tools in Audio mode & speed in Live TV!)
             Row {
                 id: rightCluster
                 anchors.right: parent.right
@@ -478,6 +525,7 @@ Item {
                 spacing: 8
 
                 Rectangle {
+                    visible: !player.isAudioOnly
                     width: 38; height: 38; radius: 19
                     color: (player.hasActiveEnhancement || player.hdrAnalysisMode > 0 || bar.activeDrawer === "hdr")
                            ? "#3c3b82f6" : (enhMa.containsMouse ? "#28ffffff" : Theme.theaterPill)
@@ -495,16 +543,18 @@ Item {
 
                 Rectangle {
                     height: 38
-                    width: 138
+                    width: Math.max(46, speedTrackRow.implicitWidth + 16)
                     radius: 19
                     color: Theme.theaterPill
                     border.width: 1
                     border.color: Theme.theaterPillBorder
 
                     Row {
+                        id: speedTrackRow
                         anchors.centerIn: parent
                         spacing: 4
                         IconButton {
+                            visible: !player.isLiveStream
                             label: Theme.formatSpeed(player.speed)
                             compact: true
                             onDarkSurface: true
@@ -519,26 +569,28 @@ Item {
                                 player.setSpeed(speeds[(idx + 1) % speeds.length])
                             }
                         }
-                        IconButton { iconName: "subtitles"; compact: true; onDarkSurface: true; active: bar.activeDrawer === "subtitle"; tooltip: "字幕 / 双字幕 / 延迟"; onClicked: bar.toggleSubDrawer() }
+                        IconButton { visible: !player.isAudioOnly; iconName: "subtitles"; compact: true; onDarkSurface: true; active: bar.activeDrawer === "subtitle"; tooltip: "字幕 / 双字幕 / 延迟"; onClicked: bar.toggleSubDrawer() }
                         IconButton { iconName: "audio"; compact: true; onDarkSurface: true; active: bar.activeDrawer === "audio"; tooltip: "音轨 / 画面 / 章节"; onClicked: bar.toggleAudioDrawer() }
                     }
                 }
 
                 Rectangle {
                     height: 38
-                    width: 170
+                    width: Math.max(46, toolsRow.implicitWidth + 14)
                     radius: 19
                     color: Theme.theaterPill
                     border.width: 1
                     border.color: Theme.theaterPillBorder
 
                     Row {
+                        id: toolsRow
                         anchors.centerIn: parent
                         spacing: 2
-                        IconButton { iconName: "split"; compact: true; onDarkSurface: true; active: player.abSplitEnabled; tooltip: "真实前后 A/B 分屏"; shortcutHint: "B"; onClicked: player.setAbSplitEnabled(!player.abSplitEnabled) }
-                        IconButton { iconName: "scope"; compact: true; onDarkSurface: true; active: player.hdrAnalysisMode > 0; tooltip: "HDR 示波器 / 斑马纹"; shortcutHint: "G"; onClicked: player.setHdrAnalysisMode((player.hdrAnalysisMode + 1) % 4) }
-                        IconButton { iconName: "camera"; compact: true; onDarkSurface: true; tooltip: "截图当前画面"; shortcutHint: "S"; onClicked: player.takeScreenshot("") }
-                        IconButton { iconName: "ticket"; compact: true; onDarkSurface: true; tooltip: "生成观影纪念票根"; onClicked: bar.generateTicket() }
+                        IconButton { visible: !player.isAudioOnly; iconName: "split"; compact: true; onDarkSurface: true; active: player.abSplitEnabled; tooltip: "A/B 前后分屏"; shortcutHint: "B"; onClicked: player.setAbSplitEnabled(!player.abSplitEnabled) }
+                        IconButton { visible: !player.isAudioOnly; iconName: "scope"; compact: true; onDarkSurface: true; active: player.hdrAnalysisMode > 0; tooltip: "HDR 示波器 / 斑马纹"; shortcutHint: "G"; onClicked: player.setHdrAnalysisMode((player.hdrAnalysisMode + 1) % 4) }
+                        IconButton { visible: !player.isAudioOnly; iconName: "camera"; compact: true; onDarkSurface: true; tooltip: "截取画面"; shortcutHint: "S"; onClicked: player.takeScreenshot("") }
+                        IconButton { visible: !player.isAudioOnly && !player.isLiveStream; iconName: "ticket"; compact: true; onDarkSurface: true; tooltip: "生成纪念票根"; onClicked: bar.generateTicket() }
+                        IconButton { visible: !player.isLiveStream && player.queueCount > 1; iconName: "list"; compact: true; onDarkSurface: true; active: bar.activeDrawer === "queue"; tooltip: "播放队列"; shortcutHint: "P"; onClicked: bar.toggleQueueDrawer() }
                         IconButton { iconName: "info"; compact: true; onDarkSurface: true; active: bar.activeDrawer === "info"; tooltip: "MediaInfo 规格"; shortcutHint: "I"; onClicked: bar.toggleMediaInfo() }
                     }
                 }

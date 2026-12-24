@@ -1,0 +1,131 @@
+import QtQuick
+import "../components"
+
+// Floating Frosted-Glass Playback Queue / Episode Switcher Drawer (Shortcut: P)
+GlassIsland {
+    id: card
+    width: 344
+    height: player.queueTitles.length > 0
+            ? Math.min(460, Math.min(parent ? Math.max(200, parent.height - 130) : 460, 88 + player.queueTitles.length * 40))
+            : 102
+    radius: 16
+    liveBlur: player.islandGlassEnabled
+
+    Column {
+        anchors.fill: parent
+        anchors.margins: 16
+        spacing: 10
+
+        Item {
+            width: parent.width
+            height: 24
+
+            Row {
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 8
+                VectorIcon { name: "list"; size: 14; color: "#93c5fd"; anchors.verticalCenter: parent.verticalCenter }
+                Text {
+                    text: "播放队列 (" + player.queueCount + ")"
+                    color: "#ffffff"
+                    font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+
+            Row {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 4
+                IconButton {
+                    iconName: "prev"; compact: true; buttonHeight: 24; onDarkSurface: true
+                    enabled: player.queueIndex > 0
+                    tooltip: "上一项"
+                    onClicked: player.playPrevInQueue()
+                }
+                IconButton {
+                    iconName: "next"; compact: true; buttonHeight: 24; onDarkSurface: true
+                    enabled: player.hasNextInQueue
+                    tooltip: "下一项"
+                    onClicked: player.playNextInQueue()
+                }
+            }
+        }
+
+        Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
+
+        Text {
+            visible: player.queueTitles.length === 0
+            text: "当前为单文件播放 · 从片库或剧集起播自动生成队列"
+            color: "#9aa2b1"
+            font.pixelSize: 11
+            wrapMode: Text.Wrap
+            width: parent.width
+        }
+
+        ListView {
+            visible: player.queueTitles.length > 0
+            width: parent.width
+            height: Math.max(40, parent.height - 46)
+            spacing: 4
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            model: player.queueTitles
+
+            delegate: Rectangle {
+                required property int index
+                required property string modelData
+                readonly property bool isCurrent: index === player.queueIndex
+                width: ListView.view.width
+                height: 36
+                radius: 9
+                color: isCurrent ? "#383b82f6" : (qMa.containsMouse ? "#1affffff" : "transparent")
+                border.width: isCurrent ? 1 : 0
+                border.color: "#6660a5fa"
+                scale: (qMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
+                Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+
+                Row {
+                    anchors.left: parent.left; anchors.right: parent.right
+                    anchors.leftMargin: 10; anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 8
+
+                    Text {
+                        visible: !parent.parent.isCurrent
+                        text: ("00" + (index + 1)).slice(-2)
+                        color: "#7c8596"
+                        font.family: Theme.fontMono; font.pixelSize: 11
+                        width: 20
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    VectorIcon {
+                        visible: parent.parent.isCurrent
+                        name: player.paused ? "pause" : "play"
+                        size: 11; color: "#60a5fa"
+                        width: 20
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Text {
+                        text: modelData || ("项目 " + (index + 1))
+                        color: parent.parent.isCurrent ? "#ffffff" : "#d8dee9"
+                        font.family: Theme.fontSans; font.pixelSize: 12
+                        font.weight: parent.parent.isCurrent ? Font.DemiBold : Font.Normal
+                        elide: Text.ElideRight
+                        width: parent.width - 28
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+
+                MouseArea {
+                    id: qMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: player.playQueueIndex(index)
+                }
+            }
+        }
+    }
+}

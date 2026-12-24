@@ -12,6 +12,9 @@ public:
 
     // Returns $XDG_RUNTIME_DIR if set, otherwise creates a private 0700 per-UID runtime directory.
     static QString privateRuntimeDir();
+
+    // Sanitizes a user-supplied filename stem against path traversal (/ \ .. control chars).
+    static QString sanitizeFileBaseName(const QString &baseName);
 };
 
 } // namespace luma

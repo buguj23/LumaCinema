@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/UrlSanitizer.hpp"
+
 #include <QClipboard>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -24,6 +26,9 @@ namespace luma {
 class DesktopBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool systemDark READ systemDark NOTIFY systemDarkChanged)
+    Q_PROPERTY(bool isWayland READ isWayland CONSTANT)
+    Q_PROPERTY(QString displayServer READ displayServer CONSTANT)
+    Q_PROPERTY(QString defaultVideosDir READ defaultVideosDir CONSTANT)
 
 public:
     explicit DesktopBridge(QObject *parent = nullptr) : QObject(parent) {
@@ -40,10 +45,30 @@ public:
     }
 
     bool systemDark() const { return m_systemDark; }
+    bool isWayland() const {
+        return QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
+    }
+    QString displayServer() const {
+        return isWayland() ? QStringLiteral("Wayland") : QStringLiteral("X11");
+    }
+    QString defaultVideosDir() const {
+        const QString movies = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+        if (!movies.isEmpty() && QDir(movies).exists()) return movies;
+        const QString home = QDir::homePath();
+        if (QDir(home + QStringLiteral("/Videos")).exists()) return home + QStringLiteral("/Videos");
+        return home;
+    }
 
-    Q_INVOKABLE void copyText(const QString &text) const {
+    static QString sanitizeFileBaseName(const QString &baseName) {
+        return UrlSanitizer::sanitizeFileBaseName(baseName);
+    }
+
+    Q_INVOKABLE void copyText(const QString &text, const QString &toast = QString()) {
         if (auto *cb = QGuiApplication::clipboard()) {
             cb->setText(text);
+            if (!toast.isEmpty()) {
+                emit actionMessage(toast, false);
+            }
         }
     }
 
@@ -62,10 +87,13 @@ public:
                                std::max(1, static_cast<int>(item->height() * 2.0)));
         auto result = item->grabToImage(targetSize);
         if (!result) return;
+        // Qt::SingleShotConnection breaks the QSharedPointer<QQuickItemGrabResult> self-reference cycle
+        // immediately after ready fires, eliminating permanent 2x QImage framebuffer leaks!
         connect(result.data(), &QQuickItemGrabResult::ready, this, [this, result, baseName, alsoCopyClipboard]() {
             const QImage img = result->image();
             if (img.isNull()) {
                 emit actionMessage(QStringLiteral("导出图片失败"), true);
+                emit itemGrabFinished();
                 return;
             }
             if (alsoCopyClipboard && QGuiApplication::clipboard()) {
@@ -74,10 +102,7 @@ public:
             const QString picDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation)
                                    + QStringLiteral("/LumaCinema/Tickets");
             QDir().mkpath(picDir);
-            QString safe = baseName;
-            safe.replace(QLatin1Char('/'), QLatin1Char('_'));
-            safe.replace(QLatin1Char(' '), QLatin1Char('_'));
-            if (safe.isEmpty()) safe = QStringLiteral("ticket");
+            const QString safe = sanitizeFileBaseName(baseName);
             const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"));
             const QString outPath = picDir + QStringLiteral("/%1_%2.png").arg(safe, stamp);
             if (img.save(outPath, "PNG")) {
@@ -89,7 +114,8 @@ public:
             } else {
                 emit actionMessage(QStringLiteral("保存票根图片失败"), true);
             }
-        });
+            emit itemGrabFinished();
+        }, Qt::SingleShotConnection);
     }
 
     Q_INVOKABLE void copyItemImage(QQuickItem *item) {
@@ -106,12 +132,14 @@ public:
             } else {
                 emit actionMessage(QStringLiteral("复制票根图片失败"), true);
             }
-        });
+            emit itemGrabFinished();
+        }, Qt::SingleShotConnection);
     }
 
 signals:
     void systemDarkChanged();
     void actionMessage(const QString &msg, bool isError);
+    void itemGrabFinished();
 
 private:
     bool m_systemDark = false;

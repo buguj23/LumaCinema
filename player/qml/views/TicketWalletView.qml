@@ -9,6 +9,17 @@ Item {
     signal confirmDeleteTicket(int id, string title)
     signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
 
+    property string ticketTheme: (hub.settings && hub.settings.ticketTheme) ? String(hub.settings.ticketTheme) : "classic"
+
+    Connections {
+        target: hub
+        function onSettingsChanged() {
+            if (hub.settings && hub.settings.ticketTheme) {
+                walletView.ticketTheme = String(hub.settings.ticketTheme)
+            }
+        }
+    }
+
     readonly property real avgRating: {
         if (!hub.tickets || hub.tickets.length === 0) return 0.0
         var sum = 0
@@ -38,10 +49,30 @@ Item {
                     color: Theme.ink3; font.pixelSize: 11
                 }
             }
-            IconButton {
+            Row {
                 anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter
-                iconName: "plus"; label: "新建纪念票根"; compact: true; accentFilled: true
-                onClicked: walletView.openNewTicketModal()
+                spacing: 10
+
+                // 3-Theme Cinema Ticket Gliding Selector (暗金影院 / 极简白卡 / 胶片宽幕)
+                SegmentedControl {
+                    width: 246; height: 30; onDarkSurface: false
+                    anchors.verticalCenter: parent.verticalCenter
+                    currentValue: walletView.ticketTheme
+                    options: [
+                        { value: "classic", label: "暗金影院" },
+                        { value: "swiss",   label: "极简白卡" },
+                        { value: "film",    label: "胶片宽幕" }
+                    ]
+                    onSelected: function(v) {
+                        walletView.ticketTheme = v
+                        hub.setSetting("ticketTheme", v)
+                    }
+                }
+
+                IconButton {
+                    iconName: "plus"; label: "新建纪念票根"; compact: true; accentFilled: true
+                    onClicked: walletView.openNewTicketModal()
+                }
             }
         }
 
@@ -69,15 +100,16 @@ Item {
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             cellWidth: 360
-            cellHeight: 220
+            cellHeight: 230
             model: hub.tickets
 
             delegate: Item {
                 required property int index
                 required property var modelData
-                width: 360; height: 220
+                width: 360; height: 230
                 TicketCard {
                     ticketData: modelData
+                    themeStyle: walletView.ticketTheme
                     serialIndex: Math.max(1, hub.tickets.length - index)
                     onDeleteRequested: function(id) { walletView.confirmDeleteTicket(id, modelData.title) }
                     onPlayRequested: function(path, title, sourceId) { walletView.playMedia(path, 0, false, title, sourceId || 0) }

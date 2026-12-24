@@ -25,10 +25,19 @@ Item {
         noteInput.forceActiveFocus()
     }
 
+    Connections {
+        target: hub
+        function onTicketCreated(ok) {
+            if (modal.open && ok) {
+                modal.open = false
+            }
+        }
+    }
+
     Rectangle {
         anchors.fill: parent
         color: "#aa050608"
-        MouseArea { anchors.fill: parent; onClicked: modal.open = false }
+        MouseArea { anchors.fill: parent; onClicked: if (!hub.generatingTicket) modal.open = false }
     }
 
     Rectangle {
@@ -38,6 +47,10 @@ Item {
         radius: 16
         color: Theme.bgRaised
         border.width: 1; border.color: Theme.borderStrong
+        scale: modal.open ? 1.0 : 0.96
+        opacity: modal.open ? 1.0 : 0.0
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
 
         // Absorb clicks on modal card so clicking beside stars or text inputs NEVER closes and wipes user notes!
         MouseArea { anchors.fill: parent }
@@ -51,7 +64,7 @@ Item {
             Row {
                 width: parent.width
                 Text { text: "生成观影纪念票根"; color: Theme.ink1; font.pixelSize: 16; font.weight: Font.DemiBold; width: parent.width - 30 }
-                IconButton { iconName: "close"; compact: true; onClicked: modal.open = false }
+                IconButton { iconName: "close"; compact: true; enabled: !hub.generatingTicket; onClicked: modal.open = false }
             }
 
             Column {
@@ -101,17 +114,17 @@ Item {
 
             Row {
                 anchors.right: parent.right; spacing: 8
-                IconButton { label: "取消"; compact: true; onClicked: modal.open = false }
+                IconButton { label: "取消"; compact: true; enabled: !hub.generatingTicket; onClicked: modal.open = false }
                 IconButton {
-                    iconName: "ticket"
-                    label: "保存票根"
+                    iconName: hub.generatingTicket ? "refresh" : "ticket"
+                    label: hub.generatingTicket ? "正在提取电影色带…" : "保存票根"
                     compact: true
                     accentFilled: true
+                    enabled: !hub.generatingTicket
                     onClicked: {
                         var t = titleInput.text.trim() || "未命名影片"
                         var n = noteInput.text.trim() || "LumaCinema 观影留念"
                         hub.generateTicket(modal.mediaPath, t, modal.rating, n, modal.mediaSpecs, modal.mediaSourceId)
-                        modal.open = false
                     }
                 }
             }

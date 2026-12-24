@@ -1,16 +1,16 @@
 import QtQuick
 import "../components"
 
-// Real MyPlayerGO HDR Look + Post-Processing + PipeWire Audio Drawer
-// - Visible scroll indicator so users immediately know scrollable controls exist below
-// - Full persistence for every toggle & slider
-// - Accurate copy (Dynamic 1.58x, bottom-left scope, honest peak/chroma mode)
+// Tabbed Cinema HDR Look + Shaders + PipeWire Audio Drawer
+// Split into two clean tabs (画质与 HDR | 着色器与音频) so every control breathes with zero half-cut overflow!
 GlassIsland {
     id: drawer
     width: 376
-    height: Math.min(540, Math.min(parent ? Math.max(220, parent.height - 28) : 540, contentCol.implicitHeight + 36))
+    height: Math.min(628, Math.min(parent ? Math.max(240, parent.height - 114) : 628, contentCol.implicitHeight + 28))
     radius: 16
     liveBlur: player.islandGlassEnabled
+
+    property string activeTab: "picture" // "picture" | "shaders"
 
     component MiniSlider: Item {
         id: ms
@@ -19,14 +19,14 @@ GlassIsland {
         property real maxVal: 1.0
         signal moved(real v)
         signal committed(real v)
-        height: 20
+        height: 22
 
         readonly property real norm: Math.min(1.0, Math.max(0.0, (value - minVal) / Math.max(0.0001, maxVal - minVal)))
 
         Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             width: parent.width; height: 4; radius: 2
-            color: "#38ffffff"
+            color: "#32ffffff"
             Rectangle {
                 height: parent.height; radius: 2
                 width: parent.width * ms.norm
@@ -37,10 +37,16 @@ GlassIsland {
             x: Math.max(0, Math.min(parent.width - width, parent.width * ms.norm - width / 2))
             anchors.verticalCenter: parent.verticalCenter
             width: 12; height: 12; radius: 6
+            scale: (msMa.pressed || msMa.containsMouse) && !Theme.reducedMotion ? 1.22 : 1.0
             color: "#ffffff"
+            border.width: msMa.pressed ? 2 : 0
+            border.color: "#8860a5fa"
+            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
         }
         MouseArea {
+            id: msMa
             anchors.fill: parent
+            hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             preventStealing: true
             function computeVal(mx) {
@@ -56,10 +62,10 @@ GlassIsland {
     Flickable {
         id: flick
         anchors.fill: parent
-        anchors.leftMargin: 18
-        anchors.rightMargin: 22
-        anchors.topMargin: 18
-        anchors.bottomMargin: 18
+        anchors.leftMargin: 16
+        anchors.rightMargin: 20
+        anchors.topMargin: 14
+        anchors.bottomMargin: 14
         contentWidth: width
         contentHeight: contentCol.implicitHeight
         boundsBehavior: Flickable.StopAtBounds
@@ -68,318 +74,525 @@ GlassIsland {
         Column {
             id: contentCol
             width: parent.width
-            spacing: 13
+            spacing: 8
 
-            Text {
-                text: "画质增强 · MyPlayerGO HDR 与音频"
-                color: "#ffffff"
-                font.family: Theme.fontSans; font.pixelSize: 15; font.weight: Font.DemiBold
-            }
-
-            // 1. MyPlayerGO HDR Tone Mode (Standard / Detail / Bright / Dynamic)
-            Column {
-                width: parent.width; spacing: 6
-                Row {
-                    width: parent.width
-                    Text { text: "HDR 观感模式 (MyPlayerGO)"; color: "#d5dbe5"; font.pixelSize: 11; width: parent.width - 78 }
-                    Text { text: "Lift " + player.toneLiftFactor.toFixed(2) + "×"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; width: 78 }
-                }
-                SegmentedControl {
-                    width: parent.width; onDarkSurface: true
-                    currentValue: player.toneMode
-                    options: [
-                        { value: "standard", label: "标准" },
-                        { value: "detail",   label: "层次" },
-                        { value: "bright",   label: "明亮" },
-                        { value: "dynamic",  label: "动态" }
-                    ]
-                    onSelected: function(v) { player.setToneMode(v); hub.setSetting("toneMode", v) }
-                }
+            // Header + Clean 2-Tab Gliding Switcher
+            Row {
+                width: parent.width
+                spacing: 8
                 Text {
-                    width: parent.width; wrapMode: Text.Wrap
-                    text: player.toneMode === "standard" ? "BT.2390 标准参考曲线（1.00× 零修饰）"
-                        : player.toneMode === "detail"   ? "BT.2390 拐点 1.6 + 0.30 对比度恢复，保留暗部高光层次"
-                        : player.toneMode === "bright"   ? "非裁切高光保护提亮 f(x)=1.35x/(1+0.35x)，暗场更通透"
-                        : "自适应强提亮 (1.58×) + 宽动态压缩，适合强环境光观影"
-                    color: "#c0c7d4"; font.pixelSize: 11
+                    text: "画质与音效"
+                    color: "#ffffff"
+                    font.family: Theme.fontSans; font.pixelSize: 15; font.weight: Font.DemiBold
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width - 106
                 }
-
-                // Interactive PQ / Tone-Mapping Curve Visualization (MyPlayerGO toneCurve!)
                 Rectangle {
-                    width: parent.width; height: 74; radius: 10
-                    color: "#52090b10"; border.width: 1; border.color: "#22ffffff"
-                    Canvas {
-                        id: toneCurveCanvas
-                        anchors.fill: parent; anchors.margins: 8
-                        readonly property real lift: player.toneLiftFactor
-                        readonly property string mode: player.toneMode
-                        onLiftChanged: requestPaint()
-                        onModeChanged: requestPaint()
-                        onPaint: {
-                            var ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-                            // Reference 1:1 diagonal
-                            ctx.strokeStyle = "rgba(255,255,255,0.18)"
-                            ctx.setLineDash([3, 3])
-                            ctx.lineWidth = 1
-                            ctx.beginPath(); ctx.moveTo(0, height); ctx.lineTo(width, 0); ctx.stroke()
-                            ctx.setLineDash([])
+                    visible: player.hasMedia && !player.isAudioOnly
+                    height: 20; width: srcTagTxt.implicitWidth + 12; radius: 10
+                    color: player.mediaInfo.isHdr ? "#2ef59e0b" : "#1cffffff"
+                    border.width: 1; border.color: player.mediaInfo.isHdr ? "#66fbbf24" : "#2affffff"
+                    anchors.verticalCenter: parent.verticalCenter
+                    Text {
+                        id: srcTagTxt; anchors.centerIn: parent
+                        text: player.mediaInfo.isHdr ? (player.hdrFormatTag || "HDR") : "SDR 100 nit"
+                        color: player.mediaInfo.isHdr ? "#fde68a" : "#cfd5e0"
+                        font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
+                    }
+                }
+            }
 
-                            // Active MyPlayerGO curve f(x) = g*x / (1 + (g-1)*x)
-                            var g = Math.max(1.0, player.toneLiftFactor)
-                            ctx.strokeStyle = g > 1.01 ? "#60a5fa" : (player.toneMode === "detail" ? "#f59e0b" : "#e2e6ef")
-                            ctx.lineWidth = 2
-                            ctx.beginPath()
-                            for (var i = 0; i <= 40; ++i) {
-                                var x = i / 40.0
-                                var y = (g * x) / (1.0 + (g - 1.0) * x)
-                                if (player.toneMode === "detail") {
-                                    // Subtle S-curve contrast recovery
-                                    y = Math.min(1.0, Math.max(0.0, x + 0.06 * Math.sin(x * Math.PI * 2.0) * (1.0 - x)))
-                                }
-                                var px = x * width
-                                var py = (1.0 - y) * height
-                                if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py)
-                            }
-                            ctx.stroke()
+            SegmentedControl {
+                width: parent.width; onDarkSurface: true
+                currentValue: drawer.activeTab
+                options: [
+                    { value: "picture", label: "画质与 HDR" },
+                    { value: "shaders", label: "着色器 · 音频" }
+                ]
+                onSelected: function(v) { drawer.activeTab = v; flick.contentY = 0 }
+            }
+
+            // =================================================================
+            // TAB 1: PICTURE, HDR TONE CURVE, ENHANCEMENT & ANALYSIS SCOPE
+            // =================================================================
+            Column {
+                visible: drawer.activeTab === "picture"
+                width: parent.width
+                spacing: 8
+
+                // Concise 1-line honest SDR note (replaces giant 3-line warning block)
+                Rectangle {
+                    visible: player.hasMedia && !player.mediaInfo.isHdr && !player.isAudioOnly
+                    width: parent.width; height: 28; radius: 8
+                    color: "#1cf59e0b"; border.width: 1; border.color: "#44fbbf24"
+                    Row {
+                        anchors.left: parent.left; anchors.right: parent.right
+                        anchors.leftMargin: 10; anchors.rightMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 6
+                        Rectangle { width: 6; height: 6; radius: 3; color: "#fbbf24"; anchors.verticalCenter: parent.verticalCenter }
+                        Text {
+                            text: "SDR 片源 · 色调/色域仅对 HDR 生效，观感提亮与锐化立即可用"
+                            color: "#fde68a"; font.pixelSize: 10; elide: Text.ElideRight
+                            width: parent.width - 14; anchors.verticalCenter: parent.verticalCenter
                         }
                     }
-                    Text {
-                        anchors.left: parent.left; anchors.top: parent.top; anchors.margins: 6
-                        text: "色调映射曲线 · " + player.toneMapping.toUpperCase()
-                        color: "#8e96a6"; font.family: Theme.fontMono; font.pixelSize: 9
-                    }
-                    Text {
-                        anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 6
-                        text: player.mediaInfo.isHdr ? ("HDR Peak " + Math.round(player.mediaInfo.maxCll || 1000) + " nit") : "SDR 100 nit"
-                        color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 9
-                    }
                 }
-            }
 
-            // 1.5 Shader Upscaling & Deband Preset (Anime4K / FSRCNNX / Deband)
-            Column {
-                width: parent.width; spacing: 6
-                Text { text: "超分与去色带着色器预设"; color: "#d5dbe5"; font.pixelSize: 11 }
-                SegmentedControl {
-                    width: parent.width; onDarkSurface: true
-                    currentValue: player.shaderPreset
-                    options: [
-                        { value: "none",         label: "原画" },
-                        { value: "anime4k-fast", label: "Anime4K" },
-                        { value: "anime4k-hq",   label: "A4K HQ" },
-                        { value: "fsrcnnx",      label: "FSRCNNX" },
-                        { value: "deband",       label: "去色带" }
-                    ]
-                    onSelected: function(v) { player.setShaderPreset(v); hub.setSetting("shaderPreset", v) }
-                }
-            }
-
-            // 2. Tone Mapping Curve & Gamut Mapping
-            Column {
-                width: parent.width; spacing: 6
-                Text { text: "色调映射与色域映射"; color: "#d5dbe5"; font.pixelSize: 11 }
-                SegmentedControl {
-                    width: parent.width; onDarkSurface: true
-                    currentValue: player.toneMapping
-                    options: [
-                        { value: "bt.2390",   label: "BT.2390" },
-                        { value: "bt.2446a",  label: "BT.2446a" },
-                        { value: "spline",    label: "Spline" },
-                        { value: "st2094-40", label: "ST2094" }
-                    ]
-                    onSelected: function(v) { player.setToneMapping(v); hub.setSetting("toneMapping", v) }
-                }
-                SegmentedControl {
-                    width: parent.width; onDarkSurface: true
-                    currentValue: player.gamutMode
-                    options: [
-                        { value: "perceptual", label: "感知色域" },
-                        { value: "relative",   label: "相对色域" },
-                        { value: "saturation", label: "饱和优先" },
-                        { value: "clip",       label: "直接裁切" }
-                    ]
-                    onSelected: function(v) { player.setGamutMode(v); hub.setSetting("gamutMode", v) }
-                }
-            }
-
-            // 3. Real GPU Post-Processing Controls
-            Rectangle {
-                width: parent.width; height: swCol.implicitHeight + 20; radius: 12
-                color: "#24ffffff"; border.width: 1; border.color: "#1effffff"
+                // 1. HDR Tone Look + Interactive Curve
                 Column {
-                    id: swCol
-                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                    anchors.margins: 10; spacing: 10
+                    width: parent.width; spacing: 6
+                    Row {
+                        width: parent.width
+                        Text { text: "观感提亮模式"; color: "#cfd5e0"; font.pixelSize: 11; width: parent.width - 80 }
+                        Text { text: "Lift " + player.toneLiftFactor.toFixed(2) + "×"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; width: 80 }
+                    }
+                    SegmentedControl {
+                        width: parent.width; onDarkSurface: true
+                        currentValue: player.toneMode
+                        options: [
+                            { value: "standard", label: "标准" },
+                            { value: "detail",   label: "层次" },
+                            { value: "bright",   label: "明亮" },
+                            { value: "dynamic",  label: "动态" }
+                        ]
+                        onSelected: function(v) { player.setToneMode(v); hub.setSetting("toneMode", v) }
+                    }
 
-                    Column {
-                        width: parent.width; spacing: 4
-                        Item {
-                            width: parent.width; height: 28
-                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "CAS 自适应锐化 (" + Math.round(player.enhanceStrength * 100) + "%)"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
-                            ToggleSwitch {
-                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
-                                checked: player.enhanceEnabled
-                                onToggled: function(v) { player.setEnhanceEnabled(v); hub.setSetting("enhanceEnabled", v ? "1" : "0") }
+                    // Interactive Algorithm-Aware Tone-Mapping Curve
+                    Rectangle {
+                        width: parent.width; height: 58; radius: 10
+                        color: "#52080a0f"; border.width: 1; border.color: "#22ffffff"
+                        Canvas {
+                            id: toneCurveCanvas
+                            anchors.fill: parent; anchors.margins: 8
+                            readonly property real lift: player.toneLiftFactor
+                            readonly property string mode: player.toneMode
+                            readonly property string algo: player.toneMapping
+                            onLiftChanged: requestPaint()
+                            onModeChanged: requestPaint()
+                            onAlgoChanged: requestPaint()
+                            onPaint: {
+                                var ctx = getContext("2d")
+                                ctx.clearRect(0, 0, width, height)
+                                ctx.strokeStyle = "rgba(255,255,255,0.16)"
+                                ctx.setLineDash([3, 3])
+                                ctx.lineWidth = 1
+                                ctx.beginPath(); ctx.moveTo(0, height); ctx.lineTo(width, 0); ctx.stroke()
+                                ctx.setLineDash([])
+
+                                var g = Math.max(1.0, player.toneLiftFactor)
+                                var algo = player.toneMapping
+                                ctx.strokeStyle = g > 1.01 ? "#60a5fa"
+                                                : (player.toneMode === "detail" ? "#f59e0b"
+                                                : (algo === "bt.2446a" ? "#34d399"
+                                                : (algo === "spline" ? "#c084fc"
+                                                : (algo === "st2094-40" ? "#fb923c" : "#e2e6ef"))))
+                                ctx.lineWidth = 2
+                                ctx.beginPath()
+                                for (var i = 0; i <= 48; ++i) {
+                                    var x = i / 48.0
+                                    var tm = x
+                                    if (algo === "bt.2390") {
+                                        if (x > 0.58) {
+                                            var t = (x - 0.58) / 0.42
+                                            tm = 0.58 + 0.42 * (1.0 - Math.pow(1.0 - t, 1.85))
+                                        }
+                                    } else if (algo === "bt.2446a") {
+                                        tm = Math.log(1.0 + 3.2 * x) / Math.log(4.2)
+                                    } else if (algo === "spline") {
+                                        tm = x + 0.08 * Math.sin(x * Math.PI) * (1.0 - 0.45 * x)
+                                    } else if (algo === "st2094-40") {
+                                        tm = x <= 0.72 ? x * 1.04 : (0.7488 + 0.2512 * Math.pow((x - 0.72) / 0.28, 0.55))
+                                    }
+                                    var y = (g * tm) / (1.0 + (g - 1.0) * tm)
+                                    if (player.toneMode === "detail") {
+                                        y = y + 0.05 * Math.sin(x * Math.PI * 2.0) * (1.0 - x)
+                                    }
+                                    y = Math.min(1.0, Math.max(0.0, y))
+                                    var px = x * width
+                                    var py = (1.0 - y) * height
+                                    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py)
+                                }
+                                ctx.stroke()
                             }
-                        }
-                        MiniSlider {
-                            visible: player.enhanceEnabled
-                            width: parent.width; minVal: 0.0; maxVal: 1.0; value: player.enhanceStrength
-                            onMoved: function(v) { player.setEnhanceStrength(v) }
-                            onCommitted: function(v) { hub.setSetting("enhanceStrength", v.toFixed(2)) }
-                        }
-                    }
-
-                    Column {
-                        width: parent.width; spacing: 4
-                        Item {
-                            width: parent.width; height: 28
-                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "SDR→HDR 高光扩展 (" + player.sdrToHdrPeak + " nits)"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
-                            ToggleSwitch {
-                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
-                                checked: player.sdrToHdrEnabled
-                                onToggled: function(v) { player.setSdrToHdrEnabled(v); hub.setSetting("sdrToHdrEnabled", v ? "1" : "0") }
-                            }
-                        }
-                        MiniSlider {
-                            visible: player.sdrToHdrEnabled
-                            width: parent.width; minVal: 200; maxVal: 1000; value: player.sdrToHdrPeak
-                            onMoved: function(v) { player.setSdrToHdrPeak(Math.round(v / 50) * 50) }
-                            onCommitted: function(v) { hub.setSetting("sdrToHdrPeak", String(Math.round(v / 50) * 50)) }
-                        }
-                    }
-
-                    Column {
-                        width: parent.width; spacing: 4
-                        Item {
-                            width: parent.width; height: 22
-                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "HDR 色彩饱和度增强"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
-                            Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "+" + player.hdrSaturation + "%"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 11 }
-                        }
-                        MiniSlider {
-                            width: parent.width; minVal: 0; maxVal: 30; value: player.hdrSaturation
-                            onMoved: function(v) { player.setHdrSaturation(Math.round(v)) }
-                            onCommitted: function(v) { hub.setSetting("hdrSaturation", String(Math.round(v))) }
-                        }
-                    }
-
-                    Rectangle { width: parent.width; height: 1; color: "#22ffffff" }
-
-                    Column {
-                        width: parent.width; spacing: 4
-                        Item {
-                            width: parent.width; height: 28
-                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "真实前后 A/B 左右分屏对比"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
-                            ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true; checked: player.abSplitEnabled; onToggled: function(v) { player.setAbSplitEnabled(v) } }
                         }
                         Text {
-                            width: parent.width; wrapMode: Text.Wrap
-                            text: player.hasActiveEnhancement
-                                  ? "左侧为 100% 原始画面，右侧实时叠加当前观感/锐化/饱和度参数，拖动中线零重编译对比。"
-                                  : "当前未开启任何后处理（左右一致）；开启上方「明亮/动态」、CAS、SDR→HDR 或饱和度即可见真实差异。"
-                            color: player.hasActiveEnhancement ? "#93c5fd" : "#fbbf24"
-                            font.pixelSize: 11
+                            anchors.left: parent.left; anchors.top: parent.top; anchors.margins: 6
+                            text: "响应曲线 · " + player.toneMapping.toUpperCase()
+                            color: "#8e96a6"; font.family: Theme.fontMono; font.pixelSize: 9
                         }
+                        Text {
+                            anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 6
+                            text: player.mediaInfo.isHdr ? ("Peak " + Math.round(player.mediaInfo.maxCll || 1000) + " nit") : "100 nit"
+                            color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 9
+                        }
+                    }
+                }
+
+                // 2. Tone Mapping & Gamut (quietly dimmed on SDR)
+                Column {
+                    width: parent.width; spacing: 6
+                    opacity: player.mediaInfo.isHdr ? 1.0 : 0.62
+                    Text { text: "HDR 色调与色域映射"; color: "#cfd5e0"; font.pixelSize: 11 }
+                    SegmentedControl {
+                        width: parent.width; onDarkSurface: true
+                        currentValue: player.toneMapping
+                        options: [
+                            { value: "bt.2390",   label: "BT.2390" },
+                            { value: "bt.2446a",  label: "BT.2446a" },
+                            { value: "spline",    label: "Spline" },
+                            { value: "st2094-40", label: "ST2094" }
+                        ]
+                        onSelected: function(v) { player.setToneMapping(v); hub.setSetting("toneMapping", v) }
+                    }
+                    SegmentedControl {
+                        width: parent.width; onDarkSurface: true
+                        currentValue: player.gamutMode
+                        options: [
+                            { value: "perceptual", label: "感知色域" },
+                            { value: "relative",   label: "相对色域" },
+                            { value: "saturation", label: "饱和优先" },
+                            { value: "clip",       label: "直接裁切" }
+                        ]
+                        onSelected: function(v) { player.setGamutMode(v); hub.setSetting("gamutMode", v) }
+                    }
+                }
+
+                // 3. Real-time GPU Post-Processing Card
+                Rectangle {
+                    width: parent.width; height: swCol.implicitHeight + 16; radius: 12
+                    color: "#1cffffff"; border.width: 1; border.color: "#1cffffff"
+                    Column {
+                        id: swCol
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                        anchors.margins: 8; spacing: 7
+
+                        Column {
+                            width: parent.width; spacing: 4
+                            Item {
+                                width: parent.width; height: 24
+                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "CAS 自适应锐化 (" + Math.round(player.enhanceStrength * 100) + "%)"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
+                                ToggleSwitch {
+                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
+                                    checked: player.enhanceEnabled
+                                    onToggled: function(v) { player.setEnhanceEnabled(v); hub.setSetting("enhanceEnabled", v ? "1" : "0") }
+                                }
+                            }
+                            MiniSlider {
+                                visible: player.enhanceEnabled
+                                width: parent.width; minVal: 0.0; maxVal: 1.0; value: player.enhanceStrength
+                                onMoved: function(v) { player.setEnhanceStrength(v) }
+                                onCommitted: function(v) { hub.setSetting("enhanceStrength", v.toFixed(2)) }
+                            }
+                        }
+
+                        Column {
+                            width: parent.width; spacing: 4
+                            Item {
+                                width: parent.width; height: 24
+                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "SDR→HDR 高光扩展 (" + player.sdrToHdrPeak + " nits)"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
+                                ToggleSwitch {
+                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
+                                    checked: player.sdrToHdrEnabled
+                                    onToggled: function(v) { player.setSdrToHdrEnabled(v); hub.setSetting("sdrToHdrEnabled", v ? "1" : "0") }
+                                }
+                            }
+                            MiniSlider {
+                                visible: player.sdrToHdrEnabled
+                                width: parent.width; minVal: 200; maxVal: 1000; value: player.sdrToHdrPeak
+                                onMoved: function(v) { player.setSdrToHdrPeak(Math.round(v / 50) * 50) }
+                                onCommitted: function(v) { hub.setSetting("sdrToHdrPeak", String(Math.round(v / 50) * 50)) }
+                            }
+                        }
+
+                        Column {
+                            width: parent.width; spacing: 4
+                            Item {
+                                width: parent.width; height: 20
+                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "色彩饱和度微调"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
+                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "+" + player.hdrSaturation + "%"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 11 }
+                            }
+                            MiniSlider {
+                                width: parent.width; minVal: 0; maxVal: 30; value: player.hdrSaturation
+                                onMoved: function(v) { player.setHdrSaturation(Math.round(v)) }
+                                onCommitted: function(v) { hub.setSetting("hdrSaturation", String(Math.round(v))) }
+                            }
+                        }
+
+                        Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
+
+                        Item {
+                            width: parent.width; height: 24
+                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "A/B 前后实时分屏对比"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
+                            ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true; checked: player.abSplitEnabled; onToggled: function(v) { player.setAbSplitEnabled(v) } }
+                        }
+                    }
+                }
+
+                // 4. Optical Scope Mode
+                Column {
+                    width: parent.width; spacing: 6
+                    Text { text: "光学分析与波形示波器 (G)"; color: "#cfd5e0"; font.pixelSize: 11 }
+                    SegmentedControl {
+                        width: parent.width; onDarkSurface: true
+                        currentValue: player.hdrAnalysisMode
+                        options: [
+                            { value: 0, label: "关" },
+                            { value: 1, label: "伪色图" },
+                            { value: 2, label: "亮度波形" },
+                            { value: 3, label: "高光斑马" }
+                        ]
+                        onSelected: function(v) { player.setHdrAnalysisMode(v) }
                     }
                 }
             }
 
-            // 4. HDR Real-time Optical Analysis (Bottom-Left Scope + Honest Peak/Chroma Mode!)
+            // =================================================================
+            // TAB 2: SCALERS, CUSTOM GLSL CHAIN, PIPEWIRE AUDIO & GPU TELEMETRY
+            // =================================================================
             Column {
-                width: parent.width; spacing: 6
-                Text { text: "画面曝光与波形示波器"; color: "#d5dbe5"; font.pixelSize: 11 }
-                SegmentedControl {
-                    width: parent.width; onDarkSurface: true
-                    currentValue: player.hdrAnalysisMode
-                    options: [
-                        { value: 0, label: "关" },
-                        { value: 1, label: "伪色图" },
-                        { value: 2, label: "左下波形" },
-                        { value: 3, label: "高光裁切" }
-                    ]
-                    onSelected: function(v) { player.setHdrAnalysisMode(v) }
-                }
-                Text {
-                    width: parent.width; wrapMode: Text.Wrap
-                    text: player.hdrAnalysisMode === 0 ? "关闭分析层（标准播放零额外着色 Pass）"
-                        : player.hdrAnalysisMode === 1 ? "实时亮度伪色分区（暗部 / 肤色 / 高光峰值）"
-                        : player.hdrAnalysisMode === 2 ? "左下角实时 Luma 波形示波器（与右侧抽屉互不遮挡，实时反映提亮/增强变化）"
-                        : "广播级高光斑马纹监测（92% IRE 暖金提示，硬裁切峰值显示 45° 斑马纹，合法白块不误报红斑）"
-                    color: "#c0c7d4"; font.pixelSize: 11
-                }
-            }
+                visible: drawer.activeTab === "shaders"
+                width: parent.width
+                spacing: 12
 
-            // 5. PipeWire Night Mode + Dialogue Clarity Slider + Non-truncated GPU VRAM
-            Rectangle {
-                width: parent.width; height: hwCol.implicitHeight + 20; radius: 12
-                color: "#24ffffff"; border.width: 1; border.color: "#1effffff"
+                // Built-in mpv Scaling & Deband Presets
                 Column {
-                    id: hwCol
-                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                    anchors.margins: 10; spacing: 8
+                    width: parent.width; spacing: 6
+                    Text { text: "内置缩放与去色带预设"; color: "#cfd5e0"; font.pixelSize: 11 }
+                    SegmentedControl {
+                        width: parent.width; onDarkSurface: true
+                        currentValue: player.shaderPreset
+                        options: [
+                            { value: "none",        label: "原画" },
+                            { value: "lanczos",     label: "Lanczos" },
+                            { value: "anime-clean", label: "二次元" },
+                            { value: "sharp-hq",    label: "高锐度" },
+                            { value: "deband",      label: "去色带" }
+                        ]
+                        onSelected: function(v) { player.setShaderPreset(v); hub.setSetting("shaderPreset", v) }
+                    }
+                    Text {
+                        width: parent.width; wrapMode: Text.Wrap
+                        text: player.shaderPreset === "none"        ? "mpv 原生渲染，零额外后处理开销"
+                            : player.shaderPreset === "lanczos"     ? "EWA Lanczos 缩放 + Mitchell 色度采样"
+                            : player.shaderPreset === "anime-clean" ? "EWA Lanczos Sharp + 16-bit 去色带，优化动画线条"
+                            : player.shaderPreset === "sharp-hq"    ? "EWA Lanczos4 Sharpest + 细节锐化"
+                            : "16-bit 精度去色带平滑暗场断层"
+                        color: "#9aa2b1"; font.pixelSize: 11
+                    }
+                }
 
-                    Item {
-                        width: parent.width; height: 26
-                        Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "PipeWire 深夜动态压限"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
-                        ToggleSwitch {
-                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
-                            checked: pipewire.nightModeEnabled
-                            onToggled: function(v) {
-                                pipewire.nightModeEnabled = v
-                                if (v && pipewire.dialogueBoostDb < 1.0) pipewire.dialogueBoostDb = 4.0
-                                if (!v) pipewire.dialogueBoostDb = 0.0
-                                hub.setSetting("nightMode", v ? "1" : "0")
-                                hub.setSetting("dialogueBoostDb", pipewire.dialogueBoostDb.toFixed(1))
+                // Custom GLSL Shader Chain Manager (clean copy, zero raw temp path dump!)
+                Rectangle {
+                    width: parent.width; height: csCol.implicitHeight + 18; radius: 12
+                    color: "#1cffffff"; border.width: 1; border.color: "#1cffffff"
+                    Column {
+                        id: csCol
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                        anchors.margins: 10; spacing: 8
+
+                        Item {
+                            width: parent.width; height: 24
+                            Row {
+                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 6
+                                Text {
+                                    text: "自定义 GLSL 着色器链"
+                                    color: "#eef2f8"; font.pixelSize: 12; font.weight: Font.DemiBold
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                                Rectangle {
+                                    visible: player.activeCustomShaders.length > 0
+                                    height: 16; width: csBadge.implicitWidth + 10; radius: 8
+                                    color: "#2563eb"
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    Text {
+                                        id: csBadge; anchors.centerIn: parent
+                                        text: player.activeCustomShaders.length + " 已启用"
+                                        color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
+                                    }
+                                }
+                            }
+                            Row {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
+                                IconButton {
+                                    iconName: "refresh"; compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
+                                    tooltip: "重新扫描着色器目录"
+                                    onClicked: player.refreshCustomShaders()
+                                }
+                                IconButton {
+                                    visible: player.activeCustomShaders.length > 0
+                                    label: "清空"; compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
+                                    onClicked: {
+                                        player.clearCustomShaders()
+                                        hub.setSetting("activeCustomShaders", "")
+                                    }
+                                }
+                                IconButton {
+                                    iconName: "folder-open"; label: "目录"; compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
+                                    tooltip: "打开着色器文件夹"
+                                    onClicked: player.openCustomShadersFolder()
+                                }
+                            }
+                        }
+
+                        Text {
+                            visible: player.availableCustomShaders.length === 0
+                            width: parent.width; wrapMode: Text.Wrap
+                            text: "将 Anime4K / FSRCNNX / KrigBilateral 等 .glsl 或 .hook 放入着色器目录，点击刷新即可按顺序挂载。"
+                            color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.45
+                        }
+
+                        Flow {
+                            visible: player.availableCustomShaders.length > 0
+                            width: parent.width; spacing: 6
+                            Repeater {
+                                model: player.availableCustomShaders
+                                Rectangle {
+                                    required property string modelData
+                                    readonly property int activeIdx: player.activeCustomShaders.indexOf(modelData)
+                                    readonly property bool isOn: activeIdx >= 0
+                                    height: 26; width: Math.min(parent.width, shTxt.implicitWidth + 18); radius: 13
+                                    color: isOn ? "#2563eb" : "#22ffffff"
+                                    border.width: 1; border.color: isOn ? "#93c5fd" : "#2cffffff"
+                                    scale: (shMa.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
+                                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                                    Text {
+                                        id: shTxt; anchors.centerIn: parent
+                                        width: Math.min(implicitWidth, parent.width - 14)
+                                        elide: Text.ElideRight
+                                        text: (parent.isOn ? ("#" + (parent.activeIdx + 1) + " ") : "") + modelData
+                                        color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 10
+                                    }
+                                    MouseArea {
+                                        id: shMa
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            player.toggleCustomShader(modelData)
+                                            hub.setSetting("activeCustomShaders", player.activeCustomShaders.join(","))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Column {
+                            visible: player.activeCustomShaders.length > 1
+                            width: parent.width; spacing: 4
+                            Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
+                            Text { text: "执行顺序（自上而下挂载）"; color: "#9aa2b1"; font.pixelSize: 10 }
+                            Repeater {
+                                model: player.activeCustomShaders
+                                Rectangle {
+                                    required property int index
+                                    required property string modelData
+                                    width: parent.width; height: 28; radius: 8
+                                    color: "#1c2563eb"; border.width: 1; border.color: "#4493c5fd"
+                                    Text {
+                                        anchors.left: parent.left; anchors.leftMargin: 8; anchors.verticalCenter: parent.verticalCenter
+                                        width: parent.width - 66; elide: Text.ElideRight
+                                        text: "#" + (index + 1) + "  " + modelData
+                                        color: "#eef2f8"; font.family: Theme.fontMono; font.pixelSize: 10
+                                    }
+                                    Row {
+                                        anchors.right: parent.right; anchors.rightMargin: 4; anchors.verticalCenter: parent.verticalCenter; spacing: 4
+                                        Rectangle {
+                                            width: 22; height: 20; radius: 5
+                                            color: upMa.containsMouse && index > 0 ? "#44ffffff" : "#22ffffff"
+                                            opacity: index > 0 ? 1.0 : 0.35
+                                            Text { anchors.centerIn: parent; text: "↑"; color: "#ffffff"; font.pixelSize: 10; font.weight: Font.Bold }
+                                            MouseArea {
+                                                id: upMa; anchors.fill: parent; hoverEnabled: true
+                                                enabled: index > 0; cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    player.moveCustomShader(modelData, -1)
+                                                    hub.setSetting("activeCustomShaders", player.activeCustomShaders.join(","))
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 22; height: 20; radius: 5
+                                            color: dnMa.containsMouse && index + 1 < player.activeCustomShaders.length ? "#44ffffff" : "#22ffffff"
+                                            opacity: index + 1 < player.activeCustomShaders.length ? 1.0 : 0.35
+                                            Text { anchors.centerIn: parent; text: "↓"; color: "#ffffff"; font.pixelSize: 10; font.weight: Font.Bold }
+                                            MouseArea {
+                                                id: dnMa; anchors.fill: parent; hoverEnabled: true
+                                                enabled: index + 1 < player.activeCustomShaders.length; cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    player.moveCustomShader(modelData, 1)
+                                                    hub.setSetting("activeCustomShaders", player.activeCustomShaders.join(","))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                }
 
+                // PipeWire Audio Processing & Hardware Card
+                Rectangle {
+                    width: parent.width; height: hwCol.implicitHeight + 20; radius: 12
+                    color: "#1cffffff"; border.width: 1; border.color: "#1cffffff"
                     Column {
-                        width: parent.width; spacing: 4
+                        id: hwCol
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                        anchors.margins: 10; spacing: 10
+
                         Item {
-                            width: parent.width; height: 20
-                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "人声对白清晰度 (1-4kHz)"; color: "#d5dbe5"; font.pixelSize: 11 }
-                            Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "+" + pipewire.dialogueBoostDb.toFixed(1) + " dB"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 11 }
+                            width: parent.width; height: 24
+                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "PipeWire 深夜动态压限"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
+                            ToggleSwitch {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
+                                checked: pipewire.nightModeEnabled
+                                onToggled: function(v) {
+                                    pipewire.nightModeEnabled = v
+                                    if (v && pipewire.dialogueBoostDb < 1.0) pipewire.dialogueBoostDb = 4.0
+                                    if (!v) pipewire.dialogueBoostDb = 0.0
+                                    hub.setSetting("nightMode", v ? "1" : "0")
+                                    hub.setSetting("dialogueBoostDb", pipewire.dialogueBoostDb.toFixed(1))
+                                }
+                            }
                         }
-                        MiniSlider {
-                            width: parent.width; minVal: 0.0; maxVal: 12.0; value: pipewire.dialogueBoostDb
-                            onMoved: function(v) { pipewire.dialogueBoostDb = Math.round(v * 2) / 2 }
-                            onCommitted: function(v) { hub.setSetting("dialogueBoostDb", (Math.round(v * 2) / 2).toFixed(1)) }
+
+                        Column {
+                            width: parent.width; spacing: 4
+                            Item {
+                                width: parent.width; height: 20
+                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "人声对白清晰度 (1–4 kHz)"; color: "#d5dbe5"; font.pixelSize: 11 }
+                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "+" + pipewire.dialogueBoostDb.toFixed(1) + " dB"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 11 }
+                            }
+                            MiniSlider {
+                                width: parent.width; minVal: 0.0; maxVal: 12.0; value: pipewire.dialogueBoostDb
+                                onMoved: function(v) { pipewire.dialogueBoostDb = Math.round(v * 2) / 2 }
+                                onCommitted: function(v) { hub.setSetting("dialogueBoostDb", (Math.round(v * 2) / 2).toFixed(1)) }
+                            }
                         }
-                    }
 
-                    Rectangle { width: parent.width; height: 1; color: "#22ffffff" }
+                        Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
 
-                    Text {
-                        width: parent.width; wrapMode: Text.Wrap
-                        text: vulkan.primaryGpuName + " (" + vulkan.vulkanApiVersion + ")\n"
-                            + "VRAM: " + Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramBudgetMB)
-                            + " MB (总计 " + Math.round(vulkan.vramTotalMB) + " MB · 档位 " + vulkan.budgetTier + ")"
-                        color: "#cfd5e0"; font.family: Theme.fontMono; font.pixelSize: 10; lineHeight: 1.35
+                        Text {
+                            width: parent.width; wrapMode: Text.Wrap
+                            text: vulkan.primaryGpuName + "\nVRAM " + Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramBudgetMB)
+                                + " MB · 档位 " + vulkan.budgetTier
+                            color: "#a8b2c4"; font.family: Theme.fontMono; font.pixelSize: 10; lineHeight: 1.4
+                        }
                     }
                 }
             }
         }
     }
 
-    // Visible proportional scroll indicator on right edge whenever content exceeds drawer height
+    // Subtle proportional scrollbar only when scrolling is actually needed
     Rectangle {
         visible: flick.contentHeight > flick.height + 2
-        anchors.right: parent.right
-        anchors.rightMargin: 6
-        anchors.top: parent.top
-        anchors.topMargin: 18
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: 18
-        width: 4
-        radius: 2
-        color: "#20ffffff"
-
+        anchors.right: parent.right; anchors.rightMargin: 6
+        anchors.top: parent.top; anchors.topMargin: 16
+        anchors.bottom: parent.bottom; anchors.bottomMargin: 16
+        width: 3; radius: 1.5; color: "#1cffffff"
         Rectangle {
-            width: parent.width
-            radius: 2
-            color: "#88ffffff"
+            width: parent.width; radius: 1.5; color: "#78ffffff"
             height: Math.max(28, parent.height * (flick.height / Math.max(1, flick.contentHeight)))
             y: Math.max(0, Math.min(parent.height - height,
                 (flick.contentY / Math.max(1, flick.contentHeight - flick.height)) * (parent.height - height)))

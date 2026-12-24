@@ -75,8 +75,11 @@ QString DirectHdrLauncher::findWorkingMpvBinary(QString *diagOut) {
     }
 
     QStringList candidates;
-    if (QFileInfo::exists(QStringLiteral("/usr/bin/mpv"))) {
-        candidates << QStringLiteral("/usr/bin/mpv");
+    // Prefer distro system mpv first so broken user-compiled /usr/local/bin/mpv (e.g. missing libplacebo) never blocks launch
+    for (const QString &sys : {QStringLiteral("/usr/bin/mpv"), QStringLiteral("/bin/mpv")}) {
+        if (QFileInfo::exists(sys) && !candidates.contains(sys)) {
+            candidates << sys;
+        }
     }
     const QString pathBin = QStandardPaths::findExecutable(QStringLiteral("mpv"));
     if (!pathBin.isEmpty() && !candidates.contains(pathBin)) {
@@ -185,12 +188,47 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     if (!p.spdifOption.isEmpty()) args << QStringLiteral("--audio-spdif=%1").arg(p.spdifOption);
     if (!p.audioFilter.isEmpty()) args << QStringLiteral("--af=%1").arg(p.audioFilter);
 
+    QStringList shaderChain;
+    for (const QString &cs : p.customShaderFiles) {
+        if (!cs.isEmpty() && QFileInfo::exists(cs)) {
+            shaderChain << cs;
+        }
+    }
     if (!p.shaderFile.isEmpty() && QFileInfo::exists(p.shaderFile)) {
-        args << QStringLiteral("--glsl-shaders=%1").arg(p.shaderFile)
+        shaderChain << p.shaderFile;
+    }
+    if (!shaderChain.isEmpty()) {
+        args << QStringLiteral("--glsl-shaders=%1").arg(shaderChain.join(QLatin1Char(':')))
              << QStringLiteral("--glsl-shader-opts=%1").arg(p.shaderOpts);
     }
 
-    args << UrlSanitizer::redact(p.mediaPath);
+    // Sync user's scaling/deband preset into Direct HDR subprocess
+    if (p.shaderPreset == QStringLiteral("lanczos") || p.shaderPreset == QStringLiteral("anime4k-fast")) {
+        args << QStringLiteral("--scale=ewa_lanczos") << QStringLiteral("--cscale=bilinear")
+             << QStringLiteral("--deband=yes") << QStringLiteral("--sharpen=0.35");
+    } else if (p.shaderPreset == QStringLiteral("anime-clean") || p.shaderPreset == QStringLiteral("anime4k-hq")) {
+        args << QStringLiteral("--scale=ewa_lanczossharp") << QStringLiteral("--cscale=ewa_lanczos")
+             << QStringLiteral("--deband=yes") << QStringLiteral("--sharpen=0.55");
+    } else if (p.shaderPreset == QStringLiteral("sharp-hq") || p.shaderPreset == QStringLiteral("fsrcnnx")) {
+        args << QStringLiteral("--scale=ewa_lanczos4sharpest") << QStringLiteral("--cscale=spline36")
+             << QStringLiteral("--deband=yes") << QStringLiteral("--sharpen=0.25");
+    } else if (p.shaderPreset == QStringLiteral("deband")) {
+        args << QStringLiteral("--scale=spline36") << QStringLiteral("--cscale=bilinear")
+             << QStringLiteral("--deband=yes") << QStringLiteral("--sharpen=0");
+    }
+
+    // Strip ONLY user:pass@ userinfo (auth goes via 0600 --include file), preserving CDN presigned ?token= query params!
+    QString launchTarget = p.mediaPath;
+    if (launchTarget.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) ||
+        launchTarget.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
+        QUrl u(launchTarget);
+        if (u.isValid() && (!u.userName().isEmpty() || !u.password().isEmpty())) {
+            u.setUserName(QString());
+            u.setPassword(QString());
+            launchTarget = u.toString();
+        }
+    }
+    args << launchTarget;
 
     m_lastSyncedPos = p.startPosition;
     m_paused = false;
@@ -249,25 +287,25 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
 void DirectHdrLauncher::stop(bool waitSynchronously) {
     m_pollTimer->stop();
     if (m_proc) {
-        if (!m_ipcPath.isEmpty() && QFileInfo::exists(m_ipcPath)) {
-            QLocalSocket sock;
-            sock.connectToServer(m_ipcPath);
-            if (sock.waitForConnected(40)) {
-                sock.write("{\"command\":[\"get_property\",\"time-pos\"]}\n");
-                sock.flush();
-                if (sock.waitForReadyRead(60)) {
-                    const QJsonDocument doc = QJsonDocument::fromJson(sock.readLine());
-                    const double pos = doc.object().value(QStringLiteral("data")).toDouble(-1.0);
-                    if (pos >= 0.0) {
-                        m_lastSyncedPos = pos;
-                    }
-                }
-                sock.write("{\"command\":[\"quit\"]}\n");
-                sock.flush();
-                sock.waitForBytesWritten(30);
-            }
-        }
         if (waitSynchronously) {
+            if (!m_ipcPath.isEmpty() && QFileInfo::exists(m_ipcPath)) {
+                QLocalSocket sock;
+                sock.connectToServer(m_ipcPath);
+                if (sock.waitForConnected(40)) {
+                    sock.write("{\"command\":[\"get_property\",\"time-pos\"]}\n");
+                    sock.flush();
+                    if (sock.waitForReadyRead(60)) {
+                        const QJsonDocument doc = QJsonDocument::fromJson(sock.readLine());
+                        const double pos = doc.object().value(QStringLiteral("data")).toDouble(-1.0);
+                        if (pos >= 0.0) {
+                            m_lastSyncedPos = pos;
+                        }
+                    }
+                    sock.write("{\"command\":[\"quit\"]}\n");
+                    sock.flush();
+                    sock.waitForBytesWritten(30);
+                }
+            }
             m_proc->disconnect(this);
             m_proc->terminate();
             if (!m_proc->waitForFinished(800)) {
@@ -278,18 +316,39 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
             m_proc = nullptr;
             cleanupTempFiles();
         } else {
-            // Non-blocking GUI stop: terminate gracefully and kill via fallback timer if hung
+            // 100% NON-BLOCKING GUI stop: ZERO synchronous QLocalSocket on GUI thread,
+            // and keep m_headerCfgPath alive until mpv actually exits!
             QProcess *proc = m_proc;
             m_proc->disconnect(this);
             m_proc = nullptr;
+            const QString oldIpc = m_ipcPath;
+            const QString oldHdr = m_headerCfgPath;
+            m_ipcPath.clear();
+            m_headerCfgPath.clear();
+
+            if (!oldIpc.isEmpty()) {
+                QThreadPool::globalInstance()->start([oldIpc]() {
+                    if (!QFileInfo::exists(oldIpc)) return;
+                    QLocalSocket sock;
+                    sock.connectToServer(oldIpc);
+                    if (sock.waitForConnected(40)) {
+                        sock.write("{\"command\":[\"quit\"]}\n");
+                        sock.flush();
+                        sock.waitForBytesWritten(30);
+                    }
+                });
+            }
             proc->terminate();
-            connect(proc, &QProcess::finished, proc, &QObject::deleteLater);
+            connect(proc, &QProcess::finished, proc, [proc, oldIpc, oldHdr]() {
+                if (!oldIpc.isEmpty()) QFile::remove(oldIpc);
+                if (!oldHdr.isEmpty()) QFile::remove(oldHdr);
+                proc->deleteLater();
+            });
             QTimer::singleShot(1200, proc, [proc]() {
                 if (proc->state() != QProcess::NotRunning) {
                     proc->kill();
                 }
             });
-            cleanupTempFiles();
         }
     } else {
         cleanupTempFiles();

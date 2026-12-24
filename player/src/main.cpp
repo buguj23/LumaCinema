@@ -3,6 +3,7 @@
 #include "backend/MpvVideoItem.hpp"
 #include "core/DesktopBridge.hpp"
 #include "core/RoundedImageProvider.hpp"
+#include "core/SingleInstanceGuard.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "ipc/HubClient.hpp"
 #include "ipc/MprisService.hpp"
@@ -48,6 +49,7 @@ int main(int argc, char *argv[]) {
 
     app.setApplicationName(QStringLiteral("LumaCinema"));
     app.setOrganizationName(QStringLiteral("LumaCinema"));
+    app.setDesktopFileName(QStringLiteral("io.lumacinema.LumaCinema"));
     app.setApplicationVersion(QStringLiteral(LUMA_APP_VERSION));
 
     // Probe real modern sans-serif and monospace fonts so CJK Linux NEVER falls back to NSimSun (新宋体)!
@@ -107,20 +109,37 @@ int main(int argc, char *argv[]) {
 
     QCommandLineOption directHdrOpt(QStringLiteral("direct-hdr"),
                                     QStringLiteral("Launch opened file directly in Wayland/Vulkan gpu-next HDR mode"));
+    QCommandLineOption newInstanceOpt(QStringLiteral("new-instance"),
+                                      QStringLiteral("Launch an independent window instead of forwarding to an existing instance"));
     QCommandLineOption enableVerifyOpt(QStringLiteral("enable-verify"),
                                        QStringLiteral("Enable local Agent Self-Verification IPC server (disabled by default)"));
     QCommandLineOption verifySockOpt(QStringLiteral("verify-sock"),
                                      QStringLiteral("Custom Verification IPC socket path"),
                                      QStringLiteral("path"));
     parser.addOption(directHdrOpt);
+    parser.addOption(newInstanceOpt);
     parser.addOption(enableVerifyOpt);
     parser.addOption(verifySockOpt);
     parser.addPositionalArgument(QStringLiteral("media"), QStringLiteral("Optional media file or URL to play immediately"));
     parser.process(app);
 
-    qmlRegisterType<luma::MpvVideoItem>("LumaCinema", 1, 0, "MpvVideoItem");
-
     const bool verifyEnabled = parser.isSet(enableVerifyOpt) || qEnvironmentVariableIntValue("LUMA_ENABLE_VERIFY") == 1;
+    const QStringList posArgs = parser.positionalArguments();
+    const QString firstMedia = posArgs.isEmpty() ? QString() : luma::SingleInstanceGuard::normalizeMediaArg(posArgs.first());
+    const bool launchDirect = parser.isSet(directHdrOpt);
+
+    // Single-instance desktop handoff: double-clicking a video in Dolphin/Nautilus
+    // reuses & raises the existing LumaCinema window instead of spawning duplicate instances.
+    // Bypassed automatically in --enable-verify and --new-instance modes.
+    luma::SingleInstanceGuard instanceGuard;
+    if (!verifyEnabled && !parser.isSet(newInstanceOpt)) {
+        if (instanceGuard.tryForwardToPrimary(firstMedia, launchDirect)) {
+            return 0;
+        }
+        instanceGuard.startPrimary();
+    }
+
+    qmlRegisterType<luma::MpvVideoItem>("LumaCinema", 1, 0, "MpvVideoItem");
 
     luma::VulkanTelemetry vulkan;
     luma::PipeWireController pipewire;
@@ -136,7 +155,7 @@ int main(int argc, char *argv[]) {
                      });
     QObject::connect(&player, &luma::MpvPlayerController::playbackFinished,
                      &hub, [&hub, &player](const QString &path, double pos, double dur, int sourceId) {
-                         hub.saveProgress(path, player.mediaTitle(), pos, dur, sourceId);
+                         hub.saveProgress(path, player.mediaTitle(), pos, dur, sourceId, true);
                      });
 
     QQmlApplicationEngine engine;
@@ -154,19 +173,38 @@ int main(int argc, char *argv[]) {
 
     engine.loadFromModule(QStringLiteral("LumaCinema"), QStringLiteral("Main"));
 
+    QQuickWindow *mainWindow = nullptr;
     if (!engine.rootObjects().isEmpty()) {
         if (auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first())) {
+            mainWindow = win;
             verifyServer.setWindow(win);
             mpris.setWindow(win);
         }
     }
 
+    QObject::connect(&instanceGuard, &luma::SingleInstanceGuard::activationRequested,
+                     &player, [&player, mainWindow](const QString &media, bool directHdr) {
+                         if (mainWindow) {
+                             if (mainWindow->visibility() == QWindow::Minimized) {
+                                 mainWindow->showNormal();
+                             }
+                             mainWindow->raise();
+                             mainWindow->requestActivate();
+                         }
+                         if (!media.isEmpty()) {
+                             if (mainWindow) {
+                                 mainWindow->setProperty("currentRoute", QStringLiteral("player"));
+                             }
+                             player.loadMedia(media);
+                             if (directHdr) {
+                                 player.launchCinemaDirectHdr();
+                             }
+                         }
+                     });
+
     QTimer::singleShot(120, &hub, &luma::HubClient::ping);
 
-    const QStringList posArgs = parser.positionalArguments();
-    if (!posArgs.isEmpty()) {
-        const QString firstMedia = posArgs.first();
-        const bool launchDirect = parser.isSet(directHdrOpt);
+    if (!firstMedia.isEmpty()) {
         QTimer::singleShot(150, &player, [&player, firstMedia, launchDirect]() {
             player.loadMedia(firstMedia);
             if (launchDirect) {
