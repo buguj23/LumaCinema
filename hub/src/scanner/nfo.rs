@@ -9,6 +9,12 @@ pub struct NfoMetadata {
     pub overview: String,
     pub year: Option<i32>,
     pub rating: f64,
+    pub genres: Vec<String>,
+    pub director: String,
+    pub studio: String,
+    pub actors: Vec<String>,
+    pub tmdb_id: String,
+    pub imdb_id: String,
 }
 
 const MAX_NFO_BYTES: u64 = 256 * 1024;
@@ -189,6 +195,45 @@ pub fn parse_nfo_xml(xml: &str) -> NfoMetadata {
             && r <= 10.0
         {
             out.rating = (r * 10.0).round() / 10.0;
+        }
+    }
+
+    // Standard Kodi / Jellyfin extended metadata: genres, director, studio, actors, uniqueid
+    for node in root.children().filter(|n| n.is_element()) {
+        let tag = node.tag_name().name();
+        if tag.eq_ignore_ascii_case("genre") {
+            if let Some(g) = node.text().map(str::trim).filter(|s| !s.is_empty())
+                && !out.genres.iter().any(|x| x.eq_ignore_ascii_case(g))
+            {
+                out.genres.push(g.to_string());
+            }
+        } else if tag.eq_ignore_ascii_case("director") && out.director.is_empty() {
+            if let Some(d) = node.text().map(str::trim).filter(|s| !s.is_empty()) {
+                out.director = d.to_string();
+            }
+        } else if tag.eq_ignore_ascii_case("studio") && out.studio.is_empty() {
+            if let Some(st) = node.text().map(str::trim).filter(|s| !s.is_empty()) {
+                out.studio = st.to_string();
+            }
+        } else if tag.eq_ignore_ascii_case("actor") && out.actors.len() < 8 {
+            if let Some(name) = node
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("name"))
+                .and_then(|c| c.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.actors.push(name.to_string());
+            }
+        } else if tag.eq_ignore_ascii_case("uniqueid")
+            && let Some(val) = node.text().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let kind = node.attribute("type").unwrap_or("").to_ascii_lowercase();
+            if kind == "tmdb" && out.tmdb_id.is_empty() {
+                out.tmdb_id = val.to_string();
+            } else if kind == "imdb" && out.imdb_id.is_empty() {
+                out.imdb_id = val.to_string();
+            }
         }
     }
 

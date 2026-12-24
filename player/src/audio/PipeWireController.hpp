@@ -4,16 +4,15 @@
 
 #include <QObject>
 #include <QString>
-#include <QThreadPool>
 #include <QVariantList>
-#include <atomic>
 #include <memory>
-#include <mutex>
-
-struct pw_main_loop;
 
 namespace luma {
 
+// Persistent PipeWire 1.6 audio controller:
+// - Maintains a lightweight background pw_thread_loop with registry global / global_remove
+//   hot-plug listeners so plugging/unplugging headphones or HDMI sinks updates live!
+// - Zero tear-down/re-creation per refresh; clean deterministic shutdown before pw_deinit().
 class PipeWireController : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool available READ available NOTIFY stateChanged)
@@ -51,11 +50,8 @@ signals:
     void audioConfigChanged();
 
 private:
-    struct ScanState {
-        std::atomic<bool> shuttingDown{false};
-        std::mutex loopMutex;
-        pw_main_loop *activeLoop = nullptr;
-    };
+    struct HotplugImpl;
+    std::unique_ptr<HotplugImpl> m_hotplug;
 
     bool m_available = false;
     QString m_runtimeVersion;
@@ -65,8 +61,6 @@ private:
     double m_dialogueBoostDb = 0.0;
     QString m_spatialProfile = QStringLiteral("stereo");
 
-    QThreadPool m_scanPool;
-    std::shared_ptr<ScanState> m_scanState;
     std::shared_ptr<SafeEmitter<PipeWireController>> m_emitter;
 };
 

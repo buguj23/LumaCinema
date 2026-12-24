@@ -96,13 +96,14 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(QString endAction READ endAction WRITE setEndAction NOTIFY playbackStateChanged)
     Q_PROPERTY(QString screenshotMode READ screenshotMode WRITE setScreenshotMode NOTIFY playbackStateChanged)
 
-    // MyPlayerGO HDR Tone-Mapping, Look & Real Post-Processing Properties
+    // Cinema HDR Tone-Mapping, Look & Real Post-Processing Properties
     Q_PROPERTY(QString toneMode READ toneMode WRITE setToneMode NOTIFY enhanceChanged)
     Q_PROPERTY(QString toneMapping READ toneMapping WRITE setToneMapping NOTIFY enhanceChanged)
     Q_PROPERTY(QString gamutMode READ gamutMode WRITE setGamutMode NOTIFY enhanceChanged)
     Q_PROPERTY(QString shaderPreset READ shaderPreset WRITE setShaderPreset NOTIFY enhanceChanged)
     Q_PROPERTY(QString interpolationMode READ interpolationMode WRITE setInterpolationMode NOTIFY enhanceChanged)
     Q_PROPERTY(bool mvtoolsAvailable READ mvtoolsAvailable CONSTANT)
+    Q_PROPERTY(bool rifeAvailable READ rifeAvailable CONSTANT)
     Q_PROPERTY(double toneLiftFactor READ toneLiftFactor NOTIFY enhanceChanged)
     Q_PROPERTY(int hdrAnalysisMode READ hdrAnalysisMode WRITE setHdrAnalysisMode NOTIFY enhanceChanged)
     Q_PROPERTY(bool abSplitEnabled READ abSplitEnabled WRITE setAbSplitEnabled NOTIFY enhanceChanged)
@@ -212,6 +213,7 @@ public:
     QString shaderPreset() const { return m_shaderPreset; }
     QString interpolationMode() const { return m_interpolationMode; }
     bool mvtoolsAvailable() const { return m_mvtoolsAvailable; }
+    bool rifeAvailable() const { return m_rifeAvailable; }
     double toneLiftFactor() const;
     int hdrAnalysisMode() const { return m_hdrAnalysisMode; }
     bool abSplitEnabled() const { return m_abSplitEnabled; }
@@ -353,7 +355,7 @@ public:
     Q_INVOKABLE void launchCinemaDirectHdr();
     Q_INVOKABLE void stopCinemaDirectHdr();
 
-    // MyPlayerGO HDR & Enhancement setters
+    // Cinema HDR & Enhancement setters
     Q_INVOKABLE void setToneMode(const QString &mode);
     Q_INVOKABLE void setToneMapping(const QString &curve);
     Q_INVOKABLE void setGamutMode(const QString &mode);
@@ -427,13 +429,15 @@ private slots:
 private:
     void initMpv();
     void syncTimers();
-    void applyMyPlayerGoToneCurve();
+    void applyCinemaToneCurve();
     void applySubtitleStyle();
     void applyShaderPreset();
     void applyCustomShaders();
     void applyInterpolationMode();
+    QString buildH273ColorUserData() const;
     QStringList resolvePresetShaderPaths(bool vulkanDp4aCapable) const;
     static bool probeMvtoolsAvailable();
+    static bool probeRifeAvailable();
     void autoDiscoverExternalSubtitles();
     void loadSyncedLyrics(const QString &mediaPath);
     void updateCurrentLyricIndex();
@@ -495,13 +499,14 @@ private:
     QString m_endAction = QStringLiteral("pause");
     QString m_screenshotMode = QStringLiteral("save");
 
-    // MyPlayerGO HDR Tone Look & Enhance state
+    // Cinema HDR Tone Look & Enhance state
     QString m_toneMode = QStringLiteral("standard");
-    QString m_toneMapping = QStringLiteral("bt.2390");
+    QString m_toneMapping = QStringLiteral("spline");
     QString m_gamutMode = QStringLiteral("perceptual");
     QString m_shaderPreset = QStringLiteral("none");
     QString m_interpolationMode = QStringLiteral("off");
     bool m_mvtoolsAvailable = false;
+    bool m_rifeAvailable = false;
     int m_hdrAnalysisMode = 0;
     bool m_abSplitEnabled = false;
     double m_abSplitPos = 0.5;

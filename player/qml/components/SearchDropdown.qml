@@ -1,6 +1,6 @@
 import QtQuick
 
-// MyPlayerGO-style Grouped Global Search Dropdown (Movies + IPTV Channels + Quick Commands & Filter Chips)
+// Grouped Global Search Dropdown (Movies + IPTV Channels + Quick Commands & Filter Chips)
 Item {
     id: drop
     property bool open: false

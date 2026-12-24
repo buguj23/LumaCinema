@@ -58,20 +58,31 @@ async fn handle_client(
     thumb_dir: PathBuf,
     mcp_info: McpRuntimeInfo,
 ) -> std::io::Result<()> {
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, write_half) = stream.into_split();
+    let writer = Arc::new(tokio::sync::Mutex::new(write_half));
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
 
+    // Concurrent multiplexed JSON-RPC over a single persistent Unix socket:
+    // slow remote/ffprobe requests never head-of-line block instant library/settings queries!
     while reader.read_line(&mut line).await? > 0 {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            let resp = dispatch_rpc(trimmed, &db, &thumb_dir, &mcp_info).await;
+        let trimmed = line.trim().to_string();
+        line.clear();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let db_c = db.clone();
+        let td_c = thumb_dir.clone();
+        let mcp_c = mcp_info.clone();
+        let w_c = writer.clone();
+        tokio::spawn(async move {
+            let resp = dispatch_rpc(&trimmed, &db_c, &td_c, &mcp_c).await;
             let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
             out.push('\n');
-            write_half.write_all(out.as_bytes()).await?;
-            write_half.flush().await?;
-        }
-        line.clear();
+            let mut guard = w_c.lock().await;
+            let _ = guard.write_all(out.as_bytes()).await;
+            let _ = guard.flush().await;
+        });
     }
     Ok(())
 }

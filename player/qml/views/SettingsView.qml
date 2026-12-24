@@ -1,7 +1,7 @@
 import QtQuick
 import "../components"
 
-// 1:1 MyPlayerGO Settings Layout — 960x600 Responsive Wrapping + Working Search + Lazy GPU Probe!
+// LumaCinema v0.4 Settings View — Responsive 960x600 Layout + Live Search + On-Demand Hardware Telemetry
 Item {
     id: settingsView
     property string activeSection: "appearance"
@@ -300,8 +300,8 @@ Item {
                                     Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "sliders"; size: 15; color: Theme.ink2 } }
                                     Column {
                                         id: blurTxtCol; width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter
-                                        Text { text: "关闭实时片上毛玻璃"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
-                                        Text { text: "浮层改为实色，降低 GPU 实时模糊功耗"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                        Text { text: "播放浮层纯实色高对比"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                        Text { text: "将半透明暗房播控与抽屉浮层切换为纯实色背景，增强高亮场景可读性"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                                     }
                                 }
                                 ToggleSwitch {
@@ -461,7 +461,7 @@ Item {
                     }
                 }
 
-                // ========== 快捷键速查 (MyPlayerGO Full Keyboard Layout) ==========
+                // ========== 快捷键速查 ==========
                 Rectangle {
                     visible: settingsView.showShortcuts
                     width: parent.width; height: scCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
@@ -540,8 +540,8 @@ Item {
                             width: parent.width; height: Math.max(42, au1Col.implicitHeight + 4)
                             Column {
                                 id: au1Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; width: Math.max(120, parent.width - 68)
-                                Text { text: "耳机双耳交叉声场 (bs2b + 自动立体声下混)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
-                                Text { text: "安全兼容 5.1/7.1 电影音轨，缓解长时间戴耳机听觉疲劳"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                Text { text: "耳机自然听感 (Bauer 交叉馈送 · bs2b)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
+                                Text { text: "通过 J. Meier 双耳声学模型柔化耳机头中效应，安全兼容 5.1/7.1 电影音轨"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             }
                             ToggleSwitch {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
@@ -608,7 +608,8 @@ Item {
                         }
                         Text { text: "主显卡: " + vulkan.primaryGpuName + (vulkan.driverInfo.length > 0 ? (" (" + vulkan.driverInfo + ")") : ""); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                         Text { text: "显存占用: " + Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramBudgetMB) + " MB (总量 " + Math.round(vulkan.vramTotalMB) + " MB · 档位 " + vulkan.budgetTier + ")"; color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "硬解分流: " + (vulkan.supportsVulkanVideo ? "Direct HDR 下 HEVC/AV1/VP9 走 Vulkan Video，H.264 走 NVDEC" : "NVDEC / VA-API"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "硬解分流: " + (vulkan.supportsVulkanVideo ? "Direct HDR 下 HEVC/AV1 走 Vulkan Video，H.264/VP9 走 NVDEC" : "NVDEC / VA-API"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "计算特性: Vulkan DP4a 8-bit 加速 " + (vulkan.dp4aSupported ? "已就绪" : "不可用") + " · Practical-RIFE 4.25 " + (player.rifeAvailable ? "已就绪" : "未安装") + " · 16-bit MVTools " + (player.mvtoolsAvailable ? "已就绪" : "未安装"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                     }
                 }
 
@@ -622,7 +623,7 @@ Item {
 
                         Item {
                             width: parent.width; height: 26
-                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "AI MCP 接入控制台 (2025-03-26)"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
+                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "AI MCP 接入控制台 (2025-06-18)"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
                             Rectangle {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 height: 22; width: stLbl.implicitWidth + 14; radius: 11
@@ -687,8 +688,8 @@ Item {
                     Column {
                         id: abCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
-                        Text { text: "LumaCinema v0.3.0"; color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
-                        Text { text: "Linux-First 家庭影院播放器与海报墙媒体库 · C++23 / Qt 6 Quick (异步原生圆角解码管线 RoundedImageProvider + 按需视图加载 + 16-bit FBO 预编译 RHI 后处理) / libmpv (gpu-next + libplacebo) / PipeWire / Rust Tokio (FTS5 + roxmltree VFS)"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width }
+                        Text { text: "LumaCinema v0.4.0"; color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
+                        Text { text: "Linux-First 暗房影院播放器与个人电影档案室 · C++23 / Qt 6.12 Quick (分桶零重解码 RoundedImage + 零多 Pass 暗房悬浮岛 + Oklab 感知 RHI 后处理) / libmpv 0.42 (gpu-next + libplacebo spline + 16-bit MVTools / RIFE 4.25) / PipeWire 1.6 热插拔 / Rust Tokio (多路复用 IPC + FTS5 Trigram + Oklch 主色 + MCP 2025-06-18)"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width }
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
                         Row {
                             spacing: 10

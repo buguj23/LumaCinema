@@ -1,6 +1,6 @@
 import QtQuick
 
-// TV-grade HDR Opening Badge (Dolby Vision / HDR10+ / HDR10 / HLG) inspired by MyPlayerGO HdrSplash
+// Broadcast-grade HDR Opening Badge (Dolby Vision / HDR10+ / HDR10 / HLG)
 Item {
     id: splash
     width: pill.width

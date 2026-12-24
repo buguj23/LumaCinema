@@ -1,50 +1,34 @@
-# LumaCinema (v0.3.0)
+# LumaCinema (v0.4.0)
 
-**Linux-First HDR Cinema Player & Poster-Wall Media Library**  
-C++23 · Qt 6.8+ Quick (tested on Qt 6.12) · `libmpv 0.42` (`gpu-next` + `libplacebo`) · Vulkan · PipeWire · Rust Tokio (`luma-hub`)
+**Linux-First Darkroom HDR Cinema Player & Personal Film Archive**  
+C++23 · Qt 6.12 Quick · `libmpv 0.42` (`gpu-next` + `libplacebo v7.387`) · Vulkan 1.4 · PipeWire 1.6 · VapourSynth (16-bit MVTools & Practical-RIFE 4.25) · Rust Tokio (`luma-hub`)
 
-LumaCinema combines the Graphite & Light/Dark poster-wall aesthetic, keyboard-first cinema UX, and HDR Look controls of **MyPlayerGO**, the home-theater A/V tooling of **VisionMPV**, and the uncompromising playback ethos of **jellyhome-player** — built natively for modern Linux Wayland desktops.
+LumaCinema v0.4 (**「光影暗房 · Cinema Atelier」**) pairs an editorial full-bleed darkroom & ivory gallery interface with a modern Linux Wayland HDR, Oklab perceptual color, neural GLSL upscaling, and optical-flow playback engine.
 
-## Measured Benchmarks (Arch Linux · Wayland · RTX 4060 Laptop)
+## Highlights in v0.4.0
 
-| Metric | v0.2.1 | **v0.3.0** |
-| :--- | :---: | :---: |
-| `luma-hub` idle OS threads | 42 | **3** (`worker_threads = 2`) |
-| Empty-library idle RSS (`luma-cinema`) | 500.4 MB | **318.4 MB** (`-182.0 MB`) |
-| Poster-wall RSS | 667.5 MB (8 posters) | **376.8 MB (15 posters)** (`-290.7 MB`) |
-| Idle CPU (`library`, 2s sample) | 0.00% | **0.00%** |
-| 4K60 10-bit HEVC + Bright + CAS + A/B + Waveform + GlassDrawer | 17.17 ms p99 | **17.10 ms p99** (`60.00 fps` locked, 300 frames) |
-| 15-file pure-metadata folder scan | ~5 ms | **5.1 ms** (async bounded thumbs, concurrency = 2) |
-| Pure Rec.709 SMPTE Mode-3 false crimson alarm | — | **0.00%** (broadcast zebra highlight inspector) |
-| QML runtime errors (`stderr`) | 1 (`Theme.formatBytes`) | **0** |
+1. **「光影暗房 · Cinema Atelier」Full-Bleed UI & Performance Overhaul**
+   - **Edge-to-Edge Cinema Stage**: Replaces the SaaS sidebar with a floating 52px adaptive top navigation bar, full-bleed hero stage with Oklch ambient tone veil, optical monospace technical spec ruler, and bottom-right **35mm Contact Sheet** frame switcher.
+   - **Curated Magazine Rhythm**: 16:9 widescreen *Continue Watching* cards with real-time `Ends At HH:MM`, home-canvas physical **Cinema Boarding-Pass Ticket Strip** with 12-point Movie Barcodes, and a frameless 2:3 archival poster wall.
+   - **IINA-Grade Floating Cinema Pill**: Single-layer darkroom control island (zero 4-pass live GPU blur overhead), chapter-notched Frame Ruler scrubber with real thumbnail preview, disciplined 5-button layout + origin-anchored *More* popover, and whisper-quiet top telemetry.
+   - **Cache & Persistence Polish**: Discrete aspect-bucketed `RoundedImage` (100% cache hit on window resize), persistent scroll/hero state across route switches, and uninterrupted background Hi-Res audio playback with a compact floating mini-bar.
 
-## Architecture & Key Features (v0.3.0)
+2. **2026 Modern Color, Upscaling & Frame Interpolation (`luma-cinema`)**
+   - **Exact EOTF & Oklab Chroma**: Both `luma_post.frag.qsb` (embedded Qt RHI) and `luma_direct_pipeline.glsl` (Direct HDR) run exact piecewise sRGB / ST.2084 PQ curves, Rec.709 & BT.2020 Oklab perceptual chroma enhancement, linear-light AMD CAS, and calibrated False Color / Waveform / Zebra scopes.
+   - **mpv v0.42 + libplacebo v7.387**: Adaptive `spline` tone mapping default, `--target-colorspace-hint-mode=source-dynamic`, `--target-contrast=auto`, `--hdr-peak-percentile=99.995`, native `--sub-hdr-peak=sdr` / `--image-subs-hdr-peak=sdr`, real Dolby Vision / HDR10+ track probing, and full live IPC parity for Direct HDR.
+   - **Neural GLSL & Optical Flow**: `ArtCNN_C4F32`, `CuNNy 4x32 DS` (backed by real Vulkan `VkPhysicalDeviceShaderIntegerDotProductFeatures` DP4a probing), `FSRCNNX`, `CfL_Prediction`, `SSimDownscaler`, **16-bit end-to-end MVTools** (`60.0 fps` locked, 0 drops), and **Practical-RIFE 4.25** (3-tier TRT → `vs-mlrt` CUDA FP16 → `librife` NCNN-Vulkan with scene-cut protection and H.273 color preservation).
+   - **Persistent Multiplexed IPC & PipeWire 1.6 Hot-Plug**: Single persistent async `QLocalSocket` RPC channel, background `pw_thread_loop` sink hot-plug listener, `dynaudnorm` Night Mode, Bauer `bs2b=profile=jmeier` headphone crossfeed, D-Bus `FileManager1.ShowItems`, and rich MPRIS2 art/metadata.
 
-1. **`luma-cinema` (C++23 + Qt 6 Quick + `libmpv` + Vulkan + PipeWire + D-Bus)**
-   - **Ultra-Low-Memory Native UI Pipeline**:
-     - `QQuickWindow::NativeTextRendering` (crisp KDE Plasma-grade CJK FreeType glyphs; eliminates Qt Quick's 40–120 MB CJK SDF distance-field atlas bloat).
-     - Async C++ `RoundedImageProvider` (`image://rounded/...`, `ForceAsynchronousImageLoading`) with libjpeg DCT pre-scaling and antialiased `QPainterPath` corner masking — zero `MultiEffect`, zero custom `ShaderEffect`, zero offscreen FBOs on the poster wall.
-     - On-demand `Loader` instantiation for all 7 shell views, visibility-gated `GlassIsland` blur layers, and lazy `libmpv`/`VulkanTelemetry` initialization.
-   - **Dual Video Rendering & Cinema UX**:
-     - *Embedded Unified GPU Mode*: Mutex-guarded `FrameTimingBuffer` inside `MpvVideoItem` (zero C++ data race UB), `MPV_RENDER_PARAM_ADVANCED_CONTROL`, and pre-compiled Qt RHI post-shader (`luma_post.frag.qsb`, zero runtime GLSL compilation). Supports MyPlayerGO's 4 HDR Looks (`standard` / `detail` / `bright 1.35×` / `dynamic 1.58×`), interactive PQ/tone-mapping curve preview, AMD CAS sharpening, Anime4K / FSRCNNX / Deband presets, **true Before-vs-After A/B split-screen**, bottom-left 24-scanline Luma Waveform Scope, False Color, and broadcast Zebra Highlight inspection. Note: when the embedded Qt Quick `ShaderEffectSource` post-pass is engaged, Qt Quick samples into its default 8-bit `ShaderEffectSource` texture; untouched 10-bit PQ HDR output is provided by Cinema Direct HDR mode.
-     - *Cinema Direct HDR Mode* (`DirectHdrLauncher`): Launches native `vo=gpu-next` (`waylandvk` / `x11vk`) with PQ ST.2084-aware `shaders/luma_direct_pipeline.glsl`, atomic `0600` `--include` header files (zero TOCTOU, zero secrets in `/proc/<pid>/cmdline`), live async IPC forwarding (`pause`/`seek`/`volume`/`mute`/`speed`) + MPRIS2 status sync, and exit-time resume sync.
-     - *MyPlayerGO Cinema & Desktop UX*: `HdrSplash` opening badge (Dolby Vision / HDR10+ / HDR10 / HLG), `MusicStage` spinning vinyl turntable + animated tonearm for lossless audio (`FLAC`/`WAV`/`DSF`), `StatsOverlay` (`Shift+I`) with 60s bitrate sparkline, chapter-aware `SkipButton` with 5s Undo, live IPTV `ChannelsCard` + Live playback bar, `TicketCue` & boarding-pass `TicketCard` with 2× HD PNG export/clipboard copy, `OpenUrlModal` (`Ctrl+U`), `DropGuide`, `ContextMenu`, `SearchDropdown`, full Subtitle Style panel (HDR-only dim + `ASS 原样保留` default ON), 3 Home Styles (`片库墙`/`欢迎页`/`媒体中心`), automatic TV Series `SxxExx` grouping, time-grouped History, 3-way Light/Dark/System theme (with permanently dark high-contrast cinema player controls), Shortcuts cheatsheet, and AI MCP visual console with live Read-Only toggle.
-   - **Concurrency, Auth Replay & Desktop Integration**:
-     - Non-blocking `HubClient` with `QElapsedTimer` wall-clock timeouts, per-domain monotonic sequence numbers, real `library.thumb_status` polling, and `source_id` same-origin auth replay for History/Favorites/Tickets/Queue.
-     - Dedicated-pool `PipeWireController` drained safely before `pw_deinit()`, HDMI bitstream passthrough, Night Mode compressor + dialogue clarity EQ, and stereo downmix before `bs2b`.
-     - Full MPRIS2 service with async `ScreenSaver` in-flight inhibit state machine and credential-redacted `xesam:url`.
-
-2. **`luma-hub` (Rust + Tokio `worker_threads = 2` + SQLite WAL/FTS5 + `roxmltree` VFS + Hardened MCP)**
-   - Pure-metadata batch folder scanner with nested subdirectory ghost pruning, intra-word hyphen preservation (`Spider-Man`, `WALL-E`), escaped `LIKE` wildcard bookmark queries, and globally bounded async `ffmpeg` thumbnail workers (`format=yuvj420p`, atomic `.tmp` rename, concurrency = 2, 5s timeout).
-   - Full-duration `ffprobe` + 12-point HDR-tone-mapped Movie Barcode extraction (`zscale`/`tonemap=hable` with SDR fallback) and on-demand scrubber frame preview.
-   - SQLite `FTS5` virtual-table index routing with punctuation-safe tokenization + multi-token AND fallback (`"Spider-Man"`, `"WALL-E"`, `"地球 4K"` all hit accurately).
-   - Namespace-agnostic `roxmltree` WebDAV/OpenList PROPFIND parser with strict same-origin SSRF auth blocking, reverse-proxy origin rewrite, `/` boundary prefix stripping, 8 MiB response cap, and Jellyfin/Emby `/Users/{id}/Items` pagination.
-   - **Hardened MCP 2025-03-26 Server** (`--mcp-stdio` and HTTP `127.0.0.1:47800/mcp`): atomic `0600` 256-bit Bearer token (`subtle` constant-time compare), strict loopback `Host` & `Origin` checks, bounded headers (`431`), `Transfer-Encoding: chunked`, full `tools/list` `inputSchema`, and live `mcp_read_only` lock.
+3. **Modernized Rust Media Hub (`luma-hub v0.4.0`)**
+   - Concurrent multiplexed Unix JSON-RPC handler (`tokio::spawn` per request over persistent socket).
+   - Indexed `spec_flags` bitmask for instant 4K/HDR/DV/Hi-Res filtering + dual `FTS5` (`unicode61` + `trigram` for O(log N) CJK substring search).
+   - FFmpeg `libplacebo` (`spline` + `perceptual`) cover & 12-point Movie Barcode pipeline with size+mtime cache invalidation and 24-hue-bucket **Oklch perceptual accent color** extraction.
+   - Modern Jellyfin 10.9+/10.10+ API & `MediaBrowser` auth, extended NFO metadata (`genre`/`director`/`studio`/`actor`/`uniqueid`), IPTV `tvg-logo` & `#EXTVLCOPT` header parsing, and **MCP 2025-06-18** Streamable HTTP (`POST`/`GET`/`DELETE`).
 
 ## Build, Test & Run
 
 ```bash
-# 1. Rust Hub: clippy (-D warnings) + 13 unit tests + release build
+# 1. Rust Hub: clippy (-D warnings) + 19 unit tests + release build
 cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path hub/Cargo.toml
 cargo build --manifest-path hub/Cargo.toml --release
@@ -54,8 +38,8 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 
-# 3. Sandboxed E2E, Security, Memory, Mode-3 & Zero-QML-Error Suite (never touches ~/.local/share/lumacinema)
-python3 tests/verify_e2e.py
+# 3. Install locally to /usr/local
+sudo ./scripts/install-local.sh
 
 # 4. Launch
 ./scripts/run.sh [optional_video_path]

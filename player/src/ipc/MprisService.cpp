@@ -28,7 +28,7 @@ public:
     bool canRaise() const { return true; }
     bool hasTrackList() const { return false; }
     QString identity() const { return QStringLiteral("LumaCinema"); }
-    QString desktopEntry() const { return QStringLiteral("lumacinema"); }
+    QString desktopEntry() const { return QStringLiteral("io.lumacinema.LumaCinema"); }
     QStringList supportedUriSchemes() const {
         return {QStringLiteral("file"), QStringLiteral("http"), QStringLiteral("https"),
                 QStringLiteral("dav"), QStringLiteral("davs")};
@@ -76,12 +76,28 @@ public:
     QVariantMap metadata() const {
         QVariantMap meta;
         if (!m_player || !m_player->hasMedia()) return meta;
-        meta[QStringLiteral("mpris:trackid")] = QVariant::fromValue(QDBusObjectPath(QStringLiteral("/org/lumacinema/track/1")));
+        const QString p = UrlSanitizer::redact(m_player->currentPath());
+        const uint h = qHash(p);
+        meta[QStringLiteral("mpris:trackid")] = QVariant::fromValue(
+            QDBusObjectPath(QStringLiteral("/org/lumacinema/track/%1").arg(h)));
         meta[QStringLiteral("mpris:length")] = static_cast<qlonglong>(m_player->duration() * 1e6);
         meta[QStringLiteral("xesam:title")] = m_player->mediaTitle();
-        const QString p = UrlSanitizer::redact(m_player->currentPath());
         const QString uri = p.contains(QStringLiteral("://")) ? p : QUrl::fromLocalFile(p).toString();
         meta[QStringLiteral("xesam:url")] = uri;
+
+        const QVariantMap info = m_player->mediaInfo();
+        const QString artist = info.value(QStringLiteral("audioArtist")).toString().trimmed();
+        if (!artist.isEmpty()) {
+            meta[QStringLiteral("xesam:artist")] = QStringList{artist};
+        }
+        const QString album = info.value(QStringLiteral("audioAlbum")).toString().trimmed();
+        if (!album.isEmpty()) {
+            meta[QStringLiteral("xesam:album")] = album;
+        }
+        const QString art = info.value(QStringLiteral("artUrl")).toString().trimmed();
+        if (!art.isEmpty()) {
+            meta[QStringLiteral("mpris:artUrl")] = art;
+        }
         return meta;
     }
 
@@ -92,8 +108,16 @@ public:
     bool canControl() const { return true; }
 
 public slots:
-    void Next() { if (m_player) m_player->nextChapter(); }
-    void Previous() { if (m_player) m_player->prevChapter(); }
+    void Next() {
+        if (!m_player) return;
+        if (m_player->hasNextInQueue()) m_player->playNextInQueue();
+        else m_player->nextChapter();
+    }
+    void Previous() {
+        if (!m_player) return;
+        if (m_player->queueCount() > 1 && m_player->queueIndex() > 0) m_player->playPrevInQueue();
+        else m_player->prevChapter();
+    }
     void Pause() { if (m_player) m_player->setPaused(true); }
     void PlayPause() { if (m_player) m_player->togglePause(); }
     void Stop() { if (m_player) m_player->stop(); }
@@ -123,6 +147,7 @@ MprisService::MprisService(MpvPlayerController *player, QObject *parent)
     if (m_player) {
         connect(m_player, &MpvPlayerController::playbackStateChanged, this, &MprisService::onPlaybackChanged);
         connect(m_player, &MpvPlayerController::mediaStateChanged, this, &MprisService::onMediaChanged);
+        connect(m_player, &MpvPlayerController::mediaInfoChanged, this, &MprisService::onMediaChanged);
         connect(m_player, &MpvPlayerController::audioStateChanged, this, &MprisService::onAudioChanged);
     }
 }
@@ -174,11 +199,19 @@ void MprisService::onMediaChanged() {
     QVariantMap changed;
     if (m_player && m_player->hasMedia()) {
         QVariantMap meta;
-        meta[QStringLiteral("mpris:trackid")] = QVariant::fromValue(QDBusObjectPath(QStringLiteral("/org/lumacinema/track/1")));
+        const QString p = UrlSanitizer::redact(m_player->currentPath());
+        meta[QStringLiteral("mpris:trackid")] = QVariant::fromValue(
+            QDBusObjectPath(QStringLiteral("/org/lumacinema/track/%1").arg(qHash(p))));
         meta[QStringLiteral("mpris:length")] = static_cast<qlonglong>(m_player->duration() * 1e6);
         meta[QStringLiteral("xesam:title")] = m_player->mediaTitle();
-        const QString p = UrlSanitizer::redact(m_player->currentPath());
         meta[QStringLiteral("xesam:url")] = p.contains(QStringLiteral("://")) ? p : QUrl::fromLocalFile(p).toString();
+        const QVariantMap info = m_player->mediaInfo();
+        const QString artist = info.value(QStringLiteral("audioArtist")).toString().trimmed();
+        if (!artist.isEmpty()) meta[QStringLiteral("xesam:artist")] = QStringList{artist};
+        const QString album = info.value(QStringLiteral("audioAlbum")).toString().trimmed();
+        if (!album.isEmpty()) meta[QStringLiteral("xesam:album")] = album;
+        const QString art = info.value(QStringLiteral("artUrl")).toString().trimmed();
+        if (!art.isEmpty()) meta[QStringLiteral("mpris:artUrl")] = art;
         changed[QStringLiteral("Metadata")] = meta;
     } else {
         changed[QStringLiteral("Metadata")] = QVariantMap{};

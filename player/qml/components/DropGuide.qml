@@ -1,6 +1,6 @@
 import QtQuick
 
-// MyPlayerGO-style Drag-and-Drop Visual Guide Overlay (zero GPU cost while hidden)
+// Drag-and-Drop Visual Guide Overlay (zero GPU cost while hidden)
 Item {
     id: guide
     anchors.fill: parent

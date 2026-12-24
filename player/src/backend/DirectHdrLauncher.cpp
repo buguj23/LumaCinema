@@ -10,10 +10,14 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QStandardPaths>
 #include <QThreadPool>
 #include <QTimer>
+#include <QUrl>
 #include <algorithm>
+#include <cmath>
 
 #ifdef Q_OS_UNIX
 #include <fcntl.h>
@@ -23,16 +27,73 @@
 
 namespace luma {
 
+namespace {
+QMutex g_mpvProbeMutex;
+QString g_cachedHealthyMpv;
+QString g_cachedMpvDiag;
+std::atomic<bool> g_mpvProbeStarted{false};
+std::atomic<bool> g_mpvProbeDone{false};
+
+QString probeMpvCandidatesSync(QString *diagOut) {
+    QStringList candidates;
+    // Prefer distro system mpv first so broken user-compiled /usr/local/bin/mpv never blocks launch
+    for (const QString &sys : {QStringLiteral("/usr/bin/mpv"), QStringLiteral("/bin/mpv")}) {
+        if (QFileInfo::exists(sys) && !candidates.contains(sys)) {
+            candidates << sys;
+        }
+    }
+    const QString pathBin = QStandardPaths::findExecutable(QStringLiteral("mpv"));
+    if (!pathBin.isEmpty() && !candidates.contains(pathBin)) {
+        candidates << pathBin;
+    }
+
+    QString lastErr;
+    for (const QString &bin : candidates) {
+        QProcess probe;
+        probe.start(bin, {QStringLiteral("--version")});
+        if (probe.waitForFinished(1200) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
+            return bin;
+        }
+        lastErr = QString::fromUtf8(probe.readAllStandardError()).trimmed();
+        if (lastErr.isEmpty()) {
+            lastErr = QStringLiteral("%1 退出码 %2").arg(bin).arg(probe.exitCode());
+        }
+    }
+    if (diagOut) {
+        *diagOut = lastErr.isEmpty() ? QStringLiteral("未找到可用的 mpv 可执行文件") : lastErr;
+    }
+    return {};
+}
+} // namespace
+
 DirectHdrLauncher::DirectHdrLauncher(QObject *parent)
     : QObject(parent), m_emitter(std::make_shared<SafeEmitter<DirectHdrLauncher>>(this)) {
     m_pollTimer = new QTimer(this);
     m_pollTimer->setInterval(1500);
     connect(m_pollTimer, &QTimer::timeout, this, &DirectHdrLauncher::pollStateAsync);
+    // Warm the mpv binary probe off the GUI thread right on startup!
+    prewarmMpvBinaryAsync();
 }
 
 DirectHdrLauncher::~DirectHdrLauncher() {
     m_emitter->invalidate();
     stop(true);
+}
+
+void DirectHdrLauncher::prewarmMpvBinaryAsync() {
+    if (g_mpvProbeStarted.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    QThreadPool::globalInstance()->start([]() {
+        QString diag;
+        const QString found = probeMpvCandidatesSync(&diag);
+        {
+            QMutexLocker lk(&g_mpvProbeMutex);
+            g_cachedHealthyMpv = found;
+            g_cachedMpvDiag = diag;
+        }
+        g_mpvProbeDone.store(true, std::memory_order_release);
+    });
 }
 
 QString DirectHdrLauncher::sanitizeHeaderValue(const QString &raw) {
@@ -47,7 +108,6 @@ bool DirectHdrLauncher::writePrivateFile0600(const QString &path, const QByteArr
 #ifdef Q_OS_UNIX
     const QByteArray utf8 = path.toUtf8();
     ::unlink(utf8.constData());
-    // Atomic 0600 permissions from creation — zero TOCTOU race window!
     const int fd = ::open(utf8.constData(), O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) return false;
     qint64 written = 0;
@@ -70,40 +130,28 @@ bool DirectHdrLauncher::writePrivateFile0600(const QString &path, const QByteArr
 }
 
 QString DirectHdrLauncher::findWorkingMpvBinary(QString *diagOut) {
-    static QString s_cachedHealthyMpv;
-    if (!s_cachedHealthyMpv.isEmpty() && QFileInfo::exists(s_cachedHealthyMpv)) {
-        return s_cachedHealthyMpv;
+    if (g_mpvProbeDone.load(std::memory_order_acquire)) {
+        QMutexLocker lk(&g_mpvProbeMutex);
+        if (!g_cachedHealthyMpv.isEmpty() && QFileInfo::exists(g_cachedHealthyMpv)) {
+            return g_cachedHealthyMpv;
+        }
+        if (diagOut && !g_cachedMpvDiag.isEmpty()) {
+            *diagOut = g_cachedMpvDiag;
+        }
     }
-
-    QStringList candidates;
-    // Prefer distro system mpv first so broken user-compiled /usr/local/bin/mpv (e.g. missing libplacebo) never blocks launch
+    // Fast non-blocking fallback if background probe hasn't finished yet: prefer /usr/bin/mpv directly
     for (const QString &sys : {QStringLiteral("/usr/bin/mpv"), QStringLiteral("/bin/mpv")}) {
-        if (QFileInfo::exists(sys) && !candidates.contains(sys)) {
-            candidates << sys;
+        if (QFileInfo::exists(sys) && QFileInfo(sys).isExecutable()) {
+            return sys;
         }
     }
-    const QString pathBin = QStandardPaths::findExecutable(QStringLiteral("mpv"));
-    if (!pathBin.isEmpty() && !candidates.contains(pathBin)) {
-        candidates << pathBin;
+    const QString found = probeMpvCandidatesSync(diagOut);
+    if (!found.isEmpty()) {
+        QMutexLocker lk(&g_mpvProbeMutex);
+        g_cachedHealthyMpv = found;
+        g_mpvProbeDone.store(true, std::memory_order_release);
     }
-
-    QString lastErr;
-    for (const QString &bin : candidates) {
-        QProcess probe;
-        probe.start(bin, {QStringLiteral("--version")});
-        if (probe.waitForFinished(1200) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
-            s_cachedHealthyMpv = bin;
-            return bin;
-        }
-        lastErr = QString::fromUtf8(probe.readAllStandardError()).trimmed();
-        if (lastErr.isEmpty()) {
-            lastErr = QStringLiteral("%1 退出码 %2").arg(bin).arg(probe.exitCode());
-        }
-    }
-    if (diagOut) {
-        *diagOut = lastErr.isEmpty() ? QStringLiteral("未找到可用的 mpv 可执行文件") : lastErr;
-    }
-    return {};
+    return found;
 }
 
 void DirectHdrLauncher::cleanupTempFiles() {
@@ -121,7 +169,8 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     if (p.mediaPath.isEmpty()) {
         return false;
     }
-    stop(true);
+    // 100% NON-BLOCKING stop of any previous instance (unique per-generation IPC & header paths avoid races!)
+    stop(false);
 
     QString probeDiag;
     const QString mpvBin = findWorkingMpvBinary(&probeDiag);
@@ -138,19 +187,25 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
 
     const QString runtimeDir = UrlSanitizer::privateRuntimeDir();
     const qint64 pid = QCoreApplication::applicationPid();
-    m_ipcPath = runtimeDir + QStringLiteral("/lumacinema-direct-%1.sock").arg(pid);
+    const uint64_t gen = ++m_launchGen;
+    m_ipcPath = runtimeDir + QStringLiteral("/lumacinema-direct-%1-%2.sock").arg(pid).arg(gen);
     QFile::remove(m_ipcPath);
 
-    const bool useVsInterp = (p.interpolationMode == QStringLiteral("mvtools"))
+    const bool useVsInterp = (p.interpolationMode == QStringLiteral("mvtools") || p.interpolationMode == QStringLiteral("rife"))
                              && !p.interpScriptFile.isEmpty()
                              && QFileInfo::exists(p.interpScriptFile);
     const QString effectiveHwdec = !p.hwdecEnabled
         ? QStringLiteral("no")
         : (useVsInterp ? QStringLiteral("nvdec-copy,vaapi-copy,auto-copy") : route.hwdecOption);
 
+    const bool usesNeuralPreset = (p.shaderPreset == QStringLiteral("artcnn")
+                                   || p.shaderPreset == QStringLiteral("artcnn-lite")
+                                   || p.shaderPreset == QStringLiteral("cunny")
+                                   || p.shaderPreset == QStringLiteral("fsrcnnx")
+                                   || p.shaderPreset == QStringLiteral("chroma"));
+
     QStringList args;
-    // CRITICAL: Always isolate from user's ~/.config/mpv/mpv.conf & Lua scripts (e.g. RIFE/ICC/VapourSynth),
-    // which otherwise conflict with gpu-next + waylandvk + custom shader pipeline and cause SIGSEGV!
+    // Isolate from user's ~/.config/mpv/mpv.conf & Lua scripts to avoid broken external hooks
     args << QStringLiteral("--no-config")
          << QStringLiteral("--osc=yes")
          << QStringLiteral("--osd-bar=yes")
@@ -161,12 +216,17 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
          << QStringLiteral("--gpu-api=vulkan")
          << QStringLiteral("--gpu-context=%1").arg(isWayland ? QStringLiteral("waylandvk") : QStringLiteral("x11vk"))
          << QStringLiteral("--target-colorspace-hint=%1").arg((p.isHdr || p.sdrToHdrEnabled) ? QStringLiteral("yes") : QStringLiteral("auto"))
+         << QStringLiteral("--target-colorspace-hint-mode=source-dynamic")
+         << QStringLiteral("--target-contrast=auto")
          << QStringLiteral("--hdr-compute-peak=yes")
-         << QStringLiteral("--tone-mapping=%1").arg(p.toneMapping)
+         << QStringLiteral("--hdr-peak-percentile=99.995")
+         << QStringLiteral("--tone-mapping=%1").arg(p.toneMapping.isEmpty() ? QStringLiteral("spline") : p.toneMapping)
          << QStringLiteral("--tone-mapping-knee-offset=%1").arg(p.toneMode == QStringLiteral("detail") ? QStringLiteral("1.6") : QStringLiteral("1.0"))
          << QStringLiteral("--hdr-contrast-recovery=%1").arg(p.toneMode == QStringLiteral("detail") ? QStringLiteral("0.3") : QStringLiteral("0.0"))
-         << QStringLiteral("--gamut-mapping-mode=%1").arg(p.gamutMode)
+         << QStringLiteral("--gamut-mapping-mode=%1").arg(p.gamutMode.isEmpty() ? QStringLiteral("perceptual") : p.gamutMode)
          << QStringLiteral("--hwdec=%1").arg(effectiveHwdec)
+         << QStringLiteral("--scale=%1").arg(usesNeuralPreset ? QStringLiteral("ewa_lanczos") : QStringLiteral("spline36"))
+         << QStringLiteral("--cscale=spline36")
          << QStringLiteral("--dscale=mitchell")
          << QStringLiteral("--correct-downscaling=yes")
          << QStringLiteral("--scale-antiring=0.6")
@@ -181,17 +241,59 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
          << QStringLiteral("--speed=%1").arg(p.speed, 0, 'f', 3)
          << QStringLiteral("--sub-delay=%1").arg(p.subDelay, 0, 'f', 2)
          << QStringLiteral("--audio-delay=%1").arg(p.audioDelay, 0, 'f', 2)
-         << QStringLiteral("--sub-color=%1").arg((p.hdrSubtitleDim && p.isHdr) ? QStringLiteral("#D4D8E0") : QStringLiteral("#FFFFFF"))
+         << QStringLiteral("--sub-scale=%1").arg(std::clamp(p.subScale, 0.4, 2.5), 0, 'f', 2)
+         << QStringLiteral("--sub-pos=%1").arg(std::clamp(p.subPos, 50, 100))
+         << QStringLiteral("--sub-color=%1").arg(p.subColor.isEmpty() ? QStringLiteral("#FFFFFF") : p.subColor)
+         << QStringLiteral("--sub-border-size=%1").arg(std::clamp(p.subBorderSize, 0.0, 6.0), 0, 'f', 1)
          << QStringLiteral("--start=%1").arg(p.startPosition, 0, 'f', 2)
          << QStringLiteral("--input-ipc-server=%1").arg(m_ipcPath)
          << QStringLiteral("--title=LumaCinema · Direct HDR — %1").arg(p.mediaTitle);
+
+    // Modern mpv v0.42 linear HDR subtitle luminance cap (100% preserves colored ASS/SSA & PGS!)
+    if (p.hdrSubtitleDim && p.isHdr) {
+        args << QStringLiteral("--sub-hdr-peak=sdr")
+             << QStringLiteral("--image-subs-hdr-peak=sdr");
+    } else {
+        args << QStringLiteral("--sub-hdr-peak=auto")
+             << QStringLiteral("--image-subs-hdr-peak=video");
+    }
+    if (!p.subFont.trimmed().isEmpty()) {
+        args << QStringLiteral("--sub-font=%1").arg(p.subFont.trimmed());
+    }
+    const int subBgAlpha = std::clamp(static_cast<int>(std::round(p.subBgOpacity * 255.0)), 0, 255);
+    args << QStringLiteral("--sub-back-color=#%1000000").arg(subBgAlpha, 2, 16, QLatin1Char('0')).toUpper();
+    args << QStringLiteral("--sub-ass-override=%1").arg(p.subAssPreserve ? QStringLiteral("no") : QStringLiteral("force"));
+
+    if (p.secondarySubtitleTrack > 0) {
+        args << QStringLiteral("--secondary-sid=%1").arg(p.secondarySubtitleTrack);
+    }
+    const int secPos = (p.secondarySubPos == QStringLiteral("above")) ? std::max(10, p.subPos - 14) : 4;
+    args << QStringLiteral("--secondary-sub-pos=%1").arg(secPos);
+
+    if (!p.replayGainMode.isEmpty() && p.replayGainMode != QStringLiteral("no")) {
+        args << QStringLiteral("--replaygain=%1").arg(p.replayGainMode);
+    }
+
+    // Picture geometry parity with embedded stage
+    if (!p.aspectMode.isEmpty() && p.aspectMode != QStringLiteral("auto") && p.aspectMode != QStringLiteral("fill")) {
+        args << QStringLiteral("--video-aspect-override=%1").arg(p.aspectMode);
+    }
+    if (p.aspectMode == QStringLiteral("fill")) {
+        args << QStringLiteral("--panscan=1.0");
+    }
+    if (std::abs(p.videoZoom) > 0.001) {
+        args << QStringLiteral("--video-zoom=%1").arg(p.videoZoom, 0, 'f', 3);
+    }
+    if (p.videoRotate != 0) {
+        args << QStringLiteral("--video-rotate=%1").arg(p.videoRotate);
+    }
 
     if (!p.isHdr && p.sdrToHdrEnabled) {
         args << QStringLiteral("--inverse-tone-mapping=yes")
              << QStringLiteral("--target-peak=%1").arg(std::clamp(p.sdrToHdrPeak, 200, 1000));
     }
 
-    // Pass remote HTTP auth headers strictly via atomic 0600 temp include file (sanitized against \r\n injection!)
+    // Pass remote HTTP auth headers strictly via atomic 0600 temp include file
     if (!p.httpHeaders.isEmpty()) {
         QStringList cleanHdrs;
         for (const QString &h : p.httpHeaders) {
@@ -199,7 +301,7 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
             if (!c.isEmpty()) cleanHdrs << c;
         }
         if (!cleanHdrs.isEmpty()) {
-            m_headerCfgPath = runtimeDir + QStringLiteral("/lumacinema-direct-%1-hdr.conf").arg(pid);
+            m_headerCfgPath = runtimeDir + QStringLiteral("/lumacinema-direct-%1-%2-hdr.conf").arg(pid).arg(gen);
             const QByteArray payload = ("http-header-fields=" + cleanHdrs.join(QLatin1Char(',')) + "\n").toUtf8();
             if (writePrivateFile0600(m_headerCfgPath, payload)) {
                 args << QStringLiteral("--include=%1").arg(m_headerCfgPath);
@@ -237,7 +339,6 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
              << QStringLiteral("--glsl-shader-opts=%1").arg(p.shaderOpts);
     }
 
-    // SSimDownscaler requires linear-downscaling=no for accurate perceptual downsampling!
     const bool usesSsim = std::any_of(p.presetShaderFiles.cbegin(), p.presetShaderFiles.cend(), [](const QString &s) {
         return s.contains(QStringLiteral("SSimDownscaler"), Qt::CaseInsensitive);
     });
@@ -245,7 +346,6 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
         args << QStringLiteral("--linear-downscaling=no");
     }
 
-    // Deband for animation & chroma presets; preserve organic film grain for FSRCNNX & none
     if (p.shaderPreset == QStringLiteral("artcnn") || p.shaderPreset == QStringLiteral("artcnn-lite")
         || p.shaderPreset == QStringLiteral("cunny") || p.shaderPreset == QStringLiteral("chroma")) {
         args << QStringLiteral("--deband=yes");
@@ -253,16 +353,19 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
         args << QStringLiteral("--deband=no");
     }
 
-    // 2026 Motion Interpolation: mpv native oversample OR VapourSynth MVTools 60fps optical flow
+    // Motion Interpolation: mpv native oversample, VapourSynth MVTools, or VapourSynth Practical-RIFE 4.25
     if (p.interpolationMode == QStringLiteral("oversample")) {
         args << QStringLiteral("--video-sync=display-resample")
              << QStringLiteral("--interpolation=yes")
              << QStringLiteral("--tscale=oversample");
     } else if (useVsInterp) {
-        args << QStringLiteral("--vf=vapoursynth=%1:buffered-frames=4:concurrent-frames=4").arg(p.interpScriptFile);
+        QString vfArg = QStringLiteral("--vf=vapoursynth=%1:buffered-frames=4:concurrent-frames=4").arg(p.interpScriptFile);
+        if (!p.interpColorUserData.isEmpty()) {
+            vfArg += QStringLiteral(":user-data=%1").arg(p.interpColorUserData);
+        }
+        args << vfArg;
     }
 
-    // Strip ONLY user:pass@ userinfo (auth goes via 0600 --include file), preserving CDN presigned ?token= query params!
     QString launchTarget = p.mediaPath;
     if (launchTarget.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) ||
         launchTarget.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
@@ -311,18 +414,28 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
         }
     });
 
-    m_proc->start(mpvBin, args);
-    m_active = m_proc->waitForStarted(2500);
-    if (!m_active) {
-        const QString msg = QStringLiteral("无法启动 Cinema Direct HDR (%1)").arg(mpvBin);
-        cleanupTempFiles();
-        m_proc->deleteLater();
-        m_proc = nullptr;
-        if (errorOut) *errorOut = msg;
-        emit processError(msg);
-        return false;
-    }
+    connect(m_proc, &QProcess::errorOccurred, this, [this, mpvBin](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            m_pollTimer->stop();
+            cleanupTempFiles();
+            if (m_proc) {
+                m_proc->deleteLater();
+                m_proc = nullptr;
+            }
+            const bool wasActive = m_active;
+            m_active = false;
+            m_paused = true;
+            if (wasActive) {
+                emit pausedChanged(true);
+                emit activeChanged(false);
+            }
+            emit processError(QStringLiteral("无法启动 Cinema Direct HDR (%1)").arg(mpvBin));
+        }
+    });
 
+    // Fully asynchronous QProcess::start — ZERO waitForStarted() GUI stall!
+    m_proc->start(mpvBin, args);
+    m_active = true;
     m_pollTimer->start();
     emit activeChanged(true);
     emit pausedChanged(false);
@@ -361,8 +474,6 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
             m_proc = nullptr;
             cleanupTempFiles();
         } else {
-            // 100% NON-BLOCKING GUI stop: ZERO synchronous QLocalSocket on GUI thread,
-            // and keep m_headerCfgPath alive until mpv actually exits!
             QProcess *proc = m_proc;
             m_proc->disconnect(this);
             m_proc = nullptr;

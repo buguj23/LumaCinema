@@ -1,7 +1,7 @@
 import QtQuick
 import "../components"
 
-// Smart Chapter-Aware Skip Intro / Skip Outro / Next Episode Pill with Undo (inspired by MyPlayerGO SkipButton)
+// Smart Chapter-Aware Skip Intro / Skip Outro / Next Episode Pill with Undo
 Item {
     id: skipRoot
     width: pill.width

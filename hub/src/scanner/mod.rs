@@ -104,6 +104,21 @@ pub fn thumb_cache_path(media_path: &Path, cache_dir: &Path) -> PathBuf {
         h ^= *b as u64;
         h = h.wrapping_mul(1099511628211);
     }
+    // Mix file size & mtime into cache key so replacing a movie with a 4K/remux upgrade immediately invalidates stale artwork!
+    if let Ok(meta) = std::fs::metadata(media_path) {
+        for b in meta.len().to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(1099511628211);
+        }
+        if let Ok(mt) = meta.modified()
+            && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH)
+        {
+            for b in dur.as_secs().to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(1099511628211);
+            }
+        }
+    }
     cache_dir.join(format!("thumb_{h:016x}.jpg"))
 }
 
@@ -277,7 +292,7 @@ pub fn spawn_background_thumbnails(db: LibraryDb, jobs: Vec<PendingEnrichJob>, t
                 };
                 let probe = probe_media_info(&job.path).await;
                 let mut thumb = if job.needs_thumb {
-                    generate_thumbnail_with_duration_async(&job.path, &cache_c, probe.duration_sec).await
+                    generate_thumbnail_with_duration_async(&job.path, &cache_c, probe.duration_sec, probe.is_hdr).await
                 } else {
                     None
                 };
@@ -323,6 +338,7 @@ struct ProbedMedia {
     duration_sec: Option<f64>,
     badges: Vec<String>,
     attached_pic_stream_index: Option<u32>,
+    is_hdr: bool,
 }
 
 async fn probe_media_info(media_path: &Path) -> ProbedMedia {
@@ -334,7 +350,7 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=index,codec_type,codec_name,width,height,pix_fmt,color_transfer,bits_per_raw_sample,sample_rate,profile:stream_disposition=attached_pic",
+            "format=duration:stream=index,codec_type,codec_name,width,height,pix_fmt,color_transfer,bits_per_raw_sample,sample_rate,profile:stream_disposition=attached_pic:stream_side_data",
             "-of",
             "json",
             &media_path.to_string_lossy(),
@@ -406,7 +422,25 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
 
                 let ct = s.get("color_transfer").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
                 if ct == "smpte2084" || ct == "arib-std-b67" {
+                    info.is_hdr = true;
                     push_badge("HDR");
+                }
+                // Inspect true stream side_data_list for Dolby Vision RPU & HDR10+ dynamic metadata!
+                if let Some(side_data) = s.get("side_data_list").and_then(|v| v.as_array()) {
+                    for sd in side_data {
+                        let sd_type = sd
+                            .get("side_data_type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if sd_type.contains("dovi") || sd_type.contains("dolby vision") {
+                            info.is_hdr = true;
+                            push_badge("DV");
+                        } else if sd_type.contains("2094-40") || sd_type.contains("hdr10+") {
+                            info.is_hdr = true;
+                            push_badge("HDR10+");
+                        }
+                    }
                 }
             } else if ctype == "audio" {
                 let profile = s.get("profile").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
@@ -447,52 +481,81 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
     info
 }
 
-async fn run_ffmpeg_thumb(media_path: &Path, out: &Path, seek_sec: Option<&str>, width: u32, smart_scene: bool) -> bool {
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = out.with_extension(format!("tmp.{}.{seq}.jpg", std::process::id()));
-    let vf = if smart_scene {
-        // Pick the most visually representative non-black/non-fade keyframe among 18 frames, scaled cleanly with Lanczos
-        format!("thumbnail=n=18,scale={width}:-2:flags=lanczos,format=yuvj420p")
-    } else {
-        format!("scale={width}:-2:flags=lanczos,format=yuvj420p")
+async fn run_ffmpeg_thumb(
+    media_path: &Path,
+    out: &Path,
+    seek_sec: Option<&str>,
+    width: u32,
+    smart_scene: bool,
+    is_hdr: bool,
+) -> bool {
+    let run_once = |vf: String| {
+        let mp = media_path.to_path_buf();
+        let out_p = out.to_path_buf();
+        let ss_opt = seek_sec.map(str::to_string);
+        async move {
+            let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = out_p.with_extension(format!("tmp.{}.{seq}.jpg", std::process::id()));
+            let mut cmd = TokioCommand::new("ffmpeg");
+            cmd.kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .args(["-y", "-hide_banner", "-loglevel", "error"]);
+            if let Some(ss) = ss_opt.as_deref() {
+                cmd.args(["-ss", ss]);
+            }
+            cmd.args([
+                "-i",
+                &mp.to_string_lossy(),
+                "-frames:v",
+                "1",
+                "-vf",
+                &vf,
+                "-color_range",
+                "pc",
+                "-q:v",
+                "3",
+                &tmp.to_string_lossy(),
+            ]);
+
+            let timeout_secs = if smart_scene { 8 } else { 6 };
+            let ok = match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.status()).await {
+                Ok(Ok(st)) => st.success() && tmp.is_file() && tmp.metadata().map(|m| m.len() > 256).unwrap_or(false),
+                _ => false,
+            };
+            if ok {
+                if std::fs::rename(&tmp, &out_p).is_ok() {
+                    return true;
+                }
+                let _ = std::fs::remove_file(&tmp);
+                return out_p.is_file() && out_p.metadata().map(|m| m.len() > 256).unwrap_or(false);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            false
+        }
     };
 
-    let mut cmd = TokioCommand::new("ffmpeg");
-    cmd.kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .args(["-y", "-hide_banner", "-loglevel", "error"]);
-    if let Some(ss) = seek_sec {
-        cmd.args(["-ss", ss]);
-    }
-    cmd.args([
-        "-i",
-        &media_path.to_string_lossy(),
-        "-frames:v",
-        "1",
-        "-vf",
-        &vf,
-        "-q:v",
-        "3",
-        &tmp.to_string_lossy(),
-    ]);
-
-    let timeout_secs = if smart_scene { 8 } else { 6 };
-    let ok = match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.status()).await {
-        Ok(Ok(st)) => st.success() && tmp.is_file() && tmp.metadata().map(|m| m.len() > 256).unwrap_or(false),
-        _ => false,
-    };
-    if ok {
-        if std::fs::rename(&tmp, out).is_ok() {
+    let thumb_prefix = if smart_scene { "thumbnail=n=18," } else { "" };
+    if is_hdr {
+        // Modern FFmpeg n9.1 libplacebo spline + perceptual gamut tone-mapping (matches mpv 1:1, zero washed-out PQ gray!)
+        let vf_placebo = format!(
+            "{thumb_prefix}libplacebo=w={width}:h=-2:tonemapping=spline:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709,format=yuv420p"
+        );
+        if run_once(vf_placebo).await {
             return true;
         }
-        // Fallback if target already appeared concurrently from another worker
-        let _ = std::fs::remove_file(&tmp);
-        return out.is_file() && out.metadata().map(|m| m.len() > 256).unwrap_or(false);
+        // CPU fallback if Vulkan device unavailable in headless environment
+        let vf_cpu_tm = format!(
+            "{thumb_prefix}scale={width}:-2:flags=lanczos,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=bt2390:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+        );
+        if run_once(vf_cpu_tm).await {
+            return true;
+        }
     }
-    let _ = std::fs::remove_file(&tmp);
-    false
+
+    let vf_sdr = format!("{thumb_prefix}scale={width}:-2:flags=lanczos,format=yuv420p");
+    run_once(vf_sdr).await
 }
 
 /// Captures a crisp 1280px HD cinema still frame at `timestamp_sec` (or smart scene-selected midpoint if < 0).
@@ -530,10 +593,10 @@ pub async fn capture_still_frame_async(
         return Some(out.to_string_lossy().to_string());
     }
     let _permit = preview_semaphore().acquire_owned().await.ok()?;
+    let probe = probe_media_info(media_path).await;
     let target = if timestamp_sec >= 0.5 {
         timestamp_sec
     } else {
-        let probe = probe_media_info(media_path).await;
         match probe.duration_sec {
             Some(d) if d >= 120.0 => (d * 0.18).clamp(20.0, 360.0),
             Some(d) if d >= 15.0 => (d * 0.22).clamp(3.0, 25.0),
@@ -543,13 +606,13 @@ pub async fn capture_still_frame_async(
     };
     let ss = format!("{target:.2}");
     let smart = timestamp_sec < 0.5;
-    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, smart).await {
+    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, smart, probe.is_hdr).await {
         return Some(out.to_string_lossy().to_string());
     }
-    if smart && run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, false).await {
+    if smart && run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, false, probe.is_hdr).await {
         return Some(out.to_string_lossy().to_string());
     }
-    if run_ffmpeg_thumb(media_path, &out, Some("3"), 1280, false).await {
+    if run_ffmpeg_thumb(media_path, &out, Some("3"), 1280, false, probe.is_hdr).await {
         return Some(out.to_string_lossy().to_string());
     }
     None
@@ -599,7 +662,7 @@ pub fn spawn_single_media_enrichment(db: LibraryDb, media_path: PathBuf, thumb_c
         };
         let probe = probe_media_info(&media_path).await;
         let mut thumb = if needs_thumb {
-            generate_thumbnail_with_duration_async(&media_path, &thumb_cache_dir, probe.duration_sec).await
+            generate_thumbnail_with_duration_async(&media_path, &thumb_cache_dir, probe.duration_sec, probe.is_hdr).await
         } else {
             None
         };
@@ -632,6 +695,7 @@ async fn generate_thumbnail_with_duration_async(
     media_path: &Path,
     cache_dir: &Path,
     duration_sec: Option<f64>,
+    is_hdr: bool,
 ) -> Option<String> {
     let out = thumb_cache_path(media_path, cache_dir);
     if out.is_file() && out.metadata().map(|m| m.len() > 256).unwrap_or(false) {
@@ -645,16 +709,16 @@ async fn generate_thumbnail_with_duration_async(
         _ => 3.0,
     };
     let ss = format!("{target_sec:.1}");
-    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, true).await {
+    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, true, is_hdr).await {
         return Some(out.to_string_lossy().to_string());
     }
-    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, false).await {
+    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, false, is_hdr).await {
         return Some(out.to_string_lossy().to_string());
     }
-    if target_sec > 3.5 && run_ffmpeg_thumb(media_path, &out, Some("3"), 1280, false).await {
+    if target_sec > 3.5 && run_ffmpeg_thumb(media_path, &out, Some("3"), 1280, false, is_hdr).await {
         return Some(out.to_string_lossy().to_string());
     }
-    if run_ffmpeg_thumb(media_path, &out, None, 1280, false).await {
+    if run_ffmpeg_thumb(media_path, &out, None, 1280, false, is_hdr).await {
         return Some(out.to_string_lossy().to_string());
     }
     None
@@ -719,7 +783,8 @@ pub async fn generate_scrubber_frame_async(media_path: &Path, timestamp_sec: f64
     }
     let _permit = preview_semaphore().acquire_owned().await.ok()?;
     let ss = format!("{bucket}");
-    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 240, false).await {
+    let (_, is_hdr) = probe_duration_and_hdr(media_path).await;
+    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 240, false, is_hdr).await {
         let _ = prune_scrub_cache_dir(&scrub_dir, 100 * 1024 * 1024, 300);
         return Some(out.to_string_lossy().to_string());
     }
@@ -770,39 +835,139 @@ async fn probe_duration_and_hdr(media_path: &Path) -> (f64, bool) {
     (dur, is_hdr)
 }
 
-/// Saturation-weighted dominant color from a small RGB24 thumbnail (`16x9`).
-/// Prevents rich multi-hue frames (like SMPTE bars or vivid anime) from collapsing into flat gray
-/// while preserving genuinely black, white, or monochrome scenes faithfully.
+fn srgb_u8_to_linear(v: u8) -> f64 {
+    let s = (v as f64) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_u8(l: f64) -> u8 {
+    let c = l.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn lin_srgb_to_oklab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).max(0.0).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).max(0.0).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).max(0.0).cbrt();
+    (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+}
+
+fn oklab_to_srgb_hex(l_ok: f64, a: f64, b: f64) -> String {
+    let l_ = l_ok + 0.3963377774 * a + 0.2158037573 * b;
+    let m_ = l_ok - 0.1055613458 * a - 0.0638541728 * b;
+    let s_ = l_ok - 0.0894841775 * a - 1.2914855480 * b;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    let bl = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        linear_to_srgb_u8(r),
+        linear_to_srgb_u8(g),
+        linear_to_srgb_u8(bl)
+    )
+}
+
+/// Perceptual Oklab/Oklch hue-bucketed dominant color extractor:
+/// - Clusters chromatic pixels into 24 Oklch hue bins (15 deg each) so complementary scenes
+///   (e.g. cyan + warm amber) NEVER average out into muddy gray!
+/// - When `ambient_guardrails` is true (poster/backdrop glow), constrains Oklch L & C to a refined
+///   darkroom ambient range; when false (Movie Barcode), preserves faithful scene color.
 fn dominant_rgb_hex(rgb: &[u8]) -> Option<String> {
+    dominant_oklch_hex(rgb, false)
+}
+
+fn dominant_oklch_hex(rgb: &[u8], ambient_guardrails: bool) -> Option<String> {
     if rgb.len() < 3 {
         return None;
     }
-    let mut wr = 0.0f64;
-    let mut wg = 0.0f64;
-    let mut wb = 0.0f64;
-    let mut wsum = 0.0f64;
+    const BINS: usize = 24;
+    let mut bin_w = [0.0f64; BINS];
+    let mut bin_l = [0.0f64; BINS];
+    let mut bin_a = [0.0f64; BINS];
+    let mut bin_b = [0.0f64; BINS];
+
+    let mut total_l = 0.0f64;
+    let mut total_a = 0.0f64;
+    let mut total_b = 0.0f64;
+    let mut count = 0.0f64;
+
     for px in rgb.chunks_exact(3) {
-        let r = px[0] as f64;
-        let g = px[1] as f64;
-        let b = px[2] as f64;
-        let max_c = r.max(g).max(b);
-        let min_c = r.min(g).min(b);
-        let chroma = (max_c - min_c) / 255.0;
-        let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
-        // Favor saturated, mid-to-bright pixels gently; still preserve pure black/white frames cleanly
-        let weight = 0.15 + chroma * chroma * 4.0 * (0.25 + luma.min(0.85));
-        wr += r * weight;
-        wg += g * weight;
-        wb += b * weight;
-        wsum += weight;
+        let lr = srgb_u8_to_linear(px[0]);
+        let lg = srgb_u8_to_linear(px[1]);
+        let lb = srgb_u8_to_linear(px[2]);
+        let (l, a, b) = lin_srgb_to_oklab(lr, lg, lb);
+        total_l += l;
+        total_a += a;
+        total_b += b;
+        count += 1.0;
+
+        let c = (a * a + b * b).sqrt();
+        if c >= 0.035 {
+            let mut hue = b.atan2(a);
+            if hue < 0.0 {
+                hue += std::f64::consts::TAU;
+            }
+            let idx = ((hue / std::f64::consts::TAU) * (BINS as f64)).floor() as usize % BINS;
+            // Weight mid-to-bright vivid hues while avoiding blown highlights & crushed blacks
+            let l_factor = (1.0 - (l - 0.56).abs() * 1.4).clamp(0.15, 1.0);
+            let w = (c * c) * l_factor;
+            bin_w[idx] += w;
+            bin_l[idx] += l * w;
+            bin_a[idx] += a * w;
+            bin_b[idx] += b * w;
+        }
     }
-    if wsum <= 0.0 {
+    if count <= 0.0 {
         return None;
     }
-    let r = (wr / wsum).round().clamp(0.0, 255.0) as u8;
-    let g = (wg / wsum).round().clamp(0.0, 255.0) as u8;
-    let b = (wb / wsum).round().clamp(0.0, 255.0) as u8;
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+
+    let (best_idx, best_w) = bin_w
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, &w)| (i, w))
+        .unwrap_or((0, 0.0));
+
+    let (mut l_out, mut a_out, mut b_out) = if best_w > 1e-4 {
+        (
+            bin_l[best_idx] / best_w,
+            bin_a[best_idx] / best_w,
+            bin_b[best_idx] / best_w,
+        )
+    } else {
+        (total_l / count, total_a / count, total_b / count)
+    };
+
+    if ambient_guardrails {
+        let c = (a_out * a_out + b_out * b_out).sqrt();
+        if c > 0.015 {
+            let target_c = c.clamp(0.055, 0.145);
+            let scale = target_c / c;
+            a_out *= scale;
+            b_out *= scale;
+            l_out = l_out.clamp(0.42, 0.64);
+        } else {
+            l_out = l_out.clamp(0.32, 0.50);
+        }
+    }
+
+    Some(oklab_to_srgb_hex(l_out, a_out, b_out))
 }
 
 async fn sample_single_frame_color(media_path: &Path, timestamp_sec: f64, is_hdr: bool) -> Option<String> {
@@ -845,9 +1010,17 @@ async fn sample_single_frame_color(media_path: &Path, timestamp_sec: f64, is_hdr
     };
 
     if is_hdr {
-        // Tone-map PQ/HLG to SDR Rec.709 before sampling so HDR barcodes aren't washed-out gray
+        // Modern libplacebo spline + perceptual gamut tone-mapping (matches mpv 1:1!)
         if let Some(hex) = run(
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=rgb24,scale=16:9:flags=area",
+            "libplacebo=tonemapping=spline:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709,format=rgb24,scale=16:9:flags=area",
+        )
+        .await
+        {
+            return Some(hex);
+        }
+        // CPU fallback when Vulkan unavailable
+        if let Some(hex) = run(
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=bt2390:desat=0,zscale=t=bt709:m=bt709:r=tv,format=rgb24,scale=16:9:flags=area",
         )
         .await
         {
@@ -920,7 +1093,9 @@ async fn extract_embedded_cover_async(media_path: &Path, cache_dir: &Path, attac
             "-frames:v",
             "1",
             "-vf",
-            "scale=512:-2:flags=lanczos,format=yuvj420p",
+            "scale=512:-2:flags=lanczos,format=yuv420p",
+            "-color_range",
+            "pc",
             "-q:v",
             "3",
             &tmp.to_string_lossy(),
@@ -971,7 +1146,7 @@ async fn extract_image_accent_hex(image_path: &Path) -> Option<String> {
         .ok()?
         .ok()?;
     if out.status.success() && out.stdout.len() >= 3 {
-        return dominant_rgb_hex(&out.stdout);
+        return dominant_oklch_hex(&out.stdout, true);
     }
     None
 }

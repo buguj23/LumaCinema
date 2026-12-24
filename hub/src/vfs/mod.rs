@@ -20,6 +20,10 @@ pub struct RemoteEntry {
     pub source_id: i64,
     pub is_dir: bool,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub duration_sec: f64,
+    #[serde(default)]
+    pub poster_url: String,
 }
 
 fn shared_client() -> &'static reqwest::Client {
@@ -28,7 +32,7 @@ fn shared_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
             .pool_max_idle_per_host(4)
-            .user_agent("LumaCinema/0.3")
+            .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -68,11 +72,18 @@ fn webdav_auth_headers(user: &str, pass: &str) -> Vec<String> {
     vec![format!("Authorization: Basic {encoded}")]
 }
 
+fn jellyfin_auth_header_value(secret: &str) -> String {
+    format!(
+        "MediaBrowser Client=\"LumaCinema\", Device=\"Linux\", DeviceId=\"lumacinema-desktop\", Version=\"{}\", Token=\"{secret}\"",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn jellyfin_auth_headers(secret: &str) -> Vec<String> {
     if secret.is_empty() {
         return Vec::new();
     }
-    vec![format!("X-Emby-Token: {secret}")]
+    vec![format!("Authorization: {}", jellyfin_auth_header_value(secret))]
 }
 
 /// Strictly returns ephemeral auth headers ONLY when `target_url` shares the exact same origin
@@ -115,7 +126,7 @@ pub async fn test_source(src: &RemoteSource) -> Result<String, String> {
         "jellyfin" | "emby" => {
             let mut req = client.get(format!("{base}/System/Info/Public"));
             if !src.secret.is_empty() {
-                req = req.header("X-Emby-Token", &src.secret);
+                req = req.header("Authorization", jellyfin_auth_header_value(&src.secret));
             }
             let resp = req.send().await.map_err(|e| e.to_string())?;
             if resp.status().is_success() {
@@ -147,7 +158,7 @@ async fn discover_jellyfin_user_id(
 ) -> Option<String> {
     let resp = client
         .get(format!("{base}/Users"))
-        .header("X-Emby-Token", token)
+        .header("Authorization", jellyfin_auth_header_value(token))
         .send()
         .await
         .ok()?;
@@ -217,17 +228,17 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
             let mut start_index: usize = 0;
 
             while start_index < max_items {
-                let endpoint = match &user_id {
-                    Some(uid) => format!(
-                        "{base}/Users/{uid}/Items?Recursive=false&IncludeItemTypes=Folder,CollectionFolder,BoxSet,Movie,Series,Season,Episode,MusicAlbum,Audio{parent_q}&StartIndex={start_index}&Limit={page_size}"
-                    ),
-                    None => format!(
-                        "{base}/Items?Recursive=false&IncludeItemTypes=Folder,CollectionFolder,BoxSet,Movie,Series,Season,Episode,MusicAlbum,Audio{parent_q}&StartIndex={start_index}&Limit={page_size}"
-                    ),
+                // Modern Jellyfin 10.9+/10.10+ /Items?userId=... API with MediaSources & artwork fields
+                let user_q = match &user_id {
+                    Some(uid) => format!("&userId={}", urlencoding::encode(uid)),
+                    None => String::new(),
                 };
+                let endpoint = format!(
+                    "{base}/Items?Recursive=false&Fields=MediaSources,PrimaryImageAspectRatio&IncludeItemTypes=Folder,CollectionFolder,BoxSet,Movie,Series,Season,Episode,MusicAlbum,Audio{user_q}{parent_q}&StartIndex={start_index}&Limit={page_size}"
+                );
                 let resp = client
                     .get(&endpoint)
-                    .header("X-Emby-Token", &src.secret)
+                    .header("Authorization", jellyfin_auth_header_value(&src.secret))
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -257,6 +268,28 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
                     } else {
                         format!("{base}/Videos/{id}/stream?static=true")
                     };
+                    let size_bytes = item
+                        .get("MediaSources")
+                        .and_then(|ms| ms.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|s| s.get("Size"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let duration_sec = item
+                        .get("RunTimeTicks")
+                        .and_then(|v| v.as_u64())
+                        .map(|t| (t as f64) / 10_000_000.0)
+                        .unwrap_or(0.0);
+                    let has_primary = item
+                        .get("ImageTags")
+                        .and_then(|t| t.get("Primary"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty());
+                    let poster_url = if has_primary && !id.is_empty() {
+                        format!("{base}/Items/{id}/Images/Primary?fillWidth=320&quality=88")
+                    } else {
+                        String::new()
+                    };
                     out.push(RemoteEntry {
                         name: name.to_string(),
                         path: id.to_string(),
@@ -264,7 +297,9 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
                         http_headers: if is_folder { Vec::new() } else { headers.clone() },
                         source_id: src.id,
                         is_dir: is_folder,
-                        size_bytes: 0,
+                        size_bytes,
+                        duration_sec,
+                        poster_url,
                     });
                 }
                 start_index += arr.len();
@@ -479,6 +514,8 @@ pub fn parse_webdav_multistatus(
             source_id: if allow_auth_headers { source_id } else { 0 },
             is_dir,
             size_bytes,
+            duration_sec: 0.0,
+            poster_url: String::new(),
         });
     }
 

@@ -97,6 +97,37 @@ pub struct IptvChannel {
     pub group_name: String,
     pub url: String,
     pub is_favorite: bool,
+    #[serde(default)]
+    pub logo_url: String,
+    #[serde(default)]
+    pub user_agent: String,
+    #[serde(default)]
+    pub referrer: String,
+}
+
+const SPEC_4K: i64 = 1 << 0;
+const SPEC_HDR: i64 = 1 << 1;
+const SPEC_DV: i64 = 1 << 2;
+const SPEC_HIRES: i64 = 1 << 3;
+
+fn compute_spec_flags(badges: &[String]) -> i64 {
+    let mut flags = 0i64;
+    for b in badges {
+        let u = b.to_ascii_uppercase();
+        if u == "4K" || u == "8K" || u == "2160P" {
+            flags |= SPEC_4K;
+        }
+        if u == "HDR" || u == "HDR10" || u == "HDR10+" || u == "HLG" {
+            flags |= SPEC_HDR;
+        }
+        if u == "DV" || u.contains("DOLBY VISION") {
+            flags |= SPEC_DV | SPEC_HDR;
+        }
+        if u == "HI-RES" || u == "ATMOS" || u == "TRUEHD" || u == "DTS-HD" {
+            flags |= SPEC_HIRES;
+        }
+    }
+    flags
 }
 
 const READ_POOL_SIZE: usize = 4;
@@ -227,12 +258,40 @@ impl LibraryDb {
         let _ = conn.execute("ALTER TABLE media_items ADD COLUMN rating REAL NOT NULL DEFAULT 0.0", []);
         let _ = conn.execute("ALTER TABLE media_items ADD COLUMN clearlogo_path TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE media_items ADD COLUMN accent_color TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE media_items ADD COLUMN spec_flags INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_media_spec_flags ON media_items(spec_flags)", []);
         let _ = conn.execute("ALTER TABLE tickets ADD COLUMN source_id INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE tickets ADD COLUMN still_path TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE remote_sources ADD COLUMN username TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE remote_sources ADD COLUMN secret TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE remote_sources ADD COLUMN online INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE remote_sources ADD COLUMN last_error TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE iptv_channels ADD COLUMN logo_url TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE iptv_channels ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE iptv_channels ADD COLUMN referrer TEXT NOT NULL DEFAULT ''", []);
+
+        // Backfill indexed spec_flags bitmask for migrated databases so 4K/HDR filters run in microseconds
+        {
+            let mut missing_flags: Vec<(i64, i64)> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare("SELECT id, badges_json FROM media_items WHERE spec_flags = 0 AND badges_json != '[]'")
+                && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (id, bj) in rows.flatten() {
+                    let badges: Vec<String> = serde_json::from_str(&bj).unwrap_or_default();
+                    let fl = compute_spec_flags(&badges);
+                    if fl != 0 {
+                        missing_flags.push((id, fl));
+                    }
+                }
+            }
+            if !missing_flags.is_empty()
+                && let Ok(mut upd) = conn.prepare("UPDATE media_items SET spec_flags = ?2 WHERE id = ?1")
+            {
+                for (id, fl) in missing_flags {
+                    let _ = upd.execute(params![id, fl]);
+                }
+            }
+        }
 
         // Backfill file_name for any migrated rows so FTS5 never leaks parent directory tags into unrelated files
         {
@@ -304,6 +363,42 @@ impl LibraryDb {
 
         if !fts_ok {
             let _ = conn.execute("INSERT INTO media_fts(media_fts) VALUES('rebuild')", []);
+        }
+
+        // Secondary trigram FTS5 index for O(log N) CJK / substring search (e.g. "超时空", "かぐや")
+        let tri_existed = conn
+            .prepare("SELECT title FROM media_fts_trigram LIMIT 0")
+            .is_ok();
+        let _ = conn.execute_batch(
+            r#"
+            CREATE VIRTUAL TABLE IF NOT EXISTS media_fts_trigram USING fts5(
+                title, file_name, badges_json, content='media_items', content_rowid='id', tokenize='trigram'
+            );
+
+            DROP TRIGGER IF EXISTS media_tri_ai;
+            DROP TRIGGER IF EXISTS media_tri_au;
+            DROP TRIGGER IF EXISTS media_tri_ad;
+
+            CREATE TRIGGER media_tri_ai AFTER INSERT ON media_items BEGIN
+                INSERT INTO media_fts_trigram(rowid, title, file_name, badges_json)
+                VALUES (new.id, new.title, new.file_name, new.badges_json);
+            END;
+
+            CREATE TRIGGER media_tri_au AFTER UPDATE OF title, file_name, badges_json ON media_items BEGIN
+                INSERT INTO media_fts_trigram(media_fts_trigram, rowid, title, file_name, badges_json)
+                VALUES('delete', old.id, old.title, old.file_name, old.badges_json);
+                INSERT INTO media_fts_trigram(rowid, title, file_name, badges_json)
+                VALUES (new.id, new.title, new.file_name, new.badges_json);
+            END;
+
+            CREATE TRIGGER media_tri_ad AFTER DELETE ON media_items BEGIN
+                INSERT INTO media_fts_trigram(media_fts_trigram, rowid, title, file_name, badges_json)
+                VALUES('delete', old.id, old.title, old.file_name, old.badges_json);
+            END;
+            "#,
+        );
+        if !tri_existed {
+            let _ = conn.execute("INSERT INTO media_fts_trigram(media_fts_trigram) VALUES('rebuild')", []);
         }
 
         // Open dedicated WAL read-only connection pool so concurrent UI/MCP reads never block
@@ -380,14 +475,15 @@ impl LibraryDb {
             )?;
             let mut stmt = tx.prepare_cached(
                 r#"
-                INSERT INTO media_items (path, title, year, season_episode, container, badges_json, size_bytes, folder_root, poster_path, backdrop_path, is_extra, file_name, overview, rating, clearlogo_path, accent_color, updated_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                INSERT INTO media_items (path, title, year, season_episode, container, badges_json, spec_flags, size_bytes, folder_root, poster_path, backdrop_path, is_extra, file_name, overview, rating, clearlogo_path, accent_color, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                 ON CONFLICT(path) DO UPDATE SET
                     title = excluded.title,
                     year = excluded.year,
                     season_episode = excluded.season_episode,
                     container = excluded.container,
                     badges_json = CASE WHEN excluded.badges_json != '[]' THEN excluded.badges_json ELSE media_items.badges_json END,
+                    spec_flags = CASE WHEN excluded.spec_flags != 0 THEN excluded.spec_flags ELSE media_items.spec_flags END,
                     size_bytes = excluded.size_bytes,
                     folder_root = CASE WHEN excluded.folder_root != '' THEN excluded.folder_root ELSE media_items.folder_root END,
                     poster_path = CASE WHEN excluded.poster_path != '' THEN excluded.poster_path ELSE media_items.poster_path END,
@@ -416,6 +512,7 @@ impl LibraryDb {
                     }
                 }
                 let badges_json = serde_json::to_string(&merged_badges).unwrap_or_else(|_| "[]".into());
+                let spec_flags = compute_spec_flags(&merged_badges);
                 let fname = Path::new(&item.path)
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -428,6 +525,7 @@ impl LibraryDb {
                     item.season_episode,
                     item.container,
                     badges_json,
+                    spec_flags,
                     item.size_bytes,
                     item.folder_root,
                     item.poster_path,
@@ -662,9 +760,10 @@ impl LibraryDb {
             if let Ok(new_json) = serde_json::to_string(&merged)
                 && new_json != existing_json
             {
+                let spec_flags = compute_spec_flags(&merged);
                 conn.execute(
-                    "UPDATE media_items SET badges_json = ?2 WHERE path = ?1",
-                    params![path, new_json],
+                    "UPDATE media_items SET badges_json = ?2, spec_flags = ?3 WHERE path = ?1",
+                    params![path, new_json, spec_flags],
                 )?;
             }
         }
@@ -735,10 +834,25 @@ impl LibraryDb {
                 .collect();
 
             if !force_like_fallback && !fts_tokens.is_empty() {
-                // Pure FTS5 INNER JOIN: guarantees SQLite uses the FTS5 inverted index (O(log N), zero full scan!)
-                sql.push_str(" INNER JOIN media_fts f ON f.rowid = m.id");
-                where_clauses.push("media_fts MATCH ?".into());
-                bind_vals.push(fts_tokens.join(" AND "));
+                let raw_tokens: Vec<&str> = q.split_whitespace().filter(|w| !w.is_empty()).collect();
+                let use_trigram = !q.is_ascii()
+                    && !raw_tokens.is_empty()
+                    && raw_tokens.iter().all(|w| w.chars().count() >= 3);
+                if use_trigram {
+                    // CJK / multi-byte >=3-char substring query -> O(log N) trigram FTS5 index!
+                    sql.push_str(" INNER JOIN media_fts_trigram ft ON ft.rowid = m.id");
+                    where_clauses.push("media_fts_trigram MATCH ?".into());
+                    let tri_expr: Vec<String> = raw_tokens
+                        .iter()
+                        .map(|w| format!("\"{}\"", w.replace('"', "")))
+                        .collect();
+                    bind_vals.push(tri_expr.join(" AND "));
+                } else {
+                    // Pure FTS5 INNER JOIN: guarantees SQLite uses the FTS5 inverted index (O(log N), zero full scan!)
+                    sql.push_str(" INNER JOIN media_fts f ON f.rowid = m.id");
+                    where_clauses.push("media_fts MATCH ?".into());
+                    bind_vals.push(fts_tokens.join(" AND "));
+                }
                 used_fts = true;
             } else {
                 // Multi-token AND LIKE fallback on title/file_name/badges/season_episode (NOT full parent path!)
@@ -765,9 +879,8 @@ impl LibraryDb {
         }
 
         match filter.unwrap_or("all") {
-            "4k" => where_clauses.push(
-                "(m.badges_json LIKE '%\"4K\"%' OR m.badges_json LIKE '%\"HDR\"%' OR m.badges_json LIKE '%\"HDR10+\"%' OR m.badges_json LIKE '%\"DV\"%')".into(),
-            ),
+            // Indexed bitmask lookup (SPEC_4K | SPEC_HDR | SPEC_DV = 7) — zero JSON string full-table scan!
+            "4k" => where_clauses.push("(m.spec_flags & 7) != 0".into()),
             "series" => where_clauses.push("(m.season_episode IS NOT NULL AND m.season_episode != '')".into()),
             "favorites" => where_clauses.push("m.is_favorite = 1".into()),
             "unwatched" => where_clauses.push("m.is_watched = 0".into()),
@@ -1368,17 +1481,25 @@ impl LibraryDb {
         Ok(rows.flatten().collect())
     }
 
-    // IPTV M3U channels (batched transaction, safe comma parsing, real group list & search)
+    // IPTV M3U channels (batched transaction, safe comma parsing, tvg-logo & #EXTVLCOPT UA/Referer support)
     pub fn import_m3u_content(&self, content: &str) -> rusqlite::Result<usize> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let mut imported = 0usize;
         let mut pending_name = String::new();
         let mut pending_group = String::from("默认分组");
+        let mut pending_logo = String::new();
+        let mut pending_ua = String::new();
+        let mut pending_ref = String::new();
 
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO iptv_channels (name, group_name, url) VALUES (?1, ?2, ?3) ON CONFLICT(url) DO UPDATE SET name = excluded.name, group_name = excluded.group_name"
+                "INSERT INTO iptv_channels (name, group_name, url, logo_url, user_agent, referrer) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(url) DO UPDATE SET \
+                 name = excluded.name, group_name = excluded.group_name, \
+                 logo_url = CASE WHEN excluded.logo_url != '' THEN excluded.logo_url ELSE iptv_channels.logo_url END, \
+                 user_agent = excluded.user_agent, referrer = excluded.referrer"
             )?;
 
             for raw_line in content.lines() {
@@ -1388,11 +1509,20 @@ impl LibraryDb {
                 }
                 if line.starts_with("#EXTINF:") {
                     pending_group = extract_attr(line, "group-title").unwrap_or_else(|| "默认分组".into());
-                    // Safe comma split: find first comma OUTSIDE double quotes so channel names with commas stay intact!
+                    pending_logo = extract_attr(line, "tvg-logo").unwrap_or_default();
+                    pending_ua.clear();
+                    pending_ref.clear();
                     if let Some(ch) = extract_extinf_title(line) {
                         pending_name = ch;
                     } else {
                         pending_name = extract_attr(line, "tvg-name").unwrap_or_else(|| "未命名频道".into());
+                    }
+                } else if let Some(opt) = line.strip_prefix("#EXTVLCOPT:") {
+                    let opt = opt.trim();
+                    if let Some(ua) = opt.strip_prefix("http-user-agent=") {
+                        pending_ua = ua.trim().to_string();
+                    } else if let Some(rf) = opt.strip_prefix("http-referrer=") {
+                        pending_ref = rf.trim().to_string();
                     }
                 } else if !line.starts_with('#')
                     && (line.starts_with("http://")
@@ -1407,10 +1537,16 @@ impl LibraryDb {
                     } else {
                         pending_name.clone()
                     };
-                    if stmt.execute(params![ch_name, pending_group, line]).is_ok() {
+                    if stmt
+                        .execute(params![ch_name, pending_group, line, pending_logo, pending_ua, pending_ref])
+                        .is_ok()
+                    {
                         imported += 1;
                     }
                     pending_name.clear();
+                    pending_logo.clear();
+                    pending_ua.clear();
+                    pending_ref.clear();
                 }
             }
         }
@@ -1432,7 +1568,7 @@ impl LibraryDb {
             }
         }
 
-        let mut sql = String::from("SELECT id, name, group_name, url, is_favorite FROM iptv_channels WHERE 1=1");
+        let mut sql = String::from("SELECT id, name, group_name, url, is_favorite, logo_url, user_agent, referrer FROM iptv_channels WHERE 1=1");
         let mut binds: Vec<String> = Vec::new();
         if let Some(g) = group.map(str::trim).filter(|s| !s.is_empty() && *s != "全部") {
             sql.push_str(" AND group_name = ?");
@@ -1445,7 +1581,11 @@ impl LibraryDb {
             binds.push(like);
         }
 
-        let count_sql = sql.replacen("SELECT id, name, group_name, url, is_favorite", "SELECT COUNT(*)", 1);
+        let count_sql = sql.replacen(
+            "SELECT id, name, group_name, url, is_favorite, logo_url, user_agent, referrer",
+            "SELECT COUNT(*)",
+            1,
+        );
         let params_refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
         let total: i64 = conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0)).unwrap_or(0);
 
@@ -1458,6 +1598,9 @@ impl LibraryDb {
                 group_name: row.get(2)?,
                 url: row.get(3)?,
                 is_favorite: row.get::<_, i64>(4)? != 0,
+                logo_url: row.get::<_, String>(5).unwrap_or_default(),
+                user_agent: row.get::<_, String>(6).unwrap_or_default(),
+                referrer: row.get::<_, String>(7).unwrap_or_default(),
             })
         })?;
         Ok((rows.flatten().collect(), groups, total))

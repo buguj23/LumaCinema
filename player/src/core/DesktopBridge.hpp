@@ -3,6 +3,8 @@
 #include "core/UrlSanitizer.hpp"
 
 #include <QClipboard>
+#include <QDBusConnection>
+#include <QDBusMessage>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -75,6 +77,22 @@ public:
     Q_INVOKABLE void revealInFileManager(const QString &path) const {
         if (path.trimmed().isEmpty() || path.contains(QStringLiteral("://"))) return;
         QFileInfo fi(path);
+        if (fi.isFile()) {
+            // Modern freedesktop.org FileManager1.ShowItems highlights the exact file in Dolphin/Nautilus/Thunar!
+            auto bus = QDBusConnection::sessionBus();
+            if (bus.isConnected()) {
+                QDBusMessage call = QDBusMessage::createMethodCall(
+                    QStringLiteral("org.freedesktop.FileManager1"),
+                    QStringLiteral("/org/freedesktop/FileManager1"),
+                    QStringLiteral("org.freedesktop.FileManager1"),
+                    QStringLiteral("ShowItems"));
+                call << QStringList{QUrl::fromLocalFile(fi.absoluteFilePath()).toString()}
+                     << QString();
+                if (bus.send(call)) {
+                    return;
+                }
+            }
+        }
         const QString dirPath = fi.isDir() ? fi.absoluteFilePath() : fi.absolutePath();
         if (!dirPath.isEmpty()) {
             QDesktopServices::openUrl(QUrl::fromLocalFile(dirPath));

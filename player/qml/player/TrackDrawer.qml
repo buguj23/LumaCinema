@@ -6,7 +6,7 @@ import "../components"
 GlassIsland {
     id: drawer
     width: 368
-    height: Math.min(548, Math.min(parent ? Math.max(240, parent.height - 124) : 548, trackCol.implicitHeight + 36))
+    height: Math.min(548, Math.min(parent ? Math.max(240, parent.height - 178) : 548, trackCol.implicitHeight + 36))
     radius: 16
     liveBlur: player.islandGlassEnabled
 
@@ -228,6 +228,37 @@ GlassIsland {
                 Column {
                     width: parent.width; spacing: 8
                     opacity: player.subAssPreserve ? 0.72 : 1.0
+
+                    Item {
+                        width: parent.width; height: 28
+                        Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "字幕字体"; color: "#cfd5e0"; font.pixelSize: 12 }
+                        Row {
+                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
+                            Repeater {
+                                model: [
+                                    { id: "Noto Sans CJK SC",  label: "思源黑" },
+                                    { id: "Noto Serif CJK SC", label: "思源宋" },
+                                    { id: "sans-serif",        label: "系统" }
+                                ]
+                                Rectangle {
+                                    required property var modelData
+                                    readonly property bool sel: player.subFont === modelData.id
+                                    height: 24; width: sfLbl.implicitWidth + 14; radius: 6
+                                    color: sel ? "#f5f4f0" : (sfMa.containsMouse ? "#24ffffff" : "#14ffffff")
+                                    Text {
+                                        id: sfLbl; anchors.centerIn: parent
+                                        text: modelData.label
+                                        color: sel ? "#090a0c" : "#cfd5e0"
+                                        font.pixelSize: 11; font.weight: sel ? Font.DemiBold : Font.Normal
+                                    }
+                                    MouseArea {
+                                        id: sfMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: { player.setSubFont(modelData.id); hub.setSetting("subFont", modelData.id) }
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     Item {
                         width: parent.width; height: 26

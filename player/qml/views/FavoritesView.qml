@@ -32,7 +32,7 @@ Item {
             color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
             Text {
                 anchors.centerIn: parent
-                text: "暂无收藏影片 · 点击任意海报右上角爱心即可收藏"
+                text: "暂无收藏影片 · 点击任意海报左上角爱心即可收藏"
                 color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 13
             }
         }

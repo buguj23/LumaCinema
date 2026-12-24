@@ -1,7 +1,7 @@
 import QtQuick
 import "../components"
 
-// MyPlayerGO Shift+I Live Playback Stats & 60s Bitrate Sparkline HUD
+// Shift+I Live Playback Stats & 60s Bitrate Sparkline HUD
 Rectangle {
     id: hud
     width: 336

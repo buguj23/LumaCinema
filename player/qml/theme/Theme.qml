@@ -1,40 +1,41 @@
 pragma Singleton
 import QtQuick
 
-// 1:1 MyPlayerGO Graphite Design System (Dual Light & Dark Theme)
+// LumaCinema v0.4 — Cinema Atelier Design System
+// Warm darkroom charcoal (#090A0C) & curated museum ivory paper (#F4F2ED).
 // Uses C++ QFontDatabase-probed font families (appFonts.sans / appFonts.mono)
-// so Linux systems NEVER fall back to NSimSun (新宋体)!
+// so Linux systems NEVER fall back to NSimSun.
 QtObject {
     id: theme
 
-    property string themePreference: "light" // "light" | "dark" | "system"
-    property bool darkMode: false
+    property string themePreference: "dark" // "light" | "dark" | "system"
+    property bool darkMode: true
     property string accentName: "graphite"
     property string customAccentHex: "#3b82f6"
     property bool blurDisabled: false
     property bool reducedMotion: false
     property string homeStyle: "library" // "welcome" | "library" | "hub"
-    property int hudHideDelayMs: 3000    // 0 = never hide, >0 = ms, -1 = edge-only
+    property int hudHideDelayMs: 3000    // 0 = never hide, >0 = ms
 
     function applyThemePreference(pref, sysDark) {
-        themePreference = pref || "light"
+        themePreference = pref || "dark"
         if (themePreference === "system") darkMode = !!sysDark
         else darkMode = (themePreference === "dark")
     }
 
     readonly property var accentSwatches: [
-        { id: "graphite", label: "石墨",   hex: "#1d1f24", darkHex: "#e4e6eb" },
-        { id: "slate",    label: "灰蓝",   hex: "#64748b", darkHex: "#94a3b8" },
-        { id: "sky",      label: "天蓝",   hex: "#0284c7", darkHex: "#38bdf8" },
-        { id: "blue",     label: "宝石蓝", hex: "#2563eb", darkHex: "#3b82f6" },
-        { id: "indigo",   label: "靛蓝",   hex: "#4f46e5", darkHex: "#6366f1" },
-        { id: "violet",   label: "紫罗兰", hex: "#7c3aed", darkHex: "#8b5cf6" },
-        { id: "pink",     label: "玫红",   hex: "#db2777", darkHex: "#ec4899" },
-        { id: "red",      label: "绯红",   hex: "#dc2626", darkHex: "#ef4444" },
-        { id: "orange",   label: "琥珀橙", hex: "#ea580c", darkHex: "#f97316" },
-        { id: "amber",    label: "暖金",   hex: "#d97706", darkHex: "#f59e0b" },
-        { id: "green",    label: "翡翠绿", hex: "#16a34a", darkHex: "#22c55e" },
-        { id: "teal",     label: "青碧",   hex: "#0d9488", darkHex: "#14b8a6" }
+        { id: "graphite", label: "暗房炭", hex: "#18191c", darkHex: "#f0eee9" },
+        { id: "slate",    label: "石板灰", hex: "#475569", darkHex: "#94a3b8" },
+        { id: "sky",      label: "晴空蓝", hex: "#0369a1", darkHex: "#38bdf8" },
+        { id: "blue",     label: "光学蓝", hex: "#1d4ed8", darkHex: "#60a5fa" },
+        { id: "indigo",   label: "靛青",   hex: "#4338ca", darkHex: "#818cf8" },
+        { id: "violet",   label: "暮紫",   hex: "#6d28d9", darkHex: "#a78bfa" },
+        { id: "pink",     label: "绛红",   hex: "#be185d", darkHex: "#f472b6" },
+        { id: "red",      label: "暗房红", hex: "#c82822", darkHex: "#ef4444" },
+        { id: "orange",   label: "焦糖橙", hex: "#c2410c", darkHex: "#fb923c" },
+        { id: "amber",    label: "胶片金", hex: "#b45309", darkHex: "#f5b942" },
+        { id: "green",    label: "松柏绿", hex: "#15803d", darkHex: "#4ade80" },
+        { id: "teal",     label: "青瓷",   hex: "#0f766e", darkHex: "#2dd4bf" }
     ]
 
     readonly property color accent: {
@@ -44,7 +45,7 @@ QtObject {
                 return darkMode ? accentSwatches[i].darkHex : accentSwatches[i].hex
             }
         }
-        return darkMode ? "#e4e6eb" : "#1d1f24"
+        return darkMode ? "#f0eee9" : "#18191c"
     }
 
     readonly property string activeAccentHex: {
@@ -54,77 +55,76 @@ QtObject {
                 return darkMode ? accentSwatches[i].darkHex : accentSwatches[i].hex
             }
         }
-        return darkMode ? "#e4e6eb" : "#1d1f24"
+        return darkMode ? "#f0eee9" : "#18191c"
     }
 
     // Automatic WCAG relative-luminance contrast foreground
     readonly property color accentFg: {
         var c = Qt.color(activeAccentHex)
         var lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
-        return lum > 0.56 ? "#0e1014" : "#ffffff"
+        return lum > 0.54 ? "#090a0c" : "#ffffff"
     }
 
-    readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, darkMode ? 0.20 : 0.12)
+    readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, darkMode ? 0.18 : 0.10)
 
     readonly property string accentLabel: {
         if (accentName === "custom") return "自定义"
         for (var i = 0; i < accentSwatches.length; ++i) {
             if (accentSwatches[i].id === accentName) return accentSwatches[i].label
         }
-        return "石墨"
+        return "暗房炭"
     }
 
-    // Shared Tooltip Warm-Group state (Emil Kowalski / Apple Toolbar feel:
-    // first hover waits 360ms, moving to adjacent button opens tooltip at 0ms!)
+    // Shared Tooltip Warm-Group state (first hover waits 360ms, adjacent opens at 0ms)
     property double tooltipWarmUntilMs: 0
     function isTooltipWarm() { return Date.now() < tooltipWarmUntilMs }
     function markTooltipWarm() { tooltipWarmUntilMs = Date.now() + 650 }
 
-    // Shell Surfaces (Obsidian Cinema Graphite in Dark, Cool Gallery Paper in Light)
-    readonly property color bgWindow:        darkMode ? "#0d0e11" : "#ecedf0"
-    readonly property color bgSidebar:       darkMode ? "#0d0e11" : "#ecedf0"
-    readonly property color bgCanvas:        darkMode ? "#13151a" : "#f7f8fa"
-    readonly property color bgRaised:        darkMode ? "#1b1e25" : "#ffffff"
-    readonly property color bgSunken:        darkMode ? "#101216" : "#e8eaee"
-    readonly property color bgControl:       darkMode ? "#1affffff" : "#0e000000"
-    readonly property color bgControlHover:  darkMode ? "#28ffffff" : "#18000000"
+    // Shell Surfaces — Warm Darkroom Charcoal (#090A0C) / Curated Ivory Gallery Paper (#F4F2ED)
+    readonly property color bgWindow:        darkMode ? "#090a0c" : "#f4f2ed"
+    readonly property color bgSidebar:       darkMode ? "#0c0d10" : "#eceae3"
+    readonly property color bgCanvas:        darkMode ? "#090a0c" : "#f4f2ed"
+    readonly property color bgRaised:        darkMode ? "#121418" : "#ffffff"
+    readonly property color bgSunken:        darkMode ? "#0e1013" : "#eae7df"
+    readonly property color bgControl:       darkMode ? "#18ffffff" : "#0c141412"
+    readonly property color bgControlHover:  darkMode ? "#24ffffff" : "#16141412"
     readonly property color bgControlActive: darkMode ? "#ffffff"   : "#ffffff"
-    readonly property color fieldBg:         darkMode ? "#101216" : "#f1f3f6"
+    readonly property color fieldBg:         darkMode ? "#0d0f12" : "#efede7"
 
-    // Borders
-    readonly property color borderSubtle:    darkMode ? "#1affffff" : "#14000000"
-    readonly property color borderStrong:    darkMode ? "#30ffffff" : "#24000000"
+    // Quiet hairline borders (6–10% ramp opacity)
+    readonly property color borderSubtle:    darkMode ? "#16ffffff" : "#14181612"
+    readonly property color borderStrong:    darkMode ? "#2cffffff" : "#24181612"
     readonly property color borderFocus:     accent
 
-    // Ink / Typography
-    readonly property color ink1: darkMode ? "#f3f5f8" : "#14161b"
-    readonly property color ink2: darkMode ? "#a4acb9" : "#4e5563"
-    readonly property color ink3: darkMode ? "#717988" : "#78808f"
-    readonly property color ink4: darkMode ? "#4c5360" : "#9ca3b0"
+    // Three disciplined ink roles (warm-tinted ramp)
+    readonly property color ink1: darkMode ? "#f3f2ef" : "#161513"
+    readonly property color ink2: darkMode ? "#a8a9ad" : "#524f49"
+    readonly property color ink3: darkMode ? "#75777d" : "#7c786f"
+    readonly property color ink4: darkMode ? "#4e5057" : "#a39f95"
 
     // Player Theater Palette (100% Immune to Light Mode)
-    readonly property color theaterBg:          "#07080a"
-    readonly property color theaterPill:        "#e0181b22"
-    readonly property color theaterPillBorder:  "#2effffff"
-    readonly property color theaterInk1:        "#f5f7fa"
-    readonly property color theaterInk2:        "#b4bac6"
-    readonly property color theaterGlassTint:   "#a8101319"
-    readonly property color theaterGlassSolid:  "#f413161d"
-    readonly property color theaterGlassBorder: "#30ffffff"
+    readonly property color theaterBg:          "#050608"
+    readonly property color theaterPill:        "#e80d0f14"
+    readonly property color theaterPillBorder:  "#26ffffff"
+    readonly property color theaterInk1:        "#f5f6f8"
+    readonly property color theaterInk2:        "#a9afb9"
+    readonly property color theaterGlassTint:   "#eb0d0f14"
+    readonly property color theaterGlassSolid:  "#f20d0f14"
+    readonly property color theaterGlassBorder: "#28ffffff"
 
-    // Spec Badge & Status Colors
+    // Semantic / Technical Spec Accents
     readonly property color badge4k:    "#3b82f6"
-    readonly property color badgeHdr:   "#f59e0b"
-    readonly property color badgeDv:    "#a855f7"
+    readonly property color badgeHdr:   "#d99a26"
+    readonly property color badgeDv:    "#9333ea"
     readonly property color badgeAtmos: "#10b981"
     readonly property color badgeOk:    "#22c55e"
-    readonly property color badgeWarn:  "#ef4444"
+    readonly property color badgeWarn:  "#dc2626"
 
-    // Radii & Motion
-    readonly property int radiusCanvas:  14
-    readonly property int radiusCard:    12
-    readonly property int radiusNav:     10
-    readonly property int radiusControl: 9
+    // Crisp editorial radii (4px spacing grid)
+    readonly property int radiusCanvas:  0
+    readonly property int radiusCard:    8
+    readonly property int radiusNav:     8
+    readonly property int radiusControl: 8
     readonly property int radiusPill:    999
 
     readonly property int durPress:  reducedMotion ? 0 : 95
@@ -132,7 +132,7 @@ QtObject {
     readonly property int durBase:   reducedMotion ? 0 : 190
     readonly property int durSlow:   reducedMotion ? 0 : 280
 
-    // Dynamically resolved modern sans-serif & monospace fonts (ZERO NSimSun fallback!)
+    // Dynamically resolved sans-serif & monospace fonts
     readonly property string fontSans: (typeof appFonts !== "undefined" && appFonts && appFonts.sans) ? appFonts.sans : "Noto Sans CJK SC"
     readonly property string fontMono: (typeof appFonts !== "undefined" && appFonts && appFonts.mono) ? appFonts.mono : "DejaVu Sans Mono"
 
@@ -156,6 +156,16 @@ QtObject {
     function formatRemaining(pos, dur) {
         if (!dur || dur <= 0) return "-00:00"
         return "-" + formatTime(Math.max(0, dur - pos))
+    }
+
+    function formatRemainingMinutes(pos, dur) {
+        var rem = Math.max(0, (dur || 0) - (pos || 0))
+        if (rem < 60) return "剩不到 1 分钟"
+        var mins = Math.round(rem / 60)
+        if (mins < 60) return "剩 " + mins + " 分钟"
+        var h = Math.floor(mins / 60)
+        var m = mins % 60
+        return m > 0 ? ("剩 " + h + " 小时 " + m + " 分") : ("剩 " + h + " 小时")
     }
 
     function formatSpeed(spd) {

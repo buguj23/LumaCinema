@@ -3,6 +3,9 @@
 #include "core/MediaLibraryModel.hpp"
 #include "core/SafeDispatch.hpp"
 
+#include <QByteArray>
+#include <QHash>
+#include <QLocalSocket>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -60,7 +63,7 @@ public:
     explicit HubClient(QObject *parent = nullptr);
     ~HubClient() override;
 
-    void setSocketPath(const QString &path) { m_socketPath = path; }
+    void setSocketPath(const QString &path);
     void callRpcRawForTest(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
 
     bool connected() const { return m_connected; }
@@ -167,6 +170,20 @@ signals:
     void framePreviewReady(const QString &imagePath, double timestampSec);
 
 private:
+    struct PendingRpc {
+        int id = 0;
+        QByteArray payload;
+        Callback cb;
+        QTimer *timer = nullptr;
+        bool sent = false;
+    };
+
+    void ensureSocket();
+    void flushPendingWrites();
+    void onSocketConnected();
+    void onSocketReadyRead();
+    void onSocketDisconnectedOrError();
+    void failAllPending();
     void callRpcAsync(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
     void setConnectedState(bool connected);
     void startThumbPolling(int initialPending);
@@ -174,6 +191,10 @@ private:
     void patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll = false, bool completed = false);
 
     QString m_socketPath;
+    QLocalSocket *m_sock = nullptr;
+    QByteArray m_readBuf;
+    QHash<int, PendingRpc> m_pending;
+    QList<int> m_writeQueue;
     QString m_defaultVideosDir;
     bool m_connected = false;
     bool m_scanning = false;

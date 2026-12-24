@@ -2,12 +2,15 @@ import QtQuick
 import QtQuick.Dialogs
 import "../components"
 
+// LumaCinema v0.4 — Full-Bleed Cinema Stage + Contact Sheet + Ticket Strip + Archival Poster Wall
 Item {
     id: libView
 
     property string folderFilter: ""
     property string searchQuery: ""
     property string activeFilter: "all" // all | 4k | series | extras | favorites | unwatched
+    property real initialScrollY: 0
+    property int initialHeroIndex: 0
     property bool groupSeries: true
     property string viewMode: {
         var m = hub.settings ? String(hub.settings.libraryViewMode || "poster") : "poster"
@@ -16,9 +19,34 @@ Item {
     property int heroIndex: 0
     property var selectedDetail: null
     readonly property bool detailOpen: selectedDetail !== null
+    readonly property bool showcaseOpen: homeTicketShowcase.open
     function closeDetail() { selectedDetail = null }
+    function closeShowcase() { homeTicketShowcase.dismiss() }
     property bool scanBarOpen: false
     property bool sortMenuOpen: false
+    property bool folderMenuOpen: false
+    property bool restoredScroll: false
+
+    onHeroIndexChanged: heroIndexUpdated(heroIndex)
+
+    Component.onCompleted: {
+        if (initialHeroIndex > 0) heroIndex = initialHeroIndex
+        restoreScrollTimer.start()
+    }
+
+    Timer {
+        id: restoreScrollTimer
+        interval: 30
+        repeat: false
+        onTriggered: {
+            if (!libView.restoredScroll && libView.initialScrollY > 4 && posterGrid.contentHeight > posterGrid.height) {
+                posterGrid.contentY = Math.min(posterGrid.originY + libView.initialScrollY,
+                                               posterGrid.originY + Math.max(0, posterGrid.contentHeight - posterGrid.height))
+            }
+            libView.restoredScroll = true
+            libView.scrollPositionUpdated(Math.max(0, posterGrid.contentY - posterGrid.originY))
+        }
+    }
 
     Connections {
         target: hub
@@ -92,6 +120,12 @@ Item {
         return "最近添加"
     }
 
+    readonly property string activeFolderName: {
+        if (!folderFilter || folderFilter.length === 0) return ""
+        var parts = folderFilter.replace(/\/+$/, "").split("/")
+        return parts.length > 0 ? parts[parts.length - 1] : folderFilter
+    }
+
     signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
     signal playQueue(var items, int startIdx)
     signal scanRequested(string folderPath)
@@ -100,10 +134,15 @@ Item {
     signal openHistoryRequested()
     signal openFavoritesRequested()
     signal openServersRequested()
+    signal openTicketsRequested()
+    signal folderFilterSelected(string folderPath)
     signal clearFolderFilterRequested()
+    signal removeFolderBookmarkRequested(string folderPath, string folderName)
     signal filterChanged(string filterId)
     signal confirmDeleteMedia(string path, string title)
     signal posterContextMenuRequested(real gx, real gy, var item)
+    signal scrollPositionUpdated(real yVal)
+    signal heroIndexUpdated(int idx)
 
     function reloadFiltered() {
         hub.refreshLibrary(searchQuery, activeFilter, folderFilter)
@@ -120,7 +159,7 @@ Item {
         return hub.libraryModel.allDisplayItems()
     }
 
-    // Only genuinely in-progress items appear in "继续观看" (excludes finished / 00:00 remaining!)
+    // Strictly genuinely in-progress items for Continue Watching (excludes finished items)
     readonly property var continueWatchingItems: {
         var src = hub.historyItems || []
         var out = []
@@ -137,6 +176,8 @@ Item {
         return out
     }
 
+    readonly property var recentTickets: (hub.tickets || []).slice(0, 6)
+
     readonly property var heroPool: {
         var src = displayItems || []
         var curated = []
@@ -149,7 +190,7 @@ Item {
         if (curated.length === 0) curated = src.slice()
         if (curated.length > 0) {
             curated.sort(function(a, b) { return heroScore(b) - heroScore(a) })
-            return curated.slice(0, 6)
+            return curated.slice(0, 5)
         }
         return [{
             title: "LumaCinema",
@@ -159,14 +200,15 @@ Item {
             posterPath: "",
             backdropPath: "",
             clearlogoPath: "",
-            accentColor: "#2563eb",
-            overview: "拖放本地视频到窗口，或点击「扫描目录」自动索引海报、剧集与 .nfo 资料。",
+            accentColor: "#2c3442",
+            overview: "拖放本地视频到窗口，或点击「扫描目录」自动建立个人影院片库与观影票根档案。",
             rating: 0,
             container: "mkv"
         }]
     }
 
-    readonly property var heroItem: heroPool[Math.min(heroIndex, heroPool.length - 1)] || heroPool[0]
+    readonly property int safeHeroIdx: Math.max(0, Math.min(heroIndex, Math.max(0, heroPool.length - 1)))
+    readonly property var heroItem: heroPool[safeHeroIdx] || heroPool[0]
     readonly property string heroArtUrl: {
         if (heroItem.backdropPath && heroItem.backdropPath.length > 0) return "file://" + heroItem.backdropPath
         if (heroItem.posterPath && heroItem.posterPath.length > 0) return "file://" + heroItem.posterPath
@@ -175,241 +217,143 @@ Item {
     readonly property string heroLogoUrl: (heroItem.clearlogoPath && heroItem.clearlogoPath.length > 0)
                                           ? ("file://" + heroItem.clearlogoPath) : ""
     readonly property color heroAccent: (heroItem.accentColor && /^#[0-9a-fA-F]{6}$/.test(heroItem.accentColor))
-                                        ? heroItem.accentColor : "#2563eb"
+                                        ? heroItem.accentColor : "#2b3340"
 
+    // Full-bleed responsive poster wall geometry (pixel-symmetric side padding!)
     readonly property bool landscapeMode: viewMode === "gallery"
     readonly property bool listMode: viewMode === "list"
+    readonly property real pagePad: 28
     readonly property real gridGap: 16
-    readonly property real availGridW: Math.max(360, posterGrid.width - 10)
-    readonly property int gridCols: listMode ? 1 : Math.max(2, Math.floor((availGridW + gridGap) / (landscapeMode ? 276 : 182)))
+    readonly property real availGridW: Math.max(360, posterGrid.width - pagePad * 2)
+    readonly property int gridCols: listMode ? 1 : Math.max(2, Math.floor((availGridW + gridGap) / (landscapeMode ? 280 : 184)))
     readonly property real cardWidth: listMode ? availGridW : Math.floor((availGridW - (gridCols - 1) * gridGap) / gridCols)
-    readonly property real cardHeight: listMode ? 68 : ((landscapeMode ? Math.round(cardWidth * 9 / 16) : Math.round(cardWidth * 1.40)) + 48)
+    readonly property real cardHeight: listMode ? 68 : ((landscapeMode ? Math.round(cardWidth * 9 / 16) : Math.round(cardWidth * 1.44)) + 44)
+    readonly property real symmetricSidePad: listMode ? pagePad
+                                                      : Math.max(pagePad, Math.floor((posterGrid.width - (gridCols * cardWidth + (gridCols - 1) * gridGap)) / 2))
 
-    // Dismiss sort dropdown when clicking elsewhere
+    // Dismiss sort or folder popover when clicking elsewhere
     MouseArea {
-        visible: libView.sortMenuOpen
+        visible: libView.sortMenuOpen || libView.folderMenuOpen
         z: 35
         anchors.fill: parent
-        onClicked: libView.sortMenuOpen = false
+        onClicked: {
+            libView.sortMenuOpen = false
+            libView.folderMenuOpen = false
+        }
     }
 
     GridView {
         id: posterGrid
         anchors.fill: parent
-        anchors.leftMargin: 22
-        anchors.rightMargin: 12
-        topMargin: 62
-        bottomMargin: 32
+        topMargin: 0
+        bottomMargin: 44
         clip: true
-        cellWidth: libView.listMode ? libView.availGridW : (libView.cardWidth + libView.gridGap)
-        cellHeight: libView.cardHeight + (libView.listMode ? 8 : 16)
-        cacheBuffer: 600
+        cellWidth: libView.listMode ? posterGrid.width : (libView.cardWidth + libView.gridGap)
+        cellHeight: libView.cardHeight + (libView.listMode ? 8 : 20)
+        cacheBuffer: 640
         boundsBehavior: Flickable.StopAtBounds
         model: hub.libraryModel
+
+        onContentYChanged: {
+            if (libView.restoredScroll) {
+                libView.scrollPositionUpdated(Math.max(0, contentY - originY))
+            }
+        }
         onOriginYChanged: {
-            if (!moving && !dragging) contentY = originY - topMargin
+            if (!moving && !dragging && !libView.restoredScroll) {
+                contentY = originY
+            }
         }
 
         header: Column {
             id: headerCol
-            width: posterGrid.width - 10
-            spacing: 20
-            bottomPadding: 14
+            width: posterGrid.width
+            spacing: 0
 
-            // 0. Welcome Style Banner (when Theme.homeStyle === "welcome")
-            Rectangle {
-                visible: Theme.homeStyle === "welcome"
-                width: parent.width; height: 104; radius: 16
-                color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
-
-                Column {
-                    anchors.left: parent.left; anchors.leftMargin: 24; anchors.verticalCenter: parent.verticalCenter
-                    spacing: 4
-                    Text { text: "我的影院"; color: Theme.ink1; font.pixelSize: 20; font.weight: Font.Bold }
-                    Text { text: "已索引 " + hub.libraryItems.length + " 部媒体 · " + hub.sources.length + " 个媒体服务器 · " + hub.tickets.length + " 张观影票根"; color: Theme.ink3; font.pixelSize: 12 }
-                }
-                Row {
-                    anchors.right: parent.right; anchors.rightMargin: 20; anchors.verticalCenter: parent.verticalCenter
-                    spacing: 8
-                    IconButton { iconName: "folder"; label: "打开影片"; compact: true; accentFilled: true; onClicked: libView.openFileRequested() }
-                    IconButton { iconName: "link"; label: "网络流"; compact: true; outlined: true; onClicked: libView.openUrlRequested() }
-                    IconButton { iconName: "server"; label: "服务器"; compact: true; outlined: true; onClicked: libView.openServersRequested() }
-                }
-            }
-
-            // 0B. Media Hub Strip (when Theme.homeStyle === "hub")
-            Rectangle {
-                visible: Theme.homeStyle === "hub"
-                width: parent.width; height: 84; radius: 14
-                color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
-                Row {
-                    anchors.left: parent.left; anchors.leftMargin: 20; anchors.verticalCenter: parent.verticalCenter; spacing: 14
-                    VectorIcon { name: "server"; size: 20; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
-                    Column {
-                        spacing: 2
-                        Text { text: "媒体中心 · " + hub.sources.length + " 个服务器与 " + hub.folderBookmarks.length + " 个目录"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
-                        Text { text: "支持 WebDAV / OpenList / Jellyfin / Emby 与本地多目录断点续播"; color: Theme.ink3; font.pixelSize: 12 }
-                    }
-                }
-                IconButton {
-                    anchors.right: parent.right; anchors.rightMargin: 18; anchors.verticalCenter: parent.verticalCenter
-                    iconName: "server"; label: "管理服务器"; compact: true; accentFilled: true
-                    onClicked: libView.openServersRequested()
-                }
-            }
-
-            // 1. Editorial Cinema Hero Showcase (Clean 272px proportion — no filter clutter inside artwork!)
-            Rectangle {
-                id: heroBanner
+            // =================================================================
+            // 1. FULL-BLEED CINEMA STAGE HERO (Zero rounded box, edge-to-edge!)
+            // =================================================================
+            Item {
+                id: cinemaStage
                 visible: Theme.homeStyle !== "welcome"
                 width: parent.width
-                height: 272
-                radius: 16
+                height: Math.max(368, Math.min(448, Math.round(libView.height * 0.56)))
                 clip: true
-                color: "#0c0f15"
 
-                HoverHandler { id: heroHover }
-
+                // Deep darkroom canvas base with ultra-restrained Oklch ambient undertone
                 Rectangle {
                     anchors.fill: parent
-                    radius: 16
                     gradient: Gradient {
                         orientation: Gradient.Horizontal
-                        GradientStop { position: 0.0; color: Qt.darker(libView.heroAccent, 3.3) }
-                        GradientStop { position: 0.55; color: Qt.darker(libView.heroAccent, 1.9) }
-                        GradientStop { position: 1.0; color: "#11141c" }
+                        GradientStop { position: 0.0; color: Qt.darker(libView.heroAccent, 3.8) }
+                        GradientStop { position: 0.55; color: Qt.darker(libView.heroAccent, 2.5) }
+                        GradientStop { position: 1.0; color: "#0a0b0e" }
                     }
                 }
 
-                Item {
-                    anchors.fill: parent
-                    anchors.margins: 1
-                    clip: true
+                // Full-bleed film still with gentle Ken Burns breath
+                Image {
+                    id: heroBgImg
+                    anchors.centerIn: parent
+                    width: parent.width * (Theme.reducedMotion ? 1.0 : 1.04)
+                    height: parent.height * (Theme.reducedMotion ? 1.0 : 1.04)
+                    source: libView.heroArtUrl
+                    sourceSize.width: 1280
+                    fillMode: Image.PreserveAspectCrop
+                    asynchronous: true
+                    cache: true
+                    smooth: true
+                    opacity: status === Image.Ready ? 1.0 : 0.0
+                    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutQuint } }
 
-                    Image {
-                        id: heroBgImg
-                        anchors.centerIn: parent
-                        width: parent.width * (Theme.reducedMotion ? 1.0 : 1.045)
-                        height: parent.height * (Theme.reducedMotion ? 1.0 : 1.045)
-                        source: libView.heroArtUrl
-                        sourceSize.width: 1400
-                        fillMode: Image.PreserveAspectCrop
-                        asynchronous: true
-                        cache: true
-                        smooth: true
-                        SequentialAnimation on scale {
-                            running: heroBanner.visible && heroBgImg.status === Image.Ready && !Theme.reducedMotion
-                            loops: Animation.Infinite
-                            NumberAnimation { from: 1.0; to: 1.04; duration: 15000; easing.type: Easing.InOutSine }
-                            NumberAnimation { from: 1.04; to: 1.0; duration: 15000; easing.type: Easing.InOutSine }
-                        }
+                    SequentialAnimation on scale {
+                        running: cinemaStage.visible && heroBgImg.status === Image.Ready && !Theme.reducedMotion
+                        loops: Animation.Infinite
+                        NumberAnimation { from: 1.0; to: 1.032; duration: 16000; easing.type: Easing.InOutSine }
+                        NumberAnimation { from: 1.032; to: 1.0; duration: 16000; easing.type: Easing.InOutSine }
                     }
                 }
 
-                // 4 antialiased corner masks trimming Ken Burns to crisp radius:16 curves
-                Repeater {
-                    model: [
-                        { left: true,  top: true  },
-                        { left: false, top: true  },
-                        { left: true,  top: false },
-                        { left: false, top: false }
-                    ]
-                    Canvas {
-                        required property var modelData
-                        readonly property color bgColor: Theme.bgCanvas
-                        z: 8
-                        width: 20; height: 20
-                        x: modelData.left ? 0 : (heroBanner.width - width)
-                        y: modelData.top ? 0 : (heroBanner.height - height)
-                        antialiasing: true
-                        onBgColorChanged: requestPaint()
-                        Component.onCompleted: requestPaint()
-                        onPaint: {
-                            var ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-                            ctx.fillStyle = bgColor.toString()
-                            ctx.beginPath()
-                            var r = 15.5
-                            if (modelData.left && modelData.top) {
-                                ctx.moveTo(-1, -1); ctx.lineTo(r, -1); ctx.lineTo(r, 0.5)
-                                ctx.arc(r, r, r - 0.5, -Math.PI / 2, Math.PI, true)
-                                ctx.lineTo(-1, r); ctx.closePath()
-                            } else if (!modelData.left && modelData.top) {
-                                ctx.moveTo(width + 1, -1); ctx.lineTo(width + 1, r); ctx.lineTo(width - 0.5, r)
-                                ctx.arc(width - r, r, r - 0.5, 0, -Math.PI / 2, true)
-                                ctx.lineTo(width - r, -1); ctx.closePath()
-                            } else if (modelData.left && !modelData.top) {
-                                ctx.moveTo(-1, height + 1); ctx.lineTo(-1, height - r); ctx.lineTo(0.5, height - r)
-                                ctx.arc(r, height - r, r - 0.5, Math.PI, Math.PI / 2, true)
-                                ctx.lineTo(r, height + 1); ctx.closePath()
-                            } else {
-                                ctx.moveTo(width + 1, height + 1); ctx.lineTo(width - r, height + 1); ctx.lineTo(width - r, height - 0.5)
-                                ctx.arc(width - r, height - r, r - 0.5, Math.PI / 2, 0, true)
-                                ctx.lineTo(width + 1, height - r); ctx.closePath()
-                            }
-                            ctx.fill()
-                        }
-                    }
-                }
-
-                Rectangle {
-                    z: 9
-                    anchors.fill: parent
-                    radius: 16
-                    color: "transparent"
-                    border.width: 1
-                    border.color: Qt.rgba(libView.heroAccent.r, libView.heroAccent.g, libView.heroAccent.b, 0.30)
-                }
-
-                // Editorial ambient scrim
+                // Optical left-to-right readability veil (keeps right half of photograph vivid!)
                 Rectangle {
                     anchors.fill: parent
-                    radius: 16
                     gradient: Gradient {
                         orientation: Gradient.Horizontal
-                        GradientStop { position: 0.0; color: Qt.rgba(libView.heroAccent.r * 0.16, libView.heroAccent.g * 0.16, libView.heroAccent.b * 0.20, 0.94) }
-                        GradientStop { position: 0.46; color: Qt.rgba(0.05, 0.06, 0.09, 0.72) }
-                        GradientStop { position: 1.0; color: Qt.rgba(0.04, 0.05, 0.08, 0.14) }
+                        GradientStop { position: 0.0;  color: Qt.rgba(0.035, 0.039, 0.047, 0.90) }
+                        GradientStop { position: 0.44; color: Qt.rgba(0.035, 0.039, 0.047, 0.58) }
+                        GradientStop { position: 0.78; color: Qt.rgba(0.035, 0.039, 0.047, 0.14) }
+                        GradientStop { position: 1.0;  color: Qt.rgba(0.035, 0.039, 0.047, 0.24) }
                     }
                 }
 
+                // 5-stop optical bottom feathering seamlessly melting into Darkroom Canvas (or crisp cinema edge in Light Ivory!)
                 Rectangle {
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                    height: 96; radius: 16
+                    height: Math.round(parent.height * 0.64)
                     gradient: Gradient {
-                        GradientStop { position: 0.0; color: "#00080a0f" }
-                        GradientStop { position: 1.0; color: "#cc080a0f" }
+                        GradientStop { position: 0.0;  color: "#00090a0c" }
+                        GradientStop { position: 0.38; color: "#4d090a0c" }
+                        GradientStop { position: 0.72; color: "#be090a0c" }
+                        GradientStop { position: 0.92; color: Theme.darkMode ? "#f0090a0c" : "#e8090a0c" }
+                        GradientStop { position: 1.0;  color: Theme.darkMode ? "#ff090a0c" : "#f6090a0c" }
                     }
                 }
 
-                // Subtle Hover Prev/Next Carousel Controls (bottom-right, quiet chrome!)
-                Row {
-                    visible: libView.heroPool.length > 1
-                    z: 10
-                    anchors.right: parent.right; anchors.bottom: parent.bottom
-                    anchors.rightMargin: 20; anchors.bottomMargin: 20
-                    spacing: 6
-                    opacity: heroHover.hovered ? 1.0 : 0.45
-                    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
-
-                    IconButton {
-                        iconName: "chevron-left"; compact: true; buttonHeight: 28; onDarkSurface: true; outlined: true
-                        tooltip: "上一部精选"
-                        onClicked: libView.heroIndex = (libView.heroIndex - 1 + libView.heroPool.length) % libView.heroPool.length
-                    }
-                    IconButton {
-                        iconName: "chevron-right"; compact: true; buttonHeight: 28; onDarkSurface: true; outlined: true
-                        tooltip: "下一部精选"
-                        onClicked: libView.heroIndex = (libView.heroIndex + 1) % libView.heroPool.length
-                    }
+                // Subtle bottom hairline separator only in Light Ivory mode
+                Rectangle {
+                    visible: !Theme.darkMode
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                    height: 1; color: "#28090a0c"
                 }
 
-                // Bottom-Left Editorial Hero Content
+                // Bottom-Left Curated Editorial Hero Block
                 Column {
-                    anchors.left: parent.left; anchors.bottom: parent.bottom
-                    anchors.leftMargin: 28; anchors.bottomMargin: 20
-                    spacing: 9
-                    width: Math.min(540, parent.width - 120)
+                    anchors.left: parent.left
+                    anchors.bottom: parent.bottom
+                    anchors.leftMargin: 32
+                    anchors.bottomMargin: 28
+                    spacing: 10
+                    width: Math.min(540, Math.max(300, parent.width - (contactSheetWrap.visible ? (contactSheetWrap.width + 88) : 88)))
 
                     Image {
                         id: heroLogoImg
@@ -417,52 +361,58 @@ Item {
                         source: libView.heroLogoUrl
                         fillMode: Image.PreserveAspectFit
                         horizontalAlignment: Image.AlignLeft
-                        width: Math.min(320, parent.width)
-                        height: Math.min(64, implicitHeight > 0 ? implicitHeight : 56)
+                        width: Math.min(340, parent.width)
+                        height: Math.min(72, implicitHeight > 0 ? implicitHeight : 60)
                         asynchronous: true; smooth: true
                     }
 
                     Text {
                         visible: !heroLogoImg.visible
                         text: libView.heroItem.title || "LumaCinema"
-                        color: "#ffffff"; font.pixelSize: 28; font.weight: Font.Bold
-                        font.letterSpacing: -0.4
-                        elide: Text.ElideRight; width: parent.width
+                        color: "#f7f6f2"
+                        font.family: Theme.fontSans
+                        font.pixelSize: 34
+                        font.weight: Font.Bold
+                        font.letterSpacing: -0.7
+                        elide: Text.ElideRight
+                        width: parent.width
                     }
 
-                    // Disciplined Metadata Strip (Rating + Meta + Max 3 High-Priority Badges)
+                    // Single-line Optical Film Spec Ruler (tabular mono — zero noisy rainbow pills!)
                     Row {
                         spacing: 8
                         Text {
                             visible: (libView.heroItem.rating || 0) > 0.05
                             text: "★ " + Number(libView.heroItem.rating || 0).toFixed(1)
-                            color: "#fbbf24"; font.family: Theme.fontMono; font.pixelSize: 12; font.weight: Font.Bold
+                            color: "#f5c451"
+                            font.family: Theme.fontMono; font.pixelSize: 12; font.weight: Font.Bold
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            visible: (libView.heroItem.rating || 0) > 0.05
+                            text: "·"
+                            color: "#6e7482"
+                            font.family: Theme.fontMono; font.pixelSize: 11
                             anchors.verticalCenter: parent.verticalCenter
                         }
                         Text {
                             text: {
                                 var p = []
-                                if (libView.heroItem.year) p.push("" + libView.heroItem.year)
+                                if (libView.heroItem.year) p.push(String(libView.heroItem.year))
                                 if (libView.heroItem.seasonEpisode) p.push(libView.heroItem.seasonEpisode)
+                                var prio = { "8K": 1, "4K": 1, "2160P": 1, "1080P": 2, "DV": 3, "HDR10+": 4, "HDR10": 5, "HDR": 6, "HLG": 7, "10-BIT": 8, "HEVC": 9, "AV1": 10 }
+                                var badges = (libView.heroItem.badges || []).slice().sort(function(a, b) {
+                                    return (prio[String(a).toUpperCase()] || 50) - (prio[String(b).toUpperCase()] || 50)
+                                })
+                                for (var i = 0; i < Math.min(3, badges.length); ++i) p.push(String(badges[i]).toUpperCase())
                                 if ((libView.heroItem.durationSec || 0) > 60) p.push(Theme.formatTime(libView.heroItem.durationSec))
-                                var sz = Theme.formatSize(libView.heroItem.sizeBytes)
-                                if (sz.length > 0) p.push(sz)
-                                return p.join(" · ") || "本地媒体库"
+                                return p.join(" · ") || "LOCAL ARCHIVE"
                             }
-                            color: "#cfd6e4"; font.family: Theme.fontMono; font.pixelSize: 11
+                            color: "#c9ced8"
+                            font.family: Theme.fontMono; font.pixelSize: 11
+                            elide: Text.ElideRight
+                            width: Math.min(implicitWidth, parent.parent.width - ((libView.heroItem.rating || 0) > 0.05 ? 72 : 0))
                             anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Repeater {
-                            model: (libView.heroItem.badges || []).slice(0, 3)
-                            Rectangle {
-                                required property string modelData
-                                height: 18; width: hbTxt.implicitWidth + 10; radius: 4
-                                color: (modelData === "DV") ? "#cc6d28d9"
-                                     : ((modelData === "HDR" || modelData === "HDR10+" || modelData === "HDR10" || modelData === "HLG") ? "#ccb45309" : "#30ffffff")
-                                border.width: 1; border.color: "#36ffffff"
-                                anchors.verticalCenter: parent.verticalCenter
-                                Text { id: hbTxt; anchors.centerIn: parent; text: modelData; color: "#f5f7fb"; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold }
-                            }
                         }
                     }
 
@@ -470,22 +420,34 @@ Item {
                         visible: !!(libView.heroItem.overview && libView.heroItem.overview.length > 0)
                         width: Math.min(480, parent.width)
                         text: libView.heroItem.overview || ""
-                        color: "#cfd5e2"; font.pixelSize: 13; lineHeight: 1.55; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
+                        color: "#cfd4de"
+                        font.family: Theme.fontSans; font.pixelSize: 13; lineHeight: 1.55
+                        wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
                     }
 
+                    // Strictly 1 Primary + 1 Secondary Action (unslop & Apple TV restraint)
                     Row {
-                        spacing: 10; topPadding: 2
+                        spacing: 10
+                        topPadding: 4
+
                         Rectangle {
-                            height: 36; width: (libView.heroItem.resumeSec || 0) > 5 ? 120 : 102; radius: Theme.radiusPill
-                            color: playHeroMa.containsMouse ? "#ffffff" : "#f0ffffff"
-                            scale: (playHeroMa.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
+                            height: 38
+                            width: heroPlayRow.implicitWidth + 32
+                            radius: 8
+                            color: playHeroMa.containsMouse ? "#ffffff" : "#f2f1ed"
+                            scale: (playHeroMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
                             Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                             Row {
-                                anchors.centerIn: parent; spacing: 7
-                                VectorIcon { name: "play"; size: 12; color: "#111214"; anchors.verticalCenter: parent.verticalCenter }
+                                id: heroPlayRow
+                                anchors.centerIn: parent; spacing: 8
+                                VectorIcon { name: "play"; size: 12; color: "#090a0c"; anchors.verticalCenter: parent.verticalCenter }
                                 Text {
-                                    text: (libView.heroItem.resumeSec || 0) > 5 ? "继续播放" : "立即播放"
-                                    color: "#111214"; font.pixelSize: 13; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter
+                                    text: (libView.heroItem.resumeSec || 0) > 5
+                                          ? ("继续放映  " + Theme.formatTime(libView.heroItem.resumeSec))
+                                          : "立即放映"
+                                    color: "#090a0c"
+                                    font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
+                                    anchors.verticalCenter: parent.verticalCenter
                                 }
                             }
                             MouseArea {
@@ -502,12 +464,20 @@ Item {
                         }
 
                         Rectangle {
-                            width: 36; height: 36; radius: 18
-                            color: infoHeroMa.containsMouse ? "#42ffffff" : "#26ffffff"
-                            border.width: 1; border.color: "#36ffffff"
-                            scale: (infoHeroMa.pressed && !Theme.reducedMotion) ? 0.94 : 1.0
+                            visible: !!(libView.heroItem.path && libView.heroItem.path.length > 0)
+                            height: 38
+                            width: 76
+                            radius: 8
+                            color: infoHeroMa.containsMouse ? "#30ffffff" : "#1cffffff"
+                            border.width: 1; border.color: "#38ffffff"
+                            scale: (infoHeroMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
                             Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
-                            VectorIcon { anchors.centerIn: parent; name: "info"; size: 15; color: "#ffffff" }
+                            Text {
+                                anchors.centerIn: parent
+                                text: "详情"
+                                color: "#f5f4f0"
+                                font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.Medium
+                            }
                             MouseArea {
                                 id: infoHeroMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
@@ -515,371 +485,685 @@ Item {
                             }
                         }
                     }
-
-                    Row {
-                        visible: libView.heroPool.length > 1
-                        spacing: 6; topPadding: 2
-                        Repeater {
-                            model: libView.heroPool.length
-                            Rectangle {
-                                required property int index
-                                width: libView.heroIndex === index ? 22 : 6
-                                height: 4; radius: 2
-                                color: libView.heroIndex === index ? "#ffffff" : "#55ffffff"
-                                Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
-                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: libView.heroIndex = index }
-                            }
-                        }
-                    }
                 }
-            }
 
-            // 2. 继续观看 Row (Strictly in-progress films — ZERO finished 00:00 movies!)
-            Column {
-                width: parent.width; spacing: 10
-                visible: libView.continueWatchingItems.length > 0
+                // Bottom-Right 35mm Contact Sheet Filmstrip (Signature Detail!)
+                Column {
+                    id: contactSheetWrap
+                    visible: libView.heroPool.length > 1
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.rightMargin: 32
+                    anchors.bottomMargin: 28
+                    spacing: 6
 
-                Item {
-                    width: parent.width; height: 22
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "继续观看"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
                     Text {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "全部记录 ›"; color: Theme.ink3; font.pixelSize: 12
-                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: libView.openHistoryRequested() }
+                        anchors.right: parent.right
+                        text: "0" + (libView.safeHeroIdx + 1) + " / 0" + libView.heroPool.length
+                        color: "#b4bac6"
+                        font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Medium
                     }
-                }
 
-                ListView {
-                    width: parent.width; height: 136
-                    orientation: ListView.Horizontal
-                    spacing: 14; clip: true
-                    model: libView.continueWatchingItems
-                    delegate: Item {
-                        required property var modelData
-                        width: 240; height: 134
+                    Row {
+                        spacing: 8
+                        Repeater {
+                            model: libView.heroPool
+                            Item {
+                                required property int index
+                                required property var modelData
+                                readonly property bool activeFrame: libView.safeHeroIdx === index
+                                readonly property string thumbPath: (modelData.backdropPath && modelData.backdropPath.length > 0)
+                                                                    ? ("file://" + modelData.backdropPath)
+                                                                    : ((modelData.posterPath && modelData.posterPath.length > 0) ? ("file://" + modelData.posterPath) : "")
+                                width: 78; height: 46
 
-                        Rectangle {
-                            anchors.fill: parent
-                            radius: 12; clip: true
-                            y: (cwMa.containsMouse && !Theme.reducedMotion) ? -2 : 0
-                            scale: (cwMa.pressed && !Theme.reducedMotion) ? 0.98 : 1.0
-                            border.width: cwMa.containsMouse ? 1.5 : 1
-                            border.color: cwMa.containsMouse ? Theme.accent : Theme.borderSubtle
-                            Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutCubic } }
-                            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: 4
+                                    color: "#151820"
+                                    border.width: activeFrame ? 1.5 : 1
+                                    border.color: activeFrame ? "#ffffff" : (csMa.containsMouse ? "#78ffffff" : "#2effffff")
+                                    opacity: activeFrame ? 1.0 : (csMa.containsMouse ? 0.90 : 0.62)
+                                    scale: (csMa.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
+                                    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
+                                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
-                            gradient: Gradient {
-                                GradientStop { position: 0.0; color: "#232e40" }
-                                GradientStop { position: 1.0; color: "#0c0f15" }
-                            }
+                                    RoundedImage {
+                                        anchors.fill: parent; anchors.margins: 1; radius: 3
+                                        source: thumbPath
+                                        maxDecodeWidth: 320
+                                    }
 
-                            RoundedImage {
-                                anchors.fill: parent; anchors.margins: 1; radius: 11
-                                source: (modelData.backdropPath || modelData.posterPath) ? ("file://" + (modelData.backdropPath || modelData.posterPath)) : ""
-                                maxDecodeWidth: 360
-                            }
+                                    // Quiet frame index stamp
+                                    Rectangle {
+                                        anchors.right: parent.right; anchors.bottom: parent.bottom
+                                        anchors.margins: 3
+                                        width: 16; height: 12; radius: 2
+                                        color: "#b8090a0c"
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "0" + (index + 1)
+                                            color: activeFrame ? "#ffffff" : "#b8bcc4"
+                                            font.family: Theme.fontMono; font.pixelSize: 8; font.weight: Font.Bold
+                                        }
+                                    }
+                                }
 
-                            Rectangle {
-                                anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 60
-                                gradient: Gradient { GradientStop { position: 0.0; color: "#00000000" } GradientStop { position: 1.0; color: "#e0080a0e" } }
-                            }
-
-                            // Center hover play badge
-                            Rectangle {
-                                anchors.centerIn: parent; anchors.verticalCenterOffset: -6
-                                width: 38; height: 38; radius: 19
-                                color: "#d80c0e14"; border.width: 1; border.color: "#55ffffff"
-                                opacity: cwMa.containsMouse ? 1.0 : 0.0
-                                scale: cwMa.containsMouse ? 1.0 : 0.92
-                                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
-                                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
-                                VectorIcon { anchors.centerIn: parent; name: "play"; size: 14; color: "#ffffff" }
-                            }
-
-                            Text {
-                                anchors.left: parent.left; anchors.leftMargin: 12; anchors.bottom: parent.bottom; anchors.bottomMargin: 15
-                                text: modelData.title; color: "#f3f5f8"; font.pixelSize: 13; font.weight: Font.DemiBold; width: 138; elide: Text.ElideRight
-                            }
-                            Text {
-                                anchors.right: parent.right; anchors.rightMargin: 12; anchors.bottom: parent.bottom; anchors.bottomMargin: 15
-                                text: "剩余 " + Theme.formatTime(Math.max(0, (modelData.durationSec || 0) - (modelData.resumeSec || 0)))
-                                color: "#c8cdd6"; font.family: Theme.fontMono; font.pixelSize: 10
-                            }
-                            Rectangle {
-                                anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                                anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.bottomMargin: 6
-                                height: 3; radius: 1.5; color: "#40ffffff"
-                                Rectangle { height: parent.height; radius: 1.5; width: parent.width * Math.max(0.04, Math.min(1.0, modelData.progress || 0)); color: "#ffffff" }
-                            }
-
-                            MouseArea {
-                                id: cwMa
-                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: libView.playMedia(modelData.path, modelData.resumeSec || 0, false, modelData.title || "", modelData.sourceId || 0)
+                                MouseArea {
+                                    id: csMa
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: libView.heroIndex = index
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // 3. Unified Editorial Library Toolbar: Title + Filters (moved out of Hero!) + Sort + 3-Mode View Switcher + Clean Scan Toggle
+            // =================================================================
+            // 2. LOWER MAGAZINE RHYTHM CANVAS (28px horizontal rhythm)
+            // =================================================================
             Column {
-                width: parent.width
-                spacing: 10
+                id: lowerHeaderCol
+                x: libView.symmetricSidePad
+                width: Math.max(360, posterGrid.width - libView.symmetricSidePad * 2)
+                topPadding: Theme.homeStyle === "welcome" ? 68 : 28
+                bottomPadding: 16
+                spacing: 28
 
-                Item {
-                    width: parent.width
-                    height: 34
+                // Welcome Style Compact Banner (when user selects "welcome" Home Style)
+                Rectangle {
+                    visible: Theme.homeStyle === "welcome"
+                    width: parent.width; height: 96; radius: 10
+                    color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
 
+                    Column {
+                        anchors.left: parent.left; anchors.leftMargin: 24; anchors.verticalCenter: parent.verticalCenter
+                        spacing: 4
+                        Text { text: "我的影院"; color: Theme.ink1; font.pixelSize: 20; font.weight: Font.Bold }
+                        Text { text: "已索引 " + hub.libraryItems.length + " 部媒体 · " + hub.sources.length + " 个媒体源 · " + hub.tickets.length + " 张观影票根"; color: Theme.ink3; font.pixelSize: 12 }
+                    }
                     Row {
-                        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                        spacing: 10
+                        anchors.right: parent.right; anchors.rightMargin: 20; anchors.verticalCenter: parent.verticalCenter
+                        spacing: 8
+                        IconButton { iconName: "folder"; label: "打开影片"; compact: true; accentFilled: true; onClicked: libView.openFileRequested() }
+                        IconButton { iconName: "link"; label: "网络流"; compact: true; outlined: true; onClicked: libView.openUrlRequested() }
+                        IconButton { iconName: "server"; label: "媒体源"; compact: true; outlined: true; onClicked: libView.openServersRequested() }
+                    }
+                }
 
-                        Text {
-                            text: (libView.folderFilter.length > 0 ? "目录筛选" : "片库") + " · " + hub.libraryModel.count
-                            color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
-                            anchors.verticalCenter: parent.verticalCenter
+                // Media Hub Compact Strip (when user selects "hub" Home Style)
+                Rectangle {
+                    visible: Theme.homeStyle === "hub"
+                    width: parent.width; height: 76; radius: 10
+                    color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    Row {
+                        anchors.left: parent.left; anchors.leftMargin: 20; anchors.verticalCenter: parent.verticalCenter; spacing: 12
+                        VectorIcon { name: "server"; size: 18; color: Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
+                        Column {
+                            spacing: 2
+                            Text { text: "媒体中心 · " + hub.sources.length + " 个远程服务器与 " + hub.folderBookmarks.length + " 个本地目录"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold }
+                            Text { text: "支持 WebDAV / OpenList / Jellyfin / Emby 与本地多目录断点续播"; color: Theme.ink3; font.pixelSize: 12 }
                         }
+                    }
+                    IconButton {
+                        anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
+                        iconName: "server"; label: "管理媒体源"; compact: true; outlined: true
+                        onClicked: libView.openServersRequested()
+                    }
+                }
 
-                        // Filter pills right above the library they govern!
-                        Rectangle {
-                            height: 28; width: filtRow.implicitWidth + 6; radius: Theme.radiusPill
-                            color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
-                            anchors.verticalCenter: parent.verticalCenter
-                            Row {
-                                id: filtRow
-                                anchors.centerIn: parent; spacing: 2
-                                Repeater {
-                                    model: [
-                                        { id: "all",       label: "全部" },
-                                        { id: "4k",        label: "4K/HDR" },
-                                        { id: "series",    label: "剧集" },
-                                        { id: "unwatched", label: "未看" },
-                                        { id: "extras",    label: "特典" }
-                                    ]
+                // ROW 1 — 继续放映 (16:9 Widescreen Still Cards + Ends At HH:MM)
+                Column {
+                    width: parent.width; spacing: 12
+                    visible: libView.continueWatchingItems.length > 0
+
+                    Item {
+                        width: parent.width; height: 24
+                        Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "继续放映"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
+                        Text {
+                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "全部记录 ›"; color: Theme.ink3; font.pixelSize: 12
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: libView.openHistoryRequested() }
+                        }
+                    }
+
+                    ListView {
+                        width: parent.width; height: 166
+                        orientation: ListView.Horizontal
+                        spacing: 16; clip: true
+                        model: libView.continueWatchingItems
+                        delegate: Item {
+                            required property var modelData
+                            width: 288; height: 162
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: 6; clip: true
+                                scale: (cwMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
+                                border.width: cwMa.containsMouse ? 1.5 : 1
+                                border.color: cwMa.containsMouse ? (Theme.darkMode ? "#b8ffffff" : Theme.accent) : Theme.borderSubtle
+                                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                                Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+
+                                gradient: Gradient {
+                                    GradientStop { position: 0.0; color: "#1c2230" }
+                                    GradientStop { position: 1.0; color: "#0b0d12" }
+                                }
+
+                                RoundedImage {
+                                    anchors.fill: parent; anchors.margins: 1; radius: 5
+                                    source: (modelData.backdropPath || modelData.posterPath) ? ("file://" + (modelData.backdropPath || modelData.posterPath)) : ""
+                                    maxDecodeWidth: 480
+                                }
+
+                                Rectangle {
+                                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 74
+                                    gradient: Gradient { GradientStop { position: 0.0; color: "#00000000" } GradientStop { position: 1.0; color: "#e607080a" } }
+                                }
+
+                                // Quiet centered play emblem on hover (GPU opacity/scale only)
+                                Rectangle {
+                                    anchors.centerIn: parent; anchors.verticalCenterOffset: -10
+                                    width: 38; height: 38; radius: 19
+                                    color: "#dc090a0c"; border.width: 1; border.color: "#52ffffff"
+                                    opacity: cwMa.containsMouse ? 1.0 : 0.0
+                                    scale: cwMa.containsMouse ? 1.0 : 0.92
+                                    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
+                                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
+                                    VectorIcon { anchors.centerIn: parent; name: "play"; size: 14; color: "#ffffff" }
+                                }
+
+                                Column {
+                                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                                    anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.bottomMargin: 14
+                                    spacing: 2
+                                    Text {
+                                        width: parent.width
+                                        text: modelData.title || "未命名"
+                                        color: "#f5f4f0"; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight
+                                    }
+                                    Text {
+                                        width: parent.width
+                                        readonly property string endClock: Theme.formatEndsAt(modelData.durationSec || 0, modelData.resumeSec || 0)
+                                        text: Theme.formatRemainingMinutes(modelData.resumeSec || 0, modelData.durationSec || 0)
+                                              + (endClock.length > 0 ? (" · " + endClock + " 播完") : "")
+                                        color: "#b8bec9"; font.family: Theme.fontMono; font.pixelSize: 10; elide: Text.ElideRight
+                                    }
+                                }
+
+                                // 2px optical hairline progress bar
+                                Rectangle {
+                                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                                    anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.bottomMargin: 6
+                                    height: 2; radius: 1; color: "#3dffffff"
+                                    Rectangle { height: parent.height; radius: 1; width: parent.width * Math.max(0.03, Math.min(1.0, modelData.progress || 0)); color: "#ffffff" }
+                                }
+
+                                MouseArea {
+                                    id: cwMa
+                                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: libView.playMedia(modelData.path, modelData.resumeSec || 0, false, modelData.title || "", modelData.sourceId || 0)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ROW 2 — 近期观影票根 (LumaCinema's Signature Physical Boarding-Pass Strip on Home!)
+                Column {
+                    width: parent.width; spacing: 12
+                    visible: libView.recentTickets.length > 0
+
+                    Item {
+                        width: parent.width; height: 24
+                        Row {
+                            anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 8
+                            Text { text: "近期观影票根"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
+                            Text { text: hub.tickets.length + " 张典藏"; color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
+                        }
+                        Text {
+                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "进入票夹 ›"; color: Theme.ink3; font.pixelSize: 12
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: libView.openTicketsRequested() }
+                        }
+                    }
+
+                    ListView {
+                        width: parent.width; height: 108
+                        orientation: ListView.Horizontal
+                        spacing: 14; clip: true
+                        model: libView.recentTickets
+                        delegate: Item {
+                            required property int index
+                            required property var modelData
+                            readonly property var bc: modelData.barcode || []
+                            readonly property string stillPath: (modelData.stillPath && modelData.stillPath.length > 0) ? ("file://" + modelData.stillPath) : ""
+                            width: 304; height: 104
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: 8
+                                color: Theme.darkMode ? "#12141a" : "#ffffff"
+                                border.width: 1
+                                border.color: tkMa.containsMouse ? "#c8a96a" : (Theme.darkMode ? "#30d4b375" : "#28b48c46")
+                                clip: true
+                                scale: (tkMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
+                                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                                Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+
+                                // Subtle physical ticket tear notches aligned cleanly to the perforation seam
+                                Rectangle { x: -5; y: 73; width: 10; height: 10; radius: 5; color: Theme.bgCanvas; border.width: 1; border.color: parent.border.color; z: 5 }
+                                Rectangle { x: parent.width - 5; y: 73; width: 10; height: 10; radius: 5; color: Theme.bgCanvas; border.width: 1; border.color: parent.border.color; z: 5 }
+                                Row {
+                                    anchors.left: parent.left; anchors.right: parent.right
+                                    anchors.leftMargin: 12; anchors.rightMargin: 12
+                                    y: 77; height: 1; spacing: 5; clip: true
+                                    Repeater {
+                                        model: 30
+                                        Rectangle { width: 5; height: 1; color: Theme.darkMode ? "#28d4b375" : "#22b48c46" }
+                                    }
+                                }
+
+                                Row {
+                                    anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
+                                    anchors.margins: 10
+                                    height: 62
+                                    spacing: 12
+
                                     Rectangle {
-                                        required property var modelData
-                                        readonly property bool sel: libView.activeFilter === modelData.id
-                                        height: 22; width: fltLbl.implicitWidth + 14; radius: Theme.radiusPill
-                                        color: sel ? Theme.bgRaised : (fltMa.containsMouse ? Theme.bgControl : "transparent")
-                                        border.width: sel ? 1 : 0; border.color: Theme.borderSubtle
-                                        Text {
-                                            id: fltLbl; anchors.centerIn: parent
-                                            text: modelData.label
-                                            color: sel ? Theme.ink1 : Theme.ink2
-                                            font.pixelSize: 11; font.weight: sel ? Font.DemiBold : Font.Normal
+                                        width: 96; height: 58; radius: 4
+                                        color: "#151922"; border.width: 1; border.color: Theme.borderSubtle
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        RoundedImage {
+                                            id: miniStill; anchors.fill: parent; anchors.margins: 1; radius: 3
+                                            source: stillPath; maxDecodeWidth: 280
                                         }
-                                        MouseArea {
-                                            id: fltMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                            onClicked: libView.filterChanged(modelData.id)
+                                        VectorIcon { visible: !miniStill.ready; anchors.centerIn: parent; name: "ticket"; size: 16; color: "#48ffffff" }
+                                    }
+
+                                    Column {
+                                        width: parent.width - 108
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        spacing: 3
+                                        Text {
+                                            width: parent.width
+                                            text: modelData.title || "Cinema Pass"
+                                            color: Theme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight
+                                        }
+                                        Row {
+                                            spacing: 8
+                                            Text {
+                                                text: "★".repeat(Math.max(1, Math.min(5, modelData.rating || 5)))
+                                                color: Theme.badgeHdr; font.pixelSize: 10
+                                            }
+                                            Text {
+                                                text: modelData.watchedAt || ""
+                                                color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10
+                                            }
+                                        }
+                                        Text {
+                                            width: parent.width
+                                            text: modelData.specs || modelData.note || "LumaCinema 观影留念"
+                                            color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10; elide: Text.ElideRight
+                                        }
+                                    }
+                                }
+
+                                // Real 12-Point Movie Barcode Strip along ticket stub bottom
+                                Item {
+                                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                                    anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.bottomMargin: 8
+                                    height: 10
+                                    Row {
+                                        anchors.fill: parent
+                                        Repeater {
+                                            model: bc
+                                            Rectangle {
+                                                required property string modelData
+                                                width: parent.width / Math.max(1, bc.length)
+                                                height: parent.height
+                                                color: modelData
+                                            }
+                                        }
+                                    }
+                                    Rectangle { anchors.fill: parent; color: "transparent"; border.width: 1; border.color: Theme.borderSubtle }
+                                }
+
+                                MouseArea {
+                                    id: tkMa
+                                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: homeTicketShowcase.present(modelData, Math.max(1, hub.tickets.length - index))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ROW 3 — 典藏片库 Header Toolbar (Filters + Folder Bookmarks + Sort + 3-Mode View + Scan)
+                Column {
+                    width: parent.width
+                    spacing: 12
+
+                    Item {
+                        width: parent.width
+                        height: 32
+
+                        Row {
+                            anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                            spacing: 10
+
+                            Text {
+                                text: (libView.folderFilter.length > 0 ? libView.activeFolderName : "典藏片库") + " · " + hub.libraryModel.count
+                                color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            // Clean filter pills
+                            Rectangle {
+                                height: 28; width: filtRow.implicitWidth + 6; radius: 8
+                                color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
+                                anchors.verticalCenter: parent.verticalCenter
+                                Row {
+                                    id: filtRow
+                                    anchors.centerIn: parent; spacing: 2
+                                    Repeater {
+                                        model: [
+                                            { id: "all",       label: "全部" },
+                                            { id: "4k",        label: "4K/HDR" },
+                                            { id: "series",    label: "剧集" },
+                                            { id: "unwatched", label: "未看" },
+                                            { id: "extras",    label: "特典" }
+                                        ]
+                                        Rectangle {
+                                            required property var modelData
+                                            readonly property bool sel: libView.activeFilter === modelData.id
+                                            height: 22; width: fltLbl.implicitWidth + 14; radius: 6
+                                            color: sel ? Theme.bgRaised : (fltMa.containsMouse ? Theme.bgControl : "transparent")
+                                            border.width: sel ? 1 : 0; border.color: Theme.borderSubtle
+                                            Text {
+                                                id: fltLbl; anchors.centerIn: parent
+                                                text: modelData.label
+                                                color: sel ? Theme.ink1 : Theme.ink2
+                                                font.pixelSize: 11; font.weight: sel ? Font.DemiBold : Font.Normal
+                                            }
+                                            MouseArea {
+                                                id: fltMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                onClicked: libView.filterChanged(modelData.id)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Folder Bookmarks Filter Popover (100% parity with removed sidebar bookmarks!)
+                            Item {
+                                visible: hub.folderBookmarks.length > 0
+                                width: fBtn.implicitWidth; height: 28
+                                anchors.verticalCenter: parent.verticalCenter
+
+                                IconButton {
+                                    id: fBtn
+                                    iconName: "folder"
+                                    label: libView.folderFilter.length > 0 ? libView.activeFolderName : ("目录 (" + hub.folderBookmarks.length + ")")
+                                    compact: true; buttonHeight: 28; outlined: true
+                                    active: libView.folderFilter.length > 0 || libView.folderMenuOpen
+                                    onClicked: {
+                                        libView.sortMenuOpen = false
+                                        libView.folderMenuOpen = !libView.folderMenuOpen
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: libView.folderMenuOpen
+                                    z: 45
+                                    anchors.top: parent.bottom; anchors.topMargin: 6; anchors.left: parent.left
+                                    width: 228; height: folderCol.implicitHeight + 12; radius: 10
+                                    color: Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
+
+                                    Column {
+                                        id: folderCol
+                                        anchors.fill: parent; anchors.margins: 6; spacing: 2
+
+                                        IconButton {
+                                            width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
+                                            active: libView.folderFilter.length === 0
+                                            label: "全部已扫描目录"
+                                            onClicked: {
+                                                libView.folderMenuOpen = false
+                                                libView.clearFolderFilterRequested()
+                                            }
+                                        }
+
+                                        Repeater {
+                                            model: hub.folderBookmarks
+                                            Item {
+                                                required property var modelData
+                                                width: folderCol.width; height: 28
+                                                Row {
+                                                    anchors.fill: parent; spacing: 4
+                                                    IconButton {
+                                                        width: parent.width - 28; fullWidth: true; compact: true; buttonHeight: 28
+                                                        active: libView.folderFilter === modelData.path
+                                                        label: modelData.name || modelData.path
+                                                        onClicked: {
+                                                            libView.folderMenuOpen = false
+                                                            libView.folderFilterSelected(modelData.path)
+                                                        }
+                                                    }
+                                                    IconButton {
+                                                        iconName: "trash"; compact: true; buttonHeight: 26
+                                                        tooltip: "移除目录收藏"
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        onClicked: {
+                                                            libView.folderMenuOpen = false
+                                                            libView.removeFolderBookmarkRequested(modelData.path, modelData.name || modelData.path)
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
 
-                        IconButton {
-                            visible: libView.folderFilter.length > 0
-                            iconName: "close"; label: "清除目录"; compact: true; outlined: true
-                            onClicked: libView.clearFolderFilterRequested()
-                        }
-                    }
+                        Row {
+                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                            spacing: 8
 
-                    Row {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                        spacing: 6
+                            // Sort dropdown
+                            Item {
+                                width: sortBtn.implicitWidth; height: 28
+                                anchors.verticalCenter: parent.verticalCenter
 
-                        // Sort dropdown trigger + direction flip
-                        Item {
-                            id: sortWrap
-                            width: sortRowBtns.implicitWidth; height: 28
-                            anchors.verticalCenter: parent.verticalCenter
-                            Row {
-                                id: sortRowBtns
-                                spacing: 4
                                 IconButton {
+                                    id: sortBtn
                                     iconName: "sort"
                                     label: libView.activeSortLabel + (hub.libraryModel.sortAsc ? " ↑" : " ↓")
                                     compact: true; buttonHeight: 28; outlined: true
                                     active: libView.sortMenuOpen
                                     tooltip: "切换片库排序方式"
-                                    onClicked: libView.sortMenuOpen = !libView.sortMenuOpen
+                                    onClicked: {
+                                        libView.folderMenuOpen = false
+                                        libView.sortMenuOpen = !libView.sortMenuOpen
+                                    }
                                 }
-                            }
 
-                            // Origin-anchored Sort Popover
-                            Rectangle {
-                                visible: libView.sortMenuOpen
-                                z: 45
-                                anchors.top: parent.bottom; anchors.topMargin: 6; anchors.right: parent.right
-                                width: 148; height: sortCol.implicitHeight + 12; radius: 10
-                                color: Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
+                                Rectangle {
+                                    visible: libView.sortMenuOpen
+                                    z: 45
+                                    anchors.top: parent.bottom; anchors.topMargin: 6; anchors.right: parent.right
+                                    width: 152; height: sortCol.implicitHeight + 12; radius: 10
+                                    color: Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
 
-                                Column {
-                                    id: sortCol
-                                    anchors.fill: parent; anchors.margins: 6; spacing: 2
-                                    Repeater {
-                                        model: libView.sortOptions
-                                        IconButton {
-                                            required property var modelData
-                                            width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
-                                            active: hub.libraryModel.sortBy === modelData.id
-                                            label: modelData.label + (hub.libraryModel.sortBy === modelData.id ? (hub.libraryModel.sortAsc ? "  ↑" : "  ↓") : "")
-                                            onClicked: {
-                                                if (hub.libraryModel.sortBy === modelData.id) {
-                                                    hub.libraryModel.sortAsc = !hub.libraryModel.sortAsc
-                                                } else {
-                                                    hub.libraryModel.sortBy = modelData.id
-                                                    hub.libraryModel.sortAsc = (modelData.id === "title")
+                                    Column {
+                                        id: sortCol
+                                        anchors.fill: parent; anchors.margins: 6; spacing: 2
+                                        Repeater {
+                                            model: libView.sortOptions
+                                            IconButton {
+                                                required property var modelData
+                                                width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
+                                                active: hub.libraryModel.sortBy === modelData.id
+                                                label: modelData.label + (hub.libraryModel.sortBy === modelData.id ? (hub.libraryModel.sortAsc ? "  ↑" : "  ↓") : "")
+                                                onClicked: {
+                                                    if (hub.libraryModel.sortBy === modelData.id) {
+                                                        hub.libraryModel.sortAsc = !hub.libraryModel.sortAsc
+                                                    } else {
+                                                        hub.libraryModel.sortBy = modelData.id
+                                                        hub.libraryModel.sortAsc = (modelData.id === "title")
+                                                    }
+                                                    hub.setSetting("librarySortBy", hub.libraryModel.sortBy)
+                                                    hub.setSetting("librarySortAsc", hub.libraryModel.sortAsc ? "1" : "0")
+                                                    libView.sortMenuOpen = false
                                                 }
-                                                hub.setSetting("librarySortBy", hub.libraryModel.sortBy)
-                                                hub.setSetting("librarySortAsc", hub.libraryModel.sortAsc ? "1" : "0")
+                                            }
+                                        }
+                                        Rectangle { width: parent.width - 10; height: 1; anchors.horizontalCenter: parent.horizontalCenter; color: Theme.borderSubtle }
+                                        IconButton {
+                                            width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
+                                            active: hub.libraryModel.groupSeries
+                                            label: hub.libraryModel.groupSeries ? "✓ 剧集自动聚拢" : "   剧集自动聚拢"
+                                            onClicked: {
+                                                hub.libraryModel.groupSeries = !hub.libraryModel.groupSeries
+                                                libView.groupSeries = hub.libraryModel.groupSeries
                                                 libView.sortMenuOpen = false
                                             }
                                         }
                                     }
-                                    Rectangle { width: parent.width - 10; height: 1; anchors.horizontalCenter: parent.horizontalCenter; color: Theme.borderSubtle }
-                                    IconButton {
-                                        width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
-                                        active: hub.libraryModel.groupSeries
-                                        label: hub.libraryModel.groupSeries ? "✓ 剧集自动聚拢" : "   剧集自动聚拢"
-                                        onClicked: {
-                                            hub.libraryModel.groupSeries = !hub.libraryModel.groupSeries
-                                            libView.groupSeries = hub.libraryModel.groupSeries
-                                            libView.sortMenuOpen = false
-                                        }
-                                    }
                                 }
                             }
-                        }
 
-                        // 3-Mode View Switcher: 海报 2:3 | 画廊 16:9 | 列表 (harmonized pill surface)
-                        Rectangle {
-                            height: 28; width: vmRow.implicitWidth + 6; radius: Theme.radiusPill
-                            color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
-                            anchors.verticalCenter: parent.verticalCenter
-                            Row {
-                                id: vmRow
-                                anchors.centerIn: parent; spacing: 2
-                                Repeater {
-                                    model: [
-                                        { id: "poster",  icon: "grid",    tip: "竖版海报 (2:3)" },
-                                        { id: "gallery", icon: "gallery", tip: "宽屏影廊 (16:9)" },
-                                        { id: "list",    icon: "list",    tip: "紧凑列表" }
-                                    ]
-                                    Rectangle {
-                                        required property var modelData
-                                        readonly property bool sel: libView.viewMode === modelData.id
-                                        width: 28; height: 22; radius: 11
-                                        color: sel ? Theme.bgRaised : (vmMa.containsMouse ? Theme.bgControl : "transparent")
-                                        border.width: sel ? 1 : 0; border.color: Theme.borderSubtle
-                                        scale: (vmMa.pressed && !Theme.reducedMotion) ? 0.92 : 1.0
-                                        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress } }
-                                        VectorIcon { anchors.centerIn: parent; name: modelData.icon; size: 13; color: parent.sel ? Theme.ink1 : Theme.ink3 }
-                                        MouseArea {
-                                            id: vmMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                            onClicked: {
-                                                libView.viewMode = modelData.id
-                                                hub.setSetting("libraryViewMode", modelData.id)
+                            // 3-Mode View Switcher: 海报 2:3 | 影廊 16:9 | 列表
+                            Rectangle {
+                                height: 28; width: vmRow.implicitWidth + 6; radius: 8
+                                color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
+                                anchors.verticalCenter: parent.verticalCenter
+                                Row {
+                                    id: vmRow
+                                    anchors.centerIn: parent; spacing: 2
+                                    Repeater {
+                                        model: [
+                                            { id: "poster",  icon: "grid",    tip: "竖版海报 (2:3)" },
+                                            { id: "gallery", icon: "gallery", tip: "宽屏影廊 (16:9)" },
+                                            { id: "list",    icon: "list",    tip: "紧凑列表" }
+                                        ]
+                                        Rectangle {
+                                            required property var modelData
+                                            readonly property bool sel: libView.viewMode === modelData.id
+                                            width: 28; height: 22; radius: 6
+                                            color: sel ? Theme.bgRaised : (vmMa.containsMouse ? Theme.bgControl : "transparent")
+                                            border.width: sel ? 1 : 0; border.color: Theme.borderSubtle
+                                            scale: (vmMa.pressed && !Theme.reducedMotion) ? 0.92 : 1.0
+                                            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress } }
+                                            VectorIcon { anchors.centerIn: parent; name: modelData.icon; size: 13; color: parent.sel ? Theme.ink1 : Theme.ink3 }
+                                            MouseArea {
+                                                id: vmMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    libView.viewMode = modelData.id
+                                                    hub.setSetting("libraryViewMode", modelData.id)
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        // Clean On-Demand Scan Folder Button (replaces permanent debug path box!)
-                        IconButton {
-                            iconName: hub.scanning ? "refresh" : "folder-open"
-                            label: hub.scanning ? "扫描中…" : "扫描目录"
-                            compact: true; buttonHeight: 28
-                            accentFilled: libView.scanBarOpen || hub.libraryItems.length === 0
-                            outlined: !(libView.scanBarOpen || hub.libraryItems.length === 0)
-                            onClicked: libView.scanBarOpen = !libView.scanBarOpen
+                            // On-demand Scan Folder trigger
+                            IconButton {
+                                iconName: hub.scanning ? "refresh" : "folder-open"
+                                label: hub.scanning ? "扫描中…" : "扫描目录"
+                                compact: true; buttonHeight: 28
+                                accentFilled: libView.scanBarOpen || hub.libraryItems.length === 0
+                                outlined: !(libView.scanBarOpen || hub.libraryItems.length === 0)
+                                onClicked: libView.scanBarOpen = !libView.scanBarOpen
+                            }
                         }
                     }
-                }
 
-                // Expandable Clean Scan Bar (only shown when user clicks「扫描目录」!)
-                Rectangle {
-                    visible: libView.scanBarOpen
-                    width: parent.width; height: 46; radius: 12
-                    color: Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
+                    // Expandable Clean Scan Bar
+                    Rectangle {
+                        visible: libView.scanBarOpen
+                        width: parent.width; height: 46; radius: 10
+                        color: Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
 
-                    Row {
-                        anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12
-                        spacing: 8
-                        VectorIcon { name: "folder"; size: 15; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
-                        Rectangle {
-                            width: parent.width - 246; height: 30; radius: 8
-                            color: Theme.fieldBg; border.width: 1
-                            border.color: scanInput.activeFocus ? Theme.accent : Theme.borderSubtle
-                            anchors.verticalCenter: parent.verticalCenter
-                            TextInput {
-                                id: scanInput
-                                property bool userEdited: false
-                                anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10
-                                verticalAlignment: TextInput.AlignVCenter
-                                color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11; clip: true
-                                text: (hub.settings && hub.settings.lastScanDir && String(hub.settings.lastScanDir).length > 0)
-                                      ? String(hub.settings.lastScanDir)
-                                      : (desktop.defaultVideosDir || hub.defaultVideosDir)
-                                onTextEdited: userEdited = true
-                                onAccepted: {
-                                    if (text.trim().length > 0) {
-                                        hub.setSetting("lastScanDir", text.trim())
-                                        libView.scanRequested(text.trim())
-                                        libView.scanBarOpen = false
+                        Row {
+                            anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12
+                            spacing: 8
+                            VectorIcon { name: "folder"; size: 15; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
+                            Rectangle {
+                                width: parent.width - 246; height: 30; radius: 8
+                                color: Theme.fieldBg; border.width: 1
+                                border.color: scanInput.activeFocus ? Theme.accent : Theme.borderSubtle
+                                anchors.verticalCenter: parent.verticalCenter
+                                TextInput {
+                                    id: scanInput
+                                    property bool userEdited: false
+                                    anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11; clip: true
+                                    text: (hub.settings && hub.settings.lastScanDir && String(hub.settings.lastScanDir).length > 0)
+                                          ? String(hub.settings.lastScanDir)
+                                          : (desktop.defaultVideosDir || hub.defaultVideosDir)
+                                    onTextEdited: userEdited = true
+                                    onAccepted: {
+                                        if (text.trim().length > 0) {
+                                            hub.setSetting("lastScanDir", text.trim())
+                                            libView.scanRequested(text.trim())
+                                            libView.scanBarOpen = false
+                                        }
                                     }
-                                }
-                                Connections {
-                                    target: hub
-                                    function onSettingsChanged() {
-                                        if (!scanInput.userEdited && !scanInput.activeFocus) {
-                                            var saved = (hub.settings && hub.settings.lastScanDir) ? String(hub.settings.lastScanDir) : ""
-                                            scanInput.text = saved.length > 0 ? saved : (desktop.defaultVideosDir || hub.defaultVideosDir)
+                                    Connections {
+                                        target: hub
+                                        function onSettingsChanged() {
+                                            if (!scanInput.userEdited && !scanInput.activeFocus) {
+                                                var saved = (hub.settings && hub.settings.lastScanDir) ? String(hub.settings.lastScanDir) : ""
+                                                scanInput.text = saved.length > 0 ? saved : (desktop.defaultVideosDir || hub.defaultVideosDir)
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        IconButton {
-                            iconName: "folder-open"; label: "选择…"; compact: true; buttonHeight: 30; outlined: true
-                            anchors.verticalCenter: parent.verticalCenter
-                            onClicked: scanFolderDialog.open()
-                        }
-                        IconButton {
-                            iconName: "refresh"; label: "立即扫描"; compact: true; buttonHeight: 30; accentFilled: true
-                            anchors.verticalCenter: parent.verticalCenter
-                            onClicked: {
-                                if (scanInput.text.trim().length > 0) {
-                                    hub.setSetting("lastScanDir", scanInput.text.trim())
-                                    libView.scanRequested(scanInput.text.trim())
-                                    libView.scanBarOpen = false
+                            IconButton {
+                                iconName: "folder-open"; label: "选择…"; compact: true; buttonHeight: 30; outlined: true
+                                anchors.verticalCenter: parent.verticalCenter
+                                onClicked: scanFolderDialog.open()
+                            }
+                            IconButton {
+                                iconName: "refresh"; label: "立即扫描"; compact: true; buttonHeight: 30; accentFilled: true
+                                anchors.verticalCenter: parent.verticalCenter
+                                onClicked: {
+                                    if (scanInput.text.trim().length > 0) {
+                                        hub.setSetting("lastScanDir", scanInput.text.trim())
+                                        libView.scanRequested(scanInput.text.trim())
+                                        libView.scanBarOpen = false
+                                    }
                                 }
                             }
-                        }
-                        IconButton {
-                            iconName: "close"; compact: true; buttonHeight: 28
-                            anchors.verticalCenter: parent.verticalCenter
-                            onClicked: libView.scanBarOpen = false
+                            IconButton {
+                                iconName: "close"; compact: true; buttonHeight: 28
+                                anchors.verticalCenter: parent.verticalCenter
+                                onClicked: libView.scanBarOpen = false
+                            }
                         }
                     }
                 }
-            }
 
-            // Empty state
-            Rectangle {
-                visible: hub.libraryItems.length === 0
-                width: parent.width; height: 148; radius: Theme.radiusCard
-                color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
-                Column {
-                    anchors.centerIn: parent; spacing: 10
-                    Text { anchors.horizontalCenter: parent.horizontalCenter; text: "当前筛选下暂无影片"; color: Theme.ink2; font.pixelSize: 14; font.weight: Font.Medium }
-                    Text { anchors.horizontalCenter: parent.horizontalCenter; text: "点击上方「扫描目录」导入本地视频文件夹，或直接拖放媒体文件到窗口"; color: Theme.ink3; font.pixelSize: 12 }
-                    Row {
-                        anchors.horizontalCenter: parent.horizontalCenter; spacing: 8
-                        IconButton { iconName: "folder-open"; label: "选择文件夹扫描"; compact: true; accentFilled: true; onClicked: scanFolderDialog.open() }
-                        IconButton { iconName: "play"; label: "打开单个文件"; compact: true; outlined: true; onClicked: libView.openFileRequested() }
+                // Empty library state
+                Rectangle {
+                    visible: hub.libraryItems.length === 0
+                    width: parent.width; height: 148; radius: Theme.radiusCard
+                    color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    Column {
+                        anchors.centerIn: parent; spacing: 10
+                        Text { anchors.horizontalCenter: parent.horizontalCenter; text: "当前筛选下暂无影片"; color: Theme.ink2; font.pixelSize: 14; font.weight: Font.Medium }
+                        Text { anchors.horizontalCenter: parent.horizontalCenter; text: "点击上方「扫描目录」导入本地视频文件夹，或直接拖放媒体文件到窗口"; color: Theme.ink3; font.pixelSize: 12 }
+                        Row {
+                            anchors.horizontalCenter: parent.horizontalCenter; spacing: 8
+                            IconButton { iconName: "folder-open"; label: "选择文件夹扫描"; compact: true; accentFilled: true; onClicked: scanFolderDialog.open() }
+                            IconButton { iconName: "play"; label: "打开单个文件"; compact: true; outlined: true; onClicked: libView.openFileRequested() }
+                        }
                     }
                 }
             }
@@ -892,9 +1176,10 @@ Item {
             width: posterGrid.cellWidth
             height: posterGrid.cellHeight
 
-            // Poster (2:3) & Gallery (16:9) Cards
+            // Poster (2:3) & Gallery (16:9) Cards — pixel-symmetric page margin!
             PosterCard {
                 visible: !libView.listMode
+                x: libView.symmetricSidePad
                 width: libView.cardWidth
                 landscapeMode: libView.landscapeMode
                 itemData: gridCell.itemData
@@ -917,16 +1202,17 @@ Item {
                 onContextMenuRequested: function(gx, gy, item) { libView.posterContextMenuRequested(gx, gy, item) }
             }
 
-            // Compact Cinema List Row (3rd View Mode!)
+            // Compact Cinema List Row (3rd View Mode)
             Rectangle {
                 id: listRow
                 visible: libView.listMode
+                x: libView.pagePad
                 width: libView.availGridW
                 height: 64
-                radius: 11
+                radius: 8
                 color: listMa.containsMouse ? Theme.bgRaised : Qt.rgba(Theme.bgRaised.r, Theme.bgRaised.g, Theme.bgRaised.b, 0.72)
                 border.width: 1
-                border.color: listMa.containsMouse ? Theme.accent : Theme.borderSubtle
+                border.color: listMa.containsMouse ? Theme.borderStrong : Theme.borderSubtle
                 scale: (listMa.pressed && !Theme.reducedMotion) ? 0.994 : 1.0
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
@@ -961,20 +1247,18 @@ Item {
                     }
                 }
 
-                // Thumbnail
                 Rectangle {
                     id: lThumb
                     anchors.left: parent.left; anchors.leftMargin: 10; anchors.verticalCenter: parent.verticalCenter
-                    width: 84; height: 48; radius: 7
+                    width: 84; height: 48; radius: 5
                     color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
                     RoundedImage {
-                        id: lImg; anchors.fill: parent; anchors.margins: 1; radius: 6
+                        id: lImg; anchors.fill: parent; anchors.margins: 1; radius: 4
                         source: parent.parent.thumbUrl; maxDecodeWidth: 180
                     }
                     VectorIcon { visible: !lImg.ready; anchors.centerIn: parent; name: libView.isAudioContainer(parent.parent.it.container) ? "music" : "play"; size: 16; color: Theme.ink4 }
                 }
 
-                // Title + Badges + Meta
                 Column {
                     anchors.left: lThumb.right; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter
                     width: parent.width - 280; spacing: 4
@@ -1003,11 +1287,10 @@ Item {
                         Text { visible: (gridCell.itemData.year || 0) > 0; text: String(gridCell.itemData.year || ""); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11 }
                         Text { visible: (gridCell.itemData.durationSec || 0) > 1; text: Theme.formatTime(gridCell.itemData.durationSec); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11 }
                         Text { visible: (gridCell.itemData.sizeBytes || 0) > 0; text: Theme.formatSize(gridCell.itemData.sizeBytes); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11 }
-                        Text { visible: (gridCell.itemData.episodeCount || 0) > 1; text: "共 " + gridCell.itemData.episodeCount + " 集"; color: Theme.accent; font.pixelSize: 11; font.weight: Font.Medium }
+                        Text { visible: (gridCell.itemData.episodeCount || 0) > 1; text: "共 " + gridCell.itemData.episodeCount + " 集"; color: Theme.ink1; font.pixelSize: 11; font.weight: Font.Medium }
                     }
                 }
 
-                // Right Actions
                 Row {
                     z: 5
                     anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter
@@ -1052,6 +1335,15 @@ Item {
         }
         onConfirmDeleteItem: function(item) {
             libView.confirmDeleteMedia(item.path, item.title || "未命名影片")
+        }
+    }
+
+    TicketShowcaseModal {
+        id: homeTicketShowcase
+        z: 45
+        themeStyle: (hub.settings && hub.settings.ticketTheme) ? String(hub.settings.ticketTheme) : "classic"
+        onPlayRequested: function(path, title, sourceId) {
+            libView.playMedia(path, 0, false, title, sourceId || 0)
         }
     }
 }

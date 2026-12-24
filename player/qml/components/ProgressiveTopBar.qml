@@ -1,17 +1,29 @@
 import QtQuick
+import QtQuick.Window
 
+// LumaCinema v0.4 — Floating Cinema Atelier Top Navigation Bar (52px)
+// Replaces the 226px SaaS admin sidebar with a calm, full-bleed floating header:
+// - Transparent dark scrim with crisp white ink while floating over the Full-Bleed Cinema Stage
+// - Smoothly adapts to translucent Darkroom Charcoal / Ivory Paper when scrolled or on secondary routes
+// - 960x600 safe spacing with zero overlaps
 Item {
     id: bar
-    height: 56
+    height: 52
 
     property string currentRoute: "library"
     property string activeFilter: "all"
     property string searchText: ""
+    property bool overDarkHero: false
     property var targetWindow: null
-    property bool styleMenuOpen: false
     property bool searchDropOpen: false
     property var recentQueries: []
 
+    readonly property bool lightInk: bar.overDarkHero || Theme.darkMode
+    readonly property color navInk1: bar.overDarkHero ? "#f5f4f0" : Theme.ink1
+    readonly property color navInk2: bar.overDarkHero ? "#b8bcc4" : Theme.ink2
+    readonly property color navInk3: bar.overDarkHero ? "#868b96" : Theme.ink3
+
+    signal routeSelected(string route)
     signal searchSubmitted(string query)
     signal filterPicked(string filterId)
     signal openFileRequested()
@@ -21,7 +33,6 @@ Item {
     signal commandTriggered(string cmdId)
 
     onCurrentRouteChanged: {
-        styleMenuOpen = false
         searchDropOpen = false
     }
 
@@ -47,9 +58,9 @@ Item {
         onTriggered: bar.searchSubmitted(searchInput.text)
     }
 
-    // Full-area invisible backdrop dismiss overlay when either menu or search dropdown is open
+    // Full-window invisible dismiss backdrop while SearchDropdown is open
     Item {
-        visible: bar.styleMenuOpen || bar.searchDropOpen
+        visible: bar.searchDropOpen
         z: 45
         x: 0; y: 0
         width: bar.width
@@ -57,25 +68,35 @@ Item {
         MouseArea {
             anchors.fill: parent
             onClicked: {
-                bar.styleMenuOpen = false
                 bar.searchDropOpen = false
                 searchInput.focus = false
             }
         }
     }
 
-    // Progressive multi-stop translucent header backdrop
+    // Adaptive Header Backdrop: seamless dark scrim over Full-Bleed Hero vs clean frosted-tint canvas bar
     Rectangle {
         anchors.fill: parent
-        radius: Theme.radiusCanvas
+        visible: bar.overDarkHero
         gradient: Gradient {
-            GradientStop { position: 0.0;  color: Theme.darkMode ? "#fa18191c" : "#faf8f8f9" }
-            GradientStop { position: 0.62; color: Theme.darkMode ? "#e418191c" : "#e4f8f8f9" }
-            GradientStop { position: 0.88; color: Theme.darkMode ? "#8818191c" : "#88f8f8f9" }
-            GradientStop { position: 1.0;  color: "#00000000" }
+            GradientStop { position: 0.0; color: "#c807080a" }
+            GradientStop { position: 0.65; color: "#6407080a" }
+            GradientStop { position: 1.0; color: "#0007080a" }
         }
     }
 
+    Rectangle {
+        anchors.fill: parent
+        visible: !bar.overDarkHero
+        color: Theme.darkMode ? "#eb090a0c" : "#f0f4f2ed"
+        Rectangle {
+            anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+            height: 1
+            color: Theme.borderSubtle
+        }
+    }
+
+    // Drag & double-click maximize area on empty bar space
     MouseArea {
         anchors.fill: parent
         onPressed: if (bar.targetWindow) bar.targetWindow.startSystemMove()
@@ -86,154 +107,165 @@ Item {
         }
     }
 
-    // Left: Route Title + working Library Filter & Home-Style Dropdown
-    Item {
-        id: leftTitleWrap
-        anchors.left: parent.left; anchors.leftMargin: 22; anchors.verticalCenter: parent.verticalCenter
-        width: titleRow.implicitWidth; height: 30
+    // Left Cluster: Minimalist Optical Aperture Brand + 4 Primary Routes
+    Row {
+        id: leftNavCluster
+        anchors.left: parent.left
+        anchors.leftMargin: 20
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: 20
 
+        // Flat optical brand mark (zero glow, zero gradient)
+        Item {
+            width: brandRow.implicitWidth
+            height: 32
+            anchors.verticalCenter: parent.verticalCenter
+
+            Row {
+                id: brandRow
+                anchors.centerIn: parent
+                spacing: 8
+                VectorIcon {
+                    name: "aperture"
+                    size: 18
+                    color: bar.navInk1
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                    visible: bar.width >= 1060
+                    text: "LumaCinema"
+                    color: bar.navInk1
+                    font.family: Theme.fontSans
+                    font.pixelSize: 14
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: -0.2
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: bar.routeSelected("library")
+            }
+        }
+
+        // Primary 4 Routes: 放映厅 · 票夹 · 直播 · 媒体源
         Row {
-            id: titleRow
-            anchors.centerIn: parent
-            spacing: 6
-            Text {
-                text: {
-                    switch (bar.currentRoute) {
-                    case "library":   return Theme.homeStyle === "welcome" ? "欢迎" : (Theme.homeStyle === "hub" ? "媒体中心" : "片库")
-                    case "servers":   return "媒体服务器与文件"
-                    case "history":   return "播放记录"
-                    case "favorites": return "收藏"
-                    case "tickets":   return "观影票夹"
-                    case "iptv":      return "电视直播"
-                    case "settings":  return "设置"
-                    default:          return "LumaCinema"
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 4
+
+            Repeater {
+                model: [
+                    { id: "library", label: "放映厅" },
+                    { id: "tickets", label: "票夹" },
+                    { id: "iptv",    label: "直播" },
+                    { id: "servers", label: "媒体源" }
+                ]
+
+                Item {
+                    id: navTab
+                    required property var modelData
+                    readonly property bool sel: bar.currentRoute === modelData.id
+                    width: tabLbl.implicitWidth + 20
+                    height: 32
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.PageTab
+                    Accessible.name: modelData.label
+                    Keys.onReturnPressed: bar.routeSelected(modelData.id)
+                    Keys.onSpacePressed: bar.routeSelected(modelData.id)
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 6
+                        color: navTab.sel
+                               ? (bar.overDarkHero ? "#20ffffff" : Theme.bgControl)
+                               : (tabMa.containsMouse ? (bar.overDarkHero ? "#14ffffff" : Theme.bgControl) : "transparent")
+                        border.width: navTab.activeFocus ? 1.5 : 0
+                        border.color: Theme.borderFocus
+                        scale: (tabMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
+                        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                        Behavior on color { ColorAnimation { duration: Theme.durFast } }
                     }
-                }
-                color: Theme.ink1
-                font.family: Theme.fontSans
-                font.pixelSize: 16
-                font.weight: Font.DemiBold
-                anchors.verticalCenter: parent.verticalCenter
-            }
-            VectorIcon {
-                visible: bar.currentRoute === "library"
-                name: "chevron-down"
-                size: 13
-                color: Theme.ink3
-                anchors.verticalCenter: parent.verticalCenter
-            }
-        }
 
-        MouseArea {
-            enabled: bar.currentRoute === "library"
-            anchors.fill: parent
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-                bar.searchDropOpen = false
-                bar.styleMenuOpen = !bar.styleMenuOpen
-            }
-        }
-
-        Rectangle {
-            visible: bar.styleMenuOpen && bar.currentRoute === "library"
-            z: 60
-            anchors.top: parent.bottom; anchors.topMargin: 6; anchors.left: parent.left
-            width: 168; height: menuCol.implicitHeight + 12; radius: 10
-            color: Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
-
-            Column {
-                id: menuCol
-                anchors.fill: parent; anchors.margins: 6; spacing: 2
-                Text { text: "片库筛选"; color: Theme.ink3; font.pixelSize: 10; leftPadding: 10; topPadding: 2 }
-                Repeater {
-                    model: [
-                        { id: "all",       label: "全部影片" },
-                        { id: "4k",        label: "4K / HDR / DV" },
-                        { id: "series",    label: "剧集 (SxxExx)" },
-                        { id: "extras",    label: "仅看特典" },
-                        { id: "favorites", label: "仅看收藏" },
-                        { id: "unwatched", label: "仅看未看" }
-                    ]
-                    IconButton {
-                        required property var modelData
-                        width: parent.width; fullWidth: true; compact: true
-                        active: bar.activeFilter === modelData.id
-                        label: modelData.label
-                        onClicked: {
-                            bar.styleMenuOpen = false
-                            bar.filterPicked(modelData.id)
-                        }
+                    Text {
+                        id: tabLbl
+                        anchors.centerIn: parent
+                        text: navTab.modelData.label
+                        color: navTab.sel ? bar.navInk1 : (tabMa.containsMouse ? bar.navInk1 : bar.navInk2)
+                        font.family: Theme.fontSans
+                        font.pixelSize: 13
+                        font.weight: navTab.sel ? Font.DemiBold : Font.Normal
+                        Behavior on color { ColorAnimation { duration: Theme.durFast } }
                     }
-                }
-                Rectangle { width: parent.width - 12; height: 1; anchors.horizontalCenter: parent.horizontalCenter; color: Theme.borderSubtle }
-                Text { text: "首页视图样式"; color: Theme.ink3; font.pixelSize: 10; leftPadding: 10; topPadding: 2 }
-                Repeater {
-                    model: [
-                        { id: "library", label: "片库海报墙" },
-                        { id: "welcome", label: "欢迎页" },
-                        { id: "hub",     label: "媒体中心" }
-                    ]
-                    IconButton {
-                        required property var modelData
-                        width: parent.width; fullWidth: true; compact: true
-                        active: Theme.homeStyle === modelData.id
-                        label: modelData.label
-                        onClicked: {
-                            bar.styleMenuOpen = false
-                            Theme.homeStyle = modelData.id
-                            hub.setSetting("homeStyle", modelData.id)
-                        }
+
+                    // Quiet optical bottom indicator on active route
+                    Rectangle {
+                        visible: navTab.sel
+                        anchors.bottom: parent.bottom
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: tabLbl.implicitWidth * 0.72
+                        height: 1.5
+                        radius: 1
+                        color: bar.overDarkHero ? "#ffffff" : Theme.accent
+                    }
+
+                    MouseArea {
+                        id: tabMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: bar.routeSelected(navTab.modelData.id)
                     }
                 }
             }
         }
     }
 
-    // Center: Global Search Capsule dynamically anchored between left title & right controls (ZERO 960x600 overlap!)
-    Item {
-        id: searchZone
-        anchors.left: leftTitleWrap.right
-        anchors.leftMargin: 12
-        anchors.right: rightCluster.left
+    // Right Cluster: Quiet Search Trigger + Quick Routes (收藏/记录) + Actions + Theme + Settings + Window Controls
+    Row {
+        id: rightCluster
+        anchors.right: parent.right
         anchors.rightMargin: 12
         anchors.verticalCenter: parent.verticalCenter
-        height: 32
+        spacing: 4
         z: 55
 
+        // Quiet Search Input Capsule + 0ms SearchDropdown
         Item {
             id: searchAnchor
-            anchors.centerIn: parent
-            width: Math.min(360, Math.max(140, parent.width))
-            height: 32
+            width: bar.width >= 1140 ? 204 : 136
+            height: 30
+            anchors.verticalCenter: parent.verticalCenter
 
             Rectangle {
                 anchors.fill: parent
-                radius: Theme.radiusPill
-                color: Theme.bgRaised
+                radius: 8
+                color: bar.overDarkHero ? "#24090a0c" : Theme.bgRaised
                 border.width: 1
-                border.color: searchInput.activeFocus ? Theme.accent : Theme.borderSubtle
+                border.color: searchInput.activeFocus
+                              ? (bar.overDarkHero ? "#88ffffff" : Theme.accent)
+                              : (bar.overDarkHero ? "#2effffff" : Theme.borderSubtle)
+                Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
 
                 Row {
                     anchors.fill: parent
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 10
-                    spacing: 8
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 8
+                    spacing: 6
 
-                    VectorIcon { name: "search"; size: 13; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
+                    VectorIcon { name: "search"; size: 13; color: bar.navInk3; anchors.verticalCenter: parent.verticalCenter }
 
                     TextInput {
                         id: searchInput
-                        width: parent.width - (shortcutChip.visible ? 74 : 26)
+                        width: parent.width - (shortcutChip.visible ? 64 : 20)
                         anchors.verticalCenter: parent.verticalCenter
-                        color: Theme.ink1
+                        color: bar.navInk1
                         font.family: Theme.fontSans
                         font.pixelSize: 12
                         clip: true
                         onActiveFocusChanged: {
-                            if (activeFocus) {
-                                bar.styleMenuOpen = false
-                                bar.searchDropOpen = true
-                            }
+                            if (activeFocus) bar.searchDropOpen = true
                         }
                         onTextChanged: {
                             bar.searchText = text
@@ -242,9 +274,7 @@ Item {
                         }
                         onAccepted: {
                             searchDebounce.stop()
-                            if (bar.searchDropOpen && searchDropdown.activateSelected()) {
-                                return
-                            }
+                            if (bar.searchDropOpen && searchDropdown.activateSelected()) return
                             bar.recordSearchQuery(text)
                             bar.searchSubmitted(text)
                             bar.searchDropOpen = false
@@ -266,8 +296,8 @@ Item {
 
                         Text {
                             visible: searchInput.text.length === 0
-                            text: bar.currentRoute === "iptv" ? "搜索电视直播频道或分组" : "搜索影片、频道、设置或快捷操作"
-                            color: Theme.ink3
+                            text: bar.currentRoute === "iptv" ? "搜索频道" : "搜索影片"
+                            color: bar.navInk3
                             font.family: Theme.fontSans
                             font.pixelSize: 12
                             anchors.verticalCenter: parent.verticalCenter
@@ -278,12 +308,12 @@ Item {
 
                     Rectangle {
                         id: shortcutChip
-                        visible: searchAnchor.width >= 210
-                        height: 20; width: 42; radius: 5
-                        color: Theme.bgSunken
-                        border.width: 1; border.color: Theme.borderSubtle
+                        visible: searchAnchor.width >= 180
+                        height: 18; width: 38; radius: 4
+                        color: bar.overDarkHero ? "#22ffffff" : Theme.bgSunken
+                        border.width: 1; border.color: bar.overDarkHero ? "#28ffffff" : Theme.borderSubtle
                         anchors.verticalCenter: parent.verticalCenter
-                        Text { anchors.centerIn: parent; text: "Ctrl K"; color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10 }
+                        Text { anchors.centerIn: parent; text: "Ctrl K"; color: bar.navInk3; font.family: Theme.fontMono; font.pixelSize: 9 }
                     }
                 }
             }
@@ -295,8 +325,8 @@ Item {
                 recentQueries: bar.recentQueries
                 anchors.top: parent.bottom
                 anchors.topMargin: 8
-                anchors.horizontalCenter: parent.horizontalCenter
-                width: Math.min(bar.width - 32, Math.max(parent.width + 64, 380))
+                anchors.right: parent.right
+                width: Math.min(bar.width - 32, 420)
                 height: Math.min(410, 380)
                 z: 65
                 onClosed: { bar.searchDropOpen = false; searchInput.focus = false }
@@ -310,23 +340,35 @@ Item {
                 }
             }
         }
-    }
 
-    // Right: Open File + Open URL + Theme Cycle + Accent Cycle + Window Controls
-    Row {
-        id: rightCluster
-        anchors.right: parent.right
-        anchors.rightMargin: 12
-        anchors.verticalCenter: parent.verticalCenter
-        spacing: 4
+        Item { width: 4; height: 1 }
 
-        IconButton { iconName: "folder"; compact: true; tooltip: "打开本地影片"; shortcutHint: "Ctrl O"; tooltipBelow: true; onClicked: bar.openFileRequested() }
-        IconButton { iconName: "link"; compact: true; tooltip: "打开网络视频 / 直播流"; shortcutHint: "Ctrl U"; tooltipBelow: true; onClicked: bar.openUrlRequested() }
+        IconButton {
+            iconName: "heart"; compact: true; onDarkSurface: bar.lightInk
+            active: bar.currentRoute === "favorites"
+            tooltip: "我的收藏"; tooltipBelow: true
+            onClicked: bar.routeSelected("favorites")
+        }
+        IconButton {
+            iconName: "history"; compact: true; onDarkSurface: bar.lightInk
+            active: bar.currentRoute === "history"
+            tooltip: "播放记录"; tooltipBelow: true
+            onClicked: bar.routeSelected("history")
+        }
+        IconButton {
+            iconName: "folder"; compact: true; onDarkSurface: bar.lightInk
+            tooltip: "打开本地影片"; shortcutHint: "Ctrl O"; tooltipBelow: true
+            onClicked: bar.openFileRequested()
+        }
+        IconButton {
+            iconName: "link"; compact: true; onDarkSurface: bar.lightInk
+            tooltip: "打开网络流"; shortcutHint: "Ctrl U"; tooltipBelow: true
+            onClicked: bar.openUrlRequested()
+        }
         IconButton {
             iconName: Theme.darkMode ? "sun" : "moon"
-            compact: true
-            tooltip: Theme.themePreference === "system" ? "主题：跟随系统（点击切换）"
-                   : (Theme.darkMode ? "切换浅色模式" : "切换深色模式")
+            compact: true; onDarkSurface: bar.lightInk
+            tooltip: Theme.darkMode ? "切换暖纸浅色" : "切换暗房深色"
             tooltipBelow: true
             onClicked: {
                 var next = Theme.darkMode ? "light" : "dark"
@@ -336,36 +378,28 @@ Item {
             }
         }
         IconButton {
-            iconName: "palette"
-            compact: true
-            tooltip: "快速切换强调色 (" + Theme.accentLabel + ")"
-            tooltipBelow: true
-            onClicked: {
-                var list = Theme.accentSwatches
-                var idx = 0
-                for (var i = 0; i < list.length; ++i) {
-                    if (list[i].id === Theme.accentName) { idx = i; break }
-                }
-                var next = list[(idx + 1) % list.length].id
-                Theme.accentName = next
-                hub.setSetting("accentName", next)
-            }
+            iconName: "settings"; compact: true; onDarkSurface: bar.lightInk
+            active: bar.currentRoute === "settings"
+            tooltip: "偏好设置"; tooltipBelow: true
+            onClicked: bar.routeSelected("settings")
         }
 
-        Rectangle { width: 1; height: 14; color: Theme.borderSubtle; anchors.verticalCenter: parent.verticalCenter }
+        Rectangle {
+            width: 1; height: 14
+            color: bar.overDarkHero ? "#2cffffff" : Theme.borderSubtle
+            anchors.verticalCenter: parent.verticalCenter
+        }
 
-        IconButton { iconName: "minimize"; compact: true; tooltip: "最小化"; tooltipBelow: true; onClicked: if (bar.targetWindow) bar.targetWindow.showMinimized() }
+        IconButton { iconName: "minimize"; compact: true; onDarkSurface: bar.lightInk; tooltip: "最小化"; tooltipBelow: true; onClicked: if (bar.targetWindow) bar.targetWindow.showMinimized() }
         IconButton {
-            iconName: "maximize"
-            compact: true
-            tooltip: "最大化 / 还原"
-            tooltipBelow: true
+            iconName: "maximize"; compact: true; onDarkSurface: bar.lightInk
+            tooltip: "最大化 / 还原"; tooltipBelow: true
             onClicked: {
                 if (!bar.targetWindow) return
                 if (bar.targetWindow.visibility === Window.Maximized) bar.targetWindow.showNormal()
                 else bar.targetWindow.showMaximized()
             }
         }
-        IconButton { iconName: "close"; compact: true; tooltip: "关闭窗口"; tooltipBelow: true; onClicked: if (bar.targetWindow) bar.targetWindow.close() }
+        IconButton { iconName: "close"; compact: true; onDarkSurface: bar.lightInk; tooltip: "关闭窗口"; tooltipBelow: true; onClicked: if (bar.targetWindow) bar.targetWindow.close() }
     }
 }

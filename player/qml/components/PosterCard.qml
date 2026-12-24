@@ -1,13 +1,14 @@
 import QtQuick
 
-// Refined Editorial Poster Card:
-// - Clean border/elevation on bright white anime scenes (no muddy bottom stain when no progress bar!)
-// - Dedicated 1:1 Vinyl Sleeve framing for square audio album art (never stretched to 2:3 movie poster!)
-// - Tactile pointer-down press scale (0.98) + quiet unhovered favorite dot
+// LumaCinema v0.4 — Frameless Archival Poster Card
+// - Crisp 6px film-print corners (zero bubbly SaaS card rounding)
+// - Maximum 1 restrained top-right micro-tag (no rainbow badge pile)
+// - Clean 2-line typography footer (Title + Year / Rating; file size moved to DetailSheet)
+// - Pure GPU hover polish: crisp 1px edge highlight + fade-in play emblem (zero layout-shifting float!)
 Item {
     id: card
     width: 164
-    height: artHeight + 48
+    height: artHeight + 44
     activeFocusOnTab: true
     Accessible.role: Accessible.Button
     Accessible.name: (itemData && itemData.title) ? String(itemData.title) : "媒体项目"
@@ -22,7 +23,7 @@ Item {
     signal favoriteToggled(var item)
     signal contextMenuRequested(real gx, real gy, var item)
 
-    readonly property int artHeight: landscapeMode ? Math.round(width * 9 / 16) : Math.round(width * 1.40)
+    readonly property int artHeight: landscapeMode ? Math.round(width * 9 / 16) : Math.round(width * 1.44)
     readonly property bool hovered: cardMa.containsMouse || heartMa.containsMouse || playMa.containsMouse
     readonly property bool hasProgress: (itemData && (itemData.progress || 0) > 0.01 && !itemData.isWatched)
     readonly property string posterUrl: {
@@ -42,31 +43,35 @@ Item {
             || c === "opus" || c === "m4a" || c === "dsf" || c === "dff" || c === "alac" || c === "ape"
     }
 
-    function badgePriority(b) {
-        var u = String(b || "").toUpperCase()
-        if (u === "8K" || u === "4K" || u === "1080P" || u === "720P") return 10
-        if (u === "DV" || u === "HDR10+" || u === "HDR10" || u === "HDR" || u === "HLG") return 20
-        if (u === "10-BIT" || u === "12-BIT") return 30
-        if (u === "ATMOS" || u === "TRUEHD" || u === "DTS-HD" || u === "HI-RES" || u === "FLAC") return 40
-        if (u === "HEVC" || u === "AV1" || u === "AVC") return 50
-        return 60
+    // Single most-meaningful micro-tag on poster corner (zero visual noise)
+    readonly property string singleMicroTag: {
+        if (!itemData) return ""
+        if (itemData.isExtra) return "特典"
+        if ((itemData.episodeCount || 0) > 1) return "共 " + itemData.episodeCount + " 集"
+        var raw = itemData.badges || []
+        var best = ""
+        var bestRank = 999
+        for (var i = 0; i < raw.length; ++i) {
+            var u = String(raw[i] || "").toUpperCase()
+            var r = 999
+            if (isAudioItem) {
+                if (u === "HI-RES") r = 1
+                else if (u === "FLAC" || u === "DSD" || u === "ALAC") r = 2
+            } else {
+                if (u === "DV") r = 1
+                else if (u === "HDR10+" || u === "HDR10" || u === "HDR" || u === "HLG") r = 2
+                else if (u === "8K" || u === "4K") r = 3
+                else if (u === "10-BIT" || u === "12-BIT") r = 4
+                else if (u === "1080P") r = 5
+            }
+            if (r < bestRank) { bestRank = r; best = raw[i] }
+        }
+        return best
     }
 
-    function prioritizedBadges(raw) {
-        if (!raw || raw.length === 0) return []
-        var arr = raw.slice()
-        arr.sort(function(a, b) { return badgePriority(a) - badgePriority(b) })
-        var out = []
-        var hasRes = false
-        for (var i = 0; i < arr.length; ++i) {
-            var p = badgePriority(arr[i])
-            if (p === 10) {
-                if (hasRes) continue
-                hasRes = true
-            }
-            out.push(arr[i])
-        }
-        return out
+    readonly property bool microTagWarm: {
+        var u = singleMicroTag.toUpperCase()
+        return u === "DV" || u === "HDR10+" || u === "HDR10" || u === "HDR" || u === "HLG"
     }
 
     function fallbackMonogram(title) {
@@ -76,14 +81,13 @@ Item {
         return (src.length > 0 ? src.substring(0, 1) : "L").toUpperCase()
     }
 
-    function hueGradient(seed) {
+    function tonalNeutral(seed) {
         var palettes = [
-            ["#1a2333", "#2b3b54"],
-            ["#241d31", "#3b2c52"],
-            ["#192826", "#254440"],
-            ["#2f211a", "#523526"],
-            ["#26242c", "#3e3b47"],
-            ["#1c2530", "#2f4156"]
+            ["#15171c", "#22252d"],
+            ["#18161c", "#282430"],
+            ["#141918", "#202b29"],
+            ["#1b1614", "#2e2520"],
+            ["#16171b", "#25272e"]
         ]
         var h = 0
         var s = seed || "Luma"
@@ -91,7 +95,7 @@ Item {
         return palettes[Math.abs(h) % palettes.length]
     }
 
-    readonly property var grad: hueGradient(itemData.title)
+    readonly property var grad: tonalNeutral(itemData.title)
 
     Column {
         anchors.fill: parent
@@ -101,22 +105,6 @@ Item {
             id: posterWrap
             width: parent.width
             height: card.artHeight
-
-            // Subtle neutral elevation shadow (GPU Translate — zero layout reflow!)
-            Rectangle {
-                z: 0
-                x: 4
-                y: 3
-                width: parent.width - 8
-                height: parent.height - 2
-                radius: 12
-                color: Theme.darkMode ? (card.hovered ? "#54000000" : "#2c000000")
-                                      : (card.hovered ? "#240f172a" : "#140f172a")
-                transform: Translate {
-                    y: (card.hovered && !Theme.reducedMotion) ? 4 : 0
-                    Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
-                }
-            }
 
             MouseArea {
                 id: cardMa
@@ -138,16 +126,13 @@ Item {
             Rectangle {
                 id: posterBox
                 z: 1
-                width: parent.width
-                height: parent.height
-                radius: 12
+                anchors.fill: parent
+                radius: 6
                 border.width: (card.hovered || card.activeFocus) ? 1.5 : 1
-                border.color: (card.hovered || card.activeFocus) ? Theme.accent : (Theme.darkMode ? "#20ffffff" : "#1c0f172a")
-                scale: (cardMa.pressed && !Theme.reducedMotion) ? 0.98 : 1.0
-                transform: Translate {
-                    y: (card.hovered && !Theme.reducedMotion) ? -2 : 0
-                    Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
-                }
+                border.color: (card.hovered || card.activeFocus)
+                              ? (Theme.darkMode ? "#b8ffffff" : Theme.accent)
+                              : Theme.borderSubtle
+                scale: (cardMa.pressed && !Theme.reducedMotion) ? 0.982 : 1.0
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                 Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
 
@@ -156,27 +141,26 @@ Item {
                     GradientStop { position: 1.0; color: card.grad[1] }
                 }
 
-                // Video Poster / Backdrop (full bleed rounded artwork)
+                // Video Poster / Backdrop
                 RoundedImage {
                     id: posterImg
                     visible: !card.isAudioItem
                     anchors.fill: parent
                     anchors.margins: 1
-                    radius: 11
+                    radius: 5
                     source: card.isAudioItem ? "" : card.posterUrl
                     maxDecodeWidth: card.landscapeMode ? 520 : 360
                 }
 
-                // Dedicated Square Album Sleeve presentation for Audio items (no stretched 2:3 neon rectangles!)
+                // 1:1 Vinyl Sleeve presentation for lossless audio tracks
                 Item {
                     id: audioSleeve
                     visible: card.isAudioItem
                     anchors.fill: parent
                     anchors.margins: 1
 
-                    readonly property real sleeveSize: Math.min(width - 24, height - 46)
+                    readonly property real sleeveSize: Math.min(width - 24, height - 44)
 
-                    // Subtle dark vinyl disc peeking out behind album sleeve
                     Rectangle {
                         visible: !card.landscapeMode
                         width: audioSleeve.sleeveSize * 0.84
@@ -184,9 +168,9 @@ Item {
                         radius: width / 2
                         anchors.horizontalCenter: parent.horizontalCenter
                         anchors.verticalCenter: parent.verticalCenter
-                        anchors.verticalCenterOffset: -18
-                        color: "#0b0d12"
-                        border.width: 1; border.color: "#28ffffff"
+                        anchors.verticalCenterOffset: -16
+                        color: "#090a0c"
+                        border.width: 1; border.color: "#22ffffff"
                     }
 
                     Rectangle {
@@ -194,13 +178,13 @@ Item {
                         anchors.verticalCenterOffset: card.landscapeMode ? 0 : 8
                         width: audioSleeve.sleeveSize
                         height: audioSleeve.sleeveSize
-                        radius: 10
-                        color: "#151821"
-                        border.width: 1; border.color: "#36ffffff"
+                        radius: 6
+                        color: "#12141a"
+                        border.width: 1; border.color: "#2cffffff"
 
                         RoundedImage {
                             id: audioCoverImg
-                            anchors.fill: parent; anchors.margins: 1; radius: 9
+                            anchors.fill: parent; anchors.margins: 1; radius: 5
                             source: card.isAudioItem ? card.posterUrl : ""
                             maxDecodeWidth: 260
                         }
@@ -208,32 +192,32 @@ Item {
                         VectorIcon {
                             visible: !audioCoverImg.ready
                             anchors.centerIn: parent
-                            name: "music"; size: 32; color: "#55ffffff"
+                            name: "music"; size: 28; color: "#48ffffff"
                         }
                     }
                 }
 
-                // Bottom scrim ONLY when progress bar or fallback title sits on the artwork (keeps bright posters clean!)
+                // Bottom scrim ONLY when progress hairline or fallback monogram sits on artwork
                 Rectangle {
                     visible: card.hasProgress || (!card.isAudioItem && !posterImg.ready)
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                     anchors.margins: 1
-                    height: card.hasProgress ? 36 : 56; radius: 11
+                    height: card.hasProgress ? 28 : 56; radius: 5
                     gradient: Gradient {
                         GradientStop { position: 0.0; color: "#00000000" }
-                        GradientStop { position: 1.0; color: "#cc090b0f" }
+                        GradientStop { position: 1.0; color: "#cc07080a" }
                     }
                 }
 
-                // Video monogram fallback ONLY when no artwork exists
+                // Fallback monogram when no cover exists yet
                 Text {
                     visible: !card.isAudioItem && !posterImg.ready
                     anchors.centerIn: parent
-                    anchors.verticalCenterOffset: -10
+                    anchors.verticalCenterOffset: -8
                     text: card.fallbackMonogram(card.itemData.title)
-                    color: "#24ffffff"
+                    color: "#20ffffff"
                     font.family: Theme.fontSans
-                    font.pixelSize: 58
+                    font.pixelSize: 54
                     font.weight: Font.Bold
                 }
 
@@ -242,82 +226,62 @@ Item {
                     anchors.left: parent.left; anchors.right: parent.right
                     anchors.bottom: parent.bottom; anchors.margins: 10
                     text: card.itemData.title || "Untitled"
-                    color: "#f0f2f6"
-                    font.pixelSize: 12; font.weight: Font.DemiBold
+                    color: "#e6e8ec"
+                    font.pixelSize: 12; font.weight: Font.Medium
                     maximumLineCount: 2; wrapMode: Text.Wrap; elide: Text.ElideRight
                 }
 
-                // Top-left refined spec badges (clamped away from top-right favorite heart!)
-                Row {
-                    anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
-                    anchors.topMargin: 8; anchors.leftMargin: 8; anchors.rightMargin: 40
-                    spacing: 4
-                    clip: true
-                    Repeater {
-                        model: {
-                            var sorted = card.prioritizedBadges(card.itemData.badges)
-                            var out = sorted.slice(0, 2)
-                            if (card.itemData.isExtra) {
-                                out = ["特典"].concat(out.slice(0, 1))
-                            } else if ((card.itemData.episodeCount || 0) > 1) {
-                                out = ["共 " + card.itemData.episodeCount + " 集"].concat(out.slice(0, 1))
-                            }
-                            return out
-                        }
-                        Rectangle {
-                            required property string modelData
-                            height: 17; width: bTxt.implicitWidth + 9; radius: 4
-                            color: modelData === "特典" ? "#cc7c3aed"
-                                 : (modelData.indexOf("共 ") === 0 ? "#d62563eb"
-                                 : (modelData === "DV" ? "#d66d28d9"
-                                 : ((modelData === "HDR" || modelData === "HDR10+" || modelData === "HDR10" || modelData === "HLG") ? "#ccb45309"
-                                 : "#bf0e1016")))
-                            border.width: 1; border.color: "#28ffffff"
-                            Text {
-                                id: bTxt
-                                anchors.centerIn: parent
-                                text: modelData
-                                color: "#f3f5f8"
-                                font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold
-                            }
-                        }
+                // Single quiet top-right technical micro-tag (zero overlap with top-left heart!)
+                Rectangle {
+                    visible: card.singleMicroTag.length > 0
+                    anchors.top: parent.top; anchors.right: parent.right
+                    anchors.topMargin: 8; anchors.rightMargin: 8
+                    height: 18; width: Math.min(parent.width - 48, tagTxt.implicitWidth + 10); radius: 4
+                    color: "#cf090a0c"
+                    border.width: 1; border.color: card.microTagWarm ? "#55d99a26" : "#22ffffff"
+                    Text {
+                        id: tagTxt
+                        anchors.centerIn: parent
+                        width: Math.min(implicitWidth, parent.width - 8)
+                        elide: Text.ElideRight
+                        text: card.singleMicroTag
+                        color: card.microTagWarm ? "#f5c451" : "#e5e6e8"
+                        font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold
                     }
                 }
 
-                // Watched checkmark pill (quiet dark translucent dot)
+                // Quiet watched indicator dot
                 Rectangle {
                     visible: !!card.itemData.isWatched && !card.hasProgress
                     anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 8
-                    width: 20; height: 20; radius: 10
-                    color: "#d416a34a"
-                    border.width: 1; border.color: "#55ffffff"
-                    VectorIcon { anchors.centerIn: parent; name: "check"; size: 11; color: "#ffffff" }
+                    width: 18; height: 18; radius: 9
+                    color: "#cc15803d"
+                    border.width: 1; border.color: "#44ffffff"
+                    VectorIcon { anchors.centerIn: parent; name: "check"; size: 10; color: "#ffffff" }
                 }
 
-                // Playback Progress bar
+                // Razor-thin 2px optical progress line
                 Rectangle {
                     visible: card.hasProgress
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                    anchors.leftMargin: 8; anchors.rightMargin: 8; anchors.bottomMargin: 7
-                    height: 3; radius: 1.5; color: "#44ffffff"
+                    anchors.leftMargin: 8; anchors.rightMargin: 8; anchors.bottomMargin: 8
+                    height: 2; radius: 1; color: "#40ffffff"
                     Rectangle {
-                        height: parent.height; radius: 1.5
+                        height: parent.height; radius: 1
                         width: parent.width * Math.min(1.0, card.itemData.progress || 0)
                         color: "#ffffff"
                     }
                 }
             }
 
-            // Tasteful Favorite Heart (fixed 28x28 GPU-scaled pill: 0.785 resting -> 1.0 hover, zero layout thrash!)
+            // Top-Left Favorite Heart (fixed 28x28 GPU-scaled, cleanly separated from top-right micro-tag)
             Rectangle {
                 z: 10
-                anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 8
-                width: 28
-                height: 28
-                radius: 14
+                anchors.top: parent.top; anchors.left: parent.left; anchors.margins: 8
+                width: 28; height: 28; radius: 14
                 visible: card.hovered || !!card.itemData.isFavorite
-                color: !!card.itemData.isFavorite ? (card.hovered ? "#e8e11d48" : "#c4be123c") : "#c4101218"
-                border.width: 1; border.color: "#38ffffff"
+                color: !!card.itemData.isFavorite ? (card.hovered ? "#e6c82822" : "#c0a81d18") : "#c0090a0c"
+                border.width: 1; border.color: "#32ffffff"
                 scale: (heartMa.pressed && !Theme.reducedMotion) ? 0.90 : (card.hovered ? 1.0 : 0.785)
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
 
@@ -337,18 +301,18 @@ Item {
                 }
             }
 
-            // Hover Quick-Play Button (fades & scales subtly from 0.92 -> 1.0)
+            // Quiet Hover Quick-Play Button (GPU opacity + scale only)
             Rectangle {
                 z: 10
                 anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 10
-                width: 34; height: 34; radius: 17
+                width: 32; height: 32; radius: 16
                 visible: opacity > 0.01
                 opacity: card.hovered ? 1.0 : 0.0
                 scale: (playMa.pressed && !Theme.reducedMotion) ? 0.92 : (card.hovered ? 1.0 : 0.92)
-                color: "#f4ffffff"
+                color: "#f5f4f0"
                 Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
-                VectorIcon { anchors.centerIn: parent; name: "play"; size: 13; color: "#0c0d10" }
+                VectorIcon { anchors.centerIn: parent; name: "play"; size: 12; color: "#090a0c" }
                 MouseArea {
                     id: playMa
                     anchors.fill: parent
@@ -359,7 +323,7 @@ Item {
             }
         }
 
-        // Card Typography Footer (clean 2-row hierarchy with tabular monospace metadata)
+        // Restrained Editorial Footer: Title + Year · Rating (file size belongs in DetailSheet!)
         Column {
             width: parent.width
             spacing: 2
@@ -370,29 +334,19 @@ Item {
                 font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.Medium
                 elide: Text.ElideRight
             }
-            Row {
+            Text {
                 width: parent.width
-                clip: true
-                spacing: 6
-                Text {
-                    visible: (card.itemData.rating || 0) > 0.05
-                    text: "★ " + Number(card.itemData.rating || 0).toFixed(1)
-                    color: Theme.badgeHdr; font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.DemiBold
-                }
-                Text {
-                    visible: !!(card.itemData.year && card.itemData.year > 0)
-                    text: card.itemData.year ? String(card.itemData.year) : ""
-                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
-                }
-                Text {
-                    visible: !!(card.itemData.seasonEpisode && card.itemData.seasonEpisode.length > 0)
-                    text: card.itemData.seasonEpisode || ""
-                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
-                }
-                Text {
-                    visible: (card.itemData.sizeBytes || 0) > 0
-                    text: Theme.formatSize(card.itemData.sizeBytes)
-                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                elide: Text.ElideRight
+                color: Theme.ink3
+                font.family: Theme.fontMono; font.pixelSize: 11
+                text: {
+                    var parts = []
+                    if (card.itemData.year && card.itemData.year > 0) parts.push(String(card.itemData.year))
+                    if ((card.itemData.rating || 0) > 0.05) parts.push("★ " + Number(card.itemData.rating).toFixed(1))
+                    if (card.itemData.seasonEpisode && card.itemData.seasonEpisode.length > 0) parts.push(card.itemData.seasonEpisode)
+                    if (parts.length === 0 && (card.itemData.durationSec || 0) > 30) parts.push(Theme.formatTime(card.itemData.durationSec))
+                    if (parts.length === 0 && card.itemData.container) parts.push(String(card.itemData.container).toUpperCase())
+                    return parts.join(" · ")
                 }
             }
         }

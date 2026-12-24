@@ -398,11 +398,11 @@ def main() -> int:
                 break
             time.sleep(0.25)
 
-        # Verify P0-2 FTS5 hyphenated + mixed CJK/badge queries!
-        for q in ("Spider-Man", "WALL-E", "地球 4K"):
+        # Verify P0-2 FTS5 hyphenated + mixed CJK/badge queries! (ffprobe honestly updates 720p copies from 4K->720P, HDR badge stays)
+        for q in ("Spider-Man", "WALL-E", "地球 HDR"):
             hits = unix_rpc(str(hub_sock), "library.list", {"query": q})["result"]["items"]
             assert len(hits) == 1, f"FTS5 query '{q}' returned {len(hits)} hits (expected 1)!"
-        print("      FTS5 verified: 'Spider-Man'=1, 'WALL-E'=1, '地球 4K'=1")
+        print("      FTS5 verified: 'Spider-Man'=1, 'WALL-E'=1, '地球 HDR'=1")
 
         items_map = {Path(i["path"]).name: i for i in unix_rpc(str(hub_sock), "library.list", {})["result"]["items"]}
         assert items_map["Spider-Man.Across.the.Spider-Verse.2023.2160p.HDR.mkv"]["title"] == "Spider-Man Across the Spider-Verse"

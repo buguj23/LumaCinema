@@ -7,6 +7,7 @@
 #include <QProcess>
 #include <QString>
 #include <QStringList>
+#include <atomic>
 #include <memory>
 
 class QTimer;
@@ -27,16 +28,30 @@ struct DirectHdrLaunchParams {
     QString shaderPreset;
     QString interpolationMode;
     QString interpScriptFile;
+    QString interpColorUserData;
     QStringList presetShaderFiles;
     double volume = 100.0;
     bool muted = false;
+    QString replayGainMode;
     double speed = 1.0;
     double subDelay = 0.0;
     double audioDelay = 0.0;
+    double subScale = 1.0;
+    int subPos = 96;
+    QString subFont;
+    QString subColor;
+    double subBorderSize = 2.2;
+    double subBgOpacity = 0.0;
+    bool subAssPreserve = true;
+    int secondarySubtitleTrack = 0;
+    QString secondarySubPos;
     bool hdrSubtitleDim = true;
     bool isHdr = false;
     bool sdrToHdrEnabled = false;
     int sdrToHdrPeak = 500;
+    QString aspectMode;
+    double videoZoom = 0.0;
+    int videoRotate = 0;
     double startPosition = 0.0;
     int activeAudioTrack = 0;
     int activeSubtitleTrack = 0;
@@ -50,10 +65,11 @@ struct DirectHdrLaunchParams {
 };
 
 // Dedicated subprocess & IPC manager for Cinema Direct HDR (mpv --vo=gpu-next):
-// - Probes & caches healthy system mpv binary (avoids broken ~/.local/bin/mpv)
+// - Probes & caches healthy system mpv binary ASYNCHRONOUSLY off the GUI thread (ZERO main-thread stall!)
+// - Non-blocking launch() with unique per-generation IPC sockets (ZERO stop(true) freeze!)
 // - Passes HTTP auth headers strictly via atomic 0600 temp include file (ZERO TOCTOU, ZERO config injection!)
-// - Forwards playback controls (pause/seek/volume/mute/speed) via async IPC
-// - Polls time-pos + pause asynchronously off the GUI thread so MPRIS & progress stay accurate
+// - Full mpv v0.42+ Wayland wp_color_management_v1 dynamic HDR (target-colorspace-hint-mode=source-dynamic),
+//   native linear HDR subtitle dimming (sub-hdr-peak=sdr), neural GLSL & RIFE/MVTools VapourSynth support
 class DirectHdrLauncher : public QObject {
     Q_OBJECT
 
@@ -83,6 +99,7 @@ signals:
     void processError(const QString &message);
 
 private:
+    static void prewarmMpvBinaryAsync();
     static QString findWorkingMpvBinary(QString *diagOut = nullptr);
     static QString sanitizeHeaderValue(const QString &raw);
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
@@ -95,6 +112,7 @@ private:
     QString m_headerCfgPath;
     QString m_hwdecReason;
     double m_lastSyncedPos = -1.0;
+    uint64_t m_launchGen = 0;
     bool m_active = false;
     bool m_paused = false;
     std::shared_ptr<SafeEmitter<DirectHdrLauncher>> m_emitter;

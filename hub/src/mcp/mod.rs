@@ -262,11 +262,11 @@ async fn handle_http_conn(
     }
 
     // Strict CSRF, DNS rebinding, and constant-time Bearer Token enforcement
-    if http_method != "POST" || http_path != "/mcp" {
+    if http_path != "/mcp" {
         return write_http(
             reader.get_mut(),
-            "405 Method Not Allowed",
-            r#"{"error":"Only POST /mcp is accepted"}"#,
+            "404 Not Found",
+            r#"{"error":"MCP endpoint is /mcp"}"#,
         )
         .await;
     }
@@ -281,20 +281,35 @@ async fn handle_http_conn(
         )
         .await;
     }
-    if !content_type.to_ascii_lowercase().starts_with("application/json") {
-        return write_http(
-            reader.get_mut(),
-            "415 Unsupported Media Type",
-            r#"{"error":"Content-Type must be application/json"}"#,
-        )
-        .await;
-    }
     let expected_auth = format!("Bearer {auth_token}");
     if !constant_time_auth_eq(&auth_hdr, &expected_auth) {
         return write_http(
             reader.get_mut(),
             "401 Unauthorized",
             r#"{"error":"Missing or invalid Bearer token"}"#,
+        )
+        .await;
+    }
+    // MCP 2025-06-18 Streamable HTTP: DELETE /mcp closes session cleanly; GET /mcp returns 405 (stateless server)
+    if http_method == "DELETE" {
+        let resp = "HTTP/1.1 200 OK\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        reader.get_mut().write_all(resp.as_bytes()).await?;
+        reader.get_mut().flush().await?;
+        return Ok(());
+    }
+    if http_method != "POST" {
+        return write_http(
+            reader.get_mut(),
+            "405 Method Not Allowed",
+            r#"{"error":"Only POST /mcp (and DELETE /mcp) are accepted"}"#,
+        )
+        .await;
+    }
+    if !content_type.to_ascii_lowercase().starts_with("application/json") {
+        return write_http(
+            reader.get_mut(),
+            "415 Unsupported Media Type",
+            r#"{"error":"Content-Type must be application/json"}"#,
         )
         .await;
     }
@@ -442,7 +457,7 @@ async fn handle_mcp_jsonrpc(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "protocolVersion": "2025-03-26",
+                "protocolVersion": "2025-06-18",
                 "serverInfo": { "name": "luma-cinema-mcp", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": { "tools": {} }
             }
@@ -473,11 +488,14 @@ async fn handle_mcp_jsonrpc(
                                 "action": {
                                     "type": "string",
                                     "enum": [
-                                        "open", "play", "pause", "toggle_pause", "stop", "seek",
-                                        "set_volume", "set_speed", "set_hdr_tone_mode", "set_cas_strength",
-                                        "set_ab_compare", "set_hdr_analysis_mode", "set_aspect_mode",
-                                        "set_shader_preset", "set_route", "set_theme", "set_drawer",
-                                        "set_overlay", "resize_window", "toggle_stats"
+                                        "open", "load_live", "play", "pause", "toggle_pause", "stop", "seek",
+                                        "set_volume", "set_speed", "set_hdr_tone_mode", "tone_mapping",
+                                        "set_cas_strength", "set_ab_compare", "set_hdr_analysis_mode",
+                                        "set_aspect_mode", "set_shader_preset", "set_interpolation_mode",
+                                        "refresh_custom_shaders", "toggle_custom_shader", "clear_custom_shaders",
+                                        "cycle_ab_loop", "select_sub", "direct_hdr",
+                                        "set_route", "set_theme", "set_drawer", "set_overlay",
+                                        "resize_window", "toggle_stats"
                                     ]
                                 },
                                 "path": { "type": "string", "description": "Media file path or stream URL for action=open" },

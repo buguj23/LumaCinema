@@ -1,7 +1,7 @@
 import QtQuick
 import "../components"
 
-// MyPlayerGO-inspired Spinning Vinyl Record Turntable + Real Album Cover + Animated Tonearm for Audio-Only Playback
+// Spinning Vinyl Record Turntable + Real Album Cover + Animated Tonearm for Audio-Only Playback
 Item {
     id: stage
     anchors.fill: parent

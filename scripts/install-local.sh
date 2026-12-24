@@ -57,10 +57,10 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
         rm -f "$SERVICE_FILE"
         systemctl --user daemon-reload 2>/dev/null || true
     fi
+    rm -rf "${PREFIX}/share/lumacinema"
     rm -f \
         "${PREFIX}/bin/luma-cinema" \
         "${PREFIX}/bin/luma-hub" \
-        "${PREFIX}/share/lumacinema/shaders/luma_direct_pipeline.glsl" \
         "${PREFIX}/share/applications/io.lumacinema.LumaCinema.desktop" \
         "${PREFIX}/share/icons/hicolor/scalable/apps/io.lumacinema.LumaCinema.svg" \
         "${PREFIX}/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml"

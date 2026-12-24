@@ -53,6 +53,11 @@ void testHwDecRouter() {
     expect(hevcDirect.hwdecOption.startsWith(QStringLiteral("vulkan")),
            "HwDecRouter routes HEVC on NVIDIA Direct HDR to vulkan chain");
 
+    const auto vp9Direct = HwDecRouter::decide(RenderBackendMode::CinemaDirectWaylandVk,
+                                               QStringLiteral("vp9"), true, true);
+    expect(vp9Direct.hwdecOption.startsWith(QStringLiteral("nvdec")),
+           "HwDecRouter routes VP9 on NVIDIA Direct HDR to nvdec (not unsupported Vulkan Video)");
+
     const auto embeddedNv = HwDecRouter::decide(RenderBackendMode::EmbeddedQtGL,
                                                 QStringLiteral("hevc"), true, true);
     expect(embeddedNv.hwdecOption.startsWith(QStringLiteral("nvdec")),
@@ -313,6 +318,38 @@ void testMediaLibraryModel() {
     model.setSortAsc(false);
     expect(model.itemAt(0).value(QStringLiteral("title")).toString() == QStringLiteral("Alpha"),
            "MediaLibraryModel sorts by file size descending");
+
+    // v0.4 Series regressions: Ep1 finished -> Ep2 rep, natural numeric S01E20 < S01E100, year-aware grouping
+    MediaLibraryModel v04Model;
+    QVariantList epItems;
+    auto ep1 = makeItem(QStringLiteral("/v/show_01.mkv"), QStringLiteral("Starlight"), QStringLiteral("S01E01"));
+    ep1[QStringLiteral("isWatched")] = true;
+    ep1[QStringLiteral("year")] = 2024;
+    auto ep2 = makeItem(QStringLiteral("/v/show_02.mkv"), QStringLiteral("Starlight"), QStringLiteral("S01E02"));
+    ep2[QStringLiteral("year")] = 2024;
+    auto ep20 = makeItem(QStringLiteral("/v/show_20.mkv"), QStringLiteral("Starlight"), QStringLiteral("S01E20"));
+    ep20[QStringLiteral("year")] = 2024;
+    auto ep100 = makeItem(QStringLiteral("/v/show_100.mkv"), QStringLiteral("Starlight"), QStringLiteral("S01E100"));
+    ep100[QStringLiteral("year")] = 2024;
+    auto remake = makeItem(QStringLiteral("/v/show_1999.mkv"), QStringLiteral("Starlight"), QStringLiteral("S01E01"));
+    remake[QStringLiteral("year")] = 1999;
+    epItems << ep1 << ep100 << ep20 << ep2 << remake;
+    v04Model.setRawItems(epItems);
+    expect(v04Model.rowCount() == 2,
+           "MediaLibraryModel separates series sharing a title across distinct release years");
+    QVariantMap s2024;
+    for (int i = 0; i < v04Model.rowCount(); ++i) {
+        if (v04Model.itemAt(i).value(QStringLiteral("year")).toInt() == 2024) {
+            s2024 = v04Model.itemAt(i);
+        }
+    }
+    const QVariantList s2024Eps = s2024.value(QStringLiteral("episodes")).toList();
+    expect(s2024.value(QStringLiteral("seasonEpisode")).toString() == QStringLiteral("S01E02"),
+           "MediaLibraryModel advances series representative from watched S01E01 to unwatched S01E02");
+    expect(s2024Eps.size() == 4 &&
+               s2024Eps.at(2).toMap().value(QStringLiteral("seasonEpisode")).toString() == QStringLiteral("S01E20") &&
+               s2024Eps.at(3).toMap().value(QStringLiteral("seasonEpisode")).toString() == QStringLiteral("S01E100"),
+           "MediaLibraryModel sorts episodes naturally (S01E20 before S01E100)");
 }
 
 void testSingleInstanceGuard() {

@@ -21,6 +21,7 @@ class VulkanTelemetry : public QObject {
     Q_PROPERTY(double vramUsageRatio READ vramUsageRatio NOTIFY telemetryChanged)
     Q_PROPERTY(QString budgetTier READ budgetTier NOTIFY telemetryChanged)
     Q_PROPERTY(bool supportsVulkanVideo READ supportsVulkanVideo NOTIFY telemetryChanged)
+    Q_PROPERTY(bool dp4aSupported READ dp4aSupported NOTIFY telemetryChanged)
     Q_PROPERTY(bool heavyAiAllowed READ heavyAiAllowed NOTIFY telemetryChanged)
     Q_PROPERTY(bool initialized READ initialized NOTIFY telemetryChanged)
     Q_PROPERTY(QVariantList gpuList READ gpuList NOTIFY telemetryChanged)
@@ -38,6 +39,8 @@ public:
     double vramUsageRatio() const { return m_vramBudgetMB > 0.0 ? (m_vramUsedMB / m_vramBudgetMB) : 0.0; }
     QString budgetTier() const { return m_budgetTier; }
     bool supportsVulkanVideo() const { return m_supportsVulkanVideo; }
+    bool dp4aSupported() const { return m_dp4aSupported; }
+    bool supportsVulkanVideoCodec(const QString &codec) const;
     bool heavyAiAllowed() const { return m_heavyAiAllowed; }
     bool initialized() const { return m_initialized; }
     QVariantList gpuList() const { return m_gpuList; }
@@ -62,6 +65,10 @@ private:
     double m_vramTotalMB = 0.0;
     QString m_budgetTier = QStringLiteral("idle");
     bool m_supportsVulkanVideo = false;
+    bool m_supportsVkH264 = false;
+    bool m_supportsVkH265 = false;
+    bool m_supportsVkAv1 = false;
+    bool m_dp4aSupported = false;
     bool m_heavyAiAllowed = false;
     QVariantList m_gpuList;
 };

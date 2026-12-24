@@ -26,6 +26,11 @@ Window {
     property bool alwaysOnTop: false
     property bool isFullscreen: win.visibility === Window.FullScreen
 
+    // Preserve LibraryView state across lazy route switches (scroll position & active Hero index)
+    property real savedLibraryScrollY: 0
+    property int savedHeroIndex: 0
+    property real libraryScrollY: 0
+
     property string activeSettingsSection: "appearance"
     property string toastText: ""
     property bool toastError: false
@@ -36,6 +41,7 @@ Window {
             hub.refreshLibrary(activeSearchQuery, activeLibFilter, activeFolderFilter)
             hub.refreshFolders()
             hub.refreshHistory()
+            hub.refreshTickets()
         } else if (route === "favorites") {
             hub.refreshFavorites()
         } else if (route === "tickets") {
@@ -51,9 +57,9 @@ Window {
         }
     }
 
-    // Pause background video whenever leaving "player" route & keep lazy-loaded views fresh with Hub!
+    // Pause background video when leaving "player" — NEVER pause background Hi-Res audio playback!
     onCurrentRouteChanged: {
-        if (currentRoute !== "player" && player.hasMedia && !player.paused && !player.directHdrActive) {
+        if (currentRoute !== "player" && player.hasMedia && !player.paused && !player.directHdrActive && !player.isAudioOnly) {
             player.setPaused(true)
         }
         syncRouteData(currentRoute)
@@ -91,7 +97,6 @@ Window {
         }
     }
 
-    // Replays local OR authenticated remote WebDAV/Jellyfin streams cleanly from Library/History/Favorites/Tickets!
     function playMediaSmart(path, resumeSec, directHdr, displayTitle, sourceId) {
         if (!path || path.length === 0) return
         if (path.indexOf("http://") === 0 || path.indexOf("https://") === 0) {
@@ -107,8 +112,7 @@ Window {
         return /\.(srt|ass|ssa|vtt|sup|sub|idx)(\?.*)?$/.test(lower)
     }
 
-    // Only runs on startup settings load or reset (NEVER replayed on individual setSetting writes -> ZERO OSD spam!)
-    // Always resets missing keys back to canonical defaults so "Reset All Defaults" takes effect immediately!
+    // Restores persisted settings once on Hub startup or after reset (zero OSD spam)
     function applyPersistedSettings() {
         player.beginSettingsRestore()
 
@@ -119,7 +123,7 @@ Window {
             var dm = hub.getSetting("darkMode", "")
             if (dm === "0") Theme.applyThemePreference("light", desktop.systemDark)
             else if (dm === "1") Theme.applyThemePreference("dark", desktop.systemDark)
-            else Theme.applyThemePreference("light", desktop.systemDark)
+            else Theme.applyThemePreference("dark", desktop.systemDark)
         }
 
         Theme.accentName = hub.getSetting("accentName", "graphite") || "graphite"
@@ -137,7 +141,7 @@ Window {
         Theme.reducedMotion = (rm === "1")
 
         player.setToneMode(hub.getSetting("toneMode", "standard") || "standard")
-        player.setToneMapping(hub.getSetting("toneMapping", "bt.2390") || "bt.2390")
+        player.setToneMapping(hub.getSetting("toneMapping", "spline") || "spline")
         player.setGamutMode(hub.getSetting("gamutMode", "perceptual") || "perceptual")
         player.setShaderPreset(hub.getSetting("shaderPreset", "none") || "none")
         player.setInterpolationMode(hub.getSetting("interpolationMode", "off") || "off")
@@ -216,7 +220,6 @@ Window {
 
     Connections {
         target: hub
-        // Strictly listens to settingsLoaded (startup & reset), NEVER replays 20+ settings on local toggles!
         function onSettingsLoaded() { win.applyPersistedSettings() }
         function onToastMessage(msg, isError) { win.showToast(msg, isError) }
         function onResolvedStreamReady(path, resumeSec, title, httpHeaders, sourceId) {
@@ -267,7 +270,7 @@ Window {
         }
     }
 
-    // Window-level Shortcuts (MyPlayerGO full keyboard layout!)
+    // Window-level Cinema Keyboard Shortcuts
     Shortcut {
         sequence: "Ctrl+K"
         enabled: !confirmDlg.open && !ticketModal.open
@@ -317,7 +320,7 @@ Window {
     Shortcut { sequence: "S";           enabled: win.playerShortcutsReady; onActivated: player.takeScreenshot("") }
     Shortcut { sequence: ".";           enabled: win.playerShortcutsReady; onActivated: { player.frameStep(); playerView.pokeChrome() } }
     Shortcut { sequence: ",";           enabled: win.playerShortcutsReady; onActivated: { player.frameBackStep(); playerView.pokeChrome() } }
-    // MyPlayerGO 0..9 jump to 0%..90% of video; Alt+0..3 select HDR scope modes directly
+    // 0..9 jump to 0%..90% of video; Alt+0..3 select HDR optical scope modes directly
     Shortcut { sequence: "0"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.0) }
     Shortcut { sequence: "1"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.1) }
     Shortcut { sequence: "2"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.2) }
@@ -339,6 +342,7 @@ Window {
             if (ticketModal.open) { ticketModal.open = false; return }
             if (openUrlModal.open) { openUrlModal.open = false; return }
             if (ctxMenu.open) { ctxMenu.dismiss(); return }
+            if (libLoader.item && libLoader.item.showcaseOpen) { libLoader.item.closeShowcase(); return }
             if (libLoader.item && libLoader.item.detailOpen) { libLoader.item.closeDetail(); return }
             if (favLoader.item && favLoader.item.detailOpen) { favLoader.item.closeDetail(); return }
             if (ticketsLoader.item && ticketsLoader.item.showcaseOpen) { ticketsLoader.item.closeShowcase(); return }
@@ -378,7 +382,7 @@ Window {
         id: rootScope
         anchors.fill: parent
 
-        // LAYER 0: PlayerView (MpvVideoItem inside is lazily mounted only once player.engineActive is true!)
+        // LAYER 0: PlayerView (MpvVideoItem lazily mounted once engineActive is true)
         PlayerView {
             id: playerView
             anchors.fill: parent
@@ -397,261 +401,324 @@ Window {
             onOpenTicketModal: function(path, title, specs, sourceId, ts) { ticketModal.openFor(path, title, specs, sourceId, ts) }
         }
 
-        // LAYER 1: Two-Column Shell (Sidebar + Rounded Canvas Card with ON-DEMAND Lazy Loaders!)
-        Item {
+        // LAYER 1: Full-Bleed Cinema Atelier Shell (No SaaS Sidebar, No Nested Rounded Canvas!)
+        Rectangle {
             id: shellView
             anchors.fill: parent
             z: 10
             visible: win.currentRoute !== "player"
+            color: Theme.bgCanvas
+            clip: true
 
-            Rectangle { anchors.fill: parent; color: Theme.bgWindow }
+            // On-demand lazy route Loaders — only the active route is instantiated
+            Loader {
+                id: libLoader
+                anchors.fill: parent
+                active: win.currentRoute === "library"
+                sourceComponent: LibraryView {
+                    folderFilter: win.activeFolderFilter
+                    activeFilter: win.activeLibFilter
+                    searchQuery: win.activeSearchQuery
+                    initialScrollY: win.savedLibraryScrollY
+                    initialHeroIndex: win.savedHeroIndex
+                    onScrollPositionUpdated: function(yVal) {
+                        win.libraryScrollY = yVal
+                        win.savedLibraryScrollY = yVal
+                    }
+                    onHeroIndexUpdated: function(idx) { win.savedHeroIndex = idx }
+                    onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
+                        win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                    }
+                    onPlayQueue: function(items, startIdx) {
+                        var paths = [], titles = [], sids = []
+                        for (var i = 0; i < items.length; ++i) {
+                            if (items[i] && items[i].path) {
+                                paths.push(items[i].path)
+                                titles.push(items[i].title || "")
+                                sids.push(items[i].sourceId || 0)
+                            }
+                        }
+                        if (paths.length > 0) {
+                            var idx = Math.max(0, Math.min(startIdx, paths.length - 1))
+                            player.setQueue(paths, titles, idx, sids, [])
+                            var chosen = items[idx]
+                            win.playMediaSmart(chosen.path, chosen.resumeSec || 0, false, chosen.title || "", chosen.sourceId || 0)
+                        }
+                    }
+                    onScanRequested: function(folderPath) { hub.scanFolder(folderPath) }
+                    onOpenFileRequested: fileDialog.open()
+                    onOpenUrlRequested: openUrlModal.showModal()
+                    onOpenHistoryRequested: win.currentRoute = "history"
+                    onOpenFavoritesRequested: win.currentRoute = "favorites"
+                    onOpenServersRequested: win.currentRoute = "servers"
+                    onOpenTicketsRequested: win.currentRoute = "tickets"
+                    onFolderFilterSelected: function(f) { win.activeFolderFilter = f }
+                    onClearFolderFilterRequested: win.activeFolderFilter = ""
+                    onRemoveFolderBookmarkRequested: function(folderPath, folderName) {
+                        confirmDlg.ask(
+                            "移除目录收藏",
+                            "确定移除目录「" + folderName + "」？该目录下的入库影片记录也会一并从片库中清理（不会删除磁盘原文件）。",
+                            "移除目录",
+                            function() {
+                                if (win.activeFolderFilter === folderPath) win.activeFolderFilter = ""
+                                hub.removeFolderBookmark(folderPath, true)
+                            }
+                        )
+                    }
+                    onFilterChanged: function(f) { win.activeLibFilter = f }
+                    onConfirmDeleteMedia: function(path, title) {
+                        confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
+                            hub.deleteMediaItem(path)
+                        })
+                    }
+                    onPosterContextMenuRequested: function(gx, gy, item) {
+                        if (!item || !item.path) return
+                        ctxMenu.popup(gx, gy, [
+                            { icon: "play",     label: "立即播放", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0) } },
+                            { icon: "sparkles", label: desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, true, item.title || "", item.sourceId || 0) } },
+                            { separator: true },
+                            { icon: "heart",    label: item.isFavorite ? "取消收藏" : "加入收藏", callback: function() { hub.toggleFavorite(item.path, item.sourceId || 0) } },
+                            { icon: "check",    label: item.isWatched ? "标为未看" : "标为已看", callback: function() { hub.toggleWatched(item.path) } },
+                            { icon: "external", label: "在文件管理器中显示", callback: function() { desktop.revealInFileManager(item.path) } },
+                            { icon: "copy",     label: "复制文件路径", callback: function() { desktop.copyText(item.path); win.showToast("路径已复制到剪贴板", false) } },
+                            { separator: true },
+                            { icon: "trash",    label: "移出片库", danger: true, callback: function() {
+                                confirmDlg.ask("移出片库", "确定将「" + (item.title || "未命名") + "」从片库中移除？", "移出", function() { hub.deleteMediaItem(item.path) })
+                            } }
+                        ])
+                    }
+                }
+            }
 
-            Sidebar {
-                id: sidebar
+            Loader {
+                anchors.fill: parent
+                active: win.currentRoute === "servers"
+                sourceComponent: ServersView {
+                    onPlayMedia: function(path, resumeSec, directHdr, title, httpHeaders, sourceId) {
+                        win.openAndPlay(path, resumeSec, directHdr, title, httpHeaders, sourceId, false)
+                    }
+                    onConfirmDeleteSource: function(id, name) {
+                        confirmDlg.ask("删除媒体服务器", "确定删除服务器「" + name + "」及其保存的认证凭据？", "删除", function() {
+                            hub.deleteRemoteSource(id)
+                        })
+                    }
+                }
+            }
+
+            Loader {
+                anchors.fill: parent
+                active: win.currentRoute === "history"
+                sourceComponent: HistoryView {
+                    onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
+                        win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                    }
+                    onConfirmClearHistory: confirmDlg.ask("清空播放记录", "确定清空所有历史观看进度？此操作不可撤销。", "全部清空", function() {
+                        hub.clearHistory()
+                    })
+                }
+            }
+
+            Loader {
+                id: favLoader
+                anchors.fill: parent
+                active: win.currentRoute === "favorites"
+                sourceComponent: FavoritesView {
+                    onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
+                        win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                    }
+                    onConfirmDeleteMedia: function(path, title) {
+                        confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
+                            hub.deleteMediaItem(path)
+                        })
+                    }
+                }
+            }
+
+            Loader {
+                id: ticketsLoader
+                anchors.fill: parent
+                active: win.currentRoute === "tickets"
+                sourceComponent: TicketWalletView {
+                    onOpenNewTicketModal: ticketModal.openFor("", "", "", 0, -1.0)
+                    onConfirmDeleteTicket: function(id, title) {
+                        confirmDlg.ask("删除观影票根", "确定删除纪念票根「" + title + "」？", "删除", function() {
+                            hub.deleteTicket(id)
+                        })
+                    }
+                    onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
+                        win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                    }
+                }
+            }
+
+            Loader {
+                id: iptvLoader
+                anchors.fill: parent
+                active: win.currentRoute === "iptv"
+                sourceComponent: IptvView {
+                    onPlayChannel: function(url, name) {
+                        var chPaths = [], chTitles = [], startIdx = 0
+                        for (var i = 0; i < hub.iptvChannels.length; ++i) {
+                            var ch = hub.iptvChannels[i]
+                            chPaths.push(ch.url)
+                            chTitles.push(ch.name)
+                            if (ch.url === url) startIdx = i
+                        }
+                        if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], [])
+                        win.openAndPlay(url, 0, false, name, [], 0, true)
+                    }
+                    onConfirmClearIptv: confirmDlg.ask("清空直播频道", "确定清空全部已导入的 IPTV 频道？", "全部清空", function() {
+                        hub.clearIptv()
+                    })
+                }
+            }
+
+            Loader {
+                anchors.fill: parent
+                active: win.currentRoute === "settings"
+                sourceComponent: SettingsView {
+                    activeSection: win.activeSettingsSection
+                    onConfirmResetSettings: confirmDlg.ask(
+                        "恢复默认设置",
+                        "确定将所有外观、HDR 观感、快捷键和播放设置恢复默认值？（片库、收藏、服务器和票根不受影响）",
+                        "恢复默认",
+                        function() { hub.resetSettings() }
+                    )
+                }
+            }
+
+            // Floating Cinema Atelier Top Navigation Bar
+            ProgressiveTopBar {
+                id: topBarShell
+                z: 30
                 anchors.left: parent.left
+                anchors.right: parent.right
                 anchors.top: parent.top
-                anchors.bottom: parent.bottom
                 currentRoute: win.currentRoute
-                activeFolderFilter: win.activeFolderFilter
+                activeFilter: win.activeLibFilter
+                overDarkHero: win.currentRoute === "library" && Theme.homeStyle !== "welcome" && win.libraryScrollY < 260
                 targetWindow: win
                 onRouteSelected: function(r) {
                     if (win.currentRoute === r) win.syncRouteData(r)
                     else win.currentRoute = r
                 }
-                onFolderSelected: function(f) { win.activeFolderFilter = f }
-                onRemoveFolderRequested: function(folderPath, folderName) {
-                    confirmDlg.ask(
-                        "移除目录收藏",
-                        "确定移除目录「" + folderName + "」？该目录下的入库影片记录也会一并从片库中清理（不会删除磁盘原文件）。",
-                        "移除目录",
-                        function() {
-                            if (win.activeFolderFilter === folderPath) win.activeFolderFilter = ""
-                            hub.removeFolderBookmark(folderPath, true)
-                        }
-                    )
+                onSearchSubmitted: function(q) {
+                    if (win.currentRoute === "iptv" && iptvLoader.item) {
+                        iptvLoader.item.applyExternalSearch(q)
+                    } else {
+                        win.activeSearchQuery = q
+                        hub.refreshLibrary(q, win.activeLibFilter, win.activeFolderFilter)
+                        if (q.length > 0 && win.currentRoute !== "library") win.currentRoute = "library"
+                    }
+                }
+                onFilterPicked: function(f) {
+                    win.activeLibFilter = f
+                    if (win.currentRoute !== "library") win.currentRoute = "library"
+                }
+                onOpenFileRequested: fileDialog.open()
+                onOpenUrlRequested: openUrlModal.showModal()
+                onQuickPlayMedia: function(item) {
+                    if (item && item.path) win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
+                }
+                onQuickPlayChannel: function(ch) {
+                    if (!ch || !ch.url) return
+                    var chPaths = [], chTitles = [], startIdx = 0
+                    for (var i = 0; i < hub.iptvChannels.length; ++i) {
+                        var c = hub.iptvChannels[i]
+                        chPaths.push(c.url)
+                        chTitles.push(c.name)
+                        if (c.url === ch.url) startIdx = i
+                    }
+                    if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], [])
+                    win.openAndPlay(ch.url, 0, false, ch.name || "", [], 0, true)
+                }
+                onCommandTriggered: function(cmdId) {
+                    if (cmdId === "open_file") fileDialog.open()
+                    else if (cmdId === "open_url") openUrlModal.showModal()
+                    else if (cmdId === "theme_dark") { Theme.applyThemePreference("dark", desktop.systemDark); hub.setSetting("themePreference", "dark"); hub.setSetting("darkMode", "1") }
+                    else if (cmdId === "theme_light") { Theme.applyThemePreference("light", desktop.systemDark); hub.setSetting("themePreference", "light"); hub.setSetting("darkMode", "0") }
+                    else if (cmdId === "route_settings_shortcuts") { win.activeSettingsSection = "shortcuts"; win.currentRoute = "settings" }
+                    else if (cmdId === "route_settings_hw") { win.activeSettingsSection = "library"; win.currentRoute = "settings" }
+                    else if (cmdId === "route_settings_ai") { win.activeSettingsSection = "ai"; win.currentRoute = "settings" }
                 }
             }
 
+            // Floating Compact Now-Playing Mini-Bar (keeps Hi-Res audio alive & lets you jump straight back to theater!)
             Rectangle {
-                id: canvasCard
-                anchors.left: sidebar.right
+                id: miniPlayerPill
+                z: 32
+                visible: player.hasMedia && win.currentRoute !== "player"
                 anchors.right: parent.right
-                anchors.top: parent.top
                 anchors.bottom: parent.bottom
-                anchors.topMargin: 8
-                anchors.rightMargin: 8
-                anchors.bottomMargin: 8
-                radius: Theme.radiusCanvas
-                color: Theme.bgCanvas
+                anchors.rightMargin: 20
+                anchors.bottomMargin: 20
+                width: 272
+                height: 48
+                radius: 10
+                color: "#eb101216"
                 border.width: 1
-                border.color: Theme.borderSubtle
-                clip: true
+                border.color: miniMa.containsMouse ? "#4cffffff" : "#26ffffff"
+                scale: (miniMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
+                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
-                // S1 MEMORY OPTIMIZATION: On-demand Loaders — only the active route is instantiated (0 MB for inactive views!)
-                Loader {
-                    id: libLoader
+                MouseArea {
+                    id: miniMa
                     anchors.fill: parent
-                    active: win.currentRoute === "library"
-                    sourceComponent: LibraryView {
-                        folderFilter: win.activeFolderFilter
-                        activeFilter: win.activeLibFilter
-                        searchQuery: win.activeSearchQuery
-                        onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
-                            win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
-                        }
-                        onPlayQueue: function(items, startIdx) {
-                            var paths = [], titles = [], sids = []
-                            for (var i = 0; i < items.length; ++i) {
-                                if (items[i] && items[i].path) {
-                                    paths.push(items[i].path)
-                                    titles.push(items[i].title || "")
-                                    sids.push(items[i].sourceId || 0)
-                                }
-                            }
-                            if (paths.length > 0) {
-                                var idx = Math.max(0, Math.min(startIdx, paths.length - 1))
-                                player.setQueue(paths, titles, idx, sids, [])
-                                var chosen = items[idx]
-                                win.playMediaSmart(chosen.path, chosen.resumeSec || 0, false, chosen.title || "", chosen.sourceId || 0)
-                            }
-                        }
-                        onScanRequested: function(folderPath) { hub.scanFolder(folderPath) }
-                        onOpenFileRequested: fileDialog.open()
-                        onOpenUrlRequested: openUrlModal.showModal()
-                        onOpenHistoryRequested: win.currentRoute = "history"
-                        onOpenFavoritesRequested: win.currentRoute = "favorites"
-                        onOpenServersRequested: win.currentRoute = "servers"
-                        onClearFolderFilterRequested: win.activeFolderFilter = ""
-                        onFilterChanged: function(f) { win.activeLibFilter = f }
-                        onConfirmDeleteMedia: function(path, title) {
-                            confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
-                                hub.deleteMediaItem(path)
-                            })
-                        }
-                        onPosterContextMenuRequested: function(gx, gy, item) {
-                            if (!item || !item.path) return
-                            ctxMenu.popup(gx, gy, [
-                                { icon: "play",     label: "立即播放", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0) } },
-                                { icon: "sparkles", label: desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, true, item.title || "", item.sourceId || 0) } },
-                                { separator: true },
-                                { icon: "heart",    label: item.isFavorite ? "取消收藏" : "加入收藏", callback: function() { hub.toggleFavorite(item.path, item.sourceId || 0) } },
-                                { icon: "check",    label: item.isWatched ? "标为未看" : "标为已看", callback: function() { hub.toggleWatched(item.path) } },
-                                { icon: "external", label: "在文件管理器中显示", callback: function() { desktop.revealInFileManager(item.path) } },
-                                { icon: "copy",     label: "复制文件路径", callback: function() { desktop.copyText(item.path); win.showToast("路径已复制到剪贴板", false) } },
-                                { separator: true },
-                                { icon: "trash",    label: "移出片库", danger: true, callback: function() {
-                                    confirmDlg.ask("移出片库", "确定将「" + (item.title || "未命名") + "」从片库中移除？", "移出", function() { hub.deleteMediaItem(item.path) })
-                                } }
-                            ])
-                        }
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: win.currentRoute = "player"
+                }
+
+                // Bottom micro progress line
+                Rectangle {
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                    anchors.leftMargin: 10; anchors.rightMargin: 10; anchors.bottomMargin: 3
+                    height: 2; radius: 1; color: "#28ffffff"
+                    Rectangle {
+                        height: parent.height; radius: 1; color: "#f3f2ef"
+                        width: parent.width * (player.duration > 0 ? Math.min(1.0, Math.max(0.0, player.position / player.duration)) : 0)
                     }
                 }
 
-                Loader {
+                Row {
                     anchors.fill: parent
-                    active: win.currentRoute === "servers"
-                    sourceComponent: ServersView {
-                        onPlayMedia: function(path, resumeSec, directHdr, title, httpHeaders, sourceId) {
-                            win.openAndPlay(path, resumeSec, directHdr, title, httpHeaders, sourceId, false)
-                        }
-                        onConfirmDeleteSource: function(id, name) {
-                            confirmDlg.ask("删除媒体服务器", "确定删除服务器「" + name + "」及其保存的认证凭据？", "删除", function() {
-                                hub.deleteRemoteSource(id)
-                            })
-                        }
-                    }
-                }
+                    anchors.leftMargin: 10; anchors.rightMargin: 10; anchors.bottomMargin: 2
+                    spacing: 10
 
-                Loader {
-                    anchors.fill: parent
-                    active: win.currentRoute === "history"
-                    sourceComponent: HistoryView {
-                        onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
-                            win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                    Rectangle {
+                        width: 28; height: 28; radius: 14
+                        color: miniPlayMa.containsMouse ? "#ffffff" : "#e8e8ea"
+                        anchors.verticalCenter: parent.verticalCenter
+                        VectorIcon { anchors.centerIn: parent; name: player.paused ? "play" : "pause"; size: 11; color: "#090a0c" }
+                        MouseArea {
+                            id: miniPlayMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: player.togglePause()
                         }
-                        onConfirmClearHistory: confirmDlg.ask("清空播放记录", "确定清空所有历史观看进度？此操作不可撤销。", "全部清空", function() {
-                            hub.clearHistory()
-                        })
                     }
-                }
 
-                Loader {
-                    id: favLoader
-                    anchors.fill: parent
-                    active: win.currentRoute === "favorites"
-                    sourceComponent: FavoritesView {
-                        onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
-                            win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                    Column {
+                        width: parent.width - 74
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 1
+                        Text {
+                            width: parent.width
+                            text: player.mediaTitle || "正在播放"
+                            color: "#f5f6f8"; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
+                            elide: Text.ElideRight
                         }
-                        onConfirmDeleteMedia: function(path, title) {
-                            confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
-                                hub.deleteMediaItem(path)
-                            })
+                        Text {
+                            width: parent.width
+                            text: (player.isAudioOnly ? "后台无损播放 · " : "暂停中 · ") + Theme.formatTime(player.position) + (player.duration > 0 ? (" / " + Theme.formatTime(player.duration)) : "")
+                            color: "#9aa2b1"; font.family: Theme.fontMono; font.pixelSize: 10
+                            elide: Text.ElideRight
                         }
                     }
-                }
 
-                Loader {
-                    id: ticketsLoader
-                    anchors.fill: parent
-                    active: win.currentRoute === "tickets"
-                    sourceComponent: TicketWalletView {
-                        onOpenNewTicketModal: ticketModal.openFor("", "", "", 0, -1.0)
-                        onConfirmDeleteTicket: function(id, title) {
-                            confirmDlg.ask("删除观影票根", "确定删除纪念票根「" + title + "」？", "删除", function() {
-                                hub.deleteTicket(id)
-                            })
-                        }
-                        onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
-                            win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
-                        }
-                    }
-                }
-
-                Loader {
-                    id: iptvLoader
-                    anchors.fill: parent
-                    active: win.currentRoute === "iptv"
-                    sourceComponent: IptvView {
-                        onPlayChannel: function(url, name) {
-                            // Build channel queue so user can switch channels inside the player!
-                            var chPaths = [], chTitles = [], startIdx = 0
-                            for (var i = 0; i < hub.iptvChannels.length; ++i) {
-                                var ch = hub.iptvChannels[i]
-                                chPaths.push(ch.url)
-                                chTitles.push(ch.name)
-                                if (ch.url === url) startIdx = i
-                            }
-                            if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], [])
-                            win.openAndPlay(url, 0, false, name, [], 0, true)
-                        }
-                        onConfirmClearIptv: confirmDlg.ask("清空直播频道", "确定清空全部已导入的 IPTV 频道？", "全部清空", function() {
-                            hub.clearIptv()
-                        })
-                    }
-                }
-
-                Loader {
-                    anchors.fill: parent
-                    active: win.currentRoute === "settings"
-                    sourceComponent: SettingsView {
-                        activeSection: win.activeSettingsSection
-                        onConfirmResetSettings: confirmDlg.ask(
-                            "恢复默认设置",
-                            "确定将所有外观、HDR 观感、快捷键和播放设置恢复默认值？（片库、收藏、服务器和票根不受影响）",
-                            "恢复默认",
-                            function() { hub.resetSettings() }
-                        )
-                    }
-                }
-
-                ProgressiveTopBar {
-                    id: topBarShell
-                    z: 30
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    currentRoute: win.currentRoute
-                    activeFilter: win.activeLibFilter
-                    targetWindow: win
-                    onSearchSubmitted: function(q) {
-                        if (win.currentRoute === "iptv" && iptvLoader.item) {
-                            iptvLoader.item.applyExternalSearch(q)
-                        } else {
-                            win.activeSearchQuery = q
-                            hub.refreshLibrary(q, win.activeLibFilter, win.activeFolderFilter)
-                            if (q.length > 0 && win.currentRoute !== "library") win.currentRoute = "library"
-                        }
-                    }
-                    onFilterPicked: function(f) {
-                        win.activeLibFilter = f
-                        if (win.currentRoute !== "library") win.currentRoute = "library"
-                    }
-                    onOpenFileRequested: fileDialog.open()
-                    onOpenUrlRequested: openUrlModal.showModal()
-                    onQuickPlayMedia: function(item) {
-                        if (item && item.path) win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
-                    }
-                    onQuickPlayChannel: function(ch) {
-                        if (!ch || !ch.url) return
-                        var chPaths = [], chTitles = [], startIdx = 0
-                        for (var i = 0; i < hub.iptvChannels.length; ++i) {
-                            var c = hub.iptvChannels[i]
-                            chPaths.push(c.url)
-                            chTitles.push(c.name)
-                            if (c.url === ch.url) startIdx = i
-                        }
-                        if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], [])
-                        win.openAndPlay(ch.url, 0, false, ch.name || "", [], 0, true)
-                    }
-                    onCommandTriggered: function(cmdId) {
-                        if (cmdId === "open_file") fileDialog.open()
-                        else if (cmdId === "open_url") openUrlModal.showModal()
-                        else if (cmdId === "theme_dark") { Theme.applyThemePreference("dark", desktop.systemDark); hub.setSetting("themePreference", "dark"); hub.setSetting("darkMode", "1") }
-                        else if (cmdId === "theme_light") { Theme.applyThemePreference("light", desktop.systemDark); hub.setSetting("themePreference", "light"); hub.setSetting("darkMode", "0") }
-                        else if (cmdId === "route_settings_shortcuts") { win.activeSettingsSection = "shortcuts"; win.currentRoute = "settings" }
-                        else if (cmdId === "route_settings_hw") { win.activeSettingsSection = "library"; win.currentRoute = "settings" }
-                        else if (cmdId === "route_settings_ai") { win.activeSettingsSection = "ai"; win.currentRoute = "settings" }
+                    IconButton {
+                        iconName: "close"; compact: true; buttonHeight: 24; onDarkSurface: true
+                        tooltip: "停止播放"
+                        anchors.verticalCenter: parent.verticalCenter
+                        onClicked: player.stop()
                     }
                 }
             }
@@ -682,10 +749,10 @@ Window {
         anchors.horizontalCenter: parent.horizontalCenter
         width: Math.min(parent.width - 64, toastLbl.implicitWidth + 32)
         height: 36
-        radius: 18
-        color: win.toastError ? "#ee991b1b" : "#eb181a20"
+        radius: 10
+        color: win.toastError ? "#ee991b1b" : "#eb101216"
         border.width: 1
-        border.color: win.toastError ? "#f87171" : "#3dffffff"
+        border.color: win.toastError ? "#f87171" : "#30ffffff"
         transform: Translate {
             y: toastPill.showing ? 0 : 8
             Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: toastPill.showing ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }

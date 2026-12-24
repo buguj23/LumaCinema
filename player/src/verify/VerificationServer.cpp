@@ -233,6 +233,8 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             }
         } else if (action == QStringLiteral("set_shader_preset")) {
             m_player->setShaderPreset(params.value(QStringLiteral("mode")).toString());
+        } else if (action == QStringLiteral("set_interpolation_mode")) {
+            m_player->setInterpolationMode(params.value(QStringLiteral("mode")).toString());
         } else if (action == QStringLiteral("refresh_custom_shaders")) {
             m_player->refreshCustomShaders();
         } else if (action == QStringLiteral("toggle_custom_shader")) {

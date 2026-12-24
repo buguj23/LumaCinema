@@ -1,7 +1,9 @@
 #include "core/MediaLibraryModel.hpp"
 
 #include <QHash>
+#include <QRegularExpression>
 #include <algorithm>
+#include <utility>
 
 namespace luma {
 
@@ -76,13 +78,25 @@ void MediaLibraryModel::setRawItems(const QVariantList &rawItems) {
 
 namespace {
 
+// Parse natural numeric (season, episode) key so S01E20 always precedes S01E100
+std::pair<int, int> parseSeasonEpisodeKey(const QString &se) {
+    static const QRegularExpression re(QStringLiteral("(?:[Ss](\\d+))?[Ee](\\d+)"));
+    const auto m = re.match(se);
+    if (m.hasMatch()) {
+        const int season = m.captured(1).isEmpty() ? 1 : m.captured(1).toInt();
+        const int ep = m.captured(2).toInt();
+        return {season, ep};
+    }
+    return {9999, 9999};
+}
+
 // Sync a grouped TV series card's headline fields from its sorted episodes:
-// Representative episode priority: most-recently-in-progress unwatched episode > first episode (S01E01).
+// Representative episode priority: most-recently-in-progress unwatched episode > first unwatched episode > first episode.
 void syncSeriesRepresentative(QVariantMap &entry, const QVariantList &eps) {
     if (eps.isEmpty()) return;
 
-    int repIdx = 0;
-    bool foundInProgress = false;
+    int inProgressIdx = -1;
+    int firstUnwatchedIdx = -1;
     bool allWatched = true;
     bool anyFavorite = false;
 
@@ -91,15 +105,21 @@ void syncSeriesRepresentative(QVariantMap &entry, const QVariantList &eps) {
         const bool watched = ep.value(QStringLiteral("isWatched")).toBool();
         const bool fav = ep.value(QStringLiteral("isFavorite")).toBool();
         const double prog = ep.value(QStringLiteral("progress")).toDouble();
-        if (!watched) allWatched = false;
-        if (fav) anyFavorite = true;
-        if (prog > 0.01 && !watched) {
-            repIdx = i;
-            foundInProgress = true;
-        } else if (!foundInProgress && !watched && i < repIdx) {
-            repIdx = i;
+        if (!watched) {
+            allWatched = false;
+            if (firstUnwatchedIdx < 0) {
+                firstUnwatchedIdx = i;
+            }
+            if (prog > 0.01) {
+                inProgressIdx = i;
+            }
         }
+        if (fav) anyFavorite = true;
     }
+
+    const int repIdx = (inProgressIdx >= 0) ? inProgressIdx
+                     : (firstUnwatchedIdx >= 0) ? firstUnwatchedIdx
+                     : 0;
 
     const QVariantMap rep = eps[repIdx].toMap();
     entry[QStringLiteral("path")] = rep.value(QStringLiteral("path"));
@@ -136,7 +156,10 @@ QVariantList MediaLibraryModel::buildGrouped(const QVariantList &raw, bool group
         const QString se = it.value(QStringLiteral("seasonEpisode")).toString();
         const QString title = it.value(QStringLiteral("title")).toString();
         if (!se.isEmpty() && !title.isEmpty()) {
-            const QString key = title.toLower();
+            const int yr = it.value(QStringLiteral("year")).toInt();
+            const QString key = yr > 0
+                ? QStringLiteral("%1::%2").arg(title.toLower()).arg(yr)
+                : title.toLower();
             auto found = seriesIdx.constFind(key);
             if (found != seriesIdx.constEnd()) {
                 const int idx = found.value();
@@ -164,8 +187,12 @@ QVariantList MediaLibraryModel::buildGrouped(const QVariantList &raw, bool group
         QVariantList eps = entry.value(QStringLiteral("episodes")).toList();
         if (eps.size() > 1) {
             std::sort(eps.begin(), eps.end(), [](const QVariant &a, const QVariant &b) {
-                return a.toMap().value(QStringLiteral("seasonEpisode")).toString()
-                     < b.toMap().value(QStringLiteral("seasonEpisode")).toString();
+                const QString sa = a.toMap().value(QStringLiteral("seasonEpisode")).toString();
+                const QString sb = b.toMap().value(QStringLiteral("seasonEpisode")).toString();
+                const auto ka = parseSeasonEpisodeKey(sa);
+                const auto kb = parseSeasonEpisodeKey(sb);
+                if (ka != kb) return ka < kb;
+                return sa < sb;
             });
         }
         syncSeriesRepresentative(entry, eps);

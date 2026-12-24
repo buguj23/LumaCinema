@@ -2,13 +2,11 @@
 #include "core/UrlSanitizer.hpp"
 
 #include <QDir>
-#include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
 #include <QSet>
 #include <QStandardPaths>
-#include <QThreadPool>
 #include <QTimer>
 #include <algorithm>
 
@@ -33,6 +31,32 @@ HubClient::HubClient(QObject *parent)
 
 HubClient::~HubClient() {
     m_emitter->invalidate();
+    if (m_sock) {
+        m_sock->disconnect(this);
+        m_sock->abort();
+    }
+    for (auto it = m_pending.begin(); it != m_pending.end(); ++it) {
+        if (it->timer) {
+            it->timer->stop();
+            it->timer->deleteLater();
+        }
+    }
+    m_pending.clear();
+    m_writeQueue.clear();
+}
+
+void HubClient::setSocketPath(const QString &path) {
+    if (m_socketPath == path) return;
+    m_socketPath = path;
+    if (m_sock) {
+        m_sock->disconnect(this);
+        m_sock->abort();
+        m_sock->deleteLater();
+        m_sock = nullptr;
+    }
+    m_readBuf.clear();
+    failAllPending();
+    setConnectedState(false);
 }
 
 void HubClient::setConnectedState(bool connected) {
@@ -47,83 +71,137 @@ void HubClient::setConnectedState(bool connected) {
     emit connectionChanged();
 }
 
+void HubClient::ensureSocket() {
+    if (!m_sock) {
+        m_sock = new QLocalSocket(this);
+        connect(m_sock, &QLocalSocket::connected, this, &HubClient::onSocketConnected);
+        connect(m_sock, &QLocalSocket::readyRead, this, &HubClient::onSocketReadyRead);
+        connect(m_sock, &QLocalSocket::disconnected, this, &HubClient::onSocketDisconnectedOrError);
+        connect(m_sock, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError) {
+            onSocketDisconnectedOrError();
+        });
+    }
+    if (m_sock->state() == QLocalSocket::UnconnectedState) {
+        m_sock->connectToServer(m_socketPath);
+    }
+}
+
+void HubClient::flushPendingWrites() {
+    if (!m_sock || m_sock->state() != QLocalSocket::ConnectedState) return;
+    while (!m_writeQueue.isEmpty()) {
+        const int id = m_writeQueue.takeFirst();
+        auto it = m_pending.find(id);
+        if (it == m_pending.end() || it->sent) continue;
+        it->sent = true;
+        m_sock->write(it->payload);
+    }
+    m_sock->flush();
+}
+
+void HubClient::onSocketConnected() {
+    setConnectedState(true);
+    flushPendingWrites();
+}
+
+void HubClient::onSocketReadyRead() {
+    if (!m_sock) return;
+    m_readBuf.append(m_sock->readAll());
+    while (true) {
+        const int nl = m_readBuf.indexOf('\n');
+        if (nl < 0) break;
+        const QByteArray line = m_readBuf.left(nl).trimmed();
+        m_readBuf.remove(0, nl + 1);
+        if (line.isEmpty()) continue;
+
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) continue;
+
+        const QJsonObject obj = doc.object();
+        const int reqId = obj.value(QStringLiteral("id")).toInt(0);
+        if (reqId == 0) continue;
+
+        auto it = m_pending.find(reqId);
+        if (it == m_pending.end()) continue;
+        PendingRpc entry = std::move(*it);
+        m_pending.erase(it);
+        if (entry.timer) {
+            entry.timer->stop();
+            entry.timer->deleteLater();
+        }
+        const bool ok = !obj.contains(QStringLiteral("error"));
+        const QVariantMap result = ok ? obj.value(QStringLiteral("result")).toObject().toVariantMap() : QVariantMap{};
+        if (entry.cb) {
+            entry.cb(ok, result);
+        }
+    }
+}
+
+void HubClient::failAllPending() {
+    auto pendingCopy = std::move(m_pending);
+    m_pending.clear();
+    m_writeQueue.clear();
+    for (auto it = pendingCopy.begin(); it != pendingCopy.end(); ++it) {
+        if (it->timer) {
+            it->timer->stop();
+            it->timer->deleteLater();
+        }
+        if (it->cb) {
+            it->cb(false, {});
+        }
+    }
+}
+
+void HubClient::onSocketDisconnectedOrError() {
+    m_readBuf.clear();
+    setConnectedState(false);
+    failAllPending();
+}
+
 void HubClient::callRpcRawForTest(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb) {
     callRpcAsync(method, params, timeoutMs, std::move(cb));
 }
 
 void HubClient::callRpcAsync(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb) {
-    const QString sockPath = m_socketPath;
     const int reqId = m_nextId.fetch_add(1);
-    auto emitter = m_emitter;
 
-    QThreadPool::globalInstance()->start([emitter, sockPath, reqId, method, params, timeoutMs, cb = std::move(cb)]() mutable {
-        bool ok = false;
-        bool connected = false;
-        QVariantMap result;
+    QJsonObject req;
+    req[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+    req[QStringLiteral("id")] = reqId;
+    req[QStringLiteral("method")] = method;
+    req[QStringLiteral("params")] = QJsonObject::fromVariantMap(params);
 
-        QLocalSocket sock;
-        sock.connectToServer(sockPath);
-        if (sock.waitForConnected(400)) {
-            connected = true;
-            QJsonObject req;
-            req[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
-            req[QStringLiteral("id")] = reqId;
-            req[QStringLiteral("method")] = method;
-            req[QStringLiteral("params")] = QJsonObject::fromVariantMap(params);
+    QByteArray payload = QJsonDocument(req).toJson(QJsonDocument::Compact);
+    payload.append('\n');
 
-            QByteArray payload = QJsonDocument(req).toJson(QJsonDocument::Compact);
-            payload.append('\n');
-            sock.write(payload);
-            sock.flush();
-
-            QElapsedTimer timer;
-            timer.start();
-            QByteArray respData;
-            while (!respData.contains('\n')) {
-                const qint64 elapsed = timer.elapsed();
-                if (elapsed >= timeoutMs) {
-                    break;
-                }
-                const int step = static_cast<int>(std::min<qint64>(timeoutMs - elapsed, 500));
-                if (sock.bytesAvailable() > 0) {
-                    respData.append(sock.readAll());
-                    continue;
-                }
-                if (!sock.waitForReadyRead(step)) {
-                    if (sock.error() == QLocalSocket::SocketTimeoutError &&
-                        sock.state() == QLocalSocket::ConnectedState) {
-                        continue;
-                    }
-                    respData.append(sock.readAll());
-                    break;
-                }
-                respData.append(sock.readAll());
-            }
-
-            const int nl = respData.indexOf('\n');
-            if (nl > 0) {
-                respData.truncate(nl);
-            }
-
-            QJsonParseError err{};
-            const QJsonDocument doc = QJsonDocument::fromJson(respData, &err);
-            if (err.error == QJsonParseError::NoError && doc.isObject()) {
-                const QJsonObject obj = doc.object();
-                if (!obj.contains(QStringLiteral("error"))) {
-                    ok = true;
-                    result = obj.value(QStringLiteral("result")).toObject().toVariantMap();
-                }
-            }
-            sock.disconnectFromServer();
+    auto *timer = new QTimer(this);
+    timer->setSingleShot(true);
+    connect(timer, &QTimer::timeout, this, [this, reqId]() {
+        auto it = m_pending.find(reqId);
+        if (it == m_pending.end()) return;
+        PendingRpc entry = std::move(*it);
+        m_pending.erase(it);
+        if (entry.timer) {
+            entry.timer->deleteLater();
         }
-
-        emitter->post([connected, ok, result = std::move(result), cb = std::move(cb)](HubClient *self) {
-            self->setConnectedState(connected);
-            if (cb) {
-                cb(ok, result);
-            }
-        });
+        if (entry.cb) {
+            entry.cb(false, {});
+        }
     });
+    timer->start(std::max(100, timeoutMs));
+
+    PendingRpc entry;
+    entry.id = reqId;
+    entry.payload = std::move(payload);
+    entry.cb = std::move(cb);
+    entry.timer = timer;
+    m_pending.insert(reqId, std::move(entry));
+    m_writeQueue.append(reqId);
+
+    ensureSocket();
+    if (m_sock && m_sock->state() == QLocalSocket::ConnectedState) {
+        flushPendingWrites();
+    }
 }
 
 void HubClient::startThumbPolling(int initialPending) {

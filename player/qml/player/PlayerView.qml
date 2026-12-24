@@ -22,7 +22,7 @@ Item {
                                        || activeDrawer !== "" || contextMenuOpen || chromeHovered
     readonly property bool effectiveChromeVisible: chromePinned || chromeVisible
     readonly property int topSafeMargin: effectiveChromeVisible ? 56 : 16
-    readonly property int bottomSafeMargin: effectiveChromeVisible ? 102 : 18
+    readonly property int bottomSafeMargin: effectiveChromeVisible ? 114 : 20
 
     // Root pointer-leave detector: when cursor slides outside the player window during playback,
     // immediately dismiss top/bottom HUD bars instead of lingering for 3s or getting stuck hovered!
@@ -278,19 +278,19 @@ Item {
             onDoubleClicked: playerRoot.toggleFullscreen()
         }
 
-        // Left: Back + Title + Real MediaInfo Spec Badges
+        // Left: Back + Title + Whisper-Quiet Optical Spec Readout (zero noisy white boxes!)
         Row {
             id: topLeftRow
             anchors.left: parent.left
-            anchors.leftMargin: 12
+            anchors.leftMargin: 16
             anchors.verticalCenter: parent.verticalCenter
-            spacing: 8
+            spacing: 10
 
             IconButton {
                 iconName: "back"
                 compact: true
                 onDarkSurface: true
-                tooltip: "返回片库"
+                tooltip: "返回放映厅"
                 tooltipBelow: true
                 onClicked: {
                     player.flushProgress()
@@ -302,79 +302,58 @@ Item {
                 text: player.mediaTitle || "LumaCinema"
                 color: Theme.theaterInk1
                 font.family: Theme.fontSans
-                font.pixelSize: 15
+                font.pixelSize: 14
                 font.weight: Font.DemiBold
                 elide: Text.ElideRight
-                width: Math.min(340, Math.max(100, topBar.width - topRightRow.implicitWidth - 260))
+                width: Math.min(implicitWidth, Math.max(100, topBar.width - topRightRow.implicitWidth - 320))
                 anchors.verticalCenter: parent.verticalCenter
             }
 
-            Rectangle {
-                visible: !player.isAudioOnly && (player.mediaInfo.height || 0) >= 720
-                height: 20; width: resBadge.implicitWidth + 12; radius: 4
-                color: "#f2f4f8"
-                anchors.verticalCenter: parent.verticalCenter
-                Text {
-                    id: resBadge
-                    anchors.centerIn: parent
-                    text: (player.mediaInfo.height || 0) >= 2000 ? "4K" : ((player.mediaInfo.height || 0) >= 1000 ? "1080P" : "720P")
-                    color: "#0c0d10"
-                    font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Bold
-                }
-            }
-
-            Repeater {
-                model: {
+            Text {
+                visible: text.length > 0
+                text: {
                     var list = []
                     if (player.isAudioOnly) {
                         if (player.mediaInfo.audioCodec) list.push(player.mediaInfo.audioCodec.toUpperCase())
-                        if ((player.mediaInfo.audioBitDepth || 0) > 0) list.push(player.mediaInfo.audioBitDepth + "-bit")
-                        if ((player.mediaInfo.audioSampleRate || 0) > 0) list.push(((player.mediaInfo.audioSampleRate || 0) / 1000.0).toFixed(1) + " kHz")
-                        if (player.mediaInfo.audioChannels) list.push(player.mediaInfo.audioChannels)
+                        if ((player.mediaInfo.audioBitDepth || 0) > 0) list.push(player.mediaInfo.audioBitDepth + "-BIT")
+                        if ((player.mediaInfo.audioSampleRate || 0) > 0) list.push(((player.mediaInfo.audioSampleRate || 0) / 1000.0).toFixed(1) + " KHZ")
                     } else {
-                        if (player.mediaInfo.isHdr) list.push("HDR")
+                        if ((player.mediaInfo.height || 0) >= 2000) list.push("4K")
+                        else if ((player.mediaInfo.height || 0) >= 1000) list.push("1080P")
+                        else if ((player.mediaInfo.height || 0) >= 700) list.push("720P")
+                        if (player.mediaInfo.isHdr) list.push(player.hdrFormatTag || "HDR")
                         if (player.mediaInfo.videoCodec) list.push(player.mediaInfo.videoCodec.toUpperCase())
+                        if ((player.mediaInfo.bitDepth || 0) >= 10) list.push(player.mediaInfo.bitDepth + "-BIT")
                         if (player.mediaInfo.audioCodec) list.push(player.mediaInfo.audioCodec.toUpperCase())
-                        if (player.mediaInfo.audioChannels) list.push(player.mediaInfo.audioChannels)
                     }
-                    return list
+                    return list.join(" · ")
                 }
-                Rectangle {
-                    required property string modelData
-                    height: 20; width: sbTxt.implicitWidth + 12; radius: 4
-                    color: "transparent"
-                    border.width: 1; border.color: "#48ffffff"
-                    anchors.verticalCenter: parent.verticalCenter
-                    Text {
-                        id: sbTxt
-                        anchors.centerIn: parent
-                        text: modelData
-                        color: "#e2e6ef"
-                        font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.DemiBold
-                    }
-                }
+                color: "#9aa2b1"
+                font.family: Theme.fontMono
+                font.pixelSize: 10
+                anchors.verticalCenter: parent.verticalCenter
             }
         }
 
-        // Right: Direct HDR toggle + Audio/Enhance quick button + Window Controls
+        // Right: Quiet Optical Direct HDR Status + Pin + Minimal Window Controls
         Row {
             id: topRightRow
             anchors.right: parent.right
             anchors.rightMargin: 12
             anchors.verticalCenter: parent.verticalCenter
-            spacing: 6
+            spacing: 4
 
             Rectangle {
                 visible: !player.isAudioOnly
-                height: 28
-                width: directRow.implicitWidth + 18
-                radius: Theme.radiusPill
-                opacity: (player.directHdrActive || player.mediaInfo.isHdr || directMa.containsMouse) ? 1.0 : 0.72
-                color: player.directHdrActive ? "#2563eb"
-                     : (player.mediaInfo.isHdr ? "#2ef59e0b" : (directMa.containsMouse ? "#28ffffff" : "#18ffffff"))
+                height: 26
+                width: directRow.implicitWidth + 16
+                radius: 8
+                opacity: (player.directHdrActive || player.mediaInfo.isHdr || directMa.containsMouse) ? 1.0 : 0.68
+                color: player.directHdrActive ? "#2a3b82f6"
+                     : (player.mediaInfo.isHdr ? "#26d99a26" : (directMa.containsMouse ? "#20ffffff" : "#12ffffff"))
                 border.width: 1
-                border.color: player.directHdrActive ? "#60a5fa"
-                            : (player.mediaInfo.isHdr ? "#70fbbf24" : "#26ffffff")
+                border.color: player.directHdrActive ? "#7060a5fa"
+                            : (player.mediaInfo.isHdr ? "#60f5c451" : "#22ffffff")
                 scale: (directMa.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                 Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
@@ -383,14 +362,18 @@ Item {
                 Row {
                     id: directRow
                     anchors.centerIn: parent
-                    spacing: 5
-                    VectorIcon { name: "sparkles"; size: 12; color: player.mediaInfo.isHdr && !player.directHdrActive ? "#fde68a" : "#ffffff"; anchors.verticalCenter: parent.verticalCenter }
+                    spacing: 6
+                    Rectangle {
+                        width: 6; height: 6; radius: 3
+                        color: player.directHdrActive ? "#60a5fa" : (player.mediaInfo.isHdr ? "#f5c451" : "#9aa2b1")
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
                     Text {
                         text: player.directHdrActive
-                              ? (desktop.isWayland ? "Direct HDR 运行中" : "独立直出运行中")
-                              : (player.mediaInfo.isHdr ? (desktop.isWayland ? "Wayland HDR 直出" : "Vulkan HDR 直出") : "独立窗口直出")
-                        color: player.mediaInfo.isHdr && !player.directHdrActive ? "#fef3c7" : "#ffffff"
-                        font.family: Theme.fontSans; font.pixelSize: 11; font.weight: Font.Medium
+                              ? "Direct HDR"
+                              : (player.mediaInfo.isHdr ? "HDR 直出" : "Vulkan 直出")
+                        color: player.mediaInfo.isHdr && !player.directHdrActive ? "#fde68a" : "#e6e8ee"
+                        font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Medium
                         anchors.verticalCenter: parent.verticalCenter
                     }
                 }
@@ -405,17 +388,6 @@ Item {
                         else player.launchCinemaDirectHdr()
                     }
                 }
-            }
-
-            IconButton {
-                iconName: "headphones"
-                compact: true
-                onDarkSurface: true
-                active: pipewire.nightModeEnabled || pipewire.passthroughEnabled || playerRoot.activeDrawer === "hdr"
-                tooltip: "画质与音频"
-                shortcutHint: "H"
-                tooltipBelow: true
-                onClicked: playerRoot.toggleDrawer("hdr")
             }
 
             IconButton {
@@ -898,7 +870,7 @@ Item {
             }
         }
 
-        // MyPlayerGO-style Vinyl Turntable Stage when playing audio-only tracks (FLAC/WAV/MP3/OPUS)
+        // Vinyl Turntable Stage when playing lossless audio-only tracks (FLAC/WAV/MP3/OPUS)
         MusicStage {
             z: 10
             visible: player.hasMedia && player.isAudioOnly && !player.directHdrActive
@@ -927,7 +899,7 @@ Item {
             onCloseRequested: playerRoot.showStatsOverlay = false
         }
 
-        // Resume-From-xx:xx Floating Pill (MyPlayerGO Resume Cue)
+        // Resume-From-xx:xx Floating Pill
         Rectangle {
             id: resumeHintPill
             z: 28

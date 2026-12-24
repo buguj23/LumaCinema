@@ -89,6 +89,8 @@ Image {
         case "folder-open": return "<path d='M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z'/>"
         case "clock": return "<circle cx='12' cy='12' r='8.5'/><path d='M12 7.5V12l3 2'/>"
         case "filter": return "<path d='M4 6h16l-6 7v5l-4-2v-3z'/>"
+        case "aperture": return "<circle cx='12' cy='12' r='8.5'/><path d='M14.3 8l5.7 9.9M9.7 8h11.5M7.4 12l5.7-9.9M9.7 16L4 6.1M14.3 16H2.8M16.6 12l-5.7 9.9'/>"
+        case "more": return "<circle cx='6' cy='12' r='1.35' fill='" + col + "' stroke='none'/><circle cx='12' cy='12' r='1.35' fill='" + col + "' stroke='none'/><circle cx='18' cy='12' r='1.35' fill='" + col + "' stroke='none'/>"
         default: return "<circle cx='12' cy='12' r='5'/>"
         }
     }

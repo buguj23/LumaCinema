@@ -6,7 +6,7 @@ GlassIsland {
     id: card
     width: 344
     height: player.queueTitles.length > 0
-            ? Math.min(460, Math.min(parent ? Math.max(200, parent.height - 130) : 460, 88 + player.queueTitles.length * 40))
+            ? Math.min(460, Math.min(parent ? Math.max(200, parent.height - 178) : 460, 88 + player.queueTitles.length * 40))
             : 102
     radius: 16
     liveBlur: player.islandGlassEnabled

@@ -16,49 +16,77 @@ namespace luma {
 
 namespace {
 
-// Lightweight dynamic NVML / DRM sysfs VRAM probe so embedded Qt OpenGL + NVDEC
-// reports REAL live GPU VRAM usage instead of Vulkan-only 0 MB!
-bool probeSystemGpuVramMB(double &usedMB, double &totalMB) {
-#ifdef Q_OS_UNIX
+// Lightweight dynamic NVML / DRM sysfs VRAM probe with clean RAII shutdown
+// so embedded Qt OpenGL + NVDEC reports REAL live GPU VRAM usage with zero leaks!
+struct NvmlSession {
     struct NvmlMemInfo {
         unsigned long long total;
         unsigned long long free;
         unsigned long long used;
     };
     using FnInit = int (*)();
+    using FnShutdown = int (*)();
     using FnGetDev = int (*)(unsigned int, void **);
     using FnGetMem = int (*)(void *, NvmlMemInfo *);
 
-    struct NvmlState {
-        bool probed = false;
-        bool ok = false;
-        void *handle = nullptr;
-        void *dev0 = nullptr;
-        FnGetMem getMem = nullptr;
-    };
-    static NvmlState nvml;
-    if (!nvml.probed) {
-        nvml.probed = true;
-        nvml.handle = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
-        if (nvml.handle) {
-            auto fnInit = reinterpret_cast<FnInit>(::dlsym(nvml.handle, "nvmlInit_v2"));
-            auto fnDev = reinterpret_cast<FnGetDev>(::dlsym(nvml.handle, "nvmlDeviceGetHandleByIndex_v2"));
-            auto fnMem = reinterpret_cast<FnGetMem>(::dlsym(nvml.handle, "nvmlDeviceGetMemoryInfo"));
-            if (fnInit && fnDev && fnMem && fnInit() == 0 && fnDev(0, &nvml.dev0) == 0) {
-                nvml.getMem = fnMem;
-                nvml.ok = true;
-            }
+    bool probed = false;
+    bool ok = false;
+    void *handle = nullptr;
+    void *dev0 = nullptr;
+    FnGetMem getMem = nullptr;
+    FnShutdown fnShutdown = nullptr;
+
+    ~NvmlSession() {
+#ifdef Q_OS_UNIX
+        if (ok && fnShutdown) {
+            fnShutdown();
         }
-    }
-    if (nvml.ok && nvml.getMem && nvml.dev0) {
-        NvmlMemInfo info{};
-        if (nvml.getMem(nvml.dev0, &info) == 0 && info.total > 0) {
-            usedMB = static_cast<double>(info.used) / (1024.0 * 1024.0);
-            totalMB = static_cast<double>(info.total) / (1024.0 * 1024.0);
-            return true;
+        if (handle) {
+            ::dlclose(handle);
         }
+#endif
     }
 
+    bool query(double &usedMB, double &totalMB) {
+#ifdef Q_OS_UNIX
+        if (!probed) {
+            probed = true;
+            handle = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+            if (handle) {
+                auto fnInit = reinterpret_cast<FnInit>(::dlsym(handle, "nvmlInit_v2"));
+                fnShutdown = reinterpret_cast<FnShutdown>(::dlsym(handle, "nvmlShutdown"));
+                auto fnDev = reinterpret_cast<FnGetDev>(::dlsym(handle, "nvmlDeviceGetHandleByIndex_v2"));
+                auto fnMem = reinterpret_cast<FnGetMem>(::dlsym(handle, "nvmlDeviceGetMemoryInfo"));
+                if (fnInit && fnDev && fnMem && fnInit() == 0 && fnDev(0, &dev0) == 0) {
+                    getMem = fnMem;
+                    ok = true;
+                } else {
+                    ::dlclose(handle);
+                    handle = nullptr;
+                }
+            }
+        }
+        if (ok && getMem && dev0) {
+            NvmlMemInfo info{};
+            if (getMem(dev0, &info) == 0 && info.total > 0) {
+                usedMB = static_cast<double>(info.used) / (1024.0 * 1024.0);
+                totalMB = static_cast<double>(info.total) / (1024.0 * 1024.0);
+                return true;
+            }
+        }
+#else
+        Q_UNUSED(usedMB);
+        Q_UNUSED(totalMB);
+#endif
+        return false;
+    }
+};
+
+bool probeSystemGpuVramMB(NvmlSession &nvml, double &usedMB, double &totalMB) {
+    if (nvml.query(usedMB, totalMB)) {
+        return true;
+    }
+#ifdef Q_OS_UNIX
     // Fallback: AMD/Intel DRM sysfs mem_info_vram_used
     QDir drmDir(QStringLiteral("/sys/class/drm"));
     const QStringList cards = drmDir.entryList({QStringLiteral("card*")}, QDir::Dirs | QDir::NoDotAndDotDot);
@@ -86,6 +114,7 @@ struct VulkanTelemetry::Impl {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice primaryDevice = VK_NULL_HANDLE;
     bool hasMemoryBudgetExt = false;
+    NvmlSession nvml;
 };
 
 VulkanTelemetry::VulkanTelemetry(QObject *parent)
@@ -118,9 +147,9 @@ void VulkanTelemetry::ensureInitialized() {
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "LumaCinema";
-    appInfo.applicationVersion = VK_MAKE_VERSION(0, 2, 1);
+    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, 0, 4, 0);
     appInfo.pEngineName = "LumaEngine";
-    appInfo.engineVersion = VK_MAKE_VERSION(0, 2, 1);
+    appInfo.engineVersion = VK_MAKE_API_VERSION(0, 0, 4, 0);
     appInfo.apiVersion = loaderApi;
 
     VkInstanceCreateInfo createInfo{};
@@ -157,9 +186,27 @@ void VulkanTelemetry::ensureInitialized() {
 
                 bool hasMemBudget = false;
                 bool hasVkVideo = false;
+                bool hasVkH264 = false;
+                bool hasVkH265 = false;
+                bool hasVkAv1 = false;
                 for (const auto &e : exts) {
                     if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) hasMemBudget = true;
                     if (std::strcmp(e.extensionName, "VK_KHR_video_decode_queue") == 0) hasVkVideo = true;
+                    if (std::strcmp(e.extensionName, "VK_KHR_video_decode_h264") == 0) hasVkH264 = true;
+                    if (std::strcmp(e.extensionName, "VK_KHR_video_decode_h265") == 0) hasVkH265 = true;
+                    if (std::strcmp(e.extensionName, "VK_KHR_video_decode_av1") == 0) hasVkAv1 = true;
+                }
+
+                // Real hardware probe for Vulkan integer dot-product (DP4a) required by CuNNy-dp4a shaders!
+                bool hasDp4a = false;
+                if (p.apiVersion >= VK_API_VERSION_1_3) {
+                    VkPhysicalDeviceFeatures2 feats2{};
+                    feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                    VkPhysicalDeviceShaderIntegerDotProductFeatures dp4aFeats{};
+                    dp4aFeats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+                    feats2.pNext = &dp4aFeats;
+                    vkGetPhysicalDeviceFeatures2(dev, &feats2);
+                    hasDp4a = (dp4aFeats.shaderIntegerDotProduct == VK_TRUE);
                 }
 
                 VkPhysicalDeviceMemoryProperties memProps{};
@@ -185,6 +232,7 @@ void VulkanTelemetry::ensureInitialized() {
                 entry[QStringLiteral("discrete")] = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
                 entry[QStringLiteral("vramTotalMB")] = static_cast<double>(devLocalBytes) / (1024.0 * 1024.0);
                 entry[QStringLiteral("vulkanVideo")] = hasVkVideo;
+                entry[QStringLiteral("dp4aSupported")] = hasDp4a;
                 entry[QStringLiteral("memoryBudget")] = hasMemBudget;
                 m_gpuList.append(entry);
 
@@ -195,6 +243,10 @@ void VulkanTelemetry::ensureInitialized() {
                     m_driverInfo = entry[QStringLiteral("driver")].toString();
                     m_vulkanApiVersion = apiStr;
                     m_supportsVulkanVideo = hasVkVideo;
+                    m_supportsVkH264 = hasVkH264;
+                    m_supportsVkH265 = hasVkH265;
+                    m_supportsVkAv1 = hasVkAv1;
+                    m_dp4aSupported = hasDp4a;
                     m_impl->hasMemoryBudgetExt = hasMemBudget;
                 }
             }
@@ -257,7 +309,7 @@ void VulkanTelemetry::refresh() {
     if (m_vramUsedMB < 1.0) {
         double sysUsed = 0.0;
         double sysTotal = 0.0;
-        if (probeSystemGpuVramMB(sysUsed, sysTotal) && sysTotal > 0.0) {
+        if (probeSystemGpuVramMB(m_impl->nvml, sysUsed, sysTotal) && sysTotal > 0.0) {
             m_vramUsedMB = sysUsed;
             if (m_vramTotalMB < 1.0) m_vramTotalMB = sysTotal;
             if (m_vramBudgetMB < 1.0) m_vramBudgetMB = sysTotal;
@@ -279,6 +331,15 @@ void VulkanTelemetry::refresh() {
     emit telemetryChanged();
 }
 
+bool VulkanTelemetry::supportsVulkanVideoCodec(const QString &codec) const {
+    if (!m_supportsVulkanVideo) return false;
+    const QString c = codec.trimmed().toLower();
+    if (c.contains(QStringLiteral("hevc")) || c.contains(QStringLiteral("h265"))) return m_supportsVkH265;
+    if (c.contains(QStringLiteral("av1"))) return m_supportsVkAv1;
+    if (c.contains(QStringLiteral("h264")) || c.contains(QStringLiteral("avc"))) return m_supportsVkH264;
+    return false;
+}
+
 QVariantMap VulkanTelemetry::snapshot() const {
     QVariantMap out;
     out[QStringLiteral("initialized")] = m_initialized;
@@ -291,6 +352,7 @@ QVariantMap VulkanTelemetry::snapshot() const {
     out[QStringLiteral("vramUsageRatio")] = vramUsageRatio();
     out[QStringLiteral("budgetTier")] = m_budgetTier;
     out[QStringLiteral("supportsVulkanVideo")] = m_supportsVulkanVideo;
+    out[QStringLiteral("dp4aSupported")] = m_dp4aSupported;
     out[QStringLiteral("heavyAiAllowed")] = m_heavyAiAllowed;
     out[QStringLiteral("gpus")] = m_gpuList;
     return out;

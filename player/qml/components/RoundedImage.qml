@@ -1,37 +1,51 @@
 import QtQuick
 
-// Ultra-low-memory native antialiased rounded-corner Image via async C++ QQuickImageProvider!
-// Uses Qt Quick's built-in single-shader batched QSGSimpleTextureNode — ZERO MultiEffect,
-// ZERO ShaderEffect, ZERO offscreen FBOs, ZERO NVIDIA GLSL compiler heap bloat!
+// Discrete-Bucket RoundedImage — Zero Cache-Thrash on Window Resize + Tight RAM Budget!
+// Maps arbitrary runtime widget sizes to fixed canonical aspect buckets (tiny 16:9, 2:3, 16:9, 1:1)
+// so resizing the window hits 100% QPixmapCache with zero CPU re-decoding and minimal RSS footprint.
 Item {
     id: root
-    // Use plain string (NOT url) so local filesystem paths containing '#' or '%20'
-    // are NEVER truncated as URL fragments or double-decoded!
     property string source: ""
-    property real radius: 11
+    property real radius: 6
     property int fillMode: Image.PreserveAspectCrop
     property int maxDecodeWidth: 480
     readonly property bool ready: img.status === Image.Ready
 
-    readonly property int reqLogicalW: Math.max(1, Math.round(width))
-    readonly property int reqLogicalH: Math.max(1, Math.round(height))
     readonly property real dpr: Screen.devicePixelRatio > 0 ? Math.min(2.0, Screen.devicePixelRatio) : 1.0
-    readonly property int targetPxW: Math.min(root.maxDecodeWidth, Math.max(16, Math.round(reqLogicalW * dpr)))
-    readonly property int targetPxH: Math.max(16, Math.round(targetPxW * (reqLogicalH / Math.max(1, reqLogicalW))))
+    readonly property real aspect: width / Math.max(1, height)
+    readonly property int bucketW: {
+        if (aspect >= 1.25) {
+            if (width <= 120) return Math.round(160 * dpr)
+            return Math.round((maxDecodeWidth > 560 ? 720 : 360) * dpr)
+        }
+        if (aspect <= 0.85) return Math.round(208 * dpr)
+        return Math.round(200 * dpr)
+    }
+    readonly property int bucketH: {
+        if (aspect >= 1.25) {
+            if (width <= 120) return Math.round(90 * dpr)
+            return Math.round((maxDecodeWidth > 560 ? 405 : 202) * dpr)
+        }
+        if (aspect <= 0.85) return Math.round(300 * dpr)
+        return Math.round(200 * dpr)
+    }
+    readonly property int bucketRadius: {
+        var scaleRatio = bucketW / Math.max(1, width)
+        return Math.max(0, Math.min(48, Math.round(root.radius * scaleRatio)))
+    }
 
     readonly property string resolvedSource: {
         var s = root.source ? String(root.source) : ""
         if (s.length === 0 || root.width < 2 || root.height < 2) return ""
         if (s.indexOf("file://") === 0) {
-            // Preserve exact raw local filesystem path (including literal '#' and '%20')
             var localPath = s.slice(7)
-            return "image://rounded/" + Math.round(root.radius)
-                 + "/" + root.reqLogicalW + "x" + root.reqLogicalH
+            return "image://rounded/" + root.bucketRadius
+                 + "/" + root.bucketW + "x" + root.bucketH
                  + "/" + encodeURIComponent(localPath)
         }
         if (s.indexOf("/") === 0) {
-            return "image://rounded/" + Math.round(root.radius)
-                 + "/" + root.reqLogicalW + "x" + root.reqLogicalH
+            return "image://rounded/" + root.bucketRadius
+                 + "/" + root.bucketW + "x" + root.bucketH
                  + "/" + encodeURIComponent(s)
         }
         return s
@@ -41,7 +55,7 @@ Item {
         id: img
         anchors.fill: parent
         source: root.resolvedSource
-        sourceSize: Qt.size(root.targetPxW, root.targetPxH)
+        sourceSize: Qt.size(root.bucketW, root.bucketH)
         fillMode: Image.Stretch
         asynchronous: true
         cache: true

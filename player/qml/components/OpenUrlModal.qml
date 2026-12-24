@@ -1,6 +1,6 @@
 import QtQuick
 
-// MyPlayerGO Open Network Stream URL Modal (Ctrl+U)
+// Open Network Stream URL Modal (Ctrl+U)
 Item {
     id: modal
     anchors.fill: parent

@@ -3,188 +3,165 @@
 #include <pipewire/pipewire.h>
 #include <spa/utils/dict.h>
 
+#include <QMap>
 #include <QVariantMap>
 #include <algorithm>
 #include <cstring>
 
 namespace luma {
 
-namespace {
+struct PipeWireController::HotplugImpl {
+    pw_thread_loop *loop = nullptr;
+    pw_context *context = nullptr;
+    pw_core *core = nullptr;
+    pw_registry *registry = nullptr;
+    spa_hook registryListener{};
+    spa_hook coreListener{};
+    QMap<uint32_t, QVariantMap> sinksById;
+    std::shared_ptr<SafeEmitter<PipeWireController>> emitter;
+    bool connected = false;
 
-struct SinkScanCtx {
-    QVariantList sinks;
-    pw_main_loop *loop = nullptr;
-    int syncSeq = 0;
+    void publish() const {
+        if (!emitter) return;
+        QVariantList list;
+        list.reserve(sinksById.size());
+        for (auto it = sinksById.cbegin(); it != sinksById.cend(); ++it) {
+            list.append(it.value());
+        }
+        const bool ok = connected;
+        emitter->post([ok, list = std::move(list)](PipeWireController *self) {
+            self->m_available = ok;
+            self->m_audioSinks = list;
+            emit self->stateChanged();
+        });
+    }
+
+    static void onRegistryGlobal(void *data, uint32_t id, uint32_t /*permissions*/,
+                                 const char *type, uint32_t /*version*/, const spa_dict *props) {
+        auto *hp = static_cast<HotplugImpl *>(data);
+        if (!hp || !type || std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0 || !props) {
+            return;
+        }
+        const char *mediaClass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+        if (!mediaClass || std::strcmp(mediaClass, "Audio/Sink") != 0) {
+            return;
+        }
+        const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+        const char *desc = spa_dict_lookup(props, PW_KEY_NODE_DESCRIPTION);
+        const char *nick = spa_dict_lookup(props, PW_KEY_NODE_NICK);
+
+        QVariantMap entry;
+        entry[QStringLiteral("id")] = static_cast<int>(id);
+        entry[QStringLiteral("name")] = name ? QString::fromUtf8(name) : QString::number(id);
+        entry[QStringLiteral("description")] = desc ? QString::fromUtf8(desc)
+                                                    : (nick ? QString::fromUtf8(nick) : entry[QStringLiteral("name")]);
+        hp->sinksById.insert(id, entry);
+        hp->publish();
+    }
+
+    static void onRegistryGlobalRemove(void *data, uint32_t id) {
+        auto *hp = static_cast<HotplugImpl *>(data);
+        if (!hp) return;
+        if (hp->sinksById.remove(id) > 0) {
+            hp->publish();
+        }
+    }
+
+    static void onCoreError(void *data, uint32_t /*id*/, int /*seq*/, int /*res*/, const char * /*message*/) {
+        auto *hp = static_cast<HotplugImpl *>(data);
+        if (!hp) return;
+        hp->connected = false;
+        hp->publish();
+    }
 };
-
-void onRegistryGlobal(void *data, uint32_t id, uint32_t /*permissions*/,
-                      const char *type, uint32_t /*version*/, const spa_dict *props) {
-    auto *ctx = static_cast<SinkScanCtx *>(data);
-    if (!type || std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0 || !props) {
-        return;
-    }
-    const char *mediaClass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
-    if (!mediaClass || std::strcmp(mediaClass, "Audio/Sink") != 0) {
-        return;
-    }
-    const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
-    const char *desc = spa_dict_lookup(props, PW_KEY_NODE_DESCRIPTION);
-    const char *nick = spa_dict_lookup(props, PW_KEY_NODE_NICK);
-
-    QVariantMap entry;
-    entry[QStringLiteral("id")] = static_cast<int>(id);
-    entry[QStringLiteral("name")] = name ? QString::fromUtf8(name) : QString::number(id);
-    entry[QStringLiteral("description")] = desc ? QString::fromUtf8(desc)
-                                                : (nick ? QString::fromUtf8(nick) : entry[QStringLiteral("name")]);
-    ctx->sinks.append(entry);
-}
-
-void onCoreDone(void *data, uint32_t /*id*/, int seq) {
-    auto *ctx = static_cast<SinkScanCtx *>(data);
-    if (seq == ctx->syncSeq && ctx->loop) {
-        pw_main_loop_quit(ctx->loop);
-    }
-}
-
-void onCoreError(void *data, uint32_t /*id*/, int /*seq*/, int /*res*/, const char * /*message*/) {
-    auto *ctx = static_cast<SinkScanCtx *>(data);
-    if (ctx && ctx->loop) {
-        pw_main_loop_quit(ctx->loop);
-    }
-}
-
-void onTimeout(void *data, uint64_t /*expirations*/) {
-    auto *ctx = static_cast<SinkScanCtx *>(data);
-    if (ctx && ctx->loop) {
-        pw_main_loop_quit(ctx->loop);
-    }
-}
-
-} // namespace
 
 PipeWireController::PipeWireController(QObject *parent)
     : QObject(parent),
-      m_scanState(std::make_shared<ScanState>()),
+      m_hotplug(std::make_unique<HotplugImpl>()),
       m_emitter(std::make_shared<SafeEmitter<PipeWireController>>(this)) {
-    m_scanPool.setMaxThreadCount(1);
     pw_init(nullptr, nullptr);
     const char *ver = pw_get_library_version();
     if (ver) {
         m_runtimeVersion = QString::fromUtf8(ver);
         m_available = true;
     }
-    refreshSinks();
+
+    m_hotplug->emitter = m_emitter;
+    m_hotplug->loop = pw_thread_loop_new("luma-pw-hotplug", nullptr);
+    if (m_hotplug->loop) {
+        pw_thread_loop_lock(m_hotplug->loop);
+        pw_loop *pwLoop = pw_thread_loop_get_loop(m_hotplug->loop);
+        m_hotplug->context = pw_context_new(pwLoop, nullptr, 0);
+        m_hotplug->core = m_hotplug->context ? pw_context_connect(m_hotplug->context, nullptr, 0) : nullptr;
+        if (m_hotplug->core) {
+            m_hotplug->connected = true;
+            m_hotplug->registry = pw_core_get_registry(m_hotplug->core, PW_VERSION_REGISTRY, 0);
+            static const pw_registry_events kRegEvents = {
+                .version = PW_VERSION_REGISTRY_EVENTS,
+                .global = &HotplugImpl::onRegistryGlobal,
+                .global_remove = &HotplugImpl::onRegistryGlobalRemove,
+            };
+            pw_registry_add_listener(m_hotplug->registry, &m_hotplug->registryListener, &kRegEvents, m_hotplug.get());
+
+            static const pw_core_events kCoreEvents = {
+                .version = PW_VERSION_CORE_EVENTS,
+                .info = nullptr,
+                .done = nullptr,
+                .ping = nullptr,
+                .error = &HotplugImpl::onCoreError,
+                .remove_id = nullptr,
+                .bound_id = nullptr,
+                .add_mem = nullptr,
+                .remove_mem = nullptr,
+                .bound_props = nullptr,
+            };
+            pw_core_add_listener(m_hotplug->core, &m_hotplug->coreListener, &kCoreEvents, m_hotplug.get());
+            pw_core_sync(m_hotplug->core, PW_ID_CORE, 0);
+        }
+        pw_thread_loop_unlock(m_hotplug->loop);
+        if (m_hotplug->core) {
+            pw_thread_loop_start(m_hotplug->loop);
+        }
+    }
 }
 
 PipeWireController::~PipeWireController() {
-    // 1. Stop dispatching GUI callbacks & signal active scan loop to quit cleanly
     m_emitter->invalidate();
-    m_scanState->shuttingDown.store(true, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(m_scanState->loopMutex);
-        if (m_scanState->activeLoop) {
-            pw_main_loop_quit(m_scanState->activeLoop);
+    if (m_hotplug) {
+        if (m_hotplug->loop) {
+            pw_thread_loop_stop(m_hotplug->loop);
         }
+        if (m_hotplug->registry) {
+            spa_hook_remove(&m_hotplug->registryListener);
+            pw_proxy_destroy(reinterpret_cast<pw_proxy *>(m_hotplug->registry));
+            m_hotplug->registry = nullptr;
+        }
+        if (m_hotplug->core) {
+            spa_hook_remove(&m_hotplug->coreListener);
+            pw_core_disconnect(m_hotplug->core);
+            m_hotplug->core = nullptr;
+        }
+        if (m_hotplug->context) {
+            pw_context_destroy(m_hotplug->context);
+            m_hotplug->context = nullptr;
+        }
+        if (m_hotplug->loop) {
+            pw_thread_loop_destroy(m_hotplug->loop);
+            m_hotplug->loop = nullptr;
+        }
+        m_hotplug.reset();
     }
-    // 2. Drain dedicated scan pool BEFORE calling pw_deinit() — only deinit if worker truly finished!
-    if (m_scanPool.waitForDone(2000)) {
-        pw_deinit();
-    }
+    pw_deinit();
 }
 
 void PipeWireController::refreshSinks() {
-    if (m_scanState->shuttingDown.load(std::memory_order_acquire)) {
+    if (!m_hotplug || !m_hotplug->loop || !m_hotplug->core) {
         return;
     }
-    auto state = m_scanState;
-    auto emitter = m_emitter;
-
-    m_scanPool.start([state, emitter]() {
-        if (state->shuttingDown.load(std::memory_order_acquire)) {
-            return;
-        }
-        SinkScanCtx scan;
-        bool ok = false;
-
-        pw_main_loop *loop = pw_main_loop_new(nullptr);
-        if (loop) {
-            {
-                std::lock_guard<std::mutex> lock(state->loopMutex);
-                if (state->shuttingDown.load(std::memory_order_acquire)) {
-                    pw_main_loop_destroy(loop);
-                    return;
-                }
-                state->activeLoop = loop;
-            }
-            scan.loop = loop;
-            pw_loop *pwLoop = pw_main_loop_get_loop(loop);
-            pw_context *context = pw_context_new(pwLoop, nullptr, 0);
-            pw_core *core = context ? pw_context_connect(context, nullptr, 0) : nullptr;
-
-            if (core) {
-                pw_registry *registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
-                spa_hook registryListener{};
-                static const pw_registry_events regEvents = {
-                    .version = PW_VERSION_REGISTRY_EVENTS,
-                    .global = onRegistryGlobal,
-                    .global_remove = nullptr,
-                };
-                pw_registry_add_listener(registry, &registryListener, &regEvents, &scan);
-
-                spa_hook coreListener{};
-                static const pw_core_events coreEvents = {
-                    .version = PW_VERSION_CORE_EVENTS,
-                    .info = nullptr,
-                    .done = onCoreDone,
-                    .ping = nullptr,
-                    .error = onCoreError,
-                    .remove_id = nullptr,
-                    .bound_id = nullptr,
-                    .add_mem = nullptr,
-                    .remove_mem = nullptr,
-                    .bound_props = nullptr,
-                };
-                pw_core_add_listener(core, &coreListener, &coreEvents, &scan);
-
-                spa_source *timerSrc = pw_loop_add_timer(pwLoop, onTimeout, &scan);
-                if (timerSrc) {
-                    timespec timeout{};
-                    timeout.tv_sec = 1;
-                    timeout.tv_nsec = 500000000L;
-                    timespec zero{};
-                    pw_loop_update_timer(pwLoop, timerSrc, &timeout, &zero, false);
-                }
-
-                scan.syncSeq = pw_core_sync(core, PW_ID_CORE, 0);
-                if (!state->shuttingDown.load(std::memory_order_acquire)) {
-                    pw_main_loop_run(loop);
-                }
-
-                if (timerSrc) {
-                    pw_loop_destroy_source(pwLoop, timerSrc);
-                }
-                spa_hook_remove(&coreListener);
-                spa_hook_remove(&registryListener);
-                pw_proxy_destroy(reinterpret_cast<pw_proxy *>(registry));
-                pw_core_disconnect(core);
-                ok = true;
-            }
-            if (context) {
-                pw_context_destroy(context);
-            }
-            {
-                std::lock_guard<std::mutex> lock(state->loopMutex);
-                state->activeLoop = nullptr;
-            }
-            pw_main_loop_destroy(loop);
-        }
-
-        emitter->post([ok, sinks = std::move(scan.sinks)](PipeWireController *self) {
-            self->m_available = ok;
-            self->m_audioSinks = sinks;
-            emit self->stateChanged();
-        });
-    });
+    pw_thread_loop_lock(m_hotplug->loop);
+    pw_core_sync(m_hotplug->core, PW_ID_CORE, 0);
+    m_hotplug->publish();
+    pw_thread_loop_unlock(m_hotplug->loop);
 }
 
 void PipeWireController::setPassthroughEnabled(bool enabled) {
@@ -223,14 +200,16 @@ QString PipeWireController::buildMpvAudioFilter() const {
 
     QStringList chain;
     if (m_nightModeEnabled) {
-        chain << QStringLiteral("lavfi=[acompressor=threshold=-20dB:ratio=4:attack=12:release=180:makeup=3]");
+        // Modern smooth dynamic audio normalizer (zero pumping artifacts vs legacy single-band acompressor)
+        chain << QStringLiteral("lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=10:s=12]");
     }
     if (m_dialogueBoostDb > 0.1) {
         chain << QStringLiteral("lavfi=[equalizer=f=2200:width_type=o:width=1.6:g=%1]")
                      .arg(m_dialogueBoostDb, 0, 'f', 1);
     }
-    if (m_spatialProfile == QStringLiteral("headphones-hrtf")) {
-        chain << QStringLiteral("lavfi=[aformat=channel_layouts=stereo,bs2b=profile=cmoy]");
+    if (m_spatialProfile == QStringLiteral("headphones-hrtf") || m_spatialProfile == QStringLiteral("headphones-crossfeed")) {
+        // Jan Meier natural headphone crossfeed (preserves stereo imaging without artificial reverb)
+        chain << QStringLiteral("lavfi=[aformat=channel_layouts=stereo,bs2b=profile=jmeier]");
     }
     return chain.join(QLatin1Char(','));
 }

@@ -6,7 +6,7 @@ import "../components"
 GlassIsland {
     id: drawer
     width: 376
-    height: Math.min(628, Math.min(parent ? Math.max(240, parent.height - 114) : 628, contentCol.implicitHeight + 28))
+    height: Math.min(620, Math.min(parent ? Math.max(240, parent.height - 178) : 620, contentCol.implicitHeight + 28))
     radius: 16
     liveBlur: player.islandGlassEnabled
 
@@ -310,7 +310,7 @@ GlassIsland {
                             width: parent.width; spacing: 4
                             Item {
                                 width: parent.width; height: 20
-                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "色彩饱和度微调"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
+                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "Oklab 感知色度增强"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
                                 Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "+" + player.hdrSaturation + "%"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 11 }
                             }
                             MiniSlider {
@@ -383,7 +383,7 @@ GlassIsland {
                     }
                 }
 
-                // 2026 Motion Interpolation (Native Oversample + VapourSynth MVTools 60fps)
+                // 2026 Motion Interpolation (Native Oversample + 16-bit MVTools + Practical-RIFE 4.25)
                 Column {
                     width: parent.width; spacing: 6
                     Text { text: "流畅补帧 (Motion Interpolation)"; color: "#cfd5e0"; font.pixelSize: 11 }
@@ -392,8 +392,9 @@ GlassIsland {
                         currentValue: player.interpolationMode
                         options: [
                             { value: "off",        label: "关" },
-                            { value: "oversample", label: "原生防抖动" },
-                            { value: "mvtools",    label: player.mvtoolsAvailable ? "MVTools 60fps" : "MVTools (未装)" }
+                            { value: "oversample", label: "防抖动" },
+                            { value: "mvtools",    label: player.mvtoolsAvailable ? "MVTools" : "MVTools" },
+                            { value: "rife",       label: player.rifeAvailable ? "RIFE 4.25" : "RIFE" }
                         ]
                         onSelected: function(v) {
                             player.setInterpolationMode(v)
@@ -404,7 +405,8 @@ GlassIsland {
                         width: parent.width; wrapMode: Text.Wrap
                         text: player.interpolationMode === "off"        ? "保持 24fps 影院原始帧率节奏"
                             : player.interpolationMode === "oversample" ? "mpv tscale=oversample 消除 3:2 顿挫，无肥皂剧效应"
-                            : "VapourSynth MVTools 真实光流 60fps 补帧（带场景切换防鬼影，1080p 以下自动生效）"
+                            : player.interpolationMode === "mvtools"    ? (player.mvtoolsAvailable ? "VapourSynth 16-bit 端到端 MVTools 60fps 光流补帧（保留 10-bit 色深与场景切换保护）" : "未检测到 VapourSynth MVTools 插件")
+                            : (player.rifeAvailable ? "Practical-RIFE 4.25 神经网络光流补帧（vs-mlrt CUDA FP16 / NCNN-Vulkan，自动保留 H.273 色彩与转场防果冻）" : "未检测到 RIFE 4.25 运行时（需安装 vs-mlrt 或 librife）")
                         color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.35
                     }
                 }
@@ -601,7 +603,7 @@ GlassIsland {
                         Text {
                             width: parent.width; wrapMode: Text.Wrap
                             text: vulkan.primaryGpuName + "\nVRAM " + Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramBudgetMB)
-                                + " MB · 档位 " + vulkan.budgetTier
+                                + " MB · 档位 " + vulkan.budgetTier + (vulkan.dp4aSupported ? " · DP4a" : "")
                             color: "#a8b2c4"; font.family: Theme.fontMono; font.pixelSize: 10; lineHeight: 1.4
                         }
                     }
