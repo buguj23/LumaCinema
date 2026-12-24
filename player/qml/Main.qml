@@ -84,8 +84,11 @@ Window {
 
     function openAndPlay(path, resumeSec, directHdr, displayTitle, httpHeaders, sourceId, liveStream) {
         currentRoute = "player"
-        player.loadMedia(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream)
-        if (directHdr) directLaunchDelay.restart()
+        if (directHdr) {
+            player.loadMediaDirectHdr(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream)
+        } else {
+            player.loadMedia(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream)
+        }
     }
 
     // Replays local OR authenticated remote WebDAV/Jellyfin streams cleanly from Library/History/Favorites/Tickets!
@@ -192,12 +195,6 @@ Window {
         pipewire.dialogueBoostDb = isNaN(db) ? 0.0 : db
 
         player.endSettingsRestore()
-    }
-
-    Timer {
-        id: directLaunchDelay
-        interval: 220
-        onTriggered: player.launchCinemaDirectHdr()
     }
 
     Timer {
@@ -343,6 +340,7 @@ Window {
             if (ctxMenu.open) { ctxMenu.dismiss(); return }
             if (libLoader.item && libLoader.item.detailOpen) { libLoader.item.closeDetail(); return }
             if (favLoader.item && favLoader.item.detailOpen) { favLoader.item.closeDetail(); return }
+            if (ticketsLoader.item && ticketsLoader.item.showcaseOpen) { ticketsLoader.item.closeShowcase(); return }
             if (win.currentRoute === "player") {
                 if (playerView.activeDrawer !== "" || playerView.contextMenuOpen || playerView.showStatsOverlay) {
                     playerView.closeAllOverlays()
@@ -395,7 +393,7 @@ Window {
                 player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶")
             }
             onOpenFileRequested: fileDialog.open()
-            onOpenTicketModal: function(path, title, specs, sourceId) { ticketModal.openFor(path, title, specs, sourceId) }
+            onOpenTicketModal: function(path, title, specs, sourceId, ts) { ticketModal.openFor(path, title, specs, sourceId, ts) }
         }
 
         // LAYER 1: Two-Column Shell (Sidebar + Rounded Canvas Card with ON-DEMAND Lazy Loaders!)
@@ -553,10 +551,11 @@ Window {
                 }
 
                 Loader {
+                    id: ticketsLoader
                     anchors.fill: parent
                     active: win.currentRoute === "tickets"
                     sourceComponent: TicketWalletView {
-                        onOpenNewTicketModal: ticketModal.openFor("", "", "", 0)
+                        onOpenNewTicketModal: ticketModal.openFor("", "", "", 0, -1.0)
                         onConfirmDeleteTicket: function(id, title) {
                             confirmDlg.ask("删除观影票根", "确定删除纪念票根「" + title + "」？", "删除", function() {
                                 hub.deleteTicket(id)

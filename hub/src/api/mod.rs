@@ -145,6 +145,27 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path, mcp_info:
                 .unwrap_or_default();
             json!({ "ok": !preview.is_empty(), "imagePath": preview, "timestamp": ts })
         }
+        "media.capture_still" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let ts = params.get("timestamp").and_then(Value::as_f64).unwrap_or(-1.0);
+            let still = scanner::capture_still_frame_async(Path::new(&path), ts, thumb_dir, "cover")
+                .await
+                .unwrap_or_default();
+            if still.is_empty() {
+                json!({ "ok": false, "error": "无法从当前影片截取高清静帧" })
+            } else {
+                let accent = scanner::extract_still_accent_hex(Path::new(&still)).await;
+                let db_c = db.clone();
+                let p_c = path.clone();
+                let s_c = still.clone();
+                let a_c = accent.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    db_c.set_custom_still(&p_c, &s_c, a_c.as_deref())
+                })
+                .await;
+                json!({ "ok": true, "stillPath": still, "accentColor": accent.unwrap_or_default() })
+            }
+        }
         "library.list" => {
             let db_c = db.clone();
             let q = params.get("query").and_then(Value::as_str).map(str::to_string);
@@ -205,8 +226,23 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path, mcp_info:
             let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
             let completed = params.get("completed").and_then(Value::as_bool).unwrap_or(false);
             let db_c = db.clone();
-            let _ = tokio::task::spawn_blocking(move || db_c.save_progress(&path, &title, pos, dur, source_id, completed)).await;
-            json!({ "ok": true })
+            let path_c = path.clone();
+            let needs_enrich = tokio::task::spawn_blocking(move || {
+                let _ = db_c.save_progress(&path_c, &title, pos, dur, source_id, completed);
+                source_id == 0
+                    && !path_c.starts_with("http://")
+                    && !path_c.starts_with("https://")
+                    && Path::new(&path_c).is_file()
+                    && db_c.needs_media_enrichment(&path_c)
+            })
+            .await
+            .unwrap_or(false);
+            let enrichment_started = if needs_enrich {
+                scanner::spawn_single_media_enrichment(db.clone(), PathBuf::from(&path), thumb_dir.to_path_buf())
+            } else {
+                false
+            };
+            json!({ "ok": true, "enrichmentStarted": enrichment_started })
         }
         "history.remove" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("").to_string();
@@ -279,8 +315,14 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path, mcp_info:
             let note = params.get("note").and_then(Value::as_str).unwrap_or("").to_string();
             let specs = params.get("specs").and_then(Value::as_str).unwrap_or("").to_string();
             let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
-            // Extract TRUE full-duration 12-point Movie Barcode asynchronously via ffprobe + ffmpeg (with HDR tone-map!)
-            let barcode = scanner::extract_real_movie_barcode_async(std::path::Path::new(&path)).await;
+            let ts_sec = params.get("timestampSec").and_then(Value::as_f64).unwrap_or(-1.0);
+            // Extract TRUE full-duration 12-point Movie Barcode + HD cinema still frame in parallel!
+            let p_ref = std::path::Path::new(&path);
+            let (barcode, still_opt) = tokio::join!(
+                scanner::extract_real_movie_barcode_async(p_ref),
+                scanner::capture_still_frame_async(p_ref, ts_sec, thumb_dir, "ticket"),
+            );
+            let still_path = still_opt.unwrap_or_default();
             let db_c = db.clone();
             let res = tokio::task::spawn_blocking(move || {
                 db_c.create_ticket(crate::db::NewTicket {
@@ -291,6 +333,7 @@ pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path, mcp_info:
                     specs: &specs,
                     barcode,
                     source_id,
+                    still_path: &still_path,
                 })
             })
             .await;

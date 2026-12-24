@@ -118,6 +118,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let thumb_dir = ddir.join("thumbs");
     let db = db::LibraryDb::open(&db_path)?;
 
+    // Auto-enrich any previously direct-opened local files missing HD stills / ffprobe badges on startup
+    if !stdio_mcp {
+        for p in db.list_local_paths_missing_artwork(16) {
+            scanner::spawn_single_media_enrichment(db.clone(), PathBuf::from(p), thumb_dir.clone());
+        }
+    }
+
     let rdir = runtime_dir();
     let _ = std::fs::create_dir_all(&rdir);
     let hub_sock = rdir.join("lumacinema-hub.sock");

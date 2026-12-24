@@ -185,10 +185,21 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     connect(m_directLauncher, &DirectHdrLauncher::positionSynced, this, [this](double pos, bool finalSync) {
         m_position = pos;
         emit positionChanged();
-        if (finalSync && m_mpv && !m_directHdrActive) {
-            const QByteArray sec = QByteArray::number(std::max(0.0, pos), 'f', 3);
-            const char *cmd[] = {"seek", sec.constData(), "absolute", nullptr};
-            mpv_command_async(m_mpv, 0, cmd);
+        if (finalSync && !m_directHdrActive && !m_currentPath.isEmpty()) {
+            if (!m_embeddedLoadedForCurrent) {
+                // Direct HDR was launched cold (e.g. from DetailSheet / --direct-hdr):
+                // hand off seamlessly to embedded playback at the exact synced timestamp!
+                loadMedia(m_currentPath, std::max(0.0, pos), m_mediaTitle, m_currentHttpHeaders, m_currentSourceId, m_isLiveStream);
+            } else if (m_renderContextReady && m_mpv) {
+                const QByteArray sec = QByteArray::number(std::max(0.0, pos), 'f', 3);
+                const char *cmd[] = {"seek", sec.constData(), "absolute", nullptr};
+                mpv_command_async(m_mpv, 0, cmd);
+                int pauseFlag = 0;
+                mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &pauseFlag);
+            } else {
+                // Wait for MpvVideoItem to re-mount its OpenGL render context, then seek & resume cleanly!
+                m_pendingDirectReturnPos = std::max(0.0, pos);
+            }
         }
         if (hasMedia() && m_duration > 1.0 && !m_isLiveStream) {
             emit progressSnapshot(m_currentPath, m_mediaTitle, m_position, m_duration, m_currentSourceId);
@@ -278,6 +289,8 @@ void MpvPlayerController::initMpv() {
         return;
     }
 
+    mpv_set_option_string(m_mpv, "config", "no");
+    mpv_set_option_string(m_mpv, "load-scripts", "no");
     mpv_set_option_string(m_mpv, "terminal", "no");
     mpv_set_option_string(m_mpv, "msg-level", "all=warn");
     mpv_set_option_string(m_mpv, "vo", "libmpv");
@@ -407,7 +420,63 @@ void MpvPlayerController::setRenderContextReady(bool ready) {
         m_pendingSourceId = 0;
         m_pendingLiveStream = false;
         loadMedia(p, r, t, hdrs, sid, live);
+    } else if (ready && m_pendingDirectReturnPos >= 0.0 && !m_directHdrActive && m_mpv) {
+        const double pos = m_pendingDirectReturnPos;
+        m_pendingDirectReturnPos = -1.0;
+        const QByteArray sec = QByteArray::number(pos, 'f', 3);
+        const char *cmd[] = {"seek", sec.constData(), "absolute", nullptr};
+        mpv_command_async(m_mpv, 0, cmd);
+        int pauseFlag = 0;
+        mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &pauseFlag);
     }
+}
+
+void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
+                                             double resumeSec,
+                                             const QString &displayTitle,
+                                             const QStringList &httpHeaders,
+                                             int sourceId,
+                                             bool liveStream) {
+    if (pathOrUrl.trimmed().isEmpty()) {
+        return;
+    }
+    flushProgress();
+    if (m_directHdrActive) {
+        m_directLauncher->stop(true);
+    }
+
+    QString target = pathOrUrl.trimmed();
+    if (target.startsWith(QStringLiteral("file://"))) {
+        target = QUrl(target).toLocalFile();
+    }
+    const QString safePath = UrlSanitizer::redact(target);
+
+    m_lastError.clear();
+    resetAbLoopSilent();
+    m_pendingPath.clear();
+    m_pendingDirectReturnPos = -1.0;
+    m_embeddedLoadedForCurrent = false;
+    m_position = std::max(0.0, resumeSec);
+    m_duration = 0.0;
+    m_eofReached = false;
+    m_eofReported = false;
+    m_isAudioOnly = isAudioPath(safePath);
+    m_isLiveStream = liveStream || detectLiveUrl(safePath);
+    m_currentPath = safePath;
+    m_currentSourceId = sourceId;
+    m_currentHttpHeaders = httpHeaders;
+    m_hasExplicitTitle = !displayTitle.trimmed().isEmpty();
+    m_mediaTitle = m_hasExplicitTitle ? displayTitle.trimmed() : QFileInfo(safePath).completeBaseName();
+    if (m_mediaTitle.isEmpty()) m_mediaTitle = safePath;
+
+    if (m_mpv) {
+        const char *stopCmd[] = {"stop", nullptr};
+        mpv_command_async(m_mpv, 0, stopCmd);
+    }
+
+    emit mediaStateChanged();
+    emit mediaInfoChanged();
+    launchCinemaDirectHdr();
 }
 
 void MpvPlayerController::loadLiveChannel(const QString &url, const QString &channelName) {
@@ -471,6 +540,8 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
     m_chapterTitle.clear();
     m_timingBuf->reset();
 
+    m_pendingDirectReturnPos = -1.0;
+    m_embeddedLoadedForCurrent = true;
     m_currentPath = safePath;
     m_currentSourceId = sourceId;
     m_currentHttpHeaders = httpHeaders;
@@ -1131,9 +1202,13 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     m_pendingResumeSec = 0.0;
     m_pendingSourceId = 0;
 
+    // Release embedded libmpv decoder, GPU VRAM & PipeWire stream cleanly while Direct HDR owns playback!
+    // Marking m_embeddedLoadedForCurrent=false guarantees a clean reload into the fresh mpv_render_context on return
+    // (avoiding libmpv dropping the video output track when mpv_render_context is recreated).
+    m_embeddedLoadedForCurrent = false;
     if (m_mpv) {
-        int pauseFlag = 1;
-        mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &pauseFlag);
+        const char *stopCmd[] = {"stop", nullptr};
+        mpv_command_async(m_mpv, 0, stopCmd);
     }
 
     DirectHdrLaunchParams p;
@@ -1155,9 +1230,12 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     p.audioDelay = m_audioDelay;
     p.hdrSubtitleDim = m_hdrSubtitleDim;
     p.isHdr = m_mediaInfo.value(QStringLiteral("isHdr")).toBool();
+    p.sdrToHdrEnabled = m_sdrToHdrEnabled;
+    p.sdrToHdrPeak = m_sdrToHdrPeak;
     p.startPosition = m_position;
     p.activeAudioTrack = m_activeAudioTrack;
     p.activeSubtitleTrack = m_activeSubtitleTrack;
+    p.subtitleExplicitlyDisabled = m_embeddedLoadedForCurrent && !m_subtitleTracks.isEmpty() && m_activeSubtitleTrack == 0;
     p.audioDevice = m_activeAudioDevice;
     if (m_pipewire) {
         p.spdifOption = m_pipewire->buildMpvSpdifOption();
@@ -1336,6 +1414,9 @@ void MpvPlayerController::setSdrToHdrEnabled(bool enabled) {
     if (m_sdrToHdrEnabled == enabled) return;
     m_sdrToHdrEnabled = enabled;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
+    if (m_directHdrActive && !m_mediaInfo.value(QStringLiteral("isHdr")).toBool()) {
+        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("inverse-tone-mapping"), enabled});
+    }
     emit enhanceChanged();
 }
 

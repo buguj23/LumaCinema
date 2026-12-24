@@ -282,6 +282,12 @@ public:
                                const QStringList &httpHeaders = QStringList(),
                                int sourceId = 0,
                                bool liveStream = false);
+    Q_INVOKABLE void loadMediaDirectHdr(const QString &pathOrUrl,
+                                        double resumeSec = 0.0,
+                                        const QString &displayTitle = QString(),
+                                        const QStringList &httpHeaders = QStringList(),
+                                        int sourceId = 0,
+                                        bool liveStream = false);
     Q_INVOKABLE void loadLiveChannel(const QString &url, const QString &channelName);
     Q_INVOKABLE void setQueue(const QStringList &paths,
                               const QStringList &titles,
@@ -443,6 +449,8 @@ private:
     bool m_engineActive = false;
     bool m_renderContextReady = false;
     bool m_suppressOsd = false;
+    bool m_embeddedLoadedForCurrent = false;
+    double m_pendingDirectReturnPos = -1.0;
     QString m_currentPath;
     int m_currentSourceId = 0;
     QStringList m_currentHttpHeaders;

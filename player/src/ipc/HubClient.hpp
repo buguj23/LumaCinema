@@ -116,7 +116,8 @@ public:
     Q_INVOKABLE void setWatchedBatch(const QStringList &paths, bool watched);
     Q_INVOKABLE void refreshFavorites();
 
-    Q_INVOKABLE void generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs = QString(), int sourceId = 0);
+    Q_INVOKABLE void generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs = QString(), int sourceId = 0, double timestampSec = -1.0);
+    Q_INVOKABLE void captureStillAsCover(const QString &path, double timestampSec = -1.0);
     Q_INVOKABLE void deleteTicket(int id);
     Q_INVOKABLE void refreshTickets();
 

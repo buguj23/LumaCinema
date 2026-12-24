@@ -344,10 +344,18 @@ void HubClient::saveProgress(const QString &path, const QString &title, double p
     params[QStringLiteral("duration")] = duration;
     params[QStringLiteral("sourceId")] = sourceId;
     params[QStringLiteral("completed")] = completed;
-    callRpcAsync(QStringLiteral("history.save"), params, 5000, [this, cleanPath, position, duration, completed](bool ok, const QVariantMap &) {
+    callRpcAsync(QStringLiteral("history.save"), params, 5000, [this, cleanPath, position, duration, completed](bool ok, const QVariantMap &res) {
         if (ok) {
             patchLibraryProgressInPlace(cleanPath, position, duration, false, completed);
             refreshHistory();
+            if (res.value(QStringLiteral("enrichmentStarted")).toBool()) {
+                m_pendingThumbs = std::max(m_pendingThumbs, 1);
+                m_lastPolledPending = std::max(m_lastPolledPending, 1);
+                emit thumbStatusChanged();
+                if (!m_thumbPollTimer->isActive()) {
+                    m_thumbPollTimer->start();
+                }
+            }
         }
     });
 }
@@ -532,7 +540,7 @@ void HubClient::refreshFavorites() {
     });
 }
 
-void HubClient::generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs, int sourceId) {
+void HubClient::generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs, int sourceId, double timestampSec) {
     if (m_generatingTicket) return;
     m_generatingTicket = true;
     emit ticketGenerationChanged();
@@ -543,17 +551,39 @@ void HubClient::generateTicket(const QString &path, const QString &title, int ra
     params[QStringLiteral("note")] = note;
     params[QStringLiteral("specs")] = specs;
     params[QStringLiteral("sourceId")] = sourceId;
+    if (timestampSec >= 0.0) {
+        params[QStringLiteral("timestampSec")] = timestampSec;
+    }
     callRpcAsync(QStringLiteral("tickets.create"), params, 25000, [this](bool ok, const QVariantMap &res) {
         m_generatingTicket = false;
         emit ticketGenerationChanged();
         const bool created = ok && res.value(QStringLiteral("ok")).toBool();
         if (created) {
             refreshTickets();
-            emit toastMessage(QStringLiteral("已生成纪念票根并提取全片色彩条形码"), false);
+            emit toastMessage(QStringLiteral("已生成纪念票根并截取影片剧照与色带"), false);
         } else {
             emit toastMessage(QStringLiteral("生成票根失败：luma-hub 未连接或抽帧超时"), true);
         }
         emit ticketCreated(created);
+    });
+}
+
+void HubClient::captureStillAsCover(const QString &path, double timestampSec) {
+    const QString cleanPath = UrlSanitizer::redact(path);
+    if (cleanPath.isEmpty()) return;
+    QVariantMap params;
+    params[QStringLiteral("path")] = cleanPath;
+    params[QStringLiteral("timestamp")] = timestampSec;
+    callRpcAsync(QStringLiteral("media.capture_still"), params, 15000, [this](bool ok, const QVariantMap &res) {
+        if (ok && res.value(QStringLiteral("ok")).toBool()) {
+            refreshCurrentLibrary();
+            refreshHistory();
+            refreshFavorites();
+            refreshTickets();
+            emit toastMessage(QStringLiteral("已截取当前高清静帧设为影片展示封面"), false);
+        } else {
+            emit toastMessage(QStringLiteral("截取封面静帧失败：仅支持本地视频文件"), true);
+        }
     });
 }
 

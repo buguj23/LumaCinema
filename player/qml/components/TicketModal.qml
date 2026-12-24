@@ -16,13 +16,15 @@ Item {
     property string mediaTitle: ""
     property string mediaSpecs: ""
     property int mediaSourceId: 0
+    property double mediaTimestamp: -1.0
     property int rating: 5
 
-    function openFor(path, title, specs, sourceId) {
+    function openFor(path, title, specs, sourceId, timestampSec) {
         mediaPath = path || ""
         mediaTitle = title || ""
         mediaSpecs = specs || ""
         mediaSourceId = sourceId || 0
+        mediaTimestamp = (timestampSec !== undefined && timestampSec !== null) ? Number(timestampSec) : -1.0
         titleInput.text = mediaTitle
         noteInput.text = ""
         rating = 5
@@ -111,7 +113,7 @@ Item {
             }
 
             Text {
-                text: modal.mediaPath.length > 0 ? "将按全片总时长均匀抽取 12 个时间点生成真实 Movie Barcode 色彩条形码。" : "纯手动纪念票根（未绑定视频文件）。"
+                text: modal.mediaPath.length > 0 ? "将截取高清影片剧照，并按全片时长均匀抽取 12 个时间点生成 Movie Barcode 色彩条形码。" : "纯手动纪念票根（未绑定视频文件）。"
                 color: Theme.ink3; font.pixelSize: 11; wrapMode: Text.Wrap; width: parent.width
             }
 
@@ -120,14 +122,14 @@ Item {
                 IconButton { label: "取消"; compact: true; enabled: !hub.generatingTicket; onClicked: modal.open = false }
                 IconButton {
                     iconName: hub.generatingTicket ? "refresh" : "ticket"
-                    label: hub.generatingTicket ? "正在提取电影色带…" : "保存票根"
+                    label: hub.generatingTicket ? "正在提取剧照与色带…" : "保存票根"
                     compact: true
                     accentFilled: true
                     enabled: !hub.generatingTicket
                     onClicked: {
                         var t = titleInput.text.trim() || "未命名影片"
                         var n = noteInput.text.trim() || "LumaCinema 观影留念"
-                        hub.generateTicket(modal.mediaPath, t, modal.rating, n, modal.mediaSpecs, modal.mediaSourceId)
+                        hub.generateTicket(modal.mediaPath, t, modal.rating, n, modal.mediaSpecs, modal.mediaSourceId, modal.mediaTimestamp)
                     }
                 }
             }

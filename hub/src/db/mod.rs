@@ -46,6 +46,7 @@ pub struct NewTicket<'a> {
     pub specs: &'a str,
     pub barcode: Vec<String>,
     pub source_id: i64,
+    pub still_path: &'a str,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +61,8 @@ pub struct TicketItem {
     pub specs: String,
     pub barcode: Vec<String>,
     pub source_id: i64,
+    #[serde(default)]
+    pub still_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +228,7 @@ impl LibraryDb {
         let _ = conn.execute("ALTER TABLE media_items ADD COLUMN clearlogo_path TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE media_items ADD COLUMN accent_color TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE tickets ADD COLUMN source_id INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE tickets ADD COLUMN still_path TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE remote_sources ADD COLUMN username TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE remote_sources ADD COLUMN secret TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE remote_sources ADD COLUMN online INTEGER NOT NULL DEFAULT 0", []);
@@ -501,6 +505,87 @@ impl LibraryDb {
         missing
     }
 
+    pub fn list_local_paths_missing_artwork(&self, limit: usize) -> Vec<String> {
+        let conn = self.lock_reader();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT path FROM media_items \
+             WHERE folder_root != '__remote__' AND source_id = 0 \
+             AND (poster_path = '' OR backdrop_path = '' OR badges_json = '[]' OR accent_color = '' OR size_bytes <= 0) \
+             ORDER BY updated_at DESC LIMIT ?1",
+        ) && let Ok(rows) = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))
+        {
+            for p in rows.flatten() {
+                if !p.starts_with("http://") && !p.starts_with("https://") && Path::new(&p).is_file() {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn needs_media_enrichment(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        let clean = redact_url_credentials(path);
+        let conn = self.lock_reader();
+        let row: (String, String, String, String, f64, i64) = conn
+            .query_row(
+                "SELECT poster_path, backdrop_path, badges_json, accent_color, duration_sec, size_bytes FROM media_items WHERE path = ?1",
+                params![&clean],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0).unwrap_or_default(),
+                        r.get::<_, String>(1).unwrap_or_default(),
+                        r.get::<_, String>(2).unwrap_or_default(),
+                        r.get::<_, String>(3).unwrap_or_default(),
+                        r.get::<_, f64>(4).unwrap_or(0.0),
+                        r.get::<_, i64>(5).unwrap_or(0),
+                    ))
+                },
+            )
+            .unwrap_or_default();
+        let poster_ok = !row.0.is_empty() && Path::new(&row.0).is_file();
+        let backdrop_ok = !row.1.is_empty() && Path::new(&row.1).is_file();
+        !poster_ok || !backdrop_ok || row.2.is_empty() || row.2 == "[]" || row.3.is_empty() || row.4 <= 0.5 || row.5 <= 0
+    }
+
+    pub fn set_custom_still(&self, path: &str, still_path: &str, accent_color: Option<&str>) -> rusqlite::Result<()> {
+        let clean = redact_url_credentials(path);
+        if clean.is_empty() || still_path.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock_conn();
+        let affected = conn.execute(
+            "UPDATE media_items SET poster_path = ?2, backdrop_path = ?2, accent_color = CASE WHEN ?3 != '' THEN ?3 ELSE accent_color END WHERE path = ?1",
+            params![&clean, still_path, accent_color.unwrap_or("")],
+        )?;
+        if affected == 0 && Path::new(&clean).is_file() {
+            let title = Path::new(&clean)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&clean);
+            let ext = Path::new(&clean)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("mkv")
+                .to_ascii_lowercase();
+            let fname = Path::new(&clean)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let size_bytes = std::fs::metadata(&clean).map(|m| m.len() as i64).unwrap_or(0);
+            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            let _ = conn.execute(
+                "INSERT INTO media_items (path, title, container, badges_json, size_bytes, folder_root, poster_path, backdrop_path, accent_color, source_id, is_extra, file_name, updated_at) VALUES (?1, ?2, ?3, '[]', ?4, '', ?5, ?5, ?6, 0, 0, ?7, ?8)",
+                params![&clean, title, ext, size_bytes, still_path, accent_color.unwrap_or(""), fname, now],
+            );
+        }
+        Ok(())
+    }
+
     pub fn update_probed_metadata(
         &self,
         path: &str,
@@ -515,9 +600,28 @@ impl LibraryDb {
         let conn = self.lock_conn();
         if let Some(pp) = poster_path.filter(|s| !s.is_empty()) {
             conn.execute(
-                "UPDATE media_items SET poster_path = ?2 WHERE path = ?1 AND (poster_path = '' OR poster_path IS NULL)",
+                "UPDATE media_items SET poster_path = CASE WHEN poster_path = '' OR poster_path IS NULL THEN ?2 ELSE poster_path END, backdrop_path = CASE WHEN backdrop_path = '' OR backdrop_path IS NULL THEN ?2 ELSE backdrop_path END WHERE path = ?1",
                 params![path, pp],
             )?;
+        }
+        if Path::new(path).is_file()
+            && let Ok(meta) = std::fs::metadata(path)
+        {
+            let _ = conn.execute(
+                "UPDATE media_items SET size_bytes = CASE WHEN size_bytes <= 0 THEN ?2 ELSE size_bytes END WHERE path = ?1",
+                params![path, meta.len() as i64],
+            );
+        }
+        // Clean legacy raw-extension titles (e.g. "Chou Kaguya-hime!.mkv" -> "Chou Kaguya-hime!")
+        if let (Some(ext), Some(stem)) = (
+            Path::new(path).extension().and_then(|s| s.to_str()),
+            Path::new(path).file_stem().and_then(|s| s.to_str()),
+        ) && !ext.is_empty() && !stem.is_empty() {
+            let raw_name = format!("{stem}.{ext}");
+            let _ = conn.execute(
+                "UPDATE media_items SET title = ?2 WHERE path = ?1 AND title = ?3",
+                params![path, stem, raw_name],
+            );
         }
         if let Some(ac) = accent_color.filter(|s| !s.is_empty()) {
             conn.execute(
@@ -574,7 +678,11 @@ impl LibraryDb {
         let conn = self.lock_conn();
         let mut active: HashSet<String> = HashSet::new();
         {
-            let mut stmt = conn.prepare("SELECT poster_path FROM media_items WHERE poster_path != ''")?;
+            let mut stmt = conn.prepare(
+                "SELECT poster_path FROM media_items WHERE poster_path != '' \
+                 UNION SELECT backdrop_path FROM media_items WHERE backdrop_path != '' \
+                 UNION SELECT still_path FROM tickets WHERE still_path != ''",
+            )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for p in rows.flatten() {
                 active.insert(p);
@@ -789,7 +897,12 @@ impl LibraryDb {
             params![&clean_path, stored_pos, duration, now, source_id, if finished { 1 } else { 0 }],
         )?;
         if affected == 0 {
-            let clean_title = if title.is_empty() {
+            let ext = Path::new(clean_path.split('?').next().unwrap_or(&clean_path))
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("mkv")
+                .to_ascii_lowercase();
+            let raw_title = if title.is_empty() {
                 Path::new(&clean_path)
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -797,15 +910,22 @@ impl LibraryDb {
             } else {
                 title
             };
-            let ext = Path::new(clean_path.split('?').next().unwrap_or(&clean_path))
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("mkv")
-                .to_ascii_lowercase();
+            // Strip raw file extension (e.g. "Chou Kaguya-hime!.mkv" -> "Chou Kaguya-hime!") for clean Hero & cards
+            let ext_suffix = format!(".{ext}");
+            let clean_title = if !ext.is_empty() && raw_title.to_ascii_lowercase().ends_with(&ext_suffix) && raw_title.len() > ext_suffix.len() {
+                &raw_title[..raw_title.len() - ext_suffix.len()]
+            } else {
+                raw_title
+            };
             let is_remote = source_id > 0
                 || clean_path.starts_with("http://")
                 || clean_path.starts_with("https://");
             let folder_root = if is_remote { "__remote__" } else { "" };
+            let size_bytes = if !is_remote {
+                std::fs::metadata(&clean_path).map(|m| m.len() as i64).unwrap_or(0)
+            } else {
+                0
+            };
             let fname = Path::new(clean_path.split('?').next().unwrap_or(&clean_path))
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -814,12 +934,13 @@ impl LibraryDb {
             let _ = conn.execute(
                 r#"
                 INSERT INTO media_items (path, title, container, badges_json, size_bytes, resume_sec, duration_sec, is_watched, last_played_at, folder_root, poster_path, backdrop_path, source_id, is_extra, file_name, updated_at)
-                VALUES (?1, ?2, ?3, '[]', 0, ?4, ?5, ?6, ?7, ?8, '', '', ?9, 0, ?10, ?7)
+                VALUES (?1, ?2, ?3, '[]', ?4, ?5, ?6, ?7, ?8, ?9, '', '', ?10, 0, ?11, ?8)
                 "#,
                 params![
                     &clean_path,
                     clean_title,
                     ext,
+                    size_bytes,
                     stored_pos,
                     duration,
                     if finished { 1 } else { 0 },
@@ -1062,9 +1183,20 @@ impl LibraryDb {
             )
             .unwrap_or(0)
         };
+        // Inherit movie backdrop/poster still if no dedicated ticket still was passed
+        let resolved_still = if !req.still_path.trim().is_empty() {
+            req.still_path.trim().to_string()
+        } else {
+            conn.query_row(
+                "SELECT CASE WHEN backdrop_path != '' THEN backdrop_path ELSE poster_path END FROM media_items WHERE path = ?1",
+                params![&clean_path],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap_or_default()
+        };
         conn.execute(
-            "INSERT INTO tickets (path, title, rating, note, watched_at, specs, barcode_json, source_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![&clean_path, req.title, req.rating.clamp(1, 5), req.note, watched_at, specs_final, barcode_json, resolved_sid],
+            "INSERT INTO tickets (path, title, rating, note, watched_at, specs, barcode_json, source_id, still_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![&clean_path, req.title, req.rating.clamp(1, 5), req.note, watched_at, specs_final, barcode_json, resolved_sid, &resolved_still],
         )?;
         let id = conn.last_insert_rowid();
         Ok(TicketItem {
@@ -1077,6 +1209,7 @@ impl LibraryDb {
             specs: specs_final,
             barcode: final_barcode,
             source_id: resolved_sid,
+            still_path: resolved_still,
         })
     }
 
@@ -1089,7 +1222,13 @@ impl LibraryDb {
     pub fn list_tickets(&self) -> rusqlite::Result<Vec<TicketItem>> {
         let conn = self.lock_reader();
         let mut stmt = conn.prepare(
-            "SELECT id, path, title, rating, note, watched_at, specs, barcode_json, source_id FROM tickets ORDER BY id DESC LIMIT 100",
+            "SELECT t.id, t.path, t.title, t.rating, t.note, t.watched_at, t.specs, t.barcode_json, t.source_id, \
+             CASE WHEN t.still_path != '' THEN t.still_path \
+                  WHEN COALESCE(m.backdrop_path, '') != '' THEN m.backdrop_path \
+                  ELSE COALESCE(m.poster_path, '') END \
+             FROM tickets t \
+             LEFT JOIN media_items m ON m.path = t.path \
+             ORDER BY t.id DESC LIMIT 100",
         )?;
         let rows = stmt.query_map([], |row| {
             let bc_str: String = row.get(7)?;
@@ -1103,6 +1242,7 @@ impl LibraryDb {
                 specs: row.get(6)?,
                 barcode: serde_json::from_str(&bc_str).unwrap_or_default(),
                 source_id: row.get(8)?,
+                still_path: row.get::<_, String>(9).unwrap_or_default(),
             })
         })?;
         Ok(rows.flatten().collect())

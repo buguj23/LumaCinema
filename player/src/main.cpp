@@ -195,9 +195,10 @@ int main(int argc, char *argv[]) {
                              if (mainWindow) {
                                  mainWindow->setProperty("currentRoute", QStringLiteral("player"));
                              }
-                             player.loadMedia(media);
                              if (directHdr) {
-                                 player.launchCinemaDirectHdr();
+                                 player.loadMediaDirectHdr(media);
+                             } else {
+                                 player.loadMedia(media);
                              }
                          }
                      });
@@ -206,10 +207,10 @@ int main(int argc, char *argv[]) {
 
     if (!firstMedia.isEmpty()) {
         QTimer::singleShot(150, &player, [&player, firstMedia, launchDirect]() {
-            player.loadMedia(firstMedia);
             if (launchDirect) {
-                // launchCinemaDirectHdr immediately clears any pending embedded load — zero dual-playback race!
-                player.launchCinemaDirectHdr();
+                player.loadMediaDirectHdr(firstMedia);
+            } else {
+                player.loadMedia(firstMedia);
             }
         });
     }

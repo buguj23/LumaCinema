@@ -32,9 +32,12 @@ struct DirectHdrLaunchParams {
     double audioDelay = 0.0;
     bool hdrSubtitleDim = true;
     bool isHdr = false;
+    bool sdrToHdrEnabled = false;
+    int sdrToHdrPeak = 500;
     double startPosition = 0.0;
     int activeAudioTrack = 0;
     int activeSubtitleTrack = 0;
+    bool subtitleExplicitlyDisabled = false;
     QString audioDevice;
     QString spdifOption;
     QString audioFilter;

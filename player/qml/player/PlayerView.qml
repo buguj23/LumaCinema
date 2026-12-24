@@ -15,13 +15,49 @@ Item {
     property bool showMediaInfo: activeDrawer === "info"
     property bool showTrackDrawer: activeDrawer === "subtitle" || activeDrawer === "audio"
     property bool chromeVisible: true
-    property bool chromeHovered: false
+    property bool topBarHovered: false
+    readonly property bool chromeHovered: windowHover.hovered && (topBarHovered || controlBar.barHovered)
     property var targetWindow: null
     readonly property bool chromePinned: !player.hasMedia || player.paused || player.isAudioOnly || player.directHdrActive
                                        || activeDrawer !== "" || contextMenuOpen || chromeHovered
     readonly property bool effectiveChromeVisible: chromePinned || chromeVisible
     readonly property int topSafeMargin: effectiveChromeVisible ? 56 : 16
     readonly property int bottomSafeMargin: effectiveChromeVisible ? 102 : 18
+
+    // Root pointer-leave detector: when cursor slides outside the player window during playback,
+    // immediately dismiss top/bottom HUD bars instead of lingering for 3s or getting stuck hovered!
+    HoverHandler {
+        id: windowHover
+        onHoveredChanged: {
+            if (hovered) {
+                windowExitHideTimer.stop()
+                playerRoot.pokeChrome()
+            } else {
+                hideTimer.stop()
+                windowExitHideTimer.restart()
+            }
+        }
+    }
+
+    Timer {
+        id: windowExitHideTimer
+        interval: 160
+        repeat: false
+        onTriggered: {
+            if (!windowHover.hovered && !playerRoot.chromePinned) {
+                playerRoot.chromeVisible = false
+            }
+        }
+    }
+
+    Connections {
+        target: Qt.application
+        function onStateChanged() {
+            if (Qt.application.state !== Qt.ApplicationActive && !windowHover.hovered && !playerRoot.chromePinned) {
+                playerRoot.chromeVisible = false
+            }
+        }
+    }
     property bool contextMenuOpen: false
     property real contextMenuX: 0
     property real contextMenuY: 0
@@ -78,7 +114,7 @@ Item {
     signal toggleFullscreen()
     signal toggleAlwaysOnTop()
     signal openFileRequested()
-    signal openTicketModal(string path, string title, string specs, int sourceId)
+    signal openTicketModal(string path, string title, string specs, int sourceId, double timestampSec)
 
     function toggleDrawer(name) {
         contextMenuOpen = false
@@ -231,7 +267,7 @@ Item {
 
         HoverHandler {
             onHoveredChanged: {
-                playerRoot.chromeHovered = hovered || controlBar.barHovered
+                playerRoot.topBarHovered = hovered
                 if (hovered) playerRoot.pokeChrome()
             }
         }
@@ -489,8 +525,13 @@ Item {
             z: 5
             anchors.fill: parent
             hoverEnabled: true
+            cursorShape: (!playerRoot.effectiveChromeVisible && player.hasMedia && !player.paused && !player.isAudioOnly && !player.directHdrActive)
+                         ? Qt.BlankCursor : Qt.ArrowCursor
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             onPositionChanged: playerRoot.pokeChrome()
+            onExited: {
+                if (!windowHover.hovered) windowExitHideTimer.restart()
+            }
             onClicked: function(mouse) {
                 playerRoot.pokeChrome()
                 if (mouse.button === Qt.RightButton) {
@@ -848,6 +889,11 @@ Item {
                 IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "subtitles"; label: "加载外挂字幕…"; onClicked: { playerRoot.contextMenuOpen = false; subDialog.open() } }
                 IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "rotate"; label: "画面顺时针旋转 90°"; onClicked: { player.setVideoRotate(player.videoRotate + 90); playerRoot.contextMenuOpen = false } }
                 IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "camera"; label: "截取当前画面 (S)"; onClicked: { player.takeScreenshot(""); playerRoot.contextMenuOpen = false } }
+                IconButton {
+                    visible: player.hasMedia && !player.isAudioOnly && !player.isLiveStream && player.currentPath.indexOf("://") < 0
+                    width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "gallery"; label: "截取当前帧设为展示封面"
+                    onClicked: { playerRoot.contextMenuOpen = false; hub.captureStillAsCover(player.currentPath, player.position) }
+                }
                 IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "info"; label: "MediaInfo 规格 (I)"; onClicked: playerRoot.toggleDrawer("info") }
             }
         }
@@ -1016,7 +1062,7 @@ Item {
                     label: "生成"; compact: true; buttonHeight: 26; accentFilled: true
                     onClicked: {
                         playerRoot.ticketCueVisible = false
-                        playerRoot.openTicketModal(player.currentPath, player.mediaTitle, playerRoot.buildTicketSpecs(), player.currentSourceId)
+                        playerRoot.openTicketModal(player.currentPath, player.mediaTitle, playerRoot.buildTicketSpecs(), player.currentSourceId, player.position)
                     }
                 }
                 IconButton { iconName: "close"; compact: true; buttonHeight: 24; onDarkSurface: true; onClicked: playerRoot.ticketCueVisible = false }
@@ -1166,8 +1212,8 @@ Item {
         enabled: playerRoot.effectiveChromeVisible
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
         onBarHoveredChanged: {
-            playerRoot.chromeHovered = barHovered
-            if (barHovered) playerRoot.pokeChrome()
+            if (barHovered && windowHover.hovered) playerRoot.pokeChrome()
+            else if (!barHovered && !windowHover.hovered) windowExitHideTimer.restart()
         }
 
         onToggleHdrDrawer: playerRoot.toggleDrawer("hdr")
@@ -1180,7 +1226,7 @@ Item {
         onToggleFullscreen: playerRoot.toggleFullscreen()
         onGenerateTicket: {
             if (player.hasMedia) {
-                playerRoot.openTicketModal(player.currentPath, player.mediaTitle, playerRoot.buildTicketSpecs(), player.currentSourceId)
+                playerRoot.openTicketModal(player.currentPath, player.mediaTitle, playerRoot.buildTicketSpecs(), player.currentSourceId, player.position)
             }
         }
     }

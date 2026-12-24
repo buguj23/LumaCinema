@@ -2,9 +2,10 @@ pub mod nfo;
 
 use crate::db::{LibraryDb, MediaItem};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::process::Command as TokioCommand;
@@ -13,8 +14,13 @@ use walkdir::WalkDir;
 
 static GLOBAL_THUMB_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static GLOBAL_PREVIEW_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static INFLIGHT_SINGLE_ENRICH: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static PENDING_THUMBS: AtomicUsize = AtomicUsize::new(0);
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn inflight_single_enrich() -> &'static Mutex<HashSet<String>> {
+    INFLIGHT_SINGLE_ENRICH.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 fn thumb_semaphore() -> Arc<Semaphore> {
     GLOBAL_THUMB_SEM.get_or_init(|| Arc::new(Semaphore::new(2))).clone()
@@ -441,10 +447,15 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
     info
 }
 
-async fn run_ffmpeg_thumb(media_path: &Path, out: &Path, seek_sec: Option<&str>, width: u32) -> bool {
+async fn run_ffmpeg_thumb(media_path: &Path, out: &Path, seek_sec: Option<&str>, width: u32, smart_scene: bool) -> bool {
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = out.with_extension(format!("tmp.{}.{seq}.jpg", std::process::id()));
-    let vf = format!("scale={width}:-2:flags=fast_bilinear,format=yuvj420p");
+    let vf = if smart_scene {
+        // Pick the most visually representative non-black/non-fade keyframe among 18 frames, scaled cleanly with Lanczos
+        format!("thumbnail=n=18,scale={width}:-2:flags=lanczos,format=yuvj420p")
+    } else {
+        format!("scale={width}:-2:flags=lanczos,format=yuvj420p")
+    };
 
     let mut cmd = TokioCommand::new("ffmpeg");
     cmd.kill_on_drop(true)
@@ -463,11 +474,12 @@ async fn run_ffmpeg_thumb(media_path: &Path, out: &Path, seek_sec: Option<&str>,
         "-vf",
         &vf,
         "-q:v",
-        "4",
+        "3",
         &tmp.to_string_lossy(),
     ]);
 
-    let ok = match tokio::time::timeout(Duration::from_secs(6), cmd.status()).await {
+    let timeout_secs = if smart_scene { 8 } else { 6 };
+    let ok = match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.status()).await {
         Ok(Ok(st)) => st.success() && tmp.is_file() && tmp.metadata().map(|m| m.len() > 256).unwrap_or(false),
         _ => false,
     };
@@ -483,6 +495,139 @@ async fn run_ffmpeg_thumb(media_path: &Path, out: &Path, seek_sec: Option<&str>,
     false
 }
 
+/// Captures a crisp 1280px HD cinema still frame at `timestamp_sec` (or smart scene-selected midpoint if < 0).
+/// Used both for 1-click "设为封面剧照" inside the player and for Cinema Ticket still artwork!
+pub async fn capture_still_frame_async(
+    media_path: &Path,
+    timestamp_sec: f64,
+    cache_dir: &Path,
+    prefix: &str,
+) -> Option<String> {
+    if !media_path.is_file() {
+        return None;
+    }
+    let ext = media_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if NON_THUMB_EXTS.contains(&ext.as_str()) {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(cache_dir);
+    let mut h: u64 = 14695981039346656037;
+    for b in media_path.to_string_lossy().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    let ts_bucket = if timestamp_sec >= 0.0 {
+        (timestamp_sec * 10.0).round() as u64
+    } else {
+        0
+    };
+    let out = cache_dir.join(format!("{prefix}_{h:016x}_{ts_bucket}.jpg"));
+    if out.is_file() && out.metadata().map(|m| m.len() > 512).unwrap_or(false) {
+        return Some(out.to_string_lossy().to_string());
+    }
+    let _permit = preview_semaphore().acquire_owned().await.ok()?;
+    let target = if timestamp_sec >= 0.5 {
+        timestamp_sec
+    } else {
+        let probe = probe_media_info(media_path).await;
+        match probe.duration_sec {
+            Some(d) if d >= 120.0 => (d * 0.18).clamp(20.0, 360.0),
+            Some(d) if d >= 15.0 => (d * 0.22).clamp(3.0, 25.0),
+            Some(d) if d > 2.0 => d * 0.3,
+            _ => 3.0,
+        }
+    };
+    let ss = format!("{target:.2}");
+    let smart = timestamp_sec < 0.5;
+    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, smart).await {
+        return Some(out.to_string_lossy().to_string());
+    }
+    if smart && run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, false).await {
+        return Some(out.to_string_lossy().to_string());
+    }
+    if run_ffmpeg_thumb(media_path, &out, Some("3"), 1280, false).await {
+        return Some(out.to_string_lossy().to_string());
+    }
+    None
+}
+
+/// Extracts dominant ambient accent hex color from an image file (re-exported for custom stills).
+pub async fn extract_still_accent_hex(img_path: &Path) -> Option<String> {
+    extract_image_accent_hex(img_path).await
+}
+
+/// Deduplicated background enrichment for a directly-opened local media file (without requiring a full folder scan!).
+/// Extracts HD cinema still frame + ffprobe codecs/badges/duration + ambient accent color so Hero, Continue Watching,
+/// Poster Wall, and Cinema Tickets immediately display crisp movie artwork instead of blank gradients!
+pub fn spawn_single_media_enrichment(db: LibraryDb, media_path: PathBuf, thumb_cache_dir: PathBuf) -> bool {
+    let key = media_path.to_string_lossy().to_string();
+    if key.is_empty() || !media_path.is_file() {
+        return false;
+    }
+    {
+        let mut set = inflight_single_enrich().lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(key.clone()) {
+            return false;
+        }
+    }
+    let ext = media_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let needs_thumb = !NON_THUMB_EXTS.contains(&ext.as_str());
+    PENDING_THUMBS.fetch_add(1, Ordering::AcqRel);
+
+    tokio::spawn(async move {
+        let _pending_guard = PendingGuard;
+        struct InflightGuard(String);
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                let mut set = inflight_single_enrich().lock().unwrap_or_else(|e| e.into_inner());
+                set.remove(&self.0);
+            }
+        }
+        let _inflight = InflightGuard(key.clone());
+
+        let _ = std::fs::create_dir_all(&thumb_cache_dir);
+        let Ok(_permit) = thumb_semaphore().acquire_owned().await else {
+            return;
+        };
+        let probe = probe_media_info(&media_path).await;
+        let mut thumb = if needs_thumb {
+            generate_thumbnail_with_duration_async(&media_path, &thumb_cache_dir, probe.duration_sec).await
+        } else {
+            None
+        };
+        if thumb.is_none()
+            && let Some(pic_idx) = probe.attached_pic_stream_index
+        {
+            thumb = extract_embedded_cover_async(&media_path, &thumb_cache_dir, pic_idx).await;
+        }
+        let accent = match thumb.as_deref() {
+            Some(tp) => extract_image_accent_hex(Path::new(tp)).await,
+            None => None,
+        };
+        if thumb.is_some() || probe.duration_sec.is_some() || !probe.badges.is_empty() || accent.is_some() {
+            let _ = tokio::task::spawn_blocking(move || {
+                db.update_probed_metadata(
+                    &key,
+                    thumb.as_deref(),
+                    probe.duration_sec,
+                    &probe.badges,
+                    accent.as_deref(),
+                )
+            })
+            .await;
+        }
+    });
+    true
+}
+
 async fn generate_thumbnail_with_duration_async(
     media_path: &Path,
     cache_dir: &Path,
@@ -492,21 +637,24 @@ async fn generate_thumbnail_with_duration_async(
     if out.is_file() && out.metadata().map(|m| m.len() > 256).unwrap_or(false) {
         return Some(out.to_string_lossy().to_string());
     }
-    // Duration-proportional seek avoids 3s studio logo / white fade-in on real movies & anime BDRips!
+    // Duration-proportional seek + smart scene-selection picks a crisp 1280px HD cinema still (avoiding logos/black fades!)
     let target_sec = match duration_sec {
-        Some(d) if d >= 120.0 => (d * 0.12).clamp(15.0, 300.0),
-        Some(d) if d >= 20.0 => (d * 0.15).clamp(4.0, 20.0),
+        Some(d) if d >= 120.0 => (d * 0.15).clamp(20.0, 320.0),
+        Some(d) if d >= 20.0 => (d * 0.18).clamp(4.0, 22.0),
         Some(d) if d > 2.0 => (d * 0.25).max(1.0),
         _ => 3.0,
     };
     let ss = format!("{target_sec:.1}");
-    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 480).await {
+    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, true).await {
         return Some(out.to_string_lossy().to_string());
     }
-    if target_sec > 3.5 && run_ffmpeg_thumb(media_path, &out, Some("3"), 480).await {
+    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, false).await {
         return Some(out.to_string_lossy().to_string());
     }
-    if run_ffmpeg_thumb(media_path, &out, None, 480).await {
+    if target_sec > 3.5 && run_ffmpeg_thumb(media_path, &out, Some("3"), 1280, false).await {
+        return Some(out.to_string_lossy().to_string());
+    }
+    if run_ffmpeg_thumb(media_path, &out, None, 1280, false).await {
         return Some(out.to_string_lossy().to_string());
     }
     None
@@ -571,7 +719,7 @@ pub async fn generate_scrubber_frame_async(media_path: &Path, timestamp_sec: f64
     }
     let _permit = preview_semaphore().acquire_owned().await.ok()?;
     let ss = format!("{bucket}");
-    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 240).await {
+    if run_ffmpeg_thumb(media_path, &out, Some(&ss), 240, false).await {
         let _ = prune_scrub_cache_dir(&scrub_dir, 100 * 1024 * 1024, 300);
         return Some(out.to_string_lossy().to_string());
     }

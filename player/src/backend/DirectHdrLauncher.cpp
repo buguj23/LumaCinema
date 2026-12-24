@@ -141,10 +141,18 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     QFile::remove(m_ipcPath);
 
     QStringList args;
-    args << QStringLiteral("--vo=gpu-next")
+    // CRITICAL: Always isolate from user's ~/.config/mpv/mpv.conf & Lua scripts (e.g. RIFE/ICC/VapourSynth),
+    // which otherwise conflict with gpu-next + waylandvk + custom shader pipeline and cause SIGSEGV!
+    args << QStringLiteral("--no-config")
+         << QStringLiteral("--osc=yes")
+         << QStringLiteral("--osd-bar=yes")
+         << QStringLiteral("--force-window=yes")
+         << QStringLiteral("--keep-open=yes")
+         << QStringLiteral("--wayland-content-type=video")
+         << QStringLiteral("--vo=gpu-next")
          << QStringLiteral("--gpu-api=vulkan")
          << QStringLiteral("--gpu-context=%1").arg(isWayland ? QStringLiteral("waylandvk") : QStringLiteral("x11vk"))
-         << QStringLiteral("--target-colorspace-hint=yes")
+         << QStringLiteral("--target-colorspace-hint=%1").arg((p.isHdr || p.sdrToHdrEnabled) ? QStringLiteral("yes") : QStringLiteral("auto"))
          << QStringLiteral("--hdr-compute-peak=yes")
          << QStringLiteral("--tone-mapping=%1").arg(p.toneMapping)
          << QStringLiteral("--tone-mapping-knee-offset=%1").arg(p.toneMode == QStringLiteral("detail") ? QStringLiteral("1.6") : QStringLiteral("1.0"))
@@ -152,6 +160,9 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
          << QStringLiteral("--gamut-mapping-mode=%1").arg(p.gamutMode)
          << QStringLiteral("--hwdec=%1").arg(p.hwdecEnabled ? route.hwdecOption : QStringLiteral("no"))
          << QStringLiteral("--ao=pipewire,pulse,alsa")
+         << QStringLiteral("--sub-auto=fuzzy")
+         << QStringLiteral("--slang=zh,chi,chs,cht,zho,en,eng")
+         << QStringLiteral("--alang=ja,jpn,zh,chi,en,eng")
          << QStringLiteral("--volume=%1").arg(p.volume, 0, 'f', 1)
          << QStringLiteral("--mute=%1").arg(p.muted ? QStringLiteral("yes") : QStringLiteral("no"))
          << QStringLiteral("--speed=%1").arg(p.speed, 0, 'f', 3)
@@ -161,6 +172,11 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
          << QStringLiteral("--start=%1").arg(p.startPosition, 0, 'f', 2)
          << QStringLiteral("--input-ipc-server=%1").arg(m_ipcPath)
          << QStringLiteral("--title=LumaCinema · Direct HDR — %1").arg(p.mediaTitle);
+
+    if (!p.isHdr && p.sdrToHdrEnabled) {
+        args << QStringLiteral("--inverse-tone-mapping=yes")
+             << QStringLiteral("--target-peak=%1").arg(std::clamp(p.sdrToHdrPeak, 200, 1000));
+    }
 
     // Pass remote HTTP auth headers strictly via atomic 0600 temp include file (sanitized against \r\n injection!)
     if (!p.httpHeaders.isEmpty()) {
@@ -180,7 +196,8 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
 
     if (p.activeAudioTrack > 0) args << QStringLiteral("--aid=%1").arg(p.activeAudioTrack);
     if (p.activeSubtitleTrack > 0) args << QStringLiteral("--sid=%1").arg(p.activeSubtitleTrack);
-    else args << QStringLiteral("--sid=no");
+    else if (p.subtitleExplicitlyDisabled) args << QStringLiteral("--sid=no");
+    else args << QStringLiteral("--sid=auto");
 
     if (!p.audioDevice.isEmpty() && p.audioDevice != QStringLiteral("auto")) {
         args << QStringLiteral("--audio-device=pipewire/%1").arg(p.audioDevice);

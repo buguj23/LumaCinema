@@ -82,6 +82,7 @@ qt_add_qml_module(luma-cinema
         qml/components/ProgressiveTopBar.qml
         qml/components/PosterCard.qml
         qml/components/TicketCard.qml
+        qml/components/TicketShowcaseModal.qml
         qml/player/PlayerView.qml
         qml/player/PlayerControlBar.qml
         qml/player/HdrEnhanceDrawer.qml

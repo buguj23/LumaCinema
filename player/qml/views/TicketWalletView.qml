@@ -10,6 +10,8 @@ Item {
     signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
 
     property string ticketTheme: (hub.settings && hub.settings.ticketTheme) ? String(hub.settings.ticketTheme) : "classic"
+    readonly property bool showcaseOpen: showcaseModal.open
+    function closeShowcase() { showcaseModal.dismiss() }
 
     Connections {
         target: hub
@@ -99,22 +101,31 @@ Item {
             Layout.fillHeight: true
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            cellWidth: 360
-            cellHeight: 230
+            cellWidth: 372
+            cellHeight: 308
             model: hub.tickets
 
             delegate: Item {
                 required property int index
                 required property var modelData
-                width: 360; height: 230
+                width: 372; height: 308
                 TicketCard {
                     ticketData: modelData
                     themeStyle: walletView.ticketTheme
                     serialIndex: Math.max(1, hub.tickets.length - index)
                     onDeleteRequested: function(id) { walletView.confirmDeleteTicket(id, modelData.title) }
                     onPlayRequested: function(path, title, sourceId) { walletView.playMedia(path, 0, false, title, sourceId || 0) }
+                    onInspectRequested: function(data, serial) { showcaseModal.present(data, serial) }
                 }
             }
+        }
+    }
+
+    TicketShowcaseModal {
+        id: showcaseModal
+        themeStyle: walletView.ticketTheme
+        onPlayRequested: function(path, title, sourceId) {
+            walletView.playMedia(path, 0, false, title, sourceId || 0)
         }
     }
 }
