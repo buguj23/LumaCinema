@@ -356,30 +356,56 @@ GlassIsland {
                 width: parent.width
                 spacing: 12
 
-                // Built-in mpv Scaling & Deband Presets
+                // 2026 Neural GLSL Upscaler + CfL_Prediction + SSimDownscaler Presets
                 Column {
                     width: parent.width; spacing: 6
-                    Text { text: "内置缩放与去色带预设"; color: "#cfd5e0"; font.pixelSize: 11 }
+                    Text { text: "2026 神经超分与色度着色器栈"; color: "#cfd5e0"; font.pixelSize: 11 }
                     SegmentedControl {
                         width: parent.width; onDarkSurface: true
                         currentValue: player.shaderPreset
                         options: [
-                            { value: "none",        label: "原画" },
-                            { value: "lanczos",     label: "Lanczos" },
-                            { value: "anime-clean", label: "二次元" },
-                            { value: "sharp-hq",    label: "高锐度" },
-                            { value: "deband",      label: "去色带" }
+                            { value: "none",    label: "原画" },
+                            { value: "artcnn",  label: "ArtCNN" },
+                            { value: "cunny",   label: "CuNNy" },
+                            { value: "fsrcnnx", label: "FSRCNNX" },
+                            { value: "chroma",  label: "CfL色度" }
                         ]
                         onSelected: function(v) { player.setShaderPreset(v); hub.setSetting("shaderPreset", v) }
                     }
                     Text {
                         width: parent.width; wrapMode: Text.Wrap
-                        text: player.shaderPreset === "none"        ? "mpv 原生渲染，零额外后处理开销"
-                            : player.shaderPreset === "lanczos"     ? "EWA Lanczos 缩放 + Mitchell 色度采样"
-                            : player.shaderPreset === "anime-clean" ? "EWA Lanczos Sharp + 16-bit 去色带，优化动画线条"
-                            : player.shaderPreset === "sharp-hq"    ? "EWA Lanczos4 Sharpest + 细节锐化"
-                            : "16-bit 精度去色带平滑暗场断层"
-                        color: "#9aa2b1"; font.pixelSize: 11
+                        text: player.shaderPreset === "none"    ? "原生 Spline36 + Mitchell 下采样，零神经网络额外负载"
+                            : player.shaderPreset === "artcnn"  ? "ArtCNN_C4F32 + CfL_Prediction + SSimDownscaler + 去色带（2D/3D/电影全能首选）"
+                            : player.shaderPreset === "cunny"   ? "CuNNy 4x32 DS（直出自动启 Vulkan dp4a 加速）+ CfL + SSim（二次元线条天花板）"
+                            : player.shaderPreset === "fsrcnnx" ? "FSRCNNX 16-0-4-1 + CfL_Prediction + SSimDownscaler（实拍电影忠实保留胶片颗粒）"
+                            : "CfL_Prediction 黄金色度超分 + SSimDownscaler + 去色带（原生 4K 极低开销推荐）"
+                        color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.35
+                    }
+                }
+
+                // 2026 Motion Interpolation (Native Oversample + VapourSynth MVTools 60fps)
+                Column {
+                    width: parent.width; spacing: 6
+                    Text { text: "流畅补帧 (Motion Interpolation)"; color: "#cfd5e0"; font.pixelSize: 11 }
+                    SegmentedControl {
+                        width: parent.width; onDarkSurface: true
+                        currentValue: player.interpolationMode
+                        options: [
+                            { value: "off",        label: "关" },
+                            { value: "oversample", label: "原生防抖动" },
+                            { value: "mvtools",    label: player.mvtoolsAvailable ? "MVTools 60fps" : "MVTools (未装)" }
+                        ]
+                        onSelected: function(v) {
+                            player.setInterpolationMode(v)
+                            hub.setSetting("interpolationMode", player.interpolationMode)
+                        }
+                    }
+                    Text {
+                        width: parent.width; wrapMode: Text.Wrap
+                        text: player.interpolationMode === "off"        ? "保持 24fps 影院原始帧率节奏"
+                            : player.interpolationMode === "oversample" ? "mpv tscale=oversample 消除 3:2 顿挫，无肥皂剧效应"
+                            : "VapourSynth MVTools 真实光流 60fps 补帧（带场景切换防鬼影，1080p 以下自动生效）"
+                        color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.35
                     }
                 }
 

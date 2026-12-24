@@ -13,6 +13,7 @@
 #include <QStandardPaths>
 #include <QThreadPool>
 #include <QTimer>
+#include <algorithm>
 
 #ifdef Q_OS_UNIX
 #include <fcntl.h>
@@ -140,6 +141,13 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     m_ipcPath = runtimeDir + QStringLiteral("/lumacinema-direct-%1.sock").arg(pid);
     QFile::remove(m_ipcPath);
 
+    const bool useVsInterp = (p.interpolationMode == QStringLiteral("mvtools"))
+                             && !p.interpScriptFile.isEmpty()
+                             && QFileInfo::exists(p.interpScriptFile);
+    const QString effectiveHwdec = !p.hwdecEnabled
+        ? QStringLiteral("no")
+        : (useVsInterp ? QStringLiteral("nvdec-copy,vaapi-copy,auto-copy") : route.hwdecOption);
+
     QStringList args;
     // CRITICAL: Always isolate from user's ~/.config/mpv/mpv.conf & Lua scripts (e.g. RIFE/ICC/VapourSynth),
     // which otherwise conflict with gpu-next + waylandvk + custom shader pipeline and cause SIGSEGV!
@@ -158,7 +166,12 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
          << QStringLiteral("--tone-mapping-knee-offset=%1").arg(p.toneMode == QStringLiteral("detail") ? QStringLiteral("1.6") : QStringLiteral("1.0"))
          << QStringLiteral("--hdr-contrast-recovery=%1").arg(p.toneMode == QStringLiteral("detail") ? QStringLiteral("0.3") : QStringLiteral("0.0"))
          << QStringLiteral("--gamut-mapping-mode=%1").arg(p.gamutMode)
-         << QStringLiteral("--hwdec=%1").arg(p.hwdecEnabled ? route.hwdecOption : QStringLiteral("no"))
+         << QStringLiteral("--hwdec=%1").arg(effectiveHwdec)
+         << QStringLiteral("--dscale=mitchell")
+         << QStringLiteral("--correct-downscaling=yes")
+         << QStringLiteral("--scale-antiring=0.6")
+         << QStringLiteral("--cscale-antiring=0.6")
+         << QStringLiteral("--dither-depth=auto")
          << QStringLiteral("--ao=pipewire,pulse,alsa")
          << QStringLiteral("--sub-auto=fuzzy")
          << QStringLiteral("--slang=zh,chi,chs,cht,zho,en,eng")
@@ -206,8 +219,13 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     if (!p.audioFilter.isEmpty()) args << QStringLiteral("--af=%1").arg(p.audioFilter);
 
     QStringList shaderChain;
+    for (const QString &ps : p.presetShaderFiles) {
+        if (!ps.isEmpty() && QFileInfo::exists(ps)) {
+            shaderChain << ps;
+        }
+    }
     for (const QString &cs : p.customShaderFiles) {
-        if (!cs.isEmpty() && QFileInfo::exists(cs)) {
+        if (!cs.isEmpty() && QFileInfo::exists(cs) && !shaderChain.contains(cs)) {
             shaderChain << cs;
         }
     }
@@ -219,19 +237,29 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
              << QStringLiteral("--glsl-shader-opts=%1").arg(p.shaderOpts);
     }
 
-    // Sync user's scaling/deband preset into Direct HDR subprocess
-    if (p.shaderPreset == QStringLiteral("lanczos") || p.shaderPreset == QStringLiteral("anime4k-fast")) {
-        args << QStringLiteral("--scale=ewa_lanczos") << QStringLiteral("--cscale=bilinear")
-             << QStringLiteral("--deband=yes") << QStringLiteral("--sharpen=0.35");
-    } else if (p.shaderPreset == QStringLiteral("anime-clean") || p.shaderPreset == QStringLiteral("anime4k-hq")) {
-        args << QStringLiteral("--scale=ewa_lanczossharp") << QStringLiteral("--cscale=ewa_lanczos")
-             << QStringLiteral("--deband=yes") << QStringLiteral("--sharpen=0.55");
-    } else if (p.shaderPreset == QStringLiteral("sharp-hq") || p.shaderPreset == QStringLiteral("fsrcnnx")) {
-        args << QStringLiteral("--scale=ewa_lanczos4sharpest") << QStringLiteral("--cscale=spline36")
-             << QStringLiteral("--deband=yes") << QStringLiteral("--sharpen=0.25");
-    } else if (p.shaderPreset == QStringLiteral("deband")) {
-        args << QStringLiteral("--scale=spline36") << QStringLiteral("--cscale=bilinear")
-             << QStringLiteral("--deband=yes") << QStringLiteral("--sharpen=0");
+    // SSimDownscaler requires linear-downscaling=no for accurate perceptual downsampling!
+    const bool usesSsim = std::any_of(p.presetShaderFiles.cbegin(), p.presetShaderFiles.cend(), [](const QString &s) {
+        return s.contains(QStringLiteral("SSimDownscaler"), Qt::CaseInsensitive);
+    });
+    if (usesSsim) {
+        args << QStringLiteral("--linear-downscaling=no");
+    }
+
+    // Deband for animation & chroma presets; preserve organic film grain for FSRCNNX & none
+    if (p.shaderPreset == QStringLiteral("artcnn") || p.shaderPreset == QStringLiteral("artcnn-lite")
+        || p.shaderPreset == QStringLiteral("cunny") || p.shaderPreset == QStringLiteral("chroma")) {
+        args << QStringLiteral("--deband=yes");
+    } else {
+        args << QStringLiteral("--deband=no");
+    }
+
+    // 2026 Motion Interpolation: mpv native oversample OR VapourSynth MVTools 60fps optical flow
+    if (p.interpolationMode == QStringLiteral("oversample")) {
+        args << QStringLiteral("--video-sync=display-resample")
+             << QStringLiteral("--interpolation=yes")
+             << QStringLiteral("--tscale=oversample");
+    } else if (useVsInterp) {
+        args << QStringLiteral("--vf=vapoursynth=%1:buffered-frames=4:concurrent-frames=4").arg(p.interpScriptFile);
     }
 
     // Strip ONLY user:pass@ userinfo (auth goes via 0600 --include file), preserving CDN presigned ?token= query params!

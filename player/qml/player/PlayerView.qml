@@ -1207,6 +1207,7 @@ Item {
         anchors.bottom: parent.bottom
         fullscreenMode: playerRoot.fullscreen
         activeDrawer: playerRoot.activeDrawer
+        backdropItem: videoStage.liveBackdrop
         opacity: playerRoot.effectiveChromeVisible ? 1.0 : 0.0
         visible: opacity > 0.01
         enabled: playerRoot.effectiveChromeVisible

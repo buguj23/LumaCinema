@@ -215,6 +215,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         connect(m_pipewire, &PipeWireController::audioConfigChanged,
                 this, &MpvPlayerController::applyPipeWireAudioConfig);
     }
+    m_mvtoolsAvailable = probeMvtoolsAvailable();
     refreshCustomShaders();
 }
 
@@ -347,7 +348,7 @@ void MpvPlayerController::initMpv() {
     applyMyPlayerGoToneCurve();
     applySubtitleStyle();
     applyShaderPreset();
-    applyCustomShaders();
+    applyInterpolationMode();
     applyPipeWireAudioConfig();
     if (!m_activeAudioDevice.isEmpty() && m_activeAudioDevice != QStringLiteral("auto")) {
         const QString mpvDev = QStringLiteral("pipewire/") + m_activeAudioDevice;
@@ -1223,6 +1224,9 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     p.toneMode = m_toneMode;
     p.gamutMode = m_gamutMode;
     p.shaderPreset = m_shaderPreset;
+    p.interpolationMode = m_interpolationMode;
+    p.interpScriptFile = shaderPath(QStringLiteral("luma_mvtools_interp.vpy"));
+    p.presetShaderFiles = resolvePresetShaderPaths(true);
     p.volume = m_volume;
     p.muted = m_muted;
     p.speed = m_speed;
@@ -1293,35 +1297,121 @@ void MpvPlayerController::applySubtitleStyle() {
     mpv_set_property_async(m_mpv, 0, "secondary-sub-pos", MPV_FORMAT_INT64, &secPos);
 }
 
+bool MpvPlayerController::probeMvtoolsAvailable() {
+    // Fast, zero-crash filesystem probe for VapourSynth MVTools plugin (avoids spawning python on startup)
+    static const QStringList kMvPluginPaths = {
+        QStringLiteral("/usr/lib/vapoursynth/libmvtools.so"),
+        QStringLiteral("/usr/local/lib/vapoursynth/libmvtools.so"),
+        QStringLiteral("/usr/lib64/vapoursynth/libmvtools.so"),
+    };
+    const bool hasVspipe = !QStandardPaths::findExecutable(QStringLiteral("vspipe")).isEmpty();
+    if (!hasVspipe) return false;
+    for (const QString &p : kMvPluginPaths) {
+        if (QFileInfo::exists(p)) return true;
+    }
+    // Arch/CachyOS packages also install plugins under /usr/lib/python*/site-packages/vapoursynth/plugins/
+    const QDir pyLib(QStringLiteral("/usr/lib"));
+    for (const QString &pyDir : pyLib.entryList({QStringLiteral("python3*")}, QDir::Dirs)) {
+        if (QFileInfo::exists(pyLib.filePath(pyDir + QStringLiteral("/site-packages/vapoursynth/plugins/libmvtools.so")))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QStringList MpvPlayerController::resolvePresetShaderPaths(bool vulkanDp4aCapable) const {
+    QStringList out;
+    auto addIfExists = [&](const QString &relName) {
+        const QString p = shaderPath(QStringLiteral("presets/") + relName);
+        if (QFileInfo::exists(p)) out << p;
+    };
+
+    const bool heavyOk = !m_vulkan || m_vulkan->primaryGpuName().contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive)
+                         || m_vulkan->primaryGpuName().contains(QStringLiteral("Radeon"), Qt::CaseInsensitive);
+
+    if (m_shaderPreset == QStringLiteral("artcnn")) {
+        addIfExists(heavyOk ? QStringLiteral("ArtCNN_C4F32.glsl") : QStringLiteral("ArtCNN_C4F16.glsl"));
+        addIfExists(QStringLiteral("CfL_Prediction.glsl"));
+        addIfExists(QStringLiteral("SSimDownscaler.glsl"));
+    } else if (m_shaderPreset == QStringLiteral("artcnn-lite")) {
+        addIfExists(QStringLiteral("ArtCNN_C4F16.glsl"));
+        addIfExists(QStringLiteral("CfL_Prediction.glsl"));
+        addIfExists(QStringLiteral("SSimDownscaler.glsl"));
+    } else if (m_shaderPreset == QStringLiteral("cunny")) {
+        // Direct HDR Vulkan gpu-next uses 8-bit dp4a accelerated CuNNy; embedded OpenGL uses universal CuNNy-4x32-DS
+        addIfExists(vulkanDp4aCapable ? QStringLiteral("CuNNy-dp4a-4x32-DS.glsl") : QStringLiteral("CuNNy-4x32-DS.glsl"));
+        addIfExists(QStringLiteral("CfL_Prediction.glsl"));
+        addIfExists(QStringLiteral("SSimDownscaler.glsl"));
+    } else if (m_shaderPreset == QStringLiteral("fsrcnnx")) {
+        addIfExists(QStringLiteral("FSRCNNX_x2_16-0-4-1.glsl"));
+        addIfExists(QStringLiteral("CfL_Prediction.glsl"));
+        addIfExists(QStringLiteral("SSimDownscaler.glsl"));
+    } else if (m_shaderPreset == QStringLiteral("chroma")) {
+        addIfExists(QStringLiteral("CfL_Prediction.glsl"));
+        addIfExists(QStringLiteral("SSimDownscaler.glsl"));
+    }
+    return out;
+}
+
 void MpvPlayerController::applyShaderPreset() {
     if (!m_mpv) return;
-    // Honest, zero-fake high-quality mpv/libplacebo scaling & deband presets (works on all Linux GPUs).
-    // Always resets `cscale` explicitly so switching back to "none" leaves ZERO residual state!
-    if (m_shaderPreset == QStringLiteral("lanczos") || m_shaderPreset == QStringLiteral("anime4k-fast")) {
+    // 2026 SOTA mpv/libplacebo neural shader + perceptual downscaler pipeline:
+    // - Luma: ArtCNN_C4F32/C4F16 (all-round), CuNNy-4x32-DS (2D anime), FSRCNNX_x2_16-0-4-1 (live-action/3D)
+    // - Chroma: CfL_Prediction (AV1-style Chroma-from-Luma regression, beats KrigBilateral)
+    // - Downscale: SSimDownscaler + dscale=mitchell + linear-downscaling=no + antiring=0.6 + dither=auto
+    const QStringList presetPaths = resolvePresetShaderPaths(false);
+    const bool hasSsim = std::any_of(presetPaths.cbegin(), presetPaths.cend(), [](const QString &s) {
+        return s.contains(QStringLiteral("SSimDownscaler"), Qt::CaseInsensitive);
+    });
+
+    mpv_set_property_string(m_mpv, "dscale", "mitchell");
+    mpv_set_property_string(m_mpv, "correct-downscaling", "yes");
+    mpv_set_property_string(m_mpv, "linear-downscaling", hasSsim ? "no" : "yes");
+    mpv_set_property_string(m_mpv, "scale-antiring", "0.6");
+    mpv_set_property_string(m_mpv, "cscale-antiring", "0.6");
+    mpv_set_property_string(m_mpv, "dither-depth", "auto");
+    mpv_set_property_string(m_mpv, "sharpen", "0");
+
+    if (m_shaderPreset == QStringLiteral("artcnn") || m_shaderPreset == QStringLiteral("artcnn-lite")
+        || m_shaderPreset == QStringLiteral("cunny") || m_shaderPreset == QStringLiteral("chroma")) {
         mpv_set_property_string(m_mpv, "scale", "ewa_lanczos");
-        mpv_set_property_string(m_mpv, "cscale", "bilinear");
-        mpv_set_property_string(m_mpv, "deband", "yes");
-        mpv_set_property_string(m_mpv, "sharpen", "0.35");
-    } else if (m_shaderPreset == QStringLiteral("anime-clean") || m_shaderPreset == QStringLiteral("anime4k-hq")) {
-        mpv_set_property_string(m_mpv, "scale", "ewa_lanczossharp");
-        mpv_set_property_string(m_mpv, "cscale", "ewa_lanczos");
-        mpv_set_property_string(m_mpv, "deband", "yes");
-        mpv_set_property_string(m_mpv, "sharpen", "0.55");
-    } else if (m_shaderPreset == QStringLiteral("sharp-hq") || m_shaderPreset == QStringLiteral("fsrcnnx")) {
-        mpv_set_property_string(m_mpv, "scale", "ewa_lanczos4sharpest");
         mpv_set_property_string(m_mpv, "cscale", "spline36");
         mpv_set_property_string(m_mpv, "deband", "yes");
-        mpv_set_property_string(m_mpv, "sharpen", "0.25");
-    } else if (m_shaderPreset == QStringLiteral("deband")) {
-        mpv_set_property_string(m_mpv, "scale", "spline36");
-        mpv_set_property_string(m_mpv, "cscale", "bilinear");
-        mpv_set_property_string(m_mpv, "deband", "yes");
-        mpv_set_property_string(m_mpv, "sharpen", "0");
-    } else {
-        mpv_set_property_string(m_mpv, "scale", "bilinear");
-        mpv_set_property_string(m_mpv, "cscale", "bilinear");
+    } else if (m_shaderPreset == QStringLiteral("fsrcnnx")) {
+        mpv_set_property_string(m_mpv, "scale", "ewa_lanczos");
+        mpv_set_property_string(m_mpv, "cscale", "spline36");
         mpv_set_property_string(m_mpv, "deband", "no");
-        mpv_set_property_string(m_mpv, "sharpen", "0");
+    } else {
+        mpv_set_property_string(m_mpv, "scale", "spline36");
+        mpv_set_property_string(m_mpv, "cscale", "spline36");
+        mpv_set_property_string(m_mpv, "deband", "no");
+    }
+
+    applyCustomShaders();
+}
+
+void MpvPlayerController::applyInterpolationMode() {
+    if (!m_mpv) return;
+    if (m_interpolationMode == QStringLiteral("oversample")) {
+        mpv_set_property_string(m_mpv, "vf", "");
+        applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
+        mpv_set_property_string(m_mpv, "interpolation", "yes");
+        mpv_set_property_string(m_mpv, "tscale", "oversample");
+    } else if (m_interpolationMode == QStringLiteral("mvtools") && m_mvtoolsAvailable) {
+        const QString script = shaderPath(QStringLiteral("luma_mvtools_interp.vpy"));
+        if (QFileInfo::exists(script)) {
+            mpv_set_property_string(m_mpv, "interpolation", "no");
+            if (m_hwdecEnabled) {
+                mpv_set_property_string(m_mpv, "hwdec", "nvdec-copy,vaapi-copy,auto-copy");
+            }
+            const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=4:concurrent-frames=4").arg(script);
+            mpv_set_property_string(m_mpv, "vf", vfSpec.toUtf8().constData());
+            return;
+        }
+    } else {
+        mpv_set_property_string(m_mpv, "vf", "");
+        mpv_set_property_string(m_mpv, "interpolation", "no");
+        applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
     }
 }
 
@@ -1355,21 +1445,49 @@ void MpvPlayerController::setGamutMode(const QString &mode) {
 
 void MpvPlayerController::setShaderPreset(const QString &preset) {
     QString norm = preset;
-    if (norm == QStringLiteral("anime4k-fast")) norm = QStringLiteral("lanczos");
-    else if (norm == QStringLiteral("anime4k-hq")) norm = QStringLiteral("anime-clean");
-    else if (norm == QStringLiteral("fsrcnnx")) norm = QStringLiteral("sharp-hq");
+    // Map legacy presets seamlessly onto the 2026 neural GLSL stack
+    if (norm == QStringLiteral("lanczos") || norm == QStringLiteral("anime4k-fast")) norm = QStringLiteral("artcnn");
+    else if (norm == QStringLiteral("anime-clean") || norm == QStringLiteral("anime4k-hq")) norm = QStringLiteral("cunny");
+    else if (norm == QStringLiteral("sharp-hq")) norm = QStringLiteral("fsrcnnx");
+    else if (norm == QStringLiteral("deband")) norm = QStringLiteral("chroma");
+    if (norm != QStringLiteral("none") && norm != QStringLiteral("artcnn") && norm != QStringLiteral("artcnn-lite")
+        && norm != QStringLiteral("cunny") && norm != QStringLiteral("fsrcnnx") && norm != QStringLiteral("chroma")) {
+        norm = QStringLiteral("none");
+    }
     if (m_shaderPreset == norm) return;
     m_shaderPreset = norm;
     applyShaderPreset();
     emit enhanceChanged();
     static const QHash<QString, QString> kLabels = {
         {QStringLiteral("none"), QStringLiteral("原画直通")},
-        {QStringLiteral("lanczos"), QStringLiteral("清晰缩放 (EWA Lanczos)")},
-        {QStringLiteral("anime-clean"), QStringLiteral("动漫精修 (Lanczos + 去色带)")},
-        {QStringLiteral("sharp-hq"), QStringLiteral("锐利超采 (EWA Sharpest)")},
-        {QStringLiteral("deband"), QStringLiteral("柔顺去色带 (Spline36)")},
+        {QStringLiteral("artcnn"), QStringLiteral("ArtCNN C4F32 + CfL + SSim (2D/3D/电影全能)")},
+        {QStringLiteral("artcnn-lite"), QStringLiteral("ArtCNN C4F16 + CfL + SSim (均衡实时)")},
+        {QStringLiteral("cunny"), QStringLiteral("CuNNy 4x32 DS + CfL + SSim (二次元锐利超分)")},
+        {QStringLiteral("fsrcnnx"), QStringLiteral("FSRCNNX 16-0-4-1 + CfL + SSim (实拍电影忠实还原)")},
+        {QStringLiteral("chroma"), QStringLiteral("CfL_Prediction + SSimDownscaler (4K 黄金色度)")},
     };
-    showOsd(QStringLiteral("缩放滤镜：%1").arg(kLabels.value(norm, norm)));
+    showOsd(QStringLiteral("神经着色器：%1").arg(kLabels.value(norm, norm)));
+}
+
+void MpvPlayerController::setInterpolationMode(const QString &mode) {
+    QString norm = mode;
+    if (norm != QStringLiteral("off") && norm != QStringLiteral("oversample") && norm != QStringLiteral("mvtools")) {
+        norm = QStringLiteral("off");
+    }
+    if (norm == QStringLiteral("mvtools") && !m_mvtoolsAvailable) {
+        showOsd(QStringLiteral("未检测到 VapourSynth MVTools，已回退原生防抖动"));
+        norm = QStringLiteral("oversample");
+    }
+    if (m_interpolationMode == norm) return;
+    m_interpolationMode = norm;
+    applyInterpolationMode();
+    emit enhanceChanged();
+    static const QHash<QString, QString> kInterpLabels = {
+        {QStringLiteral("off"), QStringLiteral("关闭（电影原生帧率）")},
+        {QStringLiteral("oversample"), QStringLiteral("原生防抖动 (tscale=oversample)")},
+        {QStringLiteral("mvtools"), QStringLiteral("MVTools 光流 60fps 补帧")},
+    };
+    showOsd(QStringLiteral("流畅补帧：%1").arg(kInterpLabels.value(norm, norm)));
 }
 
 void MpvPlayerController::setHdrAnalysisMode(int mode) {
@@ -1577,8 +1695,13 @@ QStringList MpvPlayerController::resolveActiveCustomShaderPaths() const {
 
 void MpvPlayerController::applyCustomShaders() {
     if (!m_mpv) return;
-    const QStringList paths = resolveActiveCustomShaderPaths();
-    const QByteArray joined = paths.join(QLatin1Char(':')).toUtf8();
+    QStringList combined = resolvePresetShaderPaths(false);
+    for (const QString &cp : resolveActiveCustomShaderPaths()) {
+        if (!combined.contains(cp)) {
+            combined << cp;
+        }
+    }
+    const QByteArray joined = combined.join(QLatin1Char(':')).toUtf8();
     mpv_set_property_string(m_mpv, "glsl-shaders", joined.constData());
 }
 

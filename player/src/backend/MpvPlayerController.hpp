@@ -101,6 +101,8 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(QString toneMapping READ toneMapping WRITE setToneMapping NOTIFY enhanceChanged)
     Q_PROPERTY(QString gamutMode READ gamutMode WRITE setGamutMode NOTIFY enhanceChanged)
     Q_PROPERTY(QString shaderPreset READ shaderPreset WRITE setShaderPreset NOTIFY enhanceChanged)
+    Q_PROPERTY(QString interpolationMode READ interpolationMode WRITE setInterpolationMode NOTIFY enhanceChanged)
+    Q_PROPERTY(bool mvtoolsAvailable READ mvtoolsAvailable CONSTANT)
     Q_PROPERTY(double toneLiftFactor READ toneLiftFactor NOTIFY enhanceChanged)
     Q_PROPERTY(int hdrAnalysisMode READ hdrAnalysisMode WRITE setHdrAnalysisMode NOTIFY enhanceChanged)
     Q_PROPERTY(bool abSplitEnabled READ abSplitEnabled WRITE setAbSplitEnabled NOTIFY enhanceChanged)
@@ -208,6 +210,8 @@ public:
     QString toneMapping() const { return m_toneMapping; }
     QString gamutMode() const { return m_gamutMode; }
     QString shaderPreset() const { return m_shaderPreset; }
+    QString interpolationMode() const { return m_interpolationMode; }
+    bool mvtoolsAvailable() const { return m_mvtoolsAvailable; }
     double toneLiftFactor() const;
     int hdrAnalysisMode() const { return m_hdrAnalysisMode; }
     bool abSplitEnabled() const { return m_abSplitEnabled; }
@@ -354,6 +358,7 @@ public:
     Q_INVOKABLE void setToneMapping(const QString &curve);
     Q_INVOKABLE void setGamutMode(const QString &mode);
     Q_INVOKABLE void setShaderPreset(const QString &preset);
+    Q_INVOKABLE void setInterpolationMode(const QString &mode);
     Q_INVOKABLE void setHdrAnalysisMode(int mode);
     Q_INVOKABLE void setAbSplitEnabled(bool enabled);
     Q_INVOKABLE void setAbSplitPos(double pos);
@@ -426,6 +431,9 @@ private:
     void applySubtitleStyle();
     void applyShaderPreset();
     void applyCustomShaders();
+    void applyInterpolationMode();
+    QStringList resolvePresetShaderPaths(bool vulkanDp4aCapable) const;
+    static bool probeMvtoolsAvailable();
     void autoDiscoverExternalSubtitles();
     void loadSyncedLyrics(const QString &mediaPath);
     void updateCurrentLyricIndex();
@@ -492,6 +500,8 @@ private:
     QString m_toneMapping = QStringLiteral("bt.2390");
     QString m_gamutMode = QStringLiteral("perceptual");
     QString m_shaderPreset = QStringLiteral("none");
+    QString m_interpolationMode = QStringLiteral("off");
+    bool m_mvtoolsAvailable = false;
     int m_hdrAnalysisMode = 0;
     bool m_abSplitEnabled = false;
     double m_abSplitPos = 0.5;

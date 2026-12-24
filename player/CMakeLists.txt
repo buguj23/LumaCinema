@@ -112,12 +112,21 @@ qt_add_shaders(luma-cinema "luma_shaders"
         shaders/luma_post.frag
 )
 
-# Copy Direct HDR libplacebo shader alongside the binary (relocatable, no hardcoded build-tree paths!)
+# Copy Direct HDR libplacebo shader, 2026 neural GLSL presets & VapourSynth scripts alongside the binary
 add_custom_command(TARGET luma-cinema POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:luma-cinema>/shaders"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:luma-cinema>/shaders/presets"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_SOURCE_DIR}/shaders/luma_direct_pipeline.glsl"
         "$<TARGET_FILE_DIR:luma-cinema>/shaders/luma_direct_pipeline.glsl"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/shaders/luma_mvtools_interp.vpy"
+        "$<TARGET_FILE_DIR:luma-cinema>/shaders/luma_mvtools_interp.vpy"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/shaders/luma_rife_interp.vpy"
+        "$<TARGET_FILE_DIR:luma-cinema>/shaders/luma_rife_interp.vpy"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_SOURCE_DIR}/shaders/presets"
+        "$<TARGET_FILE_DIR:luma-cinema>/shaders/presets"
 )
 
 target_include_directories(luma-cinema PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -142,8 +151,14 @@ target_compile_options(luma-cinema PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 # Relocatable standard GNUInstallDirs install rules
 install(TARGETS luma-cinema RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES "${CMAKE_SOURCE_DIR}/shaders/luma_direct_pipeline.glsl"
+install(FILES
+        "${CMAKE_SOURCE_DIR}/shaders/luma_direct_pipeline.glsl"
+        "${CMAKE_SOURCE_DIR}/shaders/luma_mvtools_interp.vpy"
+        "${CMAKE_SOURCE_DIR}/shaders/luma_rife_interp.vpy"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/lumacinema/shaders")
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/shaders/presets"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/lumacinema/shaders"
+        FILES_MATCHING PATTERN "*.glsl" PATTERN "*.md")
 install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.lumacinema.LumaCinema.desktop"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
 install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.lumacinema.LumaCinema.svg"

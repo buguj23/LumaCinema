@@ -25,6 +25,9 @@ struct DirectHdrLaunchParams {
     QString toneMode;
     QString gamutMode;
     QString shaderPreset;
+    QString interpolationMode;
+    QString interpScriptFile;
+    QStringList presetShaderFiles;
     double volume = 100.0;
     bool muted = false;
     double speed = 1.0;

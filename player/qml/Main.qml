@@ -140,6 +140,7 @@ Window {
         player.setToneMapping(hub.getSetting("toneMapping", "bt.2390") || "bt.2390")
         player.setGamutMode(hub.getSetting("gamutMode", "perceptual") || "perceptual")
         player.setShaderPreset(hub.getSetting("shaderPreset", "none") || "none")
+        player.setInterpolationMode(hub.getSetting("interpolationMode", "off") || "off")
 
         var enh = hub.getSetting("enhanceEnabled", "0")
         player.setEnhanceEnabled(enh === "1")

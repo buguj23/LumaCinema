@@ -1,7 +1,9 @@
 import QtQuick
+import QtQuick.Effects
 import "../components"
 
-// 1:1 MyPlayerGO grouped control bar:
+// Liquid-Glass Cinema Control Bar:
+// - Single shared quarter-resolution GPU Gaussian blur pass feeding all 6 translucent frosted pills
 // - Hover time preview bubble + 60ms throttled scrubbing (zero seek flooding)
 // - 0-150% volume slider with 100% unity notch & click-to-unmute
 // - Exact speed formatting (1.25x / 0.75x) via Theme.formatSpeed()
@@ -14,6 +16,122 @@ Item {
     property bool fullscreenMode: false
     property string activeDrawer: ""
     property bool barHovered: false
+    property Item backdropItem: null
+
+    readonly property bool glassBlurActive: bar.backdropItem !== null
+                                            && player.islandGlassEnabled
+                                            && !Theme.blurDisabled
+                                            && bar.visible
+                                            && bar.opacity > 0.02
+                                            && bar.width > 10
+                                            && bar.height > 10
+
+    // Single shared GPU Gaussian-blur backdrop strip for all 6 floating frosted pills (~0.1ms GPU cost!)
+    ShaderEffectSource {
+        id: barBackdropSample
+        anchors.fill: parent
+        sourceItem: bar.backdropItem
+        live: bar.glassBlurActive
+        hideSource: false
+        sourceRect: {
+            var _d = bar.width + bar.height + (bar.backdropItem ? (bar.backdropItem.width + bar.backdropItem.height) : 0)
+            if (!bar.backdropItem || _d < 0) return Qt.rect(0, 0, bar.width, bar.height)
+            var pt = bar.mapToItem(bar.backdropItem, 0, 0)
+            return Qt.rect(pt.x, pt.y, bar.width, bar.height)
+        }
+        textureSize: Qt.size(Math.max(1, Math.round(bar.width * 0.35)), Math.max(1, Math.round(bar.height * 0.35)))
+        visible: false
+    }
+
+    MultiEffect {
+        id: barBlurredStrip
+        anchors.fill: parent
+        source: barBackdropSample
+        blurEnabled: true
+        blur: 0.92
+        blurMax: 32
+        blurMultiplier: 1.05
+        saturation: 0.26
+        brightness: -0.05
+        visible: false
+    }
+
+    ShaderEffectSource {
+        id: barBlurTex
+        anchors.fill: parent
+        sourceItem: barBlurredStrip
+        live: bar.glassBlurActive
+        hideSource: false
+        visible: false
+    }
+
+    // Reusable Liquid-Glass Frosted Pill Capsule (samples the shared Gaussian-blur strip!)
+    component GlassPill: Item {
+        id: pill
+        property real pillRadius: height * 0.5
+        property color glassTint: "#52121620"
+        property color solidFallback: "#cc141720"
+        property color rimColor: "#3cffffff"
+        property real rimWidth: 1
+        default property alias pillContent: pillBody.data
+
+        readonly property rect sliceRect: {
+            var _d = pill.x + pill.y + pill.width + pill.height + bar.width + bar.height
+                   + (pill.parent ? (pill.parent.x + pill.parent.width) : 0)
+            if (_d < 0 || !bar.glassBlurActive) return Qt.rect(0, 0, pill.width, pill.height)
+            var pt = pill.mapToItem(bar, 0, 0)
+            return Qt.rect(pt.x, pt.y, pill.width, pill.height)
+        }
+
+        Rectangle {
+            id: pillMask
+            anchors.fill: parent
+            radius: pill.pillRadius
+            visible: false
+            layer.enabled: bar.glassBlurActive
+        }
+
+        ShaderEffectSource {
+            anchors.fill: parent
+            visible: bar.glassBlurActive
+            sourceItem: barBlurTex
+            live: bar.glassBlurActive
+            sourceRect: pill.sliceRect
+            layer.enabled: bar.glassBlurActive
+            layer.effect: MultiEffect {
+                maskEnabled: true
+                maskSource: pillMask
+                maskThresholdMin: 0.45
+                maskSpreadAtMin: 0.25
+            }
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            radius: pill.pillRadius
+            color: bar.glassBlurActive ? pill.glassTint : pill.solidFallback
+            border.width: pill.rimWidth
+            border.color: pill.rimColor
+            Behavior on color { ColorAnimation { duration: Theme.durFast } }
+            Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+
+            // Subtle specular top glass highlight (inset by radius -> zero corner pokes!)
+            Rectangle {
+                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                anchors.leftMargin: Math.min(pill.pillRadius, parent.width * 0.4)
+                anchors.rightMargin: Math.min(pill.pillRadius, parent.width * 0.4)
+                anchors.topMargin: 1
+                height: 1; radius: 1
+                color: "#44ffffff"
+                opacity: bar.glassBlurActive ? 0.62 : 0.32
+            }
+        }
+
+        Item {
+            id: pillBody
+            anchors.fill: parent
+        }
+    }
 
     // Scrubbing preview & throttle state
     property bool scrubbing: false
@@ -107,14 +225,14 @@ Item {
         return title
     }
 
-    // Translucent Cinema Bottom-Up Edge Vignette (lets full-bleed 16:9 video breathe underneath!)
+    // Airy Cinema Bottom-Up Edge Vignette (lets vivid movie colors shine through frosted Gaussian-blur pills!)
     Rectangle {
         anchors.fill: parent
         anchors.topMargin: -28
         gradient: Gradient {
             GradientStop { position: 0.0;  color: "#0006070a" }
-            GradientStop { position: 0.35; color: "#a806070a" }
-            GradientStop { position: 1.0;  color: "#eb06070a" }
+            GradientStop { position: 0.42; color: bar.glassBlurActive ? "#3806070a" : "#9606070a" }
+            GradientStop { position: 1.0;  color: bar.glassBlurActive ? "#7c06070a" : "#e406070a" }
         }
     }
 
@@ -348,13 +466,9 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 8
 
-                Rectangle {
+                GlassPill {
                     height: 38
                     width: transportRow.implicitWidth + 16
-                    radius: 19
-                    color: Theme.theaterPill
-                    border.width: 1
-                    border.color: Theme.theaterPillBorder
 
                     Row {
                         id: transportRow
@@ -415,14 +529,10 @@ Item {
                     }
                 }
 
-                // Volume capsule (scaled 0..150% with 100% unity notch)
-                Rectangle {
+                // Volume frosted glass capsule (scaled 0..150% with 100% unity notch)
+                GlassPill {
                     height: 38
                     width: 146
-                    radius: 19
-                    color: Theme.theaterPill
-                    border.width: 1
-                    border.color: Theme.theaterPillBorder
 
                     Row {
                         anchors.fill: parent
@@ -433,7 +543,7 @@ Item {
                         VectorIcon {
                             name: (player.muted || player.volume <= 0) ? "mute" : "volume"
                             size: 15
-                            color: (player.muted || player.volume <= 0) ? "#8c93a2" : "#eef0f4"
+                            color: (player.muted || player.volume <= 0) ? "#9ca4b4" : "#f4f6fa"
                             anchors.verticalCenter: parent.verticalCenter
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: player.setMuted(!player.muted) }
                         }
@@ -448,13 +558,13 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width
                                 height: 3.5; radius: 2
-                                color: "#34ffffff"
+                                color: "#42ffffff"
 
                                 // 100% unity gain notch
                                 Rectangle {
                                     x: parent.width * (100.0 / 150.0)
                                     y: -1.5; width: 1.5; height: 6.5; radius: 1
-                                    color: "#70ffffff"
+                                    color: "#80ffffff"
                                 }
 
                                 Rectangle {
@@ -481,7 +591,7 @@ Item {
 
                         Text {
                             text: player.muted ? "静音" : (Math.round(player.volume) + "%")
-                            color: player.volume > 100 ? "#93c5fd" : "#9aa2b1"
+                            color: player.volume > 100 ? "#93c5fd" : "#cfd5e2"
                             font.family: Theme.fontMono; font.pixelSize: 10
                             width: 28; horizontalAlignment: Text.AlignRight
                             anchors.verticalCenter: parent.verticalCenter
@@ -538,17 +648,20 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 8
 
-                Rectangle {
+                GlassPill {
                     id: enhPillBtn
                     visible: !player.isAudioOnly
-                    width: 38; height: 38; radius: 19
-                    color: (player.hasActiveEnhancement || player.hdrAnalysisMode > 0 || bar.activeDrawer === "hdr")
-                           ? "#3c3b82f6" : (enhMa.containsMouse ? "#28ffffff" : Theme.theaterPill)
-                    border.width: enhPillBtn.activeFocus ? 1.5 : 1
-                    border.color: (enhPillBtn.activeFocus || player.hasActiveEnhancement || player.hdrAnalysisMode > 0 || bar.activeDrawer === "hdr") ? "#60a5fa" : Theme.theaterPillBorder
+                    width: 38; height: 38
+                    readonly property bool isLit: player.hasActiveEnhancement || player.hdrAnalysisMode > 0
+                                                  || player.shaderPreset !== "none" || player.interpolationMode !== "off"
+                                                  || bar.activeDrawer === "hdr"
+                    glassTint: isLit ? "#5c2563eb" : (enhMa.containsMouse ? "#68181d2a" : "#52121620")
+                    solidFallback: isLit ? "#463b82f6" : (enhMa.containsMouse ? "#28ffffff" : Theme.theaterPill)
+                    rimWidth: enhPillBtn.activeFocus ? 1.5 : 1
+                    rimColor: (enhPillBtn.activeFocus || isLit) ? "#8093c5fd" : "#3cffffff"
                     activeFocusOnTab: true
                     Accessible.role: Accessible.Button
-                    Accessible.name: "画质增强与 HDR"
+                    Accessible.name: "画质增强、神经超分与补帧"
                     Keys.onReturnPressed: bar.toggleHdrDrawer()
                     Keys.onSpacePressed: bar.toggleHdrDrawer()
                     scale: (enhMa.pressed && !Theme.reducedMotion) ? 0.94 : 1.0
@@ -558,18 +671,14 @@ Item {
                         visible: enhMa.containsMouse; z: 99
                         anchors.bottom: parent.top; anchors.bottomMargin: 8; anchors.horizontalCenter: parent.horizontalCenter
                         width: enhTip.implicitWidth + 16; height: 24; radius: 6; color: "#f414161c"; border.width: 1; border.color: "#38ffffff"
-                        Text { id: enhTip; anchors.centerIn: parent; text: "画质增强与 HDR (H)"; color: "#f3f5f8"; font.pixelSize: 11 }
+                        Text { id: enhTip; anchors.centerIn: parent; text: "画质 · 2026超分 · 补帧 (H)"; color: "#f3f5f8"; font.pixelSize: 11 }
                     }
                     MouseArea { id: enhMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: bar.toggleHdrDrawer() }
                 }
 
-                Rectangle {
+                GlassPill {
                     height: 38
                     width: Math.max(46, speedTrackRow.implicitWidth + 16)
-                    radius: 19
-                    color: Theme.theaterPill
-                    border.width: 1
-                    border.color: Theme.theaterPillBorder
 
                     Row {
                         id: speedTrackRow
@@ -596,13 +705,9 @@ Item {
                     }
                 }
 
-                Rectangle {
+                GlassPill {
                     height: 38
                     width: Math.max(46, toolsRow.implicitWidth + 14)
-                    radius: 19
-                    color: Theme.theaterPill
-                    border.width: 1
-                    border.color: Theme.theaterPillBorder
 
                     Row {
                         id: toolsRow
@@ -617,12 +722,13 @@ Item {
                     }
                 }
 
-                Rectangle {
+                GlassPill {
                     id: fsPillBtn
-                    width: 38; height: 38; radius: 19
-                    color: fsMa.containsMouse ? "#28ffffff" : Theme.theaterPill
-                    border.width: fsPillBtn.activeFocus ? 1.5 : 1
-                    border.color: fsPillBtn.activeFocus ? "#60a5fa" : Theme.theaterPillBorder
+                    width: 38; height: 38
+                    glassTint: fsMa.containsMouse ? "#68181d2a" : "#52121620"
+                    solidFallback: fsMa.containsMouse ? "#28ffffff" : Theme.theaterPill
+                    rimWidth: fsPillBtn.activeFocus ? 1.5 : 1
+                    rimColor: fsPillBtn.activeFocus ? "#8093c5fd" : "#3cffffff"
                     activeFocusOnTab: true
                     Accessible.role: Accessible.Button
                     Accessible.name: bar.fullscreenMode ? "退出全屏" : "全屏播放"
