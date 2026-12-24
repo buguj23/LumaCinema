@@ -11,6 +11,12 @@
 #include <QUrl>
 #include <memory>
 
+#ifdef Q_OS_UNIX
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
 namespace luma {
 
 namespace {
@@ -22,6 +28,7 @@ SingleInstanceGuard::SingleInstanceGuard(const QString &socketPath, QObject *par
     , m_socketPath(socketPath.isEmpty()
                        ? QDir(UrlSanitizer::privateRuntimeDir()).filePath(QStringLiteral("lumacinema-instance.sock"))
                        : socketPath) {
+    m_lockPath = m_socketPath + QStringLiteral(".lock");
     connect(&m_server, &QLocalServer::newConnection, this, &SingleInstanceGuard::handleIncomingConnection);
 }
 
@@ -32,6 +39,13 @@ SingleInstanceGuard::~SingleInstanceGuard() {
             QFile::remove(m_socketPath);
         }
     }
+#ifdef Q_OS_UNIX
+    if (m_lockFd >= 0) {
+        ::flock(m_lockFd, LOCK_UN);
+        ::close(m_lockFd);
+        m_lockFd = -1;
+    }
+#endif
 }
 
 QString SingleInstanceGuard::normalizeMediaArg(const QString &rawArg) {
@@ -96,7 +110,23 @@ bool SingleInstanceGuard::startPrimary() {
     const QFileInfo fi(m_socketPath);
     QDir().mkpath(fi.absolutePath());
 
-    // Remove stale socket file if no active server is listening on it
+#ifdef Q_OS_UNIX
+    // Acquire non-blocking exclusive flock BEFORE removing any stale socket (eliminates TOCTOU race!)
+    if (m_lockFd < 0) {
+        const QByteArray lockUtf8 = m_lockPath.toUtf8();
+        const int fd = ::open(lockUtf8.constData(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return false;
+        }
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd);
+            return false;
+        }
+        m_lockFd = fd;
+    }
+#endif
+
+    // Safe to remove stale socket file now that we hold the exclusive lock
     if (QFile::exists(m_socketPath)) {
         QLocalServer::removeServer(m_socketPath);
         QFile::remove(m_socketPath);

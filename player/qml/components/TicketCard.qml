@@ -12,7 +12,6 @@ Item {
     property bool exportingClean: false
     property string pendingExportAction: ""
     signal deleteRequested(int id)
-    signal playRequested(string path, string title, int sourceId)
     signal inspectRequested(var data, int serialIndex)
 
     readonly property var barcodeList: ticketData.barcode || []
@@ -204,7 +203,7 @@ Item {
                             color: "#880a0c12"
                             Text {
                                 id: serLbl; anchors.centerIn: parent
-                                text: "#" + ("000" + ticket.serialIndex).slice(-3) + " · " + (ticket.ticketData.watchedAt || "")
+                                text: "#" + (ticket.serialIndex >= 1000 ? String(ticket.serialIndex) : ("000" + ticket.serialIndex).slice(-3)) + " · " + (ticket.ticketData.watchedAt || "")
                                 color: "#e2e6ef"; font.family: Theme.fontMono; font.pixelSize: 9
                             }
                         }

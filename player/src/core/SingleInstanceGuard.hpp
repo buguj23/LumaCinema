@@ -40,6 +40,8 @@ private:
     void handleIncomingConnection();
 
     QString m_socketPath;
+    QString m_lockPath;
+    int m_lockFd = -1;
     QLocalServer m_server;
     bool m_isPrimary = false;
 };

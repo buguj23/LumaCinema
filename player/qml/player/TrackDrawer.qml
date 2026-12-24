@@ -8,7 +8,6 @@ GlassIsland {
     width: 368
     height: Math.min(548, Math.min(parent ? Math.max(240, parent.height - 178) : 548, trackCol.implicitHeight + 36))
     radius: 16
-    liveBlur: player.islandGlassEnabled
 
     property string activeTab: "subtitle" // "subtitle" | "audio"
     signal tabSelected(string tab)
@@ -49,7 +48,7 @@ GlassIsland {
                     Text {
                         text: sr.valueText
                         color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.Medium
-                        width: 48; horizontalAlignment: Text.AlignHCenter
+                        width: Math.max(58, implicitWidth); horizontalAlignment: Text.AlignHCenter
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     IconButton { label: sr.plusLabel; compact: true; buttonHeight: 22; onDarkSurface: true; onClicked: sr.plusClicked() }
@@ -107,10 +106,10 @@ GlassIsland {
                         IconButton {
                             label: player.mediaInfo.isHdr
                                    ? (player.hdrSubtitleDim ? "HDR防刺眼:开" : "HDR防刺眼:关")
-                                   : "防刺眼 (HDR)"
+                                   : (player.hdrSubtitleDim ? "防刺眼:已预约" : "防刺眼:关")
                             compact: true; buttonHeight: 26; onDarkSurface: true; outlined: true
-                            active: !!(player.mediaInfo.isHdr && player.hdrSubtitleDim)
-                            tooltip: player.mediaInfo.isHdr ? "降低 HDR 下纯白字幕亮度以保护眼睛" : "当前为 SDR 片源，HDR 字幕压暗将在播放 HDR 时自动生效"
+                            active: player.hdrSubtitleDim
+                            tooltip: player.mediaInfo.isHdr ? "降低 HDR 下纯白字幕亮度以保护眼睛" : "当前为 SDR 片源，已保存偏好，播放 HDR 时自动生效"
                             onClicked: { player.setHdrSubtitleDim(!player.hdrSubtitleDim); hub.setSetting("hdrSubtitleDim", player.hdrSubtitleDim ? "1" : "0") }
                         }
                         IconButton {

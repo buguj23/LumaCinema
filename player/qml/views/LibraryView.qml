@@ -11,7 +11,6 @@ Item {
     property string activeFilter: "all" // all | 4k | series | extras | favorites | unwatched
     property real initialScrollY: 0
     property int initialHeroIndex: 0
-    property bool groupSeries: true
     property string viewMode: {
         var m = hub.settings ? String(hub.settings.libraryViewMode || "poster") : "poster"
         return (m === "gallery" || m === "list") ? m : "poster"
@@ -20,11 +19,17 @@ Item {
     property var selectedDetail: null
     readonly property bool detailOpen: selectedDetail !== null
     readonly property bool showcaseOpen: homeTicketShowcase.open
+    readonly property bool popoversOpen: sortMenuOpen || folderMenuOpen
     function closeDetail() { selectedDetail = null }
     function closeShowcase() { homeTicketShowcase.dismiss() }
+    function closePopovers() { sortMenuOpen = false; folderMenuOpen = false }
     property bool scanBarOpen: false
     property bool sortMenuOpen: false
     property bool folderMenuOpen: false
+    property real sortPopupX: 0
+    property real sortPopupY: 0
+    property real folderPopupX: 0
+    property real folderPopupY: 0
     property bool restoredScroll: false
 
     onHeroIndexChanged: heroIndexUpdated(heroIndex)
@@ -51,16 +56,11 @@ Item {
     Connections {
         target: hub
         function onSettingsChanged() {
-            if (hub.settings && hub.settings.libraryViewMode) {
-                var m = String(hub.settings.libraryViewMode)
-                if (m === "poster" || m === "gallery" || m === "list") libView.viewMode = m
-            }
-            if (hub.settings && hub.settings.librarySortBy) {
-                hub.libraryModel.sortBy = String(hub.settings.librarySortBy)
-            }
-            if (hub.settings && hub.settings.librarySortAsc !== undefined) {
-                hub.libraryModel.sortAsc = (String(hub.settings.librarySortAsc) === "1")
-            }
+            var m = (hub.settings && hub.settings.libraryViewMode) ? String(hub.settings.libraryViewMode) : "poster"
+            libView.viewMode = (m === "gallery" || m === "list") ? m : "poster"
+            hub.libraryModel.sortBy = (hub.settings && hub.settings.librarySortBy) ? String(hub.settings.librarySortBy) : "recent"
+            hub.libraryModel.sortAsc = (hub.settings && hub.settings.librarySortAsc !== undefined)
+                                       ? (String(hub.settings.librarySortAsc) === "1") : false
         }
     }
 
@@ -132,7 +132,6 @@ Item {
     signal openFileRequested()
     signal openUrlRequested()
     signal openHistoryRequested()
-    signal openFavoritesRequested()
     signal openServersRequested()
     signal openTicketsRequested()
     signal folderFilterSelected(string folderPath)
@@ -255,6 +254,9 @@ Item {
         model: hub.libraryModel
 
         onContentYChanged: {
+            if (libView.sortMenuOpen || libView.folderMenuOpen) {
+                libView.closePopovers()
+            }
             if (libView.restoredScroll) {
                 libView.scrollPositionUpdated(Math.max(0, contentY - originY))
             }
@@ -308,6 +310,7 @@ Item {
 
                     SequentialAnimation on scale {
                         running: cinemaStage.visible && heroBgImg.status === Image.Ready && !Theme.reducedMotion
+                                 && (posterGrid.contentY - posterGrid.originY) < 420
                         loops: Animation.Infinite
                         NumberAnimation { from: 1.0; to: 1.032; duration: 16000; easing.type: Easing.InOutSine }
                         NumberAnimation { from: 1.032; to: 1.0; duration: 16000; easing.type: Easing.InOutSine }
@@ -581,11 +584,13 @@ Item {
 
                     Column {
                         anchors.left: parent.left; anchors.leftMargin: 24; anchors.verticalCenter: parent.verticalCenter
+                        width: Math.max(180, parent.width - welcomeActions.implicitWidth - 64)
                         spacing: 4
-                        Text { text: "我的影院"; color: Theme.ink1; font.pixelSize: 20; font.weight: Font.Bold }
-                        Text { text: "已索引 " + hub.libraryItems.length + " 部媒体 · " + hub.sources.length + " 个媒体源 · " + hub.tickets.length + " 张观影票根"; color: Theme.ink3; font.pixelSize: 12 }
+                        Text { width: parent.width; text: "我的影院"; color: Theme.ink1; font.pixelSize: 20; font.weight: Font.Bold; elide: Text.ElideRight }
+                        Text { width: parent.width; text: "已索引 " + hub.libraryItems.length + " 部媒体 · " + hub.sources.length + " 个媒体源 · " + hub.tickets.length + " 张观影票根"; color: Theme.ink3; font.pixelSize: 12; elide: Text.ElideRight }
                     }
                     Row {
+                        id: welcomeActions
                         anchors.right: parent.right; anchors.rightMargin: 20; anchors.verticalCenter: parent.verticalCenter
                         spacing: 8
                         IconButton { iconName: "folder"; label: "打开影片"; compact: true; accentFilled: true; onClicked: libView.openFileRequested() }
@@ -601,14 +606,17 @@ Item {
                     color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
                     Row {
                         anchors.left: parent.left; anchors.leftMargin: 20; anchors.verticalCenter: parent.verticalCenter; spacing: 12
+                        width: Math.max(180, parent.width - hubManageBtn.implicitWidth - 56)
                         VectorIcon { name: "server"; size: 18; color: Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
                         Column {
+                            width: Math.max(120, parent.width - 30)
                             spacing: 2
-                            Text { text: "媒体中心 · " + hub.sources.length + " 个远程服务器与 " + hub.folderBookmarks.length + " 个本地目录"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold }
-                            Text { text: "支持 WebDAV / OpenList / Jellyfin / Emby 与本地多目录断点续播"; color: Theme.ink3; font.pixelSize: 12 }
+                            Text { width: parent.width; text: "媒体中心 · " + hub.sources.length + " 个远程服务器与 " + hub.folderBookmarks.length + " 个本地目录"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight }
+                            Text { width: parent.width; text: "支持 WebDAV / OpenList / Jellyfin / Emby 与本地多目录断点续播"; color: Theme.ink3; font.pixelSize: 12; elide: Text.ElideRight }
                         }
                     }
                     IconButton {
+                        id: hubManageBtn
                         anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
                         iconName: "server"; label: "管理媒体源"; compact: true; outlined: true
                         onClicked: libView.openServersRequested()
@@ -840,22 +848,27 @@ Item {
                     }
                 }
 
-                // ROW 3 — 典藏片库 Header Toolbar (Filters + Folder Bookmarks + Sort + 3-Mode View + Scan)
+                // ROW 3 — 典藏片库 Header Toolbar (Responsive at 960px + Hoisted Popovers!)
                 Column {
                     width: parent.width
                     spacing: 12
 
                     Item {
+                        id: toolbarRow
+                        readonly property bool stacked: width < (leftToolRow.implicitWidth + rightToolRow.implicitWidth + 16)
                         width: parent.width
-                        height: 32
+                        height: stacked ? 68 : 32
 
                         Row {
-                            anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                            id: leftToolRow
+                            anchors.left: parent.left
+                            y: toolbarRow.stacked ? 2 : Math.round((parent.height - height) / 2)
                             spacing: 10
 
                             Text {
                                 text: (libView.folderFilter.length > 0 ? libView.activeFolderName : "典藏片库") + " · " + hub.libraryModel.count
                                 color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
+                                width: Math.min(implicitWidth, 210); elide: Text.ElideRight
                                 anchors.verticalCenter: parent.verticalCenter
                             }
 
@@ -896,146 +909,55 @@ Item {
                                 }
                             }
 
-                            // Folder Bookmarks Filter Popover (100% parity with removed sidebar bookmarks!)
-                            Item {
+                            // Folder Bookmarks Filter Trigger (menu hoisted to libView root z:45 so delegates NEVER cover it!)
+                            IconButton {
+                                id: fBtn
                                 visible: hub.folderBookmarks.length > 0
-                                width: fBtn.implicitWidth; height: 28
-                                anchors.verticalCenter: parent.verticalCenter
-
-                                IconButton {
-                                    id: fBtn
-                                    iconName: "folder"
-                                    label: libView.folderFilter.length > 0 ? libView.activeFolderName : ("目录 (" + hub.folderBookmarks.length + ")")
-                                    compact: true; buttonHeight: 28; outlined: true
-                                    active: libView.folderFilter.length > 0 || libView.folderMenuOpen
-                                    onClicked: {
-                                        libView.sortMenuOpen = false
-                                        libView.folderMenuOpen = !libView.folderMenuOpen
-                                    }
+                                iconName: "folder"
+                                label: {
+                                    if (libView.folderFilter.length === 0) return "目录 (" + hub.folderBookmarks.length + ")"
+                                    var n = libView.activeFolderName
+                                    return n.length > 14 ? (n.slice(0, 13) + "…") : n
                                 }
-
-                                Rectangle {
-                                    visible: libView.folderMenuOpen
-                                    z: 45
-                                    anchors.top: parent.bottom; anchors.topMargin: 6; anchors.left: parent.left
-                                    width: 228; height: folderCol.implicitHeight + 12; radius: 10
-                                    color: Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
-
-                                    Column {
-                                        id: folderCol
-                                        anchors.fill: parent; anchors.margins: 6; spacing: 2
-
-                                        IconButton {
-                                            width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
-                                            active: libView.folderFilter.length === 0
-                                            label: "全部已扫描目录"
-                                            onClicked: {
-                                                libView.folderMenuOpen = false
-                                                libView.clearFolderFilterRequested()
-                                            }
-                                        }
-
-                                        Repeater {
-                                            model: hub.folderBookmarks
-                                            Item {
-                                                required property var modelData
-                                                width: folderCol.width; height: 28
-                                                Row {
-                                                    anchors.fill: parent; spacing: 4
-                                                    IconButton {
-                                                        width: parent.width - 28; fullWidth: true; compact: true; buttonHeight: 28
-                                                        active: libView.folderFilter === modelData.path
-                                                        label: modelData.name || modelData.path
-                                                        onClicked: {
-                                                            libView.folderMenuOpen = false
-                                                            libView.folderFilterSelected(modelData.path)
-                                                        }
-                                                    }
-                                                    IconButton {
-                                                        iconName: "trash"; compact: true; buttonHeight: 26
-                                                        tooltip: "移除目录收藏"
-                                                        anchors.verticalCenter: parent.verticalCenter
-                                                        onClicked: {
-                                                            libView.folderMenuOpen = false
-                                                            libView.removeFolderBookmarkRequested(modelData.path, modelData.name || modelData.path)
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                compact: true; buttonHeight: 28; outlined: true
+                                active: libView.folderFilter.length > 0 || libView.folderMenuOpen
+                                tooltip: libView.folderFilter.length > 0 ? libView.folderFilter : "按已扫描目录筛选"
+                                anchors.verticalCenter: parent.verticalCenter
+                                onClicked: {
+                                    var pt = fBtn.mapToItem(libView, 0, fBtn.height + 6)
+                                    libView.folderPopupX = Math.max(12, Math.min(pt.x, libView.width - 252))
+                                    libView.folderPopupY = Math.max(56, Math.min(pt.y, libView.height - 260))
+                                    libView.sortMenuOpen = false
+                                    libView.folderMenuOpen = !libView.folderMenuOpen
                                 }
                             }
                         }
 
                         Row {
-                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                            id: rightToolRow
+                            anchors.right: parent.right
+                            y: toolbarRow.stacked ? 38 : Math.round((parent.height - height) / 2)
                             spacing: 8
 
-                            // Sort dropdown
-                            Item {
-                                width: sortBtn.implicitWidth; height: 28
+                            // Sort dropdown trigger (menu hoisted to libView root z:45!)
+                            IconButton {
+                                id: sortBtn
+                                iconName: "sort"
+                                label: libView.activeSortLabel + (hub.libraryModel.sortAsc ? " ↑" : " ↓")
+                                compact: true; buttonHeight: 28; outlined: true
+                                active: libView.sortMenuOpen
+                                tooltip: "切换片库排序方式"
                                 anchors.verticalCenter: parent.verticalCenter
-
-                                IconButton {
-                                    id: sortBtn
-                                    iconName: "sort"
-                                    label: libView.activeSortLabel + (hub.libraryModel.sortAsc ? " ↑" : " ↓")
-                                    compact: true; buttonHeight: 28; outlined: true
-                                    active: libView.sortMenuOpen
-                                    tooltip: "切换片库排序方式"
-                                    onClicked: {
-                                        libView.folderMenuOpen = false
-                                        libView.sortMenuOpen = !libView.sortMenuOpen
-                                    }
-                                }
-
-                                Rectangle {
-                                    visible: libView.sortMenuOpen
-                                    z: 45
-                                    anchors.top: parent.bottom; anchors.topMargin: 6; anchors.right: parent.right
-                                    width: 152; height: sortCol.implicitHeight + 12; radius: 10
-                                    color: Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
-
-                                    Column {
-                                        id: sortCol
-                                        anchors.fill: parent; anchors.margins: 6; spacing: 2
-                                        Repeater {
-                                            model: libView.sortOptions
-                                            IconButton {
-                                                required property var modelData
-                                                width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
-                                                active: hub.libraryModel.sortBy === modelData.id
-                                                label: modelData.label + (hub.libraryModel.sortBy === modelData.id ? (hub.libraryModel.sortAsc ? "  ↑" : "  ↓") : "")
-                                                onClicked: {
-                                                    if (hub.libraryModel.sortBy === modelData.id) {
-                                                        hub.libraryModel.sortAsc = !hub.libraryModel.sortAsc
-                                                    } else {
-                                                        hub.libraryModel.sortBy = modelData.id
-                                                        hub.libraryModel.sortAsc = (modelData.id === "title")
-                                                    }
-                                                    hub.setSetting("librarySortBy", hub.libraryModel.sortBy)
-                                                    hub.setSetting("librarySortAsc", hub.libraryModel.sortAsc ? "1" : "0")
-                                                    libView.sortMenuOpen = false
-                                                }
-                                            }
-                                        }
-                                        Rectangle { width: parent.width - 10; height: 1; anchors.horizontalCenter: parent.horizontalCenter; color: Theme.borderSubtle }
-                                        IconButton {
-                                            width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
-                                            active: hub.libraryModel.groupSeries
-                                            label: hub.libraryModel.groupSeries ? "✓ 剧集自动聚拢" : "   剧集自动聚拢"
-                                            onClicked: {
-                                                hub.libraryModel.groupSeries = !hub.libraryModel.groupSeries
-                                                libView.groupSeries = hub.libraryModel.groupSeries
-                                                libView.sortMenuOpen = false
-                                            }
-                                        }
-                                    }
+                                onClicked: {
+                                    var pt = sortBtn.mapToItem(libView, sortBtn.width - 168, sortBtn.height + 6)
+                                    libView.sortPopupX = Math.max(12, Math.min(pt.x, libView.width - 180))
+                                    libView.sortPopupY = Math.max(56, Math.min(pt.y, libView.height - 280))
+                                    libView.folderMenuOpen = false
+                                    libView.sortMenuOpen = !libView.sortMenuOpen
                                 }
                             }
 
-                            // 3-Mode View Switcher: 海报 2:3 | 影廊 16:9 | 列表
+                            // 3-Mode View Switcher: 海报 2:3 | 影廊 16:9 | 列表 (real IconButtons with tooltips!)
                             Rectangle {
                                 height: 28; width: vmRow.implicitWidth + 6; radius: 8
                                 color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
@@ -1049,21 +971,16 @@ Item {
                                             { id: "gallery", icon: "gallery", tip: "宽屏影廊 (16:9)" },
                                             { id: "list",    icon: "list",    tip: "紧凑列表" }
                                         ]
-                                        Rectangle {
+                                        IconButton {
                                             required property var modelData
-                                            readonly property bool sel: libView.viewMode === modelData.id
-                                            width: 28; height: 22; radius: 6
-                                            color: sel ? Theme.bgRaised : (vmMa.containsMouse ? Theme.bgControl : "transparent")
-                                            border.width: sel ? 1 : 0; border.color: Theme.borderSubtle
-                                            scale: (vmMa.pressed && !Theme.reducedMotion) ? 0.92 : 1.0
-                                            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress } }
-                                            VectorIcon { anchors.centerIn: parent; name: modelData.icon; size: 13; color: parent.sel ? Theme.ink1 : Theme.ink3 }
-                                            MouseArea {
-                                                id: vmMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                                onClicked: {
-                                                    libView.viewMode = modelData.id
-                                                    hub.setSetting("libraryViewMode", modelData.id)
-                                                }
+                                            iconName: modelData.icon
+                                            compact: true; buttonHeight: 22
+                                            active: libView.viewMode === modelData.id
+                                            tooltip: modelData.tip
+                                            tooltipBelow: true
+                                            onClicked: {
+                                                libView.viewMode = modelData.id
+                                                hub.setSetting("libraryViewMode", modelData.id)
                                             }
                                         }
                                     }
@@ -1077,6 +994,7 @@ Item {
                                 compact: true; buttonHeight: 28
                                 accentFilled: libView.scanBarOpen || hub.libraryItems.length === 0
                                 outlined: !(libView.scanBarOpen || hub.libraryItems.length === 0)
+                                anchors.verticalCenter: parent.verticalCenter
                                 onClicked: libView.scanBarOpen = !libView.scanBarOpen
                             }
                         }
@@ -1254,7 +1172,7 @@ Item {
                     color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
                     RoundedImage {
                         id: lImg; anchors.fill: parent; anchors.margins: 1; radius: 4
-                        source: parent.parent.thumbUrl; maxDecodeWidth: 180
+                        source: listRow.visible ? listRow.thumbUrl : ""; maxDecodeWidth: 180
                     }
                     VectorIcon { visible: !lImg.ready; anchors.centerIn: parent; name: libView.isAudioContainer(parent.parent.it.container) ? "music" : "play"; size: 16; color: Theme.ink4 }
                 }
@@ -1299,7 +1217,18 @@ Item {
                         iconName: "heart"; compact: true; buttonHeight: 28
                         active: !!gridCell.itemData.isFavorite
                         tooltip: gridCell.itemData.isFavorite ? "取消收藏" : "加入收藏"
-                        onClicked: hub.toggleFavorite(gridCell.itemData.path, gridCell.itemData.sourceId || 0)
+                        onClicked: {
+                            var item = gridCell.itemData
+                            if (item.episodes && item.episodes.length > 1) {
+                                var paths = []
+                                for (var i = 0; i < item.episodes.length; ++i) {
+                                    if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
+                                }
+                                hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
+                            } else {
+                                hub.toggleFavorite(item.path, item.sourceId || 0)
+                            }
+                        }
                     }
                     IconButton {
                         iconName: listRow.isFinished ? "refresh" : "play"
@@ -1318,6 +1247,136 @@ Item {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Hoisted Folder Bookmarks Popover (z: 38 above posterGrid delegates so it is NEVER clipped or occluded!)
+    Rectangle {
+        id: folderPopover
+        z: 38
+        readonly property bool isOpen: libView.folderMenuOpen
+        opacity: isOpen ? 1.0 : 0.0
+        visible: opacity > 0.01
+        enabled: isOpen
+        x: libView.folderPopupX
+        y: libView.folderPopupY
+        width: 240
+        height: Math.min(280, folderCol.implicitHeight + 12)
+        radius: 10
+        color: Theme.bgRaised
+        border.width: 1
+        border.color: Theme.borderStrong
+        transformOrigin: Item.TopLeft
+        scale: isOpen ? 1.0 : 0.96
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+
+        Flickable {
+            anchors.fill: parent; anchors.margins: 6
+            contentWidth: width; contentHeight: folderCol.implicitHeight
+            clip: true; boundsBehavior: Flickable.StopAtBounds
+            interactive: contentHeight > height
+
+            Column {
+                id: folderCol
+                width: parent.width; spacing: 2
+
+                IconButton {
+                    width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
+                    active: libView.folderFilter.length === 0
+                    label: "全部已扫描目录"
+                    onClicked: {
+                        libView.folderMenuOpen = false
+                        libView.clearFolderFilterRequested()
+                    }
+                }
+
+                Repeater {
+                    model: hub.folderBookmarks
+                    Item {
+                        required property var modelData
+                        width: folderCol.width; height: 28
+                        Row {
+                            anchors.fill: parent; spacing: 4
+                            IconButton {
+                                width: parent.width - 30; fullWidth: true; compact: true; buttonHeight: 28
+                                active: libView.folderFilter === modelData.path
+                                label: modelData.name || modelData.path
+                                onClicked: {
+                                    libView.folderMenuOpen = false
+                                    libView.folderFilterSelected(modelData.path)
+                                }
+                            }
+                            IconButton {
+                                iconName: "trash"; compact: true; buttonHeight: 26
+                                tooltip: "移除目录收藏"
+                                anchors.verticalCenter: parent.verticalCenter
+                                onClicked: {
+                                    libView.folderMenuOpen = false
+                                    libView.removeFolderBookmarkRequested(modelData.path, modelData.name || modelData.path)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Hoisted Sort Popover (z: 38 above posterGrid delegates!)
+    Rectangle {
+        id: sortPopover
+        z: 38
+        readonly property bool isOpen: libView.sortMenuOpen
+        opacity: isOpen ? 1.0 : 0.0
+        visible: opacity > 0.01
+        enabled: isOpen
+        x: libView.sortPopupX
+        y: libView.sortPopupY
+        width: 168
+        height: sortCol.implicitHeight + 12
+        radius: 10
+        color: Theme.bgRaised
+        border.width: 1
+        border.color: Theme.borderStrong
+        transformOrigin: Item.TopRight
+        scale: isOpen ? 1.0 : 0.96
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+
+        Column {
+            id: sortCol
+            anchors.fill: parent; anchors.margins: 6; spacing: 2
+            Repeater {
+                model: libView.sortOptions
+                IconButton {
+                    required property var modelData
+                    width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
+                    active: hub.libraryModel.sortBy === modelData.id
+                    label: modelData.label + (hub.libraryModel.sortBy === modelData.id ? (hub.libraryModel.sortAsc ? "  ↑" : "  ↓") : "")
+                    onClicked: {
+                        if (hub.libraryModel.sortBy === modelData.id) {
+                            hub.libraryModel.sortAsc = !hub.libraryModel.sortAsc
+                        } else {
+                            hub.libraryModel.sortBy = modelData.id
+                            hub.libraryModel.sortAsc = (modelData.id === "title")
+                        }
+                        hub.setSetting("librarySortBy", hub.libraryModel.sortBy)
+                        hub.setSetting("librarySortAsc", hub.libraryModel.sortAsc ? "1" : "0")
+                        libView.sortMenuOpen = false
+                    }
+                }
+            }
+            Rectangle { width: parent.width - 10; height: 1; anchors.horizontalCenter: parent.horizontalCenter; color: Theme.borderSubtle }
+            IconButton {
+                width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
+                active: hub.libraryModel.groupSeries
+                label: hub.libraryModel.groupSeries ? "✓ 剧集自动聚拢" : "   剧集自动聚拢"
+                onClicked: {
+                    hub.libraryModel.groupSeries = !hub.libraryModel.groupSeries
+                    libView.sortMenuOpen = false
                 }
             }
         }

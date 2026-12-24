@@ -43,7 +43,7 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        color: "#aa050608"
+        color: Theme.darkMode ? "#aa050608" : "#66101218"
         MouseArea { anchors.fill: parent; enabled: modal.open; onClicked: if (!hub.generatingTicket) modal.open = false }
     }
 
@@ -76,8 +76,9 @@ Item {
                 width: parent.width; spacing: 4
                 Text { text: "影片标题"; color: Theme.ink2; font.pixelSize: 12 }
                 Rectangle {
-                    width: parent.width; height: 34; radius: 8; color: Theme.fieldBg; border.width: 1; border.color: Theme.borderSubtle
-                    TextInput { id: titleInput; anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 13; clip: true }
+                    width: parent.width; height: 34; radius: 8; color: Theme.fieldBg
+                    border.width: 1; border.color: titleInput.activeFocus ? Theme.accent : Theme.borderSubtle
+                    TextInput { id: titleInput; anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 13; clip: true; activeFocusOnTab: true }
                 }
             }
 
@@ -103,11 +104,28 @@ Item {
                 width: parent.width; spacing: 4
                 Text { text: "观影短评"; color: Theme.ink2; font.pixelSize: 12 }
                 Rectangle {
-                    width: parent.width; height: 68; radius: 8; color: Theme.fieldBg; border.width: 1; border.color: Theme.borderSubtle
-                    TextEdit {
-                        id: noteInput
+                    width: parent.width; height: 76; radius: 8; color: Theme.fieldBg
+                    border.width: 1; border.color: noteInput.activeFocus ? Theme.accent : Theme.borderSubtle
+                    Flickable {
+                        id: noteFlick
                         anchors.fill: parent; anchors.margins: 8
-                        color: Theme.ink1; font.pixelSize: 13; wrapMode: TextEdit.Wrap; clip: true
+                        contentWidth: width
+                        contentHeight: Math.max(height, noteInput.contentHeight)
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        TextEdit {
+                            id: noteInput
+                            width: noteFlick.width
+                            height: Math.max(noteFlick.height, contentHeight)
+                            color: Theme.ink1; font.pixelSize: 13; wrapMode: TextEdit.Wrap
+                            activeFocusOnTab: true
+                            onCursorRectangleChanged: {
+                                if (noteFlick.contentY >= cursorRectangle.y) noteFlick.contentY = cursorRectangle.y
+                                else if (noteFlick.contentY + noteFlick.height <= cursorRectangle.y + cursorRectangle.height) {
+                                    noteFlick.contentY = cursorRectangle.y + cursorRectangle.height - noteFlick.height
+                                }
+                            }
+                        }
                     }
                 }
             }

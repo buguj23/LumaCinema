@@ -13,6 +13,18 @@ Item {
 
     property string selectedProto: "webdav" // webdav | jellyfin | emby | http
 
+    Connections {
+        target: hub
+        function onSourceAdded(ok) {
+            if (ok) {
+                nameInput.text = ""
+                urlInput.text = ""
+                userInput.text = ""
+                secretInput.text = ""
+            }
+        }
+    }
+
     function buildBreadcrumbs(p) {
         var raw = String(p || "/")
         var parts = raw.split("/").filter(function(s) { return s.length > 0 })
@@ -122,11 +134,11 @@ Item {
                         }
                         IconButton {
                             iconName: "plus"; label: "测试并保存"; compact: true; accentFilled: true
+                            enabled: urlInput.text.trim().length > 0
                             anchors.verticalCenter: parent.verticalCenter
                             onClicked: {
                                 if (urlInput.text.trim().length > 0) {
                                     hub.addRemoteSource(nameInput.text, serversView.selectedProto, urlInput.text, userInput.text, secretInput.text)
-                                    nameInput.text = ""; urlInput.text = ""; userInput.text = ""; secretInput.text = ""
                                 }
                             }
                         }
@@ -257,22 +269,42 @@ Item {
                         height: Math.max(44, parent.height - 52)
                         spacing: 4; clip: true
                         boundsBehavior: Flickable.StopAtBounds
+                        interactive: contentHeight > height
                         model: hub.remoteBrowseEntries
                         delegate: Rectangle {
                             required property var modelData
-                            width: ListView.view.width; height: 38; radius: 8
+                            readonly property bool hasPoster: !!(modelData.posterUrl && (String(modelData.posterUrl).indexOf("http://") === 0 || String(modelData.posterUrl).indexOf("https://") === 0))
+                            width: ListView.view.width; height: hasPoster ? 48 : 38; radius: 8
                             color: rMa.containsMouse ? Theme.bgControl : "transparent"
 
                             Row {
                                 anchors.left: parent.left; anchors.leftMargin: 10; anchors.verticalCenter: parent.verticalCenter
-                                width: parent.width - 104; spacing: 10
-                                VectorIcon { name: modelData.isDir ? "folder" : "play"; size: 14; color: modelData.isDir ? Theme.badgeHdr : Theme.accent; anchors.verticalCenter: parent.verticalCenter }
-                                Text { text: modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 26; anchors.verticalCenter: parent.verticalCenter }
+                                width: parent.width - 138; spacing: 10
+                                Item {
+                                    width: parent.parent.hasPoster ? 28 : 18
+                                    height: parent.parent.hasPoster ? 38 : 18
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    RoundedImage {
+                                        id: remThumb
+                                        visible: parent.parent.parent.hasPoster && ready
+                                        anchors.fill: parent; radius: 4
+                                        source: parent.parent.parent.hasPoster ? String(modelData.posterUrl) : ""
+                                        maxDecodeWidth: 96
+                                    }
+                                    VectorIcon { visible: !remThumb.visible; anchors.centerIn: parent; name: modelData.isDir ? "folder" : "play"; size: 14; color: modelData.isDir ? Theme.badgeHdr : Theme.accent }
+                                }
+                                Text { text: modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 38; anchors.verticalCenter: parent.verticalCenter }
                             }
                             Text {
-                                visible: !modelData.isDir && (modelData.sizeBytes || 0) > 0
+                                visible: !modelData.isDir && ((modelData.durationSec || 0) > 1 || (modelData.sizeBytes || 0) > 0)
                                 anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
-                                text: Theme.formatSize(modelData.sizeBytes); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                                text: {
+                                    var p = []
+                                    if ((modelData.durationSec || 0) > 1) p.push(Theme.formatTime(modelData.durationSec))
+                                    if ((modelData.sizeBytes || 0) > 0) p.push(Theme.formatSize(modelData.sizeBytes))
+                                    return p.join(" · ")
+                                }
+                                color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
                             }
                             MouseArea {
                                 id: rMa
@@ -358,11 +390,22 @@ Item {
 
                     Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
 
+                    Text {
+                        visible: hub.browseEntries.length === 0
+                        width: parent.width
+                        topPadding: 16
+                        horizontalAlignment: Text.AlignHCenter
+                        text: "当前目录为空，或包含的媒体格式暂不受支持"
+                        color: Theme.ink3; font.pixelSize: 12
+                    }
+
                     ListView {
+                        visible: hub.browseEntries.length > 0
                         width: parent.width
                         height: parent.height - 54
                         spacing: 4; clip: true
                         boundsBehavior: Flickable.StopAtBounds
+                        interactive: contentHeight > height
                         model: hub.browseEntries
                         delegate: Rectangle {
                             required property var modelData

@@ -74,10 +74,12 @@ Item {
         }
     }
 
-    // Adaptive Header Backdrop: seamless dark scrim over Full-Bleed Hero vs clean frosted-tint canvas bar
+    // Adaptive Header Backdrop: smooth crossfade between Hero scrim and scrolled darkroom/ivory bar
     Rectangle {
         anchors.fill: parent
-        visible: bar.overDarkHero
+        opacity: bar.overDarkHero ? 1.0 : 0.0
+        visible: opacity > 0.01
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
         gradient: Gradient {
             GradientStop { position: 0.0; color: "#c807080a" }
             GradientStop { position: 0.65; color: "#6407080a" }
@@ -87,7 +89,9 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        visible: !bar.overDarkHero
+        opacity: bar.overDarkHero ? 0.0 : 1.0
+        visible: opacity > 0.01
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
         color: Theme.darkMode ? "#eb090a0c" : "#f0f4f2ed"
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
@@ -327,7 +331,7 @@ Item {
                 anchors.topMargin: 8
                 anchors.right: parent.right
                 width: Math.min(bar.width - 32, 420)
-                height: Math.min(410, 380)
+                height: Math.min(410, Math.max(220, (bar.parent ? bar.parent.height : 600) - 88))
                 z: 65
                 onClosed: { bar.searchDropOpen = false; searchInput.focus = false }
                 onPlayMedia: function(item) { bar.recordSearchQuery(bar.searchText); bar.quickPlayMedia(item) }

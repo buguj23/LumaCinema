@@ -7,12 +7,14 @@
 #include <QVariantList>
 #include <memory>
 
+class QTimer;
+
 namespace luma {
 
 // Persistent PipeWire 1.6 audio controller:
 // - Maintains a lightweight background pw_thread_loop with registry global / global_remove
 //   hot-plug listeners so plugging/unplugging headphones or HDMI sinks updates live!
-// - Zero tear-down/re-creation per refresh; clean deterministic shutdown before pw_deinit().
+// - Automatically reconnects if the PipeWire daemon restarts.
 class PipeWireController : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool available READ available NOTIFY stateChanged)
@@ -51,7 +53,12 @@ signals:
 
 private:
     struct HotplugImpl;
+    void startHotplugLoop();
+    void stopHotplugLoop();
+    void scheduleReconnect();
+
     std::unique_ptr<HotplugImpl> m_hotplug;
+    QTimer *m_reconnectTimer = nullptr;
 
     bool m_available = false;
     QString m_runtimeVersion;

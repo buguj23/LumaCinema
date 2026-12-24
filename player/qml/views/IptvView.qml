@@ -8,8 +8,15 @@ Item {
     id: iptvView
     property string selectedGroup: "全部"
     property string searchQuery: ""
-    signal playChannel(string url, string name)
+    signal playChannel(string url, string name, string userAgent, string referrer)
     signal confirmClearIptv()
+
+    Connections {
+        target: hub
+        function onIptvImported(ok) {
+            if (ok) m3uInput.text = ""
+        }
+    }
 
     function applyExternalSearch(q) {
         searchQuery = q
@@ -69,10 +76,10 @@ Item {
                     width: parent.width; spacing: 8
                     IconButton {
                         iconName: "plus"; label: "导入订阅 / 文本"; compact: true; accentFilled: true
+                        enabled: m3uInput.text.trim().length > 0
                         onClicked: {
                             if (m3uInput.text.trim().length > 0) {
                                 hub.importIptv(m3uInput.text)
-                                m3uInput.text = ""
                             }
                         }
                     }
@@ -115,19 +122,23 @@ Item {
             }
         }
 
-        Flow {
+        // Single-row horizontally scrollable group filter bar (30+ groups NEVER crush the channel list!)
+        ListView {
             visible: hub.iptvGroups.length > 1
-            Layout.fillWidth: true; spacing: 6
-            Repeater {
-                model: hub.iptvGroups
-                IconButton {
-                    required property string modelData
-                    label: modelData; compact: true
-                    active: iptvView.selectedGroup === modelData
-                    onClicked: {
-                        iptvView.selectedGroup = modelData
-                        hub.refreshIptv(modelData === "全部" ? "" : modelData, iptvView.searchQuery)
-                    }
+            Layout.fillWidth: true
+            Layout.preferredHeight: 30
+            orientation: ListView.Horizontal
+            spacing: 6
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            model: hub.iptvGroups
+            delegate: IconButton {
+                required property string modelData
+                label: modelData; compact: true; buttonHeight: 28
+                active: iptvView.selectedGroup === modelData
+                onClicked: {
+                    iptvView.selectedGroup = modelData
+                    hub.refreshIptv(modelData === "全部" ? "" : modelData, iptvView.searchQuery)
                 }
             }
         }
@@ -161,18 +172,35 @@ Item {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: iptvView.playChannel(modelData.url, modelData.name)
+                    onClicked: iptvView.playChannel(modelData.url, modelData.name, modelData.userAgent || "", modelData.referrer || "")
                 }
 
                 Row {
                     anchors.left: parent.left; anchors.leftMargin: 14; anchors.verticalCenter: parent.verticalCenter
                     width: parent.width - 132
                     spacing: 10
-                    VectorIcon { name: "tv"; size: 15; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                    Item {
+                        width: 24; height: 24
+                        anchors.verticalCenter: parent.verticalCenter
+                        readonly property string safeLogo: {
+                            var u = String(modelData.logoUrl || "")
+                            return (u.indexOf("http://") === 0 || u.indexOf("https://") === 0) ? u : ""
+                        }
+                        Image {
+                            id: logoImg
+                            visible: parent.safeLogo.length > 0 && status === Image.Ready
+                            anchors.fill: parent
+                            source: parent.safeLogo
+                            fillMode: Image.PreserveAspectFit
+                            sourceSize: Qt.size(48, 48)
+                            asynchronous: true; cache: true; smooth: true
+                        }
+                        VectorIcon { visible: !logoImg.visible; anchors.centerIn: parent; name: "tv"; size: 15; color: Theme.accent }
+                    }
                     Text {
                         text: modelData.name
                         color: Theme.ink1; font.pixelSize: 13; font.weight: Font.Medium
-                        elide: Text.ElideRight; width: Math.max(80, parent.width - grpBadge.width - 40)
+                        elide: Text.ElideRight; width: Math.max(80, parent.width - grpBadge.width - 48)
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Rectangle {
@@ -186,8 +214,8 @@ Item {
                 Row {
                     z: 5
                     anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                    IconButton { iconName: "heart"; active: !!modelData.isFavorite; compact: true; onClicked: hub.toggleIptvFavorite(modelData.id) }
-                    IconButton { iconName: "play"; label: "播放"; compact: true; accentFilled: true; onClicked: iptvView.playChannel(modelData.url, modelData.name) }
+                    IconButton { iconName: "heart"; active: !!modelData.isFavorite; compact: true; tooltip: modelData.isFavorite ? "取消收藏频道" : "收藏频道"; onClicked: hub.toggleIptvFavorite(modelData.id) }
+                    IconButton { iconName: "play"; label: "播放"; compact: true; accentFilled: true; onClicked: iptvView.playChannel(modelData.url, modelData.name, modelData.userAgent || "", modelData.referrer || "") }
                 }
             }
         }

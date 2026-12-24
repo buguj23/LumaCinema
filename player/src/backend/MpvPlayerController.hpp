@@ -110,12 +110,12 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(double abSplitPos READ abSplitPos WRITE setAbSplitPos NOTIFY enhanceChanged)
     Q_PROPERTY(bool enhanceEnabled READ enhanceEnabled WRITE setEnhanceEnabled NOTIFY enhanceChanged)
     Q_PROPERTY(double enhanceStrength READ enhanceStrength WRITE setEnhanceStrength NOTIFY enhanceChanged)
+    Q_PROPERTY(double effectiveEnhanceStrength READ effectiveEnhanceStrength NOTIFY enhanceChanged)
     Q_PROPERTY(bool sdrToHdrEnabled READ sdrToHdrEnabled WRITE setSdrToHdrEnabled NOTIFY enhanceChanged)
     Q_PROPERTY(int sdrToHdrPeak READ sdrToHdrPeak WRITE setSdrToHdrPeak NOTIFY enhanceChanged)
     Q_PROPERTY(int hdrSaturation READ hdrSaturation WRITE setHdrSaturation NOTIFY enhanceChanged)
     Q_PROPERTY(bool hasActiveEnhancement READ hasActiveEnhancement NOTIFY enhanceChanged)
     Q_PROPERTY(bool postShaderNeeded READ postShaderNeeded NOTIFY enhanceChanged)
-    Q_PROPERTY(bool islandGlassEnabled READ islandGlassEnabled WRITE setIslandGlassEnabled NOTIFY enhanceChanged)
     Q_PROPERTY(bool hdrSubtitleDim READ hdrSubtitleDim WRITE setHdrSubtitleDim NOTIFY enhanceChanged)
 
     // Picture geometry, full subtitle style panel, delays & queue
@@ -220,12 +220,12 @@ public:
     double abSplitPos() const { return m_abSplitPos; }
     bool enhanceEnabled() const { return m_enhanceEnabled; }
     double enhanceStrength() const { return m_enhanceStrength; }
+    double effectiveEnhanceStrength() const;
     bool sdrToHdrEnabled() const { return m_sdrToHdrEnabled; }
     int sdrToHdrPeak() const { return m_sdrToHdrPeak; }
     int hdrSaturation() const { return m_hdrSaturation; }
     bool hasActiveEnhancement() const;
     bool postShaderNeeded() const;
-    bool islandGlassEnabled() const { return m_islandGlassEnabled; }
     bool hdrSubtitleDim() const { return m_hdrSubtitleDim; }
 
     QRectF videoRect() const { return m_videoRect; }
@@ -294,7 +294,10 @@ public:
                                         const QStringList &httpHeaders = QStringList(),
                                         int sourceId = 0,
                                         bool liveStream = false);
-    Q_INVOKABLE void loadLiveChannel(const QString &url, const QString &channelName);
+    Q_INVOKABLE void loadLiveChannel(const QString &url,
+                                     const QString &channelName,
+                                     const QString &userAgent = QString(),
+                                     const QString &referrer = QString());
     Q_INVOKABLE void setQueue(const QStringList &paths,
                               const QStringList &titles,
                               int startIndex,
@@ -369,7 +372,6 @@ public:
     Q_INVOKABLE void setSdrToHdrEnabled(bool enabled);
     Q_INVOKABLE void setSdrToHdrPeak(int nits);
     Q_INVOKABLE void setHdrSaturation(int pct);
-    Q_INVOKABLE void setIslandGlassEnabled(bool enabled);
     Q_INVOKABLE void setHdrSubtitleDim(bool enabled);
 
     // Custom GLSL Shader Manager & A-B Loop
@@ -464,6 +466,7 @@ private:
     bool m_embeddedLoadedForCurrent = false;
     double m_pendingDirectReturnPos = -1.0;
     QString m_currentPath;
+    QString m_playbackTarget; // Private unredacted target URL for actual playback (NEVER exposed to UI/Hub/logs!)
     int m_currentSourceId = 0;
     QStringList m_currentHttpHeaders;
     QString m_pendingPath;
@@ -515,8 +518,10 @@ private:
     bool m_sdrToHdrEnabled = false;
     int m_sdrToHdrPeak = 500;
     int m_hdrSaturation = 0;
-    bool m_islandGlassEnabled = true;
     bool m_hdrSubtitleDim = true;
+    QString m_directOutGamma;
+    QString m_directOutPrimaries;
+    double m_directOutMaxLuma = 0.0;
 
     QRectF m_videoRect{0.0, 0.0, 1.0, 1.0};
     QString m_aspectMode = QStringLiteral("auto");
@@ -541,7 +546,7 @@ private:
     double m_audioDelay = 0.0;
     double m_subScale = 1.0;
     int m_subPos = 96;
-    QString m_subFont;
+    QString m_subFont = QStringLiteral("Noto Sans CJK SC");
     QString m_subColor = QStringLiteral("#FFFFFF");
     double m_subBorderSize = 2.2;
     double m_subBgOpacity = 0.0;

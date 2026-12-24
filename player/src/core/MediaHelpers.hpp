@@ -6,6 +6,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QString>
+#include <QStringDecoder>
 #include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
@@ -18,7 +19,8 @@ public:
     static bool isSafeShaderFilename(const QString &name) {
         const QString trimmed = name.trimmed();
         if (trimmed.isEmpty() || trimmed.contains(QLatin1Char('/')) ||
-            trimmed.contains(QLatin1Char('\\')) || trimmed.contains(QStringLiteral(".."))) {
+            trimmed.contains(QLatin1Char('\\')) || trimmed.contains(QLatin1Char(':')) ||
+            trimmed.contains(QStringLiteral(".."))) {
             return false;
         }
         const QString low = trimmed.toLower();
@@ -97,12 +99,13 @@ public:
             const QDir sd(parentDir.filePath(subName));
             if (!sd.exists()) continue;
 
+            // Only auto-load loose files inside Subs/ when they match this video's stem (or when only 1 video lives in parentDir)
             const QFileInfoList direct = sd.entryInfoList(kSubFilters, QDir::Files | QDir::Readable);
             for (const QFileInfo &fi : direct) {
                 const QString bnLow = fi.completeBaseName().toLower();
                 if (bnLow == stemLow || bnLow.startsWith(stemLow + QLatin1Char('.')) ||
                     bnLow.startsWith(stemLow + QLatin1Char('_')) || bnLow.startsWith(stemLow + QLatin1Char(' ')) ||
-                    bnLow.startsWith(stemLow + QLatin1Char('-')) || direct.size() <= 4) {
+                    bnLow.startsWith(stemLow + QLatin1Char('-')) || bnLow.startsWith(stemLow + QLatin1Char('['))) {
                     addIfNew(fi);
                 }
             }
@@ -139,8 +142,37 @@ public:
         return result;
     }
 
+    // Decodes UTF-8 (with BOM), UTF-16 LE/BE (with BOM), or legacy GB18030/GBK Chinese .lrc files cleanly.
+    static QString decodeLrcBytes(const QByteArray &raw) {
+        if (raw.size() >= 2) {
+            const auto b0 = static_cast<unsigned char>(raw[0]);
+            const auto b1 = static_cast<unsigned char>(raw[1]);
+            if (b0 == 0xFF && b1 == 0xFE) {
+                QStringDecoder dec(QStringDecoder::Utf16LE);
+                return dec.decode(raw.mid(2));
+            }
+            if (b0 == 0xFE && b1 == 0xFF) {
+                QStringDecoder dec(QStringDecoder::Utf16BE);
+                return dec.decode(raw.mid(2));
+            }
+        }
+        QStringDecoder utf8Dec(QStringDecoder::Utf8);
+        const QString utf8Text = utf8Dec.decode(raw);
+        if (!utf8Dec.hasError()) {
+            return utf8Text;
+        }
+        QStringDecoder gbDec("GB18030");
+        if (gbDec.isValid()) {
+            const QString gbText = gbDec.decode(raw);
+            if (!gbDec.hasError()) {
+                return gbText;
+            }
+        }
+        return QString::fromLocal8Bit(raw);
+    }
+
     // Parses standard LRC synced lyrics (supports multiple timestamps per line, [mm:ss.xx], [mm:ss.xxx],
-    // [mm:ss:xx], [offset:ms], and UTF-8 BOM). Returns chronologically sorted list of {timeSec, text}.
+    // [mm:ss:xx], global [offset:ms] regardless of position in file, empty interlude breaks, and UTF-8/GBK/UTF-16).
     static QVariantList parseLrcText(const QString &rawText) {
         QString cleaned = rawText;
         if (cleaned.startsWith(QChar(0xFEFF))) {
@@ -151,23 +183,26 @@ public:
                                                   QRegularExpression::CaseInsensitiveOption);
         static const QRegularExpression kTimeRe(QStringLiteral(R"(\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\])"));
 
+        const QStringList lines = cleaned.split(QLatin1Char('\n'));
+
+        // First pass: capture global [offset:ms] even if placed at the bottom of the file
         double offsetSec = 0.0;
+        for (const QString &rawLine : lines) {
+            const auto offMatch = kOffsetRe.match(rawLine.trimmed());
+            if (offMatch.hasMatch()) {
+                offsetSec = offMatch.captured(1).toDouble() / 1000.0;
+            }
+        }
+
         struct LyricLine {
             double timeSec = 0.0;
             QString text;
         };
         QList<LyricLine> entries;
 
-        const QStringList lines = cleaned.split(QLatin1Char('\n'));
         for (const QString &rawLine : lines) {
             const QString line = rawLine.trimmed();
-            if (line.isEmpty()) continue;
-
-            const auto offMatch = kOffsetRe.match(line);
-            if (offMatch.hasMatch()) {
-                offsetSec = offMatch.captured(1).toDouble() / 1000.0;
-                continue;
-            }
+            if (line.isEmpty() || kOffsetRe.match(line).hasMatch()) continue;
 
             QList<double> stamps;
             int lastEnd = 0;
@@ -189,8 +224,6 @@ public:
             if (stamps.isEmpty()) continue;
 
             const QString text = line.mid(lastEnd).trimmed();
-            if (text.isEmpty()) continue;
-
             for (double t : stamps) {
                 entries.append(LyricLine{std::max(0.0, t - offsetSec), text});
             }
@@ -226,8 +259,8 @@ public:
         for (const QString &cand : candidates) {
             QFile f(cand);
             if (!f.exists() || f.size() <= 0 || f.size() > 512 * 1024) continue;
-            if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-                const QString content = QString::fromUtf8(f.readAll());
+            if (f.open(QIODevice::ReadOnly)) {
+                const QString content = decodeLrcBytes(f.readAll());
                 const QVariantList parsed = parseLrcText(content);
                 if (!parsed.isEmpty()) {
                     return parsed;

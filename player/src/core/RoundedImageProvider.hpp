@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QColorSpace>
 #include <QFileInfo>
 #include <QImage>
 #include <QImageReader>
@@ -69,9 +70,13 @@ public:
             }
         }
 
-        const QImage src = reader.read();
+        QImage src = reader.read();
         if (src.isNull() || src.width() <= 0 || src.height() <= 0) {
             return {};
+        }
+        // Normalize Display-P3 / AdobeRGB / ICC-tagged artwork into sRGB so posters render accurately
+        if (src.colorSpace().isValid() && src.colorSpace() != QColorSpace::SRgb) {
+            src.convertToColorSpace(QColorSpace::SRgb);
         }
 
         // Exact PreserveAspectCrop center-crop source rectangle

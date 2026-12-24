@@ -6,6 +6,7 @@ Item {
     id: settingsView
     property string activeSection: "appearance"
     property string filterText: ""
+    signal sectionSelected(string section)
     signal confirmResetSettings()
 
     onActiveSectionChanged: {
@@ -92,7 +93,7 @@ Item {
                             MouseArea {
                                 id: sMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: { setSearch.text = ""; settingsView.activeSection = modelData.id }
+                                onClicked: { setSearch.text = ""; settingsView.activeSection = modelData.id; settingsView.sectionSelected(modelData.id) }
                             }
                         }
                     }
@@ -247,6 +248,12 @@ Item {
                                                 }
                                             }
                                             onAccepted: commitHex()
+                                            Connections {
+                                                target: Theme
+                                                function onActiveAccentHexChanged() {
+                                                    if (!hexIn.activeFocus) hexIn.text = Theme.activeAccentHex
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -307,7 +314,7 @@ Item {
                                 ToggleSwitch {
                                     anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
                                     checked: Theme.blurDisabled
-                                    onToggled: function(v) { Theme.blurDisabled = v; player.setIslandGlassEnabled(!v); hub.setSetting("blurDisabled", v ? "1" : "0") }
+                                    onToggled: function(v) { Theme.blurDisabled = v; hub.setSetting("blurDisabled", v ? "1" : "0") }
                                 }
                             }
                         }
@@ -514,7 +521,11 @@ Item {
 
                         Item {
                             width: parent.width; height: 32
-                            Text { text: "PipeWire 音频输出设备 (v" + pipewire.runtimeVersion + ")"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold; width: parent.width - 104; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
+                            Text {
+                                text: "PipeWire 音频输出设备" + (pipewire.runtimeVersion && pipewire.runtimeVersion.length > 0 ? (" (v" + pipewire.runtimeVersion + ")") : "")
+                                color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold
+                                width: parent.width - 104; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter
+                            }
                             IconButton { anchors.right: parent.right; iconName: "refresh"; label: "刷新设备"; compact: true; onClicked: pipewire.refreshSinks() }
                         }
 
@@ -599,17 +610,18 @@ Item {
                             width: parent.width; height: Math.max(32, hwHeadTxt.implicitHeight)
                             Text {
                                 id: hwHeadTxt
-                                text: vulkan.vulkanApiVersion + " 显卡与显存遥测（按需探测，待机不唤醒独显）"
+                                text: (vulkan.vulkanApiVersion && vulkan.vulkanApiVersion.length > 0 ? (vulkan.vulkanApiVersion + " ") : "")
+                                      + "显卡与显存遥测（按需探测，待机不唤醒独显）"
                                 color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold
                                 width: Math.max(120, parent.width - 104); wrapMode: Text.Wrap
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                             IconButton { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; iconName: "refresh"; label: "探测显存"; compact: true; onClicked: vulkan.refresh() }
                         }
-                        Text { text: "主显卡: " + vulkan.primaryGpuName + (vulkan.driverInfo.length > 0 ? (" (" + vulkan.driverInfo + ")") : ""); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "显存占用: " + Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramBudgetMB) + " MB (总量 " + Math.round(vulkan.vramTotalMB) + " MB · 档位 " + vulkan.budgetTier + ")"; color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "主显卡: " + (vulkan.primaryGpuName || "检测中") + (vulkan.driverInfo.length > 0 ? (" (" + vulkan.driverInfo + ")") : ""); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "显存占用: " + (vulkan.vramTotalMB > 0 ? (Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramBudgetMB) + " MB (总量 " + Math.round(vulkan.vramTotalMB) + " MB · 档位 " + vulkan.budgetTier + ")") : "未检测到独立显存 / 共享内存"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                         Text { text: "硬解分流: " + (vulkan.supportsVulkanVideo ? "Direct HDR 下 HEVC/AV1 走 Vulkan Video，H.264/VP9 走 NVDEC" : "NVDEC / VA-API"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "计算特性: Vulkan DP4a 8-bit 加速 " + (vulkan.dp4aSupported ? "已就绪" : "不可用") + " · Practical-RIFE 4.25 " + (player.rifeAvailable ? "已就绪" : "未安装") + " · 16-bit MVTools " + (player.mvtoolsAvailable ? "已就绪" : "未安装"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "计算特性: Vulkan DP4a 8-bit 加速 " + (vulkan.dp4aSupported ? "已就绪" : "不可用") + " · Practical-RIFE 4.26/4.25 " + (player.rifeAvailable ? "已就绪" : "未安装") + " · 16-bit MVTools " + (player.mvtoolsAvailable ? "已就绪" : "未安装"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                     }
                 }
 
@@ -659,7 +671,7 @@ Item {
                                 iconName: "copy"; label: "复制 Bearer Token"; compact: true
                                 onClicked: {
                                     if (hub.mcpInfo && hub.mcpInfo.token) {
-                                        desktop.copyText(hub.mcpInfo.token)
+                                        desktop.copyText(hub.mcpInfo.token, "MCP Bearer Token 已复制到剪贴板")
                                     }
                                 }
                             }
@@ -668,13 +680,13 @@ Item {
                                 onClicked: {
                                     var ep = (hub.mcpInfo && hub.mcpInfo.endpoint) || "http://127.0.0.1:47800/mcp"
                                     var tok = (hub.mcpInfo && hub.mcpInfo.token) || "<TOKEN>"
-                                    desktop.copyText("curl -s -X POST " + ep + " -H 'Content-Type: application/json' -H 'Authorization: Bearer " + tok + "' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'")
+                                    desktop.copyText("curl -s -X POST " + ep + " -H 'Content-Type: application/json' -H 'Authorization: Bearer " + tok + "' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'", "curl 测试命令已复制到剪贴板")
                                 }
                             }
                             IconButton {
                                 iconName: "copy"; label: "复制 MCP 客户端 JSON"; compact: true; accentFilled: true
                                 onClicked: {
-                                    desktop.copyText("{\"mcpServers\":{\"lumacinema\":{\"command\":\"luma-hub\",\"args\":[\"--mcp-stdio\"]}}}")
+                                    desktop.copyText("{\"mcpServers\":{\"lumacinema\":{\"command\":\"luma-hub\",\"args\":[\"--mcp-stdio\"]}}}", "MCP 客户端配置 JSON 已复制到剪贴板")
                                 }
                             }
                         }
@@ -688,8 +700,8 @@ Item {
                     Column {
                         id: abCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
-                        Text { text: "LumaCinema v0.4.0"; color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
-                        Text { text: "Linux-First 暗房影院播放器与个人电影档案室 · C++23 / Qt 6.12 Quick (分桶零重解码 RoundedImage + 零多 Pass 暗房悬浮岛 + Oklab 感知 RHI 后处理) / libmpv 0.42 (gpu-next + libplacebo spline + 16-bit MVTools / RIFE 4.25) / PipeWire 1.6 热插拔 / Rust Tokio (多路复用 IPC + FTS5 Trigram + Oklch 主色 + MCP 2025-06-18)"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width }
+                        Text { text: "LumaCinema v" + (Qt.application.version || "0.5.0"); color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
+                        Text { text: "Linux-First 暗房影院播放器与个人电影档案室 · C++23 / Qt 6.12 Quick (固定分桶零重解码 RoundedImage + 零多 Pass 暗房悬浮岛 + BT.1886/Oklab 感知 RHI 后处理) / libmpv 0.42 (gpu-next + libplacebo spline + 16-bit MVTools / RIFE 4.26) / PipeWire 1.6 热插拔 / Rust Tokio (多路复用 IPC + FTS5 Trigram + Oklch 主色 + MCP 2025-06-18)"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width }
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
                         Row {
                             spacing: 10

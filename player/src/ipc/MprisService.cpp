@@ -54,16 +54,16 @@ class MprisPlayerAdaptor : public QDBusAbstractAdaptor {
     Q_PROPERTY(QVariantMap Metadata READ metadata)
     Q_PROPERTY(double Volume READ volume WRITE setVolume)
     Q_PROPERTY(qlonglong Position READ position)
-    Q_PROPERTY(bool CanGoNext READ canControl CONSTANT)
-    Q_PROPERTY(bool CanGoPrevious READ canControl CONSTANT)
-    Q_PROPERTY(bool CanPlay READ canControl CONSTANT)
-    Q_PROPERTY(bool CanPause READ canControl CONSTANT)
-    Q_PROPERTY(bool CanSeek READ canControl CONSTANT)
+    Q_PROPERTY(bool CanGoNext READ canGoNext)
+    Q_PROPERTY(bool CanGoPrevious READ canGoPrevious)
+    Q_PROPERTY(bool CanPlay READ canPlay)
+    Q_PROPERTY(bool CanPause READ canPause)
+    Q_PROPERTY(bool CanSeek READ canSeek)
     Q_PROPERTY(bool CanControl READ canControl CONSTANT)
 
 public:
-    explicit MprisPlayerAdaptor(MpvPlayerController *player, QObject *parent)
-        : QDBusAbstractAdaptor(parent), m_player(player) {}
+    explicit MprisPlayerAdaptor(MpvPlayerController *player, MprisService *svc)
+        : QDBusAbstractAdaptor(svc), m_player(player), m_svc(svc) {}
 
     QString playbackStatus() const {
         if (!m_player || !m_player->hasMedia()) return QStringLiteral("Stopped");
@@ -105,6 +105,15 @@ public:
     void setVolume(double v) { if (m_player) m_player->setVolume(v * 100.0); }
 
     qlonglong position() const { return m_player ? static_cast<qlonglong>(m_player->position() * 1e6) : 0; }
+    bool canGoNext() const {
+        return m_player && (m_player->hasNextInQueue() || m_player->chapters().size() > 1);
+    }
+    bool canGoPrevious() const {
+        return m_player && ((m_player->queueCount() > 1 && m_player->queueIndex() > 0) || m_player->chapters().size() > 1);
+    }
+    bool canPlay() const { return m_player && m_player->hasMedia(); }
+    bool canPause() const { return m_player && m_player->hasMedia(); }
+    bool canSeek() const { return m_player && m_player->hasMedia() && !m_player->isLiveStream() && m_player->duration() > 1.0; }
     bool canControl() const { return true; }
 
 public slots:
@@ -126,10 +135,14 @@ public slots:
     void SetPosition(const QDBusObjectPath &, qlonglong posUs) {
         if (m_player) m_player->seekAbsolute(static_cast<double>(posUs) / 1e6);
     }
-    void OpenUri(const QString &uri) { if (m_player) m_player->loadMedia(uri); }
+    void OpenUri(const QString &uri) {
+        if (!m_player || uri.trimmed().isEmpty()) return;
+        if (m_svc) m_svc->openUriInPlayer(uri);
+    }
 
 private:
     MpvPlayerController *m_player = nullptr;
+    MprisService *m_svc = nullptr;
 };
 
 MprisService::MprisService(MpvPlayerController *player, QObject *parent)
@@ -148,6 +161,8 @@ MprisService::MprisService(MpvPlayerController *player, QObject *parent)
         connect(m_player, &MpvPlayerController::playbackStateChanged, this, &MprisService::onPlaybackChanged);
         connect(m_player, &MpvPlayerController::mediaStateChanged, this, &MprisService::onMediaChanged);
         connect(m_player, &MpvPlayerController::mediaInfoChanged, this, &MprisService::onMediaChanged);
+        connect(m_player, &MpvPlayerController::queueChanged, this, &MprisService::onPlaybackChanged);
+        connect(m_player, &MpvPlayerController::tracksChanged, this, &MprisService::onPlaybackChanged);
         connect(m_player, &MpvPlayerController::audioStateChanged, this, &MprisService::onAudioChanged);
     }
 }
@@ -177,13 +192,24 @@ void MprisService::raiseWindow() {
     }
 }
 
+void MprisService::openUriInPlayer(const QString &uri) {
+    if (m_window) {
+        m_window->setProperty("currentRoute", QStringLiteral("player"));
+        raiseWindow();
+    }
+    if (m_player) {
+        m_player->loadMedia(uri);
+    }
+}
+
 void MprisService::quitApplication() {
     QCoreApplication::quit();
 }
 
 void MprisService::onPlaybackChanged() {
-    const bool playing = m_player && m_player->hasMedia() && !m_player->paused();
-    updateScreenSaverInhibit(playing);
+    // Only inhibit screen saver during VIDEO playback (let the display sleep when listening to pure audio!)
+    const bool playingVideo = m_player && m_player->hasMedia() && !m_player->paused() && !m_player->isAudioOnly();
+    updateScreenSaverInhibit(playingVideo);
 
     QVariantMap changed;
     changed[QStringLiteral("PlaybackStatus")] =
@@ -191,6 +217,11 @@ void MprisService::onPlaybackChanged() {
                                              : (m_player->paused() ? QStringLiteral("Paused") : QStringLiteral("Playing"));
     if (m_player) {
         changed[QStringLiteral("Rate")] = m_player->speed();
+        changed[QStringLiteral("CanGoNext")] = m_player->hasNextInQueue() || m_player->chapters().size() > 1;
+        changed[QStringLiteral("CanGoPrevious")] = (m_player->queueCount() > 1 && m_player->queueIndex() > 0) || m_player->chapters().size() > 1;
+        changed[QStringLiteral("CanPlay")] = m_player->hasMedia();
+        changed[QStringLiteral("CanPause")] = m_player->hasMedia();
+        changed[QStringLiteral("CanSeek")] = m_player->hasMedia() && !m_player->isLiveStream() && m_player->duration() > 1.0;
     }
     emitPropertiesChanged(QStringLiteral("org.mpris.MediaPlayer2.Player"), changed);
 }

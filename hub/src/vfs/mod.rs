@@ -26,23 +26,92 @@ pub struct RemoteEntry {
     pub poster_url: String,
 }
 
+fn is_restricted_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64; // 100.64.0.0/10
+            let is_zero_net = oct[0] == 0; // 0.0.0.0/8
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_zero_net
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_restricted_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+        }
+    }
+}
+
+fn is_private_or_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let low = d.to_ascii_lowercase();
+            low == "localhost"
+                || low.ends_with(".localhost")
+                || low.ends_with(".local")
+                || low.ends_with(".internal")
+        }
+        Some(url::Host::Ipv4(ip)) => is_restricted_ip(std::net::IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => is_restricted_ip(std::net::IpAddr::V6(ip)),
+        None => false,
+    }
+}
+
+fn ssrf_safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many HTTP redirects");
+        }
+        let dest = attempt.url();
+        if !matches!(dest.scheme(), "http" | "https") {
+            return attempt.error("Blocked redirect to unsupported URI scheme");
+        }
+        let origin_was_private = attempt
+            .previous()
+            .first()
+            .is_some_and(is_private_or_loopback_host);
+        // Block SSRF redirects from public URLs into loopback / RFC1918 / CGNAT / link-local / ULA
+        if !origin_was_private && is_private_or_loopback_host(dest) {
+            return attempt.error("Blocked SSRF redirect to private or loopback address");
+        }
+        attempt.follow()
+    })
+}
+
 fn shared_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
             .pool_max_idle_per_host(4)
+            .redirect(ssrf_safe_redirect_policy())
             .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
 }
 
-async fn read_body_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+async fn read_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     if let Some(cl) = resp.content_length()
-        && cl as usize > max_bytes
+        && cl > max_bytes as u64
     {
-        return Err(format!("远程响应体过大 ({cl} bytes > {max_bytes} bytes 限制)"));
+        return Err(format!(
+            "远程响应体过大 ({cl} bytes > {max_bytes} bytes 限制)"
+        ));
     }
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
@@ -54,9 +123,22 @@ async fn read_body_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Res
     Ok(buf)
 }
 
+fn normalize_url_path(decoded: &str) -> String {
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    segs.join("/")
+}
+
 fn encode_subpath_segments(subpath: &str) -> String {
-    subpath
-        .trim_matches('/')
+    normalize_url_path(subpath)
         .split('/')
         .filter(|s| !s.is_empty())
         .map(|seg| urlencoding::encode(seg).into_owned())
@@ -68,13 +150,23 @@ fn webdav_auth_headers(user: &str, pass: &str) -> Vec<String> {
     if user.is_empty() && pass.is_empty() {
         return Vec::new();
     }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    let clean_user = user.replace(['\r', '\n'], "");
+    let clean_pass = pass.replace(['\r', '\n'], "");
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("{clean_user}:{clean_pass}"));
     vec![format!("Authorization: Basic {encoded}")]
 }
 
+fn sanitize_header_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '"' | '\0'))
+        .collect()
+}
+
 fn jellyfin_auth_header_value(secret: &str) -> String {
+    let clean_secret = sanitize_header_token(secret);
     format!(
-        "MediaBrowser Client=\"LumaCinema\", Device=\"Linux\", DeviceId=\"lumacinema-desktop\", Version=\"{}\", Token=\"{secret}\"",
+        "MediaBrowser Client=\"LumaCinema\", Device=\"Linux\", DeviceId=\"lumacinema-desktop\", Version=\"{}\", Token=\"{clean_secret}\"",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -83,11 +175,15 @@ fn jellyfin_auth_headers(secret: &str) -> Vec<String> {
     if secret.is_empty() {
         return Vec::new();
     }
-    vec![format!("Authorization: {}", jellyfin_auth_header_value(secret))]
+    vec![format!(
+        "Authorization: {}",
+        jellyfin_auth_header_value(secret)
+    )]
 }
 
 /// Strictly returns ephemeral auth headers ONLY when `target_url` shares the exact same origin
-/// (scheme + host + port) as the registered `RemoteSource`. Prevents any cross-origin credential leak.
+/// (scheme + host + port) AND stays within the registered source base path prefix.
+/// Prevents both cross-origin and same-host sibling-path credential leaks.
 pub fn auth_headers_for_source(src: &RemoteSource, target_url: &str) -> Vec<String> {
     let Ok(base_parsed) = Url::parse(&src.url) else {
         return Vec::new();
@@ -96,6 +192,17 @@ pub fn auth_headers_for_source(src: &RemoteSource, target_url: &str) -> Vec<Stri
         return Vec::new();
     };
     if base_parsed.origin() != target_parsed.origin() {
+        return Vec::new();
+    }
+    let base_dec = urlencoding::decode(base_parsed.path())
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|_| base_parsed.path().to_string());
+    let target_dec = urlencoding::decode(target_parsed.path())
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|_| target_parsed.path().to_string());
+    let base_norm = normalize_url_path(&base_dec);
+    let target_norm = normalize_url_path(&target_dec);
+    if !base_norm.is_empty() && !is_path_under_base(&target_norm, &base_norm) {
         return Vec::new();
     }
     match src.protocol.as_str() {
@@ -112,7 +219,9 @@ pub async fn test_source(src: &RemoteSource) -> Result<String, String> {
     match src.protocol.as_str() {
         "webdav" => {
             let propfind = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
-            let mut req = client.request(propfind, format!("{base}/")).header("Depth", "0");
+            let mut req = client
+                .request(propfind, format!("{base}/"))
+                .header("Depth", "0");
             if !src.username.is_empty() || !src.secret.is_empty() {
                 req = req.basic_auth(&src.username, Some(&src.secret));
             }
@@ -124,15 +233,48 @@ pub async fn test_source(src: &RemoteSource) -> Result<String, String> {
             }
         }
         "jellyfin" | "emby" => {
-            let mut req = client.get(format!("{base}/System/Info/Public"));
-            if !src.secret.is_empty() {
-                req = req.header("Authorization", jellyfin_auth_header_value(&src.secret));
+            if src.secret.is_empty() {
+                return Err("请填写 Jellyfin / Emby API Key 或 Access Token".into());
             }
-            let resp = req.send().await.map_err(|e| e.to_string())?;
-            if resp.status().is_success() {
-                Ok(format!("{} 服务器在线", src.protocol.to_uppercase()))
+            // Validate credentials against authenticated endpoint (NEVER /System/Info/Public which ignores invalid tokens!)
+            let auth = jellyfin_auth_header_value(&src.secret);
+            let me_resp = client
+                .get(format!("{base}/Users/Me"))
+                .header("Authorization", &auth)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if me_resp.status().is_success() {
+                return Ok(format!(
+                    "{} 鉴权通过，服务器在线",
+                    src.protocol.to_uppercase()
+                ));
+            }
+            if me_resp.status().as_u16() == 401 || me_resp.status().as_u16() == 403 {
+                return Err(format!(
+                    "{} 鉴权失败 (HTTP {})：请检查 Token / API Key",
+                    src.protocol.to_uppercase(),
+                    me_resp.status()
+                ));
+            }
+            // Server-level API Keys (non-user-bound) may return 400/404 on /Users/Me -> verify /System/Info with auth
+            let info_resp = client
+                .get(format!("{base}/System/Info"))
+                .header("Authorization", &auth)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if info_resp.status().is_success() {
+                Ok(format!(
+                    "{} 鉴权通过，服务器在线",
+                    src.protocol.to_uppercase()
+                ))
             } else {
-                Err(format!("HTTP {}", resp.status()))
+                Err(format!(
+                    "{} HTTP {}",
+                    src.protocol.to_uppercase(),
+                    info_resp.status()
+                ))
             }
         }
         "http" => {
@@ -156,16 +298,36 @@ async fn discover_jellyfin_user_id(
     token: &str,
     preferred_user: &str,
 ) -> Option<String> {
+    let auth = jellyfin_auth_header_value(token);
+    // Prefer /Users/Me first so non-admin user tokens work cleanly without requiring /Users admin listing
+    if let Ok(me_resp) = client
+        .get(format!("{base}/Users/Me"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        && me_resp.status().is_success()
+        && let Ok(bytes) = read_body_bounded(me_resp, MAX_HTTP_RESPONSE_BYTES).await
+        && let Ok(me) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(id) = me
+            .get("Id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_string());
+    }
+
     let resp = client
         .get(format!("{base}/Users"))
-        .header("Authorization", jellyfin_auth_header_value(token))
+        .header("Authorization", &auth)
         .send()
         .await
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await.ok()?;
+    let bytes = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES)
+        .await
+        .ok()?;
     let users: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let arr = users.as_array()?;
     if !preferred_user.is_empty() {
@@ -207,7 +369,8 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
                 return Err(format!("WebDAV PROPFIND failed: HTTP {}", resp.status()));
             }
             let bytes = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await?;
-            let xml = String::from_utf8(bytes).map_err(|e| format!("WebDAV UTF-8 解码失败: {e}"))?;
+            let xml =
+                String::from_utf8(bytes).map_err(|e| format!("WebDAV UTF-8 解码失败: {e}"))?;
             parse_webdav_multistatus(&xml, base, clean_sub, &src.username, &src.secret, src.id)
         }
         "jellyfin" | "emby" => {
@@ -246,7 +409,8 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
                     return Err(format!("Jellyfin/Emby HTTP {}", resp.status()));
                 }
                 let bytes = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await?;
-                let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                let json: serde_json::Value =
+                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
                 let total_records = json
                     .get("TotalRecordCount")
                     .and_then(|v| v.as_u64())
@@ -257,16 +421,31 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
                 };
                 for item in arr {
                     let id = item.get("Id").and_then(|v| v.as_str()).unwrap_or("");
-                    let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("Untitled");
+                    let name = item
+                        .get("Name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Untitled");
                     let item_type = item.get("Type").and_then(|v| v.as_str()).unwrap_or("");
-                    let is_folder = item.get("IsFolder").and_then(|v| v.as_bool()).unwrap_or(false)
-                        || matches!(item_type, "BoxSet" | "MusicAlbum" | "Folder" | "CollectionFolder" | "Series" | "Season");
-                    let play_url = if is_folder {
+                    let is_folder = item
+                        .get("IsFolder")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        || matches!(
+                            item_type,
+                            "BoxSet"
+                                | "MusicAlbum"
+                                | "Folder"
+                                | "CollectionFolder"
+                                | "Series"
+                                | "Season"
+                        );
+                    let enc_id = urlencoding::encode(id);
+                    let play_url = if is_folder || id.is_empty() {
                         String::new()
                     } else if item_type == "Audio" {
-                        format!("{base}/Audio/{id}/stream?static=true")
+                        format!("{base}/Audio/{enc_id}/stream?static=true")
                     } else {
-                        format!("{base}/Videos/{id}/stream?static=true")
+                        format!("{base}/Videos/{enc_id}/stream?static=true")
                     };
                     let size_bytes = item
                         .get("MediaSources")
@@ -280,13 +459,16 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
                         .and_then(|v| v.as_u64())
                         .map(|t| (t as f64) / 10_000_000.0)
                         .unwrap_or(0.0);
-                    let has_primary = item
+                    let primary_tag = item
                         .get("ImageTags")
                         .and_then(|t| t.get("Primary"))
                         .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.is_empty());
-                    let poster_url = if has_primary && !id.is_empty() {
-                        format!("{base}/Items/{id}/Images/Primary?fillWidth=320&quality=88")
+                        .unwrap_or("");
+                    let poster_url = if !primary_tag.is_empty() && !id.is_empty() {
+                        format!(
+                            "{base}/Items/{enc_id}/Images/Primary?fillWidth=320&quality=88&tag={}",
+                            urlencoding::encode(primary_tag)
+                        )
                     } else {
                         String::new()
                     };
@@ -294,7 +476,11 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
                         name: name.to_string(),
                         path: id.to_string(),
                         play_url,
-                        http_headers: if is_folder { Vec::new() } else { headers.clone() },
+                        http_headers: if is_folder {
+                            Vec::new()
+                        } else {
+                            headers.clone()
+                        },
                         source_id: src.id,
                         is_dir: is_folder,
                         size_bytes,
@@ -354,19 +540,11 @@ fn is_path_under_base(decoded_norm: &str, base_norm: &str) -> bool {
             .is_some_and(|r| r.starts_with('/'))
 }
 
-fn is_private_or_loopback_host(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost") || d.ends_with(".local"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    }
-}
-
 /// Namespace-agnostic, UTF-8-safe WebDAV PROPFIND multistatus parser built on `roxmltree`.
 /// Security & correctness invariants:
 /// - Handles any XML namespace prefix (`D:`, `d:`, `lp1:`, `ns0:`, default `DAV:`)
-/// - Decodes XML entities (`&amp;`, `&lt;`, etc.) cleanly
+/// - Decodes XML entities (`&amp;`, `&lt;`, etc.) cleanly and normalizes `..` path traversal segments
+/// - Rejects non-`http`/`https` absolute `<href>` schemes and honors `<propstat><status>` 200 OK filtering
 /// - Strict `/` segment boundary in `strip_base_prefix` (`/dav` never truncates `/dav2/...`)
 /// - NEVER attaches `Authorization: Basic` to any origin different from `base_url`'s origin (blocks SSRF/credential theft!)
 /// - Rewrites reverse-proxy internal loopback/RFC1918 backend hrefs back to `base_url`'s origin cleanly
@@ -384,8 +562,10 @@ pub fn parse_webdav_multistatus(
     let base_path_decoded = urlencoding::decode(base_parsed.path())
         .map(|c| c.into_owned())
         .unwrap_or_else(|_| base_parsed.path().to_string());
-    let base_norm = base_path_decoded.trim_matches('/');
-    let sub_norm = current_sub.trim_matches('/');
+    let base_norm_owned = normalize_url_path(&base_path_decoded);
+    let base_norm = base_norm_owned.as_str();
+    let sub_norm_owned = normalize_url_path(current_sub);
+    let sub_norm = sub_norm_owned.as_str();
     let self_norm = match (base_norm.is_empty(), sub_norm.is_empty()) {
         (true, true) => String::new(),
         (false, true) => base_norm.to_string(),
@@ -412,8 +592,45 @@ pub fn parse_webdav_multistatus(
             continue;
         }
 
-        // Inspect absolute vs relative <href> with strict origin boundary enforcement
+        // Inspect <propstat><status> if present: collect only 2xx propstats (or all if server omitted <status>)
+        let propstats: Vec<_> = resp_node
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("propstat"))
+            .collect();
+        let ok_propstats: Vec<_> = if propstats.is_empty() {
+            vec![resp_node]
+        } else {
+            let mut ok_list = Vec::new();
+            let mut saw_any_status = false;
+            for ps in &propstats {
+                let status_txt = ps
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("status"))
+                    .and_then(|n| n.text())
+                    .map(str::trim);
+                match status_txt {
+                    Some(st) => {
+                        saw_any_status = true;
+                        if st.contains(" 200 ") || st.contains(" 207 ") || st.ends_with(" 200") {
+                            ok_list.push(*ps);
+                        }
+                    }
+                    None => ok_list.push(*ps),
+                }
+            }
+            if saw_any_status && ok_list.is_empty() {
+                continue;
+            }
+            ok_list
+        };
+
+        // Inspect absolute vs relative <href> with strict scheme & origin boundary enforcement
         let parsed_abs = Url::parse(href_raw).ok();
+        if let Some(ref abs) = parsed_abs
+            && !matches!(abs.scheme(), "http" | "https")
+        {
+            continue;
+        }
         let href_path_raw = match &parsed_abs {
             Some(abs) => abs.path().to_string(),
             None => href_raw.to_string(),
@@ -422,27 +639,35 @@ pub fn parse_webdav_multistatus(
         let decoded_path = urlencoding::decode(&href_path_raw)
             .map(|c| c.into_owned())
             .unwrap_or_else(|_| href_path_raw.clone());
-        let decoded_norm = decoded_path.trim_matches('/');
+        let decoded_norm_owned = normalize_url_path(&decoded_path);
+        let decoded_norm = decoded_norm_owned.as_str();
 
         // Skip the directory itself (prevents infinite self-nesting even with absolute href!)
         if decoded_norm == self_norm || decoded_norm.is_empty() {
             continue;
         }
 
-        let has_collection = resp_node.descendants().any(|n| {
-            n.is_element() && n.tag_name().name().eq_ignore_ascii_case("collection")
+        let has_collection = ok_propstats.iter().any(|ps| {
+            ps.descendants()
+                .any(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("collection"))
         });
         let is_dir = has_collection || href_path_raw.ends_with('/');
 
-        let display_name = resp_node
-            .descendants()
-            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("displayname"))
-            .and_then(|n| n.text())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let display_name = ok_propstats.iter().find_map(|ps| {
+            ps.descendants()
+                .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("displayname"))
+                .and_then(|n| n.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
 
-        let fallback_name = decoded_norm.rsplit('/').next().unwrap_or("").trim().to_string();
+        let fallback_name = decoded_norm
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let name = display_name.unwrap_or(fallback_name);
         if name.is_empty() {
             continue;
@@ -458,26 +683,26 @@ pub fn parse_webdav_multistatus(
             .join("/");
 
         // Cross-origin & reverse-proxy origin decision:
-        // 1. Relative href or same origin -> use `origin`, allow auth headers
+        // 1. Relative href or same origin (within base_norm) -> use `origin`, allow auth headers
         // 2. Different origin that looks like a reverse-proxy backend (private/loopback backend
         //    under same `base_norm` or same hostname with http<->https) -> rewrite to `origin`, allow auth headers
         // 3. Untrusted third-party origin (e.g. `http://attacker.evil:9999/steal.mkv`) -> NEVER attach auth headers!
+        let under_base = base_norm.is_empty() || is_path_under_base(decoded_norm, base_norm);
         let (effective_origin, allow_auth_headers) = match &parsed_abs {
-            None => (origin.clone(), true),
+            None => (origin.clone(), under_base),
             Some(abs) => {
                 let mut clean_abs = abs.clone();
                 let _ = clean_abs.set_username("");
                 let _ = clean_abs.set_password(None);
                 let abs_origin = clean_abs.origin().ascii_serialization();
                 if abs_origin == origin {
-                    (origin.clone(), true)
+                    (origin.clone(), under_base)
                 } else {
-                    let same_host = abs.host_str().is_some()
-                        && abs.host_str() == base_parsed.host_str();
-                    // Allow rewriting internal loopback/private reverse-proxy backends (both WAN->LAN and LAN/Docker/localhost->127.0.0.1:port!)
-                    // strictly when the path stays under `base_norm`. Rewriting to `origin` ensures credentials NEVER leave `base_url`'s origin.
-                    let reverse_proxy_backend = (same_host && (base_norm.is_empty() || is_path_under_base(decoded_norm, base_norm)))
-                        || (is_private_or_loopback_host(abs) && is_path_under_base(decoded_norm, base_norm));
+                    let same_host =
+                        abs.host_str().is_some() && abs.host_str() == base_parsed.host_str();
+                    let reverse_proxy_backend = (same_host && under_base)
+                        || (is_private_or_loopback_host(abs)
+                            && is_path_under_base(decoded_norm, base_norm));
                     if reverse_proxy_backend {
                         (origin.clone(), true)
                     } else {
@@ -499,11 +724,17 @@ pub fn parse_webdav_multistatus(
             headers.clone()
         };
 
-        let size_bytes = resp_node
-            .descendants()
-            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("getcontentlength"))
-            .and_then(|n| n.text())
-            .and_then(|s| s.trim().parse::<u64>().ok())
+        let size_bytes = ok_propstats
+            .iter()
+            .find_map(|ps| {
+                ps.descendants()
+                    .find(|n| {
+                        n.is_element()
+                            && n.tag_name().name().eq_ignore_ascii_case("getcontentlength")
+                    })
+                    .and_then(|n| n.text())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            })
             .unwrap_or(0);
 
         entries.push(RemoteEntry {
@@ -535,13 +766,21 @@ mod tests {
     fn webdav_utf8_no_panic_after_short_response_tag() {
         let xml = r#"<?xml version="1.0" encoding="utf-8"?>
 <multistatus xmlns="DAV:"><response><href>/dav/</href><propstat><prop><resourcetype><collection/></resourcetype></prop></propstat></response><!--中文注释--><response><href>/dav/%E4%B8%AD%E6%96%87%E7%94%B5%E5%BD%B1.mkv</href><propstat><prop><getcontentlength>12345</getcontentlength></prop></propstat></response></multistatus>"#;
-        let res = parse_webdav_multistatus(xml, "http://127.0.0.1:5244/dav", "", "alice", "s3cr3t", 42).unwrap();
+        let res =
+            parse_webdav_multistatus(xml, "http://127.0.0.1:5244/dav", "", "alice", "s3cr3t", 42)
+                .unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].name, "中文电影.mkv");
         assert_eq!(res[0].size_bytes, 12345);
         assert_eq!(res[0].source_id, 42);
-        assert!(!res[0].play_url.contains("s3cr3t"), "Credentials leaked into play_url!");
-        assert!(!res[0].play_url.contains("alice"), "Username leaked into play_url!");
+        assert!(
+            !res[0].play_url.contains("s3cr3t"),
+            "Credentials leaked into play_url!"
+        );
+        assert!(
+            !res[0].play_url.contains("alice"),
+            "Username leaked into play_url!"
+        );
         assert_eq!(res[0].http_headers.len(), 1);
         assert!(res[0].http_headers[0].starts_with("Authorization: Basic "));
     }
@@ -559,11 +798,15 @@ mod tests {
     <D:propstat><D:prop><lp1:getcontentlength>999999</lp1:getcontentlength><lp1:resourcetype/></D:prop></D:propstat>
   </D:response>
 </D:multistatus>"#;
-        let res = parse_webdav_multistatus(xml, "http://127.0.0.1:8080/abs", "", "u", "p", 7).unwrap();
+        let res =
+            parse_webdav_multistatus(xml, "http://127.0.0.1:8080/abs", "", "u", "p", 7).unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].name, "Movie & 2.mkv");
         assert_eq!(res[0].size_bytes, 999999);
-        assert_eq!(res[0].play_url, "http://127.0.0.1:8080/abs/Movie%20%26%202.mkv");
+        assert_eq!(
+            res[0].play_url,
+            "http://127.0.0.1:8080/abs/Movie%20%26%202.mkv"
+        );
         assert_eq!(res[0].http_headers.len(), 1);
     }
 
@@ -580,8 +823,19 @@ mod tests {
     <D:propstat><D:prop><D:getcontentlength>200</D:getcontentlength></D:prop></D:propstat>
   </D:response>
 </D:multistatus>"#;
-        let res = parse_webdav_multistatus(xml, "http://127.0.0.1:5244/dav", "", "alice", "SuperSecret123", 9).unwrap();
-        let evil = res.iter().find(|e| e.name == "steal.mkv").expect("steal.mkv present");
+        let res = parse_webdav_multistatus(
+            xml,
+            "http://127.0.0.1:5244/dav",
+            "",
+            "alice",
+            "SuperSecret123",
+            9,
+        )
+        .unwrap();
+        let evil = res
+            .iter()
+            .find(|e| e.name == "steal.mkv")
+            .expect("steal.mkv present");
         assert!(
             evil.http_headers.is_empty(),
             "Cross-origin href MUST NOT receive Authorization headers! Got {:?}",
@@ -589,7 +843,10 @@ mod tests {
         );
         assert_eq!(evil.source_id, 0);
 
-        let dav2 = res.iter().find(|e| e.name == "film.mkv").expect("film.mkv present");
+        let dav2 = res
+            .iter()
+            .find(|e| e.name == "film.mkv")
+            .expect("film.mkv present");
         assert_eq!(
             dav2.path, "dav2/sub/film.mkv",
             "Prefix /dav must NOT strip /dav2 into 2/sub/film.mkv!"
@@ -605,17 +862,96 @@ mod tests {
     <D:propstat><D:prop><D:getcontentlength>500</D:getcontentlength></D:prop></D:propstat>
   </D:response>
 </D:multistatus>"#;
-        let res = parse_webdav_multistatus(xml, "https://nas.example.com/dav", "", "alice", "pw", 3).unwrap();
+        let res =
+            parse_webdav_multistatus(xml, "https://nas.example.com/dav", "", "alice", "pw", 3)
+                .unwrap();
         assert_eq!(res.len(), 1);
-        assert_eq!(res[0].play_url, "https://nas.example.com/dav/Movies/Dune.mkv");
+        assert_eq!(
+            res[0].play_url,
+            "https://nas.example.com/dav/Movies/Dune.mkv"
+        );
         assert_eq!(res[0].http_headers.len(), 1);
         assert_eq!(res[0].source_id, 3);
 
         // LAN / localhost reverse proxy (e.g. 192.168.1.10/dav or localhost:8081/dav proxying 127.0.0.1:8080/dav)
-        let lan_res = parse_webdav_multistatus(xml, "http://192.168.1.10:8081/dav", "", "alice", "pw", 4).unwrap();
+        let lan_res =
+            parse_webdav_multistatus(xml, "http://192.168.1.10:8081/dav", "", "alice", "pw", 4)
+                .unwrap();
         assert_eq!(lan_res.len(), 1);
-        assert_eq!(lan_res[0].play_url, "http://192.168.1.10:8081/dav/Movies/Dune.mkv");
+        assert_eq!(
+            lan_res[0].play_url,
+            "http://192.168.1.10:8081/dav/Movies/Dune.mkv"
+        );
         assert_eq!(lan_res[0].http_headers.len(), 1);
         assert_eq!(lan_res[0].source_id, 4);
+    }
+
+    #[test]
+    fn vfs_security_hardening_headers_ssrf_and_propstat() {
+        // 1. Header injection stripped in Jellyfin token
+        let hdr = jellyfin_auth_header_value("tok\"\r\nX-Injected: 1");
+        assert!(!hdr.contains('\r') && !hdr.contains('\n'));
+        assert!(hdr.contains("Token=\"tokX-Injected: 1\""));
+
+        // 2. Path-prefix auth scoping prevents sibling path credential leak
+        let src = RemoteSource {
+            id: 1,
+            name: "NAS".into(),
+            protocol: "webdav".into(),
+            url: "https://nas.example.com/dav".into(),
+            username: "u".into(),
+            secret: "p".into(),
+            has_secret: true,
+            online: true,
+            last_error: String::new(),
+        };
+        assert_eq!(
+            auth_headers_for_source(&src, "https://nas.example.com/dav/Movie.mkv").len(),
+            1
+        );
+        assert!(auth_headers_for_source(&src, "https://nas.example.com/dav2/Other.mkv").is_empty());
+        assert!(
+            auth_headers_for_source(&src, "https://nas.example.com/dav/../admin/secret.mkv")
+                .is_empty()
+        );
+
+        // 3. Restricted IP detection covers CGNAT, zero-net, ULA, link-local, IPv4-mapped IPv6
+        for addr in [
+            "http://100.64.0.1/x",
+            "http://0.0.0.0/x",
+            "http://[fd12::1]/x",
+            "http://[fe80::1]/x",
+            "http://[::ffff:127.0.0.1]/x",
+        ] {
+            assert!(
+                is_private_or_loopback_host(&Url::parse(addr).unwrap()),
+                "Expected restricted host for {addr}"
+            );
+        }
+        assert!(!is_private_or_loopback_host(
+            &Url::parse("https://8.8.8.8/x").unwrap()
+        ));
+
+        // 4. WebDAV skips non-http schemes and 404-only propstats
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>file:///etc/passwd</D:href>
+    <D:propstat><D:prop><D:getcontentlength>10</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/missing.mkv</D:href>
+    <D:propstat><D:prop><D:getcontentlength>10</D:getcontentlength></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/good.mkv</D:href>
+    <D:propstat><D:prop><D:getcontentlength>777</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>"#;
+        let res =
+            parse_webdav_multistatus(xml, "https://nas.example.com/dav", "", "u", "p", 1).unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].name, "good.mkv");
+        assert_eq!(res[0].size_bytes, 777);
     }
 }

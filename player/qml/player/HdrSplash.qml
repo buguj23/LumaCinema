@@ -21,8 +21,8 @@ Item {
     scale: (showing && allowed) ? 1.0 : 0.94
     visible: opacity > 0.01
 
-    Behavior on opacity { NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutCubic } }
-    Behavior on scale { NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutCubic } }
 
     Timer {
         id: hideTimer

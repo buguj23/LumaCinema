@@ -7,7 +7,7 @@ PLAYER_BIN="$ROOT/build/player/luma-cinema"
 
 if [[ ! -x "$HUB_BIN" ]] || [[ ! -x "$PLAYER_BIN" ]]; then
     echo "Binaries not built yet. Run:"
-    echo "  cmake -S $ROOT -B $ROOT/build -G Ninja && cmake --build $ROOT/build -j"
+    echo "  cmake -S $ROOT -B $ROOT/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build $ROOT/build -j"
     echo "  cargo build --manifest-path $ROOT/hub/Cargo.toml --release"
     exit 1
 fi
@@ -21,12 +21,24 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-SOCK_PATH="${XDG_RUNTIME_DIR:-/tmp}/lumacinema-hub.sock"
-if ! [[ -S "$SOCK_PATH" ]] || ! pgrep -x luma-hub >/dev/null 2>&1; then
-    "$HUB_BIN" >"${XDG_RUNTIME_DIR:-/tmp}/luma-hub.log" 2>&1 &
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" ]]; then
+    RUN_DIR="${XDG_RUNTIME_DIR}"
+else
+    RUN_DIR="/tmp/lumacinema-$(id -u)"
+    mkdir -p -m 0700 "$RUN_DIR"
+    chmod 0700 "$RUN_DIR"
+fi
+
+SOCK_PATH="${RUN_DIR}/lumacinema-hub.sock"
+if ! [[ -S "$SOCK_PATH" ]] || ! pgrep -u "$(id -u)" -x luma-hub >/dev/null 2>&1; then
+    LUMA_HUB_SOCKET="$SOCK_PATH" "$HUB_BIN" >"${RUN_DIR}/luma-hub.log" 2>&1 &
     HUB_PID=$!
-    sleep 0.3
+    for _ in $(seq 1 60); do
+        [[ -S "$SOCK_PATH" ]] && break
+        kill -0 "$HUB_PID" 2>/dev/null || break
+        sleep 0.05
+    done
 fi
 
 # Do NOT use exec here so trap cleanup runs reliably when luma-cinema exits!
-"$PLAYER_BIN" "$@"
+LUMA_HUB_SOCKET="$SOCK_PATH" "$PLAYER_BIN" "$@"

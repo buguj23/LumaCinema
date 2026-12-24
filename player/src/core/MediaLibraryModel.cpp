@@ -1,8 +1,11 @@
 #include "core/MediaLibraryModel.hpp"
 
+#include <QDateTime>
+#include <QFileInfo>
 #include <QHash>
 #include <QRegularExpression>
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace luma {
@@ -91,11 +94,12 @@ std::pair<int, int> parseSeasonEpisodeKey(const QString &se) {
 }
 
 // Sync a grouped TV series card's headline fields from its sorted episodes:
-// Representative episode priority: most-recently-in-progress unwatched episode > first unwatched episode > first episode.
+// Representative episode priority: most-recently-played in-progress unwatched episode > first unwatched episode > first episode.
 void syncSeriesRepresentative(QVariantMap &entry, const QVariantList &eps) {
     if (eps.isEmpty()) return;
 
     int inProgressIdx = -1;
+    QString bestPlayedAt;
     int firstUnwatchedIdx = -1;
     bool allWatched = true;
     bool anyFavorite = false;
@@ -105,13 +109,18 @@ void syncSeriesRepresentative(QVariantMap &entry, const QVariantList &eps) {
         const bool watched = ep.value(QStringLiteral("isWatched")).toBool();
         const bool fav = ep.value(QStringLiteral("isFavorite")).toBool();
         const double prog = ep.value(QStringLiteral("progress")).toDouble();
+        const QString playedAt = ep.value(QStringLiteral("lastPlayedAt")).toString();
         if (!watched) {
             allWatched = false;
             if (firstUnwatchedIdx < 0) {
                 firstUnwatchedIdx = i;
             }
             if (prog > 0.01) {
-                inProgressIdx = i;
+                if (inProgressIdx < 0 || (!playedAt.isEmpty() && playedAt > bestPlayedAt) ||
+                    (playedAt.isEmpty() && bestPlayedAt.isEmpty())) {
+                    inProgressIdx = i;
+                    bestPlayedAt = playedAt;
+                }
             }
         }
         if (fav) anyFavorite = true;
@@ -149,7 +158,10 @@ QVariantList MediaLibraryModel::buildGrouped(const QVariantList &raw, bool group
 
     QVariantList out;
     out.reserve(raw.size());
-    QHash<QString, int> seriesIdx;
+    // Map lowercase title -> list of (outIdx, anchorYear) so multi-season continuations
+    // (e.g. S01 2023 + S02 2025, gap <= 5 yrs) stay unified while distinct reboots (1999 vs 2024) stay separate!
+    QHash<QString, QList<std::pair<int, int>>> titleGroups;
+    QList<int> seriesRowIndices;
 
     for (const QVariant &v : raw) {
         const QVariantMap it = v.toMap();
@@ -157,23 +169,36 @@ QVariantList MediaLibraryModel::buildGrouped(const QVariantList &raw, bool group
         const QString title = it.value(QStringLiteral("title")).toString();
         if (!se.isEmpty() && !title.isEmpty()) {
             const int yr = it.value(QStringLiteral("year")).toInt();
-            const QString key = yr > 0
-                ? QStringLiteral("%1::%2").arg(title.toLower()).arg(yr)
-                : title.toLower();
-            auto found = seriesIdx.constFind(key);
-            if (found != seriesIdx.constEnd()) {
-                const int idx = found.value();
-                QVariantMap existing = out[idx].toMap();
+            const QString normTitle = title.toLower();
+            auto &candidates = titleGroups[normTitle];
+            int matchIdx = -1;
+            for (const auto &cand : candidates) {
+                const int anchorYr = cand.second;
+                if (yr == 0 || anchorYr == 0 || std::abs(yr - anchorYr) <= 5) {
+                    matchIdx = cand.first;
+                    break;
+                }
+            }
+            if (matchIdx >= 0) {
+                QVariantMap existing = out[matchIdx].toMap();
                 QVariantList eps = existing.value(QStringLiteral("episodes")).toList();
                 eps.append(it);
                 existing[QStringLiteral("episodes")] = eps;
                 existing[QStringLiteral("episodeCount")] = static_cast<int>(eps.size());
-                out[idx] = existing;
+                if (yr > 0) {
+                    const int curYr = existing.value(QStringLiteral("year")).toInt();
+                    if (curYr == 0 || yr < curYr) {
+                        existing[QStringLiteral("year")] = yr;
+                    }
+                }
+                out[matchIdx] = existing;
             } else {
                 QVariantMap copy = it;
                 copy[QStringLiteral("episodes")] = QVariantList{it};
                 copy[QStringLiteral("episodeCount")] = 1;
-                seriesIdx.insert(key, static_cast<int>(out.size()));
+                const int newIdx = static_cast<int>(out.size());
+                candidates.append({newIdx, yr});
+                seriesRowIndices.append(newIdx);
                 out.append(copy);
             }
         } else {
@@ -181,8 +206,7 @@ QVariantList MediaLibraryModel::buildGrouped(const QVariantList &raw, bool group
         }
     }
 
-    for (auto it = seriesIdx.constBegin(); it != seriesIdx.constEnd(); ++it) {
-        const int idx = it.value();
+    for (const int idx : seriesRowIndices) {
         QVariantMap entry = out[idx].toMap();
         QVariantList eps = entry.value(QStringLiteral("episodes")).toList();
         if (eps.size() > 1) {

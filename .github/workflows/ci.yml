@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-hub:
+    name: Rust Hub (fmt, clippy, test)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: hub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hub
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test
+
+  color-and-packaging:
+    name: Color Math, VapourSynth & Freedesktop Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install validators
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends desktop-file-utils appstream python3
+      - name: Color math & shader matrix verification
+        run: python3 tests/test_color_math.py
+      - name: VapourSynth script syntax check
+        run: python3 -m py_compile shaders/luma_rife_interp.vpy shaders/luma_mvtools_interp.vpy
+      - name: Shell script syntax check
+        run: bash -n scripts/install-local.sh scripts/run.sh
+      - name: Validate Freedesktop desktop & AppStream metainfo
+        run: |
+          desktop-file-validate packaging/io.lumacinema.LumaCinema.desktop
+          appstreamcli validate --pedantic --no-net packaging/io.lumacinema.LumaCinema.metainfo.xml
+
+  cpp-player:
+    name: C++23 / Qt 6 Player Build & CTest
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt6, libmpv, PipeWire & Vulkan dev deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config g++ \
+            qt6-base-dev qt6-declarative-dev qt6-shadertools-dev \
+            qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-dialogs \
+            libmpv-dev libpipewire-0.3-dev libvulkan-dev libgl-dev
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure

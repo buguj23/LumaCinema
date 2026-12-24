@@ -2,6 +2,8 @@
 
 #include <QDir>
 #include <QFile>
+#include <QSet>
+#include <QStandardPaths>
 #include <QUrl>
 #include <QUrlQuery>
 
@@ -13,10 +15,22 @@
 namespace luma {
 
 QString UrlSanitizer::redact(const QString &raw) {
-    if (!raw.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) &&
-        !raw.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive) &&
-        !raw.startsWith(QStringLiteral("dav://"), Qt::CaseInsensitive) &&
-        !raw.startsWith(QStringLiteral("davs://"), Qt::CaseInsensitive)) {
+    static const QStringList kSchemes = {
+        QStringLiteral("http://"), QStringLiteral("https://"),
+        QStringLiteral("dav://"),  QStringLiteral("davs://"),
+        QStringLiteral("rtsp://"), QStringLiteral("rtsps://"),
+        QStringLiteral("rtmp://"), QStringLiteral("rtmps://"),
+        QStringLiteral("smb://"),  QStringLiteral("ftp://"),
+        QStringLiteral("ftps://"),
+    };
+    bool hasScheme = false;
+    for (const QString &s : kSchemes) {
+        if (raw.startsWith(s, Qt::CaseInsensitive)) {
+            hasScheme = true;
+            break;
+        }
+    }
+    if (!hasScheme) {
         return raw;
     }
 
@@ -28,13 +42,29 @@ QString UrlSanitizer::redact(const QString &raw) {
     url.setPassword(QString());
 
     if (url.hasQuery()) {
+        static const QSet<QString> kSecretParams = {
+            QStringLiteral("api_key"),
+            QStringLiteral("apikey"),
+            QStringLiteral("token"),
+            QStringLiteral("access_token"),
+            QStringLiteral("password"),
+            QStringLiteral("passwd"),
+            QStringLiteral("pwd"),
+            QStringLiteral("secret"),
+            QStringLiteral("auth"),
+            QStringLiteral("sig"),
+            QStringLiteral("signature"),
+            QStringLiteral("jwt"),
+            QStringLiteral("x-emby-token"),
+            QStringLiteral("x-plex-token"),
+            QStringLiteral("x-amz-security-token"),
+            QStringLiteral("x-amz-signature"),
+        };
         QUrlQuery q(url);
         const auto items = q.queryItems(QUrl::FullyDecoded);
         QUrlQuery clean;
         for (const auto &kv : items) {
-            const QString kl = kv.first.toLower();
-            if (kl == QStringLiteral("api_key") || kl == QStringLiteral("token") ||
-                kl == QStringLiteral("access_token") || kl == QStringLiteral("password")) {
+            if (kSecretParams.contains(kv.first.toLower())) {
                 continue;
             }
             clean.addQueryItem(kv.first, kv.second);
@@ -51,10 +81,25 @@ QString UrlSanitizer::privateRuntimeDir() {
         return runtimeDir;
     }
 #ifdef Q_OS_UNIX
-    const QString fallback = QDir::tempPath() + QStringLiteral("/lumacinema-uid-%1").arg(static_cast<qulonglong>(::getuid()));
-    QDir().mkpath(fallback);
-    ::chmod(fallback.toUtf8().constData(), 0700);
-    return fallback;
+    const uid_t myUid = ::getuid();
+    const QString fallback = QDir::tempPath() + QStringLiteral("/lumacinema-uid-%1").arg(static_cast<qulonglong>(myUid));
+    const QByteArray fbUtf8 = fallback.toUtf8();
+    struct stat st{};
+    bool safe = false;
+    if (::lstat(fbUtf8.constData(), &st) == 0) {
+        safe = S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && st.st_uid == myUid;
+    } else if (::mkdir(fbUtf8.constData(), 0700) == 0 && ::lstat(fbUtf8.constData(), &st) == 0) {
+        safe = S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && st.st_uid == myUid;
+    }
+    if (safe) {
+        ::chmod(fbUtf8.constData(), 0700);
+        return fallback;
+    }
+    const QString dataRun = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+                            + QStringLiteral("/lumacinema/run");
+    QDir().mkpath(dataRun);
+    ::chmod(dataRun.toUtf8().constData(), 0700);
+    return dataRun;
 #else
     return QDir::tempPath();
 #endif

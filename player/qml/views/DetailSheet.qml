@@ -17,11 +17,13 @@ Item {
     property var displayItem: null
     property bool localFav: false
     property bool localWatched: false
+    property int batchWatchedOverride: -1 // -1 = use per-ep isWatched, 0 = unwatched, 1 = watched
     onItemDataChanged: {
         if (itemData !== null) {
             displayItem = itemData
             localFav = !!itemData.isFavorite
             localWatched = !!itemData.isWatched
+            batchWatchedOverride = -1
         }
     }
     onVisibleChanged: {
@@ -41,8 +43,17 @@ Item {
         if (activeItem.backdropPath && activeItem.backdropPath.length > 0) return "file://" + activeItem.backdropPath
         return ""
     }
-    readonly property string endsAtText: (activeItem && (activeItem.durationSec || 0) > 60)
+    readonly property string endsAtText: (!localWatched && activeItem && (activeItem.durationSec || 0) > 60)
                                          ? Theme.formatEndsAt(activeItem.durationSec, activeItem.resumeSec || 0) : ""
+    readonly property string creditsLine: {
+        if (!activeItem) return ""
+        var parts = []
+        if (activeItem.genres && String(activeItem.genres).length > 0) parts.push("类型: " + activeItem.genres)
+        if (activeItem.director && String(activeItem.director).length > 0) parts.push("导演: " + activeItem.director)
+        if (activeItem.studio && String(activeItem.studio).length > 0) parts.push("制片: " + activeItem.studio)
+        if (activeItem.actors && String(activeItem.actors).length > 0) parts.push("主演: " + activeItem.actors)
+        return parts.join(" · ")
+    }
 
     Rectangle {
         anchors.fill: parent
@@ -153,6 +164,15 @@ Item {
                         }
 
                         Text {
+                            visible: modal.creditsLine.length > 0
+                            width: parent.width
+                            text: modal.creditsLine
+                            color: Theme.ink3
+                            font.family: Theme.fontSans; font.pixelSize: 11; lineHeight: 1.4
+                            wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
+                        }
+
+                        Text {
                             visible: !!(modal.activeItem && modal.activeItem.overview && modal.activeItem.overview.length > 0)
                             width: parent.width
                             text: (modal.activeItem && modal.activeItem.overview) ? modal.activeItem.overview : ""
@@ -172,10 +192,10 @@ Item {
                             width: parent.width; spacing: 8
                             IconButton {
                                 iconName: "play"
-                                label: (modal.itemData && (modal.itemData.resumeSec || 0) > 5) ? ("继续播放 (" + Theme.formatTime(modal.itemData.resumeSec) + ")") : "立即播放"
+                                label: (modal.activeItem && (modal.activeItem.resumeSec || 0) > 5 && !modal.localWatched) ? ("继续播放 (" + Theme.formatTime(modal.activeItem.resumeSec) + ")") : "立即播放"
                                 accentFilled: true
                                 onClicked: {
-                                    var item = modal.itemData
+                                    var item = modal.activeItem
                                     var eps = modal.episodeList
                                     modal.closed()
                                     if (eps.length > 1) modal.playEpisodeQueue(eps, 0)
@@ -186,7 +206,7 @@ Item {
                                 iconName: "sparkles"
                                 label: desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出"
                                 onClicked: {
-                                    var item = modal.itemData
+                                    var item = modal.activeItem
                                     modal.closed()
                                     if (item && item.path) modal.playItem(item, true)
                                 }
@@ -200,7 +220,7 @@ Item {
                                         var targetFav = !modal.localFav
                                         modal.localFav = targetFav
                                         var favPaths = []
-                                        var sid = modal.itemData ? (modal.itemData.sourceId || 0) : 0
+                                        var sid = modal.activeItem ? (modal.activeItem.sourceId || 0) : 0
                                         for (var i = 0; i < modal.episodeList.length; ++i) {
                                             var ep = modal.episodeList[i]
                                             if (ep && ep.path) {
@@ -209,9 +229,9 @@ Item {
                                             }
                                         }
                                         if (favPaths.length > 0) hub.setFavoriteBatch(favPaths, targetFav, sid)
-                                    } else if (modal.itemData && modal.itemData.path) {
+                                    } else if (modal.activeItem && modal.activeItem.path) {
                                         modal.localFav = !modal.localFav
-                                        hub.toggleFavorite(modal.itemData.path, modal.itemData.sourceId || 0)
+                                        hub.toggleFavorite(modal.activeItem.path, modal.activeItem.sourceId || 0)
                                     }
                                 }
                             }
@@ -223,37 +243,38 @@ Item {
                                     if (modal.episodeList.length > 1) {
                                         var targetW = !modal.localWatched
                                         modal.localWatched = targetW
+                                        modal.batchWatchedOverride = targetW ? 1 : 0
                                         var wPaths = []
                                         for (var j = 0; j < modal.episodeList.length; ++j) {
                                             var ep2 = modal.episodeList[j]
                                             if (ep2 && ep2.path) wPaths.push(ep2.path)
                                         }
                                         if (wPaths.length > 0) hub.setWatchedBatch(wPaths, targetW)
-                                    } else if (modal.itemData && modal.itemData.path) {
+                                    } else if (modal.activeItem && modal.activeItem.path) {
                                         modal.localWatched = !modal.localWatched
-                                        hub.toggleWatched(modal.itemData.path)
+                                        hub.toggleWatched(modal.activeItem.path)
                                     }
                                 }
                             }
                             IconButton {
-                                visible: !!(modal.itemData && modal.itemData.path && modal.itemData.path.indexOf("://") < 0)
+                                visible: !!(modal.activeItem && modal.activeItem.path && modal.activeItem.path.indexOf("://") < 0)
                                 iconName: "external"
                                 label: "打开目录"
-                                onClicked: desktop.revealInFileManager(modal.itemData.path)
+                                onClicked: desktop.revealInFileManager(modal.activeItem.path)
                             }
                             IconButton {
-                                visible: !!(modal.itemData && modal.itemData.path)
+                                visible: !!(modal.activeItem && modal.activeItem.path)
                                 iconName: "copy"
                                 label: "复制路径"
                                 onClicked: {
-                                    desktop.copyText(modal.itemData.path, "文件路径已复制到剪贴板")
+                                    desktop.copyText(modal.activeItem.path, "文件路径已复制到剪贴板")
                                 }
                             }
                             IconButton {
                                 iconName: "trash"
                                 label: "移出片库"
                                 onClicked: {
-                                    var item = modal.itemData
+                                    var item = modal.activeItem
                                     modal.closed()
                                     if (item && item.path) modal.confirmDeleteItem(item)
                                 }
@@ -284,12 +305,13 @@ Item {
                                 width: parent.width; height: 38; radius: 8
                                 color: epMa.containsMouse ? Theme.bgControl : Theme.bgSunken
 
+                                readonly property bool epWatched: modal.batchWatchedOverride >= 0 ? (modal.batchWatchedOverride === 1) : !!modelData.isWatched
                                 Row {
                                     anchors.left: parent.left; anchors.leftMargin: 12
                                     anchors.right: parent.right; anchors.rightMargin: 12
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: 10
-                                    VectorIcon { name: modelData.isWatched ? "check" : "play"; size: 12; color: modelData.isWatched ? Theme.badgeOk : Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                                    VectorIcon { name: parent.parent.epWatched ? "check" : "play"; size: 12; color: parent.parent.epWatched ? Theme.badgeOk : Theme.accent; anchors.verticalCenter: parent.verticalCenter }
                                     Text {
                                         text: (modelData.seasonEpisode || ("E" + (index + 1))) + "  ·  " + modelData.title
                                         color: Theme.ink1; font.pixelSize: 12; font.weight: Font.Medium

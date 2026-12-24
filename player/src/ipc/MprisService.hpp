@@ -20,6 +20,7 @@ public:
 
     void setWindow(QQuickWindow *window);
     void raiseWindow();
+    void openUriInPlayer(const QString &uri);
     void quitApplication();
 
 private slots:

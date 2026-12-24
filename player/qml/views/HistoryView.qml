@@ -9,6 +9,7 @@ Item {
     property string searchFilter: ""
 
     signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
+    signal deleteHistoryRequested(var item)
     signal confirmClearHistory()
 
     function isItemFinished(it) {
@@ -16,7 +17,6 @@ Item {
         if (it.isWatched) return true
         var dur = it.durationSec || 0
         var pos = it.resumeSec || 0
-        if (pos <= 1.0 && dur > 0) return true
         if (dur > 0 && (pos / dur) >= 0.95) return true
         return false
     }
@@ -282,7 +282,7 @@ Item {
                             compact: true; accentFilled: !histCard.finished; outlined: histCard.finished
                             onClicked: histView.playMedia(histCard.it.path, histCard.finished ? 0 : (histCard.it.resumeSec || 0), false, histCard.it.title || "", histCard.it.sourceId || 0)
                         }
-                        IconButton { iconName: "trash"; compact: true; tooltip: "删除记录"; onClicked: hub.removeHistory(histCard.it.path) }
+                        IconButton { iconName: "trash"; compact: true; tooltip: "删除记录（可撤销）"; onClicked: histView.deleteHistoryRequested(histCard.it) }
                     }
                 }
             }

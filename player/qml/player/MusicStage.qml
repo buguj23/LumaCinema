@@ -15,9 +15,10 @@ Item {
 
     readonly property var matchedLibraryItem: {
         var cur = player.currentPath || ""
-        if (cur.length === 0 || !hub.libraryItems) return null
-        for (var i = 0; i < hub.libraryItems.length; ++i) {
-            if (hub.libraryItems[i].path === cur) return hub.libraryItems[i]
+        var catalog = (hub.allLibraryItems && hub.allLibraryItems.length > 0) ? hub.allLibraryItems : hub.libraryItems
+        if (cur.length === 0 || !catalog) return null
+        for (var i = 0; i < catalog.length; ++i) {
+            if (catalog[i].path === cur) return catalog[i]
         }
         return null
     }
@@ -255,30 +256,35 @@ Item {
                         font.family: Theme.fontMono; font.pixelSize: 10
                     }
                 }
-                // Subtle animated 4-bar playback level indicator (pauses cleanly when paused or reducedMotion)
+                // GPU-only 4-bar playback level indicator (Scale transform — ZERO layout reflow!)
                 Row {
                     visible: player.hasMedia
                     spacing: 3
+                    height: 16
                     anchors.verticalCenter: parent.verticalCenter
                     Repeater {
                         model: [
-                            { lo: 4, hi: 13, dur: 520 },
-                            { lo: 6, hi: 16, dur: 430 },
-                            { lo: 5, hi: 12, dur: 610 },
-                            { lo: 4, hi: 15, dur: 470 }
+                            { lo: 0.25, hi: 0.82, dur: 520 },
+                            { lo: 0.36, hi: 1.00, dur: 430 },
+                            { lo: 0.30, hi: 0.75, dur: 610 },
+                            { lo: 0.25, hi: 0.94, dur: 470 }
                         ]
                         Rectangle {
                             required property var modelData
                             width: 2.5
-                            height: stage.spinning ? modelData.hi : modelData.lo
+                            height: 16
                             radius: 1.25
                             color: stage.isHiRes ? "#fbbf24" : "#93c5fd"
-                            anchors.verticalCenter: parent.verticalCenter
-                            SequentialAnimation on height {
-                                running: stage.spinning
-                                loops: Animation.Infinite
-                                NumberAnimation { from: modelData.lo; to: modelData.hi; duration: modelData.dur; easing.type: Easing.InOutSine }
-                                NumberAnimation { from: modelData.hi; to: modelData.lo; duration: modelData.dur; easing.type: Easing.InOutSine }
+                            transform: Scale {
+                                id: eqScale
+                                origin.y: 8
+                                yScale: stage.spinning ? modelData.hi : modelData.lo
+                                SequentialAnimation on yScale {
+                                    running: stage.spinning
+                                    loops: Animation.Infinite
+                                    NumberAnimation { from: modelData.lo; to: modelData.hi; duration: modelData.dur; easing.type: Easing.InOutSine }
+                                    NumberAnimation { from: modelData.hi; to: modelData.lo; duration: modelData.dur; easing.type: Easing.InOutSine }
+                                }
                             }
                         }
                     }

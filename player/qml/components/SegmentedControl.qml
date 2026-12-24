@@ -61,32 +61,44 @@ Rectangle {
             model: seg.options
 
             Item {
+                id: segOpt
                 required property var modelData
                 readonly property bool isCurrent: seg.currentValue === modelData.value
                 width: seg.itemWidth
                 height: parent.height
+                activeFocusOnTab: true
+                Accessible.role: Accessible.RadioButton
+                Accessible.name: modelData.label || ""
+                Keys.onReturnPressed: seg.selected(modelData.value)
+                Keys.onEnterPressed: seg.selected(modelData.value)
+                Keys.onSpacePressed: seg.selected(modelData.value)
 
                 Rectangle {
                     anchors.fill: parent
                     radius: Theme.radiusPill
-                    color: (!isCurrent && ma.containsMouse)
+                    color: (!segOpt.isCurrent && ma.containsMouse)
                            ? (seg.onDarkSurface ? "#14ffffff" : Theme.bgControl)
                            : "transparent"
+                    border.width: segOpt.activeFocus ? 1.5 : 0
+                    border.color: seg.onDarkSurface ? "#93c5fd" : Theme.accent
                     Behavior on color { ColorAnimation { duration: Theme.durFast } }
                 }
 
                 Text {
                     anchors.centerIn: parent
+                    width: Math.max(8, parent.width - 8)
+                    horizontalAlignment: Text.AlignHCenter
+                    elide: Text.ElideRight
                     text: modelData.label
                     scale: (ma.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
                     Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                     color: {
-                        if (seg.onDarkSurface) return isCurrent ? "#ffffff" : (ma.containsMouse ? "#eef2f8" : "#c4cbd8")
-                        return isCurrent ? Theme.ink1 : (ma.containsMouse ? Theme.ink1 : Theme.ink2)
+                        if (seg.onDarkSurface) return segOpt.isCurrent ? "#ffffff" : (ma.containsMouse ? "#eef2f8" : "#c4cbd8")
+                        return segOpt.isCurrent ? Theme.ink1 : (ma.containsMouse ? Theme.ink1 : Theme.ink2)
                     }
                     font.family: Theme.fontSans
                     font.pixelSize: 12
-                    font.weight: isCurrent ? Font.DemiBold : Font.Normal
+                    font.weight: segOpt.isCurrent ? Font.DemiBold : Font.Normal
                 }
 
                 MouseArea {

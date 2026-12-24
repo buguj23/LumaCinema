@@ -27,10 +27,20 @@ HubClient::HubClient(QObject *parent)
     m_thumbPollTimer = new QTimer(this);
     m_thumbPollTimer->setInterval(900);
     connect(m_thumbPollTimer, &QTimer::timeout, this, &HubClient::pollThumbStatus);
+
+    m_reconnectTimer = new QTimer(this);
+    m_reconnectTimer->setSingleShot(true);
+    connect(m_reconnectTimer, &QTimer::timeout, this, [this]() {
+        if (!m_connected) {
+            ping();
+        }
+    });
 }
 
 HubClient::~HubClient() {
     m_emitter->invalidate();
+    if (m_reconnectTimer) m_reconnectTimer->stop();
+    if (m_thumbPollTimer) m_thumbPollTimer->stop();
     if (m_sock) {
         m_sock->disconnect(this);
         m_sock->abort();
@@ -48,6 +58,8 @@ HubClient::~HubClient() {
 void HubClient::setSocketPath(const QString &path) {
     if (m_socketPath == path) return;
     m_socketPath = path;
+    if (m_reconnectTimer) m_reconnectTimer->stop();
+    m_reconnectBackoffMs = 1000;
     if (m_sock) {
         m_sock->disconnect(this);
         m_sock->abort();
@@ -57,6 +69,20 @@ void HubClient::setSocketPath(const QString &path) {
     m_readBuf.clear();
     failAllPending();
     setConnectedState(false);
+}
+
+void HubClient::flushPending(int maxWaitMs) {
+    if (!m_sock) return;
+    flushPendingWrites();
+    if (m_sock->state() == QLocalSocket::ConnectedState && m_sock->bytesToWrite() > 0) {
+        m_sock->waitForBytesWritten(std::clamp(maxWaitMs, 50, 1500));
+    }
+}
+
+void HubClient::scheduleReconnect() {
+    if (!m_reconnectTimer || m_connected || m_reconnectTimer->isActive()) return;
+    m_reconnectTimer->start(m_reconnectBackoffMs);
+    m_reconnectBackoffMs = std::min(15000, m_reconnectBackoffMs * 2);
 }
 
 void HubClient::setConnectedState(bool connected) {
@@ -99,13 +125,26 @@ void HubClient::flushPendingWrites() {
 }
 
 void HubClient::onSocketConnected() {
+    const bool reconnected = m_hadConnectedOnce;
+    m_hadConnectedOnce = true;
+    m_reconnectBackoffMs = 1000;
+    if (m_reconnectTimer) m_reconnectTimer->stop();
     setConnectedState(true);
     flushPendingWrites();
+    if (reconnected) {
+        ping();
+    }
 }
 
 void HubClient::onSocketReadyRead() {
     if (!m_sock) return;
+    constexpr qint64 kMaxHubReadBufBytes = 16 * 1024 * 1024; // 16 MiB cap (QUAL-07)
     m_readBuf.append(m_sock->readAll());
+    if (m_readBuf.size() > kMaxHubReadBufBytes) {
+        m_readBuf.clear();
+        m_sock->abort();
+        return;
+    }
     while (true) {
         const int nl = m_readBuf.indexOf('\n');
         if (nl < 0) break;
@@ -156,6 +195,7 @@ void HubClient::onSocketDisconnectedOrError() {
     m_readBuf.clear();
     setConnectedState(false);
     failAllPending();
+    scheduleReconnect();
 }
 
 void HubClient::callRpcRawForTest(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb) {
@@ -285,6 +325,15 @@ void HubClient::refreshAll() {
     refreshSettings();
     refreshMcpInfo();
     refreshCurrentLibrary();
+    // Ensure global search / audio-stage catalog has the full unfiltered library even if a filter is active
+    if (!m_lastLibQuery.isEmpty() || m_lastLibFilter != QStringLiteral("all") || !m_lastLibFolder.isEmpty()) {
+        callRpcAsync(QStringLiteral("library.list"), {}, 8000, [this](bool ok, const QVariantMap &res) {
+            if (ok) {
+                m_allLibraryItems = res.value(QStringLiteral("items")).toList();
+                emit allLibraryChanged();
+            }
+        });
+    }
     refreshHistory();
     refreshFavorites();
     refreshFolders();
@@ -303,15 +352,20 @@ void HubClient::refreshLibrary(const QString &query, const QString &filter, cons
 
 void HubClient::refreshCurrentLibrary() {
     const uint64_t seq = ++m_libSeq;
+    const bool isUnfiltered = m_lastLibQuery.isEmpty() && m_lastLibFilter == QStringLiteral("all") && m_lastLibFolder.isEmpty();
     QVariantMap params;
     if (!m_lastLibQuery.isEmpty()) params[QStringLiteral("query")] = m_lastLibQuery;
     if (!m_lastLibFilter.isEmpty()) params[QStringLiteral("filter")] = m_lastLibFilter;
     if (!m_lastLibFolder.isEmpty()) params[QStringLiteral("folder")] = m_lastLibFolder;
-    callRpcAsync(QStringLiteral("library.list"), params, 8000, [this, seq](bool ok, const QVariantMap &res) {
+    callRpcAsync(QStringLiteral("library.list"), params, 8000, [this, seq, isUnfiltered](bool ok, const QVariantMap &res) {
         if (ok && seq == m_libSeq) {
             m_libraryItems = res.value(QStringLiteral("items")).toList();
             m_libraryModel->setRawItems(m_libraryItems);
             emit libraryChanged();
+            if (isUnfiltered) {
+                m_allLibraryItems = m_libraryItems;
+                emit allLibraryChanged();
+            }
         }
     });
 }
@@ -466,6 +520,33 @@ void HubClient::clearHistory() {
     });
 }
 
+void HubClient::patchHistoryFavoritesInPlace(const QSet<QString> &paths, bool favorite) {
+    bool histMutated = false;
+    for (int i = 0; i < m_historyItems.size(); ++i) {
+        QVariantMap item = m_historyItems[i].toMap();
+        if (paths.contains(item.value(QStringLiteral("path")).toString())) {
+            item[QStringLiteral("isFavorite")] = favorite;
+            m_historyItems[i] = item;
+            histMutated = true;
+        }
+    }
+    if (histMutated) {
+        emit historyChanged();
+    }
+    bool allMutated = false;
+    for (int i = 0; i < m_allLibraryItems.size(); ++i) {
+        QVariantMap item = m_allLibraryItems[i].toMap();
+        if (paths.contains(item.value(QStringLiteral("path")).toString())) {
+            item[QStringLiteral("isFavorite")] = favorite;
+            m_allLibraryItems[i] = item;
+            allMutated = true;
+        }
+    }
+    if (allMutated) {
+        emit allLibraryChanged();
+    }
+}
+
 void HubClient::toggleFavorite(const QString &path, int sourceId) {
     if (path.isEmpty()) return;
     callRpcAsync(QStringLiteral("favorites.toggle"),
@@ -492,6 +573,7 @@ void HubClient::toggleFavorite(const QString &path, int sourceId) {
                              m_libraryModel->patchFavorite({path}, fav, m_lastLibFilter == QStringLiteral("favorites"));
                              emit libraryChanged();
                          }
+                         patchHistoryFavoritesInPlace({path}, fav);
                          refreshFavorites();
                      } else {
                          emit toastMessage(QStringLiteral("收藏操作失败：luma-hub 未连接"), true);
@@ -534,6 +616,7 @@ void HubClient::setFavoriteBatch(const QStringList &paths, bool favorite, int so
                              m_libraryModel->patchFavorite(pathSet, favorite, m_lastLibFilter == QStringLiteral("favorites"));
                              emit libraryChanged();
                          }
+                         patchHistoryFavoritesInPlace(pathSet, favorite);
                          refreshFavorites();
                      } else {
                          emit toastMessage(QStringLiteral("批量收藏操作失败：luma-hub 未连接"), true);
@@ -691,7 +774,8 @@ void HubClient::addRemoteSource(const QString &name, const QString &protocol, co
     params[QStringLiteral("username")] = username.trimmed();
     params[QStringLiteral("secret")] = secret;
     callRpcAsync(QStringLiteral("sources.add"), params, 15000, [this](bool ok, const QVariantMap &res) {
-        if (ok && res.value(QStringLiteral("ok")).toBool()) {
+        const bool saved = ok && res.value(QStringLiteral("ok")).toBool();
+        if (saved) {
             refreshSources();
             const bool online = res.value(QStringLiteral("online")).toBool();
             const QString msg = res.value(QStringLiteral("message")).toString();
@@ -699,6 +783,7 @@ void HubClient::addRemoteSource(const QString &name, const QString &protocol, co
         } else {
             emit toastMessage(QStringLiteral("保存远程源失败"), true);
         }
+        emit sourceAdded(saved);
     });
 }
 
@@ -835,7 +920,8 @@ void HubClient::importIptv(const QString &sourceOrContent) {
     if (sourceOrContent.trimmed().isEmpty()) return;
     callRpcAsync(QStringLiteral("iptv.import"), {{QStringLiteral("source"), sourceOrContent.trimmed()}}, 20000,
                  [this](bool ok, const QVariantMap &res) {
-                     if (ok && res.value(QStringLiteral("ok")).toBool()) {
+                     const bool importedOk = ok && res.value(QStringLiteral("ok")).toBool();
+                     if (importedOk) {
                          const int n = res.value(QStringLiteral("imported")).toInt();
                          emit toastMessage(QStringLiteral("已导入 %1 个直播频道").arg(n), false);
                          refreshIptv(m_lastIptvGroup, m_lastIptvQuery);
@@ -843,6 +929,7 @@ void HubClient::importIptv(const QString &sourceOrContent) {
                          const QString err = res.value(QStringLiteral("error")).toString();
                          emit toastMessage(QStringLiteral("导入失败：") + (err.isEmpty() ? QStringLiteral("请检查链接或 M3U 格式") : err), true);
                      }
+                     emit iptvImported(importedOk);
                  });
 }
 

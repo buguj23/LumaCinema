@@ -14,7 +14,7 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS
 find_package(PkgConfig REQUIRED)
 find_package(Vulkan REQUIRED)
 
-pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
+pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv>=2.0)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 
 qt_standard_project_setup(REQUIRES 6.8)
@@ -70,7 +70,6 @@ qt_add_qml_module(luma-cinema
         qml/components/RoundedImage.qml
         qml/components/GlassIsland.qml
         qml/components/IconButton.qml
-        qml/components/Sidebar.qml
         qml/components/ToggleSwitch.qml
         qml/components/SegmentedControl.qml
         qml/components/ConfirmDialog.qml
@@ -165,9 +164,16 @@ install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.lumacinema.LumaCinema.svg"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
 install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.lumacinema.LumaCinema.metainfo.xml"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/metainfo")
+install(FILES
+        "${CMAKE_SOURCE_DIR}/LICENSE"
+        "${CMAKE_SOURCE_DIR}/LICENSES/LGPL-3.0-or-later.txt"
+        "${CMAKE_SOURCE_DIR}/shaders/presets/UPSTREAM_LICENSES.md"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/lumacinema")
 
 # C++ Unit Tests (CTest)
-add_executable(luma_unit_tests tests/unit_tests.cpp)
-target_link_libraries(luma_unit_tests PRIVATE luma-core)
-target_compile_options(luma_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
-add_test(NAME luma_unit_tests COMMAND luma_unit_tests)
+if(BUILD_TESTING)
+    add_executable(luma_unit_tests tests/unit_tests.cpp)
+    target_link_libraries(luma_unit_tests PRIVATE luma-core)
+    target_compile_options(luma_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME luma_unit_tests COMMAND luma_unit_tests)
+endif()

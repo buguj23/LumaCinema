@@ -1,46 +1,52 @@
-# LumaCinema (v0.4.0)
+# LumaCinema (v0.5.0)
 
 **Linux-First Darkroom HDR Cinema Player & Personal Film Archive**  
-C++23 · Qt 6.12 Quick · `libmpv 0.42` (`gpu-next` + `libplacebo v7.387`) · Vulkan 1.4 · PipeWire 1.6 · VapourSynth (16-bit MVTools & Practical-RIFE 4.25) · Rust Tokio (`luma-hub`)
+C++23 · Qt 6.12 Quick · `libmpv 0.42` (`gpu-next` + `libplacebo v7.387`) · Vulkan 1.4 · PipeWire 1.6 · VapourSynth (16-bit MVTools & Practical-RIFE 4.26/4.25) · Rust Tokio (`luma-hub`)
 
-LumaCinema v0.4 (**「光影暗房 · Cinema Atelier」**) pairs an editorial full-bleed darkroom & ivory gallery interface with a modern Linux Wayland HDR, Oklab perceptual color, neural GLSL upscaling, and optical-flow playback engine.
+LumaCinema pairs an editorial full-bleed darkroom & ivory gallery interface (**「光影暗房 · Cinema Atelier」**) with a hardened Linux Wayland HDR, Oklab perceptual color, neural GLSL upscaling, optical-flow interpolation, and local SQLite WAL / MCP media hub engine.
 
-## Highlights in v0.4.0
+## Highlights in v0.5.0
 
-1. **「光影暗房 · Cinema Atelier」Full-Bleed UI & Performance Overhaul**
-   - **Edge-to-Edge Cinema Stage**: Replaces the SaaS sidebar with a floating 52px adaptive top navigation bar, full-bleed hero stage with Oklch ambient tone veil, optical monospace technical spec ruler, and bottom-right **35mm Contact Sheet** frame switcher.
-   - **Curated Magazine Rhythm**: 16:9 widescreen *Continue Watching* cards with real-time `Ends At HH:MM`, home-canvas physical **Cinema Boarding-Pass Ticket Strip** with 12-point Movie Barcodes, and a frameless 2:3 archival poster wall.
-   - **IINA-Grade Floating Cinema Pill**: Single-layer darkroom control island (zero 4-pass live GPU blur overhead), chapter-notched Frame Ruler scrubber with real thumbnail preview, disciplined 5-button layout + origin-anchored *More* popover, and whisper-quiet top telemetry.
-   - **Cache & Persistence Polish**: Discrete aspect-bucketed `RoundedImage` (100% cache hit on window resize), persistent scroll/hero state across route switches, and uninterrupted background Hi-Res audio playback with a compact floating mini-bar.
+1. **Precision Color Science, Shaders & Motion Interpolation**
+   - **Exact BT.2020 & Rec.709 Oklab Math**: D65-normalized BT.2020 ↔ Oklab forward/inverse matrices (`< 1e-9` roundtrip error), constant-hue 6-step Oklab soft gamut clipping, calibrated BT.1886 EOTF, perceptual linear-light CAS (with automatic 0.65× attenuation when stacked with neural upscalers), and 10-bit/8-bit TPDF IGN dithering.
+   - **Transfer-Aware Direct HDR Post-Processing**: `luma_direct_pipeline.glsl` adapts cleanly across SDR, ST.2084 PQ, and ARIB STD-B67 HLG outputs using live `video-out-params` telemetry, active video-rect waveform rendering, and inverse-tone-mapping guardrails.
+   - **VapourSynth Optical Flow**: Exact NTSC `60000/1001` cadence, 32px NCNN border padding, explicit color range preservation, `rife-v4.26` preference, and automatic safe bypass on Dolby Vision IPTPQc2 / HDR10+ dynamic metadata.
 
-2. **2026 Modern Color, Upscaling & Frame Interpolation (`luma-cinema`)**
-   - **Exact EOTF & Oklab Chroma**: Both `luma_post.frag.qsb` (embedded Qt RHI) and `luma_direct_pipeline.glsl` (Direct HDR) run exact piecewise sRGB / ST.2084 PQ curves, Rec.709 & BT.2020 Oklab perceptual chroma enhancement, linear-light AMD CAS, and calibrated False Color / Waveform / Zebra scopes.
-   - **mpv v0.42 + libplacebo v7.387**: Adaptive `spline` tone mapping default, `--target-colorspace-hint-mode=source-dynamic`, `--target-contrast=auto`, `--hdr-peak-percentile=99.995`, native `--sub-hdr-peak=sdr` / `--image-subs-hdr-peak=sdr`, real Dolby Vision / HDR10+ track probing, and full live IPC parity for Direct HDR.
-   - **Neural GLSL & Optical Flow**: `ArtCNN_C4F32`, `CuNNy 4x32 DS` (backed by real Vulkan `VkPhysicalDeviceShaderIntegerDotProductFeatures` DP4a probing), `FSRCNNX`, `CfL_Prediction`, `SSimDownscaler`, **16-bit end-to-end MVTools** (`60.0 fps` locked, 0 drops), and **Practical-RIFE 4.25** (3-tier TRT → `vs-mlrt` CUDA FP16 → `librife` NCNN-Vulkan with scene-cut protection and H.273 color preservation).
-   - **Persistent Multiplexed IPC & PipeWire 1.6 Hot-Plug**: Single persistent async `QLocalSocket` RPC channel, background `pw_thread_loop` sink hot-plug listener, `dynaudnorm` Night Mode, Bauer `bs2b=profile=jmeier` headphone crossfeed, D-Bus `FileManager1.ShowItems`, and rich MPRIS2 art/metadata.
+2. **Hardened Rust Media Hub (`luma-hub v0.5.0`)**
+   - **MCP 2025-06-18 Security**: OS CSPRNG (`getrandom`) Bearer tokens (`0600`), constant-time auth checks, RFC 9112 §6.3 duplicate/smuggling header rejection, strict chunked transfer limits, bounded Unix RPC & stdio framing, and semaphore-bounded concurrency.
+   - **Data Safety & VFS**: Unmounted-drive empty-mountpoint anti-wipe guard, `(size, mtime)` replacement invalidation, lock-free orphan thumbnail GC with 60s grace window, SSRF-safe redirect blocking across private/loopback/CGNAT/ULA ranges, authenticated Jellyfin `/Users/Me` probing, and Kodi Combination NFO + extended credits support.
+   - **Fast Search & Color**: Indexed `is_uhd_hdr` & `spec_flags` queries, dual `FTS5` (`unicode61` + `trigram`) with 1–2 char CJK recall, and Oklch perceptual accent extraction.
 
-3. **Modernized Rust Media Hub (`luma-hub v0.4.0`)**
-   - Concurrent multiplexed Unix JSON-RPC handler (`tokio::spawn` per request over persistent socket).
-   - Indexed `spec_flags` bitmask for instant 4K/HDR/DV/Hi-Res filtering + dual `FTS5` (`unicode61` + `trigram` for O(log N) CJK substring search).
-   - FFmpeg `libplacebo` (`spline` + `perceptual`) cover & 12-point Movie Barcode pipeline with size+mtime cache invalidation and 24-hue-bucket **Oklch perceptual accent color** extraction.
-   - Modern Jellyfin 10.9+/10.10+ API & `MediaBrowser` auth, extended NFO metadata (`genre`/`director`/`studio`/`actor`/`uniqueid`), IPTV `tvg-logo` & `#EXTVLCOPT` header parsing, and **MCP 2025-06-18** Streamable HTTP (`POST`/`GET`/`DELETE`).
+3. **C++23 / Qt 6 Player & Full-Bleed Cinema UI**
+   - **Full Direct HDR Parity**: Ordered persistent IPC queue (`DirectHdrLauncher`), live telemetry sync, `stretch`/`1:1` aspect parity, and wide subtitle vertical positioning (`10%–100%`).
+   - **Zero-Thrash UI & UX Craft**: Fixed-DPR `RoundedImage` caching, hoisted library sort/folder popovers, static zero-churn telemetry rows, undoable history removal, keyboard navigation & accessibility across modals/menus, and uninterrupted background Hi-Res audio with floating mini-bar.
 
-## Build, Test & Run
+## Licensing
+
+- LumaCinema's own source code is licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
+- Bundled third-party GLSL shader presets under [`shaders/presets/`](shaders/presets/UPSTREAM_LICENSES.md) retain their upstream **MIT** and **LGPL-3.0-or-later** licenses; the full LGPLv3 text is included in [`LICENSES/LGPL-3.0-or-later.txt`](LICENSES/LGPL-3.0-or-later.txt).
+
+## Build, Test & Install
 
 ```bash
-# 1. Rust Hub: clippy (-D warnings) + 19 unit tests + release build
+# 1. Rust Hub: fmt, clippy (-D warnings), unit tests & release build
 cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path hub/Cargo.toml
 cargo build --manifest-path hub/Cargo.toml --release
 
 # 2. C++23 Player & CTest unit tests
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build -j
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON
+cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 
-# 3. Install locally to /usr/local
-sudo ./scripts/install-local.sh
+# 3. Color math & shader verification
+python3 tests/test_color_math.py
+python3 -m py_compile shaders/*.vpy
 
-# 4. Launch
-./scripts/run.sh [optional_video_path]
+# 4. Install (system-wide /usr/local with sudo, or user-local ~/.local without sudo)
+./scripts/install-local.sh
+# or: sudo ./scripts/install-local.sh
+
+# 5. Launch from source tree
+./scripts/run.sh [optional_media_path...]
 ```

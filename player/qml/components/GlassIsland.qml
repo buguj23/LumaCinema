@@ -6,10 +6,6 @@ import QtQuick
 Item {
     id: root
 
-    // Kept as API-compatible properties so existing player drawers wire seamlessly
-    property Item backdropItem: null
-    property Item coordinateRoot: null
-    property bool liveBlur: false
     property real radius: 12
     property color tintColor: Theme.theaterGlassTint
     property color solidColor: Theme.theaterGlassSolid
@@ -21,7 +17,7 @@ Item {
         radius: root.radius
         color: Theme.blurDisabled ? root.solidColor : root.tintColor
         border.width: 1
-        border.color: root.borderColor
+        border.color: Theme.blurDisabled ? "#3effffff" : root.borderColor
 
         // Subtle optical top hairline
         Rectangle {

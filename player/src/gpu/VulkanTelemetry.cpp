@@ -27,6 +27,7 @@ struct NvmlSession {
     using FnInit = int (*)();
     using FnShutdown = int (*)();
     using FnGetDev = int (*)(unsigned int, void **);
+    using FnGetDevByPci = int (*)(const char *, void **);
     using FnGetMem = int (*)(void *, NvmlMemInfo *);
 
     bool probed = false;
@@ -47,7 +48,7 @@ struct NvmlSession {
 #endif
     }
 
-    bool query(double &usedMB, double &totalMB) {
+    bool query(const QByteArray &pciBusId, double &usedMB, double &totalMB) {
 #ifdef Q_OS_UNIX
         if (!probed) {
             probed = true;
@@ -56,10 +57,23 @@ struct NvmlSession {
                 auto fnInit = reinterpret_cast<FnInit>(::dlsym(handle, "nvmlInit_v2"));
                 fnShutdown = reinterpret_cast<FnShutdown>(::dlsym(handle, "nvmlShutdown"));
                 auto fnDev = reinterpret_cast<FnGetDev>(::dlsym(handle, "nvmlDeviceGetHandleByIndex_v2"));
+                auto fnDevPci = reinterpret_cast<FnGetDevByPci>(::dlsym(handle, "nvmlDeviceGetHandleByPciBusId_v2"));
                 auto fnMem = reinterpret_cast<FnGetMem>(::dlsym(handle, "nvmlDeviceGetMemoryInfo"));
-                if (fnInit && fnDev && fnMem && fnInit() == 0 && fnDev(0, &dev0) == 0) {
-                    getMem = fnMem;
-                    ok = true;
+                if (fnInit && fnMem && fnInit() == 0) {
+                    bool gotDev = false;
+                    if (!pciBusId.isEmpty() && fnDevPci && fnDevPci(pciBusId.constData(), &dev0) == 0) {
+                        gotDev = true;
+                    } else if (fnDev && fnDev(0, &dev0) == 0) {
+                        gotDev = true;
+                    }
+                    if (gotDev) {
+                        getMem = fnMem;
+                        ok = true;
+                    } else {
+                        if (fnShutdown) fnShutdown();
+                        ::dlclose(handle);
+                        handle = nullptr;
+                    }
                 } else {
                     ::dlclose(handle);
                     handle = nullptr;
@@ -75,6 +89,7 @@ struct NvmlSession {
             }
         }
 #else
+        Q_UNUSED(pciBusId);
         Q_UNUSED(usedMB);
         Q_UNUSED(totalMB);
 #endif
@@ -82,8 +97,8 @@ struct NvmlSession {
     }
 };
 
-bool probeSystemGpuVramMB(NvmlSession &nvml, double &usedMB, double &totalMB) {
-    if (nvml.query(usedMB, totalMB)) {
+bool probeSystemGpuVramMB(NvmlSession &nvml, const QByteArray &pciBusId, double &usedMB, double &totalMB) {
+    if (nvml.query(pciBusId, usedMB, totalMB)) {
         return true;
     }
 #ifdef Q_OS_UNIX
@@ -114,6 +129,7 @@ struct VulkanTelemetry::Impl {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice primaryDevice = VK_NULL_HANDLE;
     bool hasMemoryBudgetExt = false;
+    QByteArray primaryPciBusId;
     NvmlSession nvml;
 };
 
@@ -147,9 +163,9 @@ void VulkanTelemetry::ensureInitialized() {
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "LumaCinema";
-    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, 0, 4, 0);
+    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, 0, 5, 0);
     appInfo.pEngineName = "LumaEngine";
-    appInfo.engineVersion = VK_MAKE_API_VERSION(0, 0, 4, 0);
+    appInfo.engineVersion = VK_MAKE_API_VERSION(0, 0, 5, 0);
     appInfo.apiVersion = loaderApi;
 
     VkInstanceCreateInfo createInfo{};
@@ -189,17 +205,21 @@ void VulkanTelemetry::ensureInitialized() {
                 bool hasVkH264 = false;
                 bool hasVkH265 = false;
                 bool hasVkAv1 = false;
+                bool hasDp4aExt = false;
+                bool hasPciBusInfo = false;
                 for (const auto &e : exts) {
                     if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) hasMemBudget = true;
                     if (std::strcmp(e.extensionName, "VK_KHR_video_decode_queue") == 0) hasVkVideo = true;
                     if (std::strcmp(e.extensionName, "VK_KHR_video_decode_h264") == 0) hasVkH264 = true;
                     if (std::strcmp(e.extensionName, "VK_KHR_video_decode_h265") == 0) hasVkH265 = true;
                     if (std::strcmp(e.extensionName, "VK_KHR_video_decode_av1") == 0) hasVkAv1 = true;
+                    if (std::strcmp(e.extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0) hasDp4aExt = true;
+                    if (std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0) hasPciBusInfo = true;
                 }
 
-                // Real hardware probe for Vulkan integer dot-product (DP4a) required by CuNNy-dp4a shaders!
+                // Real hardware probe for Vulkan integer dot-product (DP4a): works on both Vulkan 1.3+ AND Vulkan 1.2 + KHR ext!
                 bool hasDp4a = false;
-                if (p.apiVersion >= VK_API_VERSION_1_3) {
+                if (p.apiVersion >= VK_API_VERSION_1_3 || hasDp4aExt) {
                     VkPhysicalDeviceFeatures2 feats2{};
                     feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
                     VkPhysicalDeviceShaderIntegerDotProductFeatures dp4aFeats{};
@@ -207,6 +227,22 @@ void VulkanTelemetry::ensureInitialized() {
                     feats2.pNext = &dp4aFeats;
                     vkGetPhysicalDeviceFeatures2(dev, &feats2);
                     hasDp4a = (dp4aFeats.shaderIntegerDotProduct == VK_TRUE);
+                }
+
+                QByteArray pciBusId;
+                if (hasPciBusInfo) {
+                    VkPhysicalDeviceProperties2 pciProps2{};
+                    pciProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                    VkPhysicalDevicePCIBusInfoPropertiesEXT pciInfo{};
+                    pciInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+                    pciProps2.pNext = &pciInfo;
+                    vkGetPhysicalDeviceProperties2(dev, &pciProps2);
+                    pciBusId = QStringLiteral("%1:%2:%3.%4")
+                                   .arg(pciInfo.pciDomain, 4, 16, QLatin1Char('0'))
+                                   .arg(pciInfo.pciBus, 2, 16, QLatin1Char('0'))
+                                   .arg(pciInfo.pciDevice, 2, 16, QLatin1Char('0'))
+                                   .arg(pciInfo.pciFunction)
+                                   .toLatin1();
                 }
 
                 VkPhysicalDeviceMemoryProperties memProps{};
@@ -248,6 +284,7 @@ void VulkanTelemetry::ensureInitialized() {
                     m_supportsVkAv1 = hasVkAv1;
                     m_dp4aSupported = hasDp4a;
                     m_impl->hasMemoryBudgetExt = hasMemBudget;
+                    m_impl->primaryPciBusId = pciBusId;
                 }
             }
             m_impl->primaryDevice = bestDevice;
@@ -309,7 +346,7 @@ void VulkanTelemetry::refresh() {
     if (m_vramUsedMB < 1.0) {
         double sysUsed = 0.0;
         double sysTotal = 0.0;
-        if (probeSystemGpuVramMB(m_impl->nvml, sysUsed, sysTotal) && sysTotal > 0.0) {
+        if (probeSystemGpuVramMB(m_impl->nvml, m_impl->primaryPciBusId, sysUsed, sysTotal) && sysTotal > 0.0) {
             m_vramUsedMB = sysUsed;
             if (m_vramTotalMB < 1.0) m_vramTotalMB = sysTotal;
             if (m_vramBudgetMB < 1.0) m_vramBudgetMB = sysTotal;

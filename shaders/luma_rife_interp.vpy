@@ -1,10 +1,11 @@
-# LumaCinema Built-in VapourSynth Practical-RIFE 4.25 Motion Interpolation Filter
+# LumaCinema Built-in VapourSynth Practical-RIFE 4.25/4.26 Motion Interpolation Filter
 # Backend priority:
 #   1. vs-mlrt TensorRT (vstrt) FP16 — if installed
 #   2. vs-mlrt ONNX Runtime CUDA (vsort) FP16 + CUDA Graph — 60-97fps real-time at 1080p on RTX GPUs
-#   3. librife.so (NCNN-Vulkan) — cross-vendor fallback for AMD/Intel GPUs
-#   4. Zero-crash passthrough when unavailable or >1080p / >=48fps
-# Preserves exact H.273 matrix/primaries/transfer/range passed via mpv user_data.
+#   3. librife.so (NCNN-Vulkan) — cross-vendor fallback for AMD/Intel GPUs (with 32px border pad + crop!)
+#   4. Zero-crash passthrough when unavailable, Dolby Vision/HDR10+ dynamic RPU, >1080p, or >=48fps
+# Preserves exact H.273 matrix/primaries/transfer/range (including explicit range_in/range)
+# and uses exact NTSC fractional 60000/1001 cadence for 23.976/29.97fps film (zero 41.7s judder hitch!).
 
 from fractions import Fraction
 import glob
@@ -16,9 +17,9 @@ clip = video_in  # noqa: F821 (injected by mpv vapoursynth bridge)
 
 _MATRIX_OK = {1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
 _NCNN_MODELS = (
+    "rife-v4.26_ensembleFalse",
     "rife-v4.25-lite_ensembleFalse",
     "rife-v4.25_ensembleFalse",
-    "rife-v4.26_ensembleFalse",
 )
 
 
@@ -33,6 +34,7 @@ def _parse_h273(raw):
     matrix = nums[0] if nums and nums[0] in _MATRIX_OK else 1
     primaries = nums[1] if len(nums) > 1 and nums[1] not in (None, 0, 2) else 1
     transfer = nums[2] if len(nums) > 2 and nums[2] not in (None, 0, 2) else 1
+    # H.273 / VapourSynth _ColorRange: 0 = full (PC), 1 = limited (TV)
     color_range = nums[3] if len(nums) > 3 and nums[3] in (0, 1) else 1
     return matrix, primaries, transfer, color_range
 
@@ -44,6 +46,21 @@ def _pick_vulkan_gpu():
             return int(env)
         except ValueError:
             pass
+    # Prefer discrete GPU (NVIDIA 0x10de / AMD 0x1002) over Intel iGPU (0x8086) on hybrid laptops
+    try:
+        cards = sorted(glob.glob("/sys/class/drm/card[0-9]/device/vendor"))
+        vendors = []
+        for vf in cards:
+            try:
+                vendors.append(open(vf, "r", encoding="utf-8").read().strip().lower())
+            except OSError:
+                pass
+        if len(vendors) > 1:
+            for idx, v in enumerate(vendors):
+                if v in ("0x10de", "0x1002"):
+                    return idx
+    except Exception:
+        pass
     return 0
 
 
@@ -63,15 +80,37 @@ def _find_ncnn_model():
 
 
 def _compute_multi(src_fps):
-    # Exact clean cadence multipliers to reach ~60fps without irregular jitter:
-    # 23.976 / 24 -> 5/2 (59.94 / 60 fps); 25 -> 2 (50 fps); 29.97 / 30 -> 2 (59.94 / 60 fps)
+    # Exact clean cadence multipliers to preserve NTSC 1000/1001 cadence without 41.7s hitch:
+    # 23.976 (24000/1001) * 5/2 = 60000/1001 (59.94 fps)
+    # 24.000 * 5/2 = 60.00 fps; 25 * 2 = 50 fps; 29.97 * 2 = 59.94 fps
     if src_fps < 24.5:
         return Fraction(5, 2)
     return Fraction(2, 1)
 
 
+def _target_fps_pair(fps_num, fps_den, src_fps):
+    # Preserve exact 1000/1001 NTSC fractional cadence for NCNN-Vulkan RIFE (fixes 41.7s periodic judder!)
+    is_ntsc = (fps_den == 1001) or (abs(src_fps - 23.976) < 0.02) or (abs(src_fps - 29.97) < 0.02)
+    if abs(src_fps - 25.0) < 0.05:
+        return 50, 1
+    if is_ntsc:
+        return 60000, 1001
+    return 60, 1
+
+
+def _has_dynamic_hdr_rpu(src_clip):
+    # Never strip Dolby Vision RPU or HDR10+ dynamic metadata via sRGB-trained RIFE
+    try:
+        props = src_clip.get_frame(0).props
+        if "_DolbyVisionRPU" in props or "_HDR10Plus" in props:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _attach_scene_change_props(src_yuv, target_rgb):
-    # Ultra-lightweight 480x270 8-bit luma motion check (~0.2ms/frame) so anime cuts never morph/jelly
+    # Lightweight 480x270 8-bit luma motion check (~0.2ms/frame) so anime cuts never morph/jelly
     if not hasattr(core, "mv"):
         return target_rgb
     try:
@@ -89,7 +128,11 @@ core.max_cache_size = 1536
 
 c_fps = float(globals().get("container_fps", 0.0) or 0.0)
 if clip.fps_num <= 0 or clip.fps_den <= 0:
-    if c_fps > 1.0:
+    if abs(c_fps - 23.976) < 0.02:
+        clip = core.std.AssumeFPS(clip, fpsnum=24000, fpsden=1001)
+    elif abs(c_fps - 29.97) < 0.02:
+        clip = core.std.AssumeFPS(clip, fpsnum=30000, fpsden=1001)
+    elif c_fps > 1.0:
         clip = core.std.AssumeFPS(clip, fpsnum=int(round(c_fps * 1000)), fpsden=1000)
     else:
         clip = core.std.AssumeFPS(clip, fpsnum=24000, fpsden=1001)
@@ -102,7 +145,12 @@ out_fmt = (
     else vs.YUV420P16
 )
 
-if clip.width > 1920 or clip.height > 1080 or src_fps >= 48.0:
+# Safe bypass for >1080p, >=48fps, Dolby Vision IPTPQc2 (matrix==14), or dynamic RPU/HDR10+ metadata
+allow_hdr_rife = os.environ.get("LUMA_RIFE_ALLOW_HDR", "0").strip() == "1"
+is_pq_or_hlg = transfer in (16, 18)
+bypass_hdr = (matrix == 14) or _has_dynamic_hdr_rpu(clip) or (is_pq_or_hlg and not allow_hdr_rife)
+
+if clip.width > 1920 or clip.height > 1080 or src_fps >= 48.0 or bypass_hdr:
     clip.set_output()
 else:
     done = False
@@ -146,7 +194,6 @@ else:
                 except Exception:
                     has_cuda = False
                 if has_cuda:
-                    # Single-stream CUDA Graph avoids cuDNN 9.29 ConvTranspose multi-stream race inside mpv Vulkan/GL
                     streams = int(os.environ.get("LUMA_RIFE_STREAMS", "1") or "1")
                     backend = vsmlrt.Backend.ORT_CUDA(
                         device_id=0,
@@ -159,9 +206,11 @@ else:
 
             if backend is not None:
                 if clip.format is not None and clip.format.color_family != vs.RGB:
-                    rgb = core.resize.Bicubic(clip, format=vs.RGBH, matrix_in=matrix)
+                    rgb = core.resize.Bicubic(
+                        clip, format=vs.RGBH, matrix_in=matrix, range_in=color_range, range=0
+                    )
                 elif clip.format is not None and (clip.format.bits_per_sample != 16 or clip.format.sample_type != vs.FLOAT):
-                    rgb = core.resize.Bicubic(clip, format=vs.RGBH)
+                    rgb = core.resize.Bicubic(clip, format=vs.RGBH, range_in=color_range, range=0)
                 else:
                     rgb = clip
 
@@ -183,7 +232,9 @@ else:
                 if pad_w or pad_h:
                     interp = core.std.Crop(interp, right=pad_w, bottom=pad_h)
 
-                out = core.resize.Bicubic(interp, format=out_fmt, matrix=matrix)
+                out = core.resize.Bicubic(
+                    interp, format=out_fmt, matrix=matrix, range_in=0, range=color_range
+                )
                 out = core.std.SetFrameProps(
                     out,
                     _Matrix=matrix,
@@ -194,7 +245,7 @@ else:
                 out.set_output()
                 done = True
 
-    # Tier 3: Cross-vendor NCNN-Vulkan fallback (AMD / Intel / non-CUDA systems)
+    # Tier 3: Cross-vendor NCNN-Vulkan fallback (with 32px border padding + exact NTSC fps!)
     if not done:
         if not hasattr(core, "rife"):
             for plugin in (
@@ -210,17 +261,24 @@ else:
         ncnn_model = _find_ncnn_model()
         if hasattr(core, "rife") and ncnn_model:
             if clip.format is not None and clip.format.color_family != vs.RGB:
-                rgb = core.resize.Bicubic(clip, format=vs.RGBS, matrix_in=matrix)
+                rgb = core.resize.Bicubic(
+                    clip, format=vs.RGBS, matrix_in=matrix, range_in=color_range, range=0
+                )
             elif clip.format is not None and (clip.format.bits_per_sample != 32 or clip.format.sample_type != vs.FLOAT):
-                rgb = core.resize.Bicubic(clip, format=vs.RGBS)
+                rgb = core.resize.Bicubic(clip, format=vs.RGBS, range_in=color_range, range=0)
             else:
                 rgb = clip
             rgb = _attach_scene_change_props(clip, rgb)
+            pad_w = (32 - (rgb.width % 32)) % 32
+            pad_h = (32 - (rgb.height % 32)) % 32
+            if pad_w or pad_h:
+                rgb = core.std.AddBorders(rgb, right=pad_w, bottom=pad_h)
+            t_num, t_den = _target_fps_pair(clip.fps_num, clip.fps_den, src_fps)
             interp = core.rife.RIFE(
                 rgb,
                 model_path=ncnn_model,
-                fps_num=60,
-                fps_den=1,
+                fps_num=t_num,
+                fps_den=t_den,
                 gpu_id=_pick_vulkan_gpu(),
                 gpu_thread=2,
                 tta=False,
@@ -228,7 +286,11 @@ else:
                 sc=True,
                 skip=False,
             )
-            out = core.resize.Bicubic(interp, format=out_fmt, matrix=matrix)
+            if pad_w or pad_h:
+                interp = core.std.Crop(interp, right=pad_w, bottom=pad_h)
+            out = core.resize.Bicubic(
+                interp, format=out_fmt, matrix=matrix, range_in=0, range=color_range
+            )
             out = core.std.SetFrameProps(
                 out,
                 _Matrix=matrix,

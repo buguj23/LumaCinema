@@ -10,13 +10,17 @@
 #include "verify/VerificationServer.hpp"
 
 #include <QCommandLineParser>
+#include <QFileInfo>
 #include <QFont>
 #include <QFontDatabase>
 #include <QGuiApplication>
+#include <QLocalSocket>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QVariantMap>
 #include <clocale>
@@ -31,6 +35,39 @@ QString pickInstalledFont(const QStringList &candidates, const QString &fallback
         }
     }
     return fallback;
+}
+
+void maybeAutoStartHub(const QString &hubSockPath) {
+    if (qEnvironmentVariableIntValue("LUMA_NO_AUTOSPAWN_HUB") == 1) {
+        return;
+    }
+    // Check if luma-hub is already listening before trying to spawn
+    if (QFileInfo::exists(hubSockPath)) {
+        QLocalSocket probe;
+        probe.connectToServer(hubSockPath);
+        if (probe.waitForConnected(80)) {
+            probe.disconnectFromServer();
+            return;
+        }
+    }
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QStringList candidates = {
+        appDir + QStringLiteral("/luma-hub"),
+        appDir + QStringLiteral("/../hub/target/release/luma-hub"),
+        QStringLiteral("/usr/local/bin/luma-hub"),
+        QStringLiteral("/usr/bin/luma-hub"),
+    };
+    const QString inPath = QStandardPaths::findExecutable(QStringLiteral("luma-hub"));
+    if (!inPath.isEmpty() && !candidates.contains(inPath)) {
+        candidates << inPath;
+    }
+    for (const QString &bin : candidates) {
+        const QFileInfo fi(bin);
+        if (fi.exists() && fi.isExecutable()) {
+            QProcess::startDetached(bin, {});
+            return;
+        }
+    }
 }
 
 } // namespace
@@ -125,7 +162,13 @@ int main(int argc, char *argv[]) {
 
     const bool verifyEnabled = parser.isSet(enableVerifyOpt) || qEnvironmentVariableIntValue("LUMA_ENABLE_VERIFY") == 1;
     const QStringList posArgs = parser.positionalArguments();
-    const QString firstMedia = posArgs.isEmpty() ? QString() : luma::SingleInstanceGuard::normalizeMediaArg(posArgs.first());
+    QStringList normalizedMediaArgs;
+    normalizedMediaArgs.reserve(posArgs.size());
+    for (const QString &raw : posArgs) {
+        const QString norm = luma::SingleInstanceGuard::normalizeMediaArg(raw);
+        if (!norm.isEmpty()) normalizedMediaArgs << norm;
+    }
+    const QString firstMedia = normalizedMediaArgs.isEmpty() ? QString() : normalizedMediaArgs.first();
     const bool launchDirect = parser.isSet(directHdrOpt);
 
     // Single-instance desktop handoff: double-clicking a video in Dolphin/Nautilus
@@ -141,13 +184,18 @@ int main(int argc, char *argv[]) {
 
     qmlRegisterType<luma::MpvVideoItem>("LumaCinema", 1, 0, "MpvVideoItem");
 
+    // CRITICAL LIFETIME ORDER (LOG-01): declare `hub` BEFORE `player` so when main() exits,
+    // `~MpvPlayerController()` runs while `hub` is STILL alive to receive flushProgress()!
     luma::VulkanTelemetry vulkan;
     luma::PipeWireController pipewire;
+    luma::HubClient hub;
     luma::MpvPlayerController player(&vulkan, &pipewire);
     luma::MprisService mpris(&player);
-    luma::HubClient hub;
     luma::DesktopBridge desktop;
     luma::VerificationServer verifyServer(&player, verifyEnabled, parser.value(verifySockOpt));
+
+    // Auto-start luma-hub daemon on demand when launched outside systemd/run.sh (E2E-01)
+    maybeAutoStartHub(hub.socketPath());
 
     QObject::connect(&player, &luma::MpvPlayerController::progressSnapshot,
                      &hub, [&hub](const QString &path, const QString &title, double pos, double dur, int sourceId) {
@@ -157,6 +205,10 @@ int main(int argc, char *argv[]) {
                      &hub, [&hub, &player](const QString &path, double pos, double dur, int sourceId) {
                          hub.saveProgress(path, player.mediaTitle(), pos, dur, sourceId, true);
                      });
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub]() {
+        player.flushProgress();
+        hub.flushPending(350);
+    });
 
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("rounded"), new luma::RoundedImageProvider());
@@ -205,8 +257,19 @@ int main(int argc, char *argv[]) {
 
     QTimer::singleShot(120, &hub, &luma::HubClient::ping);
 
-    if (!firstMedia.isEmpty()) {
-        QTimer::singleShot(150, &player, [&player, firstMedia, launchDirect]() {
+    if (!normalizedMediaArgs.isEmpty()) {
+        QTimer::singleShot(150, &player, [&player, mainWindow, normalizedMediaArgs, firstMedia, launchDirect]() {
+            if (mainWindow) {
+                mainWindow->setProperty("currentRoute", QStringLiteral("player"));
+            }
+            if (normalizedMediaArgs.size() > 1) {
+                QStringList titles;
+                titles.reserve(normalizedMediaArgs.size());
+                for (const QString &p : normalizedMediaArgs) {
+                    titles << QFileInfo(p).completeBaseName();
+                }
+                player.setQueue(normalizedMediaArgs, titles, 0);
+            }
             if (launchDirect) {
                 player.loadMediaDirectHdr(firstMedia);
             } else {

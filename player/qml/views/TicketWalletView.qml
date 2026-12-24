@@ -41,17 +41,21 @@ Item {
             Layout.fillWidth: true; Layout.preferredHeight: 38
             Column {
                 anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 2
+                width: Math.max(120, parent.width - walletRightRow.implicitWidth - 20)
                 Text {
+                    width: parent.width; elide: Text.ElideRight
                     text: "我的观影票夹 (" + hub.tickets.length + ")"
                     color: Theme.ink1; font.pixelSize: 16; font.weight: Font.DemiBold
                 }
                 Text {
+                    width: parent.width; elide: Text.ElideRight
                     visible: hub.tickets.length > 0
                     text: "已珍藏 " + hub.tickets.length + " 张电影登机牌票根 · 平均评分 " + walletView.avgRating.toFixed(1) + " ★ · 支持一键导出 2× 高清 PNG"
                     color: Theme.ink3; font.pixelSize: 11
                 }
             }
             Row {
+                id: walletRightRow
                 anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter
                 spacing: 10
 
@@ -114,7 +118,6 @@ Item {
                     themeStyle: walletView.ticketTheme
                     serialIndex: Math.max(1, hub.tickets.length - index)
                     onDeleteRequested: function(id) { walletView.confirmDeleteTicket(id, modelData.title) }
-                    onPlayRequested: function(path, title, sourceId) { walletView.playMedia(path, 0, false, title, sourceId || 0) }
                     onInspectRequested: function(data, serial) { showcaseModal.present(data, serial) }
                 }
             }

@@ -109,7 +109,7 @@ QtObject {
     readonly property color theaterInk1:        "#f5f6f8"
     readonly property color theaterInk2:        "#a9afb9"
     readonly property color theaterGlassTint:   "#eb0d0f14"
-    readonly property color theaterGlassSolid:  "#f20d0f14"
+    readonly property color theaterGlassSolid:  "#ff090a0d"
     readonly property color theaterGlassBorder: "#28ffffff"
 
     // Semantic / Technical Spec Accents

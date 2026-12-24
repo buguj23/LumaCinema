@@ -42,9 +42,8 @@ Item {
     function popup(gx, gy, actionList) {
         actions = actionList || []
         selectedIndex = -1
-        var estH = Math.max(48, actions.length * 32 + 16)
-        menuX = Math.max(8, Math.min(gx, width - 216))
-        menuY = Math.max(8, Math.min(gy, height - estH - 8))
+        menuX = gx
+        menuY = gy
         open = true
         menuRoot.forceActiveFocus()
     }
@@ -66,9 +65,10 @@ Item {
     }
 
     Rectangle {
-        x: menuRoot.menuX
-        y: menuRoot.menuY
-        width: 208
+        id: menuCard
+        x: Math.max(8, Math.min(menuRoot.menuX, menuRoot.width - width - 8))
+        y: Math.max(8, Math.min(menuRoot.menuY, menuRoot.height - height - 8))
+        width: 212
         height: menuCol.implicitHeight + 12
         radius: 12
         color: Theme.bgRaised

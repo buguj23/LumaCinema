@@ -1,6 +1,7 @@
 #include "core/HwDecRouter.hpp"
 #include "core/MediaHelpers.hpp"
 #include "core/MediaLibraryModel.hpp"
+#include "core/SafeDispatch.hpp"
 #include "core/SingleInstanceGuard.hpp"
 #include "core/UrlSanitizer.hpp"
 #include "ipc/HubClient.hpp"
@@ -37,9 +38,33 @@ void testUrlSanitizer() {
     expect(UrlSanitizer::redact(QStringLiteral("https://admin:hunter2@nas.local:5244/dav/a.mkv?api_key=xyz&static=true")) ==
                QStringLiteral("https://nas.local:5244/dav/a.mkv?static=true"),
            "UrlSanitizer strips Basic Auth user:pass and api_key while preserving non-secret params");
+    expect(UrlSanitizer::redact(QStringLiteral("rtsp://cam:pw123@10.0.0.5:554/stream?X-Emby-Token=sec&X-Amz-Signature=deadbeef&v=1")) ==
+               QStringLiteral("rtsp://10.0.0.5:554/stream?v=1"),
+           "UrlSanitizer redacts extended schemes (rtsp://) and secret query params (X-Emby-Token, X-Amz-Signature)");
     expect(UrlSanitizer::redact(QStringLiteral("/home/user/Movies/Dune.mkv")) ==
                QStringLiteral("/home/user/Movies/Dune.mkv"),
            "UrlSanitizer leaves local filesystem paths untouched");
+}
+
+void testSafeDispatch() {
+    bool calledAfterDestroy = false;
+    bool calledWhileAlive = false;
+    {
+        QObject aliveObj;
+        auto emitter = std::make_shared<SafeEmitter<QObject>>(&aliveObj);
+        emitter->post([&](QObject *) { calledWhileAlive = true; });
+        QCoreApplication::processEvents();
+        expect(calledWhileAlive, "SafeEmitter delivers queued callback while owner is alive");
+    }
+    {
+        auto obj = std::make_unique<QObject>();
+        auto emitter = std::make_shared<SafeEmitter<QObject>>(obj.get());
+        emitter->post([&](QObject *) { calledAfterDestroy = true; });
+        emitter->invalidate();
+        obj.reset();
+        QCoreApplication::processEvents();
+        expect(!calledAfterDestroy, "SafeEmitter drops queued callback cleanly after owner invalidation/destruction");
+    }
 }
 
 void testHwDecRouter() {
@@ -80,34 +105,36 @@ void testHubClientDelayedResponseAndStaleOrder() {
     QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&srv]() {
         while (QLocalSocket *c = srv.nextPendingConnection()) {
             QObject::connect(c, &QLocalSocket::readyRead, c, [c]() {
-                const QByteArray raw = c->readLine();
-                const QJsonObject req = QJsonDocument::fromJson(raw).object();
-                const QString method = req.value(QStringLiteral("method")).toString();
-                const QJsonObject params = req.value(QStringLiteral("params")).toObject();
-                const int id = req.value(QStringLiteral("id")).toInt();
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
 
-                if (method == QStringLiteral("slow.ping")) {
-                    // Deliberately delay 1400ms (> 1.0s!) to verify the old 1.0s early-break bug is DEAD!
-                    QTimer::singleShot(1400, c, [c, id]() {
-                        QByteArray resp = QStringLiteral("{\"jsonrpc\":\"2.0\",\"id\":%1,\"result\":{\"delayed\":true}}\n")
-                                              .arg(id)
-                                              .toUtf8();
-                        c->write(resp);
-                        c->flush();
-                    });
-                } else if (method == QStringLiteral("library.list")) {
-                    const QString q = params.value(QStringLiteral("query")).toString();
-                    // First query "slow_old" takes 500ms; second query "fast_new" responds in 30ms.
-                    // HubClient sequence counter MUST ignore "slow_old" when it arrives late!
-                    const int delayMs = (q == QStringLiteral("slow_old")) ? 500 : 30;
-                    QTimer::singleShot(delayMs, c, [c, id, q]() {
-                        QByteArray resp = QStringLiteral("{\"jsonrpc\":\"2.0\",\"id\":%1,\"result\":{\"items\":[{\"title\":\"%2\"}]}}\n")
-                                              .arg(id)
-                                              .arg(q)
-                                              .toUtf8();
-                        c->write(resp);
-                        c->flush();
-                    });
+                    if (method == QStringLiteral("slow.ping")) {
+                        // Deliberately delay 1400ms (> 1.0s!) to verify the old 1.0s early-break bug is DEAD!
+                        QTimer::singleShot(1400, c, [c, id]() {
+                            QByteArray resp = QStringLiteral("{\"jsonrpc\":\"2.0\",\"id\":%1,\"result\":{\"delayed\":true}}\n")
+                                                  .arg(id)
+                                                  .toUtf8();
+                            c->write(resp);
+                            c->flush();
+                        });
+                    } else if (method == QStringLiteral("library.list")) {
+                        const QString q = params.value(QStringLiteral("query")).toString();
+                        // First query "slow_old" takes 500ms; second query "fast_new" responds in 30ms.
+                        // HubClient sequence counter MUST ignore "slow_old" when it arrives late!
+                        const int delayMs = (q == QStringLiteral("slow_old")) ? 500 : 30;
+                        QTimer::singleShot(delayMs, c, [c, id, q]() {
+                            QByteArray resp = QStringLiteral("{\"jsonrpc\":\"2.0\",\"id\":%1,\"result\":{\"items\":[{\"title\":\"%2\"}]}}\n")
+                                                  .arg(id)
+                                                  .arg(q)
+                                                  .toUtf8();
+                            c->write(resp);
+                            c->flush();
+                        });
+                    }
                 }
             });
             QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
@@ -172,6 +199,8 @@ void testMediaHelpersShadersAndSubtitles() {
            "MediaHelpers blocks path traversal in shader filename");
     expect(!MediaHelpers::isSafeShaderFilename(QStringLiteral("sub/Anime4K.glsl")),
            "MediaHelpers blocks subdirectories in shader filename");
+    expect(!MediaHelpers::isSafeShaderFilename(QStringLiteral("a:b.glsl")),
+           "MediaHelpers blocks colon list-delimiter injection in shader filename");
     expect(!MediaHelpers::isSafeShaderFilename(QStringLiteral("notes.txt")),
            "MediaHelpers rejects non-shader extensions");
 
@@ -199,27 +228,61 @@ void testMediaHelpersShadersAndSubtitles() {
     };
     touch(QStringLiteral("Subs/Kaguya_EP01/English.srt"));
     touch(QStringLiteral("Subs/Kaguya_EP01/简体双语.ass"));
+    touch(QStringLiteral("Subs/Kaguya_EP02.chs.ass")); // Must NOT leak into EP01!
     touch(QStringLiteral("Kaguya_EP01.jpn.srt"));
 
     const QStringList subs = MediaHelpers::discoverExternalSubtitles(videoPath);
-    expect(subs.size() == 3, "MediaHelpers discovers subtitles in both Subs/<stem>/ and parent dir");
+    expect(subs.size() == 3, "MediaHelpers discovers matching subtitles without cross-episode Subs/ leak");
     expect(subs.first().endsWith(QStringLiteral("简体双语.ass")),
            "MediaHelpers sorts Simplified Chinese ASS first in discovery results");
 
-    // Synced .lrc lyrics parsing (BOM, offset, multi-timestamp expansion, chronological sort)
+    // Synced .lrc lyrics parsing (BOM, bottom global [offset:], multi-timestamp, empty interlude)
     const QString lrcSample = QString::fromUtf8(
         "\xEF\xBB\xBF[ar:Luma]\n"
-        "[offset:500]\n"
         "[00:10.50][01:05.00]Chorus Line\n"
-        "[00:02.00]Intro Line\n");
+        "[00:02.00]Intro Line\n"
+        "[00:08.00]\n"
+        "[offset:500]\n");
     const QVariantList lyrics = MediaHelpers::parseLrcText(lrcSample);
-    expect(lyrics.size() == 3, "MediaHelpers::parseLrcText expands multi-timestamp LRC lines");
+    expect(lyrics.size() == 4, "MediaHelpers::parseLrcText expands multi-timestamp lines and preserves empty interlude");
     expect(lyrics.at(0).toMap().value(QStringLiteral("text")).toString() == QStringLiteral("Intro Line") &&
                qFuzzyCompare(lyrics.at(0).toMap().value(QStringLiteral("timeSec")).toDouble(), 1.5),
-           "MediaHelpers::parseLrcText applies [offset:ms] and sorts chronologically");
-    expect(lyrics.at(2).toMap().value(QStringLiteral("text")).toString() == QStringLiteral("Chorus Line") &&
-               qFuzzyCompare(lyrics.at(2).toMap().value(QStringLiteral("timeSec")).toDouble(), 64.5),
+           "MediaHelpers::parseLrcText applies bottom [offset:ms] globally and sorts chronologically");
+    expect(lyrics.at(1).toMap().value(QStringLiteral("text")).toString().isEmpty() &&
+               qFuzzyCompare(lyrics.at(1).toMap().value(QStringLiteral("timeSec")).toDouble(), 7.5),
+           "MediaHelpers::parseLrcText preserves interlude timestamp for lyrics clearing");
+    expect(lyrics.at(3).toMap().value(QStringLiteral("text")).toString() == QStringLiteral("Chorus Line") &&
+               qFuzzyCompare(lyrics.at(3).toMap().value(QStringLiteral("timeSec")).toDouble(), 64.5),
            "MediaHelpers::parseLrcText preserves expanded second chorus timestamp");
+
+    // UTF-16LE BOM & GB18030 LRC decoding
+    {
+        QFile u16(tmp.filePath(QStringLiteral("Utf16_Track.lrc")));
+        if (u16.open(QIODevice::WriteOnly)) {
+            QByteArray raw;
+            raw.append(char(0xFF));
+            raw.append(char(0xFE));
+            const QString txt = QStringLiteral("[00:03.00]UTF16 Lyric\n");
+            raw.append(reinterpret_cast<const char *>(txt.utf16()), txt.size() * 2);
+            u16.write(raw);
+            u16.close();
+        }
+        QFile f(tmp.filePath(QStringLiteral("Utf16_Track.flac")));
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write("fLaC");
+            f.close();
+        }
+        const QVariantList u16Lrc = MediaHelpers::loadSyncedLyricsForMedia(tmp.filePath(QStringLiteral("Utf16_Track.flac")));
+        expect(u16Lrc.size() == 1 && u16Lrc.first().toMap().value(QStringLiteral("text")).toString() == QStringLiteral("UTF16 Lyric"),
+               "MediaHelpers decodes UTF-16LE BOM sidecar .lrc files cleanly");
+
+        // GB18030 bytes for "[00:01.00]中文\n" (中=0xD6 0xD0, 文=0xCE 0xC4)
+        QByteArray gbRaw("[00:01.00]");
+        gbRaw.append("\xD6\xD0\xCE\xC4\n", 5);
+        const QString gbDecoded = MediaHelpers::decodeLrcBytes(gbRaw);
+        expect(gbDecoded.contains(QStringLiteral("中文")),
+               "MediaHelpers::decodeLrcBytes decodes legacy GB18030/GBK Chinese lyrics");
+    }
 
     const QString flacPath = tmp.filePath(QStringLiteral("Midnight_Jazz.flac"));
     {
@@ -350,6 +413,28 @@ void testMediaLibraryModel() {
                s2024Eps.at(2).toMap().value(QStringLiteral("seasonEpisode")).toString() == QStringLiteral("S01E20") &&
                s2024Eps.at(3).toMap().value(QStringLiteral("seasonEpisode")).toString() == QStringLiteral("S01E100"),
            "MediaLibraryModel sorts episodes naturally (S01E20 before S01E100)");
+
+    // v0.5 Cross-year multi-season merge (S01 2023 + S02 2025 merge while 1999 reboot stays separate!)
+    MediaLibraryModel v05Model;
+    auto s1 = makeItem(QStringLiteral("/v/arc_s1.mkv"), QStringLiteral("Arcane"), QStringLiteral("S01E01"));
+    s1[QStringLiteral("year")] = 2023;
+    s1[QStringLiteral("progress")] = 0.4;
+    s1[QStringLiteral("lastPlayedAt")] = QStringLiteral("2026-12-20 10:00:00");
+    auto s2 = makeItem(QStringLiteral("/v/arc_s2.mkv"), QStringLiteral("Arcane"), QStringLiteral("S02E01"));
+    s2[QStringLiteral("year")] = 2025;
+    s2[QStringLiteral("progress")] = 0.2;
+    s2[QStringLiteral("lastPlayedAt")] = QStringLiteral("2026-12-24 21:00:00");
+    auto sOld = makeItem(QStringLiteral("/v/arc_1999.mkv"), QStringLiteral("Arcane"), QStringLiteral("S01E01"));
+    sOld[QStringLiteral("year")] = 1999;
+    v05Model.setRawItems(QVariantList{s1, s2, sOld});
+    expect(v05Model.rowCount() == 2,
+           "MediaLibraryModel merges multi-season S01(2023)+S02(2025) while keeping 1999 reboot separate");
+    QVariantMap mergedArc;
+    for (int i = 0; i < v05Model.rowCount(); ++i) {
+        if (v05Model.itemAt(i).value(QStringLiteral("episodeCount")).toInt() == 2) mergedArc = v05Model.itemAt(i);
+    }
+    expect(mergedArc.value(QStringLiteral("seasonEpisode")).toString() == QStringLiteral("S02E01"),
+           "MediaLibraryModel prefers most recently played in-progress episode (lastPlayedAt)");
 }
 
 void testSingleInstanceGuard() {
@@ -413,6 +498,7 @@ void testSingleInstanceGuard() {
 int main(int argc, char *argv[]) {
     QCoreApplication app(argc, argv);
     testUrlSanitizer();
+    testSafeDispatch();
     testHwDecRouter();
     testDesktopBridgeSanitize();
     testMediaHelpersShadersAndSubtitles();

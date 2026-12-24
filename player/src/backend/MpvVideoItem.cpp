@@ -62,10 +62,13 @@ public:
         fmt.setAttachment(QOpenGLFramebufferObject::NoAttachment);
         fmt.setInternalTextureFormat(GL_RGBA16F);
         auto *fbo = new QOpenGLFramebufferObject(size, fmt);
-        if (!fbo->isValid()) {
+        if (fbo->isValid()) {
+            m_fboInternalFormat = GL_RGBA16F;
+        } else {
             delete fbo;
             fmt.setInternalTextureFormat(GL_RGBA8);
             fbo = new QOpenGLFramebufferObject(size, fmt);
+            m_fboInternalFormat = GL_RGBA8;
         }
         return fbo;
     }
@@ -124,10 +127,10 @@ public:
             .fbo = static_cast<int>(fbo->handle()),
             .w = fbo->width(),
             .h = fbo->height(),
-            .internal_format = 0,
+            .internal_format = static_cast<int>(m_fboInternalFormat),
         };
         int flipY = 0;
-        int depth = 16;
+        int depth = (m_fboInternalFormat == GL_RGBA16F) ? 16 : 8;
         mpv_render_param params[] = {
             {MPV_RENDER_PARAM_OPENGL_FBO, &mpvFbo},
             {MPV_RENDER_PARAM_FLIP_Y, &flipY},
@@ -157,6 +160,7 @@ private:
     std::shared_ptr<MpvRenderBridge> m_bridge;
     mpv_render_context *m_renderCtx = nullptr;
     CallbackContext *m_cbCtx = nullptr;
+    GLenum m_fboInternalFormat = GL_RGBA16F;
 };
 
 } // namespace

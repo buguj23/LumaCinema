@@ -7,7 +7,7 @@ mod vfs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 fn runtime_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
@@ -17,17 +17,29 @@ fn runtime_dir() -> PathBuf {
     }
     #[cfg(unix)]
     {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let uid = std::fs::metadata("/proc/self")
-            .map(|m| {
-                use std::os::unix::fs::MetadataExt;
-                m.uid()
-            })
+            .map(|m| m.uid())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!("lumacinema-uid-{uid}"));
-        let _ = std::fs::create_dir_all(&dir);
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        dir
+        let safe_existing = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid,
+            Err(_) => {
+                std::fs::create_dir(&dir).is_ok()
+                    && std::fs::symlink_metadata(&dir)
+                        .map(|m| !m.file_type().is_symlink() && m.is_dir() && m.uid() == uid)
+                        .unwrap_or(false)
+            }
+        };
+        if safe_existing {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            return dir;
+        }
+        // Fallback to private directory inside user data dir if /tmp path was hijacked or symlinked
+        let fallback = data_dir().join("run");
+        let _ = std::fs::create_dir_all(&fallback);
+        let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700));
+        fallback
     }
     #[cfg(not(unix))]
     {
@@ -46,32 +58,38 @@ fn data_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(".lumacinema"))
 }
 
-/// Atomically creates `mcp.token` with strict `0600` permissions from creation (zero TOCTOU window!).
-fn load_or_create_mcp_token(dir: &Path) -> String {
+/// Atomically creates `mcp.token` with strict `0600` permissions using OS CSPRNG (`getrandom`).
+/// Also repairs permissions on any pre-existing `mcp.token` file.
+fn load_or_create_mcp_token(dir: &Path) -> Result<String, std::io::Error> {
     if let Ok(env_tok) = std::env::var("LUMA_MCP_TOKEN")
         && !env_tok.trim().is_empty()
     {
-        return env_tok.trim().to_string();
+        return Ok(env_tok.trim().to_string());
     }
-    let _ = std::fs::create_dir_all(dir);
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
     let token_path = dir.join("mcp.token");
     if let Ok(existing) = std::fs::read_to_string(&token_path) {
         let t = existing.trim();
         if t.len() >= 24 {
-            return t.to_string();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+            }
+            return Ok(t.to_string());
         }
     }
 
     let mut bytes = [0u8; 32];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut bytes);
-    } else {
-        let ts = chrono::Local::now().timestamp_nanos_opt().unwrap_or(0) as u64;
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = ts.wrapping_mul(6364136223846793005).rotate_left((i * 7) as u32) as u8;
-        }
-    }
+    getrandom::fill(&mut bytes).map_err(|e| {
+        std::io::Error::other(format!("OS CSPRNG failure generating MCP token: {e}"))
+    })?;
     let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
 
     let tmp_path = dir.join(format!(".mcp.token.tmp.{}", std::process::id()));
@@ -82,24 +100,35 @@ fn load_or_create_mcp_token(dir: &Path) -> String {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    if let Ok(mut file) = opts.open(&tmp_path) {
-        if file.write_all(format!("{token}\n").as_bytes()).is_ok() && file.sync_all().is_ok() {
-            let _ = std::fs::rename(&tmp_path, &token_path);
-        } else {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
+    let write_res = opts.open(&tmp_path).and_then(|mut file| {
+        file.write_all(format!("{token}\n").as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp_path, &token_path)
+    });
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        eprintln!(
+            "[luma-hub] Warning: failed to persist MCP token to {}: {e}",
+            token_path.display()
+        );
     }
-    token
+    Ok(token)
 }
 
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(e) => {
+                eprintln!("[luma-hub] Warning: failed to install SIGTERM handler: {e}");
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
     #[cfg(not(unix))]
@@ -141,30 +170,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let token = load_or_create_mcp_token(&ddir);
+    let token = load_or_create_mcp_token(&ddir)?;
     let token_path = ddir.join("mcp.token");
     let mcp_port = std::env::var("LUMA_MCP_PORT").unwrap_or_else(|_| "47800".into());
     let mcp_bind = format!("127.0.0.1:{mcp_port}");
 
-    let db_mcp = db.clone();
-    let td_mcp = thumb_dir.clone();
-    let tok_mcp = token.clone();
-    let ro_mcp = mcp_read_only.clone();
-    let bind_mcp = mcp_bind.clone();
-    tokio::spawn(async move {
-        if let Err(e) = mcp::run_mcp_http_server(&bind_mcp, db_mcp, verify_sock, td_mcp, tok_mcp, ro_mcp).await {
-            eprintln!("[luma-hub] Warning: MCP HTTP server unavailable on {bind_mcp}: {e}");
+    // Pre-bind MCP TcpListener so ephemeral port (`LUMA_MCP_PORT=0`) reports the actual assigned port
+    let (mcp_endpoint, mcp_listener) = match tokio::net::TcpListener::bind(&mcp_bind).await {
+        Ok(listener) => {
+            let actual = listener
+                .local_addr()
+                .map(|a| format!("http://{a}/mcp"))
+                .unwrap_or_else(|_| format!("http://{mcp_bind}/mcp"));
+            (actual, Some(listener))
         }
-    });
+        Err(e) => {
+            eprintln!("[luma-hub] Warning: MCP HTTP server unavailable on {mcp_bind}: {e}");
+            (String::new(), None)
+        }
+    };
+
+    if let Some(listener) = mcp_listener {
+        let db_mcp = db.clone();
+        let td_mcp = thumb_dir.clone();
+        let tok_mcp = token.clone();
+        let ro_mcp = mcp_read_only.clone();
+        let ep_mcp = mcp_endpoint.clone();
+        tokio::spawn(async move {
+            if let Err(e) = mcp::serve_mcp_http_listener(
+                listener,
+                &ep_mcp,
+                db_mcp,
+                verify_sock,
+                td_mcp,
+                tok_mcp,
+                ro_mcp,
+            )
+            .await
+            {
+                eprintln!("[luma-hub] Warning: MCP HTTP server stopped: {e}");
+            }
+        });
+    }
 
     let mcp_ctx = api::McpRuntimeInfo {
-        endpoint: format!("http://{mcp_bind}/mcp"),
+        endpoint: mcp_endpoint,
         token_path: token_path.to_string_lossy().to_string(),
         token,
-        read_only: mcp_read_only.clone(),
+        read_only: mcp_read_only,
     };
-    let _ = mcp_read_only.load(Ordering::Relaxed);
 
+    let db_shutdown = db.clone();
     tokio::select! {
         res = api::run_unix_rpc_server(hub_sock.clone(), db, thumb_dir, mcp_ctx) => {
             if let Err(e) = res {
@@ -173,10 +229,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         _ = wait_for_shutdown_signal() => {
-            eprintln!("[luma-hub] Received shutdown signal (SIGINT/SIGTERM), cleaning up socket...");
+            eprintln!("[luma-hub] Received shutdown signal (SIGINT/SIGTERM), checkpointing WAL & cleaning up socket...");
         }
     }
 
+    let _ = db_shutdown.checkpoint_wal();
     let _ = std::fs::remove_file(&hub_sock);
     Ok(())
 }
@@ -191,10 +248,20 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("luma_tok_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let tok = load_or_create_mcp_token(&dir);
+        let tok = load_or_create_mcp_token(&dir).unwrap();
         assert_eq!(tok.len(), 64);
         let meta = std::fs::metadata(dir.join("mcp.token")).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        // Existing token with loose permissions is tightened back to 0600
+        std::fs::set_permissions(
+            dir.join("mcp.token"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let tok2 = load_or_create_mcp_token(&dir).unwrap();
+        assert_eq!(tok, tok2);
+        let meta2 = std::fs::metadata(dir.join("mcp.token")).unwrap();
+        assert_eq!(meta2.permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

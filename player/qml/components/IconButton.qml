@@ -97,11 +97,8 @@ Item {
         Row {
             id: row
             anchors.verticalCenter: parent.verticalCenter
-            anchors.horizontalCenter: btn.fullWidth ? undefined : parent.horizontalCenter
-            anchors.left: btn.fullWidth ? parent.left : undefined
-            anchors.right: btn.fullWidth ? parent.right : undefined
-            anchors.leftMargin: btn.fullWidth ? 10 : 0
-            anchors.rightMargin: btn.fullWidth ? 10 : 0
+            x: btn.fullWidth ? 10 : Math.round((parent.width - implicitWidth) * 0.5)
+            width: btn.fullWidth ? Math.max(0, parent.width - 20) : implicitWidth
             spacing: 6
 
             VectorIcon {

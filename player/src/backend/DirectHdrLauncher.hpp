@@ -2,14 +2,18 @@
 
 #include "core/SafeDispatch.hpp"
 
+#include <QByteArray>
 #include <QJsonArray>
+#include <QList>
 #include <QObject>
 #include <QProcess>
 #include <QString>
 #include <QStringList>
+#include <QVariantMap>
 #include <atomic>
 #include <memory>
 
+class QLocalSocket;
 class QTimer;
 
 namespace luma {
@@ -96,6 +100,7 @@ signals:
     void activeChanged(bool active);
     void pausedChanged(bool paused);
     void positionSynced(double positionSec, bool finalSync);
+    void telemetrySynced(const QVariantMap &telemetry);
     void processError(const QString &message);
 
 private:
@@ -103,11 +108,19 @@ private:
     static QString findWorkingMpvBinary(QString *diagOut = nullptr);
     static QString sanitizeHeaderValue(const QString &raw);
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
+    void ensureIpcConnected();
+    void resetIpcSocket();
+    void flushIpcQueue();
+    void onIpcReadyRead();
     void pollStateAsync();
     void cleanupTempFiles();
 
     QProcess *m_proc = nullptr;
+    QLocalSocket *m_ipcSock = nullptr;
+    QByteArray m_ipcReadBuf;
+    QList<QByteArray> m_ipcQueue;
     QTimer *m_pollTimer = nullptr;
+    QTimer *m_ipcConnectTimer = nullptr;
     QString m_ipcPath;
     QString m_headerCfgPath;
     QString m_hwdecReason;

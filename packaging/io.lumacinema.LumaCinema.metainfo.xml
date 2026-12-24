@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>io.lumacinema.LumaCinema</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT</project_license>
+  <project_license>MIT AND LGPL-3.0-or-later</project_license>
 
   <name>LumaCinema</name>
   <summary>Linux-first Wayland/Vulkan HDR cinema player and local media library</summary>
@@ -10,7 +10,9 @@
   <developer id="io.lumacinema">
     <name>LumaCinema Contributors</name>
   </developer>
-  <url type="homepage">https://lumacinema.io</url>
+  <url type="homepage">https://github.com/buguj23/LumaCinema</url>
+  <url type="bugtracker">https://github.com/buguj23/LumaCinema/issues</url>
+  <url type="vcs-browser">https://github.com/buguj23/LumaCinema</url>
 
   <description>
     <p>
@@ -57,7 +59,19 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="0.3.0" date="2026-12-24">
+    <release version="0.5.0" date="2026-12-24">
+      <description>
+        <p>
+          Full 19-dimension security, color science, reliability, and UI hardening release:
+          exact BT.2020 Oklab gamut clipping and BT.1886 EOTF, TPDF dithering, HLG/PQ-aware
+          Direct HDR post-processing, hardened MCP 2025-06-18 HTTP/stdio security, SSRF-safe
+          VFS redirects, unmounted-drive anti-wipe protection, persistent ordered Direct HDR
+          IPC with full feature parity, hoisted library popovers, undoable history removal,
+          and complete MIT/LGPLv3 license packaging.
+        </p>
+      </description>
+    </release>
+    <release version="0.3.0" date="2026-12-23">
       <description>
         <p>
           Introduces SQLite WAL concurrent read pool, native C++ MediaLibraryModel with

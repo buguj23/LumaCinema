@@ -9,10 +9,18 @@
 #include <QJsonDocument>
 #include <QLocalSocket>
 #include <algorithm>
+#include <cmath>
+#include <memory>
 
 namespace luma {
 
 namespace {
+
+constexpr qint64 kMaxVerifyLineBytes = 1024 * 1024; // 1 MiB cap per IPC client buffer
+
+double srgbToLinear(double s) {
+    return (s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4);
+}
 
 qint64 readVmRssKB() {
     QFile f(QStringLiteral("/proc/self/status"));
@@ -71,9 +79,21 @@ void VerificationServer::setWindow(QQuickWindow *window) {
 
 void VerificationServer::onNewConnection() {
     while (QLocalSocket *sock = m_server.nextPendingConnection()) {
-        connect(sock, &QLocalSocket::readyRead, this, [this, sock]() {
-            while (sock->canReadLine()) {
-                const QByteArray line = sock->readLine().trimmed();
+        auto readBuf = std::make_shared<QByteArray>();
+        connect(sock, &QLocalSocket::readyRead, this, [this, sock, readBuf]() {
+            readBuf->append(sock->readAll());
+            if (readBuf->size() > kMaxVerifyLineBytes) {
+                sock->write("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request exceeds 1 MiB limit\"}}\n");
+                sock->flush();
+                sock->disconnectFromServer();
+                readBuf->clear();
+                return;
+            }
+            while (true) {
+                const int nl = readBuf->indexOf('\n');
+                if (nl < 0) break;
+                const QByteArray line = readBuf->left(nl).trimmed();
+                readBuf->remove(0, nl + 1);
                 if (line.isEmpty()) continue;
 
                 QJsonParseError err{};
@@ -133,7 +153,7 @@ QJsonObject VerificationServer::captureCompositedFrame(const QJsonObject &params
     const QImage rgb = img.convertToFormat(QImage::Format_RGBA8888);
     const bool saved = rgb.save(savePath, "PNG");
 
-    double lumaSum = 0.0, leftLuma = 0.0, rightLuma = 0.0;
+    double lumaSum = 0.0, linLumaSum = 0.0, leftLuma = 0.0, rightLuma = 0.0;
     uint64_t nonBlack = 0, samples = 0, leftN = 0, rightN = 0;
     const int step = std::max(1, rgb.width() / 240);
     const int midX = rgb.width() / 2;
@@ -144,7 +164,9 @@ QJsonObject VerificationServer::captureCompositedFrame(const QJsonObject &params
             const double g = row[x * 4 + 1] / 255.0;
             const double b = row[x * 4 + 2] / 255.0;
             const double yLuma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            const double yLin = 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
             lumaSum += yLuma;
+            linLumaSum += yLin;
             if (y > rgb.height() * 0.15 && y < rgb.height() * 0.80) {
                 if (x < midX - 20) { leftLuma += yLuma; ++leftN; }
                 else if (x > midX + 20) { rightLuma += yLuma; ++rightN; }
@@ -159,6 +181,7 @@ QJsonObject VerificationServer::captureCompositedFrame(const QJsonObject &params
     out[QStringLiteral("width")] = rgb.width();
     out[QStringLiteral("height")] = rgb.height();
     out[QStringLiteral("meanLuminance")] = samples > 0 ? (lumaSum / static_cast<double>(samples)) : 0.0;
+    out[QStringLiteral("linearMeanLuminance")] = samples > 0 ? (linLumaSum / static_cast<double>(samples)) : 0.0;
     out[QStringLiteral("leftMeanLuminance")] = leftN > 0 ? (leftLuma / static_cast<double>(leftN)) : 0.0;
     out[QStringLiteral("rightMeanLuminance")] = rightN > 0 ? (rightLuma / static_cast<double>(rightN)) : 0.0;
     out[QStringLiteral("nonBlackRatio")] = samples > 0 ? (static_cast<double>(nonBlack) / static_cast<double>(samples)) : 0.0;
@@ -193,7 +216,9 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
                                 params.value(QStringLiteral("title")).toString());
         } else if (action == QStringLiteral("load_live")) {
             m_player->loadLiveChannel(params.value(QStringLiteral("path")).toString(),
-                                      params.value(QStringLiteral("title")).toString());
+                                      params.value(QStringLiteral("title")).toString(),
+                                      params.value(QStringLiteral("userAgent")).toString(),
+                                      params.value(QStringLiteral("referrer")).toString());
         } else if (action == QStringLiteral("play")) {
             m_player->setPaused(false);
         } else if (action == QStringLiteral("pause")) {
@@ -248,7 +273,10 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
         } else if (action == QStringLiteral("select_sub")) {
             m_player->selectSubtitleTrack(params.value(QStringLiteral("id")).toInt());
         } else if (action == QStringLiteral("tone_mapping")) {
-            m_player->setToneMapping(params.value(QStringLiteral("curve")).toString());
+            const QString curve = params.contains(QStringLiteral("curve"))
+                                      ? params.value(QStringLiteral("curve")).toString()
+                                      : params.value(QStringLiteral("mode")).toString();
+            m_player->setToneMapping(curve);
         } else if (action == QStringLiteral("direct_hdr")) {
             if (params.value(QStringLiteral("enabled")).toBool(true)) m_player->launchCinemaDirectHdr();
             else m_player->stopCinemaDirectHdr();

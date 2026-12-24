@@ -2,11 +2,11 @@ pub mod nfo;
 
 use crate::db::{LibraryDb, MediaItem};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::Semaphore;
@@ -14,6 +14,7 @@ use walkdir::WalkDir;
 
 static GLOBAL_THUMB_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static GLOBAL_PREVIEW_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static GLOBAL_BARCODE_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static INFLIGHT_SINGLE_ENRICH: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static PENDING_THUMBS: AtomicUsize = AtomicUsize::new(0);
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -23,11 +24,32 @@ fn inflight_single_enrich() -> &'static Mutex<HashSet<String>> {
 }
 
 fn thumb_semaphore() -> Arc<Semaphore> {
-    GLOBAL_THUMB_SEM.get_or_init(|| Arc::new(Semaphore::new(2))).clone()
+    GLOBAL_THUMB_SEM
+        .get_or_init(|| Arc::new(Semaphore::new(2)))
+        .clone()
 }
 
 fn preview_semaphore() -> Arc<Semaphore> {
-    GLOBAL_PREVIEW_SEM.get_or_init(|| Arc::new(Semaphore::new(2))).clone()
+    GLOBAL_PREVIEW_SEM
+        .get_or_init(|| Arc::new(Semaphore::new(2)))
+        .clone()
+}
+
+fn barcode_semaphore() -> Arc<Semaphore> {
+    GLOBAL_BARCODE_SEM
+        .get_or_init(|| Arc::new(Semaphore::new(4)))
+        .clone()
+}
+
+/// Prefix local media paths with `file:` so filenames beginning with `-` or containing protocol-like
+/// colons can NEVER inject CLI options or invoke unexpected FFmpeg protocol handlers!
+fn ffmpeg_input_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.starts_with("file:") {
+        raw.into_owned()
+    } else {
+        format!("file:{raw}")
+    }
 }
 
 pub fn pending_thumb_count() -> usize {
@@ -42,8 +64,8 @@ impl Drop for PendingGuard {
 }
 
 const MEDIA_EXTS: &[&str] = &[
-    "mkv", "mp4", "m4v", "mov", "ts", "m2ts", "webm", "avi", "flv", "wmv", "iso", "strm",
-    "flac", "alac", "wav", "ape", "wv", "dsf", "dff", "mp3", "aac", "opus", "ogg",
+    "mkv", "mp4", "m4v", "mov", "ts", "m2ts", "webm", "avi", "flv", "wmv", "iso", "strm", "flac",
+    "alac", "wav", "ape", "wv", "dsf", "dff", "mp3", "aac", "opus", "ogg",
 ];
 
 const NON_THUMB_EXTS: &[&str] = &[
@@ -72,7 +94,8 @@ pub fn browse_local_dir(dir: &Path) -> Vec<BrowseEntry> {
         if name.starts_with('.') {
             continue;
         }
-        let meta = ent.metadata().ok();
+        // Follow symlinks when browsing local directories so symlinked media drives appear cleanly
+        let meta = std::fs::metadata(&p).ok();
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let is_media = !is_dir
@@ -133,7 +156,11 @@ pub struct PendingEnrichJob {
 /// Returns `(indexed, pruned, pending_enrichment_jobs)` so both ffprobe stream probing (even for
 /// files with local `poster.jpg` or audio-only tracks) and thumbnail generation run asynchronously
 /// in a bounded, timeout-protected background worker queue.
-pub fn scan_directory(db: &LibraryDb, root: &Path, thumb_cache_dir: &Path) -> (usize, usize, Vec<PendingEnrichJob>) {
+pub fn scan_directory(
+    db: &LibraryDb,
+    root: &Path,
+    thumb_cache_dir: &Path,
+) -> (usize, usize, Vec<PendingEnrichJob>) {
     if !root.exists() {
         return (0, 0, Vec::new());
     }
@@ -142,10 +169,11 @@ pub fn scan_directory(db: &LibraryDb, root: &Path, thumb_cache_dir: &Path) -> (u
     let _ = db.add_folder_bookmark("", &root_str);
 
     let mut batch: Vec<MediaItem> = Vec::new();
-    let mut needs_thumb_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut needs_thumb_set: HashSet<String> = HashSet::new();
+    let mut dir_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
 
     for entry in WalkDir::new(root)
-        .follow_links(true)
+        .follow_links(false)
         .max_depth(8)
         .into_iter()
         .filter_map(|e| e.ok())
@@ -162,13 +190,20 @@ pub fn scan_directory(db: &LibraryDb, root: &Path, thumb_cache_dir: &Path) -> (u
             continue;
         }
 
-        let file_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled");
+        let file_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled");
         let is_extra = is_extra_media_path(path, root, file_name);
         let mut meta = parse_filename_metadata(file_name, &ext);
         // For clean BDRip filenames (e.g. `Chou Kaguya-hime!.mkv` inside `[H-Enc] ... (BDRip 1080p HEVC FLAC)`),
         // inherit technical badges from immediate parent folder ONLY for main features (never for Extra/Menu.mkv!)
-        if !is_extra && meta.badges.is_empty()
-            && let Some(parent_name) = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str())
+        if !is_extra
+            && meta.badges.is_empty()
+            && let Some(parent_name) = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
         {
             let parent_meta = parse_filename_metadata(parent_name, &ext);
             for b in parent_meta.badges {
@@ -180,9 +215,17 @@ pub fn scan_directory(db: &LibraryDb, root: &Path, thumb_cache_dir: &Path) -> (u
                 meta.year = parent_meta.year;
             }
         }
-        let size_bytes = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
-        let (mut poster_path, backdrop_path, clearlogo_path) = find_local_artwork(path, file_name);
-        let nfo_meta = nfo::find_and_parse_nfo(path, file_name, is_extra);
+        let fmeta = entry.metadata().ok();
+        let size_bytes = fmeta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
+        let mtime_sec = fmeta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let (mut poster_path, backdrop_path, clearlogo_path) =
+            find_local_artwork_cached(path, file_name, &mut dir_cache);
+        let nfo_meta = nfo::find_and_parse_nfo_in_root(path, Some(root), file_name, is_extra);
         // For TV episodes (`SxxExx` or `<episodedetails>`), keep the series title intact
         // (`<showtitle>` / `tvshow.nfo` > parsed filename series name) so MediaLibraryModel
         // groups all episodes of the show cleanly instead of splitting by per-episode title!
@@ -238,6 +281,13 @@ pub fn scan_directory(db: &LibraryDb, root: &Path, thumb_cache_dir: &Path) -> (u
             rating: nfo_meta.rating,
             clearlogo_path,
             accent_color: String::new(),
+            genres: nfo_meta.genres,
+            director: nfo_meta.director,
+            studio: nfo_meta.studio,
+            actors: nfo_meta.actors,
+            tmdb_id: nfo_meta.tmdb_id,
+            imdb_id: nfo_meta.imdb_id,
+            mtime_sec,
         });
     }
 
@@ -271,7 +321,11 @@ pub fn scan_directory(db: &LibraryDb, root: &Path, thumb_cache_dir: &Path) -> (u
 
 /// Spawns globally bounded background thumbnail + ffprobe metadata + embedded cover + ambient color enrichment
 /// (max 2 concurrent workers across ALL scans, atomic `.tmp` rename, duration-proportional seek, live pending counter).
-pub fn spawn_background_thumbnails(db: LibraryDb, jobs: Vec<PendingEnrichJob>, thumb_cache_dir: PathBuf) {
+pub fn spawn_background_thumbnails(
+    db: LibraryDb,
+    jobs: Vec<PendingEnrichJob>,
+    thumb_cache_dir: PathBuf,
+) {
     if jobs.is_empty() {
         return;
     }
@@ -292,7 +346,13 @@ pub fn spawn_background_thumbnails(db: LibraryDb, jobs: Vec<PendingEnrichJob>, t
                 };
                 let probe = probe_media_info(&job.path).await;
                 let mut thumb = if job.needs_thumb {
-                    generate_thumbnail_with_duration_async(&job.path, &cache_c, probe.duration_sec, probe.is_hdr).await
+                    generate_thumbnail_with_duration_async(
+                        &job.path,
+                        &cache_c,
+                        probe.duration_sec,
+                        probe.is_hdr,
+                    )
+                    .await
                 } else {
                     None
                 };
@@ -311,8 +371,12 @@ pub fn spawn_background_thumbnails(db: LibraryDb, jobs: Vec<PendingEnrichJob>, t
                     Some(ref ap) => extract_image_accent_hex(ap).await,
                     None => None,
                 };
-                if thumb.is_some() || probe.duration_sec.is_some() || !probe.badges.is_empty() || accent.is_some() {
-                    let mp = job.path.to_string_lossy().to_string();
+                let mp = job.path.to_string_lossy().to_string();
+                if thumb.is_some()
+                    || probe.duration_sec.is_some()
+                    || !probe.badges.is_empty()
+                    || accent.is_some()
+                {
                     let _ = tokio::task::spawn_blocking(move || {
                         db_c.update_probed_metadata(
                             &mp,
@@ -323,6 +387,9 @@ pub fn spawn_background_thumbnails(db: LibraryDb, jobs: Vec<PendingEnrichJob>, t
                         )
                     })
                     .await;
+                } else {
+                    let _ =
+                        tokio::task::spawn_blocking(move || db_c.mark_enrichment_done(&mp)).await;
                 }
             }));
         }
@@ -342,6 +409,7 @@ struct ProbedMedia {
 }
 
 async fn probe_media_info(media_path: &Path) -> ProbedMedia {
+    let input_arg = ffmpeg_input_arg(media_path);
     let mut cmd = TokioCommand::new("ffprobe");
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
@@ -353,7 +421,7 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
             "format=duration:stream=index,codec_type,codec_name,width,height,pix_fmt,color_transfer,bits_per_raw_sample,sample_rate,profile:stream_disposition=attached_pic:stream_side_data",
             "-of",
             "json",
-            &media_path.to_string_lossy(),
+            &input_arg,
         ]);
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
         return ProbedMedia::default();
@@ -386,7 +454,11 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
     if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
         for s in streams {
             let ctype = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
-            let cname = s.get("codec_name").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+            let cname = s
+                .get("codec_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let attached_pic = s
                 .get("disposition")
                 .and_then(|d| d.get("attached_pic"))
@@ -394,12 +466,15 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
                 .unwrap_or(0)
                 != 0;
             if attached_pic && info.attached_pic_stream_index.is_none() {
-                info.attached_pic_stream_index = s.get("index").and_then(|v| v.as_u64()).map(|n| n as u32);
+                info.attached_pic_stream_index =
+                    s.get("index").and_then(|v| v.as_u64()).map(|n| n as u32);
             }
             if ctype == "video" && !attached_pic {
                 let w = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
                 let h = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
-                if w >= 3600 || h >= 2000 {
+                if w >= 7200 || h >= 4000 {
+                    push_badge("8K");
+                } else if w >= 3600 || h >= 2000 {
                     push_badge("4K");
                 } else if w >= 1800 || h >= 1000 {
                     push_badge("1080P");
@@ -414,16 +489,40 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
                     _ => {}
                 }
 
-                let pix = s.get("pix_fmt").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
-                let bits = s.get("bits_per_raw_sample").and_then(|v| v.as_str()).unwrap_or("");
-                if pix.contains("10le") || pix.contains("10be") || pix.contains("p010") || bits == "10" {
+                let pix = s
+                    .get("pix_fmt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let bits = s
+                    .get("bits_per_raw_sample")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if pix.contains("12le")
+                    || pix.contains("12be")
+                    || pix.contains("p012")
+                    || bits == "12"
+                {
+                    push_badge("12-bit");
+                } else if pix.contains("10le")
+                    || pix.contains("10be")
+                    || pix.contains("p010")
+                    || bits == "10"
+                {
                     push_badge("10-bit");
                 }
 
-                let ct = s.get("color_transfer").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
-                if ct == "smpte2084" || ct == "arib-std-b67" {
+                let ct = s
+                    .get("color_transfer")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ct == "smpte2084" {
                     info.is_hdr = true;
                     push_badge("HDR");
+                } else if ct == "arib-std-b67" {
+                    info.is_hdr = true;
+                    push_badge("HLG");
                 }
                 // Inspect true stream side_data_list for Dolby Vision RPU & HDR10+ dynamic metadata!
                 if let Some(side_data) = s.get("side_data_list").and_then(|v| v.as_array()) {
@@ -443,7 +542,11 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
                     }
                 }
             } else if ctype == "audio" {
-                let profile = s.get("profile").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                let profile = s
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 let sample_rate = s
                     .get("sample_rate")
                     .and_then(|v| v.as_str())
@@ -456,10 +559,19 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
                     .unwrap_or(0);
                 let is_lossless_codec = matches!(
                     cname.as_str(),
-                    "flac" | "alac" | "ape" | "wavpack" | "dsd_lsbf" | "dsd_msbf" | "dsd_lsbf_planar" | "dsd_msbf_planar"
+                    "flac"
+                        | "alac"
+                        | "ape"
+                        | "wavpack"
+                        | "dsd_lsbf"
+                        | "dsd_msbf"
+                        | "dsd_lsbf_planar"
+                        | "dsd_msbf_planar"
                 ) || cname.starts_with("pcm_");
                 // JAS Hi-Res Audio standard: lossless stream with sample_rate > 48 kHz OR bit depth >= 24-bit
-                if is_lossless_codec && (sample_rate > 48_000 || bits_raw >= 24 || cname.starts_with("dsd_")) {
+                if is_lossless_codec
+                    && (sample_rate > 48_000 || bits_raw >= 24 || cname.starts_with("dsd_"))
+                {
                     push_badge("Hi-Res");
                 }
                 match cname.as_str() {
@@ -472,7 +584,9 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
                         }
                     }
                     "eac3" if profile.contains("atmos") => push_badge("Atmos"),
-                    "dts" if profile.contains("ma") || profile.contains("hd") => push_badge("DTS-HD"),
+                    "dts" if profile.contains("ma") || profile.contains("hd") => {
+                        push_badge("DTS-HD")
+                    }
                     _ => {}
                 }
             }
@@ -496,6 +610,7 @@ async fn run_ffmpeg_thumb(
         async move {
             let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp = out_p.with_extension(format!("tmp.{}.{seq}.jpg", std::process::id()));
+            let input_arg = ffmpeg_input_arg(&mp);
             let mut cmd = TokioCommand::new("ffmpeg");
             cmd.kill_on_drop(true)
                 .stdin(Stdio::null())
@@ -507,7 +622,7 @@ async fn run_ffmpeg_thumb(
             }
             cmd.args([
                 "-i",
-                &mp.to_string_lossy(),
+                &input_arg,
                 "-frames:v",
                 "1",
                 "-vf",
@@ -520,19 +635,27 @@ async fn run_ffmpeg_thumb(
             ]);
 
             let timeout_secs = if smart_scene { 8 } else { 6 };
-            let ok = match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.status()).await {
-                Ok(Ok(st)) => st.success() && tmp.is_file() && tmp.metadata().map(|m| m.len() > 256).unwrap_or(false),
-                _ => false,
-            };
-            if ok {
-                if std::fs::rename(&tmp, &out_p).is_ok() {
-                    return true;
+            let status_ok = matches!(
+                tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.status()).await,
+                Ok(Ok(st)) if st.success()
+            );
+            tokio::task::spawn_blocking(move || {
+                let valid = status_ok
+                    && tmp.is_file()
+                    && tmp.metadata().map(|m| m.len() > 256).unwrap_or(false);
+                if valid {
+                    if std::fs::rename(&tmp, &out_p).is_ok() {
+                        return true;
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                    return out_p.is_file()
+                        && out_p.metadata().map(|m| m.len() > 256).unwrap_or(false);
                 }
                 let _ = std::fs::remove_file(&tmp);
-                return out_p.is_file() && out_p.metadata().map(|m| m.len() > 256).unwrap_or(false);
-            }
-            let _ = std::fs::remove_file(&tmp);
-            false
+                false
+            })
+            .await
+            .unwrap_or(false)
         }
     };
 
@@ -540,21 +663,22 @@ async fn run_ffmpeg_thumb(
     if is_hdr {
         // Modern FFmpeg n9.1 libplacebo spline + perceptual gamut tone-mapping (matches mpv 1:1, zero washed-out PQ gray!)
         let vf_placebo = format!(
-            "{thumb_prefix}libplacebo=w={width}:h=-2:tonemapping=spline:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709,format=yuv420p"
+            "{thumb_prefix}libplacebo=w={width}:h=-2:tonemapping=spline:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=full,format=yuv420p"
         );
         if run_once(vf_placebo).await {
             return true;
         }
-        // CPU fallback if Vulkan device unavailable in headless environment
+        // CPU fallback: linearize & tone-map BEFORE spatial scaling, and output full-range (r=pc) matching JPEG!
         let vf_cpu_tm = format!(
-            "{thumb_prefix}scale={width}:-2:flags=lanczos,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=bt2390:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+            "{thumb_prefix}zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=bt2390:desat=0,zscale=t=bt709:m=bt709:r=pc,scale={width}:-2:flags=lanczos,format=yuv420p"
         );
         if run_once(vf_cpu_tm).await {
             return true;
         }
     }
 
-    let vf_sdr = format!("{thumb_prefix}scale={width}:-2:flags=lanczos,format=yuv420p");
+    let vf_sdr =
+        format!("{thumb_prefix}scale={width}:-2:flags=lanczos:out_range=pc,format=yuv420p");
     run_once(vf_sdr).await
 }
 
@@ -566,9 +690,8 @@ pub async fn capture_still_frame_async(
     cache_dir: &Path,
     prefix: &str,
 ) -> Option<String> {
-    if !media_path.is_file() {
-        return None;
-    }
+    let mp_check = media_path.to_path_buf();
+    let cd_check = cache_dir.to_path_buf();
     let ext = media_path
         .extension()
         .and_then(|s| s.to_str())
@@ -577,25 +700,44 @@ pub async fn capture_still_frame_async(
     if NON_THUMB_EXTS.contains(&ext.as_str()) {
         return None;
     }
-    let _ = std::fs::create_dir_all(cache_dir);
+    let safe_ts = if timestamp_sec.is_finite() && timestamp_sec >= 0.0 {
+        timestamp_sec.clamp(0.0, 604_800.0)
+    } else {
+        -1.0
+    };
     let mut h: u64 = 14695981039346656037;
     for b in media_path.to_string_lossy().as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(1099511628211);
     }
-    let ts_bucket = if timestamp_sec >= 0.0 {
-        (timestamp_sec * 10.0).round() as u64
+    let ts_bucket = if safe_ts >= 0.0 {
+        (safe_ts * 10.0).round() as u64
     } else {
         0
     };
     let out = cache_dir.join(format!("{prefix}_{h:016x}_{ts_bucket}.jpg"));
-    if out.is_file() && out.metadata().map(|m| m.len() > 512).unwrap_or(false) {
+    let out_check = out.clone();
+    let (exists_media, cached_hit) = tokio::task::spawn_blocking(move || {
+        if !mp_check.is_file() {
+            return (false, false);
+        }
+        let _ = std::fs::create_dir_all(&cd_check);
+        let hit =
+            out_check.is_file() && out_check.metadata().map(|m| m.len() > 512).unwrap_or(false);
+        (true, hit)
+    })
+    .await
+    .unwrap_or((false, false));
+    if !exists_media {
+        return None;
+    }
+    if cached_hit {
         return Some(out.to_string_lossy().to_string());
     }
     let _permit = preview_semaphore().acquire_owned().await.ok()?;
     let probe = probe_media_info(media_path).await;
-    let target = if timestamp_sec >= 0.5 {
-        timestamp_sec
+    let target = if safe_ts >= 0.5 {
+        safe_ts
     } else {
         match probe.duration_sec {
             Some(d) if d >= 120.0 => (d * 0.18).clamp(20.0, 360.0),
@@ -605,7 +747,7 @@ pub async fn capture_still_frame_async(
         }
     };
     let ss = format!("{target:.2}");
-    let smart = timestamp_sec < 0.5;
+    let smart = safe_ts < 0.5;
     if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, smart, probe.is_hdr).await {
         return Some(out.to_string_lossy().to_string());
     }
@@ -626,13 +768,19 @@ pub async fn extract_still_accent_hex(img_path: &Path) -> Option<String> {
 /// Deduplicated background enrichment for a directly-opened local media file (without requiring a full folder scan!).
 /// Extracts HD cinema still frame + ffprobe codecs/badges/duration + ambient accent color so Hero, Continue Watching,
 /// Poster Wall, and Cinema Tickets immediately display crisp movie artwork instead of blank gradients!
-pub fn spawn_single_media_enrichment(db: LibraryDb, media_path: PathBuf, thumb_cache_dir: PathBuf) -> bool {
+pub fn spawn_single_media_enrichment(
+    db: LibraryDb,
+    media_path: PathBuf,
+    thumb_cache_dir: PathBuf,
+) -> bool {
     let key = media_path.to_string_lossy().to_string();
     if key.is_empty() || !media_path.is_file() {
         return false;
     }
     {
-        let mut set = inflight_single_enrich().lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = inflight_single_enrich()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !set.insert(key.clone()) {
             return false;
         }
@@ -650,7 +798,9 @@ pub fn spawn_single_media_enrichment(db: LibraryDb, media_path: PathBuf, thumb_c
         struct InflightGuard(String);
         impl Drop for InflightGuard {
             fn drop(&mut self) {
-                let mut set = inflight_single_enrich().lock().unwrap_or_else(|e| e.into_inner());
+                let mut set = inflight_single_enrich()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 set.remove(&self.0);
             }
         }
@@ -662,7 +812,13 @@ pub fn spawn_single_media_enrichment(db: LibraryDb, media_path: PathBuf, thumb_c
         };
         let probe = probe_media_info(&media_path).await;
         let mut thumb = if needs_thumb {
-            generate_thumbnail_with_duration_async(&media_path, &thumb_cache_dir, probe.duration_sec, probe.is_hdr).await
+            generate_thumbnail_with_duration_async(
+                &media_path,
+                &thumb_cache_dir,
+                probe.duration_sec,
+                probe.is_hdr,
+            )
+            .await
         } else {
             None
         };
@@ -675,7 +831,11 @@ pub fn spawn_single_media_enrichment(db: LibraryDb, media_path: PathBuf, thumb_c
             Some(tp) => extract_image_accent_hex(Path::new(tp)).await,
             None => None,
         };
-        if thumb.is_some() || probe.duration_sec.is_some() || !probe.badges.is_empty() || accent.is_some() {
+        if thumb.is_some()
+            || probe.duration_sec.is_some()
+            || !probe.badges.is_empty()
+            || accent.is_some()
+        {
             let _ = tokio::task::spawn_blocking(move || {
                 db.update_probed_metadata(
                     &key,
@@ -686,6 +846,8 @@ pub fn spawn_single_media_enrichment(db: LibraryDb, media_path: PathBuf, thumb_c
                 )
             })
             .await;
+        } else {
+            let _ = tokio::task::spawn_blocking(move || db.mark_enrichment_done(&key)).await;
         }
     });
     true
@@ -715,7 +877,8 @@ async fn generate_thumbnail_with_duration_async(
     if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, false, is_hdr).await {
         return Some(out.to_string_lossy().to_string());
     }
-    if target_sec > 3.5 && run_ffmpeg_thumb(media_path, &out, Some("3"), 1280, false, is_hdr).await {
+    if target_sec > 3.5 && run_ffmpeg_thumb(media_path, &out, Some("3"), 1280, false, is_hdr).await
+    {
         return Some(out.to_string_lossy().to_string());
     }
     if run_ffmpeg_thumb(media_path, &out, None, 1280, false, is_hdr).await {
@@ -765,70 +928,120 @@ pub fn prune_scrub_cache_dir(scrub_dir: &Path, max_bytes: u64, max_files: usize)
 }
 
 /// Fast on-demand scrubber frame preview (cached by 2-second bucket in `cache_dir/scrub/` with LRU cap).
-pub async fn generate_scrubber_frame_async(media_path: &Path, timestamp_sec: f64, cache_dir: &Path) -> Option<String> {
-    if !media_path.is_file() {
-        return None;
-    }
-    let scrub_dir = cache_dir.join("scrub");
-    let _ = std::fs::create_dir_all(&scrub_dir);
-    let bucket = ((timestamp_sec.max(0.0) / 2.0).round() as u64) * 2;
+pub async fn generate_scrubber_frame_async(
+    media_path: &Path,
+    timestamp_sec: f64,
+    cache_dir: &Path,
+) -> Option<String> {
+    let safe_ts = if timestamp_sec.is_finite() {
+        timestamp_sec.clamp(0.0, 604_800.0)
+    } else {
+        0.0
+    };
+    let bucket = ((safe_ts / 2.0).round() as u64).saturating_mul(2);
     let mut h: u64 = 14695981039346656037;
     for b in media_path.to_string_lossy().as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(1099511628211);
     }
+    let scrub_dir = cache_dir.join("scrub");
     let out = scrub_dir.join(format!("scrub_{h:016x}_{bucket}.jpg"));
-    if out.is_file() && out.metadata().map(|m| m.len() > 256).unwrap_or(false) {
+    let mp_c = media_path.to_path_buf();
+    let sd_c = scrub_dir.clone();
+    let out_c = out.clone();
+    let (exists_media, cached_hit) = tokio::task::spawn_blocking(move || {
+        if !mp_c.is_file() {
+            return (false, false);
+        }
+        let _ = std::fs::create_dir_all(&sd_c);
+        let hit = out_c.is_file() && out_c.metadata().map(|m| m.len() > 256).unwrap_or(false);
+        (true, hit)
+    })
+    .await
+    .unwrap_or((false, false));
+    if !exists_media {
+        return None;
+    }
+    if cached_hit {
         return Some(out.to_string_lossy().to_string());
     }
     let _permit = preview_semaphore().acquire_owned().await.ok()?;
     let ss = format!("{bucket}");
     let (_, is_hdr) = probe_duration_and_hdr(media_path).await;
     if run_ffmpeg_thumb(media_path, &out, Some(&ss), 240, false, is_hdr).await {
-        let _ = prune_scrub_cache_dir(&scrub_dir, 100 * 1024 * 1024, 300);
+        let sd_prune = scrub_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = prune_scrub_cache_dir(&sd_prune, 100 * 1024 * 1024, 300);
+        })
+        .await;
         return Some(out.to_string_lossy().to_string());
     }
     None
 }
 
 async fn probe_duration_and_hdr(media_path: &Path) -> (f64, bool) {
+    let input_arg = ffmpeg_input_arg(media_path);
     let mut cmd = TokioCommand::new("ffprobe");
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .args([
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "format=duration:stream=color_transfer",
-        "-of",
-        "default=noprint_wrappers=1",
-        &media_path.to_string_lossy(),
-    ]);
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "format=duration:stream=color_transfer:stream_side_data",
+            "-of",
+            "json",
+            &input_arg,
+        ]);
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
         return (12.0, false);
     };
     if !out.status.success() {
         return (12.0, false);
     }
-    let s = String::from_utf8_lossy(&out.stdout);
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return (12.0, false);
+    };
     let mut dur = 12.0f64;
     let mut is_hdr = false;
-    for line in s.lines() {
-        let trimmed = line.trim();
-        if let Some(v) = trimmed.strip_prefix("duration=") {
-            if let Ok(d) = v.trim().parse::<f64>()
-                && d.is_finite()
-                && d > 0.5
-            {
-                dur = d;
-            }
-        } else if let Some(v) = trimmed.strip_prefix("color_transfer=") {
-            let ct = v.trim().to_ascii_lowercase();
+    if let Some(d) = json
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        && d.is_finite()
+        && d > 0.5
+    {
+        dur = d;
+    }
+    if let Some(streams) = json.get("streams").and_then(|v| v.as_array()) {
+        for s in streams {
+            let ct = s
+                .get("color_transfer")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             if ct == "smpte2084" || ct == "arib-std-b67" {
                 is_hdr = true;
+            }
+            if let Some(side_data) = s.get("side_data_list").and_then(|v| v.as_array()) {
+                for sd in side_data {
+                    let sd_type = sd
+                        .get("side_data_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if sd_type.contains("dovi")
+                        || sd_type.contains("dolby vision")
+                        || sd_type.contains("2094-40")
+                        || sd_type.contains("hdr10+")
+                    {
+                        is_hdr = true;
+                    }
+                }
             }
         }
     }
@@ -855,9 +1068,15 @@ fn linear_to_srgb_u8(l: f64) -> u8 {
 }
 
 fn lin_srgb_to_oklab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
-    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).max(0.0).cbrt();
-    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).max(0.0).cbrt();
-    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).max(0.0).cbrt();
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+        .max(0.0)
+        .cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+        .max(0.0)
+        .cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+        .max(0.0)
+        .cbrt();
     (
         0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
         1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
@@ -970,12 +1189,17 @@ fn dominant_oklch_hex(rgb: &[u8], ambient_guardrails: bool) -> Option<String> {
     Some(oklab_to_srgb_hex(l_out, a_out, b_out))
 }
 
-async fn sample_single_frame_color(media_path: &Path, timestamp_sec: f64, is_hdr: bool) -> Option<String> {
+async fn sample_single_frame_color(
+    media_path: &Path,
+    timestamp_sec: f64,
+    is_hdr: bool,
+) -> Option<String> {
     let ts = format!("{timestamp_sec:.2}");
     let run = |vf: &'static str| {
         let mp = media_path.to_path_buf();
         let ts_c = ts.clone();
         async move {
+            let input_arg = ffmpeg_input_arg(&mp);
             let mut cmd = TokioCommand::new("ffmpeg");
             cmd.kill_on_drop(true)
                 .stdin(Stdio::null())
@@ -987,7 +1211,7 @@ async fn sample_single_frame_color(media_path: &Path, timestamp_sec: f64, is_hdr
                     "-ss",
                     &ts_c,
                     "-i",
-                    &mp.to_string_lossy(),
+                    &input_arg,
                     "-frames:v",
                     "1",
                     "-vf",
@@ -1012,15 +1236,15 @@ async fn sample_single_frame_color(media_path: &Path, timestamp_sec: f64, is_hdr
     if is_hdr {
         // Modern libplacebo spline + perceptual gamut tone-mapping (matches mpv 1:1!)
         if let Some(hex) = run(
-            "libplacebo=tonemapping=spline:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709,format=rgb24,scale=16:9:flags=area",
+            "libplacebo=tonemapping=spline:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=full,format=rgb24,scale=16:9:flags=area",
         )
         .await
         {
             return Some(hex);
         }
-        // CPU fallback when Vulkan unavailable
+        // CPU fallback when Vulkan unavailable (full-range pc output so blacks never lift!)
         if let Some(hex) = run(
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=bt2390:desat=0,zscale=t=bt709:m=bt709:r=tv,format=rgb24,scale=16:9:flags=area",
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=bt2390:desat=0,zscale=t=bt709:m=bt709:r=pc,format=rgb24,scale=16:9:flags=area",
         )
         .await
         {
@@ -1031,13 +1255,14 @@ async fn sample_single_frame_color(media_path: &Path, timestamp_sec: f64, is_hdr
 }
 
 /// Extracts TRUE full-duration 12-point Movie Barcode by probing duration + HDR transfer
-/// and evenly fast-seeking across `[5%..95%]` of the entire film (bounded parallelism & timeouts).
+/// and evenly fast-seeking across `[5%..95%]` of the entire film (globally bounded parallelism
+/// and timeline-preserving gap fill so a single timeout never shifts later colors left!).
 pub async fn extract_real_movie_barcode_async(media_path: &Path) -> Vec<String> {
     if !media_path.is_file() {
         return Vec::new();
     }
     let (dur, is_hdr) = probe_duration_and_hdr(media_path).await;
-    let sem = Arc::new(Semaphore::new(4));
+    let sem = barcode_semaphore();
     let mut tasks = Vec::with_capacity(12);
 
     for i in 0..12 {
@@ -1051,30 +1276,59 @@ pub async fn extract_real_movie_barcode_async(media_path: &Path) -> Vec<String> 
         }));
     }
 
-    let mut colors = Vec::with_capacity(12);
+    let mut slots: Vec<Option<String>> = Vec::with_capacity(12);
     for t in tasks {
-        if let Ok(Some(hex)) = t.await {
-            colors.push(hex);
-        }
+        slots.push(t.await.ok().flatten());
     }
-    if colors.is_empty() {
+    if slots.iter().all(Option::is_none) {
         return Vec::new();
     }
-    while colors.len() < 12 {
-        let last = colors[colors.len() - 1].clone();
-        colors.push(last);
+    // Preserve exact temporal alignment: fill any missed slot from its nearest valid timeline neighbor
+    let mut colors = Vec::with_capacity(12);
+    for i in 0..12 {
+        if let Some(ref c) = slots[i] {
+            colors.push(c.clone());
+        } else {
+            let mut found = None;
+            for dist in 1..12 {
+                if i >= dist
+                    && let Some(ref left) = slots[i - dist]
+                {
+                    found = Some(left.clone());
+                    break;
+                }
+                if i + dist < 12
+                    && let Some(ref right) = slots[i + dist]
+                {
+                    found = Some(right.clone());
+                    break;
+                }
+            }
+            colors.push(found.unwrap_or_else(|| "#1e293b".into()));
+        }
     }
     colors
 }
 
-async fn extract_embedded_cover_async(media_path: &Path, cache_dir: &Path, attached_pic_stream_index: u32) -> Option<String> {
+async fn extract_embedded_cover_async(
+    media_path: &Path,
+    cache_dir: &Path,
+    attached_pic_stream_index: u32,
+) -> Option<String> {
     let out = thumb_cache_path(media_path, cache_dir);
-    if out.is_file() && out.metadata().map(|m| m.len() > 256).unwrap_or(false) {
+    let out_check = out.clone();
+    if tokio::task::spawn_blocking(move || {
+        out_check.is_file() && out_check.metadata().map(|m| m.len() > 256).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
+    {
         return Some(out.to_string_lossy().to_string());
     }
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = out.with_extension(format!("cover.{}.{seq}.jpg", std::process::id()));
     let map_spec = format!("0:{attached_pic_stream_index}");
+    let input_arg = ffmpeg_input_arg(media_path);
     let mut cmd = TokioCommand::new("ffmpeg");
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
@@ -1086,34 +1340,43 @@ async fn extract_embedded_cover_async(media_path: &Path, cache_dir: &Path, attac
             "-loglevel",
             "error",
             "-i",
-            &media_path.to_string_lossy(),
+            &input_arg,
             "-an",
             "-map",
             &map_spec,
             "-frames:v",
             "1",
             "-vf",
-            "scale=512:-2:flags=lanczos,format=yuv420p",
+            "scale=512:-2:flags=lanczos:out_range=pc,format=yuv420p",
             "-color_range",
             "pc",
             "-q:v",
             "3",
             &tmp.to_string_lossy(),
         ]);
-    let ok = tokio::time::timeout(Duration::from_secs(4), cmd.status())
+    let status_ok = tokio::time::timeout(Duration::from_secs(4), cmd.status())
         .await
         .ok()
         .and_then(Result::ok)
         .map(|s| s.success())
         .unwrap_or(false);
-    if ok
-        && tmp.is_file()
-        && tmp.metadata().map(|m| m.len() > 256).unwrap_or(false)
-        && std::fs::rename(&tmp, &out).is_ok()
-    {
-        return Some(out.to_string_lossy().to_string());
+    let out_ret = out.clone();
+    let moved = tokio::task::spawn_blocking(move || {
+        if status_ok
+            && tmp.is_file()
+            && tmp.metadata().map(|m| m.len() > 256).unwrap_or(false)
+            && std::fs::rename(&tmp, &out).is_ok()
+        {
+            return true;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        false
+    })
+    .await
+    .unwrap_or(false);
+    if moved {
+        return Some(out_ret.to_string_lossy().to_string());
     }
-    let _ = std::fs::remove_file(&tmp);
     None
 }
 
@@ -1121,6 +1384,7 @@ async fn extract_image_accent_hex(image_path: &Path) -> Option<String> {
     if !image_path.is_file() {
         return None;
     }
+    let input_arg = ffmpeg_input_arg(image_path);
     let mut cmd = TokioCommand::new("ffmpeg");
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
@@ -1130,7 +1394,7 @@ async fn extract_image_accent_hex(image_path: &Path) -> Option<String> {
             "-loglevel",
             "error",
             "-i",
-            &image_path.to_string_lossy(),
+            &input_arg,
             "-frames:v",
             "1",
             "-vf",
@@ -1151,11 +1415,32 @@ async fn extract_image_accent_hex(image_path: &Path) -> Option<String> {
     None
 }
 
-fn find_local_artwork(media_path: &Path, stem: &str) -> (String, String, String) {
+/// Cached directory lookup avoiding up to 48 `stat()` syscalls per media file during large folder scans!
+fn find_local_artwork_cached(
+    media_path: &Path,
+    stem: &str,
+    dir_cache: &mut HashMap<PathBuf, HashSet<String>>,
+) -> (String, String, String) {
     let parent = match media_path.parent() {
         Some(p) => p,
         None => return (String::new(), String::new(), String::new()),
     };
+    let entries = dir_cache.entry(parent.to_path_buf()).or_insert_with(|| {
+        let mut set = HashSet::new();
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            for ent in rd.flatten() {
+                if ent
+                    .file_type()
+                    .map(|t| t.is_file() || t.is_symlink())
+                    .unwrap_or(false)
+                    && let Some(name) = ent.file_name().to_str()
+                {
+                    set.insert(name.to_string());
+                }
+            }
+        }
+        set
+    });
     let exts = ["jpg", "jpeg", "png", "webp"];
     let mut poster = String::new();
     let mut backdrop = String::new();
@@ -1169,9 +1454,9 @@ fn find_local_artwork(media_path: &Path, stem: &str) -> (String, String, String)
         "cover".into(),
     ] {
         for ext in exts {
-            let p = parent.join(format!("{name}.{ext}"));
-            if p.is_file() {
-                poster = p.to_string_lossy().to_string();
+            let fname = format!("{name}.{ext}");
+            if entries.contains(&fname) {
+                poster = parent.join(&fname).to_string_lossy().to_string();
                 break;
             }
         }
@@ -1182,9 +1467,9 @@ fn find_local_artwork(media_path: &Path, stem: &str) -> (String, String, String)
 
     for name in [format!("{stem}-fanart"), "fanart".into(), "backdrop".into()] {
         for ext in exts {
-            let p = parent.join(format!("{name}.{ext}"));
-            if p.is_file() {
-                backdrop = p.to_string_lossy().to_string();
+            let fname = format!("{name}.{ext}");
+            if entries.contains(&fname) {
+                backdrop = parent.join(&fname).to_string_lossy().to_string();
                 break;
             }
         }
@@ -1200,9 +1485,9 @@ fn find_local_artwork(media_path: &Path, stem: &str) -> (String, String, String)
         "logo".into(),
     ] {
         for ext in ["png", "webp", "svg"] {
-            let p = parent.join(format!("{name}.{ext}"));
-            if p.is_file() {
-                clearlogo = p.to_string_lossy().to_string();
+            let fname = format!("{name}.{ext}");
+            if entries.contains(&fname) {
+                clearlogo = parent.join(&fname).to_string_lossy().to_string();
                 break;
             }
         }
@@ -1216,8 +1501,25 @@ fn find_local_artwork(media_path: &Path, stem: &str) -> (String, String, String)
 
 fn is_extra_media_path(path: &Path, root: &Path, stem: &str) -> bool {
     const EXTRA_DIRS: &[&str] = &[
-        "extra", "extras", "sp", "sps", "special", "specials", "bonus", "ncop", "nced", "pv",
-        "cm", "menu", "menus", "featurettes", "trailers", "scans", "cds", "ova", "oad",
+        "extra",
+        "extras",
+        "sp",
+        "sps",
+        "special",
+        "specials",
+        "bonus",
+        "ncop",
+        "nced",
+        "pv",
+        "cm",
+        "menu",
+        "menus",
+        "featurettes",
+        "trailers",
+        "scans",
+        "cds",
+        "ova",
+        "oad",
     ];
     if let Ok(rel) = path.strip_prefix(root)
         && let Some(parent) = rel.parent()
@@ -1272,7 +1574,13 @@ fn clean_natural_title(stem: &str) -> Option<String> {
             let is_crc = inner.len() == 8 && inner.chars().all(|c| c.is_ascii_hexdigit());
             let has_tech = inner
                 .split(|c: char| !c.is_alphanumeric() && c != '-')
-                .any(|w| is_tech_tag(&w.to_ascii_uppercase()) || matches!(w.to_ascii_uppercase().as_str(), "FLAC" | "AAC" | "10BIT" | "MA10P"));
+                .any(|w| {
+                    is_tech_tag(&w.to_ascii_uppercase())
+                        || matches!(
+                            w.to_ascii_uppercase().as_str(),
+                            "FLAC" | "AAC" | "10BIT" | "MA10P"
+                        )
+                });
             if is_crc || has_tech {
                 s = trimmed[..open].trim_end().to_string();
                 continue;
@@ -1284,7 +1592,13 @@ fn clean_natural_title(stem: &str) -> Option<String> {
             let inner = &trimmed[open + 1..trimmed.len() - 1];
             let has_tech = inner
                 .split(|c: char| !c.is_alphanumeric() && c != '-')
-                .any(|w| is_tech_tag(&w.to_ascii_uppercase()) || matches!(w.to_ascii_uppercase().as_str(), "FLAC" | "AAC" | "10BIT" | "MA10P"));
+                .any(|w| {
+                    is_tech_tag(&w.to_ascii_uppercase())
+                        || matches!(
+                            w.to_ascii_uppercase().as_str(),
+                            "FLAC" | "AAC" | "10BIT" | "MA10P"
+                        )
+                });
             if has_tech {
                 s = trimmed[..open].trim_end().to_string();
                 continue;
@@ -1293,7 +1607,11 @@ fn clean_natural_title(stem: &str) -> Option<String> {
         break;
     }
     let final_s = s.trim().to_string();
-    if final_s.is_empty() { None } else { Some(final_s) }
+    if final_s.is_empty() {
+        None
+    } else {
+        Some(final_s)
+    }
 }
 
 /// Token-boundary-aware filename parser:
@@ -1316,7 +1634,12 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
         }
         if t.contains('-') {
             let upper_whole = t.to_ascii_uppercase();
-            if upper_whole == "WEB-DL" || upper_whole == "BLU-RAY" || upper_whole == "DTS-HD" || upper_whole == "DTS-X" || upper_whole == "10-BIT" {
+            if upper_whole == "WEB-DL"
+                || upper_whole == "BLU-RAY"
+                || upper_whole == "DTS-HD"
+                || upper_whole == "DTS-X"
+                || upper_whole == "10-BIT"
+            {
                 tokens.push(t);
                 continue;
             }
@@ -1340,7 +1663,9 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
     let mut badges: Vec<String> = Vec::new();
     let has_tok = |target: &str| upper_tokens.iter().any(|t| t == target);
 
-    if has_tok("2160P") || has_tok("4K") || has_tok("UHD") {
+    if has_tok("4320P") || has_tok("8K") {
+        badges.push("8K".into());
+    } else if has_tok("2160P") || has_tok("4K") || has_tok("UHD") {
         badges.push("4K".into());
     } else if has_tok("1080P") {
         badges.push("1080P".into());
@@ -1359,7 +1684,9 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
 
     if has_tok("HDR10+") || has_tok("HDR10PLUS") {
         badges.push("HDR10+".into());
-    } else if has_tok("HDR10") || has_tok("HDR") || has_tok("HLG") {
+    } else if has_tok("HLG") {
+        badges.push("HLG".into());
+    } else if has_tok("HDR10") || has_tok("HDR") {
         badges.push("HDR".into());
     }
 
@@ -1369,15 +1696,20 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
         badges.push("AV1".into());
     }
 
-    if has_tok("10BIT") || has_tok("10-BIT") || has_tok("MA10P") {
+    if has_tok("10BIT") || has_tok("10-BIT") || has_tok("MA10P") || has_tok("HI10P") {
         badges.push("10-bit".into());
     }
 
+    // Non-exclusive audio badges so multi-track releases (e.g. Atmos + FLAC / TrueHD + DTS-HD) keep all tags!
     if has_tok("ATMOS") || has_tok("DDPA") {
         badges.push("Atmos".into());
-    } else if has_tok("FLAC") {
+    } else if has_tok("TRUEHD") {
+        badges.push("TrueHD".into());
+    }
+    if has_tok("FLAC") {
         badges.push("FLAC".into());
-    } else if has_tok("DTS-HD") || has_tok("DTS-X") {
+    }
+    if has_tok("DTS-HD") || has_tok("DTS-X") {
         badges.push("DTS-HD".into());
     }
     if has_tok("REMUX") || ext == "iso" {
@@ -1417,7 +1749,7 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
         if u.len() == 4
             && u.chars().all(|c| c.is_ascii_digit())
             && let Ok(y) = u.parse::<i32>()
-            && (1920..=2035).contains(&y)
+            && (1900..=2099).contains(&y)
         {
             year = Some(y);
             cut_index = idx;
@@ -1447,7 +1779,9 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
 fn is_tech_tag(u: &str) -> bool {
     matches!(
         u,
-        "2160P"
+        "4320P"
+            | "8K"
+            | "2160P"
             | "1080P"
             | "720P"
             | "4K"
@@ -1463,6 +1797,8 @@ fn is_tech_tag(u: &str) -> bool {
             | "HDR"
             | "HDR10"
             | "HDR10+"
+            | "HDR10PLUS"
+            | "HLG"
             | "DV"
             | "DOVI"
             | "DVDRIP"
@@ -1472,6 +1808,22 @@ fn is_tech_tag(u: &str) -> bool {
             | "H265"
             | "HEVC"
             | "AV1"
+            | "10BIT"
+            | "10-BIT"
+            | "MA10P"
+            | "HI10P"
+            | "FLAC"
+            | "AAC"
+            | "AC3"
+            | "EAC3"
+            | "DDP"
+            | "ATMOS"
+            | "TRUEHD"
+            | "DTS"
+            | "DTS-HD"
+            | "DTS-X"
+            | "PROPER"
+            | "REPACK"
     )
 }
 
@@ -1486,9 +1838,9 @@ fn parse_season_episode(tok: &str) -> Option<String> {
         let s_part = &tok[1..e_pos];
         let rest = &tok[e_pos + 1..];
         let e_part = rest.split('E').next().unwrap_or("");
-        let rest_valid = rest
-            .split('E')
-            .all(|seg| !seg.is_empty() && seg.len() <= 3 && seg.chars().all(|c| c.is_ascii_digit()));
+        let rest_valid = rest.split('E').all(|seg| {
+            !seg.is_empty() && seg.len() <= 3 && seg.chars().all(|c| c.is_ascii_digit())
+        });
         if s_part.len() <= 2
             && !e_part.is_empty()
             && s_part.chars().all(|c| c.is_ascii_digit())
@@ -1510,6 +1862,16 @@ fn parse_season_episode(tok: &str) -> Option<String> {
     {
         let s: u32 = s_part.parse().ok()?;
         let e: u32 = e_part.parse().ok()?;
+        // Reject common display aspect ratios (16x9, 4x3, 21x9, 16x10, 3x2, 5x4) and implausible seasons
+        if matches!(
+            (s, e),
+            (16, 9) | (4, 3) | (21, 9) | (16, 10) | (3, 2) | (5, 4)
+        ) || s == 0
+            || s > 50
+            || e == 0
+        {
+            return None;
+        }
         return Some(format!("S{s:02}E{e:02}"));
     }
     None
@@ -1550,7 +1912,8 @@ mod tests {
         assert_eq!(ep2.season_episode.as_deref(), Some("S01E05"));
 
         // Intra-word hyphens preserved!
-        let sm = parse_filename_metadata("Spider-Man.Across.the.Spider-Verse.2023.2160p.HDR", "mkv");
+        let sm =
+            parse_filename_metadata("Spider-Man.Across.the.Spider-Verse.2023.2160p.HDR", "mkv");
         assert_eq!(sm.title, "Spider-Man Across the Spider-Verse");
         assert_eq!(sm.year, Some(2023));
 
@@ -1562,15 +1925,24 @@ mod tests {
         let mv = parse_filename_metadata("Chou Kaguya-hime! - Reply (かぐや＆彩葉 ver.) MV", "mkv");
         assert_eq!(mv.title, "Chou Kaguya-hime! - Reply (かぐや＆彩葉 ver.) MV");
 
-        let bdrip = parse_filename_metadata("[H-Enc] Chou Kaguya-hime! (BDRip 1080p HEVC FLAC)", "mkv");
+        let bdrip =
+            parse_filename_metadata("[H-Enc] Chou Kaguya-hime! (BDRip 1080p HEVC FLAC)", "mkv");
         assert!(bdrip.badges.contains(&"1080P".to_string()));
         assert!(bdrip.badges.contains(&"HEVC".to_string()));
         assert!(bdrip.badges.contains(&"FLAC".to_string()));
 
         // Extra directory recognition
         let root = Path::new("/anime/[H-Enc] Chou Kaguya-hime! (BDRip 1080p HEVC FLAC)");
-        assert!(!is_extra_media_path(&root.join("Chou Kaguya-hime!.mkv"), root, "Chou Kaguya-hime!"));
-        assert!(is_extra_media_path(&root.join("Extra/Menu.mkv"), root, "Menu"));
+        assert!(!is_extra_media_path(
+            &root.join("Chou Kaguya-hime!.mkv"),
+            root,
+            "Chou Kaguya-hime!"
+        ));
+        assert!(is_extra_media_path(
+            &root.join("Extra/Menu.mkv"),
+            root,
+            "Menu"
+        ));
     }
 
     #[test]
@@ -1592,14 +1964,30 @@ mod tests {
     #[tokio::test]
     async fn barcode_samples_entire_duration_not_just_first_24s() {
         // Generate a 60s video: 26s pure black intro + 34s pure red
-        let tmp = std::env::temp_dir().join(format!("luma_barcode_test_{}.mkv", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("luma_barcode_test_{}.mkv", std::process::id()));
         let st = std::process::Command::new("ffmpeg")
             .args([
-                "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "color=c=black:s=160x90:r=5:d=26",
-                "-f", "lavfi", "-i", "color=c=red:s=160x90:r=5:d=34",
-                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
-                "-map", "[v]", "-c:v", "libx264", "-preset", "ultrafast",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=160x90:r=5:d=26",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=160x90:r=5:d=34",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
                 &tmp.to_string_lossy(),
             ])
             .status()
@@ -1618,6 +2006,9 @@ mod tests {
                     && u8::from_str_radix(&hex[3..5], 16).unwrap_or(255) < 40
             })
             .count();
-        assert!(red_count >= 5, "Expected >=5 red bars from second half of 60s clip, got {bars:?}");
+        assert!(
+            red_count >= 5,
+            "Expected >=5 red bars from second half of 60s clip, got {bars:?}"
+        );
     }
 }

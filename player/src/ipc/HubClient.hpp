@@ -31,6 +31,7 @@ class HubClient : public QObject {
     Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
     Q_PROPERTY(QString socketPath READ socketPath CONSTANT)
     Q_PROPERTY(QVariantList libraryItems READ libraryItems NOTIFY libraryChanged)
+    Q_PROPERTY(QVariantList allLibraryItems READ allLibraryItems NOTIFY allLibraryChanged)
     Q_PROPERTY(luma::MediaLibraryModel *libraryModel READ libraryModel CONSTANT)
     Q_PROPERTY(QVariantList historyItems READ historyItems NOTIFY historyChanged)
     Q_PROPERTY(QVariantList favoriteItems READ favoriteItems NOTIFY favoritesChanged)
@@ -69,6 +70,7 @@ public:
     bool connected() const { return m_connected; }
     QString socketPath() const { return m_socketPath; }
     QVariantList libraryItems() const { return m_libraryItems; }
+    QVariantList allLibraryItems() const { return m_allLibraryItems; }
     MediaLibraryModel *libraryModel() const { return m_libraryModel; }
     QVariantList historyItems() const { return m_historyItems; }
     QVariantList favoriteItems() const { return m_favoriteItems; }
@@ -96,6 +98,7 @@ public:
     QString defaultVideosDir() const { return m_defaultVideosDir; }
 
     Q_INVOKABLE void ping();
+    Q_INVOKABLE void flushPending(int maxWaitMs = 350);
     Q_INVOKABLE void refreshAll();
     Q_INVOKABLE void refreshLibrary(const QString &query = QString(),
                                     const QString &filter = QStringLiteral("all"),
@@ -148,6 +151,7 @@ public:
 signals:
     void connectionChanged();
     void libraryChanged();
+    void allLibraryChanged();
     void historyChanged();
     void favoritesChanged();
     void foldersChanged();
@@ -164,6 +168,8 @@ signals:
     void scanningChanged();
     void ticketGenerationChanged();
     void ticketCreated(bool ok);
+    void sourceAdded(bool ok);
+    void iptvImported(bool ok);
     void statusChanged();
     void toastMessage(const QString &msg, bool isError);
     void resolvedStreamReady(const QString &path, double resumeSec, const QString &title, const QStringList &httpHeaders, int sourceId);
@@ -179,6 +185,7 @@ private:
     };
 
     void ensureSocket();
+    void scheduleReconnect();
     void flushPendingWrites();
     void onSocketConnected();
     void onSocketReadyRead();
@@ -189,12 +196,16 @@ private:
     void startThumbPolling(int initialPending);
     void pollThumbStatus();
     void patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll = false, bool completed = false);
+    void patchHistoryFavoritesInPlace(const QSet<QString> &paths, bool favorite);
 
     QString m_socketPath;
     QLocalSocket *m_sock = nullptr;
     QByteArray m_readBuf;
     QHash<int, PendingRpc> m_pending;
     QList<int> m_writeQueue;
+    QTimer *m_reconnectTimer = nullptr;
+    int m_reconnectBackoffMs = 1000;
+    bool m_hadConnectedOnce = false;
     QString m_defaultVideosDir;
     bool m_connected = false;
     bool m_scanning = false;
@@ -211,6 +222,7 @@ private:
     QString m_lastIptvQuery;
 
     QVariantList m_libraryItems;
+    QVariantList m_allLibraryItems;
     MediaLibraryModel *m_libraryModel = nullptr;
     QVariantList m_historyItems;
     QVariantList m_favoriteItems;

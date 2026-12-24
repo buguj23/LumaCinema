@@ -34,6 +34,8 @@ Window {
     property string activeSettingsSection: "appearance"
     property string toastText: ""
     property bool toastError: false
+    property string toastUndoLabel: ""
+    property var toastUndoAction: null
 
     function syncRouteData(route) {
         if (!hub.connected) return
@@ -71,16 +73,92 @@ Window {
         return f.hasOwnProperty("cursorPosition") || f.hasOwnProperty("selectionStart")
     }
 
+    readonly property bool anyModalOpen: confirmDlg.open
+                                      || ticketModal.open
+                                      || openUrlModal.open
+                                      || ctxMenu.open
+                                      || (libLoader.item ? (libLoader.item.detailOpen || libLoader.item.showcaseOpen) : false)
+                                      || (favLoader.item ? favLoader.item.detailOpen : false)
+                                      || (ticketsLoader.item ? ticketsLoader.item.showcaseOpen : false)
+
     readonly property bool playerShortcutsReady: win.currentRoute === "player"
                                               && !win.isEditingText
-                                              && !confirmDlg.open
-                                              && !ticketModal.open
-                                              && !openUrlModal.open
+                                              && !win.anyModalOpen
 
     function showToast(msg, isErr) {
         toastText = msg
         toastError = !!isErr
+        toastUndoLabel = ""
+        toastUndoAction = null
+        toastTimer.interval = 3200
         toastTimer.restart()
+    }
+
+    function showUndoToast(msg, undoLabel, undoCallback) {
+        toastText = msg
+        toastError = false
+        toastUndoLabel = undoLabel || "撤销"
+        toastUndoAction = undoCallback || null
+        toastTimer.interval = 5500
+        toastTimer.restart()
+    }
+
+    function buildIptvHeaders(userAgent, referrer) {
+        var h = []
+        if (userAgent && String(userAgent).length > 0) h.push("User-Agent: " + String(userAgent))
+        if (referrer && String(referrer).length > 0) h.push("Referer: " + String(referrer))
+        return h
+    }
+
+    function playQueueItems(items, startIdx) {
+        if (!items || items.length === 0) return
+        var paths = [], titles = [], sids = [], validItems = []
+        var mappedStart = -1
+        for (var i = 0; i < items.length; ++i) {
+            if (items[i] && items[i].path) {
+                if (i === startIdx) mappedStart = validItems.length
+                paths.push(items[i].path)
+                titles.push(items[i].title || "")
+                sids.push(items[i].sourceId || 0)
+                validItems.push(items[i])
+            }
+        }
+        if (validItems.length > 0) {
+            var idx = mappedStart >= 0 ? mappedStart : Math.max(0, Math.min(startIdx, validItems.length - 1))
+            player.setQueue(paths, titles, idx, sids, [])
+            var chosen = validItems[idx]
+            win.playMediaSmart(chosen.path, chosen.resumeSec || 0, false, chosen.title || "", chosen.sourceId || 0)
+        }
+    }
+
+    function openPosterContextMenu(gx, gy, item) {
+        if (!item || !item.path) return
+        var isGrouped = !!(item.episodes && item.episodes.length > 1)
+        var epPaths = []
+        if (isGrouped) {
+            for (var i = 0; i < item.episodes.length; ++i) {
+                if (item.episodes[i] && item.episodes[i].path) epPaths.push(item.episodes[i].path)
+            }
+        }
+        ctxMenu.popup(gx, gy, [
+            { icon: "play",     label: "立即播放", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0) } },
+            { icon: "sparkles", label: desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, true, item.title || "", item.sourceId || 0) } },
+            { separator: true },
+            { icon: "heart",    label: item.isFavorite ? (isGrouped ? "取消整剧收藏" : "取消收藏") : (isGrouped ? "收藏整部剧集" : "加入收藏"), callback: function() {
+                if (isGrouped && epPaths.length > 0) hub.setFavoriteBatch(epPaths, !item.isFavorite, item.sourceId || 0)
+                else hub.toggleFavorite(item.path, item.sourceId || 0)
+            } },
+            { icon: "check",    label: item.isWatched ? (isGrouped ? "整剧标为未看" : "标为未看") : (isGrouped ? "整剧标为已看" : "标为已看"), callback: function() {
+                if (isGrouped && epPaths.length > 0) hub.setWatchedBatch(epPaths, !item.isWatched)
+                else hub.toggleWatched(item.path)
+            } },
+            { icon: "external", label: "在文件管理器中显示", callback: function() { desktop.revealInFileManager(item.path) } },
+            { icon: "copy",     label: "复制文件路径", callback: function() { desktop.copyText(item.path); win.showToast("路径已复制到剪贴板", false) } },
+            { separator: true },
+            { icon: "trash",    label: "移出片库", danger: true, callback: function() {
+                confirmDlg.ask("移出片库", "确定将「" + (item.title || "未命名") + "」从片库中移除？", "移出", function() { hub.deleteMediaItem(item.path) })
+            } }
+        ])
     }
 
     function toggleFullscreenMode() {
@@ -135,7 +213,6 @@ Window {
 
         var bd = hub.getSetting("blurDisabled", "0")
         Theme.blurDisabled = (bd === "1")
-        player.setIslandGlassEnabled(!Theme.blurDisabled)
 
         var rm = hub.getSetting("reducedMotion", "0")
         Theme.reducedMotion = (rm === "1")
@@ -205,7 +282,11 @@ Window {
     Timer {
         id: toastTimer
         interval: 3200
-        onTriggered: win.toastText = ""
+        onTriggered: {
+            win.toastText = ""
+            win.toastUndoLabel = ""
+            win.toastUndoAction = null
+        }
     }
 
     Connections {
@@ -273,7 +354,7 @@ Window {
     // Window-level Cinema Keyboard Shortcuts
     Shortcut {
         sequence: "Ctrl+K"
-        enabled: !confirmDlg.open && !ticketModal.open
+        enabled: !win.anyModalOpen
         onActivated: {
             if (win.currentRoute === "player") win.currentRoute = "library"
             topBarShell.focusSearchInput()
@@ -281,12 +362,12 @@ Window {
     }
     Shortcut {
         sequence: "Ctrl+O"
-        enabled: !confirmDlg.open && !ticketModal.open && !openUrlModal.open
+        enabled: !win.anyModalOpen
         onActivated: fileDialog.open()
     }
     Shortcut {
         sequence: "Ctrl+U"
-        enabled: !confirmDlg.open && !ticketModal.open && !openUrlModal.open
+        enabled: !win.anyModalOpen
         onActivated: openUrlModal.showModal()
     }
     Shortcut { sequence: "Shift+I";     enabled: win.playerShortcutsReady; onActivated: playerView.showStatsOverlay = !playerView.showStatsOverlay }
@@ -344,10 +425,11 @@ Window {
             if (ctxMenu.open) { ctxMenu.dismiss(); return }
             if (libLoader.item && libLoader.item.showcaseOpen) { libLoader.item.closeShowcase(); return }
             if (libLoader.item && libLoader.item.detailOpen) { libLoader.item.closeDetail(); return }
+            if (libLoader.item && libLoader.item.popoversOpen) { libLoader.item.closePopovers(); return }
             if (favLoader.item && favLoader.item.detailOpen) { favLoader.item.closeDetail(); return }
             if (ticketsLoader.item && ticketsLoader.item.showcaseOpen) { ticketsLoader.item.closeShowcase(); return }
             if (win.currentRoute === "player") {
-                if (playerView.activeDrawer !== "" || playerView.contextMenuOpen || playerView.showStatsOverlay) {
+                if (playerView.activeDrawer !== "" || playerView.contextMenuOpen || playerView.showStatsOverlay || playerView.moreMenuOpen) {
                     playerView.closeAllOverlays()
                 } else if (win.visibility === Window.FullScreen) {
                     win.showNormal()
@@ -430,26 +512,12 @@ Window {
                         win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
                     }
                     onPlayQueue: function(items, startIdx) {
-                        var paths = [], titles = [], sids = []
-                        for (var i = 0; i < items.length; ++i) {
-                            if (items[i] && items[i].path) {
-                                paths.push(items[i].path)
-                                titles.push(items[i].title || "")
-                                sids.push(items[i].sourceId || 0)
-                            }
-                        }
-                        if (paths.length > 0) {
-                            var idx = Math.max(0, Math.min(startIdx, paths.length - 1))
-                            player.setQueue(paths, titles, idx, sids, [])
-                            var chosen = items[idx]
-                            win.playMediaSmart(chosen.path, chosen.resumeSec || 0, false, chosen.title || "", chosen.sourceId || 0)
-                        }
+                        win.playQueueItems(items, startIdx)
                     }
                     onScanRequested: function(folderPath) { hub.scanFolder(folderPath) }
                     onOpenFileRequested: fileDialog.open()
                     onOpenUrlRequested: openUrlModal.showModal()
                     onOpenHistoryRequested: win.currentRoute = "history"
-                    onOpenFavoritesRequested: win.currentRoute = "favorites"
                     onOpenServersRequested: win.currentRoute = "servers"
                     onOpenTicketsRequested: win.currentRoute = "tickets"
                     onFolderFilterSelected: function(f) { win.activeFolderFilter = f }
@@ -472,20 +540,7 @@ Window {
                         })
                     }
                     onPosterContextMenuRequested: function(gx, gy, item) {
-                        if (!item || !item.path) return
-                        ctxMenu.popup(gx, gy, [
-                            { icon: "play",     label: "立即播放", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0) } },
-                            { icon: "sparkles", label: desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, true, item.title || "", item.sourceId || 0) } },
-                            { separator: true },
-                            { icon: "heart",    label: item.isFavorite ? "取消收藏" : "加入收藏", callback: function() { hub.toggleFavorite(item.path, item.sourceId || 0) } },
-                            { icon: "check",    label: item.isWatched ? "标为未看" : "标为已看", callback: function() { hub.toggleWatched(item.path) } },
-                            { icon: "external", label: "在文件管理器中显示", callback: function() { desktop.revealInFileManager(item.path) } },
-                            { icon: "copy",     label: "复制文件路径", callback: function() { desktop.copyText(item.path); win.showToast("路径已复制到剪贴板", false) } },
-                            { separator: true },
-                            { icon: "trash",    label: "移出片库", danger: true, callback: function() {
-                                confirmDlg.ask("移出片库", "确定将「" + (item.title || "未命名") + "」从片库中移除？", "移出", function() { hub.deleteMediaItem(item.path) })
-                            } }
-                        ])
+                        win.openPosterContextMenu(gx, gy, item)
                     }
                 }
             }
@@ -512,6 +567,20 @@ Window {
                     onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
                         win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
                     }
+                    onDeleteHistoryRequested: function(item) {
+                        if (!item || !item.path) return
+                        var snapPath = item.path
+                        var snapTitle = item.title || "该条记录"
+                        var snapPos = item.resumeSec || 0
+                        var snapDur = item.durationSec || 0
+                        var snapSid = item.sourceId || 0
+                        var snapWatched = !!item.isWatched
+                        hub.removeHistory(snapPath)
+                        win.showUndoToast("已移除「" + snapTitle + "」的观看记录", "撤销", function() {
+                            hub.saveProgress(snapPath, snapTitle, snapPos, snapDur, snapSid, snapWatched)
+                            hub.refreshHistory()
+                        })
+                    }
                     onConfirmClearHistory: confirmDlg.ask("清空播放记录", "确定清空所有历史观看进度？此操作不可撤销。", "全部清空", function() {
                         hub.clearHistory()
                     })
@@ -525,6 +594,12 @@ Window {
                 sourceComponent: FavoritesView {
                     onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
                         win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                    }
+                    onPlayQueue: function(items, startIdx) {
+                        win.playQueueItems(items, startIdx)
+                    }
+                    onPosterContextMenuRequested: function(gx, gy, item) {
+                        win.openPosterContextMenu(gx, gy, item)
                     }
                     onConfirmDeleteMedia: function(path, title) {
                         confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
@@ -556,16 +631,22 @@ Window {
                 anchors.fill: parent
                 active: win.currentRoute === "iptv"
                 sourceComponent: IptvView {
-                    onPlayChannel: function(url, name) {
+                    onPlayChannel: function(url, name, userAgent, referrer) {
                         var chPaths = [], chTitles = [], startIdx = 0
+                        var ua = userAgent || "", ref = referrer || ""
                         for (var i = 0; i < hub.iptvChannels.length; ++i) {
                             var ch = hub.iptvChannels[i]
                             chPaths.push(ch.url)
                             chTitles.push(ch.name)
-                            if (ch.url === url) startIdx = i
+                            if (ch.url === url) {
+                                startIdx = i
+                                if (!ua && ch.userAgent) ua = ch.userAgent
+                                if (!ref && ch.referrer) ref = ch.referrer
+                            }
                         }
-                        if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], [])
-                        win.openAndPlay(url, 0, false, name, [], 0, true)
+                        var headers = win.buildIptvHeaders(ua, ref)
+                        if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], headers)
+                        win.openAndPlay(url, 0, false, name, headers, 0, true)
                     }
                     onConfirmClearIptv: confirmDlg.ask("清空直播频道", "确定清空全部已导入的 IPTV 频道？", "全部清空", function() {
                         hub.clearIptv()
@@ -578,6 +659,7 @@ Window {
                 active: win.currentRoute === "settings"
                 sourceComponent: SettingsView {
                     activeSection: win.activeSettingsSection
+                    onSectionSelected: function(sec) { win.activeSettingsSection = sec }
                     onConfirmResetSettings: confirmDlg.ask(
                         "恢复默认设置",
                         "确定将所有外观、HDR 观感、快捷键和播放设置恢复默认值？（片库、收藏、服务器和票根不受影响）",
@@ -607,8 +689,11 @@ Window {
                         iptvLoader.item.applyExternalSearch(q)
                     } else {
                         win.activeSearchQuery = q
-                        hub.refreshLibrary(q, win.activeLibFilter, win.activeFolderFilter)
-                        if (q.length > 0 && win.currentRoute !== "library") win.currentRoute = "library"
+                        if (q.length > 0 && win.currentRoute !== "library") {
+                            win.currentRoute = "library"
+                        } else {
+                            hub.refreshLibrary(q, win.activeLibFilter, win.activeFolderFilter)
+                        }
                     }
                 }
                 onFilterPicked: function(f) {
@@ -629,8 +714,9 @@ Window {
                         chTitles.push(c.name)
                         if (c.url === ch.url) startIdx = i
                     }
-                    if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], [])
-                    win.openAndPlay(ch.url, 0, false, ch.name || "", [], 0, true)
+                    var headers = win.buildIptvHeaders(ch.userAgent || "", ch.referrer || "")
+                    if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], headers)
+                    win.openAndPlay(ch.url, 0, false, ch.name || "", headers, 0, true)
                 }
                 onCommandTriggered: function(cmdId) {
                     if (cmdId === "open_file") fileDialog.open()
@@ -708,7 +794,9 @@ Window {
                         }
                         Text {
                             width: parent.width
-                            text: (player.isAudioOnly ? "后台无损播放 · " : "暂停中 · ") + Theme.formatTime(player.position) + (player.duration > 0 ? (" / " + Theme.formatTime(player.duration)) : "")
+                            text: (player.paused ? "暂停中 · " : (player.isAudioOnly ? "后台无损播放 · " : "播放中 · "))
+                                  + Theme.formatTime(player.position)
+                                  + (player.duration > 0 ? (" / " + Theme.formatTime(player.duration)) : "")
                             color: "#9aa2b1"; font.family: Theme.fontMono; font.pixelSize: 10
                             elide: Text.ElideRight
                         }
@@ -747,7 +835,7 @@ Window {
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 28
         anchors.horizontalCenter: parent.horizontalCenter
-        width: Math.min(parent.width - 64, toastLbl.implicitWidth + 32)
+        width: Math.min(parent.width - 64, toastRow.implicitWidth + 28)
         height: 36
         radius: 10
         color: win.toastError ? "#ee991b1b" : "#eb101216"
@@ -774,14 +862,45 @@ Window {
             }
         }
 
-        Text {
-            id: toastLbl
+        Row {
+            id: toastRow
             anchors.centerIn: parent
-            width: Math.min(implicitWidth, parent.width - 24)
-            elide: Text.ElideRight
-            text: toastPill.showing ? win.toastText : toastPill.cachedText
-            color: "#ffffff"
-            font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
+            spacing: 10
+            Text {
+                id: toastLbl
+                width: Math.min(implicitWidth, Math.max(120, win.width - 180))
+                elide: Text.ElideRight
+                text: toastPill.showing ? win.toastText : toastPill.cachedText
+                color: "#ffffff"
+                font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Rectangle {
+                visible: toastPill.showing && win.toastUndoAction !== null
+                height: 22; width: undoLbl.implicitWidth + 14; radius: 6
+                color: undoMa.containsMouse ? "#38ffffff" : "#22ffffff"
+                border.width: 1; border.color: "#44ffffff"
+                anchors.verticalCenter: parent.verticalCenter
+                Text {
+                    id: undoLbl
+                    anchors.centerIn: parent
+                    text: win.toastUndoLabel || "撤销"
+                    color: "#f5f4f0"
+                    font.family: Theme.fontSans; font.pixelSize: 11; font.weight: Font.DemiBold
+                }
+                MouseArea {
+                    id: undoMa
+                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        var cb = win.toastUndoAction
+                        toastTimer.stop()
+                        win.toastUndoAction = null
+                        win.toastUndoLabel = ""
+                        win.toastText = ""
+                        if (cb) cb()
+                    }
+                }
+            }
         }
     }
 

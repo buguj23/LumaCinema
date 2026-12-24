@@ -5,6 +5,8 @@ import "../components"
 Item {
     id: favView
     signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
+    signal playQueue(var items, int startIdx)
+    signal posterContextMenuRequested(real gx, real gy, var item)
     signal confirmDeleteMedia(string path, string title)
     property var selectedDetail: null
     readonly property bool detailOpen: selectedDetail !== null
@@ -32,7 +34,7 @@ Item {
             color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
             Text {
                 anchors.centerIn: parent
-                text: "暂无收藏影片 · 点击任意海报左上角爱心即可收藏"
+                text: "暂无收藏影片 · 点击任意海报右上角爱心即可收藏"
                 color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 13
             }
         }
@@ -54,8 +56,22 @@ Item {
                 PosterCard {
                     itemData: modelData
                     onClicked: function(item) { favView.selectedDetail = item }
-                    onPlayClicked: function(item) { favView.playMedia(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0) }
-                    onFavoriteToggled: function(item) { hub.toggleFavorite(item.path, item.sourceId || 0) }
+                    onPlayClicked: function(item) {
+                        if (item.episodes && item.episodes.length > 1) favView.playQueue(item.episodes, 0)
+                        else favView.playMedia(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
+                    }
+                    onFavoriteToggled: function(item) {
+                        if (item.episodes && item.episodes.length > 1) {
+                            var paths = []
+                            for (var i = 0; i < item.episodes.length; ++i) {
+                                if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
+                            }
+                            hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
+                        } else {
+                            hub.toggleFavorite(item.path, item.sourceId || 0)
+                        }
+                    }
+                    onContextMenuRequested: function(gx, gy, item) { favView.posterContextMenuRequested(gx, gy, item) }
                 }
             }
         }
@@ -66,6 +82,7 @@ Item {
         itemData: favView.selectedDetail
         onClosed: favView.selectedDetail = null
         onPlayItem: function(item, directHdr) { favView.playMedia(item.path, item.resumeSec || 0, directHdr, item.title || "", item.sourceId || 0) }
+        onPlayEpisodeQueue: function(eps, startIdx) { favView.playQueue(eps, startIdx) }
         onConfirmDeleteItem: function(item) { favView.confirmDeleteMedia(item.path, item.title || "未命名影片") }
     }
 }

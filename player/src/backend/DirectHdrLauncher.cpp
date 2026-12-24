@@ -69,8 +69,13 @@ QString probeMpvCandidatesSync(QString *diagOut) {
 DirectHdrLauncher::DirectHdrLauncher(QObject *parent)
     : QObject(parent), m_emitter(std::make_shared<SafeEmitter<DirectHdrLauncher>>(this)) {
     m_pollTimer = new QTimer(this);
-    m_pollTimer->setInterval(1500);
+    m_pollTimer->setInterval(1000);
     connect(m_pollTimer, &QTimer::timeout, this, &DirectHdrLauncher::pollStateAsync);
+
+    m_ipcConnectTimer = new QTimer(this);
+    m_ipcConnectTimer->setInterval(120);
+    connect(m_ipcConnectTimer, &QTimer::timeout, this, &DirectHdrLauncher::ensureIpcConnected);
+
     // Warm the mpv binary probe off the GUI thread right on startup!
     prewarmMpvBinaryAsync();
 }
@@ -215,7 +220,7 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
          << QStringLiteral("--vo=gpu-next")
          << QStringLiteral("--gpu-api=vulkan")
          << QStringLiteral("--gpu-context=%1").arg(isWayland ? QStringLiteral("waylandvk") : QStringLiteral("x11vk"))
-         << QStringLiteral("--target-colorspace-hint=%1").arg((p.isHdr || p.sdrToHdrEnabled) ? QStringLiteral("yes") : QStringLiteral("auto"))
+         << QStringLiteral("--target-colorspace-hint=%1").arg(p.sdrToHdrEnabled ? QStringLiteral("yes") : QStringLiteral("auto"))
          << QStringLiteral("--target-colorspace-hint-mode=source-dynamic")
          << QStringLiteral("--target-contrast=auto")
          << QStringLiteral("--hdr-compute-peak=yes")
@@ -242,15 +247,15 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
          << QStringLiteral("--sub-delay=%1").arg(p.subDelay, 0, 'f', 2)
          << QStringLiteral("--audio-delay=%1").arg(p.audioDelay, 0, 'f', 2)
          << QStringLiteral("--sub-scale=%1").arg(std::clamp(p.subScale, 0.4, 2.5), 0, 'f', 2)
-         << QStringLiteral("--sub-pos=%1").arg(std::clamp(p.subPos, 50, 100))
+         << QStringLiteral("--sub-pos=%1").arg(std::clamp(p.subPos, 10, 100))
          << QStringLiteral("--sub-color=%1").arg(p.subColor.isEmpty() ? QStringLiteral("#FFFFFF") : p.subColor)
          << QStringLiteral("--sub-border-size=%1").arg(std::clamp(p.subBorderSize, 0.0, 6.0), 0, 'f', 1)
          << QStringLiteral("--start=%1").arg(p.startPosition, 0, 'f', 2)
          << QStringLiteral("--input-ipc-server=%1").arg(m_ipcPath)
          << QStringLiteral("--title=LumaCinema · Direct HDR — %1").arg(p.mediaTitle);
 
-    // Modern mpv v0.42 linear HDR subtitle luminance cap (100% preserves colored ASS/SSA & PGS!)
-    if (p.hdrSubtitleDim && p.isHdr) {
+    // Modern mpv v0.42 linear HDR subtitle luminance cap (applies automatically when output is HDR, safe on cold start!)
+    if (p.hdrSubtitleDim) {
         args << QStringLiteral("--sub-hdr-peak=sdr")
              << QStringLiteral("--image-subs-hdr-peak=sdr");
     } else {
@@ -274,12 +279,15 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
         args << QStringLiteral("--replaygain=%1").arg(p.replayGainMode);
     }
 
-    // Picture geometry parity with embedded stage
-    if (!p.aspectMode.isEmpty() && p.aspectMode != QStringLiteral("auto") && p.aspectMode != QStringLiteral("fill")) {
-        args << QStringLiteral("--video-aspect-override=%1").arg(p.aspectMode);
-    }
+    // Picture geometry parity with embedded stage (fixes FEAT-01: stretch & 1:1!)
     if (p.aspectMode == QStringLiteral("fill")) {
         args << QStringLiteral("--panscan=1.0");
+    } else if (p.aspectMode == QStringLiteral("stretch")) {
+        args << QStringLiteral("--keepaspect=no");
+    } else if (p.aspectMode == QStringLiteral("1:1")) {
+        args << QStringLiteral("--video-unscaled=yes");
+    } else if (!p.aspectMode.isEmpty() && p.aspectMode != QStringLiteral("auto")) {
+        args << QStringLiteral("--video-aspect-override=%1").arg(p.aspectMode);
     }
     if (std::abs(p.videoZoom) > 0.001) {
         args << QStringLiteral("--video-zoom=%1").arg(p.videoZoom, 0, 'f', 3);
@@ -339,7 +347,7 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
              << QStringLiteral("--glsl-shader-opts=%1").arg(p.shaderOpts);
     }
 
-    const bool usesSsim = std::any_of(p.presetShaderFiles.cbegin(), p.presetShaderFiles.cend(), [](const QString &s) {
+    const bool usesSsim = std::any_of(shaderChain.cbegin(), shaderChain.cend(), [](const QString &s) {
         return s.contains(QStringLiteral("SSimDownscaler"), Qt::CaseInsensitive);
     });
     if (usesSsim) {
@@ -385,6 +393,8 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
 
     connect(m_proc, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
         m_pollTimer->stop();
+        m_ipcConnectTimer->stop();
+        resetIpcSocket();
         QString stderrText;
         if (m_proc) {
             stderrText = QString::fromUtf8(m_proc->readAllStandardError()).trimmed();
@@ -417,6 +427,8 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     connect(m_proc, &QProcess::errorOccurred, this, [this, mpvBin](QProcess::ProcessError err) {
         if (err == QProcess::FailedToStart) {
             m_pollTimer->stop();
+            m_ipcConnectTimer->stop();
+            resetIpcSocket();
             cleanupTempFiles();
             if (m_proc) {
                 m_proc->deleteLater();
@@ -433,37 +445,174 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
         }
     });
 
-    // Fully asynchronous QProcess::start — ZERO waitForStarted() GUI stall!
+    // Fully asynchronous QProcess::start + ordered persistent IPC socket!
     m_proc->start(mpvBin, args);
     m_active = true;
+    m_ipcConnectTimer->start();
     m_pollTimer->start();
     emit activeChanged(true);
     emit pausedChanged(false);
     return true;
 }
 
-void DirectHdrLauncher::stop(bool waitSynchronously) {
-    m_pollTimer->stop();
-    if (m_proc) {
-        if (waitSynchronously) {
-            if (!m_ipcPath.isEmpty() && QFileInfo::exists(m_ipcPath)) {
-                QLocalSocket sock;
-                sock.connectToServer(m_ipcPath);
-                if (sock.waitForConnected(40)) {
-                    sock.write("{\"command\":[\"get_property\",\"time-pos\"]}\n");
-                    sock.flush();
-                    if (sock.waitForReadyRead(60)) {
-                        const QJsonDocument doc = QJsonDocument::fromJson(sock.readLine());
-                        const double pos = doc.object().value(QStringLiteral("data")).toDouble(-1.0);
-                        if (pos >= 0.0) {
-                            m_lastSyncedPos = pos;
-                        }
-                    }
-                    sock.write("{\"command\":[\"quit\"]}\n");
-                    sock.flush();
-                    sock.waitForBytesWritten(30);
+void DirectHdrLauncher::resetIpcSocket() {
+    m_ipcQueue.clear();
+    m_ipcReadBuf.clear();
+    if (m_ipcSock) {
+        m_ipcSock->disconnect(this);
+        m_ipcSock->abort();
+        m_ipcSock->deleteLater();
+        m_ipcSock = nullptr;
+    }
+}
+
+void DirectHdrLauncher::ensureIpcConnected() {
+    if (!m_active || m_ipcPath.isEmpty()) {
+        m_ipcConnectTimer->stop();
+        return;
+    }
+    if (m_ipcSock && m_ipcSock->state() == QLocalSocket::ConnectedState) {
+        m_ipcConnectTimer->stop();
+        return;
+    }
+    if (!QFileInfo::exists(m_ipcPath)) {
+        return;
+    }
+    if (!m_ipcSock) {
+        m_ipcSock = new QLocalSocket(this);
+        connect(m_ipcSock, &QLocalSocket::connected, this, [this]() {
+            m_ipcConnectTimer->stop();
+            flushIpcQueue();
+            pollStateAsync();
+        });
+        connect(m_ipcSock, &QLocalSocket::readyRead, this, &DirectHdrLauncher::onIpcReadyRead);
+        connect(m_ipcSock, &QLocalSocket::disconnected, this, [this]() {
+            m_ipcReadBuf.clear();
+            if (m_active && !m_ipcConnectTimer->isActive()) {
+                m_ipcConnectTimer->start();
+            }
+        });
+    }
+    if (m_ipcSock->state() == QLocalSocket::UnconnectedState) {
+        m_ipcSock->connectToServer(m_ipcPath);
+    }
+}
+
+void DirectHdrLauncher::flushIpcQueue() {
+    if (!m_ipcSock || m_ipcSock->state() != QLocalSocket::ConnectedState) {
+        return;
+    }
+    while (!m_ipcQueue.isEmpty()) {
+        m_ipcSock->write(m_ipcQueue.takeFirst());
+    }
+    m_ipcSock->flush();
+}
+
+void DirectHdrLauncher::onIpcReadyRead() {
+    if (!m_ipcSock || !m_active) return;
+    constexpr qint64 kMaxIpcBuf = 1024 * 1024;
+    m_ipcReadBuf.append(m_ipcSock->readAll());
+    if (m_ipcReadBuf.size() > kMaxIpcBuf) {
+        m_ipcReadBuf.clear();
+        return;
+    }
+
+    QVariantMap telemetry;
+    bool gotPos = false;
+    double posVal = -1.0;
+
+    while (true) {
+        const int nl = m_ipcReadBuf.indexOf('\n');
+        if (nl < 0) break;
+        const QByteArray line = m_ipcReadBuf.left(nl).trimmed();
+        m_ipcReadBuf.remove(0, nl + 1);
+        if (line.isEmpty()) continue;
+
+        const QJsonObject obj = QJsonDocument::fromJson(line).object();
+        if (obj.value(QStringLiteral("error")).toString() != QStringLiteral("success")) {
+            continue;
+        }
+        const int rid = obj.value(QStringLiteral("request_id")).toInt(0);
+        const QJsonValue data = obj.value(QStringLiteral("data"));
+        switch (rid) {
+        case 1:
+            if (data.isDouble()) {
+                posVal = data.toDouble(-1.0);
+                gotPos = (posVal >= 0.0);
+            }
+            break;
+        case 2:
+            if (data.isBool()) {
+                const bool p = data.toBool();
+                if (m_paused != p) {
+                    m_paused = p;
+                    emit pausedChanged(p);
                 }
             }
+            break;
+        case 3:
+            if (data.isDouble()) telemetry[QStringLiteral("duration")] = data.toDouble();
+            break;
+        case 4:
+            if (data.isDouble()) telemetry[QStringLiteral("volume")] = data.toDouble();
+            break;
+        case 5:
+            if (data.isBool()) telemetry[QStringLiteral("muted")] = data.toBool();
+            break;
+        case 6:
+            if (data.isDouble()) telemetry[QStringLiteral("speed")] = data.toDouble();
+            break;
+        case 7:
+            if (data.isBool()) telemetry[QStringLiteral("eofReached")] = data.toBool();
+            break;
+        case 8:
+            if (data.isString()) telemetry[QStringLiteral("outGamma")] = data.toString();
+            break;
+        case 9:
+            if (data.isString()) telemetry[QStringLiteral("outPrimaries")] = data.toString();
+            break;
+        case 10:
+            if (data.isDouble()) telemetry[QStringLiteral("outMaxLuma")] = data.toDouble();
+            break;
+        case 11:
+            if (data.isObject()) telemetry[QStringLiteral("osdDimensions")] = data.toObject().toVariantMap();
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (gotPos) {
+        m_lastSyncedPos = posVal;
+        emit positionSynced(posVal, false);
+    }
+    if (!telemetry.isEmpty()) {
+        emit telemetrySynced(telemetry);
+    }
+}
+
+void DirectHdrLauncher::stop(bool waitSynchronously) {
+    m_pollTimer->stop();
+    m_ipcConnectTimer->stop();
+    if (m_proc) {
+        if (waitSynchronously) {
+            if (m_ipcSock && m_ipcSock->state() == QLocalSocket::ConnectedState) {
+                m_ipcSock->write("{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n");
+                m_ipcSock->flush();
+                if (m_ipcSock->waitForReadyRead(60)) {
+                    while (m_ipcSock->canReadLine()) {
+                        const QJsonObject obj = QJsonDocument::fromJson(m_ipcSock->readLine()).object();
+                        if (obj.value(QStringLiteral("request_id")).toInt() == 1) {
+                            const double pos = obj.value(QStringLiteral("data")).toDouble(-1.0);
+                            if (pos >= 0.0) m_lastSyncedPos = pos;
+                        }
+                    }
+                }
+                m_ipcSock->write("{\"command\":[\"quit\"]}\n");
+                m_ipcSock->flush();
+                m_ipcSock->waitForBytesWritten(30);
+            }
+            resetIpcSocket();
             m_proc->disconnect(this);
             m_proc->terminate();
             if (!m_proc->waitForFinished(800)) {
@@ -474,6 +623,11 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
             m_proc = nullptr;
             cleanupTempFiles();
         } else {
+            if (m_ipcSock && m_ipcSock->state() == QLocalSocket::ConnectedState) {
+                m_ipcSock->write("{\"command\":[\"quit\"]}\n");
+                m_ipcSock->flush();
+            }
+            resetIpcSocket();
             QProcess *proc = m_proc;
             m_proc->disconnect(this);
             m_proc = nullptr;
@@ -482,18 +636,6 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
             m_ipcPath.clear();
             m_headerCfgPath.clear();
 
-            if (!oldIpc.isEmpty()) {
-                QThreadPool::globalInstance()->start([oldIpc]() {
-                    if (!QFileInfo::exists(oldIpc)) return;
-                    QLocalSocket sock;
-                    sock.connectToServer(oldIpc);
-                    if (sock.waitForConnected(40)) {
-                        sock.write("{\"command\":[\"quit\"]}\n");
-                        sock.flush();
-                        sock.waitForBytesWritten(30);
-                    }
-                });
-            }
             proc->terminate();
             connect(proc, &QProcess::finished, proc, [proc, oldIpc, oldHdr]() {
                 if (!oldIpc.isEmpty()) QFile::remove(oldIpc);
@@ -507,6 +649,7 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
             });
         }
     } else {
+        resetIpcSocket();
         cleanupTempFiles();
     }
 
@@ -523,66 +666,37 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
 
 void DirectHdrLauncher::pollStateAsync() {
     if (!m_active || m_ipcPath.isEmpty()) return;
-    const QString ipc = m_ipcPath;
-    auto emitter = m_emitter;
-    QThreadPool::globalInstance()->start([emitter, ipc]() {
-        if (!QFileInfo::exists(ipc)) return;
-        QLocalSocket sock;
-        sock.connectToServer(ipc);
-        if (!sock.waitForConnected(50)) return;
-        sock.write("{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n"
-                   "{\"command\":[\"get_property\",\"pause\"],\"request_id\":2}\n");
-        sock.flush();
+    ensureIpcConnected();
+    if (!m_ipcSock || m_ipcSock->state() != QLocalSocket::ConnectedState) return;
 
-        double pos = -1.0;
-        int pauseState = -1;
-        for (int tries = 0; tries < 4 && (pos < 0.0 || pauseState < 0); ++tries) {
-            if (!sock.canReadLine() && !sock.waitForReadyRead(60)) break;
-            while (sock.canReadLine()) {
-                const QJsonObject obj = QJsonDocument::fromJson(sock.readLine()).object();
-                const int rid = obj.value(QStringLiteral("request_id")).toInt();
-                if (rid == 1 && obj.value(QStringLiteral("error")).toString() == QStringLiteral("success")) {
-                    pos = obj.value(QStringLiteral("data")).toDouble(-1.0);
-                } else if (rid == 2 && obj.value(QStringLiteral("error")).toString() == QStringLiteral("success")) {
-                    pauseState = obj.value(QStringLiteral("data")).toBool() ? 1 : 0;
-                }
-            }
-        }
-
-        if (pos >= 0.0 || pauseState >= 0) {
-            emitter->post([pos, pauseState](DirectHdrLauncher *self) {
-                if (!self->m_active) return;
-                if (pos >= 0.0) {
-                    self->m_lastSyncedPos = pos;
-                    emit self->positionSynced(pos, false);
-                }
-                if (pauseState >= 0) {
-                    const bool p = (pauseState == 1);
-                    if (self->m_paused != p) {
-                        self->m_paused = p;
-                        emit self->pausedChanged(p);
-                    }
-                }
-            });
-        }
-    });
+    static const QByteArray kPollBatch =
+        "{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n"
+        "{\"command\":[\"get_property\",\"pause\"],\"request_id\":2}\n"
+        "{\"command\":[\"get_property\",\"duration\"],\"request_id\":3}\n"
+        "{\"command\":[\"get_property\",\"volume\"],\"request_id\":4}\n"
+        "{\"command\":[\"get_property\",\"mute\"],\"request_id\":5}\n"
+        "{\"command\":[\"get_property\",\"speed\"],\"request_id\":6}\n"
+        "{\"command\":[\"get_property\",\"eof-reached\"],\"request_id\":7}\n"
+        "{\"command\":[\"get_property\",\"video-out-params/gamma\"],\"request_id\":8}\n"
+        "{\"command\":[\"get_property\",\"video-out-params/primaries\"],\"request_id\":9}\n"
+        "{\"command\":[\"get_property\",\"video-out-params/max-luma\"],\"request_id\":10}\n"
+        "{\"command\":[\"get_property\",\"osd-dimensions\"],\"request_id\":11}\n";
+    m_ipcSock->write(kPollBatch);
+    m_ipcSock->flush();
 }
 
 void DirectHdrLauncher::sendCommandAsync(const QJsonArray &command) {
     if (!m_active || m_ipcPath.isEmpty()) return;
-    const QString ipc = m_ipcPath;
-    QThreadPool::globalInstance()->start([ipc, command]() {
-        if (!QFileInfo::exists(ipc)) return;
-        QLocalSocket sock;
-        sock.connectToServer(ipc);
-        if (!sock.waitForConnected(40)) return;
-        const QJsonObject cmd{{QStringLiteral("command"), command}};
-        QByteArray line = QJsonDocument(cmd).toJson(QJsonDocument::Compact);
-        line.append('\n');
-        sock.write(line);
-        sock.flush();
-        sock.waitForBytesWritten(40);
-    });
+    const QJsonObject cmd{{QStringLiteral("command"), command}};
+    QByteArray line = QJsonDocument(cmd).toJson(QJsonDocument::Compact);
+    line.append('\n');
+
+    // Ordered FIFO command queue over the single persistent IPC socket (eliminates QThreadPool races!)
+    if (m_ipcQueue.size() < 256) {
+        m_ipcQueue.append(std::move(line));
+    }
+    ensureIpcConnected();
+    flushIpcQueue();
 }
 
 void DirectHdrLauncher::pushShaderOptsAsync(const QString &shaderOpts) {

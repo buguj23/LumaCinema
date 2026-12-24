@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 
-# LumaCinema User-Local Installer (no root required)
-# Installs luma-cinema, luma-hub, shaders, Freedesktop .desktop, SVG icon, AppStream metainfo,
-# and optionally registers a systemd user service for luma-hub.
+# LumaCinema Installer (supports both user-local ~/.local and system-wide /usr/local)
+# Installs luma-cinema, luma-hub, shaders, licenses, Freedesktop .desktop, SVG icon,
+# AppStream metainfo, and (for non-root user installs) systemd user service for luma-hub.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PREFIX="${HOME}/.local"
-WITH_SYSTEMD=0
+PREFIX=""
+EXPLICIT_PREFIX=0
+WITH_SYSTEMD=1
 UNINSTALL=0
 
 usage() {
@@ -15,9 +17,10 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Options:
-  --prefix <dir>    Install prefix (default: \$HOME/.local)
-  --with-systemd    Install and enable ~/.config/systemd/user/luma-hub.service
-  --uninstall       Remove installed binaries, desktop files, and systemd unit
+  --prefix <dir>    Install prefix (default: /usr/local when root, \$HOME/.local otherwise)
+  --with-systemd    Enable systemd user service luma-hub.service (default for non-root)
+  --no-systemd      Skip installing/enabling systemd user service
+  --uninstall       Remove installed binaries, shaders, licenses, desktop files, and systemd unit
   -h, --help        Show this help
 EOF
 }
@@ -25,11 +28,21 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --prefix)
+            if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+                echo "Error: --prefix requires a directory argument" >&2
+                usage >&2
+                exit 1
+            fi
             PREFIX="$2"
+            EXPLICIT_PREFIX=1
             shift 2
             ;;
         --with-systemd)
             WITH_SYSTEMD=1
+            shift
+            ;;
+        --no-systemd)
+            WITH_SYSTEMD=0
             shift
             ;;
         --uninstall)
@@ -48,16 +61,24 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "$EXPLICIT_PREFIX" -eq 0 ]]; then
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        PREFIX="/usr/local"
+    else
+        PREFIX="${HOME}/.local"
+    fi
+fi
+
 SERVICE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 SERVICE_FILE="${SERVICE_DIR}/luma-hub.service"
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-    if [[ -f "$SERVICE_FILE" ]] && command -v systemctl >/dev/null 2>&1; then
+    if [[ "${EUID:-$(id -u)}" -ne 0 && -f "$SERVICE_FILE" ]] && command -v systemctl >/dev/null 2>&1; then
         systemctl --user disable --now luma-hub.service 2>/dev/null || true
         rm -f "$SERVICE_FILE"
         systemctl --user daemon-reload 2>/dev/null || true
     fi
-    rm -rf "${PREFIX}/share/lumacinema"
+    rm -rf "${PREFIX}/share/lumacinema" "${PREFIX}/share/licenses/lumacinema"
     rm -f \
         "${PREFIX}/bin/luma-cinema" \
         "${PREFIX}/bin/luma-hub" \
@@ -73,9 +94,18 @@ fi
 BUILD_DIR="${ROOT_DIR}/build"
 HUB_BIN="${ROOT_DIR}/hub/target/release/luma-hub"
 
+if [[ ! -x "${BUILD_DIR}/player/luma-cinema" || ! -x "${HUB_BIN}" ]]; then
+    if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${SUDO_USER:-}" ]]; then
+        echo "Error: Please build as your normal user before running sudo $0:" >&2
+        echo "  cmake -S ${ROOT_DIR} -B ${BUILD_DIR} -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build ${BUILD_DIR} -j" >&2
+        echo "  cargo build --release --manifest-path ${ROOT_DIR}/hub/Cargo.toml" >&2
+        exit 1
+    fi
+fi
+
 if [[ ! -x "${BUILD_DIR}/player/luma-cinema" ]]; then
-    echo "[INFO] Building C++ player..."
-    cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release
+    echo "[INFO] Building C++ player (RelWithDebInfo)..."
+    cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=RelWithDebInfo
     cmake --build "${BUILD_DIR}" -j"$(nproc)"
 fi
 
@@ -96,8 +126,12 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 if [[ "$WITH_SYSTEMD" -eq 1 ]]; then
-    mkdir -p "${SERVICE_DIR}"
-    cat > "${SERVICE_FILE}" <<EOF
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        echo "[INFO] Installed system-wide to ${PREFIX}. To enable the background hub for your user, run:"
+        echo "       systemctl --user enable --now luma-hub.service (or re-run without sudo to write user unit)"
+    else
+        mkdir -p "${SERVICE_DIR}"
+        cat > "${SERVICE_FILE}" <<EOF
 [Unit]
 Description=LumaCinema Media Hub Daemon
 After=graphical-session.target
@@ -111,10 +145,11 @@ RestartSec=2
 [Install]
 WantedBy=default.target
 EOF
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user daemon-reload
-        systemctl --user enable --now luma-hub.service
-        echo "[OK] Enabled systemd user service: luma-hub.service"
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl --user daemon-reload || true
+            systemctl --user enable --now luma-hub.service || true
+            echo "[OK] Enabled systemd user service: luma-hub.service"
+        fi
     fi
 fi
 

@@ -10,6 +10,19 @@ Item {
     property bool allowed: true
     property real undoPos: -1
     property bool showingUndo: false
+    property string lastMediaPath: ""
+
+    Connections {
+        target: player
+        function onMediaStateChanged() {
+            if (player.currentPath !== skipRoot.lastMediaPath) {
+                skipRoot.lastMediaPath = player.currentPath
+                skipRoot.showingUndo = false
+                skipRoot.undoPos = -1
+                undoTimer.stop()
+            }
+        }
+    }
 
     // Detect if current chapter matches OP/Intro or ED/Outro/Credits, OR if near end with a queued next episode
     readonly property var skipAction: {

@@ -7,7 +7,6 @@ GlassIsland {
     width: 340
     height: Math.min(520, Math.min(parent ? Math.max(240, parent.height - 178) : 480, Math.max(220, filteredChannels.length * 42 + 136)))
     radius: 16
-    liveBlur: player.islandGlassEnabled
 
     property string searchQuery: ""
     property string selectedGroup: "全部"
@@ -29,7 +28,7 @@ GlassIsland {
         return out
     }
 
-    signal channelPicked(string url, string name)
+    signal channelPicked(string url, string name, string userAgent, string referrer)
 
     Column {
         anchors.fill: parent
@@ -95,7 +94,20 @@ GlassIsland {
             }
         }
 
+        Text {
+            visible: drawer.filteredChannels.length === 0
+            width: parent.width
+            topPadding: 20
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            text: hub.iptvChannels.length === 0
+                  ? "尚未导入直播频道，请先在「电视直播」页导入 M3U 订阅"
+                  : "当前筛选条件下没有匹配的频道"
+            color: "#9aa2b1"; font.pixelSize: 12
+        }
+
         ListView {
+            visible: drawer.filteredChannels.length > 0
             width: parent.width
             height: Math.max(80, parent.height - (hub.iptvGroups.length > 1 ? 104 : 72))
             spacing: 4
@@ -134,7 +146,7 @@ GlassIsland {
                 MouseArea {
                     id: chMa
                     anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                    onClicked: drawer.channelPicked(modelData.url, modelData.name)
+                    onClicked: drawer.channelPicked(modelData.url, modelData.name, modelData.userAgent || "", modelData.referrer || "")
                 }
             }
         }

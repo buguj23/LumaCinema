@@ -13,7 +13,6 @@ Item {
     property bool fullscreenMode: false
     property string activeDrawer: ""
     property bool barHovered: false
-    property Item backdropItem: null // kept for API compatibility; zero GPU blur overhead!
     property bool moreMenuOpen: false
 
     // Scrubbing preview & throttle state
@@ -143,9 +142,9 @@ Item {
         width: 244
         height: moreCol.implicitHeight + 20
         radius: 12
-        color: "#f20d0f14"
+        color: Theme.blurDisabled ? "#ff0a0b0e" : "#f20d0f14"
         border.width: 1
-        border.color: "#2cffffff"
+        border.color: Theme.blurDisabled ? "#40ffffff" : "#2cffffff"
         transformOrigin: Item.BottomRight
         scale: isOpen ? 1.0 : 0.95
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -260,12 +259,12 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 20
-        width: Math.min(860, Math.max(580, bar.width - 48))
+        width: Math.min(860, Math.max(540, bar.width - 40))
         height: 82
         radius: 14
-        color: Theme.theaterPill
+        color: Theme.blurDisabled ? "#ff0a0b0e" : Theme.theaterPill
         border.width: 1
-        border.color: Theme.theaterPillBorder
+        border.color: Theme.blurDisabled ? "#3effffff" : Theme.theaterPillBorder
 
         // Subtle optical top hairline
         Rectangle {
@@ -332,17 +331,18 @@ Item {
                 spacing: 12
 
                 Text {
+                    id: curTimeTxt
                     text: Theme.formatTime(bar.scrubbing ? (bar.scrubRatio * player.duration) : player.position)
                     color: "#e6e8ee"
                     font.family: Theme.fontMono
                     font.pixelSize: 11
-                    width: 48
+                    width: Math.max(50, implicitWidth)
                     anchors.verticalCenter: parent.verticalCenter
                 }
 
                 Item {
                     id: trackArea
-                    width: parent.width - 126
+                    width: Math.max(120, parent.width - curTimeTxt.width - remTimeTxt.width - 24)
                     height: 20
                     anchors.verticalCenter: parent.verticalCenter
 
@@ -354,7 +354,7 @@ Item {
                         readonly property bool thumbFresh: bar.previewThumbPath.length > 0 && bar.previewThumbTs >= 0
                             && Math.abs(bar.previewThumbTs - hoverSec) <= Math.max(5.0, player.duration * 0.04)
                         readonly property bool hasThumb: thumbFresh && !player.isAudioOnly
-                        width: hasThumb ? Math.max(168, previewTxt.implicitWidth + 20) : (previewTxt.implicitWidth + 16)
+                        width: Math.min(284, hasThumb ? Math.max(168, previewTxt.width + 20) : (previewTxt.width + 18))
                         height: hasThumb ? 124 : 24
                         y: -height - 12
                         radius: 8
@@ -375,6 +375,9 @@ Item {
                             Text {
                                 id: previewTxt
                                 anchors.horizontalCenter: parent.horizontalCenter
+                                width: Math.min(implicitWidth, 260)
+                                horizontalAlignment: Text.AlignHCenter
+                                elide: Text.ElideRight
                                 text: {
                                     var t = bar.hoverRatio * player.duration
                                     var ch = bar.chapterNameAt(t)
@@ -481,6 +484,7 @@ Item {
 
                 // Clickable Remaining Time <-> Total Duration Toggle
                 Text {
+                    id: remTimeTxt
                     text: bar.showTotalTime
                           ? Theme.formatTime(player.duration)
                           : Theme.formatRemaining(bar.scrubbing ? (bar.scrubRatio * player.duration) : player.position, player.duration)
@@ -488,7 +492,7 @@ Item {
                     font.family: Theme.fontMono
                     font.pixelSize: 11
                     horizontalAlignment: Text.AlignRight
-                    width: 54
+                    width: Math.max(56, implicitWidth)
                     anchors.verticalCenter: parent.verticalCenter
                     MouseArea {
                         id: timeToggleMa
@@ -636,9 +640,13 @@ Item {
                                 parts.unshift("第 " + (player.chapterIndex + 1) + "/" + player.chapters.length + " 章")
                             } else if (player.videoBitrateKbps > 0.1) {
                                 var est = !!(player.liveStats.bitrateEstimated || player.mediaInfo.bitrateEstimated)
-                                parts.push((est ? "~" : "") + (player.videoBitrateKbps / 1000.0).toFixed(1) + " Mbps")
+                                var brStr = player.videoBitrateKbps >= 1000.0
+                                            ? ((player.videoBitrateKbps / 1000.0).toFixed(1) + " Mbps")
+                                            : (Math.round(player.videoBitrateKbps) + " kbps")
+                                parts.push((est ? "~" : "") + brStr)
                             } else if ((player.mediaInfo.avgVideoBitrateKbps || 0) > 0.1) {
-                                parts.push("~" + (player.mediaInfo.avgVideoBitrateKbps / 1000.0).toFixed(1) + " Mbps")
+                                var avgK = player.mediaInfo.avgVideoBitrateKbps
+                                parts.push("~" + (avgK >= 1000.0 ? ((avgK / 1000.0).toFixed(1) + " Mbps") : (Math.round(avgK) + " kbps")))
                             }
                             return parts.join(" · ")
                         }

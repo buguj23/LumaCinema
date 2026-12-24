@@ -9,7 +9,6 @@ GlassIsland {
             ? Math.min(460, Math.min(parent ? Math.max(200, parent.height - 178) : 460, 88 + player.queueTitles.length * 40))
             : 102
     radius: 16
-    liveBlur: player.islandGlassEnabled
 
     Column {
         anchors.fill: parent
@@ -94,10 +93,10 @@ GlassIsland {
 
                     Text {
                         visible: !parent.parent.isCurrent
-                        text: ("00" + (index + 1)).slice(-2)
+                        text: (index + 1) >= 100 ? String(index + 1) : ("00" + (index + 1)).slice(-2)
                         color: "#7c8596"
                         font.family: Theme.fontMono; font.pixelSize: 11
-                        width: 20
+                        width: 24
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     VectorIcon {

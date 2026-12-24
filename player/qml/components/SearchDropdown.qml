@@ -16,11 +16,12 @@ Item {
     signal queryPicked(string q)
 
     readonly property var matchedMedia: {
+        var catalog = (hub.allLibraryItems && hub.allLibraryItems.length > 0) ? hub.allLibraryItems : hub.libraryItems
         var q = query.trim().toLowerCase()
-        if (q.length === 0) return hub.libraryItems.slice(0, 4)
+        if (q.length === 0) return catalog.slice(0, 4)
         var out = []
-        for (var i = 0; i < hub.libraryItems.length && out.length < 6; ++i) {
-            var it = hub.libraryItems[i]
+        for (var i = 0; i < catalog.length && out.length < 6; ++i) {
+            var it = catalog[i]
             var title = (it.title || "").toLowerCase()
             var se = (it.seasonEpisode || "").toLowerCase()
             var badges = it.badges ? it.badges.join(" ").toLowerCase() : ""

@@ -29,6 +29,15 @@ Rectangle {
         }
     }
 
+    component StatRow: Row {
+        property string k: ""
+        property string v: ""
+        width: col.width
+        spacing: 8
+        Text { text: k; color: "#8e96a6"; font.family: Theme.fontSans; font.pixelSize: 11; width: 66 }
+        Text { text: v; color: "#f1f4f9"; font.family: Theme.fontMono; font.pixelSize: 10; width: col.width - 74; elide: Text.ElideRight }
+    }
+
     Column {
         id: col
         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
@@ -122,31 +131,45 @@ Rectangle {
             }
         }
 
-        Repeater {
-            model: [
-                { k: "视频解码", v: player.isAudioOnly
-                                  ? "纯音频模式"
-                                  : (((player.mediaInfo.videoCodec || "-").toUpperCase())
-                                     + ((player.mediaInfo.bitDepth || 0) >= 10 ? (" " + player.mediaInfo.bitDepth + "-bit") : "")
-                                     + " · " + (player.mediaInfo.width || 0) + "×" + (player.mediaInfo.height || 0)
-                                     + " · " + (player.hwdecActive || "sw")
-                                     + (player.mediaInfo.pixelFormat ? (" (" + player.mediaInfo.pixelFormat + ")") : "")) },
-                { k: "帧率 / 丢帧", v: ((player.liveStats.estimatedFps || player.mediaInfo.fps || 0).toFixed(2)) + " fps · 丢帧 " + (player.liveStats.droppedFrames || 0) + " / VO " + (player.liveStats.voDroppedFrames || 0) },
-                { k: "音画同步", v: ((player.liveStats.avSyncMs || 0).toFixed(2)) + " ms · 缓存 " + ((player.liveStats.cacheDurationSec || 0).toFixed(1)) + "s (" + Math.round(player.liveStats.cacheSpeedKBps || 0) + " KB/s)" },
-                { k: "色彩管线", v: (player.mediaInfo.primaries || "bt.709") + " / " + (player.mediaInfo.gamma || "bt.1886") + (player.hdrFormatTag ? (" · " + player.hdrFormatTag) : " · SDR") },
-                { k: "色调 / 增强", v: player.toneMode + " (" + player.toneLiftFactor.toFixed(2) + "×) · " + player.shaderPreset + (player.enhanceEnabled ? (" + CAS " + Math.round(player.enhanceStrength * 100) + "%") : "") },
-                { k: "音频 / 显存", v: ((player.mediaInfo.audioCodec || "-").toUpperCase())
-                                  + ((player.mediaInfo.audioBitDepth || 0) >= 24 ? (" " + player.mediaInfo.audioBitDepth + "b") : "")
-                                  + " " + (player.mediaInfo.audioChannels || "")
-                                  + " · VRAM " + Math.round(vulkan.vramUsedMB) + "/" + Math.round(vulkan.vramBudgetMB) + " MB" }
-            ]
-            Row {
-                required property var modelData
-                width: col.width
-                spacing: 8
-                Text { text: modelData.k; color: "#8e96a6"; font.family: Theme.fontSans; font.pixelSize: 11; width: 66 }
-                Text { text: modelData.v; color: "#f1f4f9"; font.family: Theme.fontMono; font.pixelSize: 10; width: col.width - 74; elide: Text.ElideRight }
-            }
+        // Static bound rows — ZERO 1Hz Repeater QQuickItem churn!
+        StatRow {
+            k: "视频解码"
+            v: player.isAudioOnly
+               ? "纯音频模式"
+               : (((player.mediaInfo.videoCodec || "-").toUpperCase())
+                  + ((player.mediaInfo.bitDepth || 0) >= 10 ? (" " + player.mediaInfo.bitDepth + "-bit") : "")
+                  + " · " + (player.mediaInfo.width || 0) + "×" + (player.mediaInfo.height || 0)
+                  + " · " + (player.hwdecActive || "sw")
+                  + (player.mediaInfo.pixelFormat ? (" (" + player.mediaInfo.pixelFormat + ")") : ""))
+        }
+        StatRow {
+            k: "帧率 / 丢帧"
+            v: ((player.liveStats.estimatedFps || player.mediaInfo.fps || 0).toFixed(2))
+               + " fps · 丢帧 " + (player.liveStats.droppedFrames || 0)
+               + " / VO " + (player.liveStats.voDroppedFrames || 0)
+        }
+        StatRow {
+            k: "音画同步"
+            v: ((player.liveStats.avSyncMs || 0).toFixed(2))
+               + " ms · 缓存 " + ((player.liveStats.cacheDurationSec || 0).toFixed(1))
+               + "s (" + Math.round(player.liveStats.cacheSpeedKBps || 0) + " KB/s)"
+        }
+        StatRow {
+            k: "色彩管线"
+            v: (player.mediaInfo.primaries || "bt.709") + " / " + (player.mediaInfo.gamma || "bt.1886")
+               + (player.hdrFormatTag ? (" · " + player.hdrFormatTag) : " · SDR")
+        }
+        StatRow {
+            k: "色调 / 增强"
+            v: player.toneMode + " (" + player.toneLiftFactor.toFixed(2) + "×) · " + player.shaderPreset
+               + (player.enhanceEnabled ? (" + CAS " + Math.round(player.effectiveEnhanceStrength * 100) + "%") : "")
+        }
+        StatRow {
+            k: "音频 / 显存"
+            v: ((player.mediaInfo.audioCodec || "-").toUpperCase())
+               + ((player.mediaInfo.audioBitDepth || 0) >= 24 ? (" " + player.mediaInfo.audioBitDepth + "b") : "")
+               + " " + (player.mediaInfo.audioChannels || "")
+               + (vulkan.vramBudgetMB > 0 ? (" · VRAM " + Math.round(vulkan.vramUsedMB) + "/" + Math.round(vulkan.vramBudgetMB) + " MB") : "")
         }
     }
 }

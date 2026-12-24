@@ -29,10 +29,10 @@ Item {
         if (aspect <= 0.85) return Math.round(300 * dpr)
         return Math.round(200 * dpr)
     }
-    readonly property int bucketRadius: {
-        var scaleRatio = bucketW / Math.max(1, width)
-        return Math.max(0, Math.min(48, Math.round(root.radius * scaleRatio)))
-    }
+    // Fixed per-DPR radius (independent of dynamic root.width) so window resize hits 100% QPixmapCache!
+    readonly property int bucketRadius: Math.max(0, Math.min(48, Math.round(root.radius * dpr)))
+
+    readonly property bool isRoundedProvider: resolvedSource.indexOf("image://rounded/") === 0
 
     readonly property string resolvedSource: {
         var s = root.source ? String(root.source) : ""
@@ -51,12 +51,14 @@ Item {
         return s
     }
 
+    clip: !isRoundedProvider
+
     Image {
         id: img
         anchors.fill: parent
         source: root.resolvedSource
         sourceSize: Qt.size(root.bucketW, root.bucketH)
-        fillMode: Image.Stretch
+        fillMode: root.isRoundedProvider ? Image.Stretch : root.fillMode
         asynchronous: true
         cache: true
         smooth: true

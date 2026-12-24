@@ -141,14 +141,14 @@ Item {
                     GradientStop { position: 1.0; color: card.grad[1] }
                 }
 
-                // Video Poster / Backdrop
+                // Video Poster / Backdrop (only decode when card is visible!)
                 RoundedImage {
                     id: posterImg
                     visible: !card.isAudioItem
                     anchors.fill: parent
                     anchors.margins: 1
                     radius: 5
-                    source: card.isAudioItem ? "" : card.posterUrl
+                    source: (card.visible && !card.isAudioItem) ? card.posterUrl : ""
                     maxDecodeWidth: card.landscapeMode ? 520 : 360
                 }
 
@@ -185,7 +185,7 @@ Item {
                         RoundedImage {
                             id: audioCoverImg
                             anchors.fill: parent; anchors.margins: 1; radius: 5
-                            source: card.isAudioItem ? card.posterUrl : ""
+                            source: (card.visible && card.isAudioItem) ? card.posterUrl : ""
                             maxDecodeWidth: 260
                         }
 

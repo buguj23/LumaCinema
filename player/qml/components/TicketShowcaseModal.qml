@@ -196,14 +196,14 @@ Item {
                 Rectangle {
                     x: -9; y: stillFrameBox.height + infoBlock.implicitHeight - 8
                     width: 18; height: 18; radius: 9
-                    color: Theme.darkMode ? "#0b0d12" : "#222630"
+                    color: Theme.darkMode ? "#08090d" : "#2e313a"
                     border.width: 1; border.color: showcase.cardBorder
                     z: 9
                 }
                 Rectangle {
                     x: parent.width - 9; y: stillFrameBox.height + infoBlock.implicitHeight - 8
                     width: 18; height: 18; radius: 9
-                    color: Theme.darkMode ? "#0b0d12" : "#222630"
+                    color: Theme.darkMode ? "#08090d" : "#2e313a"
                     border.width: 1; border.color: showcase.cardBorder
                     z: 9
                 }
@@ -213,11 +213,11 @@ Item {
                     width: parent.width
                     spacing: 0
 
-                    // 1. Widescreen CinemaScope Movie Still Artwork
+                    // 1. Widescreen CinemaScope Movie Still Artwork (scales gracefully at 600px height!)
                     Item {
                         id: stillFrameBox
                         width: parent.width
-                        height: 224
+                        height: Math.max(132, Math.min(224, showcase.height - 372))
                         clip: true
 
                         Rectangle {
@@ -296,7 +296,7 @@ Item {
                                     color: "#960a0c12"
                                     Text {
                                         id: shSerial; anchors.centerIn: parent
-                                        text: "#" + ("000" + showcase.serialIndex).slice(-3) + " · " + (showcase.activeData.watchedAt || "")
+                                        text: "#" + (showcase.serialIndex >= 1000 ? String(showcase.serialIndex) : ("000" + showcase.serialIndex).slice(-3)) + " · " + (showcase.activeData.watchedAt || "")
                                         color: "#e2e6ef"; font.family: Theme.fontMono; font.pixelSize: 10
                                     }
                                 }

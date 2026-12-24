@@ -26,14 +26,39 @@
 //!TYPE DYNAMIC float
 0.0
 
-//!PARAM isPq
+//!PARAM outTransfer
 //!TYPE DYNAMIC float
 0.0
 
+//!PARAM outBt2020
+//!TYPE DYNAMIC float
+0.0
+
+//!PARAM targetPeakNits
+//!TYPE DYNAMIC float
+203.0
+
+//!PARAM vidX
+//!TYPE DYNAMIC float
+0.0
+
+//!PARAM vidY
+//!TYPE DYNAMIC float
+0.0
+
+//!PARAM vidW
+//!TYPE DYNAMIC float
+1.0
+
+//!PARAM vidH
+//!TYPE DYNAMIC float
+1.0
+
 //!HOOK OUTPUT
 //!BIND HOOKED
-//!DESC LumaCinema Direct HDR Pipeline (Linear PQ/sRGB EOTF + Oklab Chroma + Linear CAS + True A/B + Optical Scope)
+//!DESC LumaCinema Direct HDR Pipeline (Display-Output PQ/HLG/BT1886 EOTF + Exact Oklab + Soft Gamut Clip + Perceptual CAS + Dither + Scopes)
 
+// ITU-R BT.2100 ST.2084 PQ EOTF / inverse EOTF (linear 1.0 = 10,000 nits)
 vec3 pqToLinear(vec3 pq) {
     const float m1 = 0.1593017578125;
     const float m2 = 78.84375;
@@ -54,36 +79,69 @@ vec3 linearToPq(vec3 lin) {
     return pow((c1 + c2 * y) / (1.0 + c3 * y), vec3(m2));
 }
 
-vec3 srgbToLinear(vec3 s) {
-    vec3 c = max(s, vec3(0.0));
-    vec3 lo = c / 12.92;
-    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
-    return mix(lo, hi, step(vec3(0.04045), c));
+// ITU-R BT.2100 HLG (ARIB STD-B67) inverse OETF / OETF (scene-referred [0, 1])
+vec3 hlgToLinear(vec3 e) {
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    vec3 x = max(e, vec3(0.0));
+    vec3 lo = (x * x) / 3.0;
+    vec3 hi = (exp((x - c) / a) + b) / 12.0;
+    return mix(lo, hi, step(vec3(0.5), x));
 }
 
-vec3 linearToSrgb(vec3 l) {
-    vec3 c = max(l, vec3(0.0));
-    vec3 lo = c * 12.92;
-    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
-    return clamp(mix(lo, hi, step(vec3(0.0031308), c)), 0.0, 1.0);
+vec3 linearToHlg(vec3 l) {
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    vec3 x = max(l, vec3(0.0));
+    vec3 lo = sqrt(3.0 * x);
+    vec3 hi = a * log(max(12.0 * x - b, vec3(1e-6))) + c;
+    return clamp(mix(lo, hi, step(vec3(1.0 / 12.0), x)), 0.0, 1.0);
 }
 
-vec3 toLinear(vec3 c) {
-    return (isPq > 0.5) ? pqToLinear(c) : srgbToLinear(c);
+// Reference cinema BT.1886 (gamma 2.4) EOTF / OETF for SDR displays
+vec3 bt1886ToLinear(vec3 s) {
+    return pow(max(s, vec3(0.0)), vec3(2.4));
 }
 
-vec3 fromLinear(vec3 lin) {
-    return (isPq > 0.5) ? linearToPq(lin) : linearToSrgb(lin);
+vec3 linearToBt1886(vec3 l) {
+    return clamp(pow(max(l, vec3(0.0)), vec3(1.0 / 2.4)), 0.0, 1.0);
 }
 
-// Perceptual Oklab transform supporting both Rec.709 (SDR) and BT.2020 (PQ HDR) linear RGB
+float displayPeakLinear() {
+    int tr = int(outTransfer + 0.5);
+    if (tr == 1) {
+        // PQ linear 1.0 == 10,000 nits; normalize working range to real display peak
+        return clamp(targetPeakNits / 10000.0, 0.01, 1.0);
+    }
+    return 1.0;
+}
+
+// Converts encoded display-output pixel to display-peak-normalized linear light [0, 1]
+vec3 toNormLinear(vec3 c) {
+    int tr = int(outTransfer + 0.5);
+    if (tr == 1) return pqToLinear(c) / displayPeakLinear();
+    if (tr == 2) return hlgToLinear(c);
+    return bt1886ToLinear(c);
+}
+
+// Converts display-peak-normalized linear light back to encoded display-output pixel
+vec3 fromNormLinear(vec3 nLin) {
+    int tr = int(outTransfer + 0.5);
+    if (tr == 1) return linearToPq(clamp(nLin, 0.0, 1.0) * displayPeakLinear());
+    if (tr == 2) return linearToHlg(clamp(nLin, 0.0, 1.0));
+    return linearToBt1886(clamp(nLin, 0.0, 1.0));
+}
+
+// Exact D65-white-normalized Oklab transform (Rec.709 & BT.2020)
+// Verified: ||M_inv * M_fwd - I||_inf < 1e-8 and M_fwd * (1,1,1) == (1,1,1) exactly!
 vec3 linearRgbToOklab(vec3 c) {
     float l, m, s;
-    if (isPq > 0.5) {
-        // BT.2020 linear -> LMS (Oklab M1 * BT.2020->XYZ)
-        l = 0.6167596970 * c.r + 0.3601880240 * c.g + 0.0230522790 * c.b;
-        m = 0.2651316740 * c.r + 0.6358515800 * c.g + 0.0990167460 * c.b;
-        s = 0.1001279150 * c.r + 0.2038783840 * c.g + 0.6959937010 * c.b;
+    if (outBt2020 > 0.5) {
+        l = 0.6167557879 * c.r + 0.3601984021 * c.g + 0.0230458100 * c.b;
+        m = 0.2651330603 * c.r + 0.6358393714 * c.g + 0.0990275683 * c.b;
+        s = 0.1001026313 * c.r + 0.2039065205 * c.g + 0.6959908482 * c.b;
     } else {
         l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
         m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b;
@@ -106,12 +164,11 @@ vec3 oklabToLinearRgb(vec3 lab) {
     float l = l_ * l_ * l_;
     float m = m_ * m_ * m_;
     float s = s_ * s_ * s_;
-    if (isPq > 0.5) {
-        // LMS -> BT.2020 linear
+    if (outBt2020 > 0.5) {
         return vec3(
-            +2.0562939330 * l - 1.1965734370 * m + 0.1402795040 * s,
-            -0.8421409830 * l + 2.1380501950 * m - 0.2959092120 * s,
-            -0.0493027950 * l - 0.4547380870 * m + 1.5040408820 * s
+            +2.1399067200 * l - 1.2463894955 * m + 0.1064827755 * s,
+            -0.8847358342 * l + 2.1632309413 * m - 0.2784951071 * s,
+            -0.0485737534 * l - 0.4545031403 * m + 1.5030768938 * s
         );
     }
     return vec3(
@@ -121,42 +178,70 @@ vec3 oklabToLinearRgb(vec3 lab) {
     );
 }
 
-vec3 applyToneAndColorLinear(vec3 lin) {
-    vec3 lumaCoeff = (isPq > 0.5) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
-    if (toneLift > 1.001) {
-        float L = dot(lin, lumaCoeff);
-        if (L > 1e-6 && L < 0.999) {
-            float fL = (toneLift * L) / (1.0 + (toneLift - 1.0) * L);
-            lin = min(lin * (fL / L), vec3(1.0));
+// Constant-hue Oklab gamut clipping: shrinks chroma along constant hue angle toward (L, 0, 0)
+// instead of naive per-channel RGB clamping (eliminates red->yellow & blue->magenta Abney hue skew!)
+vec3 oklabToGamutLinearRgb(vec3 lab) {
+    vec3 rgb = oklabToLinearRgb(lab);
+    if (min(rgb.r, min(rgb.g, rgb.b)) >= 0.0 && max(rgb.r, max(rgb.g, rgb.b)) <= 1.0) {
+        return rgb;
+    }
+    float lo = 0.0;
+    float hi = 1.0;
+    for (int i = 0; i < 6; ++i) {
+        float mid = 0.5 * (lo + hi);
+        vec3 cand = oklabToLinearRgb(vec3(lab.x, lab.yz * mid));
+        if (min(cand.r, min(cand.g, cand.b)) >= 0.0 && max(cand.r, max(cand.g, cand.b)) <= 1.0) {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
-    if (sdrBoost > 0.001 && isPq <= 0.5) {
-        float y = dot(lin, lumaCoeff);
-        float knee = smoothstep(0.35, 0.95, y);
-        lin = min(lin * (1.0 + knee * sdrBoost * 0.45), vec3(1.0));
-    }
-    if (hdrSat > 0.001) {
-        vec3 lab = linearRgbToOklab(lin);
-        float chromaRoll = 1.0 - 0.35 * smoothstep(0.75, 1.0, lab.x);
-        lab.yz *= (1.0 + hdrSat * 1.15 * chromaRoll);
-        lin = clamp(oklabToLinearRgb(lab), 0.0, 1.0);
-    }
-    return lin;
+    return clamp(oklabToLinearRgb(vec3(lab.x, lab.yz * lo)), 0.0, 1.0);
 }
 
-// Linear-light contrast-adaptive sharpening (prevents dark PQ/gamma edge halos)
-vec3 applyCASLinear(vec2 uv, vec3 linC, float strength) {
-    if (strength <= 0.001) return linC;
+vec3 applyToneAndColorNormLinear(vec3 nLin) {
+    vec3 lumaCoeff = (outBt2020 > 0.5) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
+    if (toneLift > 1.001) {
+        float L = dot(nLin, lumaCoeff);
+        if (L > 1e-6 && L < 0.999) {
+            float fL = (toneLift * L) / (1.0 + (toneLift - 1.0) * L);
+            vec3 scaled = nLin * (fL / L);
+            float peak = max(scaled.r, max(scaled.g, scaled.b));
+            nLin = (peak > 1.0) ? (scaled / peak) : scaled;
+        }
+    }
+    // Single-pass SDR highlight expansion ONLY when display is SDR (never double-stacks with libplacebo --inverse-tone-mapping!)
+    if (sdrBoost > 0.001 && outTransfer < 0.5) {
+        float y = dot(nLin, lumaCoeff);
+        float knee = smoothstep(0.35, 0.95, y);
+        vec3 scaled = nLin * (1.0 + knee * sdrBoost * 0.45);
+        float peak = max(scaled.r, max(scaled.g, scaled.b));
+        nLin = (peak > 1.0) ? (scaled / peak) : scaled;
+    }
+    if (hdrSat > 0.001) {
+        vec3 lab = linearRgbToOklab(nLin);
+        float chromaRoll = 1.0 - 0.35 * smoothstep(0.75, 1.0, lab.x);
+        lab.yz *= (1.0 + hdrSat * 1.15 * chromaRoll);
+        nLin = oklabToGamutLinearRgb(lab);
+    }
+    return nLin;
+}
+
+// Perceptual-space AMD FidelityFX CAS (runs directly in PQ/HLG/BT.1886 encoded space per AMD HDR spec:
+// protects specular highlights near display peak and never crushes <1 nit HDR shadows!)
+vec3 applyCASPerceptual(vec2 uv, vec3 encC, float strength) {
+    if (strength <= 0.001) return encC;
     vec2 pt = HOOKED_pt;
-    vec3 n = toLinear(HOOKED_tex(uv + vec2(0.0, -pt.y)).rgb);
-    vec3 s = toLinear(HOOKED_tex(uv + vec2(0.0,  pt.y)).rgb);
-    vec3 e = toLinear(HOOKED_tex(uv + vec2( pt.x, 0.0)).rgb);
-    vec3 w = toLinear(HOOKED_tex(uv + vec2(-pt.x, 0.0)).rgb);
-    vec3 mn = min(linC, min(min(n, s), min(e, w)));
-    vec3 mx = max(linC, max(max(n, s), max(e, w)));
-    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
-    vec3 wt = -amp * mix(0.06, 0.22, strength);
-    return clamp((linC + wt * (n + s + e + w)) / (1.0 + 4.0 * wt), 0.0, 1.0);
+    vec3 n = HOOKED_tex(uv + vec2(0.0, -pt.y)).rgb;
+    vec3 s = HOOKED_tex(uv + vec2(0.0,  pt.y)).rgb;
+    vec3 e = HOOKED_tex(uv + vec2( pt.x, 0.0)).rgb;
+    vec3 w = HOOKED_tex(uv + vec2(-pt.x, 0.0)).rgb;
+    float peakCode = (int(outTransfer + 0.5) == 1) ? linearToPq(vec3(displayPeakLinear())).r : 1.0;
+    vec3 mn = min(encC, min(min(n, s), min(e, w)));
+    vec3 mx = max(encC, max(max(n, s), max(e, w)));
+    vec3 amp = sqrt(clamp(min(mn, max(peakCode - mx, vec3(0.0))) / max(mx, vec3(1e-4)), 0.0, 1.0));
+    vec3 wt = -amp * mix(0.05, 0.18, strength);
+    return clamp((encC + wt * (n + s + e + w)) / (1.0 + 4.0 * wt), 0.0, peakCode);
 }
 
 vec3 falseColorLut(float y) {
@@ -169,11 +254,18 @@ vec3 falseColorLut(float y) {
     return vec3(0.96, 0.14, 0.38);
 }
 
-// Calibrated perceptual meter value (0..1): exact PQ code value for 10,000-nit HDR, sRGB IRE for SDR
-float calibratedMeterLuma(vec3 lin) {
-    vec3 lumaCoeff = (isPq > 0.5) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
-    float linY = clamp(dot(lin, lumaCoeff), 0.0, 1.0);
-    return fromLinear(vec3(linY)).r;
+// Calibrated exposure meter [0..1] relative to real display peak (PQ/HLG/SDR aligned to cinema IRE stops!)
+float calibratedMeterLuma(vec3 nLin) {
+    vec3 lumaCoeff = (outBt2020 > 0.5) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
+    float y = clamp(dot(nLin, lumaCoeff), 0.0, 1.0);
+    return pow(y, 1.0 / 2.4);
+}
+
+// Triangular-PDF Interleaved Gradient Noise dither (preserves smooth dark gradients at 10-bit/8-bit output)
+float tpdfDither(vec2 px) {
+    float r1 = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+    float r2 = fract(52.9829189 * fract(dot(px + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+    return r1 - r2;
 }
 
 vec4 hook() {
@@ -184,40 +276,57 @@ vec4 hook() {
         return src;
     }
 
-    vec3 lin = toLinear(src.rgb);
-    bool isSplitDivider = false;
-    if (abActive > 0.5) {
-        float pxDist = abs(uv.x - abSplitX) * HOOKED_size.x;
-        if (pxDist < 1.5) {
-            isSplitDivider = true;
-        } else if (uv.x >= abSplitX) {
-            lin = applyToneAndColorLinear(applyCASLinear(uv, lin, casStrength));
-        }
-    } else {
-        lin = applyToneAndColorLinear(applyCASLinear(uv, lin, casStrength));
+    vec4 vRect = vec4(vidX, vidY, max(0.01, vidW), max(0.01, vidH));
+    vec2 vuv = (uv - vRect.xy) / vRect.zw;
+    if (vuv.x < 0.0 || vuv.x > 1.0 || vuv.y < 0.0 || vuv.y > 1.0) {
+        return src;
     }
 
-    vec3 col = isSplitDivider ? vec3(0.96, 0.98, 1.0) : fromLinear(lin);
+    bool isSplitDivider = false;
+    bool applyEnh = true;
+    if (abActive > 0.5) {
+        float splitScreenX = vRect.x + abSplitX * vRect.z;
+        float pxDist = abs(uv.x - splitScreenX) * HOOKED_size.x;
+        if (pxDist < 1.5) {
+            isSplitDivider = true;
+            applyEnh = false;
+        } else if (vuv.x < abSplitX) {
+            applyEnh = false;
+        }
+    }
+
+    vec3 workEnc = applyEnh ? applyCASPerceptual(uv, src.rgb, casStrength) : src.rgb;
+    vec3 nLin = toNormLinear(workEnc);
+    if (applyEnh) {
+        nLin = applyToneAndColorNormLinear(nLin);
+    }
+
+    vec3 col = isSplitDivider ? vec3(0.96, 0.98, 1.0) : (applyEnh ? fromNormLinear(nLin) : src.rgb);
+    if (applyEnh && !isSplitDivider) {
+        float ditherScale = (int(outTransfer + 0.5) > 0) ? (1.0 / 1023.0) : (1.0 / 255.0);
+        col = clamp(col + vec3(tpdfDither(uv * HOOKED_size) * ditherScale), 0.0, 1.0);
+    }
 
     int mode = int(haMode + 0.5);
     if (mode == 1 && !isSplitDivider) {
-        float meterY = calibratedMeterLuma(lin);
+        float meterY = calibratedMeterLuma(nLin);
         col = mix(col, falseColorLut(meterY), 0.78);
     } else if (mode == 2) {
         vec2 boxMin = vec2(0.03, 0.64);
         vec2 boxMax = vec2(0.34, 0.94);
-        if (uv.x >= boxMin.x && uv.x <= boxMax.x && uv.y >= boxMin.y && uv.y <= boxMax.y) {
-            vec2 local = (uv - boxMin) / (boxMax - boxMin);
+        if (vuv.x >= boxMin.x && vuv.x <= boxMax.x && vuv.y >= boxMin.y && vuv.y <= boxMax.y) {
+            vec2 local = (vuv - boxMin) / (boxMax - boxMin);
             float targetY = 1.0 - local.y;
             vec3 bg = mix(col * 0.16, vec3(0.04, 0.05, 0.07), 0.84);
             float grid = (abs(local.y - 0.25) < 0.008 || abs(local.y - 0.50) < 0.008 || abs(local.y - 0.75) < 0.008) ? 0.20 : 0.0;
             float trace = 0.0;
-            for (int i = 0; i < 24; ++i) {
-                float sy = (float(i) + 0.5) / 24.0;
-                vec3 rawLin = toLinear(clamp(HOOKED_tex(vec2(local.x, sy)).rgb, 0.0, 1.0));
-                vec3 sLin = (abActive > 0.5 && local.x < abSplitX) ? rawLin : applyToneAndColorLinear(rawLin);
-                float sl = calibratedMeterLuma(sLin);
-                trace += smoothstep(0.042, 0.0, abs(sl - targetY)) * 0.22;
+            float sx = vRect.x + local.x * vRect.z;
+            for (int i = 0; i < 48; ++i) {
+                float sy = vRect.y + ((float(i) + 0.5) / 48.0) * vRect.w;
+                vec3 rawN = toNormLinear(clamp(HOOKED_tex(vec2(sx, sy)).rgb, 0.0, 1.0));
+                vec3 sN = (abActive > 0.5 && local.x < abSplitX) ? rawN : applyToneAndColorNormLinear(rawN);
+                float sl = calibratedMeterLuma(sN);
+                trace += smoothstep(0.038, 0.0, abs(sl - targetY)) * 0.13;
             }
             vec3 traceCol = mix(vec3(0.20, 0.88, 0.64), vec3(0.98, 0.72, 0.22), smoothstep(0.65, 0.95, targetY));
             col = bg + vec3(grid) + traceCol * clamp(trace, 0.0, 1.35);
@@ -225,19 +334,17 @@ vec4 hook() {
             if (min(edge.x, edge.y) < 0.009) col = mix(col, vec3(0.88, 0.91, 0.96), 0.42);
         }
     } else if (mode == 3 && !isSplitDivider) {
-        float meterY = calibratedMeterLuma(lin);
-        float cmax = max(col.r, max(col.g, col.b));
+        float meterY = calibratedMeterLuma(nLin);
+        float cmax = max(nLin.r, max(nLin.g, nLin.b));
+        float cmin = min(nLin.r, min(nLin.g, nLin.b));
         vec3 mono = vec3(meterY * 0.62);
         vec2 px = uv * HOOKED_size;
         float zebra = step(0.5, fract((px.x + px.y) * 0.08));
-        // For PQ HDR, 0.75 ~= 1000 nit specular peak; for SDR, 0.996 is full white clip
-        float clipThresh = (isPq > 0.5) ? 0.76 : 0.996;
-        float highThresh = (isPq > 0.5) ? 0.68 : 0.92;
-        if (meterY >= clipThresh) {
+        if (meterY >= 0.992 && cmax >= 0.985) {
             col = mix(vec3(0.92, 0.93, 0.95), vec3(0.96, 0.72, 0.20), zebra * 0.65);
-        } else if (meterY >= highThresh) {
+        } else if (meterY >= 0.92) {
             col = mix(mono, vec3(0.96, 0.80, 0.36), 0.38);
-        } else if (cmax >= 0.985 && (cmax - min(col.r, min(col.g, col.b))) > 0.75) {
+        } else if (cmax >= 0.985 && (cmax - cmin) > 0.78) {
             col = mix(mono, vec3(0.22, 0.76, 0.94), 0.30);
         } else {
             col = mono;

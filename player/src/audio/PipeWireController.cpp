@@ -4,6 +4,7 @@
 #include <spa/utils/dict.h>
 
 #include <QMap>
+#include <QTimer>
 #include <QVariantMap>
 #include <algorithm>
 #include <cstring>
@@ -71,7 +72,13 @@ struct PipeWireController::HotplugImpl {
         auto *hp = static_cast<HotplugImpl *>(data);
         if (!hp) return;
         hp->connected = false;
+        hp->sinksById.clear();
         hp->publish();
+        if (hp->emitter) {
+            hp->emitter->post([](PipeWireController *self) {
+                self->scheduleReconnect();
+            });
+        }
     }
 };
 
@@ -86,7 +93,37 @@ PipeWireController::PipeWireController(QObject *parent)
         m_available = true;
     }
 
+    m_reconnectTimer = new QTimer(this);
+    m_reconnectTimer->setSingleShot(true);
+    m_reconnectTimer->setInterval(2000);
+    connect(m_reconnectTimer, &QTimer::timeout, this, [this]() {
+        stopHotplugLoop();
+        startHotplugLoop();
+        if (!m_hotplug || !m_hotplug->connected) {
+            scheduleReconnect();
+        }
+    });
+
+    startHotplugLoop();
+}
+
+PipeWireController::~PipeWireController() {
+    m_emitter->invalidate();
+    if (m_reconnectTimer) {
+        m_reconnectTimer->stop();
+    }
+    stopHotplugLoop();
+    m_hotplug.reset();
+    // Do NOT call pw_deinit() here: libmpv or other in-process PipeWire clients may still hold global state!
+}
+
+void PipeWireController::startHotplugLoop() {
+    if (!m_hotplug) {
+        m_hotplug = std::make_unique<HotplugImpl>();
+    }
     m_hotplug->emitter = m_emitter;
+    m_hotplug->sinksById.clear();
+    m_hotplug->connected = false;
     m_hotplug->loop = pw_thread_loop_new("luma-pw-hotplug", nullptr);
     if (m_hotplug->loop) {
         pw_thread_loop_lock(m_hotplug->loop);
@@ -125,33 +162,36 @@ PipeWireController::PipeWireController(QObject *parent)
     }
 }
 
-PipeWireController::~PipeWireController() {
-    m_emitter->invalidate();
-    if (m_hotplug) {
-        if (m_hotplug->loop) {
-            pw_thread_loop_stop(m_hotplug->loop);
-        }
-        if (m_hotplug->registry) {
-            spa_hook_remove(&m_hotplug->registryListener);
-            pw_proxy_destroy(reinterpret_cast<pw_proxy *>(m_hotplug->registry));
-            m_hotplug->registry = nullptr;
-        }
-        if (m_hotplug->core) {
-            spa_hook_remove(&m_hotplug->coreListener);
-            pw_core_disconnect(m_hotplug->core);
-            m_hotplug->core = nullptr;
-        }
-        if (m_hotplug->context) {
-            pw_context_destroy(m_hotplug->context);
-            m_hotplug->context = nullptr;
-        }
-        if (m_hotplug->loop) {
-            pw_thread_loop_destroy(m_hotplug->loop);
-            m_hotplug->loop = nullptr;
-        }
-        m_hotplug.reset();
+void PipeWireController::stopHotplugLoop() {
+    if (!m_hotplug) return;
+    if (m_hotplug->loop) {
+        pw_thread_loop_stop(m_hotplug->loop);
     }
-    pw_deinit();
+    if (m_hotplug->registry) {
+        spa_hook_remove(&m_hotplug->registryListener);
+        pw_proxy_destroy(reinterpret_cast<pw_proxy *>(m_hotplug->registry));
+        m_hotplug->registry = nullptr;
+    }
+    if (m_hotplug->core) {
+        spa_hook_remove(&m_hotplug->coreListener);
+        pw_core_disconnect(m_hotplug->core);
+        m_hotplug->core = nullptr;
+    }
+    if (m_hotplug->context) {
+        pw_context_destroy(m_hotplug->context);
+        m_hotplug->context = nullptr;
+    }
+    if (m_hotplug->loop) {
+        pw_thread_loop_destroy(m_hotplug->loop);
+        m_hotplug->loop = nullptr;
+    }
+    m_hotplug->connected = false;
+}
+
+void PipeWireController::scheduleReconnect() {
+    if (m_reconnectTimer && !m_reconnectTimer->isActive()) {
+        m_reconnectTimer->start();
+    }
 }
 
 void PipeWireController::refreshSinks() {
@@ -200,11 +240,12 @@ QString PipeWireController::buildMpvAudioFilter() const {
 
     QStringList chain;
     if (m_nightModeEnabled) {
-        // Modern smooth dynamic audio normalizer (zero pumping artifacts vs legacy single-band acompressor)
-        chain << QStringLiteral("lavfi=[dynaudnorm=f=150:g=15:p=0.92:m=10:s=12]");
+        // Fast-response 50ms dynamic audio normalizer (minimal transient latency, zero pumping)
+        chain << QStringLiteral("lavfi=[dynaudnorm=f=50:g=7:p=0.92:m=6:s=8]");
     }
     if (m_dialogueBoostDb > 0.1) {
-        chain << QStringLiteral("lavfi=[equalizer=f=2200:width_type=o:width=1.6:g=%1]")
+        // Presence-band dialogue EQ followed by transparent true-peak limiter to prevent digital clipping
+        chain << QStringLiteral("lavfi=[equalizer=f=2200:width_type=o:width=1.6:g=%1,alimiter=limit=0.95]")
                      .arg(m_dialogueBoostDb, 0, 'f', 1);
     }
     if (m_spatialProfile == QStringLiteral("headphones-hrtf") || m_spatialProfile == QStringLiteral("headphones-crossfeed")) {

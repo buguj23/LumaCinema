@@ -8,7 +8,10 @@ GlassIsland {
     width: 376
     height: Math.min(620, Math.min(parent ? Math.max(240, parent.height - 178) : 620, contentCol.implicitHeight + 28))
     radius: 16
-    liveBlur: player.islandGlassEnabled
+
+    onVisibleChanged: {
+        if (visible) vulkan.ensureInitialized()
+    }
 
     property string activeTab: "picture" // "picture" | "shaders"
 
@@ -272,7 +275,12 @@ GlassIsland {
                             width: parent.width; spacing: 4
                             Item {
                                 width: parent.width; height: 24
-                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "CAS 自适应锐化 (" + Math.round(player.enhanceStrength * 100) + "%)"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
+                                Text {
+                                    anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                    text: "CAS 自适应锐化 (" + Math.round(player.enhanceStrength * 100) + "%"
+                                          + (player.shaderPreset !== "none" ? " · 神经柔化" : "") + ")"
+                                    color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium
+                                }
                                 ToggleSwitch {
                                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
                                     checked: player.enhanceEnabled
@@ -393,8 +401,8 @@ GlassIsland {
                         options: [
                             { value: "off",        label: "关" },
                             { value: "oversample", label: "防抖动" },
-                            { value: "mvtools",    label: player.mvtoolsAvailable ? "MVTools" : "MVTools" },
-                            { value: "rife",       label: player.rifeAvailable ? "RIFE 4.25" : "RIFE" }
+                            { value: "mvtools",    label: "MVTools" },
+                            { value: "rife",       label: player.rifeAvailable ? "RIFE 4.26" : "RIFE" }
                         ]
                         onSelected: function(v) {
                             player.setInterpolationMode(v)
@@ -406,7 +414,7 @@ GlassIsland {
                         text: player.interpolationMode === "off"        ? "保持 24fps 影院原始帧率节奏"
                             : player.interpolationMode === "oversample" ? "mpv tscale=oversample 消除 3:2 顿挫，无肥皂剧效应"
                             : player.interpolationMode === "mvtools"    ? (player.mvtoolsAvailable ? "VapourSynth 16-bit 端到端 MVTools 60fps 光流补帧（保留 10-bit 色深与场景切换保护）" : "未检测到 VapourSynth MVTools 插件")
-                            : (player.rifeAvailable ? "Practical-RIFE 4.25 神经网络光流补帧（vs-mlrt CUDA FP16 / NCNN-Vulkan，自动保留 H.273 色彩与转场防果冻）" : "未检测到 RIFE 4.25 运行时（需安装 vs-mlrt 或 librife）")
+                            : (player.rifeAvailable ? "Practical-RIFE 4.26/4.25 神经网络光流补帧（vs-mlrt CUDA / NCNN-Vulkan，自动保留 H.273 色彩与转场防果冻）" : "未检测到 RIFE 运行时（需安装 vs-mlrt 或 librife）")
                         color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.35
                     }
                 }
@@ -602,8 +610,11 @@ GlassIsland {
 
                         Text {
                             width: parent.width; wrapMode: Text.Wrap
-                            text: vulkan.primaryGpuName + "\nVRAM " + Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramBudgetMB)
-                                + " MB · 档位 " + vulkan.budgetTier + (vulkan.dp4aSupported ? " · DP4a" : "")
+                            text: (vulkan.primaryGpuName || "GPU 检测中")
+                                + (vulkan.vramBudgetMB > 0
+                                   ? ("\nVRAM " + Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramBudgetMB)
+                                      + " MB · 档位 " + vulkan.budgetTier + (vulkan.dp4aSupported ? " · DP4a" : ""))
+                                   : (vulkan.dp4aSupported ? " · DP4a" : ""))
                             color: "#a8b2c4"; font.family: Theme.fontMono; font.pixelSize: 10; lineHeight: 1.4
                         }
                     }

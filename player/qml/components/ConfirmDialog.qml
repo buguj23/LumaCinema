@@ -24,7 +24,8 @@ Item {
         confirmLabel = label || "确认"
         onConfirmCallback = callback
         open = true
-        dlg.forceActiveFocus()
+        // Safe default focus on Cancel so accidental Enter never triggers destructive deletion!
+        cancelBtn.forceActiveFocus()
     }
 
     function triggerConfirm() {
@@ -32,9 +33,6 @@ Item {
         dlg.open = false
         if (fn) fn()
     }
-
-    Keys.onReturnPressed: if (dlg.open) dlg.triggerConfirm()
-    Keys.onEnterPressed: if (dlg.open) dlg.triggerConfirm()
 
     Rectangle {
         anchors.fill: parent
@@ -69,6 +67,7 @@ Item {
                 anchors.right: parent.right
                 spacing: 8
                 IconButton {
+                    id: cancelBtn
                     label: "取消"
                     compact: true
                     outlined: true

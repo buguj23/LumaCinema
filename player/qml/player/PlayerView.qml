@@ -11,15 +11,13 @@ Item {
     // Unified drawer state: "" | "hdr" | "subtitle" | "audio" | "info" | "channels" | "queue"
     property string activeDrawer: ""
     property bool showStatsOverlay: false
-    property bool showHdrDrawer: activeDrawer === "hdr"
-    property bool showMediaInfo: activeDrawer === "info"
-    property bool showTrackDrawer: activeDrawer === "subtitle" || activeDrawer === "audio"
     property bool chromeVisible: true
     property bool topBarHovered: false
+    readonly property bool moreMenuOpen: controlBar.moreMenuOpen
     readonly property bool chromeHovered: windowHover.hovered && (topBarHovered || controlBar.barHovered)
     property var targetWindow: null
     readonly property bool chromePinned: !player.hasMedia || player.paused || player.isAudioOnly || player.directHdrActive
-                                       || activeDrawer !== "" || contextMenuOpen || chromeHovered
+                                       || activeDrawer !== "" || contextMenuOpen || controlBar.moreMenuOpen || chromeHovered
     readonly property bool effectiveChromeVisible: chromePinned || chromeVisible
     readonly property int topSafeMargin: effectiveChromeVisible ? 56 : 16
     readonly property int bottomSafeMargin: effectiveChromeVisible ? 114 : 20
@@ -118,6 +116,7 @@ Item {
 
     function toggleDrawer(name) {
         contextMenuOpen = false
+        controlBar.moreMenuOpen = false
         if (activeDrawer === name) activeDrawer = ""
         else activeDrawer = name
         pokeChrome()
@@ -147,6 +146,7 @@ Item {
     function closeAllOverlays() {
         activeDrawer = ""
         contextMenuOpen = false
+        controlBar.moreMenuOpen = false
         showStatsOverlay = false
     }
 
@@ -453,7 +453,7 @@ Item {
         // Only engages offscreen FBO + ShaderEffect when enhancement, A/B split, or HDR scope is active!
         ShaderEffectSource {
             id: videoSrc
-            sourceItem: videoLoader.item
+            sourceItem: videoLoader.item as Item
             live: postEffect.visible && videoLoader.item !== null
             hideSource: postEffect.visible && videoLoader.item !== null
             visible: false
@@ -470,7 +470,7 @@ Item {
             property real abActive: player.abSplitEnabled ? 1.0 : 0.0
             property real abSplitX: player.abSplitPos
             property real toneLift: player.toneLiftFactor
-            property real casStrength: player.enhanceEnabled ? player.enhanceStrength : 0.0
+            property real casStrength: player.effectiveEnhanceStrength
             property real sdrBoost: player.sdrToHdrEnabled ? (player.sdrToHdrPeak / 1000.0) : 0.0
             property real hdrSat: player.hdrSaturation / 100.0
             property real hdrAnalysisMode: player.hdrAnalysisMode
@@ -508,13 +508,18 @@ Item {
                 playerRoot.pokeChrome()
                 if (mouse.button === Qt.RightButton) {
                     playerRoot.activeDrawer = ""
-                    playerRoot.contextMenuX = Math.min(Math.max(12, mouse.x), Math.max(12, videoStage.width - 216))
-                    playerRoot.contextMenuY = Math.min(Math.max(12, mouse.y), Math.max(12, videoStage.height - 290))
+                    controlBar.moreMenuOpen = false
+                    playerRoot.contextMenuX = mouse.x
+                    playerRoot.contextMenuY = mouse.y
                     playerRoot.contextMenuOpen = true
                     return
                 }
                 if (playerRoot.contextMenuOpen) {
                     playerRoot.contextMenuOpen = false
+                    return
+                }
+                if (controlBar.moreMenuOpen) {
+                    controlBar.moreMenuOpen = false
                     return
                 }
                 if (mouse.button === Qt.LeftButton && player.hasMedia) {
@@ -547,7 +552,6 @@ Item {
 
             GlassIsland {
                 anchors.fill: parent
-                liveBlur: false
                 radius: 16
 
                 Column {
@@ -614,7 +618,10 @@ Item {
 
             Rectangle {
                 x: Math.max(16, abOverlay.videoLeftPx + 14)
-                y: Math.max(playerRoot.topSafeMargin, abOverlay.videoTopPx + 14)
+                y: Math.max(
+                    abLoopPill.visible ? (abLoopPill.y + abLoopPill.height + 8)
+                                       : (statsHud.visible ? (statsHud.y + statsHud.height + 10) : playerRoot.topSafeMargin),
+                    abOverlay.videoTopPx + 14)
                 width: lblA.implicitWidth + 22; height: 24; radius: 12
                 color: "#cc0e1014"; border.width: 1; border.color: "#44ffffff"
                 Text { id: lblA; anchors.centerIn: parent; text: "A · 原始画面"; color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 11; font.weight: Font.DemiBold }
@@ -746,7 +753,6 @@ Item {
 
             GlassIsland {
                 anchors.fill: parent
-                liveBlur: false
                 radius: 16
 
                 Column {
@@ -785,9 +791,21 @@ Item {
                                 var t = player.mediaTitle
                                 var sid = player.currentSourceId
                                 var live = player.isLiveStream
+                                var pos = Math.max(0, player.position)
                                 player.clearError()
-                                if (live) player.loadLiveChannel(p, t)
-                                else player.loadMedia(p, 0, t, [], sid, false)
+                                if (live) {
+                                    var ua = "", ref = ""
+                                    for (var i = 0; i < hub.iptvChannels.length; ++i) {
+                                        if (hub.iptvChannels[i].url === p) {
+                                            ua = hub.iptvChannels[i].userAgent || ""
+                                            ref = hub.iptvChannels[i].referrer || ""
+                                            break
+                                        }
+                                    }
+                                    player.loadLiveChannel(p, t, ua, ref)
+                                } else {
+                                    player.loadMedia(p, pos, t, [], sid, false)
+                                }
                             }
                         }
                         IconButton {
@@ -803,84 +821,17 @@ Item {
             }
         }
 
-        // Non-fatal Playback Error Banner (when video/audio IS active)
-        Rectangle {
-            z: 42
-            visible: player.lastError.length > 0 && (player.hasVideoFrame || player.isAudioOnly || player.directHdrActive)
-            anchors.top: parent.top
-            anchors.topMargin: 16
-            anchors.horizontalCenter: parent.horizontalCenter
-            width: Math.min(580, parent.width - 48)
-            height: errRow.implicitHeight + 20
-            radius: 12
-            color: "#ee7f1d1d"
-            border.width: 1; border.color: "#f87171"
-
-            Row {
-                id: errRow
-                anchors.fill: parent; anchors.margins: 10
-                spacing: 10
-                Text {
-                    text: player.lastError
-                    color: "#ffffff"
-                    font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
-                    wrapMode: Text.Wrap
-                    width: parent.width - 36
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-                IconButton {
-                    iconName: "close"; compact: true; onDarkSurface: true
-                    anchors.verticalCenter: parent.verticalCenter
-                    onClicked: player.clearError()
-                }
-            }
-        }
-
-        // Right-Click Quick Context Menu
-        GlassIsland {
-            z: 45
-            visible: playerRoot.contextMenuOpen
-            x: playerRoot.contextMenuX
-            y: playerRoot.contextMenuY
-            width: 204
-            height: ctxCol.implicitHeight + 16
-            radius: 12
-            liveBlur: false
-
-            Column {
-                id: ctxCol
-                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                anchors.margins: 8
-                spacing: 2
-
-                IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: player.paused ? "play" : "pause"; label: player.paused ? "播放 (Space)" : "暂停 (Space)"; onClicked: { player.togglePause(); playerRoot.contextMenuOpen = false } }
-                IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "fullscreen"; label: playerRoot.fullscreen ? "退出全屏 (F)" : "进入全屏 (F)"; onClicked: { playerRoot.toggleFullscreen(); playerRoot.contextMenuOpen = false } }
-                IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "split"; label: player.abSplitEnabled ? "关闭 A/B 对比 (B)" : "开启 A/B 对比 (B)"; active: player.abSplitEnabled; onClicked: { player.setAbSplitEnabled(!player.abSplitEnabled); playerRoot.contextMenuOpen = false } }
-                IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "refresh"; label: player.abLoopActive ? "取消 A-B 片段循环 (Shift+L)" : (player.abLoopA >= 0 ? "设定循环终点 B (Shift+L)" : "设定 A-B 循环起点 (Shift+L)"); active: player.abLoopA >= 0; onClicked: { player.cycleAbLoop(); playerRoot.contextMenuOpen = false } }
-                IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "sparkles"; label: "画质与 HDR 面板 (H)"; onClicked: playerRoot.toggleDrawer("hdr") }
-                IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "subtitles"; label: "加载外挂字幕…"; onClicked: { playerRoot.contextMenuOpen = false; subDialog.open() } }
-                IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "rotate"; label: "画面顺时针旋转 90°"; onClicked: { player.setVideoRotate(player.videoRotate + 90); playerRoot.contextMenuOpen = false } }
-                IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "camera"; label: "截取当前画面 (S)"; onClicked: { player.takeScreenshot(""); playerRoot.contextMenuOpen = false } }
-                IconButton {
-                    visible: player.hasMedia && !player.isAudioOnly && !player.isLiveStream && player.currentPath.indexOf("://") < 0
-                    width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "gallery"; label: "截取当前帧设为展示封面"
-                    onClicked: { playerRoot.contextMenuOpen = false; hub.captureStillAsCover(player.currentPath, player.position) }
-                }
-                IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "info"; label: "MediaInfo 规格 (I)"; onClicked: playerRoot.toggleDrawer("info") }
-            }
-        }
-
         // Vinyl Turntable Stage when playing lossless audio-only tracks (FLAC/WAV/MP3/OPUS)
         MusicStage {
             z: 10
             visible: player.hasMedia && player.isAudioOnly && !player.directHdrActive
         }
 
-        // TV-grade HDR Opening Badge (Dolby Vision / HDR10+ / HDR10 / HLG) — never overlaps right drawers!
+        // TV-grade HDR Opening Badge (Dolby Vision / HDR10+ / HDR10 / HLG) — never overlaps drawers or ticket cue!
         HdrSplash {
             id: hdrSplash
             z: 36
-            allowed: playerRoot.activeDrawer === ""
+            allowed: playerRoot.activeDrawer === "" && !playerRoot.ticketCueVisible
             anchors.top: parent.top
             anchors.right: parent.right
             anchors.topMargin: playerRoot.topSafeMargin + 4
@@ -1051,11 +1002,8 @@ Item {
             anchors.bottomMargin: playerRoot.bottomSafeMargin
         }
 
-        // Live GPU Island Glass Drawers — Zero-Ghosting Choreography!
+        // Single-Layer Darkroom Drawers — Zero-Ghosting Choreography!
         // When swapping directly from Drawer A -> Drawer B, the outgoing drawer snaps closed (0ms) so two drawers NEVER overlap or ghost!
-        readonly property Item liveBackdrop: (player.hasMedia && !player.directHdrActive && videoLoader.item !== null)
-                                             ? (postEffect.visible ? postEffect : videoLoader.item) : null
-
         HdrEnhanceDrawer {
             id: hdrDrawer
             z: 30
@@ -1065,8 +1013,6 @@ Item {
             anchors.bottom: parent.bottom
             anchors.rightMargin: 18
             anchors.bottomMargin: playerRoot.bottomSafeMargin
-            backdropItem: videoStage.liveBackdrop
-            coordinateRoot: videoStage
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
@@ -1086,8 +1032,6 @@ Item {
             anchors.bottom: parent.bottom
             anchors.rightMargin: 18
             anchors.bottomMargin: playerRoot.bottomSafeMargin
-            backdropItem: videoStage.liveBackdrop
-            coordinateRoot: videoStage
             activeTab: playerRoot.activeDrawer === "audio" ? "audio" : "subtitle"
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
@@ -1110,8 +1054,6 @@ Item {
             anchors.top: parent.top
             anchors.rightMargin: 18
             anchors.topMargin: playerRoot.topSafeMargin + 4
-            backdropItem: videoStage.liveBackdrop
-            coordinateRoot: videoStage
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
@@ -1131,8 +1073,6 @@ Item {
             anchors.bottom: parent.bottom
             anchors.rightMargin: 18
             anchors.bottomMargin: playerRoot.bottomSafeMargin
-            backdropItem: videoStage.liveBackdrop
-            coordinateRoot: videoStage
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
@@ -1141,8 +1081,8 @@ Item {
                 Behavior on x { enabled: !Theme.reducedMotion && !channelsCard.swappingAway; NumberAnimation { duration: channelsCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
             }
             Behavior on opacity { enabled: !Theme.reducedMotion && !channelsCard.swappingAway; NumberAnimation { duration: channelsCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
-            onChannelPicked: function(url, name) {
-                player.loadLiveChannel(url, name)
+            onChannelPicked: function(url, name, userAgent, referrer) {
+                player.loadLiveChannel(url, name, userAgent || "", referrer || "")
             }
         }
 
@@ -1155,8 +1095,6 @@ Item {
             anchors.bottom: parent.bottom
             anchors.rightMargin: 18
             anchors.bottomMargin: playerRoot.bottomSafeMargin
-            backdropItem: videoStage.liveBackdrop
-            coordinateRoot: videoStage
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
@@ -1165,6 +1103,80 @@ Item {
                 Behavior on x { enabled: !Theme.reducedMotion && !queueCard.swappingAway; NumberAnimation { duration: queueCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
             }
             Behavior on opacity { enabled: !Theme.reducedMotion && !queueCard.swappingAway; NumberAnimation { duration: queueCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
+        }
+    }
+
+    // Hoisted Non-fatal Playback Error Banner (z: 52 above topBar so it is NEVER occluded!)
+    Rectangle {
+        z: 52
+        visible: player.lastError.length > 0 && (player.hasVideoFrame || player.isAudioOnly || player.directHdrActive)
+        anchors.top: parent.top
+        anchors.topMargin: playerRoot.topSafeMargin + 6
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: Math.min(580, parent.width - 48)
+        height: errRow.implicitHeight + 20
+        radius: 12
+        color: "#ee7f1d1d"
+        border.width: 1; border.color: "#f87171"
+
+        Row {
+            id: errRow
+            anchors.fill: parent; anchors.margins: 10
+            spacing: 10
+            Text {
+                text: player.lastError
+                color: "#ffffff"
+                font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
+                wrapMode: Text.Wrap
+                width: parent.width - 36
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            IconButton {
+                iconName: "close"; compact: true; onDarkSurface: true
+                anchors.verticalCenter: parent.verticalCenter
+                onClicked: player.clearError()
+            }
+        }
+    }
+
+    // Hoisted Right-Click Quick Context Menu (z: 55 above topBar & controlBar, dynamically clamped!)
+    GlassIsland {
+        id: ctxMenuCard
+        z: 55
+        readonly property bool isOpen: playerRoot.contextMenuOpen
+        opacity: isOpen ? 1.0 : 0.0
+        visible: opacity > 0.01
+        enabled: isOpen
+        x: Math.min(Math.max(12, playerRoot.contextMenuX), Math.max(12, playerRoot.width - width - 12))
+        y: Math.min(Math.max(12, playerRoot.contextMenuY), Math.max(12, playerRoot.height - height - 16))
+        width: 214
+        height: ctxCol.implicitHeight + 16
+        radius: 12
+        transformOrigin: Item.TopLeft
+        scale: isOpen ? 1.0 : 0.96
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+
+        Column {
+            id: ctxCol
+            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+            anchors.margins: 8
+            spacing: 2
+
+            IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: player.paused ? "play" : "pause"; label: player.paused ? "播放 (Space)" : "暂停 (Space)"; onClicked: { player.togglePause(); playerRoot.contextMenuOpen = false } }
+            IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "fullscreen"; label: playerRoot.fullscreen ? "退出全屏 (F)" : "进入全屏 (F)"; onClicked: { playerRoot.toggleFullscreen(); playerRoot.contextMenuOpen = false } }
+            IconButton { visible: !player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "split"; label: player.abSplitEnabled ? "关闭 A/B 对比 (B)" : "开启 A/B 对比 (B)"; active: player.abSplitEnabled; onClicked: { player.setAbSplitEnabled(!player.abSplitEnabled); playerRoot.contextMenuOpen = false } }
+            IconButton { visible: !player.isLiveStream; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "refresh"; label: player.abLoopActive ? "取消 A-B 片段循环 (Shift+L)" : (player.abLoopA >= 0 ? "设定循环终点 B (Shift+L)" : "设定 A-B 循环起点 (Shift+L)"); active: player.abLoopA >= 0; onClicked: { player.cycleAbLoop(); playerRoot.contextMenuOpen = false } }
+            IconButton { visible: !player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "sparkles"; label: "画质与 HDR 面板 (H)"; onClicked: playerRoot.toggleDrawer("hdr") }
+            IconButton { visible: !player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "subtitles"; label: "加载外挂字幕…"; onClicked: { playerRoot.contextMenuOpen = false; subDialog.open() } }
+            IconButton { visible: !player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "rotate"; label: "画面顺时针旋转 90°"; onClicked: { player.setVideoRotate(player.videoRotate + 90); playerRoot.contextMenuOpen = false } }
+            IconButton { visible: !player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "camera"; label: "截取当前画面 (S)"; onClicked: { player.takeScreenshot(""); playerRoot.contextMenuOpen = false } }
+            IconButton {
+                visible: player.hasMedia && !player.isAudioOnly && !player.isLiveStream && player.currentPath.indexOf("://") < 0
+                width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "gallery"; label: "截取当前帧设为展示封面"
+                onClicked: { playerRoot.contextMenuOpen = false; hub.captureStillAsCover(player.currentPath, player.position) }
+            }
+            IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "info"; label: "MediaInfo 规格 (I)"; onClicked: playerRoot.toggleDrawer("info") }
         }
     }
 
@@ -1179,7 +1191,6 @@ Item {
         anchors.bottom: parent.bottom
         fullscreenMode: playerRoot.fullscreen
         activeDrawer: playerRoot.activeDrawer
-        backdropItem: videoStage.liveBackdrop
         opacity: playerRoot.effectiveChromeVisible ? 1.0 : 0.0
         visible: opacity > 0.01
         enabled: playerRoot.effectiveChromeVisible

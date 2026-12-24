@@ -1,7 +1,10 @@
 [package]
 name = "luma-hub"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/buguj23/LumaCinema"
 description = "LumaCinema Rust Media Hub Daemon — SQLite WAL/FTS5 Library, Async Artwork Queue, WebDAV/Jellyfin/Emby VFS, IPTV & Hardened MCP Server"
 
 [dependencies]
@@ -11,9 +14,15 @@ serde_json = "1"
 rusqlite = { version = "0.32" }
 walkdir = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 urlencoding = "2"
 roxmltree = "0.20"
 base64 = "0.22"
 subtle = "2"
 url = "2"
+getrandom = "0.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
