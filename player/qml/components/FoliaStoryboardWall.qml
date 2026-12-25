@@ -24,40 +24,18 @@ Item {
     property string filterTitle: ""
     property bool generatingFilmFrames: false
 
-    // Seamless Infinite Random Orthogonal (正) & Diagonal (斜) Looping Drift!
+    // Strictly Forward-Only Horizontal Infinite Drift + Inertial Wheel Glide (240Hz vsync FrameAnimation, ZERO stutter!)
     property bool wallActive: false
     property bool autoDrift: true
-    property real driftTargetVx: 22.0
-    property real driftTargetVy: 15.0
-    property real driftVx: 22.0
-    property real driftVy: 15.0
-    property real driftCycleElapsed: 0.0
-    property string driftLabel: "斜向漫游"
-    property int lastDriftIdx: -1
-
-    readonly property var driftModes: [
-        { vx:  26.0, vy:   0.0, label: "横向漫游 →" },
-        { vx: -26.0, vy:   0.0, label: "横向漫游 ←" },
-        { vx:   0.0, vy:  24.0, label: "纵向漫游 ↓" },
-        { vx:   0.0, vy: -24.0, label: "纵向漫游 ↑" },
-        { vx:  22.0, vy:  15.5, label: "斜向漫游 ↘" },
-        { vx: -22.0, vy:  15.5, label: "斜向漫游 ↙" },
-        { vx:  22.0, vy: -15.5, label: "斜向漫游 ↗" },
-        { vx: -22.0, vy: -15.5, label: "斜向漫游 ↖" }
-    ]
+    readonly property real forwardCruiseSpeed: 36.0
+    property real driftVx: 36.0
+    property real wheelVelX: 0.0
 
     function pickRandomDrift(immediate) {
-        var idx = Math.floor(Math.random() * driftModes.length)
-        if (idx === lastDriftIdx) idx = (idx + 1 + Math.floor(Math.random() * 3)) % driftModes.length
-        lastDriftIdx = idx
-        var m = driftModes[idx]
-        driftTargetVx = m.vx
-        driftTargetVy = m.vy
-        driftLabel = m.label
-        driftCycleElapsed = 0.0
+        // Keep API compatibility with TicketWalletView while strictly enforcing smooth forward-only motion
+        wheelVelX = 0.0
         if (immediate) {
-            driftVx = m.vx
-            driftVy = m.vy
+            driftVx = forwardCruiseSpeed
         }
     }
 
@@ -186,8 +164,9 @@ Item {
         return v
     }
 
-    // Exact 2x2 Periodic Seamlessly-Tileable World (periodW = 2*blockW, periodH = 2*blockH)
-    // Guarantees infinite zero-seam wrap-around in straight (正) AND diagonal (斜) motion!
+    // Exact 2-Block Periodic Seamlessly-Tileable Horizontal World (periodW = 2*blockW)
+    // gridBlocksX = 2 + ceil(width/blockW) guarantees periodW + viewport width NEVER exposes a blank edge!
+    // gridBlocksY = ceil(height/blockH) eliminates unnecessary off-screen vertical tiles (33% fewer GPU nodes!)
     readonly property real periodW: Math.max(300, blockW * 2)
     readonly property real periodH: Math.max(240, blockH * 2)
 
@@ -207,8 +186,8 @@ Item {
         return out
     }
 
-    readonly property int gridBlocksX: Math.max(2, Math.min(3, Math.ceil(width / Math.max(300, blockW)) + 1))
-    readonly property int gridBlocksY: Math.max(2, Math.min(3, Math.ceil(height / Math.max(240, blockH)) + 1))
+    readonly property int gridBlocksX: 2 + Math.max(1, Math.ceil(Math.max(640, width) / Math.max(300, blockW)))
+    readonly property int gridBlocksY: Math.max(1, Math.min(2, Math.ceil(Math.max(400, height) / Math.max(240, blockH))))
 
     readonly property var wallTiles: {
         var list = frames
@@ -246,26 +225,31 @@ Item {
 
     HoverHandler { id: wallHover }
 
-    // Continuous Seamless Infinite Loop Driver (GPU Translate on single world container, clean 30Hz Timer instead of 240Hz FrameAnimation!)
-    Timer {
-        id: foliaDriftTimer
-        interval: 33
-        repeat: true
-        running: foliaWall.wallActive && foliaWall.autoDrift && !foliaWall.hasFocus
+    // Vsync-Locked Native-Refresh FrameAnimation (60/120/240Hz liquid-smooth forward scroll + inertial wheel coast!)
+    // Strictly stops (0% CPU) when hidden, unfocused, expanded, reduced-motion, or paused with zero momentum.
+    FrameAnimation {
+        id: foliaDriftAnim
+        running: foliaWall.wallActive && !foliaWall.hasFocus
                  && foliaWall.frames.length > 0 && !Theme.reducedMotion
                  && (foliaWall.Window.window ? foliaWall.Window.window.active : true)
+                 && (foliaWall.autoDrift || Math.abs(foliaWall.wheelVelX) > 0.25)
         onTriggered: {
-            var stepDt = 0.033
-            foliaWall.driftCycleElapsed += stepDt
-            if (foliaWall.driftCycleElapsed >= 16.0) {
-                foliaWall.pickRandomDrift(false)
+            var dt = Math.min(0.05, Math.max(0.001, frameTime))
+            var targetCruise = foliaWall.autoDrift
+                               ? (wallHover.hovered ? (foliaWall.forwardCruiseSpeed * 0.26) : foliaWall.forwardCruiseSpeed)
+                               : 0.0
+            var blend = 1.0 - Math.exp(-5.0 * dt)
+            foliaWall.driftVx += (targetCruise - foliaWall.driftVx) * blend
+
+            if (Math.abs(foliaWall.wheelVelX) > 0.15) {
+                foliaWall.wheelVelX *= Math.exp(-5.5 * dt)
+            } else {
+                foliaWall.wheelVelX = 0.0
             }
-            var speedScale = wallHover.hovered ? 0.28 : 1.0
-            var blend = 1.0 - Math.exp(-2.2 * stepDt)
-            foliaWall.driftVx += (foliaWall.driftTargetVx * speedScale - foliaWall.driftVx) * blend
-            foliaWall.driftVy += (foliaWall.driftTargetVy * speedScale - foliaWall.driftVy) * blend
-            foliaWall.camX = foliaWall.wrapMod(foliaWall.camX + foliaWall.driftVx * stepDt, foliaWall.periodW)
-            foliaWall.camY = foliaWall.wrapMod(foliaWall.camY + foliaWall.driftVy * stepDt, foliaWall.periodH)
+
+            var totalVx = foliaWall.driftVx + foliaWall.wheelVelX
+            foliaWall.camX = foliaWall.wrapMod(foliaWall.camX + totalVx * dt, foliaWall.periodW)
+            foliaWall.camY = 0.0
         }
     }
 
@@ -329,28 +313,41 @@ Item {
         }
     }
 
-    // Smooth infinite wrap-around wheel pan on the tiled storyboard wall
+    // Silky Momentum-Driven Forward Horizontal Scroll (both mouse wheel & 2-finger touchpad — ZERO teleport jumps!)
     WheelHandler {
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.TouchScreen
         onWheel: function(ev) {
-            var dx = (ev.pixelDelta && Math.abs(ev.pixelDelta.x) > 0) ? -ev.pixelDelta.x : -(ev.angleDelta ? ev.angleDelta.x : 0) * 0.72
-            var dy = (ev.pixelDelta && Math.abs(ev.pixelDelta.y) > 0) ? -ev.pixelDelta.y : -(ev.angleDelta ? ev.angleDelta.y : 0) * 0.72
-            foliaWall.camX = foliaWall.wrapMod(foliaWall.camX + dx, foliaWall.periodW)
-            foliaWall.camY = foliaWall.wrapMod(foliaWall.camY + dy, foliaWall.periodH)
+            var hasPixel = ev.pixelDelta && (Math.abs(ev.pixelDelta.x) > 0 || Math.abs(ev.pixelDelta.y) > 0)
+            if (hasPixel) {
+                // Direct 1:1 sub-pixel horizontal glide + soft release momentum (use dominant axis)
+                var pDelta = (Math.abs(ev.pixelDelta.x) >= Math.abs(ev.pixelDelta.y))
+                             ? -ev.pixelDelta.x
+                             : -ev.pixelDelta.y
+                foliaWall.camX = foliaWall.wrapMod(foliaWall.camX + pDelta * 1.15, foliaWall.periodW)
+                foliaWall.wheelVelX = Math.max(-1400, Math.min(1400, foliaWall.wheelVelX * 0.45 + pDelta * 14.0))
+            } else {
+                // Discrete mouse wheel notch -> smooth physical velocity impulse integrated at native 240Hz vsync!
+                var aDelta = (ev.angleDelta && Math.abs(ev.angleDelta.y) > 0)
+                             ? -ev.angleDelta.y
+                             : -(ev.angleDelta ? ev.angleDelta.x : 0)
+                var impulse = (aDelta / 120.0) * 520.0
+                foliaWall.wheelVelX = Math.max(-1600, Math.min(1600, foliaWall.wheelVelX + impulse))
+            }
             ev.accepted = true
         }
     }
 
     // =========================================================================
-    // WORLD CANVAS: INFINITE SEAMLESS 12x8 STORYBOARD WALL (.lattice-world)
+    // WORLD CANVAS: INFINITE SEAMLESS FORWARD 12x8 STORYBOARD WALL (.lattice-world)
+    // Sub-pixel GPU Translate (NO Math.round staircase judder!)
     // =========================================================================
     Item {
         id: wallWorld
         x: 0
         y: 0
         transform: Translate {
-            x: Math.round(-foliaWall.camX)
-            y: Math.round(-foliaWall.camY)
+            x: -foliaWall.camX
+            y: 0
         }
         width: foliaWall.blockW * foliaWall.gridBlocksX
         height: foliaWall.blockH * foliaWall.gridBlocksY
@@ -386,6 +383,7 @@ Item {
                         asynchronous: true
                         cache: true
                         sourceSize.width: tileRoot.modelData.large ? 480 : 280
+                        mipmap: true
                         smooth: true
                     }
 
@@ -593,49 +591,25 @@ Item {
         }
     }
 
-    // Minimal folia-major bottom-right drift direction / pause control (0px sharp corner!)
-    Row {
+    // Minimal folia-major bottom-right pause/play control (0px sharp corner — strictly forward-only, zero direction clutter!)
+    Rectangle {
         visible: foliaWall.frames.length > 0 && !foliaWall.hasFocus
         z: 18
         anchors.right: parent.right; anchors.bottom: parent.bottom
         anchors.rightMargin: 18; anchors.bottomMargin: 18
-        spacing: 6
-
-        Rectangle {
-            height: 28; width: driftDirLbl.implicitWidth + 18; radius: 0
-            color: foliaWall.daylight ? "#e8fafaf9" : "#cc0c0c0e"
-            border.width: 1; border.color: driftDirMa.containsMouse ? foliaWall.accentCol : (foliaWall.daylight ? "#221c1917" : "#28ffffff")
-            Accessible.role: Accessible.Button; Accessible.name: "随机切换分镜墙流动方向"
-            Text {
-                id: driftDirLbl; anchors.centerIn: parent
-                text: foliaWall.autoDrift ? foliaWall.driftLabel : "已暂停漫游"
-                color: driftDirMa.containsMouse ? foliaWall.accentCol : foliaWall.posterInk
-                font.family: Theme.fontMono; font.pixelSize: 10
-            }
-            MouseArea {
-                id: driftDirMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                    foliaWall.autoDrift = true
-                    foliaWall.pickRandomDrift(false)
-                }
-            }
+        width: 30; height: 30; radius: 0
+        color: foliaWall.daylight ? "#e8fafaf9" : "#cc0c0c0e"
+        border.width: 1; border.color: driftPauseMa.containsMouse ? foliaWall.accentCol : (foliaWall.daylight ? "#221c1917" : "#28ffffff")
+        Accessible.role: Accessible.Button; Accessible.name: foliaWall.autoDrift ? "暂停分镜墙流动" : "继续分镜墙流动"
+        VectorIcon {
+            anchors.centerIn: parent
+            name: foliaWall.autoDrift ? "pause" : "play"
+            size: 11
+            color: driftPauseMa.containsMouse ? foliaWall.accentCol : foliaWall.posterInk
         }
-
-        Rectangle {
-            width: 28; height: 28; radius: 0
-            color: foliaWall.daylight ? "#e8fafaf9" : "#cc0c0c0e"
-            border.width: 1; border.color: driftPauseMa.containsMouse ? foliaWall.accentCol : (foliaWall.daylight ? "#221c1917" : "#28ffffff")
-            Accessible.role: Accessible.Button; Accessible.name: foliaWall.autoDrift ? "暂停分镜墙流动" : "继续分镜墙流动"
-            VectorIcon {
-                anchors.centerIn: parent
-                name: foliaWall.autoDrift ? "pause" : "play"
-                size: 11
-                color: driftPauseMa.containsMouse ? foliaWall.accentCol : foliaWall.posterInk
-            }
-            MouseArea {
-                id: driftPauseMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                onClicked: foliaWall.autoDrift = !foliaWall.autoDrift
-            }
+        MouseArea {
+            id: driftPauseMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+            onClicked: foliaWall.autoDrift = !foliaWall.autoDrift
         }
     }
 

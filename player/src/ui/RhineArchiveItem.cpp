@@ -1,6 +1,7 @@
 #include "ui/RhineArchiveItem.hpp"
 
 #include <QElapsedTimer>
+#include <QImage>
 #include <QSGGeometry>
 #include <QSGGeometryNode>
 #include <QSGVertexColorMaterial>
@@ -467,6 +468,81 @@ void RhineArchiveItem::setTicketColors(const QVariantList &cols) {
     emit ticketColorsChanged();
     rebuildSceneGeometry();
     update();
+}
+
+QString RhineArchiveItem::sampleStillColor(const QString &filePath) {
+    if (filePath.isEmpty()) return {};
+    const auto cached = m_stillColorCache.constFind(filePath);
+    if (cached != m_stillColorCache.constEnd()) return cached.value();
+
+    QImage img(filePath);
+    if (img.isNull()) {
+        m_stillColorCache.insert(filePath, QString());
+        return {};
+    }
+    const QImage small = img.scaled(48, 27, Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                             .convertToFormat(QImage::Format_RGB888);
+
+    // 12-sector perceptual hue histogram weighted by chroma^1.5 * midtone presence
+    // Picks the genuine dominant signature color of the ticket's still photo (never a random 1-pixel outlier!).
+    struct Bucket { double w = 0.0, r = 0.0, g = 0.0, b = 0.0; };
+    std::array<Bucket, 12> bins{};
+    double fallbackW = 0.0, fallbackR = 0.0, fallbackG = 0.0, fallbackB = 0.0;
+
+    for (int y = 0; y < small.height(); ++y) {
+        const uchar *row = small.constScanLine(y);
+        for (int x = 0; x < small.width(); ++x) {
+            const double r = row[x * 3 + 0] / 255.0;
+            const double g = row[x * 3 + 1] / 255.0;
+            const double b = row[x * 3 + 2] / 255.0;
+            const double mx = std::max({r, g, b});
+            const double mn = std::min({r, g, b});
+            const double chroma = mx - mn;
+            const double l = (mx + mn) * 0.5;
+            if (l < 0.10 || l > 0.92) continue;
+
+            fallbackW += 1.0;
+            fallbackR += r; fallbackG += g; fallbackB += b;
+            if (chroma < 0.08) continue;
+
+            double hue = 0.0;
+            if (mx == r) hue = std::fmod((g - b) / chroma + 6.0, 6.0);
+            else if (mx == g) hue = (b - r) / chroma + 2.0;
+            else hue = (r - g) / chroma + 4.0;
+            const int bIdx = std::clamp(static_cast<int>(hue * 2.0) % 12, 0, 11);
+            const double lW = std::max(0.10, 1.0 - std::abs(l - 0.45) * 1.65);
+            const double weight = std::pow(chroma, 1.45) * lW;
+            bins[static_cast<size_t>(bIdx)].w += weight;
+            bins[static_cast<size_t>(bIdx)].r += r * weight;
+            bins[static_cast<size_t>(bIdx)].g += g * weight;
+            bins[static_cast<size_t>(bIdx)].b += b * weight;
+        }
+    }
+
+    int bestIdx = -1;
+    double bestW = 0.0;
+    for (int i = 0; i < 12; ++i) {
+        if (bins[static_cast<size_t>(i)].w > bestW) {
+            bestW = bins[static_cast<size_t>(i)].w;
+            bestIdx = i;
+        }
+    }
+
+    QString hex;
+    if (bestIdx >= 0 && bestW > 0.01) {
+        const auto &bk = bins[static_cast<size_t>(bestIdx)];
+        const QColor c = QColor::fromRgbF(std::clamp(bk.r / bk.w, 0.0, 1.0),
+                                          std::clamp(bk.g / bk.w, 0.0, 1.0),
+                                          std::clamp(bk.b / bk.w, 0.0, 1.0));
+        hex = c.name(QColor::HexRgb);
+    } else if (fallbackW > 0.5) {
+        const QColor c = QColor::fromRgbF(std::clamp(fallbackR / fallbackW, 0.0, 1.0),
+                                          std::clamp(fallbackG / fallbackW, 0.0, 1.0),
+                                          std::clamp(fallbackB / fallbackW, 0.0, 1.0));
+        hex = c.name(QColor::HexRgb);
+    }
+    m_stillColorCache.insert(filePath, hex);
+    return hex;
 }
 
 void RhineArchiveItem::setReducedMotion(bool rm) {
@@ -1475,11 +1551,12 @@ void RhineArchiveItem::rebuildSceneGeometry() {
                                        && m_ticketPalette[static_cast<size_t>(sl.ticketIdx)].isValid());
         Rgb pigFrontTL = frontSelTL, pigFrontBL = frontSelBL, pigFrontTD = frontSelTD, pigFrontBD = frontSelBD;
         Rgb pigTopL = topSelL, pigTopD = topSelD, pigLeftL = leftSelL, pigLeftD = leftSelD;
+        Rgb pigGrooveL = topGrooveL, pigGrooveD = topGrooveD;
         Rgb pigInlayL = inlaySelL, pigInlayD = inlaySelD, pigRimL = rimL, pigRimD = rimD;
         if (hasTicketPigment) {
             const QColor &raw = m_ticketPalette[static_cast<size_t>(sl.ticketIdx)];
             const float h = raw.hslHueF() >= 0.0f ? raw.hslHueF() : 0.10f;
-            const float s = std::clamp(raw.hslSaturationF(), 0.22f, 0.82f);
+            const float s = std::clamp(raw.hslSaturationF(), 0.24f, 0.82f);
             auto hslRgb = [](float hh, float ss, float ll) -> Rgb {
                 const QColor c = QColor::fromHslF(hh, std::clamp(ss, 0.0f, 1.0f), std::clamp(ll, 0.0f, 1.0f)).toRgb();
                 return {c.redF() * 255.0, c.greenF() * 255.0, c.blueF() * 255.0};
@@ -1489,16 +1566,19 @@ void RhineArchiveItem::rebuildSceneGeometry() {
             pigFrontBD = hslRgb(h, std::clamp(s * 0.72f, 0.24f, 0.56f), sl.isSel ? 0.17f : 0.13f);
             pigTopD    = hslRgb(h, std::clamp(s * 0.80f, 0.30f, 0.68f), sl.isSel ? 0.48f : 0.41f);
             pigLeftD   = hslRgb(h, std::clamp(s * 0.76f, 0.26f, 0.62f), sl.isSel ? 0.30f : 0.24f);
+            pigGrooveD = hslRgb(h, std::clamp(s * 0.65f, 0.20f, 0.52f), 0.18f);
             pigRimD    = hslRgb(h, std::clamp(s * 0.70f, 0.26f, 0.65f), 0.64f);
             pigInlayD  = hslRgb(h, std::clamp(s * 1.05f, 0.46f, 0.88f), 0.62f);
 
-            // Light canvas: refined mineral-tinted frosted alabaster (high contrast for dark ink text!)
-            pigFrontTL = hslRgb(h, std::clamp(s * 0.66f, 0.26f, 0.56f), sl.isSel ? 0.83f : 0.79f);
-            pigFrontBL = hslRgb(h, std::clamp(s * 0.62f, 0.24f, 0.52f), sl.isSel ? 0.68f : 0.64f);
-            pigTopL    = hslRgb(h, std::clamp(s * 0.60f, 0.22f, 0.52f), sl.isSel ? 0.90f : 0.86f);
-            pigLeftL   = hslRgb(h, std::clamp(s * 0.64f, 0.25f, 0.54f), sl.isSel ? 0.76f : 0.72f);
-            pigRimL    = hslRgb(h, std::clamp(s * 0.55f, 0.20f, 0.50f), 0.96f);
-            pigInlayL  = hslRgb(h, std::clamp(s * 1.05f, 0.44f, 0.86f), 0.46f);
+            // Light canvas: rich sculpted glazed-ceramic pigment with crisp 3D bevel, shadowed spine & dark recessed groove!
+            // (NEVER bleached L=0.90 flat baby-pastel — keeps >8:1 dark-ink legibility AND vivid 3D architectural depth!)
+            pigFrontTL = hslRgb(h, std::clamp(s * 0.72f, 0.32f, 0.62f), sl.isSel ? 0.74f : 0.69f);
+            pigFrontBL = hslRgb(h, std::clamp(s * 0.68f, 0.30f, 0.58f), sl.isSel ? 0.56f : 0.51f);
+            pigTopL    = hslRgb(h, std::clamp(s * 0.62f, 0.28f, 0.56f), sl.isSel ? 0.83f : 0.78f);
+            pigLeftL   = hslRgb(h, std::clamp(s * 0.70f, 0.30f, 0.60f), sl.isSel ? 0.62f : 0.56f);
+            pigGrooveL = hslRgb(h, std::clamp(s * 0.65f, 0.28f, 0.55f), 0.49f);
+            pigRimL    = hslRgb(h, std::clamp(s * 0.45f, 0.18f, 0.42f), 0.95f);
+            pigInlayL  = hslRgb(h, std::clamp(s * 1.08f, 0.48f, 0.88f), 0.44f);
         }
 
         const double elevLight = std::clamp(sl.wy * 0.38 + (sl.ticketIdx >= 0 ? 0.26 : 0.0), 0.0, 0.85);
@@ -1580,19 +1660,27 @@ void RhineArchiveItem::rebuildSceneGeometry() {
             pushTri(verts, nLt.x, nLt.y, notchCol, 0.72, nLi.x, nLi.y, notchCol, 0.72, nLb.x, nLb.y, notchCol, 0.72);
             pushTri(verts, nRt.x, nRt.y, notchCol, 0.72, nRi.x, nRi.y, notchCol, 0.72, nRb.x, nRb.y, notchCol, 0.72);
 
-            // Chromatic Ticket Stub Barcode Band (occluded naturally by slabs in front!)
+            // Chromatic Ticket Stub Barcode Band (opaque & lifted slightly so all 24 bars stay crisp above foreground!)
             if (!m_barcodeColors.empty()) {
                 const int bc = static_cast<int>(m_barcodeColors.size());
-                const double bcAlpha = 0.78 + (0.68 - 0.78) * dk;
+                const double bcAlpha = 0.95;
+                // Subtle dark archival mat frame behind barcode
+                const ProjPt bm0 = cam.project(x0 + 0.31, y0 + 0.99, z1);
+                const ProjPt bm1 = cam.project(x1 - 0.31, y0 + 0.99, z1);
+                const ProjPt bm2 = cam.project(x1 - 0.31, y0 + 0.67, z1);
+                const ProjPt bm3 = cam.project(x0 + 0.31, y0 + 0.67, z1);
+                const Rgb matCol = lerpRgb(Rgb{24, 23, 21}, Rgb{12, 16, 19}, dk);
+                pushQuad(verts, bm0.x, bm0.y, matCol, 0.68, bm1.x, bm1.y, matCol, 0.68,
+                         bm2.x, bm2.y, matCol, 0.68, bm3.x, bm3.y, matCol, 0.68);
                 for (int bi = 0; bi < bc; ++bi) {
                     const double t0 = static_cast<double>(bi) / bc;
                     const double t1 = static_cast<double>(bi + 1) / bc;
                     const double bx0 = x0 + 0.34 + (x1 - x0 - 0.68) * t0;
                     const double bx1 = x0 + 0.34 + (x1 - x0 - 0.68) * t1;
-                    const ProjPt bp0 = cam.project(bx0, y0 + 0.86, z1);
-                    const ProjPt bp1 = cam.project(bx1, y0 + 0.86, z1);
-                    const ProjPt bp2 = cam.project(bx1, y0 + 0.56, z1);
-                    const ProjPt bp3 = cam.project(bx0, y0 + 0.56, z1);
+                    const ProjPt bp0 = cam.project(bx0, y0 + 0.96, z1);
+                    const ProjPt bp1 = cam.project(bx1, y0 + 0.96, z1);
+                    const ProjPt bp2 = cam.project(bx1, y0 + 0.70, z1);
+                    const ProjPt bp3 = cam.project(bx0, y0 + 0.70, z1);
                     const QColor &qc = m_barcodeColors[static_cast<size_t>(bi)];
                     const Rgb bRgb{qc.redF() * 255.0, qc.greenF() * 255.0, qc.blueF() * 255.0};
                     pushQuad(verts, bp0.x, bp0.y, bRgb, bcAlpha, bp1.x, bp1.y, bRgb, bcAlpha,
@@ -1624,14 +1712,14 @@ void RhineArchiveItem::rebuildSceneGeometry() {
                  pTopFR.x, pTopFR.y, tCol, 1.0,
                  pTopFL.x, pTopFL.y, tCol, 1.0);
 
-        // 4b. Recessed top groove
+        // 4b. Recessed top groove (distinct recessed slot contrast on BOTH Light and Dark pigmented cassettes!)
         const ProjPt g0 = cam.project(x0 + 0.18, y1, z0 + 0.10);
         const ProjPt g1 = cam.project(x1 - 0.36, y1, z0 + 0.10);
         const ProjPt g2 = cam.project(x1 - 0.36, y1, z1 - 0.10);
         const ProjPt g3 = cam.project(x0 + 0.18, y1, z1 - 0.10);
-        const Rgb grBase = hasTicketPigment ? lerpRgb(selFB, lerpRgb(topGrooveL, topGrooveD, dk), 0.42)
+        const Rgb grBase = hasTicketPigment ? lerpRgb(pigGrooveL, pigGrooveD, dk)
                                             : lerpRgb(topGrooveL, topGrooveD, dk);
-        const Rgb grCol = lerpRgb(grBase, fogRgb, std::min(1.0, fogAmt * 0.85 + 0.25));
+        const Rgb grCol = lerpRgb(grBase, fogRgb, std::min(1.0, fogAmt * 0.85 + (hasTicketPigment ? 0.08 : 0.25)));
         pushQuad(verts,
                  g0.x, g0.y, grCol, 1.0,
                  g1.x, g1.y, grCol, 1.0,

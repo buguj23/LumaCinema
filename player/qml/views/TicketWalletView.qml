@@ -187,9 +187,15 @@ Item {
                                         ? filteredTickets[Math.max(0, Math.min(focusedIndex, filteredTickets.length - 1))]
                                         : null
 
-    // Per-ticket chroma-weighted signature film color extracted from its real barcode (skips dark fades / blank white!)
+    // Per-ticket signature color: extracts dominant hue from the ticket's ACTUAL cover still photo first,
+    // falling back to chroma-weighted barcode analysis when no still is attached!
     function extractSignatureColor(tk) {
         if (!tk) return "#c8a566"
+        var sp = String(tk.stillPath || "")
+        if (sp.length > 0) {
+            var fromStill = rhineArchive.sampleStillColor(sp)
+            if (fromStill && fromStill.length >= 7) return fromStill
+        }
         var bc = tk.barcode || []
         var bestHex = ""
         var bestScore = -1.0
@@ -202,7 +208,6 @@ Item {
             var d = mx - mn
             var l = (mx + mn) * 0.5
             var sat = (d < 0.001) ? 0.0 : (d / (1.0 - Math.abs(2.0 * l - 1.0)))
-            // Prefer rich cinematic midtones (0.24..0.72 lightness) over dead black fades or blown-out white
             var lWeight = Math.max(0.05, 1.0 - Math.abs(l - 0.46) * 1.9)
             var score = sat * lWeight
             if (score > bestScore) {
@@ -220,6 +225,10 @@ Item {
             out.push(extractSignatureColor(list[i]))
         }
         return out
+    }
+    readonly property color activeSignatureColor: {
+        var idx = Math.max(0, Math.min(focusedIndex, ticketSignatureColors.length - 1))
+        return (ticketSignatureColors.length > idx) ? ticketSignatureColors[idx] : "#c8a566"
     }
     readonly property int activeSerialNumber: filteredTickets.length > 0
                                               ? Math.max(1, filteredTickets.length - Math.max(0, Math.min(focusedIndex, filteredTickets.length - 1)))
@@ -647,7 +656,7 @@ Item {
                         }
                         Rectangle {
                             width: 18; height: 4; anchors.verticalCenter: parent.verticalCenter
-                            color: slabFaceOverlay.dark ? "#d0c8a566" : "#c0966d32"
+                            color: walletView.activeSignatureColor
                         }
                     }
                     Text {

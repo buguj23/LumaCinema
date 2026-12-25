@@ -110,6 +110,7 @@ public:
     Q_INVOKABLE void startExtraction(int ticketIdx);
     Q_INVOKABLE void cancelExtraction();
     Q_INVOKABLE void wakeAnimation();
+    Q_INVOKABLE QString sampleStillColor(const QString &filePath);
 
 signals:
     void darkThemeChanged();
@@ -224,6 +225,7 @@ private:
     std::vector<QColor> m_barcodeColors;
     QVariantList m_ticketColors;
     std::vector<QColor> m_ticketPalette;
+    QHash<QString, QString> m_stillColorCache;
     int m_hoveredIndex = -1;
     bool m_reducedMotion = false;
     bool m_animEnabled = true;
