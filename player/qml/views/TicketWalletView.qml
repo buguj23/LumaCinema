@@ -558,11 +558,11 @@ Item {
                 id: slabFaceOverlay
                 x: 0; y: 0
                 width: rhineArchive.overlayWidth
-                height: rhineArchive.overlayHeight
+                height: Math.max(0, Math.min(rhineArchive.overlayHeight, rhineArchive.selectedOverlayClipHeight))
                 clip: true
                 z: 4
                 opacity: rhineArchive.selectedOverlayOpacity
-                visible: opacity > 0.02
+                visible: opacity > 0.02 && height > 4
                 transform: Matrix4x4 { matrix: rhineArchive.selectedTransform }
 
                 readonly property bool dark: rhineArchive.themeBlend > 0.5

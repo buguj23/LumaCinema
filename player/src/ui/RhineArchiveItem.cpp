@@ -19,7 +19,11 @@ constexpr double kSlabH = 3.7;
 constexpr double kHalfT = 0.155;
 constexpr double kRestLift = 0.0;
 constexpr double kPreviewLift = 0.40;
-constexpr double kInspectionLift = 3.15; // Clear upward extraction above resting 2.15 showcase height
+constexpr double kInspectionLift = 3.25; // Clear upward extraction above resting 2.25 showcase height
+constexpr double kSelectedRestLift = 2.25;
+constexpr double kSavedTicketProudLift = 1.28; // Saved tickets stand unmistakably proud ("鹤立鸡群") above 0.0 empty racks
+constexpr int kTicketSlotStride = 4;     // Unique non-repeating slot spacing per saved ticket (3 flat empty racks between!)
+constexpr double kLaneStaggerSec = 0.085; // 85ms per-lane staggered phase delay outward from pointer's lane
 constexpr double kHoverTarget = 0.28;
 constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
 
@@ -281,7 +285,8 @@ RhineArchiveItem::CameraBasis RhineArchiveItem::buildCamera(double width, double
 
 RhineArchiveItem::RhineArchiveItem(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
-    m_lift.value = kRestLift + 1.55;
+    m_lift.value = kSelectedRestLift;
+    snapAllLaneRails(0.0);
     m_lastTickNs = monoNowNs();
 }
 
@@ -328,18 +333,57 @@ void RhineArchiveItem::setTicketCount(int count) {
     update();
 }
 
+int RhineArchiveItem::ticketSlotRow(int ticketIdx) {
+    // Recede cleanly behind row 0 so saved tickets NEVER block the foreground of the newest ticket!
+    // Ticket 0 -> row 0, Ticket 1 -> row -4, Ticket 2 -> row -8 ... unique, non-repeating!
+    return -ticketIdx * kTicketSlotStride;
+}
+
+int RhineArchiveItem::rowToTicketIdx(int absRow, int ticketCount) {
+    if (ticketCount <= 0 || absRow > 0) return -1;
+    if ((-absRow) % kTicketSlotStride != 0) return -1;
+    const int idx = (-absRow) / kTicketSlotStride;
+    return (idx >= 0 && idx < ticketCount) ? idx : -1;
+}
+
+void RhineArchiveItem::scheduleStaggeredLaneRails(double targetRow, int originLane) {
+    originLane = std::clamp(originLane, -3, 4);
+    for (int li = 0; li < 8; ++li) {
+        const int laneRel = li - 3;
+        const double delay = std::abs(laneRel - originLane) * kLaneStaggerSec;
+        m_laneRailPendingTarget[static_cast<size_t>(li)] = targetRow;
+        m_laneRailActivateAt[static_cast<size_t>(li)] = m_clock + delay;
+        if (delay <= 0.001) {
+            m_laneRailTarget[static_cast<size_t>(li)] = targetRow;
+        }
+    }
+}
+
+void RhineArchiveItem::snapAllLaneRails(double row) {
+    for (int li = 0; li < 8; ++li) {
+        m_laneRails[static_cast<size_t>(li)] = {row, 0.0};
+        m_laneRailTarget[static_cast<size_t>(li)] = row;
+        m_laneRailPendingTarget[static_cast<size_t>(li)] = row;
+        m_laneRailActivateAt[static_cast<size_t>(li)] = m_clock - 1.0;
+    }
+}
+
 void RhineArchiveItem::setSelectedIndex(int idx) {
     idx = (m_ticketCount > 0) ? std::clamp(idx, 0, m_ticketCount - 1) : 0;
     if (m_selectedIndex == idx) return;
     m_selectedIndex = idx;
     m_lastInteraction = m_clock;
+    const double targetRow = static_cast<double>(ticketSlotRow(idx));
     if (m_reducedMotion) {
-        m_shoulder.value = idx; m_shoulder.velocity = 0.0;
-        m_rail.value = idx; m_rail.velocity = 0.0;
-        m_lift.value = (m_ticketCount > 0) ? 2.15 : kRestLift;
+        m_shoulder.value = targetRow; m_shoulder.velocity = 0.0;
+        m_rail.value = targetRow; m_rail.velocity = 0.0;
+        snapAllLaneRails(targetRow);
+        m_lift.value = (m_ticketCount > 0) ? kSelectedRestLift : kRestLift;
         m_lift.velocity = 0.0;
     } else {
-        m_lift.value = std::min(m_lift.value, 0.55);
+        const int originLane = m_hasHoverSlab ? m_hoverLane : 0;
+        scheduleStaggeredLaneRails(targetRow, originLane);
+        m_lift.value = std::min(m_lift.value, kSavedTicketProudLift);
         startLoopIfNeeded();
     }
     emit selectedIndexChanged();
@@ -389,11 +433,14 @@ void RhineArchiveItem::setReducedMotion(bool rm) {
         m_idleGain = 0.0;
         m_pointerX = {0.0, 0.0};
         m_pointerY = {0.0, 0.0};
-        m_shoulder = {static_cast<double>(m_selectedIndex), 0.0};
-        m_rail = {static_cast<double>(m_selectedIndex), 0.0};
+        const double slotR = static_cast<double>(ticketSlotRow(m_selectedIndex));
+        m_shoulder = {slotR, 0.0};
+        m_rail = {slotR, 0.0};
+        snapAllLaneRails(slotR);
         m_laneFocus = {static_cast<double>(m_columnGroup), 0.0};
         m_columnTrack = {static_cast<double>(m_columnGroup), 0.0};
-        m_lift = {m_ticketCount > 0 ? 2.15 : 0.0, 0.0};
+        m_lift = {m_ticketCount > 0 ? kSelectedRestLift : 0.0, 0.0};
+        m_laneScrollWaves.clear();
         m_themeBlend = m_darkTarget ? 1.0 : 0.0;
         m_themeStart = m_clock - 10.0;
         emit themeBlendChanged();
@@ -444,6 +491,7 @@ void RhineArchiveItem::receiveIncomingTicket() {
     m_lift.velocity = 5.5;
     m_shoulder.value = 0.0;
     m_rail.value = 0.0;
+    scheduleStaggeredLaneRails(0.0, 0);
     emit selectedIndexChanged();
     startLoopIfNeeded();
     rebuildSceneGeometry();
@@ -455,18 +503,18 @@ void RhineArchiveItem::impulseScrollWave(qreal deltaRows, int directionHint) {
     if (m_reducedMotion) return;
     const double dir = (directionHint != 0) ? (directionHint > 0 ? 1.0 : -1.0)
                                             : (deltaRows >= 0.0 ? 1.0 : -1.0);
-    // Drive continuous physical rail glide + bold directional traveling wave crest from slab 1 -> 2 -> 3!
-    m_scrollWaveRowOffset = std::clamp(m_scrollWaveRowOffset + deltaRows * 0.55, -2.6, 2.6);
-    m_rail.velocity += dir * std::clamp(std::abs(deltaRows) * 5.2, 1.8, 8.5);
-    m_shoulder.velocity += dir * std::clamp(std::abs(deltaRows) * 3.8, 1.2, 5.5);
-
-    if (m_waves.size() >= 6) m_waves.erase(m_waves.begin());
-    m_waves.push_back({
-        static_cast<double>(m_selectedIndex) - dir * 1.6,
-        0.0,
+    // Staggered per-lane wave starting EXACTLY at the lane under the mouse cursor!
+    // Neighbor lanes follow with crisp 82ms phase delay — zero robotic simultaneous wall bump!
+    const int originLane = m_hasHoverSlab ? m_hoverLane : 0;
+    const double originRow = m_hasHoverSlab ? static_cast<double>(m_hoverAbsRow)
+                                            : static_cast<double>(ticketSlotRow(m_selectedIndex));
+    if (m_laneScrollWaves.size() >= 6) m_laneScrollWaves.erase(m_laneScrollWaves.begin());
+    m_laneScrollWaves.push_back({
+        originLane,
+        originRow,
         m_clock,
-        std::clamp(0.88 + std::abs(deltaRows) * 0.42, 0.88, 1.45),
-        dir
+        dir,
+        std::clamp(0.95 + std::abs(deltaRows) * 0.45, 0.95, 1.55)
     });
     startLoopIfNeeded();
 }
@@ -491,21 +539,24 @@ void RhineArchiveItem::emitSelectionRipple(int targetRow, int targetLane) {
     if (m_waves.size() >= 6) {
         m_waves.erase(m_waves.begin());
     }
-    m_waves.push_back({static_cast<double>(targetRow), static_cast<double>(targetLane), m_clock, 1.05, 0.0});
-    m_lift.value = std::min(m_lift.value, 0.55);
+    m_waves.push_back({static_cast<double>(ticketSlotRow(targetRow)), static_cast<double>(targetLane), m_clock, 1.05, 0.0});
+    m_lift.value = std::min(m_lift.value, kSavedTicketProudLift);
     startLoopIfNeeded();
 }
 
 void RhineArchiveItem::forceSnap(int idx, int col) {
     m_selectedIndex = (m_ticketCount > 0) ? std::clamp(idx, 0, m_ticketCount - 1) : 0;
     m_columnGroup = std::max(0, col);
-    m_shoulder = {static_cast<double>(m_selectedIndex), 0.0};
-    m_rail = {static_cast<double>(m_selectedIndex), 0.0};
+    const double slotR = static_cast<double>(ticketSlotRow(m_selectedIndex));
+    m_shoulder = {slotR, 0.0};
+    m_rail = {slotR, 0.0};
+    snapAllLaneRails(slotR);
     m_laneFocus = {static_cast<double>(m_columnGroup), 0.0};
     m_columnTrack = {static_cast<double>(m_columnGroup), 0.0};
-    m_lift = {m_ticketCount > 0 ? 2.15 : 0.0, 0.0};
+    m_lift = {m_ticketCount > 0 ? kSelectedRestLift : 0.0, 0.0};
     m_momentumActive = false;
     m_waves.clear();
+    m_laneScrollWaves.clear();
     rebuildSceneGeometry();
     update();
 }
@@ -515,6 +566,7 @@ void RhineArchiveItem::setPointerNormalized(qreal nx, qreal ny) {
     // Special exit signal: (-99, -99) means cursor left the view cleanly
     if (nx < -10.0 || ny < -10.0) {
         m_pointerInside = false;
+        m_hasHoverSlab = false;
         m_targetPointerX = 0.0;
         m_targetPointerY = 0.0;
         if (m_hoveredIndex != -1) {
@@ -533,29 +585,6 @@ void RhineArchiveItem::setPointerNormalized(qreal nx, qreal ny) {
     m_lastPointerScreenX = (cx + 0.5) * width();
     m_lastPointerScreenY = (cy + 0.5) * height();
 
-    // Ray-plane intersection onto world y = 1.8 (top ridge of cassettes) so slabs undulate EXACTLY under the cursor!
-    const double W = std::max(1.0, width());
-    const double H = std::max(1.0, height());
-    const CameraBasis cam = buildCamera(W, H);
-    const double ndcX = (m_lastPointerScreenX - cam.cx) / cam.focalY;
-    const double ndcY = (cam.cy - m_lastPointerScreenY) / cam.focalY;
-    const double dirX = cam.fwd.x + cam.right.x * ndcX + cam.up.x * ndcY;
-    const double dirY = cam.fwd.y + cam.right.y * ndcX + cam.up.y * ndcY;
-    const double dirZ = cam.fwd.z + cam.right.z * ndcX + cam.up.z * ndcY;
-    if (std::abs(dirY) > 1e-4) {
-        const double tHit = (2.2 - cam.pos.y) / dirY;
-        if (tHit > 0.0 && tHit < 220.0) {
-            const double wx = cam.pos.x + dirX * tHit;
-            const double wz = cam.pos.z + dirZ * tHit;
-            m_targetHoverWorldX = std::clamp(wx, -26.0, 26.0);
-            m_targetHoverWorldZ = std::clamp(wz, -20.0, 22.0);
-            if (m_hoverWaveGain < 0.02) {
-                m_hoverWorldX = {m_targetHoverWorldX, 0.0};
-                m_hoverWorldZ = {m_targetHoverWorldZ, 0.0};
-            }
-        }
-    }
-
     m_lastInteraction = m_clock;
     if (!m_dragging && !m_momentumActive && !m_extracting) {
         syncHoverFromPointer();
@@ -565,10 +594,39 @@ void RhineArchiveItem::setPointerNormalized(qreal nx, qreal ny) {
 
 void RhineArchiveItem::syncHoverFromPointer() {
     if (m_lastPointerScreenX < 0 || m_lastPointerScreenY < 0) return;
-    const int hit = hitTestTicket(m_lastPointerScreenX, m_lastPointerScreenY);
-    if (hit != m_hoveredIndex) {
-        m_hoveredIndex = hit;
-        if (hit >= 0 && !m_hoverLifts.contains(hit)) m_hoverLifts.insert(hit, 0.0);
+    // Exact front-to-back projected polygon pick across ALL 8x39 slabs — ZERO ray-plane seam error!
+    int foundTicket = -1;
+    bool foundAny = false;
+    int foundLane = 0;
+    int foundRow = 0;
+    for (int i = static_cast<int>(m_hitPolys.size()) - 1; i >= 0; --i) {
+        const auto &hp = m_hitPolys[i];
+        if (pointInPoly(m_lastPointerScreenX, m_lastPointerScreenY, hp.pts)) {
+            foundAny = true;
+            foundLane = hp.laneRel;
+            foundRow = hp.absRow;
+            foundTicket = hp.ticketIdx;
+            break;
+        }
+    }
+
+    if (foundAny) {
+        if (!m_hasHoverSlab || m_hoverLane != foundLane || m_hoverAbsRow != foundRow) {
+            if (!m_hasHoverSlab || m_hoverLane != foundLane) {
+                // Switching lane snaps the single-lane row spring immediately so adjacent lane NEVER drags falsely
+                m_hoverRowSpring = {static_cast<double>(foundRow), 0.0};
+            }
+            m_hasHoverSlab = true;
+            m_hoverLane = foundLane;
+            m_hoverAbsRow = foundRow;
+        }
+    } else {
+        m_hasHoverSlab = false;
+    }
+
+    if (foundTicket != m_hoveredIndex) {
+        m_hoveredIndex = foundTicket;
+        if (foundTicket >= 0 && !m_hoverLifts.contains(foundTicket)) m_hoverLifts.insert(foundTicket, 0.0);
         emit hoveredIndexChanged();
         startLoopIfNeeded();
     }
@@ -576,7 +634,7 @@ void RhineArchiveItem::syncHoverFromPointer() {
 
 int RhineArchiveItem::hitTestTicket(qreal x, qreal y) const {
     for (int i = static_cast<int>(m_hitPolys.size()) - 1; i >= 0; --i) {
-        if (pointInPoly(x, y, m_hitPolys[i].pts)) {
+        if (m_hitPolys[i].ticketIdx >= 0 && pointInPoly(x, y, m_hitPolys[i].pts)) {
             return m_hitPolys[i].ticketIdx;
         }
     }
@@ -624,7 +682,7 @@ void RhineArchiveItem::beginPlaneDrag(qreal x, qreal y, qreal timeMs) {
 
 void RhineArchiveItem::updateDragSelection(double laneCells, double rowCells) {
     if (m_ticketCount <= 0) return;
-    const int nextRow = std::clamp(static_cast<int>(std::llround(rowCells)), 0, m_ticketCount - 1);
+    const int nextRow = std::clamp(static_cast<int>(std::llround(-rowCells / kTicketSlotStride)), 0, m_ticketCount - 1);
     const int nextCol = std::clamp(static_cast<int>(std::llround(laneCells)), 0, 3);
     if (nextRow != m_lastDragRowIdx || nextCol != m_lastDragColIdx) {
         m_lastDragRowIdx = nextRow;
@@ -664,17 +722,18 @@ QVariantMap RhineArchiveItem::updatePlaneDrag(qreal x, qreal y, qreal timeMs) {
         m_dragSamples.erase(m_dragSamples.begin());
     }
 
-    // Clamp softly with rubber-band feel at ends of ticket archive
-    const double maxRow = std::max(0.0, static_cast<double>(m_ticketCount - 1));
+    // Clamp softly with rubber-band feel at ends of receding spaced ticket archive [minRow..0]
+    const double minRow = static_cast<double>(ticketSlotRow(std::max(0, m_ticketCount - 1)));
     double rawRow = m_dragStartRowCells - rowVal;
-    if (rawRow < 0.0) rawRow *= 0.28;
-    else if (rawRow > maxRow) rawRow = maxRow + (rawRow - maxRow) * 0.28;
+    if (rawRow > 0.0) rawRow *= 0.28;
+    else if (rawRow < minRow) rawRow = minRow + (rawRow - minRow) * 0.28;
 
     double rawLane = m_dragStartLaneCells - laneVal;
     rawLane = std::clamp(rawLane, -0.4, 3.4);
 
     m_rail.value = rawRow;
     m_shoulder.value = rawRow;
+    snapAllLaneRails(rawRow);
     m_columnTrack.value = rawLane;
     m_laneFocus.value = rawLane;
     m_lastInteraction = m_clock;
@@ -705,16 +764,16 @@ void RhineArchiveItem::endPlaneDrag(qreal timeMs, bool withMomentum) {
         }
     }
 
-    const double maxRow = std::max(0.0, static_cast<double>(m_ticketCount - 1));
+    const double minRow = static_cast<double>(ticketSlotRow(std::max(0, m_ticketCount - 1)));
+    const double snapRow = std::clamp(std::round(m_rail.value / kTicketSlotStride) * kTicketSlotStride, minRow, 0.0);
     m_momLane = {m_columnTrack.value, velLane, std::clamp(std::round(m_columnTrack.value), 0.0, 3.0),
                  std::abs(velLane) >= 0.75 ? 1 : 2};
-    m_momRow = {m_rail.value, velRow, std::clamp(std::round(m_rail.value), 0.0, maxRow),
+    m_momRow = {m_rail.value, velRow, snapRow,
                 std::abs(velRow) >= 0.75 ? 1 : 2};
     m_momentumActive = (m_momLane.phase != 0 || m_momRow.phase != 0);
     if (m_reducedMotion) {
         m_momentumActive = false;
-        updateDragSelection(std::clamp(std::round(m_columnTrack.value), 0.0, 3.0),
-                            std::clamp(std::round(m_rail.value), 0.0, maxRow));
+        updateDragSelection(std::clamp(std::round(m_columnTrack.value), 0.0, 3.0), snapRow);
         forceSnap(m_lastDragRowIdx, m_lastDragColIdx);
         return;
     }
@@ -853,21 +912,26 @@ void RhineArchiveItem::updateDecryption(double dt) {
 
 bool RhineArchiveItem::hasPendingMotion() const {
     if (m_reducedMotion) return false;
-    if (!m_waves.empty()) return true;
+    if (!m_waves.empty() || !m_laneScrollWaves.empty()) return true;
     if (m_momentumActive || m_dragging) return true;
     if (m_scanTime < 26.40) return true;
     if (m_clock - m_themeStart < 1.25) return true;
     if (m_extracting) return true;
     if (m_decClarity > 0.002) return true;
-    if (std::abs(m_shoulder.value - m_selectedIndex) > 0.002 || std::abs(m_shoulder.velocity) > 0.005) return true;
+    const double slotR = static_cast<double>(ticketSlotRow(m_selectedIndex));
+    if (std::abs(m_shoulder.value - slotR) > 0.002 || std::abs(m_shoulder.velocity) > 0.005) return true;
     if (std::abs(m_laneFocus.value - m_columnGroup) > 0.002 || std::abs(m_laneFocus.velocity) > 0.005) return true;
-    if (std::abs(m_rail.value - m_selectedIndex) > 0.002 || std::abs(m_rail.velocity) > 0.005) return true;
+    if (std::abs(m_rail.value - slotR) > 0.002 || std::abs(m_rail.velocity) > 0.005) return true;
+    for (int li = 0; li < 8; ++li) {
+        if (m_clock < m_laneRailActivateAt[static_cast<size_t>(li)] + 0.05) return true;
+        if (std::abs(m_laneRails[static_cast<size_t>(li)].value - m_laneRailPendingTarget[static_cast<size_t>(li)]) > 0.002 ||
+            std::abs(m_laneRails[static_cast<size_t>(li)].velocity) > 0.005) return true;
+    }
     if (std::abs(m_columnTrack.value - m_columnGroup) > 0.002 || std::abs(m_columnTrack.velocity) > 0.005) return true;
-    const double targetLift = m_ticketCount > 0 ? 2.15 : kRestLift;
+    const double targetLift = m_ticketCount > 0 ? kSelectedRestLift : kRestLift;
     if (std::abs(m_lift.value - targetLift) > 0.003 || std::abs(m_lift.velocity) > 0.005) return true;
     if (std::abs(m_pointerX.value - m_targetPointerX) > 0.002 || std::abs(m_pointerY.value - m_targetPointerY) > 0.002) return true;
-    if (m_hoverWaveGain > 0.015 || m_pointerInside) return true;
-    if (std::abs(m_scrollWaveRowOffset) > 0.004) return true;
+    if (m_hoverWaveGain > 0.015 || m_hasHoverSlab) return true;
     if (!m_hoverLifts.isEmpty()) return true;
     return false;
 }
@@ -905,47 +969,53 @@ void RhineArchiveItem::stepSimulation(double dt) {
         const bool coasting = (m_momLane.phase == 1 || m_momRow.phase == 1);
         m_momLane.step(dt, coasting);
         m_momRow.step(dt, coasting);
-        const double maxRow = std::max(0.0, static_cast<double>(m_ticketCount - 1));
-        m_momRow.value = std::clamp(m_momRow.value, -0.35, maxRow + 0.35);
+        const double minRow = static_cast<double>(ticketSlotRow(std::max(0, m_ticketCount - 1)));
+        m_momRow.value = std::clamp(m_momRow.value, minRow - 0.5, 0.5);
         m_momLane.value = std::clamp(m_momLane.value, -0.35, 3.35);
         m_columnTrack.value = m_momLane.value;
         m_laneFocus.value = m_momLane.value;
         m_rail.value = m_momRow.value;
         m_shoulder.value = m_momRow.value;
+        snapAllLaneRails(m_momRow.value);
         updateDragSelection(m_momLane.value, m_momRow.value);
         m_lastInteraction = m_clock;
         if (m_momLane.phase == 0 && m_momRow.phase == 0) {
             m_momentumActive = false;
             m_columnTrack.value = std::clamp(std::round(m_momLane.target), 0.0, 3.0);
-            m_rail.value = std::clamp(std::round(m_momRow.target), 0.0, maxRow);
+            const double snapped = std::clamp(std::round(m_momRow.target / kTicketSlotStride) * kTicketSlotStride, minRow, 0.0);
+            m_rail.value = snapped;
+            snapAllLaneRails(snapped);
         }
     }
 
-    // 3. Critically damped springs (exact rates from src/scene.ts:1352-1357)
+    // 3. Critically damped springs + staggered per-lane rail springs!
+    const double targetSlotRow = static_cast<double>(ticketSlotRow(m_selectedIndex));
     if (!m_dragging && !m_momentumActive) {
-        damp(m_shoulder, static_cast<double>(m_selectedIndex), 5.0, dt);
+        damp(m_shoulder, targetSlotRow, 5.0, dt);
         damp(m_laneFocus, static_cast<double>(m_columnGroup), 4.0, dt);
-        damp(m_rail, static_cast<double>(m_selectedIndex), 3.7, dt);
+        damp(m_rail, targetSlotRow, 4.2, dt);
         damp(m_columnTrack, static_cast<double>(m_columnGroup), 3.7, dt);
+        for (int li = 0; li < 8; ++li) {
+            const size_t idx = static_cast<size_t>(li);
+            if (m_clock >= m_laneRailActivateAt[idx]) {
+                m_laneRailTarget[idx] = m_laneRailPendingTarget[idx];
+            }
+            damp(m_laneRails[idx], m_laneRailTarget[idx], 4.6, dt);
+        }
     }
 
     // 4. Lift spring (preview -> resting showcase -> extraction INSPECTION_LIFT)
     const double liftTarget = m_extracting
         ? kInspectionLift
-        : (m_ticketCount > 0 ? 2.15 : kRestLift);
+        : (m_ticketCount > 0 ? kSelectedRestLift : kRestLift);
     damp(m_lift, liftTarget, m_extracting ? 5.2 : 6.0, dt);
 
-    // 5. Damped pointer parallax + tactile pointer-following 3D wave mound
+    // 5. Damped pointer parallax + single-lane exact-picked hover wave spring
     damp(m_pointerX, m_targetPointerX, 7.5, dt);
     damp(m_pointerY, m_targetPointerY, 7.5, dt);
-    damp(m_hoverWorldX, m_targetHoverWorldX, 13.0, dt);
-    damp(m_hoverWorldZ, m_targetHoverWorldZ, 13.0, dt);
-    const double hwTarget = (m_pointerInside && !m_extracting && !m_dragging) ? 1.0 : 0.0;
-    m_hoverWaveGain += (hwTarget - m_hoverWaveGain) * (1.0 - std::exp(-dt * (hwTarget > m_hoverWaveGain ? 11.0 : 5.5)));
-
-    // Decay continuous wheel scroll offset smoothly back to resting slot alignment
-    m_scrollWaveRowOffset *= std::exp(-dt * 4.8);
-    if (std::abs(m_scrollWaveRowOffset) < 0.002) m_scrollWaveRowOffset = 0.0;
+    damp(m_hoverRowSpring, static_cast<double>(m_hoverAbsRow), 16.0, dt);
+    const double hwTarget = (m_hasHoverSlab && m_pointerInside && !m_extracting && !m_dragging) ? 1.0 : 0.0;
+    m_hoverWaveGain += (hwTarget - m_hoverWaveGain) * (1.0 - std::exp(-dt * (hwTarget > m_hoverWaveGain ? 12.0 : 6.5)));
 
     // 6. Per-slab hover lifts (src/scene.ts:1342-1346)
     QList<int> toRemove;
@@ -960,10 +1030,13 @@ void RhineArchiveItem::stepSimulation(double dt) {
     }
     for (int k : toRemove) m_hoverLifts.remove(k);
 
-    // 7. Traveling selection wave pulses (expire at 3.2s)
+    // 7. Traveling selection wave pulses & staggered per-lane scroll waves (expire cleanly)
     m_waves.erase(std::remove_if(m_waves.begin(), m_waves.end(), [&](const WavePulse &p) {
         return (m_clock - p.startTime) >= 3.2;
     }), m_waves.end());
+    m_laneScrollWaves.erase(std::remove_if(m_laneScrollWaves.begin(), m_laneScrollWaves.end(), [&](const LaneScrollWave &p) {
+        return (m_clock - p.startTime) >= 2.6;
+    }), m_laneScrollWaves.end());
 
     // 8. Quiet sculptural idle breathing gain (starts gently after 2.2s idle)
     const bool wantIdle = m_animEnabled && !m_reducedMotion && !m_extracting && !m_dragging &&
@@ -1009,8 +1082,9 @@ void RhineArchiveItem::geometryChange(const QRectF &newGeometry, const QRectF &o
     }
 }
 
-void RhineArchiveItem::emitOverlayIfChanged(const QMatrix4x4 &m, double opacity) {
-    bool diff = std::abs(opacity - m_selectedOverlayOpacity) > 0.005;
+void RhineArchiveItem::emitOverlayIfChanged(const QMatrix4x4 &m, double opacity, double clipH) {
+    bool diff = std::abs(opacity - m_selectedOverlayOpacity) > 0.005
+                || std::abs(clipH - m_selectedClipHeight) > 0.5;
     if (!diff) {
         const float *a = m.constData();
         const float *b = m_selectedTransform.constData();
@@ -1021,6 +1095,7 @@ void RhineArchiveItem::emitOverlayIfChanged(const QMatrix4x4 &m, double opacity)
     if (diff) {
         m_selectedTransform = m;
         m_selectedOverlayOpacity = opacity;
+        m_selectedClipHeight = clipH;
         emit selectedOverlayChanged();
     }
 }
@@ -1048,42 +1123,59 @@ void RhineArchiveItem::rebuildSceneGeometry() {
     const Rgb leftSelL{248, 244, 237}, leftSelD{98, 109, 114};
     const Rgb aoL{162, 144, 122}, aoD{9, 14, 17};
     const Rgb rimL{255, 253, 249}, rimD{126, 138, 144};
-    const Rgb inlayL{216, 203, 186}, inlayD{138, 118, 86};
     const Rgb inlaySelL{176, 134, 78}, inlaySelD{208, 172, 112};
     const Rgb pinL{142, 136, 128}, pinD{166, 176, 178};
 
     struct SlabDraw {
-        double wx, wy, wz, depth;
+        double wx, wy, baseWy, wz, depth;
         int absRow, laneRel, ticketIdx;
         bool isSel, isHov;
     };
 
-    const double selRowF = m_rail.value + m_scrollWaveRowOffset;
-    const double shoulderRow = m_shoulder.value + m_scrollWaveRowOffset;
-    const int centerRowInt = static_cast<int>(std::llround(selRowF));
+    const double shoulderRow = m_shoulder.value;
 
     std::vector<SlabDraw> slabs;
     slabs.reserve(8 * 39);
 
     for (int laneRel = -3; laneRel <= 4; ++laneRel) {
+        const size_t li = static_cast<size_t>(laneRel + 3);
         const double laneShift = (m_columnTrack.value - m_columnGroup) * kColSpacing;
-        for (int rowRel = -14; rowRel <= 24; ++rowRel) {
-            const int absRow = centerRowInt + rowRel;
+
+        // Per-lane staggered rail & Z wave surge (pointer's lane moves FIRST; neighbors follow at 85ms stagger!)
+        double laneRailF = m_laneRails[li].value;
+        double laneZSurge = 0.0;
+        if (m_pulseGain > 0.001 && !m_laneScrollWaves.empty()) {
+            for (const auto &sw : m_laneScrollWaves) {
+                const double laneDelay = std::abs(laneRel - sw.originLane) * kLaneStaggerSec;
+                const double localAge = m_clock - sw.startTime - laneDelay;
+                if (localAge > 0.0 && localAge < 1.6) {
+                    laneZSurge += -sw.dir * 0.52 * sw.strength * std::sin(localAge * 4.6) * std::exp(-localAge * 2.9);
+                }
+            }
+        }
+        const int laneCenterRow = static_cast<int>(std::llround(laneRailF));
+
+        for (int rowRel = -16; rowRel <= 22; ++rowRel) {
+            const int absRow = laneCenterRow + rowRel;
             const double wx = laneRel * kColSpacing - laneShift;
-            const double wz = (absRow - selRowF) * kRowSpacing;
+            const double wz = (absRow - laneRailF) * kRowSpacing + laneZSurge;
 
             const bool isActiveLane = (laneRel == 0);
-            const bool hasTicket = isActiveLane && m_ticketCount > 0 && absRow >= 0 && absRow < m_ticketCount;
-            const bool isSel = isActiveLane && ((m_ticketCount > 0 && absRow == m_selectedIndex) || (m_ticketCount == 0 && absRow == 0));
-            const bool isHov = hasTicket && absRow == m_hoveredIndex && !isSel;
+            const int tIdx = isActiveLane ? rowToTicketIdx(absRow, m_ticketCount) : -1;
+            const bool hasTicket = (tIdx >= 0);
+            const bool isSel = isActiveLane && ((m_ticketCount > 0 && tIdx == m_selectedIndex) || (m_ticketCount == 0 && absRow == 0));
+            const bool isHov = hasTicket && tIdx == m_hoveredIndex && !isSel;
 
-            // Continuous RhineLab shoulder contour + proud elevation for ALL saved ticket slots so 1, 2, 3... are unmistakably visible!
+            // Quiet architectural baseline: empty racks stay flush low (0.0); ALL saved tickets stand permanently proud ("鹤立鸡群")!
             const double dr = absRow - shoulderRow;
-            const double laneAttn = isActiveLane ? 1.0 : (std::abs(laneRel) == 1 ? 0.34 : 0.14);
-            double lift = 0.48 * laneAttn * std::exp(-(dr * dr) / 9.5);
+            const double laneAttn = isActiveLane ? 0.32 : 0.08;
+            double baseLift = 0.34 * laneAttn * std::exp(-(dr * dr) / 8.0);
             if (hasTicket && !isSel) {
-                lift += 0.36;
+                baseLift = kSavedTicketProudLift;
+            } else if (isSel) {
+                baseLift = m_lift.value;
             }
+            double lift = baseLift;
 
             // Entrance sweeping wave
             if (m_scanBlend > 0.001) {
@@ -1095,43 +1187,55 @@ void RhineArchiveItem::rebuildSceneGeometry() {
                 lift += idleWave(absRow, laneRel, m_clock) * m_idleGain;
             }
 
-            // Tactile pointer-following 3D Gaussian wave mound across ALL lanes & rows!
-            if (m_hoverWaveGain > 0.005) {
-                const double dwx = (wx - m_hoverWorldX.value) * 0.32;
-                const double dwz = (wz - m_hoverWorldZ.value) * 0.58;
-                const double d2 = dwx * dwx + dwz * dwz;
-                lift += 1.08 * m_hoverWaveGain * std::exp(-d2 / 2.4);
+            // STRICT SINGLE-LANE hover undulation: ONLY the exact lane under the pointer rises,
+            // and the exact pointed slab (absRow == m_hoverAbsRow) is ALWAYS the highest peak!
+            if (m_hasHoverSlab && laneRel == m_hoverLane && m_hoverWaveGain > 0.005) {
+                const double rowDist = absRow - m_hoverRowSpring.value;
+                const bool exactHit = (absRow == m_hoverAbsRow);
+                double hoverBump = 0.88 * m_hoverWaveGain * std::exp(-(rowDist * rowDist) / 3.4);
+                if (exactHit) {
+                    hoverBump = std::max(hoverBump, 1.48 * m_hoverWaveGain);
+                }
+                lift += hoverBump;
             }
 
-            // Bidirectional traveling cosine selection ripples & bold front-to-back wheel scroll waves (1 -> 2 -> 3!)
+            // Staggered per-lane wheel/middle-button/2-finger scroll crest wave (originLane leads, neighbors follow at +85ms/lane!)
+            if (m_pulseGain > 0.001 && !m_laneScrollWaves.empty()) {
+                double scrollCrest = 0.0;
+                for (const auto &sw : m_laneScrollWaves) {
+                    const double laneDelay = std::abs(laneRel - sw.originLane) * kLaneStaggerSec;
+                    const double localAge = m_clock - sw.startTime - laneDelay;
+                    if (localAge > 0.0 && localAge < 1.9) {
+                        const double crestRow = sw.originRow - sw.dir * localAge * 13.0;
+                        const double band = (absRow - crestRow) * (-sw.dir);
+                        const double laneFade = std::exp(-std::abs(laneRel - sw.originLane) * 0.24);
+                        const double env = smooth5(localAge / 0.09) * std::exp(-localAge * 1.65) * laneFade;
+                        const double packet = 1.18 * bell(band, 1.9) - 0.26 * bell(band - 3.6, 2.2);
+                        scrollCrest += packet * sw.strength * env;
+                    }
+                }
+                lift += std::clamp(scrollCrest, -0.55, 1.45) * m_pulseGain;
+            }
+
+            // Concentric selection / incoming ticket landing ripples
             if (m_pulseGain > 0.001 && !m_waves.empty()) {
                 double ripple = 0.0;
                 for (const auto &wv : m_waves) {
                     const double age = m_clock - wv.startTime;
-                    if (wv.dir != 0.0) {
-                        // Directional traveling crest wave sweeping along the row axis (unmistakable 1->2 motion!)
-                        const double crest = wv.row + wv.dir * age * 11.5;
-                        const double band = (absRow - crest) * wv.dir;
-                        const double laneFalloff = std::exp(-(laneRel * laneRel) / 2.2);
-                        const double env = std::exp(-age * 1.35) * laneFalloff;
-                        const double packet = 1.25 * bell(band, 2.2) - 0.32 * bell(band - 4.0, 2.4);
-                        ripple += packet * wv.strength * env;
-                    } else {
-                        const double dist = std::hypot(absRow - wv.row, laneRel * 2.2);
-                        ripple += baselineSelectionWave(dist, age) * wv.strength;
-                    }
+                    const double dist = std::hypot(absRow - wv.row, laneRel * 2.2);
+                    ripple += baselineSelectionWave(dist, age) * wv.strength;
                 }
-                lift += std::clamp(ripple, -0.75, 1.55) * m_pulseGain;
+                lift += std::clamp(ripple, -0.65, 1.35) * m_pulseGain;
             }
 
             if (isSel) {
                 lift = std::max(lift, m_lift.value);
-            } else if (hasTicket && m_hoverLifts.contains(absRow)) {
-                lift += m_hoverLifts.value(absRow);
+            } else if (hasTicket && m_hoverLifts.contains(tIdx)) {
+                lift += m_hoverLifts.value(tIdx);
             }
 
             const double depth = (wx - cam.pos.x) * cam.fwd.x + (lift - cam.pos.y) * cam.fwd.y + (wz - cam.pos.z) * cam.fwd.z;
-            slabs.push_back({wx, lift, wz, depth, absRow, laneRel, hasTicket ? absRow : -1, isSel, isHov});
+            slabs.push_back({wx, lift, baseLift, wz, depth, absRow, laneRel, tIdx, isSel, isHov});
         }
     }
 
@@ -1143,11 +1247,13 @@ void RhineArchiveItem::rebuildSceneGeometry() {
     verts.clear();
     if (verts.capacity() < slabs.size() * 144) verts.reserve(slabs.size() * 144);
     m_hitPolys.clear();
-    m_hitPolys.reserve(static_cast<size_t>(std::max(1, m_ticketCount)));
+    m_hitPolys.reserve(slabs.size());
 
     bool foundSelQuad = false;
     QMatrix4x4 selMatrix;
     double selOverlayOp = 0.0;
+    double selTopY = 0.0, selBotY = 0.0;
+    double blockingTopY = 1e9;
 
     for (const auto &sl : slabs) {
         const double x0 = sl.wx - kHalfW, x1 = sl.wx + kHalfW;
@@ -1314,13 +1420,15 @@ void RhineArchiveItem::rebuildSceneGeometry() {
         pushLineQuad(verts, pTopFL.x, pTopFL.y, pTopFR.x, pTopFR.y, rimHalf, rimCol, 0.95);
         pushLineQuad(verts, pTopFL.x, pTopFL.y, pBotFL.x, pBotFL.y, rimHalf * 0.72, rimCol, 0.42);
 
-        // 6. Flush RhineLab Index_Inlay notch (subtle champagne -> bright warm amber on ALL saved tickets & selected!)
+        // 6. Flush RhineLab Index_Inlay notch: ONLY real saved tickets glow warm gold/amber; empty racks stay quiet neutral!
         const ProjPt in0 = cam.project(x1 - 0.22, y1, z0 + 0.05);
         const ProjPt in1 = cam.project(x1 - 0.05, y1, z0 + 0.05);
         const ProjPt in2 = cam.project(x1 - 0.05, y1, z1 - 0.03);
         const ProjPt in3 = cam.project(x1 - 0.22, y1, z1 - 0.03);
-        const Rgb inCol = lerpRgb((sl.isSel || sl.isHov || sl.ticketIdx >= 0) ? lerpRgb(inlaySelL, inlaySelD, dk)
-                                                                               : lerpRgb(inlayL, inlayD, dk),
+        const bool isSavedGold = (sl.ticketIdx >= 0);
+        const Rgb emptyInlayL{226, 220, 211}, emptyInlayD{66, 75, 80};
+        const Rgb inCol = lerpRgb(isSavedGold ? lerpRgb(inlaySelL, inlaySelD, dk)
+                                              : lerpRgb(emptyInlayL, emptyInlayD, dk),
                                   fogRgb, fogAmt * 0.72);
         pushQuad(verts,
                  in0.x, in0.y, inCol, 1.0,
@@ -1338,9 +1446,12 @@ void RhineArchiveItem::rebuildSceneGeometry() {
                  pin.x, pin.y + pr, pinCol, 0.9,
                  pin.x - pr, pin.y, pinCol, 0.9);
 
-        // 8. Compute exact projective homography for the selected slab's GPU-crisp ticket letterpress overlay
+        // 8. Compute exact projective homography & parallel-edge 3D foreground occlusion for the selected slab overlay
         if (sl.isSel) {
             foundSelQuad = true;
+            // Use center-midline Y (parallel to all tilted slabs) so diagonal perspective slope NEVER false-clips!
+            selTopY = (pTopFL.y + pTopFR.y) * 0.5;
+            selBotY = (pBotFL.y + pBotFR.y) * 0.5;
             m_activeSlotCenter = QPointF((pTopFL.x + pTopFR.x + pBotFR.x + pBotFL.x) * 0.25,
                                          (pTopFL.y + pTopFR.y + pBotFR.y + pBotFL.y) * 0.25);
             m_activeSlotW = std::max(120.0, std::hypot(pTopFR.x - pTopFL.x, pTopFR.y - pTopFL.y));
@@ -1352,19 +1463,26 @@ void RhineArchiveItem::rebuildSceneGeometry() {
                                           overlayWidth(), overlayHeight());
             const double emergeFade = smooth3((sl.wy - 0.55) / 0.50);
             selOverlayOp = std::clamp((1.0 - fogAmt * 0.8) * emergeFade, 0.0, 1.0);
+        } else if (foundSelQuad && sl.laneRel == 0) {
+            // Same-lane foreground slab drawn AFTER sl.isSel -> exact parallel-edge vertical occlusion!
+            const double slabMidTopY = (pTopFL.y + pTopFR.y) * 0.5;
+            if (slabMidTopY < selBotY) {
+                blockingTopY = std::min(blockingTopY, slabMidTopY);
+            }
         }
 
-        // 9. Exact screen-space hit picking polygon
-        if (sl.ticketIdx >= 0) {
-            m_hitPolys.push_back({sl.ticketIdx, {
-                QPointF(pTopBL.x, pTopBL.y),
-                QPointF(pTopBR.x, pTopBR.y),
-                QPointF(pTopFR.x, pTopFR.y),
-                QPointF(pBotFR.x, pBotFR.y),
-                QPointF(pBotFL.x, pBotFL.y),
-                QPointF(pBotBL.x, pBotBL.y)
-            }});
-        }
+        // 9. Exact screen-space hit picking polygon for EVERY visible slab (base-to-top to prevent hover flicker!)
+        const ProjPt pBaseFL = cam.project(x0, sl.baseWy, z1);
+        const ProjPt pBaseFR = cam.project(x1, sl.baseWy, z1);
+        const ProjPt pBaseBL = cam.project(x0, sl.baseWy, z0);
+        m_hitPolys.push_back({sl.ticketIdx, sl.laneRel, sl.absRow, {
+            QPointF(pTopBL.x, pTopBL.y),
+            QPointF(pTopBR.x, pTopBR.y),
+            QPointF(pTopFR.x, pTopFR.y),
+            QPointF(pBaseFR.x, std::max(pBotFR.y, pBaseFR.y)),
+            QPointF(pBaseFL.x, std::max(pBotFL.y, pBaseFL.y)),
+            QPointF(pBaseBL.x, std::max(pBotBL.y, pBaseBL.y))
+        }});
     }
 
     // Subtle photographic .archive-atmosphere studio mist veil (smooth radial brand falloff — ZERO box seams!)
@@ -1395,9 +1513,14 @@ void RhineArchiveItem::rebuildSceneGeometry() {
     }
 
     if (foundSelQuad) {
-        emitOverlayIfChanged(selMatrix, selOverlayOp);
+        double clipH = overlayHeight();
+        if (!m_extracting && blockingTopY < selBotY && (selBotY - selTopY) > 8.0) {
+            const double frac = std::clamp((blockingTopY - selTopY) / (selBotY - selTopY), 0.0, 1.0);
+            clipH = frac * overlayHeight();
+        }
+        emitOverlayIfChanged(selMatrix, selOverlayOp, clipH);
     } else {
-        emitOverlayIfChanged(QMatrix4x4(), 0.0);
+        emitOverlayIfChanged(QMatrix4x4(), 0.0, 0.0);
     }
 }
 

@@ -33,6 +33,7 @@ class RhineArchiveItem : public QQuickItem {
     Q_PROPERTY(qreal themeBlend READ themeBlend NOTIFY themeBlendChanged)
     Q_PROPERTY(QMatrix4x4 selectedTransform READ selectedTransform NOTIFY selectedOverlayChanged)
     Q_PROPERTY(qreal selectedOverlayOpacity READ selectedOverlayOpacity NOTIFY selectedOverlayChanged)
+    Q_PROPERTY(qreal selectedOverlayClipHeight READ selectedOverlayClipHeight NOTIFY selectedOverlayChanged)
     Q_PROPERTY(qreal decryptClarity READ decryptClarity NOTIFY decryptStateChanged)
     Q_PROPERTY(qreal decryptMarkers READ decryptMarkers NOTIFY decryptStateChanged)
     Q_PROPERTY(qreal decryptPoint READ decryptPoint NOTIFY decryptStateChanged)
@@ -76,6 +77,7 @@ public:
 
     QMatrix4x4 selectedTransform() const { return m_selectedTransform; }
     qreal selectedOverlayOpacity() const { return m_selectedOverlayOpacity; }
+    qreal selectedOverlayClipHeight() const { return m_selectedClipHeight; }
 
     qreal decryptClarity() const { return m_decClarity; }
     qreal decryptMarkers() const { return m_decMarkers; }
@@ -146,7 +148,16 @@ private:
     };
     struct HitPoly {
         int ticketIdx = -1;
+        int laneRel = 0;
+        int absRow = 0;
         std::array<QPointF, 6> pts;
+    };
+    struct LaneScrollWave {
+        int originLane = 0;
+        double originRow = 0.0;
+        double startTime = 0.0;
+        double dir = 1.0;
+        double strength = 1.0;
     };
     struct Vec3 {
         double x = 0.0, y = 0.0, z = 0.0;
@@ -179,10 +190,14 @@ private:
     void startLoopIfNeeded();
     void stopLoop();
     bool hasPendingMotion() const;
+    static int ticketSlotRow(int ticketIdx);
+    static int rowToTicketIdx(int absRow, int ticketCount);
+    void scheduleStaggeredLaneRails(double targetRow, int originLane);
+    void snapAllLaneRails(double row);
     void syncHoverFromPointer();
     void updateDragSelection(double laneCells, double rowCells);
     void rebuildSceneGeometry();
-    void emitOverlayIfChanged(const QMatrix4x4 &m, double opacity);
+    void emitOverlayIfChanged(const QMatrix4x4 &m, double opacity, double clipH);
 
     // State
     bool m_darkTarget = true;
@@ -214,25 +229,30 @@ private:
     double m_idleGain = 0.0;
     double m_pulseGain = 1.0;
 
-    // Springs matching LBEILC/RhineLabUI src/scene.ts
+    // Springs matching LBEILC/RhineLabUI src/scene.ts + staggered per-lane rail springs (-3..+4)
     Spring m_shoulder{0.0, 0.0};
     Spring m_laneFocus{0.0, 0.0};
     Spring m_rail{0.0, 0.0};
     Spring m_columnTrack{0.0, 0.0};
     Spring m_lift{0.0, 0.0};
+    std::array<Spring, 8> m_laneRails{};
+    std::array<double, 8> m_laneRailTarget{};
+    std::array<double, 8> m_laneRailPendingTarget{};
+    std::array<double, 8> m_laneRailActivateAt{};
     Spring m_pointerX{0.0, 0.0};
     Spring m_pointerY{0.0, 0.0};
-    Spring m_hoverWorldX{0.0, 0.0};
-    Spring m_hoverWorldZ{0.0, 0.0};
     double m_targetPointerX = 0.0;
     double m_targetPointerY = 0.0;
-    double m_targetHoverWorldX = 0.0;
-    double m_targetHoverWorldZ = 0.0;
+    // Exact single-lane polygon-picked hover state (zero seam bleed to adjacent lanes!)
+    bool m_hasHoverSlab = false;
+    int m_hoverLane = 0;
+    int m_hoverAbsRow = 0;
+    Spring m_hoverRowSpring{0.0, 0.0};
     double m_hoverWaveGain = 0.0;
     bool m_pointerInside = false;
     double m_lastPointerScreenX = -1.0;
     double m_lastPointerScreenY = -1.0;
-    double m_scrollWaveRowOffset = 0.0;
+    std::vector<LaneScrollWave> m_laneScrollWaves;
     QPointF m_activeSlotCenter{0.0, 0.0};
     double m_activeSlotW = 240.0;
     double m_activeSlotH = 180.0;
@@ -283,6 +303,7 @@ private:
     // Selected slab projective transform & hit polygons (GUI thread only)
     QMatrix4x4 m_selectedTransform;
     qreal m_selectedOverlayOpacity = 0.0;
+    qreal m_selectedClipHeight = 222.0;
     mutable std::vector<HitPoly> m_hitPolys;
 
     // Thread-safe vertex snapshot handed to updatePaintNode() on the Scene Graph thread
