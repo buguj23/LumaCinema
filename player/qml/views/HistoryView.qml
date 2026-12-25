@@ -82,11 +82,11 @@ Item {
 
         AtelierPageHeader {
             Layout.fillWidth: true
-            eyebrow: "CHRONICLE · SCREENING LOG"
+            eyebrow: ""
             title: "播放记录"
             subtitle: hub.historyItems.length > 0
-                      ? (histView.filteredItems.length + " ENTRIES  ·  AUTO-RESUME TIMECODE ARCHIVE")
-                      : "AUTOMATIC RESUME & WATCHED CHRONICLE"
+                      ? ("共 " + histView.filteredItems.length + " 条记录，自动保存断点时间码")
+                      : "播放本地或远程影片后自动记录断点时间码"
             accentTint: "#3f4c63"
             backdropUrl: histView.latestHistBackdrop
             sidePadding: 28
@@ -100,7 +100,7 @@ Item {
             bottomContent: [
                 SegmentedControl {
                     width: 244
-                    height: 30
+                    height: 32
                     onDarkSurface: true
                     currentValue: histView.statusFilter
                     options: [
@@ -112,18 +112,21 @@ Item {
                 },
                 Rectangle {
                     visible: hub.historyItems.length > 0
-                    width: 200; height: 30; radius: 15
+                    width: 200; height: 32; radius: 16
                     color: "#22ffffff"; border.width: 1
                     border.color: histSearch.activeFocus ? "#90ffffff" : "#26ffffff"
                     Row {
-                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 6
+                        anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
                         VectorIcon { name: "search"; size: 12; color: "#cfd4de"; anchors.verticalCenter: parent.verticalCenter }
                         TextInput {
                             id: histSearch
-                            width: parent.width - 22; anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - 24; anchors.verticalCenter: parent.verticalCenter
                             color: "#f5f4f0"; font.pixelSize: 12; clip: true
+                            activeFocusOnTab: true
+                            Accessible.role: Accessible.EditableText
+                            Accessible.name: "筛选播放记录"
                             onTextChanged: histView.searchFilter = text
-                            Text { visible: histSearch.text.length === 0; text: "筛选记录…"; color: "#9ba3b2"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                            Text { visible: histSearch.text.length === 0; text: "筛选记录"; color: "#9ba3b2"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                         }
                     }
                 }
@@ -136,7 +139,7 @@ Item {
             Layout.leftMargin: 28
             Layout.rightMargin: 28
             Layout.topMargin: 16
-            Layout.bottomMargin: 18
+            Layout.bottomMargin: 20
 
             Rectangle {
                 visible: histView.filteredItems.length === 0
@@ -154,7 +157,7 @@ Item {
                     }
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: "播放任意本地或远程影片后，将自动记录精准断点时间码"
+                        text: "播放任意本地或远程影片后，将自动记录断点时间码。"
                         color: Theme.ink3; font.pixelSize: 12
                     }
                 }
@@ -163,7 +166,7 @@ Item {
             ListView {
                 visible: histView.filteredItems.length > 0
                 anchors.fill: parent
-                spacing: 10
+                spacing: 8
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 model: histView.flatModel
@@ -171,16 +174,16 @@ Item {
                 delegate: Item {
                     required property var modelData
                     width: ListView.view.width
-                    height: modelData.isHeader ? 28 : 88
+                    height: modelData.isHeader ? 28 : 84
 
-                    // Monospace Time Bucket Marker
+                    // Time Bucket Marker
                     Row {
                         visible: !!modelData.isHeader
                         anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.bottomMargin: 4
-                        spacing: 10
+                        spacing: 8
                         Text {
                             text: modelData.headerTitle || ""
-                            color: "#c8a96e"; font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 1.0
+                            color: Theme.ink2; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.DemiBold
                             anchors.verticalCenter: parent.verticalCenter
                         }
                         Rectangle {
@@ -267,7 +270,7 @@ Item {
                         Column {
                             anchors.left: histThumbBox.right; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
                             width: Math.max(140, parent.width - 340)
-                            spacing: 5
+                            spacing: 4
                             Row {
                                 width: parent.width; spacing: 8
                                 Text {
@@ -277,14 +280,14 @@ Item {
                                     anchors.verticalCenter: parent.verticalCenter
                                 }
                                 Rectangle {
-                                    height: 18; width: srcLbl.implicitWidth + 10; radius: 4
+                                    height: 20; width: srcLbl.implicitWidth + 12; radius: 4
                                     color: histCard.isRemote ? "#240ea5e9" : Theme.bgSunken
                                     anchors.verticalCenter: parent.verticalCenter
-                                    Text { id: srcLbl; anchors.centerIn: parent; text: histCard.isRemote ? "REMOTE" : "LOCAL"; color: histCard.isRemote ? "#38bdf8" : Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold }
+                                    Text { id: srcLbl; anchors.centerIn: parent; text: histCard.isRemote ? "远程" : "本地"; color: histCard.isRemote ? "#38bdf8" : Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.Medium }
                                 }
                                 Rectangle {
                                     visible: histCard.finished
-                                    height: 18; width: finLbl.implicitWidth + 10; radius: 4
+                                    height: 20; width: finLbl.implicitWidth + 12; radius: 4
                                     color: "#2216a34a"
                                     anchors.verticalCenter: parent.verticalCenter
                                     Text { id: finLbl; anchors.centerIn: parent; text: "已看完"; color: "#34d399"; font.pixelSize: 10; font.weight: Font.Medium }

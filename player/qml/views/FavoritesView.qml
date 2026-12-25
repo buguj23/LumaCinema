@@ -48,11 +48,11 @@ Item {
 
             AtelierPageHeader {
                 width: parent.width
-                eyebrow: "CURATED · FAVORITE REELS"
+                eyebrow: ""
                 title: "我的收藏"
                 subtitle: hub.favoriteItems.length > 0
-                          ? (hub.favoriteItems.length + " TITLES ARCHIVED  ·  PERSONAL SELECTION")
-                          : "PERSONAL SELECTION  ·  CLICK HEART ON ANY POSTER TO CURATE"
+                          ? ("已收藏 " + hub.favoriteItems.length + " 部影片")
+                          : "在片库点击海报爱心即可加入收藏"
                 accentTint: "#6e2938"
                 backdropUrl: favView.latestFavBackdrop
                 sidePadding: favView.symmetricSidePad
@@ -73,12 +73,12 @@ Item {
                         anchors.centerIn: parent; spacing: 8
                         VectorIcon { anchors.horizontalCenter: parent.horizontalCenter; name: "heart"; size: 28; color: Theme.ink3 }
                         Text { anchors.horizontalCenter: parent.horizontalCenter; text: "尚未收藏任何影片"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
-                        Text { anchors.horizontalCenter: parent.horizontalCenter; text: "在放映厅悬停任意海报并点击爱心，即可收录至私人收藏馆"; color: Theme.ink3; font.pixelSize: 12 }
+                        Text { anchors.horizontalCenter: parent.horizontalCenter; text: "在片库悬停任意海报并点击爱心，即可加入收藏。"; color: Theme.ink3; font.pixelSize: 12 }
                     }
                 }
             }
 
-            Item { visible: hub.favoriteItems.length > 0; width: 1; height: 22 }
+            Item { visible: hub.favoriteItems.length > 0; width: 1; height: 20 }
         }
 
         delegate: Item {

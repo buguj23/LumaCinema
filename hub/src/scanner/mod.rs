@@ -64,6 +64,34 @@ impl Drop for PendingGuard {
     }
 }
 
+const THUMB_CHANNEL_CAPACITY: usize = 64;
+const THUMB_WORKER_CONCURRENCY: usize = 4;
+
+struct BatchPendingGuard {
+    remaining: usize,
+}
+
+impl BatchPendingGuard {
+    fn new(count: usize) -> Self {
+        PENDING_THUMBS.fetch_add(count, Ordering::AcqRel);
+        Self { remaining: count }
+    }
+
+    fn take_one(&mut self) -> PendingGuard {
+        debug_assert!(self.remaining > 0);
+        self.remaining -= 1;
+        PendingGuard
+    }
+}
+
+impl Drop for BatchPendingGuard {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            PENDING_THUMBS.fetch_sub(self.remaining, Ordering::AcqRel);
+        }
+    }
+}
+
 const MEDIA_EXTS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "ts", "m2ts", "webm", "avi", "flv", "wmv", "iso", "strm", "flac",
     "alac", "wav", "ape", "wv", "dsf", "dff", "mp3", "aac", "opus", "ogg",
@@ -338,8 +366,116 @@ pub fn scan_directory(
     (indexed, pruned, pending_jobs)
 }
 
-/// Spawns globally bounded background thumbnail + ffprobe metadata + embedded cover + ambient color enrichment
-/// (max 2 concurrent workers across ALL scans, atomic `.tmp` rename, duration-proportional seek, live pending counter).
+async fn drain_bounded_thumb_jobs_tracked<F, Fut>(
+    jobs: Vec<PendingEnrichJob>,
+    mut batch_guard: BatchPendingGuard,
+    worker_count: usize,
+    channel_capacity: usize,
+    work: F,
+) where
+    F: Fn(PendingEnrichJob) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    if jobs.is_empty() {
+        return;
+    }
+    let worker_total = worker_count.clamp(1, jobs.len());
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<(PendingEnrichJob, PendingGuard)>(channel_capacity.max(1));
+    let shared_rx = Arc::new(tokio::sync::Mutex::new(rx));
+    let work = Arc::new(work);
+
+    let mut workers = Vec::with_capacity(worker_total);
+    for _ in 0..worker_total {
+        let rx_c = shared_rx.clone();
+        let work_c = work.clone();
+        workers.push(tokio::spawn(async move {
+            loop {
+                let next = {
+                    let mut guard = rx_c.lock().await;
+                    guard.recv().await
+                };
+                let Some((job, _pending_guard)) = next else {
+                    break;
+                };
+                work_c(job).await;
+            }
+        }));
+    }
+
+    for job in jobs {
+        let item_guard = batch_guard.take_one();
+        if tx.send((job, item_guard)).await.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+
+    for handle in workers {
+        let _ = handle.await;
+    }
+}
+
+async fn enrich_single_job(
+    db: LibraryDb,
+    job: PendingEnrichJob,
+    thumb_cache_dir: PathBuf,
+    sem: Arc<Semaphore>,
+) {
+    let Ok(_permit) = sem.acquire_owned().await else {
+        return;
+    };
+    let probe = probe_media_info(&job.path).await;
+    let mut thumb = if job.needs_thumb {
+        generate_thumbnail_with_duration_async(
+            &job.path,
+            &thumb_cache_dir,
+            probe.duration_sec,
+            probe.is_hdr,
+        )
+        .await
+    } else {
+        None
+    };
+    // Extract embedded album art (`attached_pic` stream index) for FLAC/MP3/M4A/MKV when no local poster exists!
+    if thumb.is_none()
+        && job.existing_art_path.is_none()
+        && let Some(pic_idx) = probe.attached_pic_stream_index
+    {
+        thumb = extract_embedded_cover_async(&job.path, &thumb_cache_dir, pic_idx).await;
+    }
+    let art_for_accent: Option<PathBuf> = job
+        .existing_art_path
+        .clone()
+        .or_else(|| thumb.as_deref().map(PathBuf::from));
+    let accent = match art_for_accent {
+        Some(ref ap) => extract_image_accent_hex(ap).await,
+        None => None,
+    };
+    let mp = job.path.to_string_lossy().to_string();
+    if thumb.is_some()
+        || probe.duration_sec.is_some()
+        || !probe.badges.is_empty()
+        || accent.is_some()
+    {
+        let _ = tokio::task::spawn_blocking(move || {
+            db.update_probed_metadata(
+                &mp,
+                thumb.as_deref(),
+                probe.duration_sec,
+                &probe.badges,
+                accent.as_deref(),
+            )
+        })
+        .await;
+    } else {
+        let _ = tokio::task::spawn_blocking(move || db.mark_enrichment_done(&mp)).await;
+    }
+}
+
+/// Spawns a bounded background worker pool for thumbnail + ffprobe metadata + embedded cover + ambient color enrichment
+/// (O(1) spawned tasks via bounded `mpsc` backpressure, max 2 concurrent FFmpeg/ffprobe jobs globally via
+/// `thumb_semaphore()`, atomic `.tmp` rename, duration-proportional seek, and leak-free live pending counter).
 pub fn spawn_background_thumbnails(
     db: LibraryDb,
     jobs: Vec<PendingEnrichJob>,
@@ -348,74 +484,19 @@ pub fn spawn_background_thumbnails(
     if jobs.is_empty() {
         return;
     }
-    PENDING_THUMBS.fetch_add(jobs.len(), Ordering::AcqRel);
+    let batch_guard = BatchPendingGuard::new(jobs.len());
     tokio::spawn(async move {
-        let _ = std::fs::create_dir_all(&thumb_cache_dir);
+        let dir_c = thumb_cache_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::create_dir_all(&dir_c)).await;
         let sem = thumb_semaphore();
-        let mut handles = Vec::with_capacity(jobs.len());
-
-        for job in jobs {
-            let db_c = db.clone();
-            let cache_c = thumb_cache_dir.clone();
-            let sem_c = sem.clone();
-            handles.push(tokio::spawn(async move {
-                let _pending_guard = PendingGuard;
-                let Ok(_permit) = sem_c.acquire_owned().await else {
-                    return;
-                };
-                let probe = probe_media_info(&job.path).await;
-                let mut thumb = if job.needs_thumb {
-                    generate_thumbnail_with_duration_async(
-                        &job.path,
-                        &cache_c,
-                        probe.duration_sec,
-                        probe.is_hdr,
-                    )
-                    .await
-                } else {
-                    None
-                };
-                // Extract embedded album art (`attached_pic` stream index) for FLAC/MP3/M4A/MKV when no local poster exists!
-                if thumb.is_none()
-                    && job.existing_art_path.is_none()
-                    && let Some(pic_idx) = probe.attached_pic_stream_index
-                {
-                    thumb = extract_embedded_cover_async(&job.path, &cache_c, pic_idx).await;
-                }
-                let art_for_accent: Option<PathBuf> = job
-                    .existing_art_path
-                    .clone()
-                    .or_else(|| thumb.as_deref().map(PathBuf::from));
-                let accent = match art_for_accent {
-                    Some(ref ap) => extract_image_accent_hex(ap).await,
-                    None => None,
-                };
-                let mp = job.path.to_string_lossy().to_string();
-                if thumb.is_some()
-                    || probe.duration_sec.is_some()
-                    || !probe.badges.is_empty()
-                    || accent.is_some()
-                {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        db_c.update_probed_metadata(
-                            &mp,
-                            thumb.as_deref(),
-                            probe.duration_sec,
-                            &probe.badges,
-                            accent.as_deref(),
-                        )
-                    })
-                    .await;
-                } else {
-                    let _ =
-                        tokio::task::spawn_blocking(move || db_c.mark_enrichment_done(&mp)).await;
-                }
-            }));
-        }
-
-        for h in handles {
-            let _ = h.await;
-        }
+        drain_bounded_thumb_jobs_tracked(
+            jobs,
+            batch_guard,
+            THUMB_WORKER_CONCURRENCY,
+            THUMB_CHANNEL_CAPACITY,
+            move |job| enrich_single_job(db.clone(), job, thumb_cache_dir.clone(), sem.clone()),
+        )
+        .await;
     });
 }
 
@@ -2603,6 +2684,108 @@ mod tests {
         assert!(Path::new(&rand_clip.audio_path).is_file());
         assert_eq!(rand_clip.waveform.len(), 120);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn bounded_thumbnail_worker_pool_caps_concurrency_and_drains_pending_to_zero() {
+        // 1. Verify bounded worker pool concurrency + backpressure across 256 jobs
+        let job_count = 256usize;
+        let max_workers = 4usize;
+        let synth_jobs: Vec<PendingEnrichJob> = (0..job_count)
+            .map(|i| PendingEnrichJob {
+                path: PathBuf::from(format!("/virtual/movie_{i:04}.mkv")),
+                needs_thumb: false,
+                existing_art_path: None,
+            })
+            .collect();
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let a_c = active.clone();
+        let p_c = peak_active.clone();
+        let c_c = completed.clone();
+
+        let batch_guard = BatchPendingGuard::new(synth_jobs.len());
+        assert_eq!(pending_thumb_count(), job_count);
+
+        drain_bounded_thumb_jobs_tracked(synth_jobs, batch_guard, max_workers, 16, move |_job| {
+            let active = a_c.clone();
+            let peak = p_c.clone();
+            let done = c_c.clone();
+            async move {
+                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(cur, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                active.fetch_sub(1, Ordering::AcqRel);
+                done.fetch_add(1, Ordering::AcqRel);
+            }
+        })
+        .await;
+
+        assert_eq!(completed.load(Ordering::Acquire), job_count);
+        assert!(
+            peak_active.load(Ordering::Acquire) <= max_workers,
+            "Active workers exceeded bounded pool cap: {}",
+            peak_active.load(Ordering::Acquire)
+        );
+        assert_eq!(
+            pending_thumb_count(),
+            0,
+            "PENDING_THUMBS must return to 0 after pool drains"
+        );
+
+        // 2. End-to-end spawn_background_thumbnails drains real DB jobs and resets PENDING_THUMBS == 0
+        let base = std::env::temp_dir().join(format!("luma_bounded_thumbs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("test.db");
+        let thumb_dir = base.join("thumbs");
+        let db = LibraryDb::open(&db_path).unwrap();
+
+        let mut items = Vec::new();
+        let mut real_jobs = Vec::new();
+        for i in 0..12 {
+            let p = base.join(format!("missing_{i:02}.mkv"));
+            let p_str = p.to_string_lossy().to_string();
+            items.push(MediaItem {
+                path: p_str,
+                title: format!("Missing {i}"),
+                container: "mkv".into(),
+                folder_root: base.to_string_lossy().to_string(),
+                ..Default::default()
+            });
+            real_jobs.push(PendingEnrichJob {
+                path: p,
+                needs_thumb: false,
+                existing_art_path: None,
+            });
+        }
+        db.batch_sync_folder(&base.to_string_lossy(), &items)
+            .unwrap();
+
+        spawn_background_thumbnails(db.clone(), real_jobs, thumb_dir);
+        assert!(pending_thumb_count() <= 12);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while pending_thumb_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            pending_thumb_count(),
+            0,
+            "spawn_background_thumbnails must drain PENDING_THUMBS to 0"
+        );
+        for item in &items {
+            assert!(
+                !db.needs_media_enrichment(&item.path),
+                "Drained job should mark enrichment_done for {}",
+                item.path
+            );
+        }
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

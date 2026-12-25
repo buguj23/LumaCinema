@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Dialogs
 import "../components"
 
-// LumaCinema v0.6 Settings View — Responsive Layout + Live Search + Display Color Management + On-Demand Hardware Telemetry
+// LumaCinema v0.7 Settings View — Responsive Layout + Live Search + Display Color Management + On-Demand Hardware Telemetry
 Item {
     id: settingsView
     property string activeSection: "appearance"
@@ -61,10 +61,10 @@ Item {
         AtelierPageHeader {
             id: settingsHeader
             width: parent.width
-            eyebrow: "CALIBRATION · STUDIO PREFERENCES"
+            eyebrow: ""
             title: "影院设置"
-            subtitle: (displayColor ? (displayColor.summaryTag + "  ·  ") : "")
-                      + "COLOR PIPELINE  ·  LIBPLACEBO  ·  PIPEWIRE  ·  MCP 2025-06-18"
+            subtitle: (displayColor ? ("当前显示：" + displayColor.summaryTag + " · ") : "")
+                      + "外观、色彩管理、PipeWire 音频与本机 MCP 接口"
             accentTint: "#3a4152"
             sidePadding: 28
 
@@ -73,14 +73,17 @@ Item {
                 color: "#22ffffff"; border.width: 1
                 border.color: setSearch.activeFocus ? "#90ffffff" : "#26ffffff"
                 Row {
-                    anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 10; spacing: 6
+                    anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
                     VectorIcon { name: "search"; size: 13; color: "#cfd4de"; anchors.verticalCenter: parent.verticalCenter }
                     TextInput {
                         id: setSearch
                         width: parent.width - 24; anchors.verticalCenter: parent.verticalCenter
                         color: "#f5f4f0"; font.pixelSize: 12; clip: true
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.EditableText
+                        Accessible.name: "搜索设置项"
                         onTextChanged: settingsView.filterText = text
-                        Text { visible: setSearch.text.length === 0; text: "搜索设置项…"; color: "#9ba3b2"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                        Text { visible: setSearch.text.length === 0; text: "搜索设置"; color: "#9ba3b2"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                     }
                 }
             }
@@ -141,29 +144,38 @@ Item {
                             required property var modelData
                             readonly property bool sel: !settingsView.searching && settingsView.activeSection === modelData.id
                             width: parent.width; height: 36
+                            activeFocusOnTab: true
+                            Accessible.role: Accessible.PageTab
+                            Accessible.name: modelData.label
+                            function activateSection() {
+                                setSearch.text = ""
+                                settingsView.activeSection = modelData.id
+                                settingsView.sectionSelected(modelData.id)
+                                if (!Theme.reducedMotion) settingsSwapAnim.restart()
+                            }
+                            Keys.onReturnPressed: activateSection()
+                            Keys.onEnterPressed: activateSection()
+                            Keys.onSpacePressed: activateSection()
 
                             Rectangle {
                                 anchors.fill: parent; radius: 10
                                 color: (!catBtn.sel && sMa.containsMouse) ? Theme.bgControl : "transparent"
+                                border.width: catBtn.activeFocus ? 1.5 : 0
+                                border.color: Theme.accent
                                 scale: (sMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
                                 Behavior on color { ColorAnimation { duration: Theme.durFast } }
                                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                             }
 
                             Row {
-                                anchors.left: parent.left; anchors.leftMargin: 14; anchors.verticalCenter: parent.verticalCenter; spacing: 10
+                                anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 10
                                 VectorIcon { name: modelData.icon; size: 15; color: catBtn.sel ? Theme.ink1 : Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
                                 Text { text: modelData.label; color: catBtn.sel ? Theme.ink1 : Theme.ink2; font.pixelSize: 13; font.weight: catBtn.sel ? Font.DemiBold : Font.Normal; anchors.verticalCenter: parent.verticalCenter }
                             }
                             MouseArea {
                                 id: sMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    setSearch.text = ""
-                                    settingsView.activeSection = modelData.id
-                                    settingsView.sectionSelected(modelData.id)
-                                    if (!Theme.reducedMotion) settingsSwapAnim.restart()
-                                }
+                                onClicked: catBtn.activateSection()
                             }
                         }
                     }
@@ -273,8 +285,8 @@ Item {
                         width: parent.width; height: swatchCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
                         Column {
                             id: swatchCol
-                            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 14
-                            Text { text: "用于按钮、选中状态与高亮元素；浅色自定义值自动切换深色前景色防隐身。"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
+                            Text { text: "用于按钮、选中状态与高亮元素；浅色自定义值自动切换深色前景色以保证对比度。"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             Flow {
                                 width: parent.width; spacing: 10
                                 Repeater {
@@ -315,6 +327,9 @@ Item {
                                             id: hexIn
                                             width: 86; anchors.verticalCenter: parent.verticalCenter
                                             color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 12
+                                            activeFocusOnTab: true
+                                            Accessible.role: Accessible.EditableText
+                                            Accessible.name: "自定义强调色 HEX 值"
                                             text: Theme.activeAccentHex
                                             function commitHex() {
                                                 if (/^#[0-9a-fA-F]{6}$/.test(text.trim())) {
@@ -409,7 +424,7 @@ Item {
                         Column {
                             id: cmCol
                             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                            anchors.margins: 16; spacing: 14
+                            anchors.margins: 16; spacing: 12
 
                             // Live Detected Display Gamut Banner
                             Rectangle {
@@ -553,7 +568,7 @@ Item {
                                     id: cmFilmCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                                     width: Math.max(120, parent.width - 266)
                                     Text { text: "默认影片显示色域"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
-                                    Text { text: "标准参考精准还原 Rec.709/P3/BT.2020；影院 DP3 优先以广色域呈现"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                    Text { text: "标准参考按片源标记映射至 Rec.709 / P3 / BT.2020；影院 DP3 优先使用广色域呈现"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                                 }
                                 SegmentedControl {
                                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
@@ -577,7 +592,7 @@ Item {
                     width: parent.width; height: pbCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
                     Column {
                         id: pbCol
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 14
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
 
                         Item {
                             width: parent.width; height: Math.max(44, pb1Col.implicitHeight + 4)
@@ -705,7 +720,7 @@ Item {
                                 id: pb9Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                                 width: Math.max(120, parent.width - 236)
                                 Text { text: "截图方式 (S)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
-                                Text { text: "异步无阻塞截帧（绝不卡顿 4K 画面）"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                Text { text: "异步写入截图文件，避免阻塞播放线程"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             }
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
@@ -738,7 +753,7 @@ Item {
                                 { key: ", / .",           desc: "逐帧后退 / 逐帧前进" },
                                 { key: "F / 双击画面",    desc: "进入 / 退出全屏播放" },
                                 { key: "H / B / G",       desc: "HDR 画质面板 / A/B 分屏对比 / 切换示波器与斑马纹" },
-                                { key: "I / Shift + I",   desc: "MediaInfo 规格 / 实时统计与 ARRI 摄影机取景器 HUD" },
+                                { key: "I / Shift + I",   desc: "媒体规格信息 / 实时统计与摄影机取景器参考层" },
                                 { key: "Shift + G",       desc: "定格名场面静帧 + 5 色 Oklab 色卡 + 当前字幕收入分镜本" },
                                 { key: "Shift + N",       desc: "切换深夜独映模式（对白增强压缩 + 暗房微光）" },
                                 { key: "P",               desc: "打开 / 关闭当前播放队列与剧集切换抽屉" },
@@ -769,7 +784,7 @@ Item {
                     width: parent.width; height: auCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
                     Column {
                         id: auCol
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 14
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
 
                         Item {
                             width: parent.width; height: 32
@@ -951,9 +966,9 @@ Item {
                     width: parent.width; height: abCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
                     Column {
                         id: abCol
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
-                        Text { text: "LumaCinema v" + (Qt.application.version || "0.6.0"); color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
-                        Text { text: "Linux-First 暗房影院播放器与个人电影档案室 · C++23 / Qt 6.12 Quick (固定分桶零重解码 RoundedImage + 零多 Pass 暗房悬浮岛 + BT.1886/Oklab 感知 RHI 后处理) / libmpv 0.42 (gpu-next + libplacebo spline + 16-bit MVTools / RIFE 4.26) / PipeWire 1.6 热插拔 / Rust Tokio (多路复用 IPC + FTS5 Trigram + Oklch 主色 + MCP 2025-06-18)"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width }
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
+                        Text { text: "LumaCinema v" + (Qt.application.version || "0.7.0"); color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
+                        Text { text: "面向 Linux 的 HDR 影院播放器与本地媒体库。基于 C++23 / Qt 6 Quick、libmpv (gpu-next / libplacebo)、PipeWire 与 Rust Tokio (SQLite WAL / FTS5 / MCP 2025-06-18) 构建。"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width; lineHeight: 1.5 }
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
                         Row {
                             spacing: 10

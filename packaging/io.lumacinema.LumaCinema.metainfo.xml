@@ -59,16 +59,28 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.7.0" date="2026-12-25">
+      <description>
+        <p>
+          Aligns Practical-RIFE 4.26/4.25 ONNX and NCNN runtime probing with VapourSynth script
+          execution and adds transparent stderr selection/bypass diagnostics, completes keyboard
+          navigation and Qt Accessible metadata across ticket modals, player drawers, and
+          secondary views, compacts secondary page headers for 960x600 layouts while removing
+          decorative orbs and uppercase labels, and synchronizes version metadata and technical
+          documentation across the project.
+        </p>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-12-25">
       <description>
         <p>
-          Display Color Management (KWin ICC / DRM EDID auto-detection and exact 4-gamut
-          Rec.709 / Display P3 / BT.2020 / Adobe RGB Oklab pipeline), Cinema Atelier optical
-          materiality shaders, 4-material Ticket stubs with drag-to-tear ritual, 96-slice HD
+          Display Color Management (KWin ICC / DRM EDID auto-detection and formula-verified
+          4-gamut Rec.709 / Display P3 / BT.2020 / Adobe RGB Oklab pipeline), Cinema Atelier
+          optical materiality shaders, 4-material Ticket stubs with drag-to-tear ritual, 96-slice
           Movie Barcode, 3D Fanned Ticket Deck, Dialogue Jump subtitle search, Frame Scrapbook
-          with multi-panel subtitle stitcher, ARRI/Sony Venice Cinema Viewfinder HUD with
-          PipeWire 6-channel PPM/LUFS &amp; safe-frame guides, Midnight Screening mode, and
-          Oklab perceptual color curation across UI &amp; MCP 2025-06-18.
+          with multi-panel subtitle stitcher, Cinema Viewfinder HUD with PipeWire 6-channel
+          PPM/LUFS &amp; safe-frame guides, Midnight Screening mode, and Oklab perceptual color
+          curation across UI &amp; MCP 2025-06-18.
         </p>
       </description>
     </release>
@@ -76,11 +88,22 @@
       <description>
         <p>
           Full 19-dimension security, color science, reliability, and UI hardening release:
-          exact BT.2020 Oklab gamut clipping and BT.1886 EOTF, TPDF dithering, HLG/PQ-aware
-          Direct HDR post-processing, hardened MCP 2025-06-18 HTTP/stdio security, SSRF-safe
-          VFS redirects, unmounted-drive anti-wipe protection, persistent ordered Direct HDR
-          IPC with full feature parity, hoisted library popovers, undoable history removal,
+          formula-verified BT.2020 Oklab gamut clipping and BT.1886 EOTF, TPDF dithering,
+          HLG/PQ-aware Direct HDR post-processing, hardened MCP 2025-06-18 HTTP/stdio security,
+          SSRF-safe VFS redirects, unmounted-drive anti-wipe protection, persistent ordered Direct
+          HDR IPC with full feature parity, hoisted library popovers, undoable history removal,
           and complete MIT/LGPLv3 license packaging.
+        </p>
+      </description>
+    </release>
+    <release version="0.4.0" date="2026-12-23">
+      <description>
+        <p>
+          Introduces the Cinema Atelier full-bleed darkroom and ivory interface, discrete-bucket
+          RoundedImage caching, single-pass GlassIsland and floating control bar, persistent
+          multiplexed Unix IPC, PipeWire hot-plug registry listener with Night Mode and bs2b
+          headphone crossfeed, FTS5 trigram CJK search, bundled neural GLSL presets, 16-bit
+          MVTools and RIFE interpolation, and MCP 2025-06-18 Streamable HTTP support.
         </p>
       </description>
     </release>

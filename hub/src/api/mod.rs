@@ -227,11 +227,11 @@ pub async fn dispatch_rpc(
                 .unwrap_or("")
                 .to_string();
             let db_c = db.clone();
-            let watched =
-                tokio::task::spawn_blocking(move || db_c.toggle_watched(&path).unwrap_or(false))
-                    .await
-                    .unwrap_or(false);
-            json!({ "ok": true, "isWatched": watched })
+            match tokio::task::spawn_blocking(move || db_c.toggle_watched(&path)).await {
+                Ok(Ok(watched)) => json!({ "ok": true, "isWatched": watched }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
         }
         "library.set_watched_batch" => {
             let paths: Vec<String> = params
@@ -249,12 +249,14 @@ pub async fn dispatch_rpc(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let db_c = db.clone();
-            let updated = tokio::task::spawn_blocking(move || {
-                db_c.set_watched_batch(&paths, watched).unwrap_or(0)
-            })
-            .await
-            .unwrap_or(0);
-            json!({ "ok": true, "isWatched": watched, "updated": updated })
+            match tokio::task::spawn_blocking(move || db_c.set_watched_batch(&paths, watched)).await
+            {
+                Ok(Ok(updated)) => {
+                    json!({ "ok": true, "isWatched": watched, "updated": updated })
+                }
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
         }
         "player.frame_preview" => {
             let path = params
@@ -293,11 +295,17 @@ pub async fn dispatch_rpc(
                 let p_c = path.clone();
                 let s_c = still.clone();
                 let a_c = accent.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                match tokio::task::spawn_blocking(move || {
                     db_c.set_custom_still(&p_c, &s_c, a_c.as_deref())
                 })
-                .await;
-                json!({ "ok": true, "stillPath": still, "accentColor": accent.unwrap_or_default() })
+                .await
+                {
+                    Ok(Ok(())) => {
+                        json!({ "ok": true, "stillPath": still, "accentColor": accent.unwrap_or_default() })
+                    }
+                    Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                }
             }
         }
         "library.list" => {
@@ -316,13 +324,15 @@ pub async fn dispatch_rpc(
                 .map(str::to_string);
             let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let items = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 db_c.list_media(q.as_deref(), f.as_deref(), folder.as_deref(), limit, offset)
-                    .unwrap_or_default()
             })
             .await
-            .unwrap_or_default();
-            json!({ "items": items })
+            {
+                Ok(Ok(items)) => json!({ "ok": true, "items": items }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+            }
         }
         "library.scan" => {
             let folder = params
@@ -332,17 +342,27 @@ pub async fn dispatch_rpc(
                 .to_string();
             let db_c = db.clone();
             let td = thumb_dir.to_path_buf();
-            let (indexed, pruned, pending, total) = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 let (idx, pr, pend) = scanner::scan_directory(&db_c, &PathBuf::from(&folder), &td);
                 (idx, pr, pend, db_c.item_count())
             })
             .await
-            .unwrap_or((0, 0, Vec::new(), 0));
-            let pending_count = pending.len();
-            if pending_count > 0 {
-                scanner::spawn_background_thumbnails(db.clone(), pending, thumb_dir.to_path_buf());
+            {
+                Ok((indexed, pruned, pending, total)) => {
+                    let pending_count = pending.len();
+                    if pending_count > 0 {
+                        scanner::spawn_background_thumbnails(
+                            db.clone(),
+                            pending,
+                            thumb_dir.to_path_buf(),
+                        );
+                    }
+                    json!({ "ok": true, "indexed": indexed, "pruned": pruned, "pendingThumbs": pending_count, "total": total })
+                }
+                Err(e) => {
+                    json!({ "ok": false, "error": e.to_string(), "indexed": 0, "pruned": 0, "pendingThumbs": 0, "total": 0 })
+                }
             }
-            json!({ "indexed": indexed, "pruned": pruned, "pendingThumbs": pending_count, "total": total })
         }
         "library.delete" => {
             let path = params
@@ -375,11 +395,11 @@ pub async fn dispatch_rpc(
         }
         "history.list" => {
             let db_c = db.clone();
-            let items =
-                tokio::task::spawn_blocking(move || db_c.list_history().unwrap_or_default())
-                    .await
-                    .unwrap_or_default();
-            json!({ "items": items })
+            match tokio::task::spawn_blocking(move || db_c.list_history()).await {
+                Ok(Ok(items)) => json!({ "ok": true, "items": items }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+            }
         }
         "history.save" => {
             let path = params
@@ -407,26 +427,31 @@ pub async fn dispatch_rpc(
                 .unwrap_or(false);
             let db_c = db.clone();
             let path_c = path.clone();
-            let needs_enrich = tokio::task::spawn_blocking(move || {
-                let _ = db_c.save_progress(&path_c, &title, pos, dur, source_id, completed);
-                source_id == 0
+            match tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
+                db_c.save_progress(&path_c, &title, pos, dur, source_id, completed)?;
+                Ok(source_id == 0
                     && !path_c.starts_with("http://")
                     && !path_c.starts_with("https://")
                     && Path::new(&path_c).is_file()
-                    && db_c.needs_media_enrichment(&path_c)
+                    && db_c.needs_media_enrichment(&path_c))
             })
             .await
-            .unwrap_or(false);
-            let enrichment_started = if needs_enrich {
-                scanner::spawn_single_media_enrichment(
-                    db.clone(),
-                    PathBuf::from(&path),
-                    thumb_dir.to_path_buf(),
-                )
-            } else {
-                false
-            };
-            json!({ "ok": true, "enrichmentStarted": enrichment_started })
+            {
+                Ok(Ok(needs_enrich)) => {
+                    let enrichment_started = if needs_enrich {
+                        scanner::spawn_single_media_enrichment(
+                            db.clone(),
+                            PathBuf::from(&path),
+                            thumb_dir.to_path_buf(),
+                        )
+                    } else {
+                        false
+                    };
+                    json!({ "ok": true, "enrichmentStarted": enrichment_started })
+                }
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
         }
         "history.remove" => {
             let path = params
@@ -451,11 +476,11 @@ pub async fn dispatch_rpc(
         }
         "favorites.list" => {
             let db_c = db.clone();
-            let items =
-                tokio::task::spawn_blocking(move || db_c.list_favorites().unwrap_or_default())
-                    .await
-                    .unwrap_or_default();
-            json!({ "items": items })
+            match tokio::task::spawn_blocking(move || db_c.list_favorites()).await {
+                Ok(Ok(items)) => json!({ "ok": true, "items": items }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+            }
         }
         "favorites.toggle" => {
             let path = params
@@ -465,12 +490,12 @@ pub async fn dispatch_rpc(
                 .to_string();
             let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
             let db_c = db.clone();
-            let fav = tokio::task::spawn_blocking(move || {
-                db_c.toggle_favorite(&path, source_id).unwrap_or(false)
-            })
-            .await
-            .unwrap_or(false);
-            json!({ "ok": true, "isFavorite": fav })
+            match tokio::task::spawn_blocking(move || db_c.toggle_favorite(&path, source_id)).await
+            {
+                Ok(Ok(fav)) => json!({ "ok": true, "isFavorite": fav }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
         }
         "favorites.set_batch" => {
             let paths: Vec<String> = params
@@ -489,22 +514,25 @@ pub async fn dispatch_rpc(
                 .unwrap_or(true);
             let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
             let db_c = db.clone();
-            let updated = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 db_c.set_favorite_batch(&paths, favorite, source_id)
-                    .unwrap_or(0)
             })
             .await
-            .unwrap_or(0);
-            json!({ "ok": true, "isFavorite": favorite, "updated": updated })
+            {
+                Ok(Ok(updated)) => {
+                    json!({ "ok": true, "isFavorite": favorite, "updated": updated })
+                }
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
         }
         "folders.list" => {
             let db_c = db.clone();
-            let folders = tokio::task::spawn_blocking(move || {
-                db_c.list_folder_bookmarks().unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-            json!({ "folders": folders })
+            match tokio::task::spawn_blocking(move || db_c.list_folder_bookmarks()).await {
+                Ok(Ok(folders)) => json!({ "ok": true, "folders": folders }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "folders": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "folders": [] }),
+            }
         }
         "folders.add" => {
             let name = params
@@ -854,13 +882,13 @@ pub async fn dispatch_rpc(
                 .unwrap_or(600)
                 .clamp(1, 2000) as usize;
             let db_c = db.clone();
-            let cues = tokio::task::spawn_blocking(move || {
-                db_c.list_subtitle_cues(&media_path, limit)
-                    .unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-            json!({ "ok": true, "cues": cues })
+            match tokio::task::spawn_blocking(move || db_c.list_subtitle_cues(&media_path, limit))
+                .await
+            {
+                Ok(Ok(cues)) => json!({ "ok": true, "cues": cues }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "cues": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "cues": [] }),
+            }
         }
         "tickets.delete" => {
             let tid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
@@ -873,11 +901,11 @@ pub async fn dispatch_rpc(
         }
         "tickets.list" => {
             let db_c = db.clone();
-            let tickets =
-                tokio::task::spawn_blocking(move || db_c.list_tickets().unwrap_or_default())
-                    .await
-                    .unwrap_or_default();
-            json!({ "tickets": tickets })
+            match tokio::task::spawn_blocking(move || db_c.list_tickets()).await {
+                Ok(Ok(tickets)) => json!({ "ok": true, "tickets": tickets }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "tickets": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "tickets": [] }),
+            }
         }
         "dialogue.search" => {
             let q = params
@@ -892,12 +920,11 @@ pub async fn dispatch_rpc(
                 .unwrap_or(24)
                 .clamp(1, 100) as usize;
             let db_c = db.clone();
-            let hits = tokio::task::spawn_blocking(move || {
-                db_c.search_dialogue(&q, limit).unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-            json!({ "ok": true, "hits": hits })
+            match tokio::task::spawn_blocking(move || db_c.search_dialogue(&q, limit)).await {
+                Ok(Ok(hits)) => json!({ "ok": true, "hits": hits }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "hits": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "hits": [] }),
+            }
         }
         "dialogue.index" => {
             let media_path = params
@@ -911,36 +938,110 @@ pub async fn dispatch_rpc(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             if !media_path.is_empty() {
-                let cues = scanner::subtitles::index_media_subtitles_async(
-                    db,
-                    Path::new(&media_path),
-                    allow_embedded,
-                )
-                .await;
-                json!({ "ok": true, "indexedFiles": if cues > 0 { 1 } else { 0 }, "indexedCues": cues })
-            } else {
-                let db_c = db.clone();
-                let items = tokio::task::spawn_blocking(move || {
-                    db_c.list_media(None, None, None, 2000, 0)
-                        .unwrap_or_default()
+                let p = Path::new(&media_path);
+                let (cues, failed) = if !p.is_file() {
+                    (0, 1usize)
+                } else {
+                    (
+                        scanner::subtitles::index_media_subtitles_async(db, p, allow_embedded)
+                            .await,
+                        0usize,
+                    )
+                };
+                let indexed = usize::from(cues > 0);
+                json!({
+                    "ok": true,
+                    "totalScanned": 1,
+                    "indexed": indexed,
+                    "indexedFiles": indexed,
+                    "indexedCues": cues,
+                    "failed": failed,
+                    "truncated": false
                 })
-                .await
-                .unwrap_or_default();
+            } else {
+                const PAGE_SIZE: usize = 500;
+                const MAX_SCAN_ITEMS: usize = 500_000;
+
+                let mut offset = 0usize;
+                let mut total_scanned = 0usize;
                 let mut total_files = 0usize;
                 let mut total_cues = 0usize;
-                for it in items {
-                    let p = PathBuf::from(&it.path);
-                    if !p.is_file() {
-                        continue;
+                let mut failed_count = 0usize;
+                let mut truncated = false;
+                let mut page_error: Option<String> = None;
+
+                loop {
+                    if total_scanned >= MAX_SCAN_ITEMS {
+                        truncated = true;
+                        break;
                     }
-                    let n = scanner::subtitles::index_media_subtitles_async(db, &p, allow_embedded)
-                        .await;
-                    if n > 0 {
-                        total_files += 1;
-                        total_cues += n;
+                    let db_c = db.clone();
+                    let page = match tokio::task::spawn_blocking(move || {
+                        db_c.list_media(None, None, None, PAGE_SIZE, offset)
+                    })
+                    .await
+                    {
+                        Ok(Ok(items)) => items,
+                        Ok(Err(e)) => {
+                            page_error = Some(e.to_string());
+                            break;
+                        }
+                        Err(e) => {
+                            page_error = Some(e.to_string());
+                            break;
+                        }
+                    };
+                    let page_len = page.len();
+                    if page_len == 0 {
+                        break;
                     }
+                    for it in page {
+                        if total_scanned >= MAX_SCAN_ITEMS {
+                            truncated = true;
+                            break;
+                        }
+                        total_scanned += 1;
+                        let p = PathBuf::from(&it.path);
+                        if !p.is_file() {
+                            failed_count += 1;
+                            continue;
+                        }
+                        let n =
+                            scanner::subtitles::index_media_subtitles_async(db, &p, allow_embedded)
+                                .await;
+                        if n > 0 {
+                            total_files += 1;
+                            total_cues += n;
+                        }
+                    }
+                    if truncated || page_len < PAGE_SIZE {
+                        break;
+                    }
+                    offset += page_len;
                 }
-                json!({ "ok": true, "indexedFiles": total_files, "indexedCues": total_cues })
+
+                if let Some(err) = page_error {
+                    json!({
+                        "ok": false,
+                        "error": err,
+                        "totalScanned": total_scanned,
+                        "indexed": total_files,
+                        "indexedFiles": total_files,
+                        "indexedCues": total_cues,
+                        "failed": failed_count,
+                        "truncated": truncated
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "totalScanned": total_scanned,
+                        "indexed": total_files,
+                        "indexedFiles": total_files,
+                        "indexedCues": total_cues,
+                        "failed": failed_count,
+                        "truncated": truncated
+                    })
+                }
             }
         }
         "scrapbook.capture" => {
@@ -1011,13 +1112,15 @@ pub async fn dispatch_rpc(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let db_c = db.clone();
-            let frames = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 db_c.list_scrapbook_frames(media_path.as_deref())
-                    .unwrap_or_default()
             })
             .await
-            .unwrap_or_default();
-            json!({ "frames": frames })
+            {
+                Ok(Ok(frames)) => json!({ "ok": true, "frames": frames }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "frames": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "frames": [] }),
+            }
         }
         "scrapbook.get_by_ids" => {
             let ids: Vec<i64> = params
@@ -1026,12 +1129,12 @@ pub async fn dispatch_rpc(
                 .map(|arr| arr.iter().filter_map(Value::as_i64).take(8).collect())
                 .unwrap_or_default();
             let db_c = db.clone();
-            let frames = tokio::task::spawn_blocking(move || {
-                db_c.get_scrapbook_frames_by_ids(&ids).unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-            json!({ "ok": true, "frames": frames })
+            match tokio::task::spawn_blocking(move || db_c.get_scrapbook_frames_by_ids(&ids)).await
+            {
+                Ok(Ok(frames)) => json!({ "ok": true, "frames": frames }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "frames": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "frames": [] }),
+            }
         }
         "scrapbook.delete" => {
             let fid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
@@ -1074,39 +1177,44 @@ pub async fn dispatch_rpc(
                 .unwrap_or(6)
                 .clamp(1, 24) as usize;
             let db_c = db.clone();
-            let items = tokio::task::spawn_blocking(move || {
-                let all = db_c
-                    .list_media(None, None, None, 1000, 0)
-                    .unwrap_or_default();
-                let seed_hex = if target_hex.starts_with('#') && target_hex.len() >= 7 {
-                    target_hex
-                } else {
-                    all.iter()
-                        .find(|m| m.path == target_path && m.accent_color.starts_with('#'))
-                        .map(|m| m.accent_color.clone())
-                        .unwrap_or_default()
-                };
-                if !seed_hex.starts_with('#') || seed_hex.len() < 7 {
-                    return Vec::new();
-                }
-                let mut scored: Vec<(f64, crate::db::MediaItem)> = all
-                    .into_iter()
-                    .filter(|m| {
-                        m.path != target_path
-                            && m.accent_color.starts_with('#')
-                            && m.accent_color.len() >= 7
-                    })
-                    .map(|m| {
-                        let d = scanner::subtitles::oklab_distance_hex(&seed_hex, &m.accent_color);
-                        (d, m)
-                    })
-                    .collect();
-                scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                scored.into_iter().take(limit).map(|(_, m)| m).collect()
-            })
-            .await
-            .unwrap_or_default();
-            json!({ "ok": true, "items": items })
+            let res = tokio::task::spawn_blocking(
+                move || -> rusqlite::Result<Vec<crate::db::MediaItem>> {
+                    let all = db_c.list_media(None, None, None, 1000, 0)?;
+                    let seed_hex = if target_hex.starts_with('#') && target_hex.len() >= 7 {
+                        target_hex
+                    } else {
+                        all.iter()
+                            .find(|m| m.path == target_path && m.accent_color.starts_with('#'))
+                            .map(|m| m.accent_color.clone())
+                            .unwrap_or_default()
+                    };
+                    if !seed_hex.starts_with('#') || seed_hex.len() < 7 {
+                        return Ok(Vec::new());
+                    }
+                    let mut scored: Vec<(f64, crate::db::MediaItem)> = all
+                        .into_iter()
+                        .filter(|m| {
+                            m.path != target_path
+                                && m.accent_color.starts_with('#')
+                                && m.accent_color.len() >= 7
+                        })
+                        .map(|m| {
+                            let d =
+                                scanner::subtitles::oklab_distance_hex(&seed_hex, &m.accent_color);
+                            (d, m)
+                        })
+                        .collect();
+                    scored
+                        .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
+                },
+            )
+            .await;
+            match res {
+                Ok(Ok(items)) => json!({ "ok": true, "items": items }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+            }
         }
         "sources.add" => {
             let name = params
@@ -1139,35 +1247,37 @@ pub async fn dispatch_rpc(
                 db_c.add_source(&name, &protocol, &url, &username, &secret)
             })
             .await;
-            if let Ok(Ok(sid)) = add_res {
-                let db_c2 = db.clone();
-                if let Ok(Ok(src)) =
-                    tokio::task::spawn_blocking(move || db_c2.get_source(sid)).await
-                {
-                    let test = vfs::test_source(&src).await;
-                    let (online, msg) = match test {
-                        Ok(m) => (true, m),
-                        Err(e) => (false, e),
-                    };
-                    let db_c3 = db.clone();
-                    let msg_c = msg.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        db_c3.set_source_status(sid, online, if online { "" } else { &msg_c })
-                    })
-                    .await;
-                    json!({ "ok": true, "id": sid, "online": online, "message": msg })
-                } else {
-                    json!({ "ok": true, "id": sid })
+            match add_res {
+                Ok(Ok(sid)) => {
+                    let db_c2 = db.clone();
+                    if let Ok(Ok(src)) =
+                        tokio::task::spawn_blocking(move || db_c2.get_source(sid)).await
+                    {
+                        let test = vfs::test_source(&src).await;
+                        let (online, msg) = match test {
+                            Ok(m) => (true, m),
+                            Err(e) => (false, e),
+                        };
+                        let db_c3 = db.clone();
+                        let msg_c = msg.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            db_c3.set_source_status(sid, online, if online { "" } else { &msg_c })
+                        })
+                        .await;
+                        json!({ "ok": true, "id": sid, "online": online, "message": msg })
+                    } else {
+                        json!({ "ok": true, "id": sid })
+                    }
                 }
-            } else {
-                json!({ "ok": false, "error": "Failed to add source" })
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         "sources.test" => {
             let sid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
             let db_c = db.clone();
-            if let Ok(Ok(src)) = tokio::task::spawn_blocking(move || db_c.get_source(sid)).await {
-                match vfs::test_source(&src).await {
+            match tokio::task::spawn_blocking(move || db_c.get_source(sid)).await {
+                Ok(Ok(src)) => match vfs::test_source(&src).await {
                     Ok(msg) => {
                         let db_c2 = db.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -1185,9 +1295,12 @@ pub async fn dispatch_rpc(
                         .await;
                         json!({ "ok": false, "online": false, "error": e })
                     }
+                },
+                Ok(Err(rusqlite::Error::QueryReturnedNoRows)) => {
+                    json!({ "ok": false, "error": "Source not found" })
                 }
-            } else {
-                json!({ "ok": false, "error": "Source not found" })
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         "sources.browse" => {
@@ -1198,8 +1311,8 @@ pub async fn dispatch_rpc(
                 .unwrap_or("")
                 .to_string();
             let db_c = db.clone();
-            if let Ok(Ok(src)) = tokio::task::spawn_blocking(move || db_c.get_source(sid)).await {
-                match vfs::browse_source(&src, &subpath).await {
+            match tokio::task::spawn_blocking(move || db_c.get_source(sid)).await {
+                Ok(Ok(src)) => match vfs::browse_source(&src, &subpath).await {
                     Ok(entries) => {
                         let db_c2 = db.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -1217,9 +1330,12 @@ pub async fn dispatch_rpc(
                         .await;
                         json!({ "ok": false, "error": e, "entries": [] })
                     }
+                },
+                Ok(Err(rusqlite::Error::QueryReturnedNoRows)) => {
+                    json!({ "ok": false, "error": "Source not found", "entries": [] })
                 }
-            } else {
-                json!({ "ok": false, "error": "Source not found", "entries": [] })
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "entries": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "entries": [] }),
             }
         }
         "sources.delete" => {
@@ -1233,11 +1349,11 @@ pub async fn dispatch_rpc(
         }
         "sources.list" => {
             let db_c = db.clone();
-            let sources =
-                tokio::task::spawn_blocking(move || db_c.list_sources().unwrap_or_default())
-                    .await
-                    .unwrap_or_default();
-            json!({ "sources": sources })
+            match tokio::task::spawn_blocking(move || db_c.list_sources()).await {
+                Ok(Ok(sources)) => json!({ "ok": true, "sources": sources }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "sources": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "sources": [] }),
+            }
         }
         "sources.resolve_headers" => {
             let path = params
@@ -1265,13 +1381,29 @@ pub async fn dispatch_rpc(
             let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let db_c = db.clone();
-            let (channels, groups, total) = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 db_c.list_iptv(group.as_deref(), query.as_deref(), limit, offset)
-                    .unwrap_or_else(|_| (Vec::new(), vec!["全部".into()], 0))
             })
             .await
-            .unwrap_or_else(|_| (Vec::new(), vec!["全部".into()], 0));
-            json!({ "channels": channels, "groups": groups, "total": total })
+            {
+                Ok(Ok((channels, groups, total))) => {
+                    json!({ "ok": true, "channels": channels, "groups": groups, "total": total })
+                }
+                Ok(Err(e)) => json!({
+                    "ok": false,
+                    "error": e.to_string(),
+                    "channels": [],
+                    "groups": ["全部"],
+                    "total": 0
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "error": e.to_string(),
+                    "channels": [],
+                    "groups": ["全部"],
+                    "total": 0
+                }),
+            }
         }
         "iptv.import" => {
             let input = params
@@ -1314,12 +1446,19 @@ pub async fn dispatch_rpc(
             match content_res {
                 Ok(content) => {
                     let db_c = db.clone();
-                    let imported = tokio::task::spawn_blocking(move || {
-                        db_c.import_m3u_content(&content).unwrap_or(0)
-                    })
-                    .await
-                    .unwrap_or(0);
-                    json!({ "ok": imported > 0, "imported": imported, "error": if imported == 0 { "未解析到有效频道条目" } else { "" } })
+                    match tokio::task::spawn_blocking(move || db_c.import_m3u_content(&content))
+                        .await
+                    {
+                        Ok(Ok(imported)) => json!({
+                            "ok": imported > 0,
+                            "imported": imported,
+                            "error": if imported == 0 { "未解析到有效频道条目" } else { "" }
+                        }),
+                        Ok(Err(e)) => {
+                            json!({ "ok": false, "imported": 0, "error": e.to_string() })
+                        }
+                        Err(e) => json!({ "ok": false, "imported": 0, "error": e.to_string() }),
+                    }
                 }
                 Err(e) => json!({ "ok": false, "imported": 0, "error": e }),
             }
@@ -1343,10 +1482,11 @@ pub async fn dispatch_rpc(
         }
         "settings.get" => {
             let db_c = db.clone();
-            let settings = tokio::task::spawn_blocking(move || db_c.get_all_settings())
-                .await
-                .unwrap_or_default();
-            json!({ "settings": settings })
+            match tokio::task::spawn_blocking(move || db_c.try_get_all_settings()).await {
+                Ok(Ok(settings)) => json!({ "ok": true, "settings": settings }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "settings": {} }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "settings": {} }),
+            }
         }
         "settings.set" => {
             let key = params
@@ -1580,6 +1720,140 @@ mod tests {
         )
         .await;
         assert_eq!(del["result"]["ok"], true);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dialogue_index_paginates_past_2000_rows_and_indexes_tail_subtitle() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("luma_dialogue_pag_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let td = dir.join("thumbs");
+        let db = LibraryDb::open(&db_path).unwrap();
+        let mcp = test_mcp_info();
+
+        // Create 2005 rows: first 2004 synthetic entries with larger size_bytes so the real 2005th
+        // file + sidecar .srt sorts AFTER position 2000 (on page 5 at offset 2004!).
+        let mut items = Vec::with_capacity(2005);
+        for i in 0..2004 {
+            items.push(crate::db::MediaItem {
+                path: format!("{}/synthetic_{i:04}.mkv", dir.to_string_lossy()),
+                title: format!("Synthetic Film {i:04}"),
+                container: "mkv".into(),
+                size_bytes: 2000,
+                folder_root: dir.to_string_lossy().to_string(),
+                ..Default::default()
+            });
+        }
+        let tail_film = dir.join("TailFilm2005.mkv");
+        let tail_srt = dir.join("TailFilm2005.srt");
+        std::fs::write(&tail_film, b"dummy").unwrap();
+        std::fs::write(
+            &tail_srt,
+            "1\n00:01:00,000 --> 00:01:04,000\n超越两千条片库分页边界的黄金台词\n",
+        )
+        .unwrap();
+        items.push(crate::db::MediaItem {
+            path: tail_film.to_string_lossy().to_string(),
+            title: "Tail Film 2005".into(),
+            container: "mkv".into(),
+            size_bytes: 100, // sorts strictly last (row #2005)
+            folder_root: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db.batch_sync_folder(&dir.to_string_lossy(), &items)
+            .unwrap();
+
+        let resp = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "dialogue.index",
+                "params": { "allowEmbedded": false }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(resp["result"]["ok"], true);
+        assert_eq!(resp["result"]["totalScanned"].as_u64().unwrap(), 2005);
+        assert_eq!(resp["result"]["indexed"].as_u64().unwrap(), 1);
+        assert_eq!(resp["result"]["indexedFiles"].as_u64().unwrap(), 1);
+        assert_eq!(resp["result"]["indexedCues"].as_u64().unwrap(), 1);
+        assert_eq!(resp["result"]["failed"].as_u64().unwrap(), 2004);
+        assert_eq!(resp["result"]["truncated"], false);
+
+        // Verify the 2005th item's quote is now searchable via dialogue.search
+        let search = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "dialogue.search",
+                "params": { "query": "分页边界的黄金台词" }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(search["result"]["ok"], true);
+        assert_eq!(search["result"]["hits"].as_array().unwrap().len(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn api_dispatch_propagates_db_errors_instead_of_masking_as_ok() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("luma_api_dberr_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("fault.db");
+        let td = dir.join("thumbs");
+        let db = LibraryDb::open(&db_path).unwrap();
+        let mcp = test_mcp_info();
+
+        // Inject real schema corruption by dropping tables out from under the open LibraryDb
+        {
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "DROP TABLE media_items; DROP TABLE subtitle_cues; DROP TABLE subtitle_cues_fts;",
+            )
+            .unwrap();
+        }
+
+        let cases = [
+            json!({"jsonrpc":"2.0","id":1,"method":"library.toggle_watched","params":{"path":"/a.mkv"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"library.set_watched_batch","params":{"paths":["/a.mkv"],"watched":true}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"favorites.toggle","params":{"path":"/a.mkv"}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"favorites.set_batch","params":{"paths":["/a.mkv"],"favorite":true}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"dialogue.search","params":{"query":"测试台词"}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"dialogue.index","params":{"allowEmbedded":false}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"library.list","params":{}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"history.save","params":{"path":"/a.mkv","title":"A","position":10.0,"duration":100.0}}),
+        ];
+
+        for req in cases {
+            let method = req["method"].as_str().unwrap();
+            let resp = dispatch_rpc(&req.to_string(), &db, &td, &mcp).await;
+            assert_eq!(
+                resp["result"]["ok"], false,
+                "{method} must report ok:false on DB error, got: {resp}"
+            );
+            let err_msg = resp["result"]["error"].as_str().unwrap_or("");
+            assert!(
+                !err_msg.is_empty(),
+                "{method} must include a non-empty error string, got: {resp}"
+            );
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

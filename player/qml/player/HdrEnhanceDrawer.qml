@@ -2,11 +2,11 @@ import QtQuick
 import "../components"
 
 // Tabbed Cinema HDR Look + Shaders + PipeWire Audio Drawer
-// Split into two clean tabs (画质与 HDR | 着色器与音频) so every control breathes with zero half-cut overflow!
+// Split into two clean tabs (画质与 HDR | 着色器与音频) so every control fits without clipping.
 GlassIsland {
     id: drawer
     width: 376
-    height: Math.min(620, Math.min(parent ? Math.max(240, parent.height - 178) : 620, contentCol.implicitHeight + 28))
+    height: Math.min(620, Math.min(parent ? Math.max(240, parent.height - 178) : 620, contentCol.implicitHeight + 32))
     radius: 16
 
     onVisibleChanged: {
@@ -67,8 +67,8 @@ GlassIsland {
         anchors.fill: parent
         anchors.leftMargin: 16
         anchors.rightMargin: 20
-        anchors.topMargin: 14
-        anchors.bottomMargin: 14
+        anchors.topMargin: 16
+        anchors.bottomMargin: 16
         contentWidth: width
         contentHeight: contentCol.implicitHeight
         boundsBehavior: Flickable.StopAtBounds
@@ -262,14 +262,14 @@ GlassIsland {
                     }
                 }
 
-                // 2.5 Film Display Gamut & Source Primaries Override (works on BOTH SDR & HDR!)
+                // 2.5 Film Display Gamut & Source Primaries Override (works on both SDR & HDR)
                 Rectangle {
-                    width: parent.width; height: gamutCol.implicitHeight + 16; radius: 12
+                    width: parent.width; height: gamutCol.implicitHeight + 24; radius: 12
                     color: "#18ffffff"; border.width: 1; border.color: "#20ffffff"
                     Column {
                         id: gamutCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                        anchors.margins: 8; spacing: 6
+                        anchors.margins: 12; spacing: 8
                         Row {
                             width: parent.width
                             Text { text: "影片显示色域"; color: "#cfd5e0"; font.pixelSize: 11; width: parent.width - 140 }
@@ -314,12 +314,12 @@ GlassIsland {
 
                 // 3. Real-time GPU Post-Processing Card
                 Rectangle {
-                    width: parent.width; height: swCol.implicitHeight + 16; radius: 12
+                    width: parent.width; height: swCol.implicitHeight + 24; radius: 12
                     color: "#1cffffff"; border.width: 1; border.color: "#1cffffff"
                     Column {
                         id: swCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                        anchors.margins: 8; spacing: 7
+                        anchors.margins: 12; spacing: 8
 
                         Column {
                             width: parent.width; spacing: 4
@@ -388,10 +388,10 @@ GlassIsland {
                     }
                 }
 
-                // 4. Optical Scope Mode
+                // 4. Visual Reference Overlay
                 Column {
-                    width: parent.width; spacing: 6
-                    Text { text: "光学分析与波形示波器 (G)"; color: "#cfd5e0"; font.pixelSize: 11 }
+                    width: parent.width; spacing: 8
+                    Text { text: "画面亮度参考叠加 (G)"; color: "#cfd5e0"; font.pixelSize: 11 }
                     SegmentedControl {
                         width: parent.width; onDarkSurface: true
                         currentValue: player.hdrAnalysisMode
@@ -402,6 +402,11 @@ GlassIsland {
                             { value: 3, label: "高光斑马" }
                         ]
                         onSelected: function(v) { player.setHdrAnalysisMode(v) }
+                    }
+                    Text {
+                        width: parent.width; wrapMode: Text.Wrap
+                        text: "基于输出帧的视觉参考叠加（非外接校色仪测量）"
+                        color: "#8e96a6"; font.pixelSize: 10
                     }
                 }
             }
@@ -414,10 +419,10 @@ GlassIsland {
                 width: parent.width
                 spacing: 12
 
-                // 2026 Neural GLSL Upscaler + CfL_Prediction + SSimDownscaler Presets
+                // Neural GLSL Upscaler + CfL_Prediction + SSimDownscaler Presets
                 Column {
-                    width: parent.width; spacing: 6
-                    Text { text: "2026 神经超分与色度着色器栈"; color: "#cfd5e0"; font.pixelSize: 11 }
+                    width: parent.width; spacing: 8
+                    Text { text: "神经超分与色度着色器"; color: "#cfd5e0"; font.pixelSize: 11 }
                     SegmentedControl {
                         width: parent.width; onDarkSurface: true
                         currentValue: player.shaderPreset
@@ -432,19 +437,19 @@ GlassIsland {
                     }
                     Text {
                         width: parent.width; wrapMode: Text.Wrap
-                        text: player.shaderPreset === "none"    ? "原生 Spline36 + Mitchell 下采样，零神经网络额外负载"
-                            : player.shaderPreset === "artcnn"  ? "ArtCNN_C4F32 + CfL_Prediction + SSimDownscaler + 去色带（2D/3D/电影全能首选）"
-                            : player.shaderPreset === "cunny"   ? "CuNNy 4x32 DS（直出自动启 Vulkan dp4a 加速）+ CfL + SSim（二次元线条天花板）"
-                            : player.shaderPreset === "fsrcnnx" ? "FSRCNNX 16-0-4-1 + CfL_Prediction + SSimDownscaler（实拍电影忠实保留胶片颗粒）"
-                            : "CfL_Prediction 黄金色度超分 + SSimDownscaler + 去色带（原生 4K 极低开销推荐）"
-                        color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.35
+                        text: player.shaderPreset === "none"    ? "原生 Spline36 + Mitchell 下采样，无神经网络负载"
+                            : player.shaderPreset === "artcnn"  ? "ArtCNN_C4F32 + CfL_Prediction + SSimDownscaler + 去色带（通用动画与实拍）"
+                            : player.shaderPreset === "cunny"   ? "CuNNy 4x32 DS（直出支持 Vulkan DP4a 加速）+ CfL + SSim（适合线条锐利的动画片源）"
+                            : player.shaderPreset === "fsrcnnx" ? "FSRCNNX 16-0-4-1 + CfL_Prediction + SSimDownscaler（保留实拍胶片颗粒）"
+                            : "CfL_Prediction 色度超分 + SSimDownscaler + 去色带（适合原生 4K 低开销播放）"
+                        color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.4
                     }
                 }
 
-                // 2026 Motion Interpolation (Native Oversample + 16-bit MVTools + Practical-RIFE 4.25)
+                // Motion Interpolation (Native Oversample + 16-bit MVTools + Practical-RIFE 4.26/4.25)
                 Column {
-                    width: parent.width; spacing: 6
-                    Text { text: "流畅补帧 (Motion Interpolation)"; color: "#cfd5e0"; font.pixelSize: 11 }
+                    width: parent.width; spacing: 8
+                    Text { text: "运动补帧"; color: "#cfd5e0"; font.pixelSize: 11 }
                     SegmentedControl {
                         width: parent.width; onDarkSurface: true
                         currentValue: player.interpolationMode
@@ -452,7 +457,7 @@ GlassIsland {
                             { value: "off",        label: "关" },
                             { value: "oversample", label: "防抖动" },
                             { value: "mvtools",    label: "MVTools" },
-                            { value: "rife",       label: player.rifeAvailable ? "RIFE 4.26" : "RIFE" }
+                            { value: "rife",       label: "RIFE" }
                         ]
                         onSelected: function(v) {
                             player.setInterpolationMode(v)
@@ -461,22 +466,22 @@ GlassIsland {
                     }
                     Text {
                         width: parent.width; wrapMode: Text.Wrap
-                        text: player.interpolationMode === "off"        ? "保持 24fps 影院原始帧率节奏"
-                            : player.interpolationMode === "oversample" ? "mpv tscale=oversample 消除 3:2 顿挫，无肥皂剧效应"
-                            : player.interpolationMode === "mvtools"    ? (player.mvtoolsAvailable ? "VapourSynth 16-bit 端到端 MVTools 60fps 光流补帧（保留 10-bit 色深与场景切换保护）" : "未检测到 VapourSynth MVTools 插件")
-                            : (player.rifeAvailable ? "Practical-RIFE 4.26/4.25 神经网络光流补帧（vs-mlrt CUDA / NCNN-Vulkan，自动保留 H.273 色彩与转场防果冻）" : "未检测到 RIFE 运行时（需安装 vs-mlrt 或 librife）")
-                        color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.35
+                        text: player.interpolationMode === "off"        ? "保持 24fps 原始帧率节奏"
+                            : player.interpolationMode === "oversample" ? "mpv tscale=oversample 消除 3:2 顿挫，不改变原始动作观感"
+                            : player.interpolationMode === "mvtools"    ? (player.mvtoolsAvailable ? "VapourSynth 16-bit MVTools 60fps 光流补帧（含转场保护与源片色彩标记传递）" : "未检测到 VapourSynth MVTools 插件")
+                            : (player.rifeAvailable ? "Practical-RIFE 4.26/4.25 光流补帧（vs-mlrt CUDA / NCNN-Vulkan；作用于 ≤1080p SDR，PQ/HLG 与杜比视界默认直通跳过）" : "未检测到 RIFE 运行时（需安装 vs-mlrt 或 librife 及对应模型）")
+                        color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.4
                     }
                 }
 
-                // Custom GLSL Shader Chain Manager (clean copy, zero raw temp path dump!)
+                // Custom GLSL Shader Chain Manager
                 Rectangle {
-                    width: parent.width; height: csCol.implicitHeight + 18; radius: 12
+                    width: parent.width; height: csCol.implicitHeight + 24; radius: 12
                     color: "#1cffffff"; border.width: 1; border.color: "#1cffffff"
                     Column {
                         id: csCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                        anchors.margins: 10; spacing: 8
+                        anchors.margins: 12; spacing: 8
 
                         Item {
                             width: parent.width; height: 24
@@ -619,12 +624,12 @@ GlassIsland {
 
                 // PipeWire Audio Processing & Hardware Card
                 Rectangle {
-                    width: parent.width; height: hwCol.implicitHeight + 20; radius: 12
+                    width: parent.width; height: hwCol.implicitHeight + 24; radius: 12
                     color: "#1cffffff"; border.width: 1; border.color: "#1cffffff"
                     Column {
                         id: hwCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                        anchors.margins: 10; spacing: 10
+                        anchors.margins: 12; spacing: 12
 
                         Item {
                             width: parent.width; height: 24

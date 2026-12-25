@@ -317,32 +317,44 @@ Item {
 
                     Row {
                         visible: !ticket.exportingClean && ticket.interactive
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
+                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
                         z: 5
                         Rectangle {
-                            width: 22; height: 22; radius: 6
+                            width: 28; height: 28; radius: 6
                             color: copyMa.containsMouse ? "#cc141720" : "#800a0c12"
+                            Accessible.role: Accessible.Button; Accessible.name: "复制票根图片"
+                            activeFocusOnTab: true
+                            Keys.onReturnPressed: ticket.triggerCleanCapture("copy")
+                            Keys.onSpacePressed: ticket.triggerCleanCapture("copy")
                             VectorIcon { anchors.centerIn: parent; name: "copy"; size: 12; color: copyMa.containsMouse ? ticket.badgeFg : "#e2e6ef" }
                             MouseArea {
-                                id: copyMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                id: copyMa; anchors.fill: parent; anchors.margins: -2; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: ticket.triggerCleanCapture("copy")
                             }
                         }
                         Rectangle {
-                            width: 22; height: 22; radius: 6
+                            width: 28; height: 28; radius: 6
                             color: expMa.containsMouse ? "#cc141720" : "#800a0c12"
+                            Accessible.role: Accessible.Button; Accessible.name: "导出高清 PNG 票根"
+                            activeFocusOnTab: true
+                            Keys.onReturnPressed: ticket.triggerCleanCapture("png")
+                            Keys.onSpacePressed: ticket.triggerCleanCapture("png")
                             VectorIcon { anchors.centerIn: parent; name: "download"; size: 12; color: expMa.containsMouse ? ticket.badgeFg : "#e2e6ef" }
                             MouseArea {
-                                id: expMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                id: expMa; anchors.fill: parent; anchors.margins: -2; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: ticket.triggerCleanCapture("png")
                             }
                         }
                         Rectangle {
-                            width: 22; height: 22; radius: 6
+                            width: 28; height: 28; radius: 6
                             color: delMa.containsMouse ? "#cc450a0a" : "#800a0c12"
+                            Accessible.role: Accessible.Button; Accessible.name: "删除票根"
+                            activeFocusOnTab: true
+                            Keys.onReturnPressed: ticket.deleteRequested(ticket.ticketData.id || 0)
+                            Keys.onSpacePressed: ticket.deleteRequested(ticket.ticketData.id || 0)
                             VectorIcon { anchors.centerIn: parent; name: "trash"; size: 12; color: delMa.containsMouse ? "#f87171" : "#e2e6ef" }
                             MouseArea {
-                                id: delMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                id: delMa; anchors.fill: parent; anchors.margins: -2; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: ticket.deleteRequested(ticket.ticketData.id || 0)
                             }
                         }

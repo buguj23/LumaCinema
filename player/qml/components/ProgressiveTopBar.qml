@@ -333,6 +333,9 @@ Item {
                         font.family: Theme.fontSans
                         font.pixelSize: 12
                         clip: true
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.EditableText
+                        Accessible.name: bar.currentRoute === "iptv" ? "搜索频道" : "全局搜索"
                         onActiveFocusChanged: {
                             if (activeFocus) bar.searchDropOpen = true
                         }

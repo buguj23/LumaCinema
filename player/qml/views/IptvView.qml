@@ -44,21 +44,21 @@ Item {
     }
 
     readonly property real pagePad: 28
-    readonly property int gridCols: Math.max(1, Math.floor((Math.max(360, width - pagePad * 2) + 14) / 316))
-    readonly property real tileW: Math.floor((Math.max(360, width - pagePad * 2) - (gridCols - 1) * 14) / gridCols)
+    readonly property int gridCols: Math.max(1, Math.floor((Math.max(360, width - pagePad * 2) + 16) / 316))
+    readonly property real tileW: Math.floor((Math.max(360, width - pagePad * 2) - (gridCols - 1) * 16) / gridCols)
 
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
 
-        // 1. Full-Bleed Cinema Atelier Broadcast Stage Header
+        // 1. Full-Bleed Broadcast Header
         AtelierPageHeader {
             Layout.fillWidth: true
-            eyebrow: "BROADCAST · LIVE TUNER"
+            eyebrow: ""
             title: "直播频道"
             subtitle: hub.iptvTotal > 0
-                      ? (hub.iptvChannels.length + " VISIBLE  ·  " + hub.iptvTotal + " CHANNELS  ·  " + Math.max(1, hub.iptvGroups.length - 1) + " GROUPS")
-                      : "M3U / M3U8 HTTP STREAM & LOCAL PLAYLIST TUNER"
+                      ? ("当前显示 " + hub.iptvChannels.length + " / 共 " + hub.iptvTotal + " 个频道 · " + Math.max(1, hub.iptvGroups.length - 1) + " 个分组")
+                      : "支持 HTTP/HTTPS M3U 订阅链接与本地播放列表"
             accentTint: "#1f4f5c"
             sidePadding: iptvView.pagePad
 
@@ -83,8 +83,8 @@ Item {
             Layout.leftMargin: iptvView.pagePad
             Layout.rightMargin: iptvView.pagePad
             Layout.topMargin: 16
-            Layout.bottomMargin: 18
-            spacing: 14
+            Layout.bottomMargin: 20
+            spacing: 16
 
             // Collapsible Spring-Animated M3U Import Drawer
             Item {
@@ -111,7 +111,7 @@ Item {
                     Column {
                         id: impCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                        anchors.margins: 16; spacing: 10
+                        anchors.margins: 16; spacing: 12
 
                         Text {
                             text: "导入 M3U / M3U8 直播源（支持 HTTP/HTTPS 订阅链接、本地文件或多行 #EXTM3U）"
@@ -120,7 +120,7 @@ Item {
                         }
 
                         Rectangle {
-                            width: parent.width; height: 58; radius: 10
+                            width: parent.width; height: 60; radius: 8
                             color: Theme.fieldBg; border.width: 1
                             border.color: m3uInput.activeFocus ? Theme.accent : Theme.borderSubtle
                             Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
@@ -129,9 +129,12 @@ Item {
                                 anchors.fill: parent; anchors.margins: 10
                                 color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11
                                 wrapMode: TextEdit.WrapAnywhere; clip: true
+                                activeFocusOnTab: true
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: "M3U 订阅链接或播放列表文本"
                                 Text {
                                     visible: m3uInput.text.length === 0
-                                    text: "https://example.com/playlist.m3u  或直接粘贴多行 #EXTM3U 文本"
+                                    text: "https://example.com/playlist.m3u 或直接粘贴多行 #EXTM3U 文本"
                                     color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
                                 }
                             }
@@ -200,24 +203,27 @@ Item {
 
                 Rectangle {
                     Layout.preferredWidth: Math.min(240, iptvView.width * 0.34)
-                    Layout.preferredHeight: 30; radius: 15
+                    Layout.preferredHeight: 32; radius: 16
                     color: Theme.bgRaised; border.width: 1
                     border.color: chanSearchIn.activeFocus ? Theme.accent : Theme.borderSubtle
                     Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
                     Row {
-                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 6
+                        anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
                         VectorIcon { name: "search"; size: 12; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
                         TextInput {
                             id: chanSearchIn
-                            width: parent.width - 22; anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - 24; anchors.verticalCenter: parent.verticalCenter
                             color: Theme.ink1; font.family: Theme.fontSans; font.pixelSize: 12; clip: true
+                            activeFocusOnTab: true
+                            Accessible.role: Accessible.EditableText
+                            Accessible.name: "筛选直播频道"
                             onTextChanged: {
                                 iptvView.searchQuery = text
                                 chanSearchDebounce.restart()
                             }
                             Text {
                                 visible: chanSearchIn.text.length === 0
-                                text: "筛选频道名…"; color: Theme.ink3; font.pixelSize: 12
+                                text: "筛选频道"; color: Theme.ink3; font.pixelSize: 12
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                         }
@@ -248,13 +254,13 @@ Item {
                 }
             }
 
-            // Responsive Broadcast Channel Grid (Tactile Spring Lift + Specular Highlight)
+            // Responsive Broadcast Channel Grid
             GridView {
                 visible: hub.iptvChannels.length > 0
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                cellWidth: iptvView.tileW + 14
-                cellHeight: 74
+                cellWidth: iptvView.tileW + 16
+                cellHeight: 72
                 clip: true
                 cacheBuffer: 420
                 boundsBehavior: Flickable.StopAtBounds
@@ -264,7 +270,7 @@ Item {
                     id: chCell
                     required property var modelData
                     width: iptvView.tileW
-                    height: 62
+                    height: 64
 
                     Rectangle {
                         id: chCard
@@ -352,8 +358,8 @@ Item {
                                         Behavior on color { ColorAnimation { duration: Theme.durFast } }
                                     }
                                     Text {
-                                        text: (chCell.modelData.groupName || "LIVE").toUpperCase()
-                                        color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10
+                                        text: chCell.modelData.groupName || "直播"
+                                        color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 11
                                         elide: Text.ElideRight; width: Math.max(40, parent.parent.width - 14)
                                         anchors.verticalCenter: parent.verticalCenter
                                     }

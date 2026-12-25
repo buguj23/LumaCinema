@@ -1,25 +1,25 @@
-# LumaCinema (v0.5.0)
+# LumaCinema (v0.7.0)
 
 **Linux-First Darkroom HDR Cinema Player & Personal Film Archive**  
-C++23 · Qt 6.12 Quick · `libmpv 0.42` (`gpu-next` + `libplacebo v7.387`) · Vulkan 1.4 · PipeWire 1.6 · VapourSynth (16-bit MVTools & Practical-RIFE 4.26/4.25) · Rust Tokio (`luma-hub`)
+C++23 · Qt 6 Quick · `libmpv` (`gpu-next` + `libplacebo`) · Vulkan · PipeWire · VapourSynth (16-bit MVTools & Practical-RIFE 4.26/4.25) · Rust Tokio (`luma-hub`)
 
-LumaCinema pairs an editorial full-bleed darkroom & ivory gallery interface (**「光影暗房 · Cinema Atelier」**) with a hardened Linux Wayland HDR, Oklab perceptual color, neural GLSL upscaling, optical-flow interpolation, and local SQLite WAL / MCP media hub engine.
+LumaCinema pairs a darkroom and ivory gallery interface (**「光影暗房 · Cinema Atelier」**) with Linux Wayland HDR playback, Oklab perceptual color processing, neural GLSL upscaling, optical-flow interpolation, and a local SQLite WAL / MCP media hub.
 
-## Highlights in v0.5.0
+## Highlights in v0.7.0
 
-1. **Precision Color Science, Shaders & Motion Interpolation**
-   - **Exact BT.2020 & Rec.709 Oklab Math**: D65-normalized BT.2020 ↔ Oklab forward/inverse matrices (`< 1e-9` roundtrip error), constant-hue 6-step Oklab soft gamut clipping, calibrated BT.1886 EOTF, perceptual linear-light CAS (with automatic 0.65× attenuation when stacked with neural upscalers), and 10-bit/8-bit TPDF IGN dithering.
-   - **Transfer-Aware Direct HDR Post-Processing**: `luma_direct_pipeline.glsl` adapts cleanly across SDR, ST.2084 PQ, and ARIB STD-B67 HLG outputs using live `video-out-params` telemetry, active video-rect waveform rendering, and inverse-tone-mapping guardrails.
-   - **VapourSynth Optical Flow**: Exact NTSC `60000/1001` cadence, 32px NCNN border padding, explicit color range preservation, `rife-v4.26` preference, and automatic safe bypass on Dolby Vision IPTPQc2 / HDR10+ dynamic metadata.
+1. **Color Pipeline, Shaders & Motion Interpolation**
+   - **Formula-Verified 4-Gamut Oklab & Transfer Math**: D65-normalized Rec.709, Display P3, BT.2020, and Adobe RGB ↔ Oklab forward/inverse matrices verified by automated math tests (`tests/test_color_math.py`, roundtrip error `< 1e-8`), constant-hue 6-step Oklab soft gamut clipping, BT.1886 gamma 2.4 transfer, linear-light CAS (with 0.65× attenuation when stacked with neural upscalers), and 10-bit/8-bit TPDF IGN dithering.
+   - **Display Color Management & Direct HDR Hook**: Automatic KWin ICC / DRM EDID gamut detection (`DisplayColorProbe`), transfer-aware `luma_direct_pipeline.glsl` handling SDR, ST.2084 PQ, and ARIB STD-B67 HLG outputs via live `video-out-params` telemetry, active video-rect waveform rendering, and visual reference overlays (false color, luma waveform, highlight zebra).
+   - **VapourSynth Optical Flow**: `luma_rife_interp.vpy` aligns runtime detection (`probeRifeAvailable()`) and execution across `rife_v4.26.onnx`, `rife_v4.26_heavy.onnx`, `rife_v4.25_lite.onnx`, and `rife_v4.25.onnx` (vs-mlrt TRT / ORT CUDA) plus NCNN-Vulkan fallbacks with single-line stderr diagnostics, NTSC `60000/1001` cadence, 32px border padding, explicit H.273 metadata propagation for `<= 1080p` SDR, default safe bypass for PQ/HLG HDR (opt-in via `LUMA_RIFE_ALLOW_HDR=1`), and mandatory bypass on Dolby Vision IPTPQc2 / HDR10+ dynamic metadata.
 
-2. **Hardened Rust Media Hub (`luma-hub v0.5.0`)**
+2. **Hardened Rust Media Hub (`luma-hub v0.7.0`)**
    - **MCP 2025-06-18 Security**: OS CSPRNG (`getrandom`) Bearer tokens (`0600`), constant-time auth checks, RFC 9112 §6.3 duplicate/smuggling header rejection, strict chunked transfer limits, bounded Unix RPC & stdio framing, and semaphore-bounded concurrency.
    - **Data Safety & VFS**: Unmounted-drive empty-mountpoint anti-wipe guard, `(size, mtime)` replacement invalidation, lock-free orphan thumbnail GC with 60s grace window, SSRF-safe redirect blocking across private/loopback/CGNAT/ULA ranges, authenticated Jellyfin `/Users/Me` probing, and Kodi Combination NFO + extended credits support.
-   - **Fast Search & Color**: Indexed `is_uhd_hdr` & `spec_flags` queries, dual `FTS5` (`unicode61` + `trigram`) with 1–2 char CJK recall, and Oklch perceptual accent extraction.
+   - **Fast Search & Color**: Indexed `is_uhd_hdr` & `spec_flags` queries, dual `FTS5` (`unicode61` + `trigram`) with 1–2 char CJK recall, 96-slice Movie Barcode extraction, and Oklch perceptual accent extraction.
 
-3. **C++23 / Qt 6 Player & Full-Bleed Cinema UI**
-   - **Full Direct HDR Parity**: Ordered persistent IPC queue (`DirectHdrLauncher`), live telemetry sync, `stretch`/`1:1` aspect parity, and wide subtitle vertical positioning (`10%–100%`).
-   - **Zero-Thrash UI & UX Craft**: Fixed-DPR `RoundedImage` caching, hoisted library sort/folder popovers, static zero-churn telemetry rows, undoable history removal, keyboard navigation & accessibility across modals/menus, and uninterrupted background Hi-Res audio with floating mini-bar.
+3. **C++23 / Qt 6 Player & Accessible Cinema UI**
+   - **Direct HDR Parity**: Ordered persistent IPC queue (`DirectHdrLauncher`), live telemetry sync, `stretch`/`1:1` aspect parity, and subtitle vertical positioning (`10%–100%`).
+   - **UI Craft & Keyboard Accessibility**: Discrete-bucket `RoundedImage` caching, Cinema Atelier ticket stubs / 3D ticket deck / dialogue jump / frame scrapbook, clean compact secondary page headers, undoable history removal, keyboard navigation and accessibility semantics across modals, drawers, and views, and uninterrupted background Hi-Res audio with a floating mini-bar.
 
 ## Licensing
 

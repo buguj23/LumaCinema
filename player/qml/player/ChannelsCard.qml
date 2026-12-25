@@ -1,11 +1,11 @@
 import QtQuick
 import "../components"
 
-// In-Player Live TV Channel Switcher Glass Drawer with inline search & group filter!
+// In-Player Live TV Channel Switcher Glass Drawer with inline search & group filter
 GlassIsland {
     id: drawer
     width: 340
-    height: Math.min(520, Math.min(parent ? Math.max(240, parent.height - 178) : 480, Math.max(220, filteredChannels.length * 42 + 136)))
+    height: Math.min(520, Math.min(parent ? Math.max(240, parent.height - 178) : 480, Math.max(220, filteredChannels.length * 42 + 140)))
     radius: 16
 
     property string searchQuery: ""
@@ -40,31 +40,34 @@ GlassIsland {
             Text {
                 text: "电视直播频道 (" + drawer.filteredChannels.length + "/" + hub.iptvChannels.length + ")"
                 color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
-                width: parent.width - 54; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter
+                width: parent.width - 48; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter
             }
             Rectangle {
-                height: 20; width: 46; radius: 10; color: "#dc2626"
+                height: 20; width: 40; radius: 6; color: "#b91c1c"
                 anchors.verticalCenter: parent.verticalCenter
-                Text { anchors.centerIn: parent; text: "● LIVE"; color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold }
+                Text { anchors.centerIn: parent; text: "直播"; color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.DemiBold }
             }
         }
 
         // Inline channel search box
         Rectangle {
-            width: parent.width; height: 30; radius: 8
+            width: parent.width; height: 32; radius: 8
             color: "#1effffff"; border.width: 1; border.color: chSearch.activeFocus ? "#60a5fa" : "#2affffff"
             Row {
-                anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 6
+                anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 8
                 VectorIcon { name: "search"; size: 12; color: "#9aa2b1"; anchors.verticalCenter: parent.verticalCenter }
                 TextInput {
                     id: chSearch
                     width: parent.width - 20; anchors.verticalCenter: parent.verticalCenter
                     color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 12; clip: true
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.EditableText
+                    Accessible.name: "搜索直播频道"
                     onTextChanged: drawer.searchQuery = text
                     Text {
                         visible: chSearch.text.length === 0
-                        text: "搜索频道名称或分组…"
-                        color: "#8e96a6"; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter
+                        text: "搜索频道"
+                        color: "#8e96a6"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter
                     }
                 }
             }
@@ -73,18 +76,18 @@ GlassIsland {
         // Group filter chips (when > 1 group)
         Flickable {
             visible: hub.iptvGroups.length > 1
-            width: parent.width; height: 26
-            contentWidth: grpRow.implicitWidth; contentHeight: 26
+            width: parent.width; height: 28
+            contentWidth: grpRow.implicitWidth; contentHeight: 28
             clip: true; boundsBehavior: Flickable.StopAtBounds
             Row {
                 id: grpRow
-                spacing: 5
+                spacing: 4
                 Repeater {
                     model: hub.iptvGroups
                     Rectangle {
                         required property string modelData
                         readonly property bool sel: drawer.selectedGroup === modelData
-                        height: 24; width: gLbl.implicitWidth + 16; radius: 12
+                        height: 24; width: gLbl.implicitWidth + 16; radius: 8
                         color: sel ? "#403b82f6" : "#18ffffff"
                         border.width: 1; border.color: sel ? "#60a5fa" : "#22ffffff"
                         Text { id: gLbl; anchors.centerIn: parent; text: modelData; color: sel ? "#ffffff" : "#cfd5e0"; font.pixelSize: 11 }

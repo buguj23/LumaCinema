@@ -2,7 +2,7 @@ import QtQuick
 import "../components"
 
 // Tabbed Subtitle / Dual-Sub / Audio / Picture / Chapters Drawer
-// Uses tactile pill steppers, honest SDR/ASS hints, and friendly empty states!
+// Tactile pill steppers, honest SDR/ASS hints, and keyboard-accessible style pickers.
 GlassIsland {
     id: drawer
     width: 368
@@ -26,7 +26,7 @@ GlassIsland {
         signal plusClicked()
         signal resetClicked()
         width: parent.width
-        height: 30
+        height: 32
 
         Text {
             anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
@@ -36,7 +36,7 @@ GlassIsland {
 
         Row {
             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-            spacing: 5
+            spacing: 4
 
             Rectangle {
                 height: 26; width: stepGrp.implicitWidth + 4; radius: 8
@@ -78,7 +78,7 @@ GlassIsland {
         Column {
             id: trackCol
             width: parent.width
-            spacing: 11
+            spacing: 12
 
             SegmentedControl {
                 width: parent.width; onDarkSurface: true
@@ -96,7 +96,7 @@ GlassIsland {
             Column {
                 visible: drawer.activeTab === "subtitle"
                 width: parent.width
-                spacing: 9
+                spacing: 8
 
                 Item {
                     width: parent.width; height: 28
@@ -240,10 +240,24 @@ GlassIsland {
                                     { id: "sans-serif",        label: "系统" }
                                 ]
                                 Rectangle {
+                                    id: sfBtn
                                     required property var modelData
                                     readonly property bool sel: player.subFont === modelData.id
-                                    height: 24; width: sfLbl.implicitWidth + 14; radius: 6
+                                    height: 28; width: sfLbl.implicitWidth + 16; radius: 8
                                     color: sel ? "#f5f4f0" : (sfMa.containsMouse ? "#24ffffff" : "#14ffffff")
+                                    border.width: activeFocus ? 1.5 : 0
+                                    border.color: "#93c5fd"
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.RadioButton
+                                    Accessible.name: "字幕字体：" + modelData.label
+                                    Accessible.checked: sel
+                                    function activate() {
+                                        player.setSubFont(modelData.id)
+                                        hub.setSetting("subFont", modelData.id)
+                                    }
+                                    Keys.onReturnPressed: activate()
+                                    Keys.onEnterPressed: activate()
+                                    Keys.onSpacePressed: activate()
                                     Text {
                                         id: sfLbl; anchors.centerIn: parent
                                         text: modelData.label
@@ -252,7 +266,7 @@ GlassIsland {
                                     }
                                     MouseArea {
                                         id: sfMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                        onClicked: { player.setSubFont(modelData.id); hub.setSetting("subFont", modelData.id) }
+                                        onClicked: sfBtn.activate()
                                     }
                                 }
                             }
@@ -260,24 +274,41 @@ GlassIsland {
                     }
 
                     Item {
-                        width: parent.width; height: 26
+                        width: parent.width; height: 28
                         Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "文字颜色"; color: "#cfd5e0"; font.pixelSize: 12 }
                         Row {
                             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 8
                             Repeater {
-                                model: ["#FFFFFF", "#FDE047", "#93C5FD", "#D4D8E0"]
+                                model: [
+                                    { hex: "#FFFFFF", name: "纯白" },
+                                    { hex: "#FDE047", name: "暖金" },
+                                    { hex: "#93C5FD", name: "浅蓝" },
+                                    { hex: "#D4D8E0", name: "柔灰" }
+                                ]
                                 Rectangle {
-                                    required property string modelData
-                                    readonly property bool sel: player.subColor.toUpperCase() === modelData
-                                    width: 22; height: 22; radius: 11; color: modelData
-                                    border.width: sel ? 2.5 : 1
-                                    border.color: sel ? "#3b82f6" : "#66ffffff"
+                                    id: scBtn
+                                    required property var modelData
+                                    readonly property bool sel: player.subColor.toUpperCase() === modelData.hex
+                                    width: 24; height: 24; radius: 12; color: modelData.hex
+                                    border.width: activeFocus ? 2.5 : (sel ? 2.5 : 1)
+                                    border.color: activeFocus ? "#93c5fd" : (sel ? "#3b82f6" : "#66ffffff")
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.RadioButton
+                                    Accessible.name: "字幕颜色：" + modelData.name
+                                    Accessible.checked: sel
+                                    function activate() {
+                                        player.setSubColor(modelData.hex)
+                                        hub.setSetting("subColor", modelData.hex)
+                                    }
+                                    Keys.onReturnPressed: activate()
+                                    Keys.onEnterPressed: activate()
+                                    Keys.onSpacePressed: activate()
                                     scale: (scMa.pressed && !Theme.reducedMotion) ? 0.92 : 1.0
                                     Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress } }
-                                    VectorIcon { visible: parent.sel; anchors.centerIn: parent; name: "check"; size: 11; color: "#0c0d10" }
+                                    VectorIcon { visible: scBtn.sel; anchors.centerIn: parent; name: "check"; size: 11; color: "#0c0d10" }
                                     MouseArea {
                                         id: scMa; anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                        onClicked: { player.setSubColor(modelData); hub.setSetting("subColor", modelData) }
+                                        onClicked: scBtn.activate()
                                     }
                                 }
                             }
@@ -325,7 +356,7 @@ GlassIsland {
             Column {
                 visible: drawer.activeTab === "audio"
                 width: parent.width
-                spacing: 10
+                spacing: 12
 
                 Text { text: "音轨选择"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
                 Column {

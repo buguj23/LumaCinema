@@ -87,6 +87,8 @@ qt_add_qml_module(luma-cinema
         qml/components/PosterCard.qml
         qml/components/TicketCard.qml
         qml/components/TicketShowcaseModal.qml
+        qml/components/TicketPokerFanOverlay.qml
+        qml/components/FoliaStoryboardWall.qml
         qml/components/TicketTearOverlay.qml
         qml/components/TicketForgeOverlay.qml
         qml/components/AtelierPageHeader.qml

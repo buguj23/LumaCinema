@@ -64,39 +64,81 @@ Item {
             id: col
             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
             anchors.margins: 24
-            spacing: 14
+            spacing: 12
 
             Row {
                 width: parent.width
-                Text { text: "生成观影纪念票根"; color: Theme.ink1; font.pixelSize: 16; font.weight: Font.DemiBold; width: parent.width - 30 }
-                IconButton { iconName: "close"; compact: true; enabled: !hub.generatingTicket; onClicked: modal.open = false }
+                Text { text: "生成观影纪念票根"; color: Theme.ink1; font.pixelSize: 16; font.weight: Font.DemiBold; width: parent.width - 32; anchors.verticalCenter: parent.verticalCenter }
+                IconButton { iconName: "close"; compact: true; tooltip: "关闭"; enabled: !hub.generatingTicket; onClicked: modal.open = false }
             }
 
             Column {
                 width: parent.width; spacing: 4
                 Text { text: "影片标题"; color: Theme.ink2; font.pixelSize: 12 }
                 Rectangle {
-                    width: parent.width; height: 34; radius: 8; color: Theme.fieldBg
+                    width: parent.width; height: 36; radius: 8; color: Theme.fieldBg
                     border.width: 1; border.color: titleInput.activeFocus ? Theme.accent : Theme.borderSubtle
-                    TextInput { id: titleInput; anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 13; clip: true; activeFocusOnTab: true }
+                    TextInput {
+                        id: titleInput
+                        anchors.fill: parent; anchors.margins: 8
+                        color: Theme.ink1; font.pixelSize: 13; clip: true
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.EditableText
+                        Accessible.name: "影片标题"
+                    }
                 }
             }
 
             Row {
                 spacing: 8
                 Text { text: "评分"; color: Theme.ink2; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
-                Row {
-                    spacing: 4
-                    Repeater {
-                        model: 5
-                        Text {
-                            required property int index
-                            text: "★"
-                            font.pixelSize: 20
-                            color: (index + 1) <= modal.rating ? Theme.badgeHdr : Theme.ink4
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: modal.rating = index + 1 }
+                Rectangle {
+                    id: ratingGroup
+                    height: 32
+                    width: starRow.implicitWidth + 16
+                    radius: 8
+                    color: activeFocus ? Theme.bgControl : "transparent"
+                    border.width: activeFocus ? 1.5 : 0
+                    border.color: Theme.accent
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Slider
+                    Accessible.name: "观影评分：" + modal.rating + " 星"
+                    Keys.onLeftPressed: modal.rating = Math.max(1, modal.rating - 1)
+                    Keys.onRightPressed: modal.rating = Math.min(5, modal.rating + 1)
+                    Keys.onUpPressed: modal.rating = Math.min(5, modal.rating + 1)
+                    Keys.onDownPressed: modal.rating = Math.max(1, modal.rating - 1)
+                    Keys.onDigit1Pressed: modal.rating = 1
+                    Keys.onDigit2Pressed: modal.rating = 2
+                    Keys.onDigit3Pressed: modal.rating = 3
+                    Keys.onDigit4Pressed: modal.rating = 4
+                    Keys.onDigit5Pressed: modal.rating = 5
+
+                    Row {
+                        id: starRow
+                        anchors.centerIn: parent
+                        spacing: 4
+                        Repeater {
+                            model: 5
+                            Text {
+                                required property int index
+                                text: "★"
+                                font.pixelSize: 20
+                                color: (index + 1) <= modal.rating ? Theme.badgeHdr : Theme.ink4
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        modal.rating = index + 1
+                                        ratingGroup.forceActiveFocus()
+                                    }
+                                }
+                            }
                         }
                     }
+                }
+                Text {
+                    text: modal.rating + " / 5"
+                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                    anchors.verticalCenter: parent.verticalCenter
                 }
             }
 
@@ -104,7 +146,7 @@ Item {
                 width: parent.width; spacing: 4
                 Text { text: "观影短评"; color: Theme.ink2; font.pixelSize: 12 }
                 Rectangle {
-                    width: parent.width; height: 76; radius: 8; color: Theme.fieldBg
+                    width: parent.width; height: 80; radius: 8; color: Theme.fieldBg
                     border.width: 1; border.color: noteInput.activeFocus ? Theme.accent : Theme.borderSubtle
                     Flickable {
                         id: noteFlick
@@ -119,6 +161,8 @@ Item {
                             height: Math.max(noteFlick.height, contentHeight)
                             color: Theme.ink1; font.pixelSize: 13; wrapMode: TextEdit.Wrap
                             activeFocusOnTab: true
+                            Accessible.role: Accessible.EditableText
+                            Accessible.name: "观影短评"
                             onCursorRectangleChanged: {
                                 if (noteFlick.contentY >= cursorRectangle.y) noteFlick.contentY = cursorRectangle.y
                                 else if (noteFlick.contentY + noteFlick.height <= cursorRectangle.y + cursorRectangle.height) {
@@ -131,7 +175,7 @@ Item {
             }
 
             Text {
-                text: modal.mediaPath.length > 0 ? "将截取高清影片剧照，并按全片时长提取 96 切片高清 Movie Barcode 色彩 DNA 与真实放映硬件指纹。" : "纯手动纪念票根（未绑定视频文件）。"
+                text: modal.mediaPath.length > 0 ? "将截取影片剧照，并按全片时长采样 96 段色彩条与播放规格信息。" : "纯手动纪念票根（未绑定视频文件）。"
                 color: Theme.ink3; font.pixelSize: 11; wrapMode: Text.Wrap; width: parent.width
             }
 

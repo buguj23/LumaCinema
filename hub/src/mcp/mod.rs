@@ -859,13 +859,15 @@ async fn handle_mcp_jsonrpc(
                         .and_then(Value::as_str)
                         .map(str::to_string);
                     let db_c = db.clone();
-                    let items = tokio::task::spawn_blocking(move || {
+                    match tokio::task::spawn_blocking(move || {
                         db_c.list_media(q.as_deref(), None, None, 200, 0)
-                            .unwrap_or_default()
                     })
                     .await
-                    .unwrap_or_default();
-                    (json!({ "items": items }), false)
+                    {
+                        Ok(Ok(items)) => (json!({ "items": items }), false),
+                        Ok(Err(e)) => (json!({ "ok": false, "error": e.to_string() }), true),
+                        Err(e) => (json!({ "ok": false, "error": e.to_string() }), true),
+                    }
                 }
                 "search_dialogue" => {
                     let q = args
@@ -880,12 +882,12 @@ async fn handle_mcp_jsonrpc(
                         .unwrap_or(15)
                         .clamp(1, 60) as usize;
                     let db_c = db.clone();
-                    let hits = tokio::task::spawn_blocking(move || {
-                        db_c.search_dialogue(&q, limit).unwrap_or_default()
-                    })
-                    .await
-                    .unwrap_or_default();
-                    (json!({ "hits": hits }), false)
+                    match tokio::task::spawn_blocking(move || db_c.search_dialogue(&q, limit)).await
+                    {
+                        Ok(Ok(hits)) => (json!({ "hits": hits }), false),
+                        Ok(Err(e)) => (json!({ "ok": false, "error": e.to_string() }), true),
+                        Err(e) => (json!({ "ok": false, "error": e.to_string() }), true),
+                    }
                 }
                 "curate_by_color" => {
                     let hex = args
@@ -906,42 +908,47 @@ async fn handle_mcp_jsonrpc(
                         .unwrap_or(8)
                         .clamp(1, 24) as usize;
                     let db_c = db.clone();
-                    let items = tokio::task::spawn_blocking(move || {
-                        let all = db_c
-                            .list_media(None, None, None, 1000, 0)
-                            .unwrap_or_default();
-                        let seed = if hex.starts_with('#') && hex.len() >= 7 {
-                            hex
-                        } else {
-                            all.iter()
-                                .find(|m| m.path == ref_path && m.accent_color.starts_with('#'))
-                                .map(|m| m.accent_color.clone())
-                                .unwrap_or_default()
-                        };
-                        if !seed.starts_with('#') || seed.len() < 7 {
-                            return Vec::new();
-                        }
-                        let mut scored: Vec<(f64, crate::db::MediaItem)> = all
-                            .into_iter()
-                            .filter(|m| {
-                                m.path != ref_path
-                                    && m.accent_color.starts_with('#')
-                                    && m.accent_color.len() >= 7
-                            })
-                            .map(|m| {
-                                let d =
-                                    scanner::subtitles::oklab_distance_hex(&seed, &m.accent_color);
-                                (d, m)
-                            })
-                            .collect();
-                        scored.sort_by(|a, b| {
-                            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        scored.into_iter().take(limit).map(|(_, m)| m).collect()
-                    })
-                    .await
-                    .unwrap_or_default();
-                    (json!({ "items": items }), false)
+                    let res = tokio::task::spawn_blocking(
+                        move || -> rusqlite::Result<Vec<crate::db::MediaItem>> {
+                            let all = db_c.list_media(None, None, None, 1000, 0)?;
+                            let seed = if hex.starts_with('#') && hex.len() >= 7 {
+                                hex
+                            } else {
+                                all.iter()
+                                    .find(|m| m.path == ref_path && m.accent_color.starts_with('#'))
+                                    .map(|m| m.accent_color.clone())
+                                    .unwrap_or_default()
+                            };
+                            if !seed.starts_with('#') || seed.len() < 7 {
+                                return Ok(Vec::new());
+                            }
+                            let mut scored: Vec<(f64, crate::db::MediaItem)> = all
+                                .into_iter()
+                                .filter(|m| {
+                                    m.path != ref_path
+                                        && m.accent_color.starts_with('#')
+                                        && m.accent_color.len() >= 7
+                                })
+                                .map(|m| {
+                                    let d = scanner::subtitles::oklab_distance_hex(
+                                        &seed,
+                                        &m.accent_color,
+                                    );
+                                    (d, m)
+                                })
+                                .collect();
+                            scored.sort_by(|a, b| {
+                                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
+                        },
+                    )
+                    .await;
+                    match res {
+                        Ok(Ok(items)) => (json!({ "items": items }), false),
+                        Ok(Err(e)) => (json!({ "ok": false, "error": e.to_string() }), true),
+                        Err(e) => (json!({ "ok": false, "error": e.to_string() }), true),
+                    }
                 }
                 "list_scrapbook" => {
                     let mp = args
@@ -949,13 +956,15 @@ async fn handle_mcp_jsonrpc(
                         .and_then(Value::as_str)
                         .map(str::to_string);
                     let db_c = db.clone();
-                    let frames = tokio::task::spawn_blocking(move || {
+                    match tokio::task::spawn_blocking(move || {
                         db_c.list_scrapbook_frames(mp.as_deref())
-                            .unwrap_or_default()
                     })
                     .await
-                    .unwrap_or_default();
-                    (json!({ "frames": frames }), false)
+                    {
+                        Ok(Ok(frames)) => (json!({ "frames": frames }), false),
+                        Ok(Err(e)) => (json!({ "ok": false, "error": e.to_string() }), true),
+                        Err(e) => (json!({ "ok": false, "error": e.to_string() }), true),
+                    }
                 }
                 "scan_folder" => {
                     if is_read_only_effective(db, read_only, check_db_ro_live).await {
@@ -968,25 +977,28 @@ async fn handle_mcp_jsonrpc(
                             PathBuf::from(args.get("path").and_then(Value::as_str).unwrap_or(""));
                         let db_c = db.clone();
                         let td = thumb_dir.to_path_buf();
-                        let (indexed, pruned, pending, total) =
-                            tokio::task::spawn_blocking(move || {
-                                let (i, pr, pend) = scanner::scan_directory(&db_c, &p, &td);
-                                (i, pr, pend, db_c.item_count())
-                            })
-                            .await
-                            .unwrap_or((0, 0, Vec::new(), 0));
-                        let pending_count = pending.len();
-                        if pending_count > 0 {
-                            scanner::spawn_background_thumbnails(
-                                db.clone(),
-                                pending,
-                                thumb_dir.to_path_buf(),
-                            );
+                        match tokio::task::spawn_blocking(move || {
+                            let (i, pr, pend) = scanner::scan_directory(&db_c, &p, &td);
+                            (i, pr, pend, db_c.item_count())
+                        })
+                        .await
+                        {
+                            Ok((indexed, pruned, pending, total)) => {
+                                let pending_count = pending.len();
+                                if pending_count > 0 {
+                                    scanner::spawn_background_thumbnails(
+                                        db.clone(),
+                                        pending,
+                                        thumb_dir.to_path_buf(),
+                                    );
+                                }
+                                (
+                                    json!({ "indexed": indexed, "pruned": pruned, "pendingThumbs": pending_count, "total": total }),
+                                    false,
+                                )
+                            }
+                            Err(e) => (json!({ "ok": false, "error": e.to_string() }), true),
                         }
-                        (
-                            json!({ "indexed": indexed, "pruned": pruned, "pendingThumbs": pending_count, "total": total }),
-                            false,
-                        )
                     }
                 }
                 "player_control" => {
@@ -1216,6 +1228,50 @@ mod tests {
         }
 
         srv.await.unwrap();
+        drop(db);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.to_string_lossy()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.to_string_lossy()));
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_propagate_db_errors_with_is_error_true() {
+        let db_path =
+            std::env::temp_dir().join(format!("luma_mcp_dberr_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        let db = LibraryDb::open(&db_path).unwrap();
+        let ro = AtomicBool::new(false);
+
+        {
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "DROP TABLE media_items; DROP TABLE subtitle_cues; DROP TABLE subtitle_cues_fts;",
+            )
+            .unwrap();
+        }
+
+        for (tool, args) in [
+            ("search_dialogue", json!({ "query": "船票" })),
+            ("search_library", json!({ "query": "Interstellar" })),
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            });
+            let resp =
+                handle_mcp_jsonrpc(&req, &db, Path::new(""), Path::new(""), &ro, false).await;
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "MCP tool {tool} must set isError:true on DB failure, got: {resp}"
+            );
+            let body_text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            let parsed: Value = serde_json::from_str(body_text).unwrap();
+            assert_eq!(parsed["ok"], false);
+            assert!(!parsed["error"].as_str().unwrap_or("").is_empty());
+        }
+
         drop(db);
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.to_string_lossy()));

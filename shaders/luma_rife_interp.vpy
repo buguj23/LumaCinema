@@ -1,15 +1,17 @@
-# LumaCinema Built-in VapourSynth Practical-RIFE 4.25/4.26 Motion Interpolation Filter
+# LumaCinema Built-in VapourSynth Practical-RIFE 4.26/4.25 Motion Interpolation Filter
 # Backend priority:
 #   1. vs-mlrt TensorRT (vstrt) FP16 — if installed
-#   2. vs-mlrt ONNX Runtime CUDA (vsort) FP16 + CUDA Graph — 60-97fps real-time at 1080p on RTX GPUs
-#   3. librife.so (NCNN-Vulkan) — cross-vendor fallback for AMD/Intel GPUs (with 32px border pad + crop!)
-#   4. Zero-crash passthrough when unavailable, Dolby Vision/HDR10+ dynamic RPU, >1080p, or >=48fps
-# Preserves exact H.273 matrix/primaries/transfer/range (including explicit range_in/range)
-# and uses exact NTSC fractional 60000/1001 cadence for 23.976/29.97fps film (zero 41.7s judder hitch!).
+#   2. vs-mlrt ONNX Runtime CUDA (vsort) FP16 + CUDA Graph — real-time 1080p SDR interpolation on CUDA GPUs
+#   3. librife.so (NCNN-Vulkan) — cross-vendor fallback for AMD/Intel GPUs (with 32px border pad + crop)
+#   4. Zero-crash passthrough when unavailable, >1080p, >=48fps, PQ/HLG HDR (default bypass unless
+#      LUMA_RIFE_ALLOW_HDR=1), or Dolby Vision IPTPQc2 / HDR10+ dynamic RPU metadata
+# Propagates explicit H.273 matrix/primaries/transfer/range on interpolated SDR output
+# and uses NTSC fractional 60000/1001 cadence for 23.976/29.97fps film.
 
 from fractions import Fraction
 import glob
 import os
+import sys
 import vapoursynth as vs
 
 core = vs.core
@@ -145,12 +147,68 @@ out_fmt = (
     else vs.YUV420P16
 )
 
-# Safe bypass for >1080p, >=48fps, Dolby Vision IPTPQc2 (matrix==14), or dynamic RPU/HDR10+ metadata
+def _select_onnx_model(vsmlrt, rife_v2_dir, model_pref):
+    v4_26 = getattr(vsmlrt.RIFEModel, "v4_26", None)
+    v4_26_heavy = getattr(vsmlrt.RIFEModel, "v4_26_heavy", None)
+    v4_25_lite = getattr(vsmlrt.RIFEModel, "v4_25_lite", None)
+    v4_25 = getattr(vsmlrt.RIFEModel, "v4_25", None)
+
+    if model_pref == "heavy":
+        candidates = (
+            ("rife_v4.26_heavy.onnx", v4_26_heavy),
+            ("rife_v4.26.onnx", v4_26),
+            ("rife_v4.25.onnx", v4_25),
+            ("rife_v4.25_lite.onnx", v4_25_lite),
+        )
+    elif model_pref == "full":
+        candidates = (
+            ("rife_v4.26.onnx", v4_26),
+            ("rife_v4.25.onnx", v4_25),
+            ("rife_v4.26_heavy.onnx", v4_26_heavy),
+            ("rife_v4.25_lite.onnx", v4_25_lite),
+        )
+    elif model_pref == "lite":
+        candidates = (
+            ("rife_v4.25_lite.onnx", v4_25_lite),
+            ("rife_v4.26.onnx", v4_26),
+            ("rife_v4.25.onnx", v4_25),
+            ("rife_v4.26_heavy.onnx", v4_26_heavy),
+        )
+    else:
+        candidates = (
+            ("rife_v4.26.onnx", v4_26),
+            ("rife_v4.26_heavy.onnx", v4_26_heavy),
+            ("rife_v4.25_lite.onnx", v4_25_lite),
+            ("rife_v4.25.onnx", v4_25),
+        )
+
+    for filename, enum_val in candidates:
+        if enum_val is not None and os.path.isfile(os.path.join(rife_v2_dir, filename)):
+            return filename, enum_val
+    return "", None
+
+
+def _log_rife(message):
+    print(f"[LumaCinema RIFE] {message}", file=sys.stderr)
+
+
+# Safe bypass for >1080p, >=48fps, Dolby Vision IPTPQc2 (matrix==14), dynamic RPU/HDR10+, or PQ/HLG HDR by default
 allow_hdr_rife = os.environ.get("LUMA_RIFE_ALLOW_HDR", "0").strip() == "1"
 is_pq_or_hlg = transfer in (16, 18)
-bypass_hdr = (matrix == 14) or _has_dynamic_hdr_rpu(clip) or (is_pq_or_hlg and not allow_hdr_rife)
+bypass_reasons = []
+if clip.width > 1920 or clip.height > 1080:
+    bypass_reasons.append(f"resolution({clip.width}x{clip.height})")
+if src_fps >= 48.0:
+    bypass_reasons.append(f"fps({src_fps:.2f})")
+if matrix == 14:
+    bypass_reasons.append("dolby_vision_ipt")
+if _has_dynamic_hdr_rpu(clip):
+    bypass_reasons.append("dynamic_hdr_rpu")
+if is_pq_or_hlg and not allow_hdr_rife:
+    bypass_reasons.append(f"hdr_transfer({transfer})")
 
-if clip.width > 1920 or clip.height > 1080 or src_fps >= 48.0 or bypass_hdr:
+if bypass_reasons:
+    _log_rife(f"bypass={','.join(bypass_reasons)}")
     clip.set_output()
 else:
     done = False
@@ -165,21 +223,13 @@ else:
             vsmlrt = None
 
     if vsmlrt is not None:
-        model_pref = os.environ.get("LUMA_RIFE_MODEL", "lite").strip().lower()
+        model_pref = os.environ.get("LUMA_RIFE_MODEL", "auto").strip().lower()
         rife_v2_dir = os.path.join(vsmlrt.models_path, "rife_v2")
-        has_lite = os.path.isfile(os.path.join(rife_v2_dir, "rife_v4.25_lite.onnx"))
-        has_full = os.path.isfile(os.path.join(rife_v2_dir, "rife_v4.25.onnx"))
-
-        model_enum = None
-        if model_pref == "full" and has_full:
-            model_enum = vsmlrt.RIFEModel.v4_25
-        elif has_lite:
-            model_enum = vsmlrt.RIFEModel.v4_25_lite
-        elif has_full:
-            model_enum = vsmlrt.RIFEModel.v4_25
+        selected_model_name, model_enum = _select_onnx_model(vsmlrt, rife_v2_dir, model_pref)
 
         if model_enum is not None:
             backend = None
+            backend_name = ""
             if hasattr(core, "trt"):
                 backend = vsmlrt.Backend.TRT(
                     device_id=0,
@@ -187,6 +237,7 @@ else:
                     fp16=True,
                     use_cuda_graph=True,
                 )
+                backend_name = "vs-mlrt-trt"
             elif hasattr(core, "ort"):
                 try:
                     providers = core.ort.Version().get("providers", b"")
@@ -203,6 +254,7 @@ else:
                         use_cuda_graph=True,
                         verbosity=0,
                     )
+                    backend_name = "vs-mlrt-ort-cuda"
 
             if backend is not None:
                 if clip.format is not None and clip.format.color_family != vs.RGB:
@@ -242,15 +294,20 @@ else:
                     _Transfer=transfer,
                     _ColorRange=color_range,
                 )
+                _log_rife(f"selected={selected_model_name} backend={backend_name}")
                 out.set_output()
                 done = True
 
-    # Tier 3: Cross-vendor NCNN-Vulkan fallback (with 32px border padding + exact NTSC fps!)
+    # Tier 3: Cross-vendor NCNN-Vulkan fallback (with 32px border padding + NTSC fractional fps)
     if not done:
         if not hasattr(core, "rife"):
             for plugin in (
                 sorted(glob.glob("/usr/lib/python3*/site-packages/vapoursynth/plugins/librife.so"))
-                + ["/usr/lib/vapoursynth/librife.so", "/usr/local/lib/vapoursynth/librife.so"]
+                + [
+                    "/usr/lib/vapoursynth/librife.so",
+                    "/usr/local/lib/vapoursynth/librife.so",
+                    "/usr/lib64/vapoursynth/librife.so",
+                ]
             ):
                 if os.path.isfile(plugin):
                     try:
@@ -274,12 +331,13 @@ else:
             if pad_w or pad_h:
                 rgb = core.std.AddBorders(rgb, right=pad_w, bottom=pad_h)
             t_num, t_den = _target_fps_pair(clip.fps_num, clip.fps_den, src_fps)
+            gpu_id = _pick_vulkan_gpu()
             interp = core.rife.RIFE(
                 rgb,
                 model_path=ncnn_model,
                 fps_num=t_num,
                 fps_den=t_den,
-                gpu_id=_pick_vulkan_gpu(),
+                gpu_id=gpu_id,
                 gpu_thread=2,
                 tta=False,
                 uhd=False,
@@ -298,8 +356,10 @@ else:
                 _Transfer=transfer,
                 _ColorRange=color_range,
             )
+            _log_rife(f"selected={os.path.basename(ncnn_model)} backend=ncnn-vulkan(gpu={gpu_id})")
             out.set_output()
             done = True
 
     if not done:
+        _log_rife("bypass=no_backend_or_model")
         clip.set_output()

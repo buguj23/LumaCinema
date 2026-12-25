@@ -77,11 +77,55 @@ Item {
         }
     }
 
+    property real wheelTargetY: 0
+    property bool wheelAnimating: false
+
+    function clampScrollY(yVal) {
+        var maxScroll = Math.max(0, posterGrid.contentHeight - posterGrid.height)
+        return Math.max(posterGrid.originY, Math.min(posterGrid.originY + maxScroll, yVal))
+    }
+
+    function applySilkyWheel(pixelDy, angleDy) {
+        var maxScroll = Math.max(0, posterGrid.contentHeight - posterGrid.height)
+        if (maxScroll <= 1) return
+        heroScrollAnim.stop()
+        if (Math.abs(pixelDy) > 0) {
+            // 1:1 zero-damping native trackpad / two-finger touch tracking
+            wheelGlideAnim.stop()
+            wheelAnimating = false
+            posterGrid.contentY = clampScrollY(posterGrid.contentY - pixelDy)
+            wheelTargetY = posterGrid.contentY
+        } else if (Math.abs(angleDy) > 0) {
+            // Crisp, light, zero-syrup mouse wheel glide (115ms OutQuad, accumulative)
+            var base = wheelAnimating ? wheelTargetY : posterGrid.contentY
+            var step = -(angleDy / 120.0) * 116.0
+            wheelTargetY = clampScrollY(base + step)
+            if (Theme.reducedMotion) {
+                posterGrid.contentY = wheelTargetY
+            } else {
+                wheelGlideAnim.stop()
+                wheelGlideAnim.from = posterGrid.contentY
+                wheelGlideAnim.to = wheelTargetY
+                wheelAnimating = true
+                wheelGlideAnim.start()
+            }
+        }
+    }
+
+    NumberAnimation {
+        id: wheelGlideAnim
+        target: posterGrid
+        property: "contentY"
+        duration: 115
+        easing.type: Easing.OutQuad
+        onStopped: libView.wheelAnimating = false
+    }
+
     NumberAnimation {
         id: heroScrollAnim
         target: posterGrid
         property: "contentY"
-        duration: 420
+        duration: 340
         easing.type: Easing.OutCubic
     }
 
@@ -358,9 +402,12 @@ Item {
         cellHeight: libView.cardHeight + (libView.listMode ? 8 : (libView.lightTableMode ? 8 : 20))
         cacheBuffer: 640
         boundsBehavior: Flickable.StopAtBounds
+        flickDeceleration: 2400
+        maximumFlickVelocity: 4800
         model: hub.libraryModel
+        footer: Item { width: 1; height: Math.max(72, Math.round(libView.height * 0.22)) }
 
-        onMovementStarted: heroScrollAnim.stop()
+        onMovementStarted: { heroScrollAnim.stop(); wheelGlideAnim.stop(); libView.wheelAnimating = false }
         onContentYChanged: {
             if (libView.sortMenuOpen || libView.folderMenuOpen) {
                 libView.closePopovers()
@@ -375,13 +422,66 @@ Item {
             }
         }
 
+        // Root silky wheel / touchpad two-finger scroll handler (never swallowed by nested carousels!)
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.TouchScreen
+            onWheel: function(event) {
+                var px = event.pixelDelta ? event.pixelDelta.x : 0
+                var py = event.pixelDelta ? event.pixelDelta.y : 0
+                var ax = event.angleDelta ? event.angleDelta.x : 0
+                var ay = event.angleDelta ? event.angleDelta.y : 0
+                var absX = Math.abs(px) > 0 ? Math.abs(px) : Math.abs(ax)
+                var absY = Math.abs(py) > 0 ? Math.abs(py) : Math.abs(ay)
+                var horizontalIntent = (absX > absY * 1.35 && absX > 10)
+                                       || ((event.modifiers & Qt.ShiftModifier) && absY > 10)
+                if (horizontalIntent && libView.heroPool.length > 1 && libView.currentScrollY < libView.heroFullHeight * 0.72) {
+                    event.accepted = true
+                    if (!heroWheelCooldown.running) {
+                        var delta = absX > absY ? (Math.abs(px) > 0 ? px : ax) : (Math.abs(py) > 0 ? py : ay)
+                        libView.stepHero(delta < 0 ? 1 : -1)
+                        heroWheelCooldown.start()
+                    }
+                    return
+                }
+                event.accepted = true
+                libView.applySilkyWheel(py, ay)
+            }
+        }
+
+        // Middle-mouse button 1:1 vertical drag scrolling (zero damping!)
+        MouseArea {
+            z: 30
+            anchors.fill: parent
+            acceptedButtons: Qt.MiddleButton
+            property real lastDragY: 0
+            onPressed: function(m) {
+                lastDragY = m.y
+                heroScrollAnim.stop()
+                wheelGlideAnim.stop()
+                libView.wheelAnimating = false
+            }
+            onPositionChanged: function(m) {
+                if (pressedButtons & Qt.MiddleButton) {
+                    var dy = lastDragY - m.y
+                    lastDragY = m.y
+                    posterGrid.contentY = libView.clampScrollY(posterGrid.contentY + dy)
+                }
+            }
+        }
+
+        Timer {
+            id: heroWheelCooldown
+            interval: 260
+            repeat: false
+        }
+
         header: Column {
             id: headerCol
             width: posterGrid.width
             spacing: 0
 
             // =================================================================
-            // 1. FULL-VIEWPORT SWIPEABLE CINEMA STAGE HERO (Default Image #4 -> Scroll Up Image #5)
+            // 1. FULL-VIEWPORT CINEMA STAGE HERO
             // =================================================================
             Item {
                 id: cinemaStage
@@ -392,46 +492,17 @@ Item {
 
                 HoverHandler { id: heroStageHover }
 
-                Timer {
-                    id: heroWheelCooldown
-                    interval: 260
-                    repeat: false
-                }
-
-                // Horizontal trackpad/wheel (or Shift+Wheel) swipes between films;
-                // vertical wheel passes cleanly through to posterGrid (Image #4 -> Image #5)!
-                WheelHandler {
-                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                    onWheel: function(event) {
-                        var ax = Math.abs(event.angleDelta.x)
-                        var ay = Math.abs(event.angleDelta.y)
-                        var horizontalIntent = (ax > ay && ax > 10) || ((event.modifiers & Qt.ShiftModifier) && ay > 10)
-                        if (horizontalIntent && libView.heroPool.length > 1) {
-                            event.accepted = true
-                            if (!heroWheelCooldown.running) {
-                                var delta = ax > ay ? event.angleDelta.x : event.angleDelta.y
-                                libView.stepHero(delta < 0 ? 1 : -1)
-                                heroWheelCooldown.start()
-                            }
-                        } else {
-                            heroScrollAnim.stop()
-                            event.accepted = false
-                        }
-                    }
-                }
-
-                // Native 1:1 horizontal swipe carousel (vertical flicks pass naturally to posterGrid!)
+                // Non-blocking horizontal carousel (interactive=false so vertical touch/wheel NEVER gets trapped!)
                 ListView {
                     id: heroCarousel
                     anchors.fill: parent
                     orientation: ListView.Horizontal
-                    flickableDirection: Flickable.HorizontalFlick
                     snapMode: ListView.SnapOneItem
                     highlightRangeMode: ListView.StrictlyEnforceRange
-                    highlightMoveDuration: Theme.reducedMotion ? 0 : 420
+                    highlightMoveDuration: Theme.reducedMotion ? 0 : 340
                     highlightMoveVelocity: -1
-                    boundsBehavior: Flickable.DragOverBounds
-                    interactive: libView.heroPool.length > 1
+                    boundsBehavior: Flickable.StopAtBounds
+                    interactive: false
                     clip: true
                     cacheBuffer: width
                     model: libView.heroPool
@@ -504,13 +575,10 @@ Item {
                             }
                         }
 
-                        // Full-bleed film still with Ken Burns breath + vertical scroll parallax + horizontal swipe depth parallax
+                        // Full-bleed film still (calm, sharp — zero looping Ken Burns zoom or scroll jitter)
                         Image {
                             id: slideBgImg
-                            x: (parent.width - width) * 0.5 - (Theme.reducedMotion ? 0 : heroSlide.swipeDelta * parent.width * 0.22)
-                            y: (parent.height - height) * 0.5 + Math.min(cinemaStage.height * 0.32, libView.currentScrollY * 0.26)
-                            width: parent.width * (Theme.reducedMotion ? 1.0 : 1.06)
-                            height: parent.height * (Theme.reducedMotion ? 1.0 : 1.06)
+                            anchors.fill: parent
                             source: heroSlide.slideArtUrl
                             sourceSize.width: 1600
                             fillMode: Image.PreserveAspectCrop
@@ -519,15 +587,6 @@ Item {
                             smooth: true
                             opacity: status === Image.Ready ? Math.max(0.35, 1.0 - Math.abs(heroSlide.swipeDelta) * 0.45) : 0.0
                             Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutQuint } }
-
-                            SequentialAnimation on scale {
-                                running: cinemaStage.visible && slideBgImg.status === Image.Ready && !Theme.reducedMotion
-                                         && libView.safeHeroIdx === heroSlide.index
-                                         && libView.currentScrollY < cinemaStage.height * 0.85
-                                loops: Animation.Infinite
-                                NumberAnimation { from: 1.0; to: 1.032; duration: 16000; easing.type: Easing.InOutSine }
-                                NumberAnimation { from: 1.032; to: 1.0; duration: 16000; easing.type: Easing.InOutSine }
-                            }
                         }
 
                         // Optical left-to-right readability veil (keeps right half of photograph vivid!)
@@ -617,7 +676,7 @@ Item {
                                         })
                                         for (var i = 0; i < Math.min(3, badges.length); ++i) p.push(String(badges[i]).toUpperCase())
                                         if ((heroSlide.modelData.durationSec || 0) > 60) p.push(Theme.formatTime(heroSlide.modelData.durationSec))
-                                        return p.join(" · ") || "LOCAL ARCHIVE"
+                                        return p.join(" · ") || "本地媒体"
                                     }
                                     color: "#c9ced8"
                                     font.family: Theme.fontMono; font.pixelSize: 11
@@ -817,44 +876,6 @@ Item {
                                 }
                             }
                         }
-                    }
-                }
-
-                // Bottom-Center Scroll-Up Cue (fades out gracefully as user scrolls from Image #4 to Image #5)
-                Rectangle {
-                    id: scrollCuePill
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.bottom: parent.bottom
-                    anchors.bottomMargin: 14
-                    height: 28
-                    width: scrollCueRow.implicitWidth + 24
-                    radius: 14
-                    color: scrollCueMa.containsMouse ? "#38ffffff" : "#1cffffff"
-                    border.width: 1; border.color: scrollCueMa.containsMouse ? "#52ffffff" : "#26ffffff"
-                    opacity: Math.max(0.0, 1.0 - libView.currentScrollY / 96.0)
-                    visible: opacity > 0.02
-                    scale: (scrollCueMa.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
-                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
-
-                    Row {
-                        id: scrollCueRow
-                        anchors.centerIn: parent
-                        spacing: 6
-                        VectorIcon { name: "chevron-down"; size: 12; color: "#d6dae2"; anchors.verticalCenter: parent.verticalCenter }
-                        Text {
-                            text: libView.heroPool.length > 1 ? "左右滑动切换 · 向上滑动探索片库" : "向上滑动 · 票根与片库"
-                            color: "#d6dae2"
-                            font.family: Theme.fontSans; font.pixelSize: 11; font.weight: Font.Medium
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                    }
-
-                    MouseArea {
-                        id: scrollCueMa
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: libView.scrollToLibrary()
                     }
                 }
             }
@@ -1778,7 +1799,7 @@ Item {
         }
     }
 
-    TicketShowcaseModal {
+    TicketPokerFanOverlay {
         id: homeTicketShowcase
         z: 45
         onPlayRequested: function(path, resumeSec, title, sourceId) {

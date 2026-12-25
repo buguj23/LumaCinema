@@ -55,9 +55,11 @@ Item {
 
             AtelierPageHeader {
                 width: parent.width
-                eyebrow: "NETWORK · MEDIA VAULT"
+                eyebrow: ""
                 title: "媒体源与文件库"
-                subtitle: hub.sources.length + " REMOTE NODES  ·  WEBDAV / OPENLIST / JELLYFIN / EMBY  ·  ZERO-DISK AUTH"
+                subtitle: hub.sources.length > 0
+                          ? ("已连接 " + hub.sources.length + " 个远程节点 · 支持 WebDAV、OpenList、Jellyfin 与 Emby")
+                          : "支持 WebDAV / OpenList、Jellyfin、Emby 与本地目录浏览"
                 accentTint: "#2b3d63"
                 sidePadding: 28
 
@@ -75,8 +77,8 @@ Item {
             id: col
             anchors.left: parent.left; anchors.right: parent.right
             anchors.leftMargin: 28; anchors.rightMargin: 28
-            topPadding: 18
-            spacing: 18
+            topPadding: 16
+            spacing: 16
 
             // Section 1: Collapsible Spring-Animated Add Remote Source Drawer
             Item {
@@ -103,9 +105,9 @@ Item {
                     anchors.margins: 16; spacing: 12
 
                     Item {
-                        width: parent.width; height: 26
+                        width: parent.width; height: 28
                         Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "添加媒体服务器"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
-                        Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "凭据仅内存鉴权 · 零明文落盘"; color: Theme.ink3; font.pixelSize: 11 }
+                        Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "凭据仅用于内存鉴权，不写入播放链接"; color: Theme.ink3; font.pixelSize: 11 }
                     }
 
                     SegmentedControl {
@@ -123,20 +125,26 @@ Item {
                     Row {
                         width: parent.width; spacing: 8
                         Rectangle {
-                            width: Math.min(180, parent.width * 0.28); height: 34; radius: 8; color: Theme.fieldBg
+                            width: Math.min(180, parent.width * 0.28); height: 36; radius: 8; color: Theme.fieldBg
                             border.width: 1; border.color: nameInput.activeFocus ? Theme.accent : Theme.borderSubtle
                             TextInput {
                                 id: nameInput
                                 anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 12; clip: true
+                                activeFocusOnTab: true
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: "服务器备注名"
                                 Text { visible: nameInput.text.length === 0; text: "服务器备注名"; color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                             }
                         }
                         Rectangle {
-                            width: parent.width - Math.min(180, parent.width * 0.28) - 8; height: 34; radius: 8; color: Theme.fieldBg
+                            width: parent.width - Math.min(180, parent.width * 0.28) - 8; height: 36; radius: 8; color: Theme.fieldBg
                             border.width: 1; border.color: urlInput.activeFocus ? Theme.accent : Theme.borderSubtle
                             TextInput {
                                 id: urlInput
                                 anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11; clip: true
+                                activeFocusOnTab: true
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: "服务器地址"
                                 Text {
                                     visible: urlInput.text.length === 0
                                     text: serversView.selectedProto === "webdav" ? "http://127.0.0.1:5244/dav"
@@ -151,22 +159,28 @@ Item {
                         width: parent.width; spacing: 8
                         Rectangle {
                             visible: serversView.selectedProto === "webdav" || serversView.selectedProto === "jellyfin" || serversView.selectedProto === "emby"
-                            width: Math.min(180, parent.width * 0.28); height: 34; radius: 8; color: Theme.fieldBg
+                            width: Math.min(180, parent.width * 0.28); height: 36; radius: 8; color: Theme.fieldBg
                             border.width: 1; border.color: userInput.activeFocus ? Theme.accent : Theme.borderSubtle
                             TextInput {
                                 id: userInput
                                 anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 12; clip: true
+                                activeFocusOnTab: true
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: "服务器用户名"
                                 Text { visible: userInput.text.length === 0; text: "用户名（可选）"; color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                             }
                         }
                         Rectangle {
                             visible: serversView.selectedProto !== "http"
-                            width: Math.max(120, parent.width - Math.min(180, parent.width * 0.28) - 122); height: 34; radius: 8; color: Theme.fieldBg
+                            width: Math.max(120, parent.width - Math.min(180, parent.width * 0.28) - 122); height: 36; radius: 8; color: Theme.fieldBg
                             border.width: 1; border.color: secretInput.activeFocus ? Theme.accent : Theme.borderSubtle
                             TextInput {
                                 id: secretInput
                                 anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11; clip: true
                                 echoMode: TextInput.Password
+                                activeFocusOnTab: true
+                                Accessible.role: Accessible.EditableText
+                                Accessible.name: serversView.selectedProto === "webdav" ? "服务器密码" : "API Key 或 Access Token"
                                 Text {
                                     visible: secretInput.text.length === 0
                                     text: serversView.selectedProto === "webdav" ? "密码（支持 Basic Auth）" : "API Key / Access Token"
@@ -196,7 +210,7 @@ Item {
 
             // Section 2: Saved Remote Sources
             Column {
-                width: parent.width; spacing: 10
+                width: parent.width; spacing: 8
                 visible: hub.sources.length > 0
                 Text { text: "已配置服务器 · " + hub.sources.length; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
 

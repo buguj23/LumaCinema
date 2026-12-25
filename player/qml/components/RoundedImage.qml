@@ -29,8 +29,11 @@ Item {
         if (aspect <= 0.85) return Math.round(300 * dpr)
         return Math.round(200 * dpr)
     }
-    // Fixed per-DPR radius (independent of dynamic root.width) so window resize hits 100% QPixmapCache!
-    readonly property int bucketRadius: Math.max(0, Math.min(48, Math.round(root.radius * dpr)))
+    // Fixed per-DPR radius (supports true circular crops when radius >= ~half min dimension)
+    readonly property bool isCircleCrop: root.width > 2 && root.height > 2 && root.radius >= Math.min(root.width, root.height) * 0.48
+    readonly property int bucketRadius: isCircleCrop
+                                        ? Math.round(Math.min(bucketW, bucketH) * 0.5)
+                                        : Math.max(0, Math.min(48, Math.round(root.radius * dpr)))
 
     readonly property bool isRoundedProvider: resolvedSource.indexOf("image://rounded/") === 0
 

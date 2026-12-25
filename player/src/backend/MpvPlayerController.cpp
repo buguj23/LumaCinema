@@ -1671,20 +1671,48 @@ bool MpvPlayerController::probeRifeAvailable() {
     for (const QString &pyDir : pyLib.entryList({QStringLiteral("python3*")}, QDir::Dirs)) {
         pluginRoots.prepend(pyLib.filePath(pyDir + QStringLiteral("/site-packages/vapoursynth/plugins")));
     }
-    // Check Tier 1/2 (vs-mlrt TRT or ORT CUDA + ONNX RIFE 4.25/4.26 models) OR Tier 3 (librife.so + NCNN models)
-    for (const QString &root : pluginRoots) {
-        const bool hasMlrt = QFileInfo::exists(root + QStringLiteral("/libvstrt.so"))
-                             || QFileInfo::exists(root + QStringLiteral("/libvsort.so"));
-        const bool hasOnnx = QFileInfo::exists(root + QStringLiteral("/models/rife_v2/rife_v4.26.onnx"))
-                             || QFileInfo::exists(root + QStringLiteral("/models/rife_v2/rife_v4.25_lite.onnx"))
-                             || QFileInfo::exists(root + QStringLiteral("/models/rife_v2/rife_v4.25.onnx"));
-        if (hasMlrt && hasOnnx) return true;
 
-        const bool hasNcnn = QFileInfo::exists(root + QStringLiteral("/librife.so"))
-                             && (QFileInfo::exists(root + QStringLiteral("/models/rife-v4.26_ensembleFalse"))
-                                 || QFileInfo::exists(root + QStringLiteral("/models/rife-v4.25_ensembleFalse"))
-                                 || QFileInfo::exists(root + QStringLiteral("/models/rife-v4.25-lite_ensembleFalse")));
-        if (hasNcnn) return true;
+    // Must match the exact ONNX files and NCNN directories loaded by shaders/luma_rife_interp.vpy
+    static const QStringList kOnnxModels = {
+        QStringLiteral("/models/rife_v2/rife_v4.26.onnx"),
+        QStringLiteral("/models/rife_v2/rife_v4.26_heavy.onnx"),
+        QStringLiteral("/models/rife_v2/rife_v4.25_lite.onnx"),
+        QStringLiteral("/models/rife_v2/rife_v4.25.onnx"),
+    };
+    static const QStringList kNcnnModels = {
+        QStringLiteral("/models/rife-v4.26_ensembleFalse"),
+        QStringLiteral("/models/rife-v4.25-lite_ensembleFalse"),
+        QStringLiteral("/models/rife-v4.25_ensembleFalse"),
+    };
+
+    bool hasMlrtPlugin = false;
+    bool hasOnnxModel = false;
+    bool hasNcnnPlugin = false;
+    bool hasNcnnModel = false;
+
+    for (const QString &root : pluginRoots) {
+        if (QFileInfo(root + QStringLiteral("/libvstrt.so")).isFile()
+            || QFileInfo(root + QStringLiteral("/libvsort.so")).isFile()) {
+            hasMlrtPlugin = true;
+        }
+        for (const QString &rel : kOnnxModels) {
+            if (QFileInfo(root + rel).isFile()) {
+                hasOnnxModel = true;
+                break;
+            }
+        }
+        if (QFileInfo(root + QStringLiteral("/librife.so")).isFile()) {
+            hasNcnnPlugin = true;
+        }
+        for (const QString &rel : kNcnnModels) {
+            if (QFileInfo(root + rel).isDir()) {
+                hasNcnnModel = true;
+                break;
+            }
+        }
+        if ((hasMlrtPlugin && hasOnnxModel) || (hasNcnnPlugin && hasNcnnModel)) {
+            return true;
+        }
     }
     return false;
 }
@@ -2158,7 +2186,7 @@ void MpvPlayerController::setInterpolationMode(const QString &mode) {
         norm = QStringLiteral("off");
     }
     if (norm == QStringLiteral("rife") && !m_rifeAvailable) {
-        showOsd(QStringLiteral("未检测到 RIFE 4.25 运行时，已回退原生防抖动"));
+        showOsd(QStringLiteral("未检测到 RIFE 运行时，已回退原生防抖动"));
         norm = QStringLiteral("oversample");
     }
     if (norm == QStringLiteral("mvtools") && !m_mvtoolsAvailable) {
@@ -2173,7 +2201,7 @@ void MpvPlayerController::setInterpolationMode(const QString &mode) {
         {QStringLiteral("off"), QStringLiteral("关闭（电影原生帧率）")},
         {QStringLiteral("oversample"), QStringLiteral("原生防抖动 (tscale=oversample)")},
         {QStringLiteral("mvtools"), QStringLiteral("MVTools 16-bit 光流 60fps 补帧")},
-        {QStringLiteral("rife"), QStringLiteral("Practical-RIFE 4.25/4.26 AI 光流 60fps")},
+        {QStringLiteral("rife"), QStringLiteral("RIFE 4.26/4.25 光流补帧（SDR）")},
     };
     if (norm == QStringLiteral("rife") && m_shaderPreset == QStringLiteral("artcnn")
         && m_vulkan && m_vulkan->initialized() && !m_vulkan->heavyAiAllowed()) {

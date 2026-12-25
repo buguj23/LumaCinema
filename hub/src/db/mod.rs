@@ -696,8 +696,8 @@ impl LibraryDb {
         } else {
             0.0
         };
-        let genres_str: String = row.get::<_, String>(22).unwrap_or_default();
-        let actors_str: String = row.get::<_, String>(25).unwrap_or_default();
+        let genres_str: String = row.get::<_, Option<String>>(22)?.unwrap_or_default();
+        let actors_str: String = row.get::<_, Option<String>>(25)?.unwrap_or_default();
         Ok(MediaItem {
             id: row.get(0)?,
             path: row.get(1)?,
@@ -717,17 +717,17 @@ impl LibraryDb {
             backdrop_path: row.get(14)?,
             source_id: row.get(15)?,
             is_watched: row.get::<_, i64>(16)? != 0,
-            is_extra: row.get::<_, i64>(17).unwrap_or(0) != 0,
-            overview: row.get::<_, String>(18).unwrap_or_default(),
-            rating: row.get::<_, f64>(19).unwrap_or(0.0),
-            clearlogo_path: row.get::<_, String>(20).unwrap_or_default(),
-            accent_color: row.get::<_, String>(21).unwrap_or_default(),
+            is_extra: row.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0,
+            overview: row.get::<_, Option<String>>(18)?.unwrap_or_default(),
+            rating: row.get::<_, Option<f64>>(19)?.unwrap_or(0.0),
+            clearlogo_path: row.get::<_, Option<String>>(20)?.unwrap_or_default(),
+            accent_color: row.get::<_, Option<String>>(21)?.unwrap_or_default(),
             genres: serde_json::from_str(&genres_str).unwrap_or_default(),
-            director: row.get::<_, String>(23).unwrap_or_default(),
-            studio: row.get::<_, String>(24).unwrap_or_default(),
+            director: row.get::<_, Option<String>>(23)?.unwrap_or_default(),
+            studio: row.get::<_, Option<String>>(24)?.unwrap_or_default(),
             actors: serde_json::from_str(&actors_str).unwrap_or_default(),
-            tmdb_id: row.get::<_, String>(26).unwrap_or_default(),
-            imdb_id: row.get::<_, String>(27).unwrap_or_default(),
+            tmdb_id: row.get::<_, Option<String>>(26)?.unwrap_or_default(),
+            imdb_id: row.get::<_, Option<String>>(27)?.unwrap_or_default(),
             mtime_sec: 0,
         })
     }
@@ -885,8 +885,8 @@ impl LibraryDb {
             let rows = q.query_map(params![norm_root, prefix_lo, prefix_hi], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?;
-            for row in rows.flatten() {
-                candidates.push(row);
+            for row in rows {
+                candidates.push(row?);
             }
         }
 
@@ -1084,10 +1084,10 @@ impl LibraryDb {
                 .map(|m| m.len() as i64)
                 .unwrap_or(0);
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-            let _ = conn.execute(
+            conn.execute(
                 "INSERT INTO media_items (path, title, container, badges_json, size_bytes, folder_root, poster_path, backdrop_path, accent_color, source_id, is_extra, file_name, updated_at) VALUES (?1, ?2, ?3, '[]', ?4, '', ?5, ?5, ?6, 0, 0, ?7, ?8)",
                 params![&clean, title, ext, size_bytes, still_path, accent_color.unwrap_or(""), fname, now],
-            );
+            )?;
         }
         Ok(())
     }
@@ -1209,8 +1209,8 @@ impl LibraryDb {
                  UNION SELECT image_path FROM scrapbook_frames WHERE image_path != ''",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for p in rows.flatten() {
-                set.insert(p);
+            for p in rows {
+                set.insert(p?);
             }
             set
         };
@@ -1352,7 +1352,7 @@ impl LibraryDb {
             sql.push_str(&where_clauses.join(" AND "));
         }
         sql.push_str(&format!(
-            " ORDER BY m.is_extra ASC, m.updated_at DESC, m.size_bytes DESC LIMIT {} OFFSET {}",
+            " ORDER BY m.is_extra ASC, m.updated_at DESC, m.size_bytes DESC, m.id ASC LIMIT {} OFFSET {}",
             limit.min(2000),
             offset
         ));
@@ -1377,8 +1377,7 @@ impl LibraryDb {
             .collect();
         let items: Vec<MediaItem> = stmt
             .query_map(params_refs.as_slice(), Self::map_media_row)?
-            .flatten()
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         // Fall back to multi-token LIKE when a non-ASCII/CJK mid-word or punctuated query matched 0 FTS5 tokens
         if items.is_empty()
@@ -1394,10 +1393,9 @@ impl LibraryDb {
             let mut fb_stmt = conn.prepare(&fb_sql)?;
             let fb_refs: Vec<&dyn rusqlite::ToSql> =
                 fb_vals.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-            return Ok(fb_stmt
+            return fb_stmt
                 .query_map(fb_refs.as_slice(), Self::map_media_row)?
-                .flatten()
-                .collect());
+                .collect::<rusqlite::Result<Vec<_>>>();
         }
         Ok(items)
     }
@@ -1413,7 +1411,7 @@ impl LibraryDb {
             .map(|s| s as &dyn rusqlite::ToSql)
             .collect();
         let rows = stmt.query_map(params_refs.as_slice(), |r| r.get::<_, String>(3))?;
-        Ok(rows.flatten().collect())
+        rows.collect::<rusqlite::Result<Vec<_>>>()
     }
 
     pub fn delete_media(&self, path: &str) -> rusqlite::Result<()> {
@@ -1434,7 +1432,7 @@ impl LibraryDb {
             "#,
         )?;
         let rows = stmt.query_map([], Self::map_media_row)?;
-        Ok(rows.flatten().collect())
+        rows.collect::<rusqlite::Result<Vec<_>>>()
     }
 
     pub fn save_progress(
@@ -1540,7 +1538,7 @@ impl LibraryDb {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            let _ = conn.execute(
+            conn.execute(
                 r#"
                 INSERT INTO media_items (path, title, container, badges_json, size_bytes, resume_sec, duration_sec, is_watched, last_played_at, folder_root, poster_path, backdrop_path, source_id, is_extra, file_name, updated_at)
                 VALUES (?1, ?2, ?3, '[]', ?4, ?5, ?6, ?7, ?8, ?9, '', '', ?10, 0, ?11, ?8)
@@ -1558,7 +1556,7 @@ impl LibraryDb {
                     source_id,
                     fname
                 ],
-            );
+            )?;
         }
         Ok(())
     }
@@ -1569,12 +1567,14 @@ impl LibraryDb {
             return Ok(false);
         }
         let conn = self.lock_conn();
-        let Ok(cur) = conn.query_row(
+        let cur = match conn.query_row(
             "SELECT is_watched FROM media_items WHERE path = ?1",
             params![&clean],
             |r| r.get::<_, i64>(0),
-        ) else {
-            return Ok(false);
+        ) {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
+            Err(e) => return Err(e),
         };
         let next = if cur == 0 { 1 } else { 0 };
         let affected = conn.execute(
@@ -1673,7 +1673,7 @@ impl LibraryDb {
                 )?;
                 Ok(next != 0)
             }
-            Err(_) => {
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
                 // Upsert unscanned local/remote file so favorite never silently fails
                 let title = Path::new(&clean_path)
                     .file_stem()
@@ -1703,6 +1703,7 @@ impl LibraryDb {
                 )?;
                 Ok(true)
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -1770,8 +1771,7 @@ impl LibraryDb {
             conn.prepare("SELECT id, name, path FROM folder_bookmarks ORDER BY id ASC")?;
         let raw_bookmarks: Vec<(i64, String, String)> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .flatten()
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut count_stmt = conn.prepare_cached(
             "SELECT COUNT(*) FROM media_items WHERE folder_root = ?1 OR (path >= ?2 AND path < ?3)",
@@ -1949,14 +1949,14 @@ impl LibraryDb {
                 specs: row.get(6)?,
                 barcode: serde_json::from_str(&bc_str).unwrap_or_default(),
                 source_id: row.get(8)?,
-                still_path: row.get::<_, String>(9).unwrap_or_default(),
+                still_path: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                 material_theme: row
-                    .get::<_, String>(10)
-                    .unwrap_or_else(|_| "classic".into()),
-                still_timestamp_sec: row.get::<_, f64>(11).unwrap_or(-1.0),
+                    .get::<_, Option<String>>(10)?
+                    .unwrap_or_else(|| "classic".into()),
+                still_timestamp_sec: row.get::<_, Option<f64>>(11)?.unwrap_or(-1.0),
             })
         })?;
-        Ok(rows.flatten().collect())
+        rows.collect::<rusqlite::Result<Vec<_>>>()
     }
 
     pub fn list_subtitle_cues(
@@ -1979,7 +1979,7 @@ impl LibraryDb {
                 text: r.get(2)?,
             })
         })?;
-        Ok(rows.flatten().collect())
+        rows.collect::<rusqlite::Result<Vec<_>>>()
     }
 
     // =========================================================================
@@ -2052,7 +2052,7 @@ impl LibraryDb {
                         source_id: row.get(6)?,
                     })
                 })?;
-                let out: Vec<DialogueHit> = rows.flatten().collect();
+                let out: Vec<DialogueHit> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
                 if !out.is_empty() {
                     return Ok(out);
                 }
@@ -2084,7 +2084,7 @@ impl LibraryDb {
                 source_id: row.get(6)?,
             })
         })?;
-        Ok(rows.flatten().collect())
+        rows.collect::<rusqlite::Result<Vec<_>>>()
     }
 
     // =========================================================================
@@ -2131,7 +2131,6 @@ impl LibraryDb {
         media_path_filter: Option<&str>,
     ) -> rusqlite::Result<Vec<ScrapbookFrame>> {
         let conn = self.lock_reader();
-        let mut out = Vec::new();
         if let Some(mp) = media_path_filter
             && !mp.trim().is_empty()
         {
@@ -2154,7 +2153,7 @@ impl LibraryDb {
                     created_at: row.get(8)?,
                 })
             })?;
-            out.extend(rows.flatten());
+            rows.collect::<rusqlite::Result<Vec<_>>>()
         } else {
             let mut stmt = conn.prepare(
                 "SELECT id, media_path, title, timestamp_sec, subtitle_text, image_path, palette_json, note, created_at \
@@ -2174,9 +2173,8 @@ impl LibraryDb {
                     created_at: row.get(8)?,
                 })
             })?;
-            out.extend(rows.flatten());
+            rows.collect::<rusqlite::Result<Vec<_>>>()
         }
-        Ok(out)
     }
 
     pub fn delete_scrapbook_frame(&self, id: i64) -> rusqlite::Result<bool> {
@@ -2199,7 +2197,7 @@ impl LibraryDb {
              FROM scrapbook_frames WHERE id = ?1",
         )?;
         for &id in ids {
-            if let Ok(frame) = stmt.query_row(params![id], |row| {
+            match stmt.query_row(params![id], |row| {
                 let pal_str: String = row.get(6)?;
                 Ok(ScrapbookFrame {
                     id: row.get(0)?,
@@ -2213,7 +2211,9 @@ impl LibraryDb {
                     created_at: row.get(8)?,
                 })
             }) {
-                out.push(frame);
+                Ok(frame) => out.push(frame),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(out)
@@ -2352,7 +2352,7 @@ impl LibraryDb {
                 last_error: row.get(7)?,
             })
         })?;
-        Ok(rows.flatten().collect())
+        rows.collect::<rusqlite::Result<Vec<_>>>()
     }
 
     // IPTV M3U channels (batched transaction, safe comma parsing, tvg-logo, #EXTGRP/#KODIPROP/#EXTVLCOPT support)
@@ -2447,19 +2447,15 @@ impl LibraryDb {
                     } else {
                         pending_name.clone()
                     };
-                    if stmt
-                        .execute(params![
-                            ch_name,
-                            pending_group,
-                            line,
-                            pending_logo,
-                            pending_ua,
-                            pending_ref
-                        ])
-                        .is_ok()
-                    {
-                        imported += 1;
-                    }
+                    stmt.execute(params![
+                        ch_name,
+                        pending_group,
+                        line,
+                        pending_logo,
+                        pending_ua,
+                        pending_ref
+                    ])?;
+                    imported += 1;
                     // Reset ALL pending channel metadata (including pending_group!) so next bare URL cannot inherit prior group
                     pending_name.clear();
                     pending_group = "默认分组".into();
@@ -2487,7 +2483,8 @@ impl LibraryDb {
             let mut gstmt = conn
                 .prepare("SELECT DISTINCT group_name FROM iptv_channels ORDER BY group_name ASC")?;
             let grows = gstmt.query_map([], |r| r.get::<_, String>(0))?;
-            for g in grows.flatten() {
+            for g in grows {
+                let g = g?;
                 if !g.is_empty() && g != "全部" {
                     groups.push(g);
                 }
@@ -2519,9 +2516,7 @@ impl LibraryDb {
         );
         let params_refs: Vec<&dyn rusqlite::ToSql> =
             binds.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-        let total: i64 = conn
-            .query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))
-            .unwrap_or(0);
+        let total: i64 = conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?;
 
         sql.push_str(&format!(
             " ORDER BY is_favorite DESC, id ASC LIMIT {} OFFSET {}",
@@ -2536,12 +2531,13 @@ impl LibraryDb {
                 group_name: row.get(2)?,
                 url: row.get(3)?,
                 is_favorite: row.get::<_, i64>(4)? != 0,
-                logo_url: row.get::<_, String>(5).unwrap_or_default(),
-                user_agent: row.get::<_, String>(6).unwrap_or_default(),
-                referrer: row.get::<_, String>(7).unwrap_or_default(),
+                logo_url: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                user_agent: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                referrer: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
             })
         })?;
-        Ok((rows.flatten().collect(), groups, total))
+        let channels = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((channels, groups, total))
     }
 
     pub fn toggle_iptv_fav(&self, id: i64) -> rusqlite::Result<()> {
@@ -2570,18 +2566,20 @@ impl LibraryDb {
         .ok()
     }
 
-    pub fn get_all_settings(&self) -> HashMap<String, String> {
+    pub fn try_get_all_settings(&self) -> rusqlite::Result<HashMap<String, String>> {
         let conn = self.lock_reader();
+        let mut stmt = conn.prepare("SELECT key, value FROM app_settings")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut map = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM app_settings")
-            && let Ok(rows) =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        {
-            for (k, v) in rows.flatten() {
-                map.insert(k, v);
-            }
+        for row in rows {
+            let (k, v) = row?;
+            map.insert(k, v);
         }
-        map
+        Ok(map)
+    }
+
+    pub fn get_all_settings(&self) -> HashMap<String, String> {
+        self.try_get_all_settings().unwrap_or_default()
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
@@ -3417,6 +3415,83 @@ mod tests {
         assert_eq!(found.material_theme, "velvet");
         assert_eq!(found.still_path, "/tmp/still_b.jpg");
         assert!((found.still_timestamp_sec - 456.25).abs() < 0.01);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn row_decode_error_propagates_instead_of_silently_dropping_corrupted_rows() {
+        let (db, path) = temp_db("row_decode_err");
+        let items = vec![
+            MediaItem {
+                path: "/corrupt/good.mkv".into(),
+                title: "Valid Film".into(),
+                container: "mkv".into(),
+                size_bytes: 1024,
+                folder_root: "/corrupt".into(),
+                ..Default::default()
+            },
+            MediaItem {
+                path: "/corrupt/bad.mkv".into(),
+                title: "坏掉测试片".into(),
+                container: "mkv".into(),
+                size_bytes: 2048,
+                folder_root: "/corrupt".into(),
+                ..Default::default()
+            },
+        ];
+        db.batch_sync_folder("/corrupt", &items).unwrap();
+        db.replace_subtitle_cues(
+            "/corrupt/bad.mkv",
+            &[SubtitleCue {
+                start_sec: 12.5,
+                end_sec: 15.0,
+                text: "这是一段坏掉测试台词".into(),
+            }],
+        )
+        .unwrap();
+
+        // Inject invalid column types via SQLite dynamic typing (TEXT in INTEGER/REAL columns)
+        {
+            let conn = db.lock_conn();
+            conn.execute(
+                "UPDATE media_items SET size_bytes = 'CORRUPT_INT' WHERE path = '/corrupt/bad.mkv'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE subtitle_cues SET start_sec = 'CORRUPT_REAL' WHERE media_path = '/corrupt/bad.mkv'",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Primary list_media MUST return Err instead of silently dropping /corrupt/bad.mkv!
+        let list_err = db.list_media(None, None, None, 50, 0);
+        assert!(
+            list_err.is_err(),
+            "Expected decode error on corrupted size_bytes column, got: {list_err:?}"
+        );
+
+        // 2-char CJK LIKE fallback path MUST also propagate row decode errors!
+        let like_err = db.list_media(Some("坏掉"), None, None, 50, 0);
+        assert!(
+            like_err.is_err(),
+            "Expected decode error on LIKE fallback query, got: {like_err:?}"
+        );
+
+        // search_dialogue (both FTS5 >=3 chars and LIKE 2 chars) MUST propagate decode errors!
+        let fts_sub_err = db.search_dialogue("坏掉测试", 10);
+        assert!(
+            fts_sub_err.is_err(),
+            "Expected decode error on FTS5 search_dialogue, got: {fts_sub_err:?}"
+        );
+        let like_sub_err = db.search_dialogue("坏掉", 10);
+        assert!(
+            like_sub_err.is_err(),
+            "Expected decode error on LIKE search_dialogue, got: {like_sub_err:?}"
+        );
 
         drop(db);
         cleanup_db(&path);

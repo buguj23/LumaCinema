@@ -343,18 +343,22 @@ Window {
             if (route === "theme:light") { Theme.applyThemePreference("light", desktop.systemDark); return }
             if (route === "theme:dark") { Theme.applyThemePreference("dark", desktop.systemDark); return }
             if (route === "theme:system") { Theme.applyThemePreference("system", desktop.systemDark); return }
-            if (route === "tickets:archive" || route === "tickets:mosaic") {
+            if (route === "tickets:archive" || route === "tickets:folia" || route === "tickets:mosaic") {
                 ticketForge.dismiss()
                 win.currentRoute = "tickets"
                 var mode = route.split(":")[1]
                 Qt.callLater(function() { if (ticketsLoader.item) ticketsLoader.item.setWalletMode(mode) })
                 return
             }
-            if (route.indexOf("tickets:showcase") === 0) {
+            if (route === "tickets:poker" || route.indexOf("tickets:showcase") === 0) {
                 ticketForge.dismiss()
                 win.currentRoute = "tickets"
-                var tab = route.split(":")[2] || "inspect"
-                Qt.callLater(function() { if (ticketsLoader.item) ticketsLoader.item.openActiveTicketShowcase(tab) })
+                Qt.callLater(function() {
+                    if (ticketsLoader.item) {
+                        ticketsLoader.item.setWalletMode("archive")
+                        ticketsLoader.item.openActiveTicketShowcase()
+                    }
+                })
                 return
             }
             if (route.indexOf("tickets:forge") === 0) {

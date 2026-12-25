@@ -566,7 +566,7 @@ Item {
     // =========================================================================
     Rectangle {
         anchors.fill: parent
-        color: "#f806070a"
+        color: "#ff07080a"
         MouseArea {
             anchors.fill: parent
             // Only click outside dismisses if in pick_film or title editing closed
@@ -644,9 +644,9 @@ Item {
             spacing: 10
             VectorIcon { name: "aperture"; size: 16; color: "#e6c27a"; anchors.verticalCenter: parent.verticalCenter }
             Text {
-                text: "ATELIER FORGE · 票根锻造仪轨"
+                text: "票根锻造"
                 color: "#e6c27a"
-                font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.Bold; font.letterSpacing: 1.6
+                font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold; font.letterSpacing: 0.6
                 anchors.verticalCenter: parent.verticalCenter
             }
         }
@@ -720,14 +720,14 @@ Item {
                 Layout.fillWidth: true
                 spacing: 6
                 Text {
-                    text: "SELECT SCREENING REEL · 选择要锻造票根的影片"
+                    text: "选择影片"
                     color: "#d4b375"
-                    font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Bold; font.letterSpacing: 1.8
+                    font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
                 }
                 Text {
-                    text: "挑选一部影片开启 10 帧抽卡 + 可视化选帧 + 6 材质压印仪式"
+                    text: "选择要制作票根的影片，支持十帧抽取、时间轴选帧与六种材质压印"
                     color: "#f5f4f0"
-                    font.family: Theme.fontSans; font.pixelSize: 18; font.weight: Font.Bold
+                    font.family: Theme.fontSans; font.pixelSize: 17; font.weight: Font.DemiBold
                 }
             }
 
@@ -1405,10 +1405,16 @@ Item {
                 anchors.horizontalCenter: parent.horizontalCenter
                 spacing: 12
 
-                // 5-star quick selector
+                // 5-star quick selector (keyboard-accessible Left/Right & Tab)
                 Row {
+                    id: forgeStarRow
                     spacing: 4
                     anchors.verticalCenter: parent.verticalCenter
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Slider
+                    Accessible.name: "观影评分：" + forge.rating + " 星（共 5 星）"
+                    Keys.onLeftPressed: forge.rating = Math.max(1, forge.rating - 1)
+                    Keys.onRightPressed: forge.rating = Math.min(5, forge.rating + 1)
                     Repeater {
                         model: 5
                         Text {
@@ -1416,6 +1422,8 @@ Item {
                             text: "★"
                             font.pixelSize: 18
                             color: (index + 1) <= forge.rating ? "#f3d285" : "#3a3f4a"
+                            Accessible.role: Accessible.Button
+                            Accessible.name: (index + 1) + " 星"
                             MouseArea {
                                 anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                 onClicked: forge.rating = index + 1
@@ -1433,6 +1441,9 @@ Item {
                         verticalAlignment: TextInput.AlignVCenter
                         text: forge.noteText
                         color: "#f5f4f0"; font.pixelSize: 12; clip: true
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.EditableText
+                        Accessible.name: "观影短评"
                         onTextChanged: forge.noteText = text
                         Text {
                             visible: noteIn.text.length === 0
@@ -1885,8 +1896,13 @@ Item {
                         height: 68
                         radius: 10
                         color: sel ? "#28e6c27a" : (matMa.containsMouse ? "#1effffff" : "#12ffffff")
-                        border.width: sel ? 1.5 : 1
-                        border.color: sel ? modelData.rim : "#28ffffff"
+                        border.width: (sel || matBtn.activeFocus) ? 1.5 : 1
+                        border.color: sel ? modelData.rim : (matBtn.activeFocus ? Theme.borderFocus : "#28ffffff")
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.RadioButton
+                        Accessible.name: modelData.name + "，" + modelData.desc
+                        Keys.onReturnPressed: forge.triggerMaterialRoll(matBtn.modelData.id)
+                        Keys.onSpacePressed: forge.triggerMaterialRoll(matBtn.modelData.id)
                         scale: (matMa.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
                         Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                         Behavior on border.color { ColorAnimation { duration: 150 } }
