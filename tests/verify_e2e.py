@@ -672,12 +672,20 @@ def main() -> int:
             ):
                 shutil.copy2(verify_out / fname, ARTIFACTS_DIR / fname)
 
-        print("[8/9] Checking ZERO QML runtime errors (TypeError / ReferenceError) on stderr ...")
+        print("[8/9] Checking ZERO QML runtime errors/warnings (TypeError / ReferenceError / ShaderEffect / Row anchors / Window) on stderr ...")
         player_proc.terminate()
         _, player_stderr = player_proc.communicate(timeout=5)
-        qml_errors = [l for l in player_stderr.splitlines() if ("TypeError" in l or "ReferenceError" in l or "Unable to assign" in l)]
+        bad_markers = (
+            "TypeError",
+            "ReferenceError",
+            "Unable to assign",
+            "does not have a matching property",
+            "Cannot specify",
+            "only supports types derived from Item",
+        )
+        qml_errors = [l for l in player_stderr.splitlines() if any(m in l for m in bad_markers)]
         assert not qml_errors, f"QML runtime errors detected!\n" + "\n".join(qml_errors)
-        print("      ZERO QML runtime errors confirmed!")
+        print("      ZERO QML runtime errors/warnings confirmed!")
 
         print("[9/9] Verifying SIGTERM cleanly removes lumacinema-hub.sock ...")
         hub_proc.send_signal(signal.SIGTERM)

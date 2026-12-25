@@ -66,7 +66,7 @@ Item {
                 IconButton {
                     iconName: serversView.addDrawerOpen ? "close" : "plus"
                     label: serversView.addDrawerOpen ? "收起表单" : "连接服务器"
-                    compact: true; onDarkSurface: true
+                    compact: true; onDarkSurface: Theme.darkMode
                     accentFilled: !serversView.addDrawerOpen
                     outlined: serversView.addDrawerOpen
                     onClicked: serversView.addDrawerOpen = !serversView.addDrawerOpen

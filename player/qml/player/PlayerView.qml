@@ -11,6 +11,7 @@ Item {
     // Unified drawer state: "" | "hdr" | "subtitle" | "audio" | "info" | "channels" | "queue"
     property string activeDrawer: ""
     property bool showStatsOverlay: false
+    onShowStatsOverlayChanged: player.setStatsOverlayActive(showStatsOverlay)
     property bool chromeVisible: true
     property bool topBarHovered: false
     readonly property bool moreMenuOpen: controlBar.moreMenuOpen

@@ -44,10 +44,10 @@ Item {
     readonly property bool isLightCanvas: !Theme.darkMode
     readonly property bool showcaseOpen: pokerOverlay.open || annualPosterOpen || foliaWall.hasFocus
 
-    // 3D RhineLab motion state (smooth spring + traveling wave ripple; 0% CPU at rest!)
+    // 3D RhineLab motion state (smooth spring + traveling wave ripple; truly 0% CPU at rest!)
     property real animRowFocus: 0.0
     property real animLaneFocus: 0.0
-    property real animSelectedLift: 2.15
+    property real animSelectedLift: 2.25
     property real animHoverLift: 0.0
     property real waveClock: 0.0
     property var activeWaves: []   // [{ row, lane, startTime }]
@@ -240,16 +240,13 @@ Item {
         function onDarkModeChanged() { rhine3dCanvas.requestPaint() }
     }
 
-    // Smooth RhineLab motion driver: 60fps during spring lift/waves, ~30fps gentle 8s/13s idle breathing
-    property real idlePhase: 0.0
-    property real idlePaintAccum: 0.0
+    // Smooth on-demand RhineLab motion driver: truly stops (0% CPU) once springs & wave ripples settle!
     FrameAnimation {
         id: rhineMotionAnim
-        running: walletView.visible && walletView.pageIndex === 0 && !walletView.showcaseOpen && !Theme.reducedMotion
+        running: false
         onTriggered: {
             var dt = Math.min(0.05, Math.max(0.004, frameTime))
             walletView.waveClock += dt
-            walletView.idlePhase += dt
             var k = 1.0 - Math.exp(-8.5 * dt)
             walletView.animRowFocus += (walletView.focusedIndex - walletView.animRowFocus) * k
             walletView.animLaneFocus += (walletView.columnGroupIdx - walletView.animLaneFocus) * k
@@ -265,15 +262,20 @@ Item {
             }
             walletView.activeWaves = kept
 
-            var busy = kept.length > 0
-                       || Math.abs(walletView.focusedIndex - walletView.animRowFocus) > 0.002
-                       || Math.abs(walletView.columnGroupIdx - walletView.animLaneFocus) > 0.002
-                       || Math.abs(2.25 - walletView.animSelectedLift) > 0.004
-                       || Math.abs(targetHov - walletView.animHoverLift) > 0.004
-            walletView.idlePaintAccum += dt
-            if (busy || walletView.idlePaintAccum >= 0.032) {
-                walletView.idlePaintAccum = 0.0
+            rhine3dCanvas.requestPaint()
+
+            var settled = kept.length === 0
+                          && Math.abs(walletView.focusedIndex - walletView.animRowFocus) < 0.002
+                          && Math.abs(walletView.columnGroupIdx - walletView.animLaneFocus) < 0.002
+                          && Math.abs(2.25 - walletView.animSelectedLift) < 0.004
+                          && Math.abs(targetHov - walletView.animHoverLift) < 0.004
+            if (settled || !walletView.visible || walletView.pageIndex !== 0) {
+                walletView.animRowFocus = walletView.focusedIndex
+                walletView.animLaneFocus = walletView.columnGroupIdx
+                walletView.animSelectedLift = 2.25
+                walletView.animHoverLift = targetHov
                 rhine3dCanvas.requestPaint()
+                running = false
             }
         }
     }
@@ -572,7 +574,6 @@ Item {
                     var hovIdx = walletView.hoveredSlabIdx
                     var waves = walletView.activeWaves
                     var nowClock = walletView.waveClock
-                    var idleT = walletView.idlePhase
 
                     // Build visible slab instances covering full viewport edge-to-edge (8 columns x 39 rows)
                     var slabs = []
@@ -587,16 +588,13 @@ Item {
                             var isSel = isActiveLane && ((ticketCount > 0 && absRow === selIdx) || (ticketCount === 0 && absRow === 0))
                             var isHov = hasTicket && absRow === hovIdx && !isSel
 
-                            // RhineLab continuous shoulder + subtle 8s/13s sculptural breathing field (from DESIGN.md!)
+                            // RhineLab continuous shoulder contour (static at rest = 0% CPU!)
                             var dr = absRow - selRowF
                             var laneAttn = isActiveLane ? 1.0 : (Math.abs(laneRel) === 1 ? 0.34 : 0.14)
                             var shoulder = 0.48 * laneAttn * Math.exp(-(dr * dr) / 9.5)
-                            var breathe = Theme.reducedMotion ? 0.0
-                                          : (0.065 * Math.sin(idleT * 0.785 + absRow * 0.36 + laneRel * 0.85)
-                                             + 0.042 * Math.sin(idleT * 0.483 - absRow * 0.22 + laneRel * 0.55))
-                            var lift = shoulder + breathe
+                            var lift = shoulder
                             if (isSel) {
-                                lift = walletView.animSelectedLift + breathe * 0.35
+                                lift = walletView.animSelectedLift
                             } else if (isHov) {
                                 lift += walletView.animHoverLift
                             }

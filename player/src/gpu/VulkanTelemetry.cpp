@@ -163,9 +163,9 @@ void VulkanTelemetry::ensureInitialized() {
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "LumaCinema";
-    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, 0, 5, 0);
+    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, 0, 7, 0);
     appInfo.pEngineName = "LumaEngine";
-    appInfo.engineVersion = VK_MAKE_API_VERSION(0, 0, 5, 0);
+    appInfo.engineVersion = VK_MAKE_API_VERSION(0, 0, 7, 0);
     appInfo.apiVersion = loaderApi;
 
     VkInstanceCreateInfo createInfo{};
@@ -341,19 +341,25 @@ void VulkanTelemetry::refresh() {
         m_vramUsedMB = 0.0;
     }
 
-    // VK_EXT_memory_budget heapUsage only counts Vulkan allocations made by THIS process.
-    // Under Qt OpenGL + NVDEC/VAAPI playback, probe NVML / DRM sysfs for true GPU VRAM usage!
+    // VK_EXT_memory_budget heapBudget is ALREADY the remaining available budget for THIS process
+    // (minus other apps' VRAM usage), while heapUsage is THIS process's Vulkan usage.
+    // When heapUsage < 1 MB (OpenGL + NVDEC/VAAPI playback), probe NVML / DRM sysfs for system-wide
+    // VRAM used and compute freeMB from totalMB - sysUsedMB (NEVER double-subtract from heapBudget!).
+    bool usedIsSystemWide = false;
     if (m_vramUsedMB < 1.0) {
         double sysUsed = 0.0;
         double sysTotal = 0.0;
         if (probeSystemGpuVramMB(m_impl->nvml, m_impl->primaryPciBusId, sysUsed, sysTotal) && sysTotal > 0.0) {
             m_vramUsedMB = sysUsed;
+            usedIsSystemWide = true;
             if (m_vramTotalMB < 1.0) m_vramTotalMB = sysTotal;
             if (m_vramBudgetMB < 1.0) m_vramBudgetMB = sysTotal;
         }
     }
 
-    const double freeMB = std::max(0.0, m_vramBudgetMB - m_vramUsedMB);
+    const double freeMB = usedIsSystemWide
+                              ? std::max(0.0, m_vramTotalMB - m_vramUsedMB)
+                              : std::max(0.0, m_vramBudgetMB - m_vramUsedMB);
     if (freeMB >= 3500.0) {
         m_budgetTier = QStringLiteral("high-headroom");
         m_heavyAiAllowed = true;

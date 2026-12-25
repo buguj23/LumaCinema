@@ -80,6 +80,8 @@ Item {
                 property real tiltX: tearRoot.tearProgress * 0.85
                 property real tiltY: -0.2
                 property real hoverAmt: (cardHover.hovered || tearRoot.dragging) ? 0.9 : 0.35
+                property real pressWipe: 0.0
+                property real photoFlash: 0.0
                 property vector2d cardSize: Qt.vector2d(width, height)
                 property color accentColor: "#d99a26"
                 fragmentShader: "qrc:/luma/ticket_material.frag.qsb"

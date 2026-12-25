@@ -31,14 +31,26 @@ Item {
         onTriggered: hdr.entered = true
     }
 
-    // 1. Quiet Tinted Darkroom Surface
+    // Full-Bleed Atmospheric Header (seamless Darkroom Charcoal OR Light Cotton Ivory!)
     Rectangle {
         anchors.fill: parent
+        visible: Theme.darkMode
         gradient: Gradient {
             orientation: Gradient.Horizontal
             GradientStop { position: 0.0; color: Qt.darker(hdr.accentTint, 4.2) }
             GradientStop { position: 0.6; color: Qt.darker(hdr.accentTint, 3.4) }
             GradientStop { position: 1.0; color: "#0a0b0e" }
+        }
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        visible: !Theme.darkMode
+        gradient: Gradient {
+            orientation: Gradient.Horizontal
+            GradientStop { position: 0.0; color: "#f6f4ef" }
+            GradientStop { position: 0.6; color: "#f2efe8" }
+            GradientStop { position: 1.0; color: "#ede9e0" }
         }
     }
 
@@ -52,7 +64,7 @@ Item {
         asynchronous: true
         cache: true
         smooth: true
-        opacity: status === Image.Ready ? 0.24 : 0.0
+        opacity: status === Image.Ready ? (Theme.darkMode ? 0.24 : 0.09) : 0.0
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 420; easing.type: Easing.OutQuint } }
     }
 
@@ -61,9 +73,9 @@ Item {
         anchors.fill: parent
         gradient: Gradient {
             orientation: Gradient.Horizontal
-            GradientStop { position: 0.0;  color: Qt.rgba(0.035, 0.039, 0.047, 0.90) }
-            GradientStop { position: 0.55; color: Qt.rgba(0.035, 0.039, 0.047, 0.62) }
-            GradientStop { position: 1.0;  color: Qt.rgba(0.035, 0.039, 0.047, 0.40) }
+            GradientStop { position: 0.0;  color: Theme.darkMode ? Qt.rgba(0.035, 0.039, 0.047, 0.90) : Qt.rgba(0.957, 0.949, 0.929, 0.90) }
+            GradientStop { position: 0.55; color: Theme.darkMode ? Qt.rgba(0.035, 0.039, 0.047, 0.62) : Qt.rgba(0.957, 0.949, 0.929, 0.68) }
+            GradientStop { position: 1.0;  color: Theme.darkMode ? Qt.rgba(0.035, 0.039, 0.047, 0.40) : Qt.rgba(0.957, 0.949, 0.929, 0.45) }
         }
     }
 
@@ -72,10 +84,10 @@ Item {
         anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
         height: Math.round(parent.height * 0.48)
         gradient: Gradient {
-            GradientStop { position: 0.0;  color: "#00090a0c" }
-            GradientStop { position: 0.50; color: "#58090a0c" }
-            GradientStop { position: 0.88; color: Theme.darkMode ? "#e6090a0c" : "#dc090a0c" }
-            GradientStop { position: 1.0;  color: Theme.darkMode ? "#ff090a0c" : "#f2090a0c" }
+            GradientStop { position: 0.0;  color: Theme.darkMode ? "#00090a0c" : "#00f4f2ed" }
+            GradientStop { position: 0.50; color: Theme.darkMode ? "#58090a0c" : "#66f4f2ed" }
+            GradientStop { position: 0.88; color: Theme.darkMode ? "#e6090a0c" : "#e6f4f2ed" }
+            GradientStop { position: 1.0;  color: Theme.darkMode ? "#ff090a0c" : "#fff4f2ed" }
         }
     }
 
@@ -83,7 +95,7 @@ Item {
     Rectangle {
         visible: !Theme.darkMode
         anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-        height: 1; color: "#28090a0c"
+        height: 1; color: "#1c181714"
     }
 
     // 2. Title Block (Left) + Actions (Right)
@@ -107,7 +119,7 @@ Item {
                 visible: hdr.eyebrow.length > 0
                 width: parent.width
                 text: hdr.eyebrow
-                color: "#9aa2b1"
+                color: Theme.darkMode ? "#9aa2b1" : "#6b665d"
                 font.family: Theme.fontSans
                 font.pixelSize: 12
                 font.weight: Font.Normal
@@ -120,10 +132,10 @@ Item {
             Text {
                 width: parent.width
                 text: hdr.title
-                color: "#f7f6f2"
+                color: Theme.darkMode ? "#f7f6f2" : "#181714"
                 font.family: Theme.fontSans
                 font.pixelSize: 24
-                font.weight: Font.Bold
+                font.weight: Font.DemiBold
                 font.letterSpacing: -0.2
                 elide: Text.ElideRight
                 opacity: hdr.entered ? 1.0 : 0.0
@@ -139,7 +151,7 @@ Item {
                 visible: hdr.subtitle.length > 0
                 width: parent.width
                 text: hdr.subtitle
-                color: "#aeb6c4"
+                color: Theme.darkMode ? "#aeb6c4" : "#5a554c"
                 font.family: Theme.fontSans
                 font.pixelSize: 12
                 elide: Text.ElideRight

@@ -344,13 +344,22 @@ bool MpvPlayerController::detectLiveUrl(const QString &path) {
            clean.endsWith(QStringLiteral(".mpd"));
 }
 
+void MpvPlayerController::setStatsOverlayActive(bool active) {
+    if (m_statsOverlayActive == active) return;
+    m_statsOverlayActive = active;
+    syncTimers();
+}
+
 void MpvPlayerController::syncTimers() {
     const bool activeEmbedded = hasMedia() && !m_paused && !m_directHdrActive;
     if (activeEmbedded) {
         if (!m_progressTimer->isActive()) m_progressTimer->start();
-        if (!m_bitrateTimer->isActive()) m_bitrateTimer->start();
     } else {
         if (m_progressTimer->isActive()) m_progressTimer->stop();
+    }
+    if (activeEmbedded && m_statsOverlayActive) {
+        if (!m_bitrateTimer->isActive()) m_bitrateTimer->start();
+    } else {
         if (m_bitrateTimer->isActive()) m_bitrateTimer->stop();
     }
 }
@@ -388,8 +397,8 @@ void MpvPlayerController::initMpv() {
     mpv_set_option_string(m_mpv, "sub-auto", "fuzzy");
     mpv_set_option_string(m_mpv, "slang", "zh,chi,chs,cht,zho,en,eng");
     mpv_set_option_string(m_mpv, "alang", "ja,jpn,zh,chi,en,eng");
-    mpv_set_option_string(m_mpv, "demuxer-max-bytes", "256MiB");
-    mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "64MiB");
+    mpv_set_option_string(m_mpv, "demuxer-max-bytes", "64MiB");
+    mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "16MiB");
     mpv_set_option_string(m_mpv, "hdr-compute-peak", "yes");
     mpv_set_option_string(m_mpv, "tone-mapping", m_toneMapping.toUtf8().constData());
     mpv_set_option_string(m_mpv, "gamut-mapping-mode", m_gamutMode.toUtf8().constData());
@@ -1600,7 +1609,8 @@ void MpvPlayerController::applyCinemaToneCurve() {
 void MpvPlayerController::applySubtitleStyle() {
     const bool isHdr = m_mediaInfo.value(QStringLiteral("isHdr")).toBool();
     const int alpha = std::clamp(static_cast<int>(std::round(m_subBgOpacity * 255.0)), 0, 255);
-    const QString backColor = QStringLiteral("#%1000000").arg(alpha, 2, 16, QLatin1Char('0')).toUpper();
+    const QString alphaHex = QString::number(alpha, 16).rightJustified(2, QLatin1Char('0')).toUpper();
+    const QString backColor = QStringLiteral("#") + alphaHex + QStringLiteral("000000");
     const int secPos = (m_secondarySubPos == QStringLiteral("above")) ? std::max(10, m_subPos - 14) : 4;
     const QString hdrPeak = (m_hdrSubtitleDim && isHdr) ? QStringLiteral("sdr") : QStringLiteral("auto");
     const QString imgPeak = (m_hdrSubtitleDim && isHdr) ? QStringLiteral("sdr") : QStringLiteral("video");
@@ -1832,7 +1842,7 @@ void MpvPlayerController::applyInterpolationMode() {
                 if (m_hwdecEnabled) {
                     m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hwdec"), QStringLiteral("nvdec-copy,vaapi-copy,auto-copy")});
                 }
-                const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=4:concurrent-frames=4:user-data=%2")
+                const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=1:user-data=%2")
                                            .arg(script, buildH273ColorUserData());
                 m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(vfSpec)});
             }
@@ -1844,7 +1854,7 @@ void MpvPlayerController::applyInterpolationMode() {
                 if (m_hwdecEnabled) {
                     m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hwdec"), QStringLiteral("nvdec-copy,vaapi-copy,auto-copy")});
                 }
-                const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=4:concurrent-frames=4:user-data=%2")
+                const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=2:user-data=%2")
                                            .arg(script, buildH273ColorUserData());
                 m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(vfSpec)});
             }
@@ -1860,37 +1870,54 @@ void MpvPlayerController::applyInterpolationMode() {
         mpv_set_property_string(m_mpv, "vf", composeVf(QString()).toUtf8().constData());
         applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
         // Required prerequisites for mpv interpolation in embedded vo=libmpv (which cannot query compositor refresh directly!)
+        // Cap >65Hz panels at 60Hz by default so 240Hz laptops don't burn 3.2x CPU (override via LUMA_OVERSAMPLE_NATIVE_HZ=1).
         double hz = 60.0;
         if (auto *scr = QGuiApplication::primaryScreen()) {
             const qreal r = scr->refreshRate();
-            if (r >= 24.0 && r <= 360.0) hz = r;
+            if (r >= 24.0 && r <= 360.0) {
+                const bool allowNative = qEnvironmentVariableIntValue("LUMA_OVERSAMPLE_NATIVE_HZ") == 1;
+                hz = (!allowNative && r > 65.0) ? 60.0 : r;
+            }
         }
         mpv_set_property_string(m_mpv, "video-sync", "display-resample");
         mpv_set_property_string(m_mpv, "display-fps-override", QByteArray::number(hz, 'f', 2).constData());
         mpv_set_property_string(m_mpv, "interpolation", "yes");
         mpv_set_property_string(m_mpv, "tscale", "oversample");
     } else if (m_interpolationMode == QStringLiteral("rife") && m_rifeAvailable) {
+        // ORT CUDA allocates ~2.4 GB RSS inside the host process and can fault on dynamic teardown inside Qt OpenGL.
+        // Keep embedded playback safe by defaulting RIFE to isolated Direct HDR (opt-in via LUMA_ALLOW_EMBEDDED_RIFE=1).
+        const bool allowEmbeddedRife = qEnvironmentVariableIntValue("LUMA_ALLOW_EMBEDDED_RIFE") == 1;
         const QString script = shaderPath(QStringLiteral("luma_rife_interp.vpy"));
-        if (QFileInfo::exists(script)) {
+        if (allowEmbeddedRife && QFileInfo::exists(script)) {
             mpv_set_property_string(m_mpv, "interpolation", "no");
             mpv_set_property_string(m_mpv, "video-sync", "audio");
+            mpv_set_property_string(m_mpv, "display-fps-override", "0");
             if (m_hwdecEnabled) {
                 mpv_set_property_string(m_mpv, "hwdec", "nvdec-copy,vaapi-copy,auto-copy");
             }
-            const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=4:concurrent-frames=4:user-data=%2")
+            const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=1:user-data=%2")
                                        .arg(script, buildH273ColorUserData());
             mpv_set_property_string(m_mpv, "vf", composeVf(vfSpec).toUtf8().constData());
             return;
         }
+        qInfo().noquote() << "[LumaCinema RIFE] embedded mode guarded (use Direct HDR for isolated ORT CUDA RIFE, or set LUMA_ALLOW_EMBEDDED_RIFE=1)";
+        mpv_set_property_string(m_mpv, "vf", composeVf(QString()).toUtf8().constData());
+        mpv_set_property_string(m_mpv, "display-fps-override", "60.00");
+        mpv_set_property_string(m_mpv, "video-sync", "display-resample");
+        mpv_set_property_string(m_mpv, "interpolation", "yes");
+        mpv_set_property_string(m_mpv, "tscale", "oversample");
+        showOsd(QStringLiteral("RIFE 需在「HDR 直出」独立进程下运行 · 已平滑回退防抖动"));
+        return;
     } else if (m_interpolationMode == QStringLiteral("mvtools") && m_mvtoolsAvailable) {
         const QString script = shaderPath(QStringLiteral("luma_mvtools_interp.vpy"));
         if (QFileInfo::exists(script)) {
             mpv_set_property_string(m_mpv, "interpolation", "no");
             mpv_set_property_string(m_mpv, "video-sync", "audio");
+            mpv_set_property_string(m_mpv, "display-fps-override", "0");
             if (m_hwdecEnabled) {
                 mpv_set_property_string(m_mpv, "hwdec", "nvdec-copy,vaapi-copy,auto-copy");
             }
-            const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=4:concurrent-frames=4:user-data=%2")
+            const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=2:user-data=%2")
                                        .arg(script, buildH273ColorUserData());
             mpv_set_property_string(m_mpv, "vf", composeVf(vfSpec).toUtf8().constData());
             return;
@@ -1899,6 +1926,7 @@ void MpvPlayerController::applyInterpolationMode() {
         mpv_set_property_string(m_mpv, "vf", composeVf(QString()).toUtf8().constData());
         mpv_set_property_string(m_mpv, "interpolation", "no");
         mpv_set_property_string(m_mpv, "video-sync", "audio");
+        mpv_set_property_string(m_mpv, "display-fps-override", "0");
         applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
     }
 }
@@ -3133,6 +3161,7 @@ QVariantMap MpvPlayerController::dumpFrameTimings() const {
         out[QStringLiteral("p50FrameMs")] = pct(0.50);
         out[QStringLiteral("p95FrameMs")] = pct(0.95);
         out[QStringLiteral("p99FrameMs")] = pct(0.99);
+        out[QStringLiteral("maxFrameMs")] = samples.back();
         out[QStringLiteral("measuredFps")] = mean > 0.01 ? (1000.0 / mean) : 0.0;
     }
 

@@ -125,8 +125,8 @@ def _attach_scene_change_props(src_yuv, target_rgb):
         return target_rgb
 
 
-core.num_threads = 6
-core.max_cache_size = 1536
+core.num_threads = 4
+core.max_cache_size = 768
 
 c_fps = float(globals().get("container_fps", 0.0) or 0.0)
 if clip.fps_num <= 0 or clip.fps_den <= 0:
@@ -246,12 +246,13 @@ else:
                     has_cuda = False
                 if has_cuda:
                     streams = int(os.environ.get("LUMA_RIFE_STREAMS", "1") or "1")
+                    use_cg = os.environ.get("LUMA_RIFE_CUDA_GRAPH", "0").strip() == "1"
                     backend = vsmlrt.Backend.ORT_CUDA(
                         device_id=0,
                         num_streams=max(1, streams),
                         fp16=True,
                         cudnn_benchmark=False,
-                        use_cuda_graph=True,
+                        use_cuda_graph=use_cg,
                         verbosity=0,
                     )
                     backend_name = "vs-mlrt-ort-cuda"

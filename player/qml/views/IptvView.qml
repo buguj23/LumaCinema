@@ -66,12 +66,12 @@ Item {
             IconButton {
                 iconName: iptvView.importDrawerOpen ? "close" : "plus"
                 label: iptvView.importDrawerOpen ? "收起导入" : "导入直播源"
-                compact: true; onDarkSurface: true; accentFilled: !iptvView.importDrawerOpen; outlined: iptvView.importDrawerOpen
+                compact: true; onDarkSurface: Theme.darkMode; accentFilled: !iptvView.importDrawerOpen; outlined: iptvView.importDrawerOpen
                 onClicked: iptvView.importDrawerOpen = !iptvView.importDrawerOpen
             }
             IconButton {
                 visible: hub.iptvTotal > 0
-                iconName: "trash"; label: "清空"; compact: true; onDarkSurface: true; outlined: true
+                iconName: "trash"; label: "清空"; compact: true; onDarkSurface: Theme.darkMode; outlined: true
                 onClicked: iptvView.confirmClearIptv()
             }
         }

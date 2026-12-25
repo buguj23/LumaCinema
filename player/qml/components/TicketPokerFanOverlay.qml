@@ -327,33 +327,40 @@ Item {
             anchors.topMargin: 64; anchors.leftMargin: 36; anchors.rightMargin: 36
             height: 30
 
-            Row {
+            Item {
+                id: backBtnItem
                 anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                spacing: 12
+                width: backBtnRow.implicitWidth; height: 28
                 Accessible.role: Accessible.Button; Accessible.name: "返回票根阵列"
                 activeFocusOnTab: true
                 Keys.onReturnPressed: fanOverlay.dismiss()
                 Keys.onSpacePressed: fanOverlay.dismiss()
 
-                Text {
-                    text: "←"
-                    color: backMa.containsMouse ? fanOverlay.brass : fanOverlay.ink1
-                    font.pixelSize: 17; anchors.verticalCenter: parent.verticalCenter
-                }
-                Text {
-                    text: "返回档案阵列"
-                    color: backMa.containsMouse ? fanOverlay.brass : fanOverlay.ink1
-                    font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium; font.letterSpacing: 0.6
+                Row {
+                    id: backBtnRow
                     anchors.verticalCenter: parent.verticalCenter
-                }
-                Rectangle {
-                    height: 19; width: 30; color: "transparent"
-                    border.width: 1; border.color: fanOverlay.paperEdge
-                    anchors.verticalCenter: parent.verticalCenter
-                    Text { anchors.centerIn: parent; text: "ESC"; color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 9 }
+                    spacing: 12
+
+                    Text {
+                        text: "←"
+                        color: backMa.containsMouse ? fanOverlay.brass : fanOverlay.ink1
+                        font.pixelSize: 17; anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Text {
+                        text: "返回档案阵列"
+                        color: backMa.containsMouse ? fanOverlay.brass : fanOverlay.ink1
+                        font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium; font.letterSpacing: 0.6
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Rectangle {
+                        height: 19; width: 30; color: "transparent"
+                        border.width: 1; border.color: fanOverlay.paperEdge
+                        anchors.verticalCenter: parent.verticalCenter
+                        Text { anchors.centerIn: parent; text: "ESC"; color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 9 }
+                    }
                 }
                 MouseArea {
-                    id: backMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    id: backMa; anchors.fill: parent; anchors.margins: -4; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                     onClicked: fanOverlay.dismiss()
                 }
             }

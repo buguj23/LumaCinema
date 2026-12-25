@@ -73,8 +73,23 @@ Window {
         return f.hasOwnProperty("cursorPosition") || f.hasOwnProperty("selectionStart")
     }
 
+    readonly property bool forgeOpen: forgeLoader.item ? forgeLoader.item.open : false
+
+    function openTicketForge(path, title, specs, sourceId, ts, quote) {
+        forgeLoader.active = true
+        if (forgeLoader.item) {
+            forgeLoader.item.walletTargetX = topBarShell.walletTabCenterX()
+            forgeLoader.item.openFor(path, title, specs, sourceId, ts, quote)
+        }
+    }
+
+    function dismissTicketForge() {
+        if (forgeLoader.item) forgeLoader.item.dismiss()
+        Qt.callLater(function() { forgeLoader.active = false })
+    }
+
     readonly property bool anyModalOpen: confirmDlg.open
-                                      || ticketForge.open
+                                      || win.forgeOpen
                                       || openUrlModal.open
                                       || ctxMenu.open
                                       || (libLoader.item ? (libLoader.item.detailOpen || libLoader.item.showcaseOpen) : false)
@@ -344,7 +359,7 @@ Window {
             if (route === "theme:dark") { Theme.applyThemePreference("dark", desktop.systemDark); return }
             if (route === "theme:system") { Theme.applyThemePreference("system", desktop.systemDark); return }
             if (route === "tickets:archive" || route === "tickets:folia" || route === "tickets:folia_film" || route === "tickets:mosaic") {
-                ticketForge.dismiss()
+                win.dismissTicketForge()
                 win.currentRoute = "tickets"
                 var mode = route.split(":")[1]
                 Qt.callLater(function() {
@@ -359,7 +374,7 @@ Window {
                 return
             }
             if (route === "tickets:poker" || route.indexOf("tickets:showcase") === 0) {
-                ticketForge.dismiss()
+                win.dismissTicketForge()
                 win.currentRoute = "tickets"
                 Qt.callLater(function() {
                     if (ticketsLoader.item) {
@@ -374,42 +389,43 @@ Window {
                 var lib = hub.allLibraryItems.length > 0 ? hub.allLibraryItems : hub.libraryItems
                 var first = (lib && lib.length > 0) ? lib[0] : null
                 var fp = first ? (first.path || "") : (player.currentPath || "")
-                var ft = first ? (first.title || "Chou Kaguya-hime!") : (player.mediaTitle || "Chou Kaguya-hime!")
-                ticketForge.walletTargetX = topBarShell.walletTabCenterX()
-                ticketForge.openFor(fp, ft, "1080P · HEVC 10-bit · FLAC 24-bit", 0, 120.0, "")
+                var ft = first ? (first.title || "未命名影片") : (player.mediaTitle || "未命名影片")
+                win.openTicketForge(fp, ft, "1080P · HEVC 10-bit · FLAC 24-bit", 0, 120.0, "")
+                var tf = forgeLoader.item
+                if (!tf) return
                 if (sub === "title") {
-                    ticketForge.spiralProgress = 1.0
-                    ticketForge.stage = "title"
+                    tf.spiralProgress = 1.0
+                    tf.stage = "title"
                 } else if (sub === "draw") {
-                    ticketForge.spiralProgress = 1.0
-                    ticketForge.titleChars = Array.from(ft).slice(0, 28)
-                    ticketForge.stampedCharCount = ticketForge.titleChars.length
-                    ticketForge.titleStamped = true
-                    ticketForge.stage = "draw"
-                    ticketForge.gachaFlipped = true
+                    tf.spiralProgress = 1.0
+                    tf.titleChars = Array.from(ft).slice(0, 28)
+                    tf.stampedCharCount = tf.titleChars.length
+                    tf.titleStamped = true
+                    tf.stage = "draw"
+                    tf.gachaFlipped = true
                 } else if (sub === "custom") {
-                    ticketForge.spiralProgress = 1.0
-                    ticketForge.titleChars = Array.from(ft).slice(0, 28)
-                    ticketForge.stampedCharCount = ticketForge.titleChars.length
-                    ticketForge.titleStamped = true
-                    ticketForge.stage = "draw"
-                    ticketForge.gachaFlipped = true
-                    ticketForge.enterCustomVisualPicker()
+                    tf.spiralProgress = 1.0
+                    tf.titleChars = Array.from(ft).slice(0, 28)
+                    tf.stampedCharCount = tf.titleChars.length
+                    tf.titleStamped = true
+                    tf.stage = "draw"
+                    tf.gachaFlipped = true
+                    tf.enterCustomVisualPicker()
                 } else if (sub === "material") {
-                    ticketForge.spiralProgress = 1.0
-                    ticketForge.titleChars = Array.from(ft).slice(0, 28)
-                    ticketForge.stampedCharCount = ticketForge.titleChars.length
-                    ticketForge.titleStamped = true
-                    ticketForge.framePressedIn = true
-                    if (ticketForge.gachaCards.length > 0) ticketForge.finalStillPath = ticketForge.gachaCards[0].imagePath
-                    else if (first && (first.backdropPath || first.posterPath)) ticketForge.finalStillPath = first.backdropPath || first.posterPath
-                    ticketForge.stage = "material"
-                    ticketForge.triggerMaterialRoll("holo")
+                    tf.spiralProgress = 1.0
+                    tf.titleChars = Array.from(ft).slice(0, 28)
+                    tf.stampedCharCount = tf.titleChars.length
+                    tf.titleStamped = true
+                    tf.framePressedIn = true
+                    if (tf.gachaCards.length > 0) tf.finalStillPath = tf.gachaCards[0].imagePath
+                    else if (first && (first.backdropPath || first.posterPath)) tf.finalStillPath = first.backdropPath || first.posterPath
+                    tf.stage = "material"
+                    tf.triggerMaterialRoll("holo")
                 }
                 return
             }
             if (route.length > 0) {
-                ticketForge.dismiss()
+                win.dismissTicketForge()
                 if (win.currentRoute === route) win.syncRouteData(route)
                 else win.currentRoute = route
             }
@@ -474,7 +490,8 @@ Window {
     Shortcut { sequence: "Shift+N";     enabled: win.playerShortcutsReady; onActivated: {
         var next = !pipewire.nightModeEnabled
         pipewire.setNightModeEnabled(next)
-        hub.setSetting("pwNightMode", next ? "1" : "0")
+        hub.setSetting("nightMode", next ? "1" : "0")
+        hub.setSetting("dialogueBoostDb", next ? "4.0" : "0.0")
         player.showOsd(next ? "深夜独映模式已开启 · 对白增强 + 暗房微光" : "已退出深夜独映模式")
     } }
     Shortcut { sequence: "S";           enabled: win.playerShortcutsReady; onActivated: player.takeScreenshot("") }
@@ -499,7 +516,7 @@ Window {
         sequence: "Escape"
         onActivated: {
             if (confirmDlg.open) { confirmDlg.open = false; return }
-            if (ticketForge.open) { ticketForge.dismiss(); return }
+            if (win.forgeOpen) { win.dismissTicketForge(); return }
             if (openUrlModal.open) { openUrlModal.open = false; return }
             if (ctxMenu.open) { ctxMenu.dismiss(); return }
             if (libLoader.item && libLoader.item.showcaseOpen) { libLoader.item.closeShowcase(); return }
@@ -564,8 +581,7 @@ Window {
             }
             onOpenFileRequested: fileDialog.open()
             onOpenTicketModal: function(path, title, specs, sourceId, ts) {
-                ticketForge.walletTargetX = topBarShell.walletTabCenterX()
-                ticketForge.openFor(path, title, specs, sourceId, ts, "")
+                win.openTicketForge(path, title, specs, sourceId, ts, "")
             }
         }
 
@@ -742,12 +758,10 @@ Window {
                 active: win.currentRoute === "tickets"
                 sourceComponent: TicketWalletView {
                     onOpenNewTicketModal: {
-                        ticketForge.walletTargetX = topBarShell.walletTabCenterX()
-                        ticketForge.openFor("", "", "", 0, -1.0, "")
+                        win.openTicketForge("", "", "", 0, -1.0, "")
                     }
                     onOpenTicketFromScrapbook: function(path, title, timestampSec, quote) {
-                        ticketForge.walletTargetX = topBarShell.walletTabCenterX()
-                        ticketForge.openFor(path, title, "", 0, timestampSec, quote)
+                        win.openTicketForge(path, title, "", 0, timestampSec, quote)
                     }
                     onConfirmDeleteTicket: function(id, title) {
                         confirmDlg.ask("删除观影票根", "确定删除纪念票根「" + title + "」？", "删除", function() {
@@ -815,11 +829,7 @@ Window {
                 activeFilter: win.activeLibFilter
                 overDarkHero: (win.currentRoute === "library" && Theme.homeStyle !== "welcome" && win.libraryScrollY < Math.max(260, win.height - 92))
                               || (win.currentRoute === "tickets" && (!ticketsLoader.item || !ticketsLoader.item.isLightCanvas))
-                              || win.currentRoute === "iptv"
-                              || (win.currentRoute === "servers" && (Theme.darkMode || !serversLoader.item || serversLoader.item.scrollY < 140))
-                              || win.currentRoute === "history"
-                              || (win.currentRoute === "favorites" && (Theme.darkMode || !favLoader.item || favLoader.item.scrollY < 140))
-                              || win.currentRoute === "settings"
+                              || (Theme.darkMode && (win.currentRoute === "iptv" || win.currentRoute === "servers" || win.currentRoute === "history" || win.currentRoute === "favorites" || win.currentRoute === "settings"))
                 targetWindow: win
                 onRouteSelected: function(r) {
                     if (win.currentRoute === r) win.syncRouteData(r)
@@ -961,13 +971,22 @@ Window {
     }
 
     ConfirmDialog { id: confirmDlg }
-    TicketForgeOverlay {
-        id: ticketForge
-        onForgingCompleted: function() {
-            topBarShell.flashTicketTab()
-            hub.refreshTickets()
-            hub.refreshScrapbook()
-            win.currentRoute = "tickets"
+    Loader {
+        id: forgeLoader
+        anchors.fill: parent
+        z: 86
+        active: false
+        sourceComponent: TicketForgeOverlay {
+            onForgingCompleted: function() {
+                topBarShell.flashTicketTab()
+                hub.refreshTickets()
+                hub.refreshScrapbook()
+                win.currentRoute = "tickets"
+                Qt.callLater(function() { forgeLoader.active = false })
+            }
+            onDismissed: {
+                Qt.callLater(function() { forgeLoader.active = false })
+            }
         }
     }
     OpenUrlModal {

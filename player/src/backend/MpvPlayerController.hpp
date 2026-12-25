@@ -419,6 +419,7 @@ public:
 
     // Instrumentation
     void setRenderContextReady(bool ready);
+    Q_INVOKABLE void setStatsOverlayActive(bool active);
     QVariantMap dumpFrameTimings() const;
     QVariantMap inspectColorPipeline() const;
     QString shaderPath(const QString &filename) const;
@@ -611,6 +612,7 @@ private:
     QTimer *m_osdTimer = nullptr;
     QTimer *m_progressTimer = nullptr;
     QTimer *m_bitrateTimer = nullptr;
+    bool m_statsOverlayActive = false;
 };
 
 } // namespace luma

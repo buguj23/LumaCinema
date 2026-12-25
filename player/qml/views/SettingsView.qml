@@ -70,20 +70,22 @@ Item {
 
             Rectangle {
                 width: Math.min(240, settingsView.width * 0.28); height: 32; radius: 16
-                color: "#22ffffff"; border.width: 1
-                border.color: setSearch.activeFocus ? "#90ffffff" : "#26ffffff"
+                color: Theme.darkMode ? "#22ffffff" : "#ffffff"; border.width: 1
+                border.color: setSearch.activeFocus
+                              ? (Theme.darkMode ? "#90ffffff" : Theme.accent)
+                              : (Theme.darkMode ? "#26ffffff" : Theme.borderSubtle)
                 Row {
                     anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
-                    VectorIcon { name: "search"; size: 13; color: "#cfd4de"; anchors.verticalCenter: parent.verticalCenter }
+                    VectorIcon { name: "search"; size: 13; color: Theme.darkMode ? "#cfd4de" : Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
                     TextInput {
                         id: setSearch
                         width: parent.width - 24; anchors.verticalCenter: parent.verticalCenter
-                        color: "#f5f4f0"; font.pixelSize: 12; clip: true
+                        color: Theme.darkMode ? "#f5f4f0" : Theme.ink1; font.pixelSize: 12; clip: true
                         activeFocusOnTab: true
                         Accessible.role: Accessible.EditableText
                         Accessible.name: "搜索设置项"
                         onTextChanged: settingsView.filterText = text
-                        Text { visible: setSearch.text.length === 0; text: "搜索设置"; color: "#9ba3b2"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                        Text { visible: setSearch.text.length === 0; text: "搜索设置"; color: Theme.darkMode ? "#9ba3b2" : Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                     }
                 }
             }

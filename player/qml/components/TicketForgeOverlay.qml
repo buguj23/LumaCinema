@@ -576,21 +576,20 @@ Item {
         }
     }
 
-    // Faint warm golden-brass astronomical calibration astrolabe (quiet atmosphere, zero neon!)
+    // Faint warm golden-brass astronomical calibration astrolabe (cached once in GPU texture!)
     Canvas {
         id: astrolabeBg
         anchors.centerIn: parent
         width: Math.min(parent.width, parent.height) * 0.92
         height: width
         opacity: forge.stage === "pick_film" ? 0.16 : 0.34
+        layer.enabled: true
+        layer.smooth: true
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 360 } }
 
         property real dialAngle: 0.0
-        NumberAnimation on dialAngle {
-            running: forge.open && !Theme.reducedMotion
-            from: 0; to: 360; duration: 90000; loops: Animation.Infinite
-        }
-        rotation: dialAngle
+        // Static architectural brass astrolabe cached in GPU texture (0% idle CPU on 240Hz displays!)
+        rotation: 0
 
         onPaint: {
             var ctx = getContext("2d")

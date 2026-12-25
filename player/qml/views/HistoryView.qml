@@ -93,7 +93,7 @@ Item {
 
             IconButton {
                 visible: hub.historyItems.length > 0
-                iconName: "trash"; label: "清空记录"; compact: true; onDarkSurface: true; outlined: true
+                iconName: "trash"; label: "清空记录"; compact: true; onDarkSurface: Theme.darkMode; outlined: true
                 onClicked: histView.confirmClearHistory()
             }
 
@@ -101,7 +101,7 @@ Item {
                 SegmentedControl {
                     width: 244
                     height: 32
-                    onDarkSurface: true
+                    onDarkSurface: Theme.darkMode
                     currentValue: histView.statusFilter
                     options: [
                         { value: "all",      label: "全部" },

@@ -162,26 +162,32 @@ Item {
         easing.overshoot: 0.42
     }
 
+    readonly property bool textInputFocused: {
+        var w = libView.Window.window
+        var f = w ? w.activeFocusItem : null
+        return f !== null && f.cursorVisible !== undefined
+    }
+
     // Keyboard navigation on the full-screen Hero showcase (yields to any focused TextInput)
     Shortcut {
         sequence: "Left"
         enabled: libView.visible && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
                  && libView.heroPool.length > 1 && libView.currentScrollY < libView.heroFullHeight * 0.72
-                 && (!Window.activeFocusItem || Window.activeFocusItem.cursorVisible === undefined)
+                 && !libView.textInputFocused
         onActivated: libView.stepHero(-1)
     }
     Shortcut {
         sequence: "Right"
         enabled: libView.visible && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
                  && libView.heroPool.length > 1 && libView.currentScrollY < libView.heroFullHeight * 0.72
-                 && (!Window.activeFocusItem || Window.activeFocusItem.cursorVisible === undefined)
+                 && !libView.textInputFocused
         onActivated: libView.stepHero(1)
     }
     Shortcut {
         sequence: "Down"
         enabled: libView.visible && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
                  && Theme.homeStyle !== "welcome" && libView.currentScrollY < 16
-                 && (!Window.activeFocusItem || Window.activeFocusItem.cursorVisible === undefined)
+                 && !libView.textInputFocused
         onActivated: libView.scrollToLibrary()
     }
     property bool scanBarOpen: false

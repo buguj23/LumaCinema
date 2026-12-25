@@ -78,7 +78,6 @@ qt_add_qml_module(luma-cinema
         qml/components/ToggleSwitch.qml
         qml/components/SegmentedControl.qml
         qml/components/ConfirmDialog.qml
-        qml/components/TicketModal.qml
         qml/components/DropGuide.qml
         qml/components/OpenUrlModal.qml
         qml/components/ContextMenu.qml
@@ -86,7 +85,6 @@ qt_add_qml_module(luma-cinema
         qml/components/ProgressiveTopBar.qml
         qml/components/PosterCard.qml
         qml/components/TicketCard.qml
-        qml/components/TicketShowcaseModal.qml
         qml/components/TicketPokerFanOverlay.qml
         qml/components/FoliaStoryboardWall.qml
         qml/components/TicketTearOverlay.qml

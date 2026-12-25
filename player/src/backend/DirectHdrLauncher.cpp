@@ -3,6 +3,7 @@
 #include "core/UrlSanitizer.hpp"
 
 #include <QCoreApplication>
+#include <QDebug>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -271,11 +272,11 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
          << QStringLiteral("--input-ipc-server=%1").arg(m_ipcPath)
          << QStringLiteral("--title=LumaCinema · Direct HDR — %1").arg(p.mediaTitle);
 
-    // Modern mpv v0.42 linear HDR subtitle luminance cap (applies automatically when output is HDR, safe on cold start!)
-    if (p.hdrSubtitleDim) {
+    // Modern mpv v0.42 linear HDR subtitle luminance cap (only apply when source is HDR, matching embedded!)
+    if (p.isHdr && p.hdrSubtitleDim) {
         args << QStringLiteral("--sub-hdr-peak=sdr")
              << QStringLiteral("--image-subs-hdr-peak=sdr");
-    } else {
+    } else if (p.isHdr) {
         args << QStringLiteral("--sub-hdr-peak=auto")
              << QStringLiteral("--image-subs-hdr-peak=video");
     }
@@ -283,7 +284,8 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
         args << QStringLiteral("--sub-font=%1").arg(p.subFont.trimmed());
     }
     const int subBgAlpha = std::clamp(static_cast<int>(std::round(p.subBgOpacity * 255.0)), 0, 255);
-    args << QStringLiteral("--sub-back-color=#%1000000").arg(subBgAlpha, 2, 16, QLatin1Char('0')).toUpper();
+    const QString subAlphaHex = QString::number(subBgAlpha, 16).rightJustified(2, QLatin1Char('0')).toUpper();
+    args << (QStringLiteral("--sub-back-color=#") + subAlphaHex + QStringLiteral("000000"));
     args << QStringLiteral("--sub-ass-override=%1").arg(p.subAssPreserve ? QStringLiteral("no") : QStringLiteral("force"));
 
     if (p.secondarySubtitleTrack > 0) {
@@ -388,11 +390,15 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
              << QStringLiteral("--interpolation=yes")
              << QStringLiteral("--tscale=oversample");
     } else if (useVsInterp) {
-        QString vsFilter = QStringLiteral("vapoursynth=%1:buffered-frames=4:concurrent-frames=4").arg(p.interpScriptFile);
+        const bool isRife = (p.interpolationMode == QStringLiteral("rife"));
+        const QString vsFilter = isRife
+            ? QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=1").arg(p.interpScriptFile)
+            : QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=2").arg(p.interpScriptFile);
+        QString fullVs = vsFilter;
         if (!p.interpColorUserData.isEmpty()) {
-            vsFilter += QStringLiteral(":user-data=%1").arg(p.interpColorUserData);
+            fullVs += QStringLiteral(":user-data=%1").arg(p.interpColorUserData);
         }
-        vfChain << vsFilter;
+        vfChain << fullVs;
     }
     if (!vfChain.isEmpty()) {
         args << QStringLiteral("--vf=%1").arg(vfChain.join(QLatin1Char(',')));
@@ -420,8 +426,10 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
         m_ipcConnectTimer->stop();
         resetIpcSocket();
         QString stderrText;
+        QString stdoutText;
         if (m_proc) {
             stderrText = QString::fromUtf8(m_proc->readAllStandardError()).trimmed();
+            stdoutText = QString::fromUtf8(m_proc->readAllStandardOutput()).trimmed();
             m_proc->deleteLater();
             m_proc = nullptr;
         }
@@ -440,10 +448,14 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
         }
 
         if (exitStatus != QProcess::NormalExit || (exitCode != 0 && exitCode != 4)) {
-            QString summary = stderrText.section(QLatin1Char('\n'), -2).trimmed();
+            const QString combined = (!stderrText.isEmpty() ? stderrText : stdoutText);
+            QString summary = combined.section(QLatin1Char('\n'), -2).trimmed();
             if (summary.isEmpty()) {
                 summary = QStringLiteral("退出码 %1").arg(exitCode);
             }
+            qWarning().noquote() << "[LumaCinema DirectHDR] exited abnormally code=" << exitCode
+                                 << "status=" << exitStatus << "err=" << stderrText.left(400)
+                                 << "out=" << stdoutText.left(400);
             emit processError(QStringLiteral("Cinema Direct HDR 异常退出：%1").arg(summary));
         }
     });
@@ -465,11 +477,13 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
                 emit pausedChanged(true);
                 emit activeChanged(false);
             }
+            qWarning().noquote() << "[LumaCinema DirectHDR] FailedToStart bin=" << mpvBin;
             emit processError(QStringLiteral("无法启动 Cinema Direct HDR (%1)").arg(mpvBin));
         }
     });
 
     // Fully asynchronous QProcess::start + ordered persistent IPC socket!
+    qInfo().noquote() << "[LumaCinema DirectHDR] launching bin=" << mpvBin << "ipc=" << m_ipcPath;
     m_proc->start(mpvBin, args);
     m_active = true;
     m_ipcConnectTimer->start();

@@ -51,14 +51,10 @@ if clip.fps_num <= 0 or clip.fps_den <= 0:
 src_fps = float(clip.fps_num) / float(clip.fps_den)
 matrix, primaries, transfer, color_range = _parse_h273(globals().get("user_data", ""))
 
-has_dv_rpu = False
-try:
-    props0 = clip.get_frame(0).props
-    has_dv_rpu = ("_DolbyVisionRPU" in props0) or (matrix == 14)
-except Exception:
-    pass
+has_dv_rpu = (matrix == 14)
 
-if not hasattr(core, "mv") or clip.width > 1920 or clip.height > 1080 or src_fps >= 48.0 or has_dv_rpu:
+is_rgb = (clip.format is not None and clip.format.color_family == vs.RGB)
+if not hasattr(core, "mv") or is_rgb or clip.width > 1920 or clip.height > 1080 or src_fps >= 48.0 or has_dv_rpu:
     clip.set_output()
 else:
     work = clip
@@ -70,8 +66,8 @@ else:
             work = core.resize.Bicubic(work, format=vs.YUV420P16, range_in=color_range, range=color_range)
     t_num, t_den = _target_fps_pair(clip.fps_num, clip.fps_den, src_fps)
     sup = core.mv.Super(work, pel=1, hpad=16, vpad=16)
-    bvec = core.mv.Analyse(sup, blksize=16, isb=True, chroma=True, search=3, searchparam=1)
-    fvec = core.mv.Analyse(sup, blksize=16, isb=False, chroma=True, search=3, searchparam=1)
+    bvec = core.mv.Analyse(sup, blksize=16, isb=True, chroma=True, search=3, searchparam=2)
+    fvec = core.mv.Analyse(sup, blksize=16, isb=False, chroma=True, search=3, searchparam=2)
     out = core.mv.BlockFPS(work, sup, bvec, fvec, num=t_num, den=t_den, mode=3, ml=100.0, thscd1=300, thscd2=130)
     out = core.std.SetFrameProps(
         out,

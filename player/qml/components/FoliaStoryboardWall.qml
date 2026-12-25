@@ -90,16 +90,16 @@ Item {
 
     Connections {
         target: hub
-        function onForgeFramesReady(ok, path, durationSec, list, errMsg) {
-            if (!foliaWall.generatingFilmFrames || path !== foliaWall.filterMediaPath) return
+        function onForgeFramesReady(ok, list, durationSec) {
+            if (!foliaWall.generatingFilmFrames) return
+            var mp = foliaWall.filterMediaPath
+            var title = foliaWall.filterTitle || "未命名影片"
             foliaWall.generatingFilmFrames = false
-            if (ok && list && list.length > 0) {
+            if (ok && mp.length > 0 && list && list.length > 0) {
                 for (var i = 0; i < list.length; ++i) {
                     var f = list[i]
-                    if (f && f.imagePath) {
-                        hub.saveScrapbookFrame(path, foliaWall.filterTitle || "未命名影片",
-                                               Number(f.timestampSec || 0), String(f.imagePath),
-                                               "分镜 #" + (i + 1), "")
+                    if (f && f.timestampSec !== undefined) {
+                        hub.captureScrapbookFrame(mp, title, Number(f.timestampSec || 0), "", "分镜 #" + (i + 1))
                     }
                 }
                 hub.refreshScrapbook()
@@ -207,8 +207,8 @@ Item {
         return out
     }
 
-    readonly property int gridBlocksX: Math.max(3, Math.ceil(width / Math.max(300, blockW)) + 2)
-    readonly property int gridBlocksY: Math.max(3, Math.ceil(height / Math.max(240, blockH)) + 2)
+    readonly property int gridBlocksX: Math.max(2, Math.min(3, Math.ceil(width / Math.max(300, blockW)) + 1))
+    readonly property int gridBlocksY: Math.max(2, Math.min(3, Math.ceil(height / Math.max(240, blockH)) + 1))
 
     readonly property var wallTiles: {
         var list = frames
@@ -246,23 +246,26 @@ Item {
 
     HoverHandler { id: wallHover }
 
-    // Continuous Seamless Infinite Loop Driver (random straight 正 / diagonal 斜, eases down gently on hover/focus)
-    FrameAnimation {
-        id: foliaDriftAnim
-        running: foliaWall.wallActive && foliaWall.autoDrift && !foliaWall.hasFocus && foliaWall.frames.length > 0 && !Theme.reducedMotion
+    // Continuous Seamless Infinite Loop Driver (GPU Translate on single world container, clean 30Hz Timer instead of 240Hz FrameAnimation!)
+    Timer {
+        id: foliaDriftTimer
+        interval: 33
+        repeat: true
+        running: foliaWall.wallActive && foliaWall.autoDrift && !foliaWall.hasFocus
+                 && foliaWall.frames.length > 0 && !Theme.reducedMotion
+                 && (foliaWall.Window.window ? foliaWall.Window.window.active : true)
         onTriggered: {
-            var dt = Math.min(0.05, Math.max(0.004, frameTime))
-            foliaWall.driftCycleElapsed += dt
+            var stepDt = 0.033
+            foliaWall.driftCycleElapsed += stepDt
             if (foliaWall.driftCycleElapsed >= 16.0) {
                 foliaWall.pickRandomDrift(false)
             }
-            // Gently slow to 25% when cursor hovers to read a tile, full glide otherwise
             var speedScale = wallHover.hovered ? 0.28 : 1.0
-            var blend = 1.0 - Math.exp(-2.2 * dt)
+            var blend = 1.0 - Math.exp(-2.2 * stepDt)
             foliaWall.driftVx += (foliaWall.driftTargetVx * speedScale - foliaWall.driftVx) * blend
             foliaWall.driftVy += (foliaWall.driftTargetVy * speedScale - foliaWall.driftVy) * blend
-            foliaWall.camX = foliaWall.wrapMod(foliaWall.camX + foliaWall.driftVx * dt, foliaWall.periodW)
-            foliaWall.camY = foliaWall.wrapMod(foliaWall.camY + foliaWall.driftVy * dt, foliaWall.periodH)
+            foliaWall.camX = foliaWall.wrapMod(foliaWall.camX + foliaWall.driftVx * stepDt, foliaWall.periodW)
+            foliaWall.camY = foliaWall.wrapMod(foliaWall.camY + foliaWall.driftVy * stepDt, foliaWall.periodH)
         }
     }
 
@@ -343,8 +346,12 @@ Item {
     // =========================================================================
     Item {
         id: wallWorld
-        x: Math.round(-foliaWall.camX)
-        y: Math.round(-foliaWall.camY)
+        x: 0
+        y: 0
+        transform: Translate {
+            x: Math.round(-foliaWall.camX)
+            y: Math.round(-foliaWall.camY)
+        }
         width: foliaWall.blockW * foliaWall.gridBlocksX
         height: foliaWall.blockH * foliaWall.gridBlocksY
 
@@ -370,14 +377,15 @@ Item {
                     color: foliaWall.posterBg
                     clip: true
 
-                    // Storyboard still artwork
+                    // Storyboard still artwork (discrete sourceSize buckets prevent duplicate HD decodes!)
                     Image {
                         anchors.fill: parent
                         visible: !!(tileRoot.fr && tileRoot.fr.imagePath && tileRoot.fr.imagePath.length > 0)
                         source: (tileRoot.fr && tileRoot.fr.imagePath) ? ("file://" + tileRoot.fr.imagePath) : ""
                         fillMode: Image.PreserveAspectCrop
                         asynchronous: true
-                        sourceSize.width: tileRoot.modelData.large ? 640 : 380
+                        cache: true
+                        sourceSize.width: tileRoot.modelData.large ? 480 : 280
                         smooth: true
                     }
 
