@@ -1,6 +1,6 @@
 import QtQuick
 
-// Cinema Boarding-Pass Ticket Card with Movie Still Banner, 12-Point Barcode & Click-to-Showcase!
+// LumaCinema v0.6 — 4-Material Physical Cinema Ticket Card (QSB Material Shader + 96-Slice HD Movie Barcode)
 Item {
     id: ticket
     width: 356
@@ -8,9 +8,11 @@ Item {
 
     property var ticketData: ({})
     property int serialIndex: 1
-    property string themeStyle: "classic" // classic (暗金影院) | swiss (极简白卡) | film (胶片宽幕)
+    property string themeStyle: "classic" // classic (IMAX箔金) | swiss (Criterion棉纸) | film (35mm胶片) | hanken (映画半券)
     property bool exportingClean: false
     property string pendingExportAction: ""
+    property real hoverTiltX: 0.0
+    property real hoverTiltY: 0.0
     signal deleteRequested(int id)
     signal inspectRequested(var data, int serialIndex)
 
@@ -19,15 +21,18 @@ Item {
     readonly property bool hasPlayablePath: !!(ticketData.path && ticketData.path.length > 0)
     readonly property bool isSwiss: themeStyle === "swiss"
     readonly property bool isFilm: themeStyle === "film"
-    readonly property color cardBg: isSwiss ? "#f8f6f1" : (isFilm ? "#0c1220" : "#141720")
-    readonly property color cardBorder: isSwiss ? "#d8d3c8" : (isFilm ? "#44f59e0b" : "#44e6c27a")
-    readonly property color titleColor: isSwiss ? "#14161b" : "#f5f7fb"
-    readonly property color bodyColor: isSwiss ? "#3c414d" : "#cfd5e2"
-    readonly property color mutedColor: isSwiss ? "#757b88" : "#8f98aa"
-    readonly property color badgeBg: isSwiss ? "#e6ffffff" : (isFilm ? "#cc1c1408" : "#cc141720")
-    readonly property color badgeFg: isSwiss ? "#be123c" : (isFilm ? "#fbbf24" : "#f3d285")
-    readonly property color starColor: isSwiss ? "#d97706" : (isFilm ? "#f59e0b" : "#f3d285")
-    readonly property color perfColor: isSwiss ? "#c6c0b4" : (isFilm ? "#66f59e0b" : "#55e6c27a")
+    readonly property bool isHanken: themeStyle === "hanken"
+    readonly property real shaderMaterialMode: isSwiss ? 1.0 : (isFilm ? 2.0 : (isHanken ? 3.0 : 0.0))
+    readonly property color cardBg: isSwiss ? "#f6f3eb" : (isFilm ? "#0b0f19" : (isHanken ? "#f4efe2" : "#11131a"))
+    readonly property color cardBorder: isSwiss ? "#d8d2c5" : (isFilm ? "#4ce59b25" : (isHanken ? "#c9bea6" : "#4ce6c27a"))
+    readonly property color titleColor: (isSwiss || isHanken) ? "#16171c" : "#f5f7fb"
+    readonly property color bodyColor: (isSwiss || isHanken) ? "#3b404b" : "#cfd5e2"
+    readonly property color mutedColor: (isSwiss || isHanken) ? "#707582" : "#8f98aa"
+    readonly property color badgeBg: isSwiss ? "#e6ffffff" : (isFilm ? "#cc1c1408" : (isHanken ? "#e6b91c1c" : "#cc141720"))
+    readonly property color badgeFg: isSwiss ? "#be123c" : (isFilm ? "#fbbf24" : (isHanken ? "#ffffff" : "#f3d285"))
+    readonly property color starColor: (isSwiss || isHanken) ? "#c87a12" : (isFilm ? "#f59e0b" : "#f3d285")
+    readonly property color perfColor: isSwiss ? "#c6c0b4" : (isFilm ? "#66f59e0b" : (isHanken ? "#b91c1c" : "#55e6c27a"))
+    readonly property color ticketAccent: (barcodeList.length > 0) ? String(barcodeList[Math.floor(barcodeList.length / 2)]) : "#d99a26"
 
     function triggerCleanCapture(action) {
         exportingClean = true
@@ -122,7 +127,26 @@ Item {
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
+            onPositionChanged: function(m) {
+                ticket.hoverTiltX = Math.max(-1.0, Math.min(1.0, (m.x / Math.max(1, width)) * 2.0 - 1.0))
+                ticket.hoverTiltY = Math.max(-1.0, Math.min(1.0, (m.y / Math.max(1, height)) * 2.0 - 1.0))
+            }
+            onExited: { ticket.hoverTiltX = 0.0; ticket.hoverTiltY = 0.0 }
             onClicked: ticket.inspectRequested(ticket.ticketData, ticket.serialIndex)
+        }
+
+        // Physical QSB Material Surface Layer (IMAX laser foil / Criterion cotton / 35mm backlight / Japanese washi)
+        ShaderEffect {
+            anchors.fill: parent; anchors.margins: 1
+            z: 8
+            visible: !Theme.reducedMotion
+            property real materialMode: ticket.shaderMaterialMode
+            property real tiltX: ticket.exportingClean ? 0.25 : ticket.hoverTiltX
+            property real tiltY: ticket.exportingClean ? -0.15 : ticket.hoverTiltY
+            property real hoverAmt: ticket.exportingClean ? 0.5 : (cardMa.containsMouse ? 1.0 : 0.35)
+            property vector2d cardSize: Qt.vector2d(width, height)
+            property color accentColor: ticket.ticketAccent
+            fragmentShader: "qrc:/luma/ticket_material.frag.qsb"
         }
 
         Column {
@@ -194,7 +218,7 @@ Item {
                             color: ticket.badgeBg
                             Text {
                                 id: admitLbl; anchors.centerIn: parent
-                                text: ticket.isFilm ? "35MM · REEL" : (ticket.isSwiss ? "CINEMA PASS" : "ADMIT ONE")
+                                text: ticket.isFilm ? "35MM · REEL" : (ticket.isSwiss ? "CRITERION" : (ticket.isHanken ? "映画鑑賞券" : "IMAX · PASS"))
                                 color: ticket.badgeFg; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
                             }
                         }
@@ -292,25 +316,36 @@ Item {
                     }
                 }
 
-                // Dynamic Full-Duration 12-Point Movie Barcode Strip
+                // Dynamic Full-Duration 96-Slice HD Movie Barcode Strip (single-pass Canvas)
                 Item {
                     width: parent.width
                     height: 24
 
-                    Row {
+                    Rectangle {
                         anchors.fill: parent
-                        Repeater {
-                            model: ticket.barcodeList
-                            Item {
-                                required property int index
-                                required property string modelData
-                                readonly property bool isFirst: index === 0
-                                readonly property bool isLast: index === ticket.barcodeList.length - 1
-                                width: parent.width / Math.max(1, ticket.barcodeList.length)
-                                height: parent.height
-                                Rectangle { anchors.fill: parent; radius: (parent.isFirst || parent.isLast) ? 6 : 0; color: parent.modelData }
-                                Rectangle { visible: parent.isFirst && !parent.isLast; anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; width: Math.min(8, parent.width * 0.5); color: parent.modelData }
-                                Rectangle { visible: parent.isLast && !parent.isFirst; anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: Math.min(8, parent.width * 0.5); color: parent.modelData }
+                        radius: 6
+                        clip: true
+                        color: "#11131a"
+
+                        Canvas {
+                            id: cardBarcodeCanvas
+                            anchors.fill: parent
+                            onWidthChanged: requestPaint()
+                            Connections {
+                                target: ticket
+                                function onBarcodeListChanged() { cardBarcodeCanvas.requestPaint() }
+                            }
+                            onPaint: {
+                                var ctx = getContext("2d")
+                                ctx.clearRect(0, 0, width, height)
+                                var list = ticket.barcodeList
+                                if (!list || list.length === 0 || width <= 0) return
+                                var n = list.length
+                                var step = width / n
+                                for (var i = 0; i < n; ++i) {
+                                    ctx.fillStyle = String(list[i])
+                                    ctx.fillRect(Math.floor(i * step), 0, Math.ceil(step) + 1, height)
+                                }
                             }
                         }
                     }

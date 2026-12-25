@@ -13,13 +13,14 @@ layout(std140, binding = 0) uniform buf {
     float sdrBoost;         // 0.0..1.0 perceptual highlight expansion
     float hdrSat;           // 0.0..0.30 Oklab perceptual chroma boost
     float hdrAnalysisMode;  // 0=off, 1=false-color, 2=bottom-left luma waveform, 3=peak clipping & chroma
+    float outPrimaries;     // 0=Rec.709/sRGB, 1=Display P3, 2=BT.2020, 3=Adobe RGB
     vec2 texSize;           // viewport pixel dimensions
     vec4 vidRect;           // (left, top, width, height) normalized 0..1 of actual video picture
 };
 
 layout(binding = 1) uniform sampler2D source;
 
-// Reference cinema BT.1886 (gamma 2.4) EOTF & inverse EOTF — matches libmpv Rec.709 video workflow cleanly
+// Reference cinema BT.1886 (gamma 2.4) EOTF & inverse EOTF
 vec3 bt1886ToLinear(vec3 s) {
     return pow(max(s, vec3(0.0)), vec3(2.4));
 }
@@ -28,11 +29,35 @@ vec3 linearToBt1886(vec3 l) {
     return clamp(pow(max(l, vec3(0.0)), vec3(1.0 / 2.4)), 0.0, 1.0);
 }
 
-// Perceptually uniform Oklab transform (Björn Ottosson) — prevents hue shift & skin-tone skew
-vec3 linRec709ToOklab(vec3 c) {
-    float l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
-    float m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b;
-    float s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b;
+vec3 primariesLumaCoeff() {
+    int p = int(outPrimaries + 0.5);
+    if (p == 1) return vec3(0.22897456, 0.69173852, 0.07928691);
+    if (p == 2) return vec3(0.26270021, 0.67799807, 0.05930172);
+    if (p == 3) return vec3(0.29734498, 0.62736357, 0.07529146);
+    return vec3(0.21263901, 0.71516868, 0.07219232);
+}
+
+// Perceptually uniform D65-white-normalized Oklab transform (Rec.709, Display P3, BT.2020, Adobe RGB)
+vec3 linRgbToOklab(vec3 c) {
+    int p = int(outPrimaries + 0.5);
+    float l, m, s;
+    if (p == 1) {
+        l = 0.4813798544 * c.r + 0.4621183697 * c.g + 0.0565017758 * c.b;
+        m = 0.2288319449 * c.r + 0.6532168129 * c.g + 0.1179512422 * c.b;
+        s = 0.0839457557 * c.r + 0.2241652689 * c.g + 0.6918889754 * c.b;
+    } else if (p == 2) {
+        l = 0.6167557872 * c.r + 0.3601983994 * c.g + 0.0230458134 * c.b;
+        m = 0.2651330640 * c.r + 0.6358393641 * c.g + 0.0990275718 * c.b;
+        s = 0.1001026342 * c.r + 0.2039065194 * c.g + 0.6959908464 * c.b;
+    } else if (p == 3) {
+        l = 0.5764322615 * c.r + 0.3699132211 * c.g + 0.0536545174 * c.b;
+        m = 0.2963164739 * c.r + 0.5916761267 * c.g + 0.1120073994 * c.b;
+        s = 0.1234782548 * c.r + 0.2194986958 * c.g + 0.6570230494 * c.b;
+    } else {
+        l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
+        m = 0.2119034982 * c.r + 0.6806995452 * c.g + 0.1073969566 * c.b;
+        s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b;
+    }
     float l_ = pow(max(l, 0.0), 1.0 / 3.0);
     float m_ = pow(max(m, 0.0), 1.0 / 3.0);
     float s_ = pow(max(s, 0.0), 1.0 / 3.0);
@@ -43,23 +68,45 @@ vec3 linRec709ToOklab(vec3 c) {
     );
 }
 
-vec3 oklabToLinRec709(vec3 lab) {
+vec3 oklabToLinRgb(vec3 lab) {
+    int p = int(outPrimaries + 0.5);
     float l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
     float m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
     float s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
     float l = l_ * l_ * l_;
     float m = m_ * m_ * m_;
     float s = s_ * s_ * s_;
+    if (p == 1) {
+        return vec3(
+            +3.1277689867 * l - 2.2571357953 * m + 0.1293668086 * s,
+            -1.0910090474 * l + 2.4133317580 * m - 0.3223227107 * s,
+            -0.0260108132 * l - 0.5080413256 * m + 1.5340521389 * s
+        );
+    }
+    if (p == 2) {
+        return vec3(
+            +2.1399067357 * l - 1.2463895087 * m + 0.1064827730 * s,
+            -0.8847358625 * l + 2.1632309819 * m - 0.2784951194 * s,
+            -0.0485737580 * l - 0.4545031429 * m + 1.5030769009 * s
+        );
+    }
+    if (p == 3) {
+        return vec3(
+            +2.5540368479 * l - 1.6219762025 * m + 0.0679393546 * s,
+            -1.2684380041 * l + 2.6097574004 * m - 0.3413193963 * s,
+            -0.0562347472 * l - 0.5670418341 * m + 1.6232765812 * s
+        );
+    }
     return vec3(
-        +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        +4.0767416613 * l - 3.3077115901 * m + 0.2309699287 * s,
+        -1.2684380041 * l + 2.6097574004 * m - 0.3413193963 * s,
+        -0.0041960865 * l - 0.7034186144 * m + 1.7076147009 * s
     );
 }
 
 // Constant-hue Oklab gamut clipping (prevents Abney hue skew on saturated highlights)
-vec3 oklabToGamutLinRec709(vec3 lab) {
-    vec3 rgb = oklabToLinRec709(lab);
+vec3 oklabToGamutLinRgb(vec3 lab) {
+    vec3 rgb = oklabToLinRgb(lab);
     if (min(rgb.r, min(rgb.g, rgb.b)) >= 0.0 && max(rgb.r, max(rgb.g, rgb.b)) <= 1.0) {
         return rgb;
     }
@@ -67,20 +114,21 @@ vec3 oklabToGamutLinRec709(vec3 lab) {
     float hi = 1.0;
     for (int i = 0; i < 6; ++i) {
         float mid = 0.5 * (lo + hi);
-        vec3 cand = oklabToLinRec709(vec3(lab.x, lab.yz * mid));
+        vec3 cand = oklabToLinRgb(vec3(lab.x, lab.yz * mid));
         if (min(cand.r, min(cand.g, cand.b)) >= 0.0 && max(cand.r, max(cand.g, cand.b)) <= 1.0) {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    return clamp(oklabToLinRec709(vec3(lab.x, lab.yz * lo)), 0.0, 1.0);
+    return clamp(oklabToLinRgb(vec3(lab.x, lab.yz * lo)), 0.0, 1.0);
 }
 
 // Hue-preserving linear tone lift + highlight expansion + Oklab constant-hue chroma boost
 vec3 applyToneAndColorLinear(vec3 lin) {
+    vec3 lumaCoeff = primariesLumaCoeff();
     if (toneLift > 1.001) {
-        float L = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        float L = dot(lin, lumaCoeff);
         if (L > 1e-5 && L < 0.999) {
             float fL = (toneLift * L) / (1.0 + (toneLift - 1.0) * L);
             vec3 scaled = lin * (fL / L);
@@ -89,17 +137,17 @@ vec3 applyToneAndColorLinear(vec3 lin) {
         }
     }
     if (sdrBoost > 0.001) {
-        float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        float y = dot(lin, lumaCoeff);
         float knee = smoothstep(0.35, 0.95, y);
         vec3 scaled = lin * (1.0 + knee * sdrBoost * 0.45);
         float peak = max(scaled.r, max(scaled.g, scaled.b));
         lin = (peak > 1.0) ? (scaled / peak) : scaled;
     }
     if (hdrSat > 0.001) {
-        vec3 lab = linRec709ToOklab(lin);
+        vec3 lab = linRgbToOklab(lin);
         float chromaRoll = 1.0 - 0.35 * smoothstep(0.75, 1.0, lab.x);
         lab.yz *= (1.0 + hdrSat * 1.15 * chromaRoll);
-        lin = oklabToGamutLinRec709(lab);
+        lin = oklabToGamutLinRgb(lab);
     }
     return lin;
 }
@@ -172,8 +220,9 @@ void main() {
     }
 
     int mode = int(hdrAnalysisMode + 0.5);
+    vec3 meterLuma = primariesLumaCoeff();
     if (mode == 1 && !isSplitDivider) {
-        float linY = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        float linY = dot(lin, meterLuma);
         float ire = linearToBt1886(vec3(linY)).r;
         col = mix(col, falseColorLut(ire), 0.78);
     } else if (mode == 2) {
@@ -191,7 +240,7 @@ void main() {
                 float sy = vidRect.y + ((float(i) + 0.5) / 48.0) * vidRect.w;
                 vec3 rawLin = bt1886ToLinear(clamp(texture(source, vec2(sampleX, sy)).rgb, 0.0, 1.0));
                 vec3 sLin = (abActive > 0.5 && local.x < abSplitX) ? rawLin : applyToneAndColorLinear(rawLin);
-                float sl = linearToBt1886(vec3(dot(sLin, vec3(0.2126, 0.7152, 0.0722)))).r;
+                float sl = linearToBt1886(vec3(dot(sLin, meterLuma))).r;
                 trace += smoothstep(0.038, 0.0, abs(sl - targetY)) * 0.13;
             }
             vec3 traceCol = mix(vec3(0.20, 0.88, 0.64), vec3(0.98, 0.72, 0.22), smoothstep(0.65, 0.95, targetY));
@@ -200,7 +249,7 @@ void main() {
             if (min(edge.x, edge.y) < 0.009) col = mix(col, vec3(0.88, 0.91, 0.96), 0.42);
         }
     } else if (mode == 3 && !isSplitDivider) {
-        float linY = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        float linY = dot(lin, meterLuma);
         float ire = linearToBt1886(vec3(linY)).r;
         float cmax = max(col.r, max(col.g, col.b));
         vec3 mono = vec3(ire * 0.62);

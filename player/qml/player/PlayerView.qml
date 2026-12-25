@@ -64,6 +64,34 @@ Item {
     property string nextEpDismissedForPath: ""
     property real watchedSeconds: 0.0
     property string watchedPath: ""
+    property int pausedClockTick: 0
+    property string activeAspectGuide: "off"
+    readonly property bool midnightMode: !!(pipewire && pipewire.nightModeEnabled)
+
+    function captureScrapbookMoment() {
+        if (!player.hasMedia || player.isAudioOnly || player.isLiveStream) return
+        var subLine = player.currentSubtitleText()
+        if (!Theme.reducedMotion) shutterFlashAnim.restart()
+        hub.captureScrapbookFrame(player.currentPath, player.mediaTitle, player.position, subLine, "")
+    }
+
+    function computeEndingAtLabel(tick) {
+        if (!player.hasMedia || player.duration <= 30 || player.isLiveStream) return ""
+        var remSec = Math.max(0, (player.duration - player.position) / Math.max(0.25, player.speed))
+        var remMin = Math.max(1, Math.round(remSec / 60))
+        var finish = new Date(Date.now() + remSec * 1000)
+        var hh = String(finish.getHours()).padStart(2, "0")
+        var mm = String(finish.getMinutes()).padStart(2, "0")
+        return "将在 " + hh + ":" + mm + " 散场 · 剩余 " + remMin + " 分钟"
+    }
+
+    Timer {
+        id: pausedClockTimer
+        interval: 15000
+        repeat: true
+        running: player.hasMedia && player.paused && !player.isLiveStream && !player.isAudioOnly
+        onTriggered: playerRoot.pausedClockTick += 1
+    }
 
     readonly property bool nextEpCountdownActive: player.hasMedia
                                                   && !player.isAudioOnly
@@ -85,14 +113,23 @@ Item {
             parts.push(vc)
         }
         if ((player.mediaInfo.width || 0) > 0 && (player.mediaInfo.height || 0) > 0) {
-            parts.push(player.mediaInfo.width + "×" + player.mediaInfo.height)
+            var res = player.mediaInfo.width + "×" + player.mediaInfo.height
+            var fpsVal = Number(player.mediaInfo.fps || 0)
+            if (fpsVal > 1.0) res += "@" + fpsVal.toFixed(fpsVal % 1 > 0.05 ? 3 : 0)
+            parts.push(res)
         }
+        parts.push(player.mediaInfo.isHdr ? (player.hdrFormatTag || "HDR") : "SDR")
+        var prim = (player.effectiveTargetPrimaries || "").toLowerCase()
+        if (prim.indexOf("p3") >= 0) parts.push("DP3")
+        else if (prim.indexOf("2020") >= 0) parts.push("BT.2020")
+        else if (prim.indexOf("adobe") >= 0) parts.push("AdobeRGB")
+        else parts.push("Rec.709")
+        parts.push(player.directHdrActive ? "Vulkan gpu-next" : "libmpv")
         if (player.mediaInfo.audioCodec) {
             var ac = player.mediaInfo.audioCodec.toUpperCase()
             if ((player.mediaInfo.audioBitDepth || 0) >= 24) ac += " " + player.mediaInfo.audioBitDepth + "-bit"
-            parts.push(ac)
+            parts.push("PW " + ac)
         }
-        parts.push(player.mediaInfo.isHdr ? (player.hdrFormatTag || "HDR") : "SDR")
         return parts.join(" · ")
     }
 
@@ -172,6 +209,9 @@ Item {
             if (player.currentPath !== playerRoot.watchedPath) {
                 playerRoot.watchedPath = player.currentPath
                 playerRoot.watchedSeconds = 0.0
+                if (player.currentPath.length > 0 && !player.isAudioOnly && !Theme.reducedMotion) {
+                    cinemaOpeningAnim.restart()
+                }
             }
             if (player.currentPath !== playerRoot.ticketCueShownForPath) {
                 playerRoot.ticketCueVisible = false
@@ -181,7 +221,7 @@ Item {
             var minWatch = Math.min(30.0, player.duration * 0.5)
             if (!player.isLiveStream && !player.isAudioOnly && player.duration >= 15.0 &&
                 playerRoot.watchedSeconds >= minWatch &&
-                player.position >= player.duration * 0.92 &&
+                player.position >= player.duration * 0.90 &&
                 player.currentPath.length > 0 &&
                 player.currentPath !== playerRoot.ticketCueShownForPath) {
                 playerRoot.ticketCueShownForPath = player.currentPath
@@ -474,6 +514,7 @@ Item {
             property real sdrBoost: player.sdrToHdrEnabled ? (player.sdrToHdrPeak / 1000.0) : 0.0
             property real hdrSat: player.hdrSaturation / 100.0
             property real hdrAnalysisMode: player.hdrAnalysisMode
+            property real outPrimaries: player.shaderOutPrimaries
             property vector2d texSize: Qt.vector2d(Math.max(1, width), Math.max(1, height))
             property vector4d vidRect: Qt.vector4d(
                 player.videoRect.x,
@@ -743,6 +784,142 @@ Item {
             }
         }
 
+        // Cinema Opening Lights-Dim Aperture (0.45s soft curtain fade on film start)
+        Rectangle {
+            id: cinemaOpeningCurtain
+            z: 28
+            anchors.fill: parent
+            color: "#040507"
+            opacity: 0.0
+            visible: opacity > 0.005
+
+            SequentialAnimation {
+                id: cinemaOpeningAnim
+                PropertyAction { target: cinemaOpeningCurtain; property: "opacity"; value: 0.92 }
+                PauseAnimation { duration: 70 }
+                NumberAnimation { target: cinemaOpeningCurtain; property: "opacity"; to: 0.0; duration: 450; easing.type: Easing.OutCubic }
+            }
+        }
+
+        // Tactile Camera Shutter Flash when capturing a Frame Scrapbook moment (Shift+G)
+        Rectangle {
+            id: shutterFlashOverlay
+            z: 44
+            anchors.fill: parent
+            color: "#faf8f2"
+            opacity: 0.0
+            visible: opacity > 0.005
+            SequentialAnimation {
+                id: shutterFlashAnim
+                NumberAnimation { target: shutterFlashOverlay; property: "opacity"; to: 0.34; duration: 45; easing.type: Easing.OutQuad }
+                NumberAnimation { target: shutterFlashOverlay; property: "opacity"; to: 0.0; duration: 165; easing.type: Easing.OutCubic }
+            }
+        }
+
+        // Cinema Viewfinder Optical Safe-Frame Reticle Overlay (2.39:1 / 1.85:1 / 4:3)
+        Item {
+            id: aspectGuideOverlay
+            z: 22
+            anchors.fill: parent
+            visible: playerRoot.showStatsOverlay && playerRoot.activeAspectGuide !== "off" && !player.isAudioOnly && !player.directHdrActive
+            readonly property real targetAspect: playerRoot.activeAspectGuide === "2.39" ? 2.39
+                                               : (playerRoot.activeAspectGuide === "1.85" ? 1.85 : (4.0 / 3.0))
+            readonly property real stageAspect: height > 0 ? (width / height) : 1.777
+            readonly property real boxW: stageAspect >= targetAspect ? (height * targetAspect) : width
+            readonly property real boxH: stageAspect >= targetAspect ? height : (width / targetAspect)
+
+            Item {
+                anchors.centerIn: parent
+                width: aspectGuideOverlay.boxW
+                height: aspectGuideOverlay.boxH
+
+                // Outer razor-thin cinema frame border
+                Rectangle {
+                    anchors.fill: parent
+                    color: "transparent"
+                    border.width: 1
+                    border.color: "#5ce8b44c"
+                }
+
+                // 4 Optical ARRI Corner Reticle Brackets
+                Rectangle { x: -1; y: -1; width: 20; height: 2; color: "#e8b44c" }
+                Rectangle { x: -1; y: -1; width: 2; height: 20; color: "#e8b44c" }
+                Rectangle { anchors.right: parent.right; anchors.rightMargin: -1; y: -1; width: 20; height: 2; color: "#e8b44c" }
+                Rectangle { anchors.right: parent.right; anchors.rightMargin: -1; y: -1; width: 2; height: 20; color: "#e8b44c" }
+                Rectangle { x: -1; anchors.bottom: parent.bottom; anchors.bottomMargin: -1; width: 20; height: 2; color: "#e8b44c" }
+                Rectangle { x: -1; anchors.bottom: parent.bottom; anchors.bottomMargin: -1; width: 2; height: 20; color: "#e8b44c" }
+                Rectangle { anchors.right: parent.right; anchors.rightMargin: -1; anchors.bottom: parent.bottom; anchors.bottomMargin: -1; width: 20; height: 2; color: "#e8b44c" }
+                Rectangle { anchors.right: parent.right; anchors.rightMargin: -1; anchors.bottom: parent.bottom; anchors.bottomMargin: -1; width: 2; height: 20; color: "#e8b44c" }
+
+                // Subtle center crosshair
+                Rectangle { anchors.centerIn: parent; width: 12; height: 1; color: "#55e8b44c" }
+                Rectangle { anchors.centerIn: parent; width: 1; height: 12; color: "#55e8b44c" }
+
+                // Corner ratio readout tag
+                Text {
+                    anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 8
+                    text: playerRoot.activeAspectGuide + (playerRoot.activeAspectGuide.indexOf(":") < 0 ? ":1" : "") + " FRAME GUIDE"
+                    color: "#cce8b44c"; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
+                }
+            }
+        }
+
+        // Warm Paused Human Readout ("将在 HH:MM 散场 · 剩余 X 分钟")
+        Rectangle {
+            id: endingAtPlaque
+            z: 32
+            readonly property bool shown: player.hasMedia
+                                       && player.paused
+                                       && !player.isLiveStream
+                                       && !player.isAudioOnly
+                                       && !player.directHdrActive
+                                       && player.duration > 30
+                                       && playerRoot.activeDrawer === ""
+                                       && !playerRoot.ticketCueVisible
+                                       && !playerRoot.nextEpCountdownActive
+            opacity: shown ? (playerRoot.midnightMode ? 0.68 : 0.94) : 0.0
+            visible: opacity > 0.01
+            anchors.right: parent.right
+            anchors.rightMargin: 22
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: playerRoot.bottomSafeMargin + 10
+            height: 30
+            width: endingAtRow.implicitWidth + 22
+            radius: 15
+            color: playerRoot.midnightMode ? "#d8060709" : "#dc0b0c10"
+            border.width: 1
+            border.color: playerRoot.midnightMode ? "#20ffffff" : "#2effffff"
+            Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+
+            // Directional top highlight
+            Rectangle {
+                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.topMargin: 1
+                height: 1; color: "#22ffffff"
+            }
+
+            Row {
+                id: endingAtRow
+                anchors.centerIn: parent
+                spacing: 8
+                Rectangle {
+                    width: 5; height: 5; radius: 2.5
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: playerRoot.midnightMode ? "#94a3b8" : "#e8b44c"
+                }
+                Text {
+                    text: {
+                        var base = playerRoot.computeEndingAtLabel(playerRoot.pausedClockTick)
+                        return playerRoot.midnightMode ? ("深夜放映 · " + base) : base
+                    }
+                    color: playerRoot.midnightMode ? "#a8b0be" : "#e6e8ee"
+                    font.family: Theme.fontSans
+                    font.pixelSize: 11
+                    font.weight: Font.Medium
+                }
+            }
+        }
+
         // P1-9: Centered Fatal Playback / Stream 404 Error Overlay with Reconnect action (when no video frame is active)
         Item {
             z: 43
@@ -838,7 +1015,7 @@ Item {
             anchors.rightMargin: 22
         }
 
-        // Shift+I Live Playback Telemetry & 60s Bitrate Sparkline HUD
+        // Shift+I Live Playback Telemetry & ARRI/Sony Venice Cinema Viewfinder HUD
         StatsOverlay {
             id: statsHud
             z: 35
@@ -847,6 +1024,8 @@ Item {
             anchors.left: parent.left
             anchors.topMargin: playerRoot.topSafeMargin + 2
             anchors.leftMargin: 16
+            aspectGuide: playerRoot.activeAspectGuide
+            onAspectGuidePicked: function(g) { playerRoot.activeAspectGuide = g }
             onCloseRequested: playerRoot.showStatsOverlay = false
         }
 
@@ -968,28 +1147,21 @@ Item {
             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: player.replayFromStart() }
         }
 
-        // TicketCue Auto-Prompt near end of film (once per film!)
-        Rectangle {
-            z: 34
-            visible: playerRoot.ticketCueVisible && playerRoot.activeDrawer === ""
-            anchors.top: parent.top; anchors.right: parent.right
-            anchors.topMargin: playerRoot.topSafeMargin + 4; anchors.rightMargin: 18
-            height: 40; width: tcRow.implicitWidth + 24; radius: 20
-            color: "#eb14161c"; border.width: 1; border.color: "#60f59e0b"
-            Row {
-                id: tcRow
-                anchors.centerIn: parent; spacing: 10
-                VectorIcon { name: "ticket"; size: 15; color: Theme.badgeHdr; anchors.verticalCenter: parent.verticalCenter }
-                Text { text: "观影即将完成 · 生成纪念票根？"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
-                IconButton {
-                    label: "生成"; compact: true; buttonHeight: 26; accentFilled: true
-                    onClicked: {
-                        playerRoot.ticketCueVisible = false
-                        playerRoot.openTicketModal(player.currentPath, player.mediaTitle, playerRoot.buildTicketSpecs(), player.currentSourceId, player.position)
-                    }
-                }
-                IconButton { iconName: "close"; compact: true; buttonHeight: 24; onDarkSurface: true; onClicked: playerRoot.ticketCueVisible = false }
+        // Tactile Drag-to-Tear End-Credits Cinema Ticket Ritual (>=90% runtime, once per film!)
+        TicketTearOverlay {
+            z: 36
+            active: playerRoot.ticketCueVisible && playerRoot.activeDrawer === ""
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.topMargin: playerRoot.topSafeMargin + 8
+            anchors.rightMargin: 12
+            filmTitle: player.mediaTitle
+            specsLine: playerRoot.buildTicketSpecs()
+            onTearCompleted: {
+                playerRoot.ticketCueVisible = false
+                playerRoot.openTicketModal(player.currentPath, player.mediaTitle, playerRoot.buildTicketSpecs(), player.currentSourceId, player.position)
             }
+            onDismissed: playerRoot.ticketCueVisible = false
         }
 
         // Chapter-Aware Skip Intro / Outro / Next Episode Pill
@@ -1173,8 +1345,25 @@ Item {
             IconButton { visible: !player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "camera"; label: "截取当前画面 (S)"; onClicked: { player.takeScreenshot(""); playerRoot.contextMenuOpen = false } }
             IconButton {
                 visible: player.hasMedia && !player.isAudioOnly && !player.isLiveStream && player.currentPath.indexOf("://") < 0
+                width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "palette"; label: "定格名场面 · 分镜本 (Shift+G)"
+                onClicked: { playerRoot.contextMenuOpen = false; playerRoot.captureScrapbookMoment() }
+            }
+            IconButton {
+                visible: player.hasMedia && !player.isAudioOnly && !player.isLiveStream && player.currentPath.indexOf("://") < 0
                 width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "gallery"; label: "截取当前帧设为展示封面"
                 onClicked: { playerRoot.contextMenuOpen = false; hub.captureStillAsCover(player.currentPath, player.position) }
+            }
+            IconButton {
+                width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "moon"
+                label: playerRoot.midnightMode ? "退出深夜独映模式 (Shift+N)" : "开启深夜独映模式 (Shift+N)"
+                active: playerRoot.midnightMode
+                onClicked: {
+                    playerRoot.contextMenuOpen = false
+                    var next = !pipewire.nightModeEnabled
+                    pipewire.setNightModeEnabled(next)
+                    hub.setSetting("pwNightMode", next ? "1" : "0")
+                    player.showOsd(next ? "深夜独映模式已开启 · 对白增强 + 暗房微光" : "已退出深夜独映模式")
+                }
             }
             IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "info"; label: "MediaInfo 规格 (I)"; onClicked: playerRoot.toggleDrawer("info") }
         }

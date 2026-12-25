@@ -9,6 +9,7 @@
 #include <QQuickImageProvider>
 #include <QUrl>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace luma {
@@ -30,6 +31,12 @@ public:
     RoundedImageProvider()
         : QQuickImageProvider(QQuickImageProvider::Image,
                               QQmlImageProviderBase::ForceAsynchronousImageLoading) {}
+
+    // Called from GUI thread when active display color space changes:
+    // true = preserve/target Display P3 for unmanaged wide-gamut panels; false = standard sRGB (or Wayland sRGB compositor surface)
+    void setTargetDisplayP3(bool enableP3) {
+        m_targetDisplayP3.store(enableP3, std::memory_order_release);
+    }
 
     QImage requestImage(const QString &id, QSize *size, const QSize &requestedSize) override {
         const int slash1 = id.indexOf(QLatin1Char('/'));
@@ -74,9 +81,19 @@ public:
         if (src.isNull() || src.width() <= 0 || src.height() <= 0) {
             return {};
         }
-        // Normalize Display-P3 / AdobeRGB / ICC-tagged artwork into sRGB so posters render accurately
-        if (src.colorSpace().isValid() && src.colorSpace() != QColorSpace::SRgb) {
-            src.convertToColorSpace(QColorSpace::SRgb);
+        // Color-manage ICC-tagged artwork into the active UI target space:
+        // - Standard sRGB displays OR Wayland compositors managing sRGB surfaces -> sRGB (prevents double-gamut shift!)
+        // - Unmanaged Display P3 panels -> Display P3 (prevents Rec.709/sRGB posters from oversaturating AND preserves P3 artwork!)
+        const QColorSpace targetCs = m_targetDisplayP3.load(std::memory_order_acquire)
+                                         ? QColorSpace(QColorSpace::DisplayP3)
+                                         : QColorSpace(QColorSpace::SRgb);
+        if (src.colorSpace().isValid()) {
+            if (src.colorSpace() != targetCs) {
+                src.convertToColorSpace(targetCs);
+            }
+        } else if (m_targetDisplayP3.load(std::memory_order_acquire)) {
+            src.setColorSpace(QColorSpace::SRgb);
+            src.convertToColorSpace(QColorSpace::DisplayP3);
         }
 
         // Exact PreserveAspectCrop center-crop source rectangle
@@ -113,6 +130,9 @@ public:
         }
         return out;
     }
+
+private:
+    std::atomic<bool> m_targetDisplayP3{false};
 };
 
 } // namespace luma

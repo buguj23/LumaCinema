@@ -262,6 +262,56 @@ GlassIsland {
                     }
                 }
 
+                // 2.5 Film Display Gamut & Source Primaries Override (works on BOTH SDR & HDR!)
+                Rectangle {
+                    width: parent.width; height: gamutCol.implicitHeight + 16; radius: 12
+                    color: "#18ffffff"; border.width: 1; border.color: "#20ffffff"
+                    Column {
+                        id: gamutCol
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                        anchors.margins: 8; spacing: 6
+                        Row {
+                            width: parent.width
+                            Text { text: "影片显示色域"; color: "#cfd5e0"; font.pixelSize: 11; width: parent.width - 140 }
+                            Text {
+                                text: player.colorPipelineSummary
+                                color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 9
+                                horizontalAlignment: Text.AlignRight; elide: Text.ElideMiddle; width: 140
+                            }
+                        }
+                        SegmentedControl {
+                            width: parent.width; onDarkSurface: true
+                            currentValue: player.filmGamutMode
+                            options: [
+                                { value: "reference", label: "标准参考" },
+                                { value: "cinema_p3", label: "影院 DP3" },
+                                { value: "native",    label: "原生直通" }
+                            ]
+                            onSelected: function(v) { player.setFilmGamutMode(v); hub.setSetting("filmGamutMode", v) }
+                        }
+                        Row {
+                            width: parent.width
+                            Text { text: "片源色域标记覆写"; color: "#9ea6b5"; font.pixelSize: 10; width: parent.width - 112 }
+                            Text {
+                                text: displayColor.summaryTag
+                                color: "#a5b4fc"; font.family: Theme.fontMono; font.pixelSize: 9
+                                horizontalAlignment: Text.AlignRight; width: 112
+                            }
+                        }
+                        SegmentedControl {
+                            width: parent.width; onDarkSurface: true
+                            currentValue: player.sourcePrimariesOverride
+                            options: [
+                                { value: "auto",       label: "自动" },
+                                { value: "bt.709",     label: "Rec.709" },
+                                { value: "display-p3", label: "DP3" },
+                                { value: "bt.2020",    label: "BT.2020" }
+                            ]
+                            onSelected: function(v) { player.setSourcePrimariesOverride(v); hub.setSetting("sourcePrimariesOverride", v) }
+                        }
+                    }
+                }
+
                 // 3. Real-time GPU Post-Processing Card
                 Rectangle {
                     width: parent.width; height: swCol.implicitHeight + 16; radius: 12

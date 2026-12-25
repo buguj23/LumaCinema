@@ -1,4 +1,5 @@
 pub mod nfo;
+pub mod subtitles;
 
 use crate::db::{LibraryDb, MediaItem};
 use serde::Serialize;
@@ -293,6 +294,24 @@ pub fn scan_directory(
 
     let (indexed, pruned) = db.batch_sync_folder(&root_str, &batch).unwrap_or((0, 0));
     let _ = db.prune_orphan_thumbnails(thumb_cache_dir);
+
+    // Fast zero-fork sidecar subtitle indexing (.srt/.ass/.ssa/.vtt) for instant Dialogue Jump search
+    for item in &batch {
+        let sidecars = subtitles::discover_sidecar_subtitles(Path::new(&item.path));
+        if !sidecars.is_empty() {
+            let mut merged = Vec::new();
+            for sub in sidecars.into_iter().take(2) {
+                merged.extend(subtitles::parse_subtitle_file(&sub));
+                if merged.len() >= 5000 {
+                    merged.truncate(5000);
+                    break;
+                }
+            }
+            if !merged.is_empty() {
+                let _ = db.replace_subtitle_cues(&item.path, &merged);
+            }
+        }
+    }
 
     // Enqueue background ffprobe + ambient color extraction for ANY media file still missing
     // duration_sec or accent_color (including videos with local poster.jpg and audio-only FLAC/MP3 tracks!).
@@ -831,6 +850,10 @@ pub fn spawn_single_media_enrichment(
             Some(tp) => extract_image_accent_hex(Path::new(tp)).await,
             None => None,
         };
+        let db_sub = db.clone();
+        let mp_sub = media_path.clone();
+        let _ = subtitles::index_media_subtitles_async(&db_sub, &mp_sub, false).await;
+
         if thumb.is_some()
             || probe.duration_sec.is_some()
             || !probe.badges.is_empty()
@@ -1254,19 +1277,87 @@ async fn sample_single_frame_color(
     run("scale=16:9:flags=area").await
 }
 
-/// Extracts TRUE full-duration 12-point Movie Barcode by probing duration + HDR transfer
-/// and evenly fast-seeking across `[5%..95%]` of the entire film (globally bounded parallelism
-/// and timeline-preserving gap fill so a single timeout never shifts later colors left!).
+pub(crate) fn rgb_u8_to_oklab(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    lin_srgb_to_oklab(
+        srgb_u8_to_linear(r),
+        srgb_u8_to_linear(g),
+        srgb_u8_to_linear(b),
+    )
+}
+
+pub(crate) fn oklab_to_srgb_hex_pub(l_ok: f64, a: f64, b: f64) -> String {
+    oklab_to_srgb_hex(l_ok, a, b)
+}
+
+pub(crate) fn hex_to_oklab_pub(hex: &str) -> (f64, f64, f64) {
+    hex_to_oklab(hex)
+}
+
+/// Helper: convert hex "#rrggbb" -> Oklab (L, a, b)
+fn hex_to_oklab(hex: &str) -> (f64, f64, f64) {
+    let h = hex.trim_start_matches('#');
+    if h.len() < 6 {
+        return (0.25, 0.0, 0.0);
+    }
+    let sr = u8::from_str_radix(&h[0..2], 16).unwrap_or(30) as f64 / 255.0;
+    let sg = u8::from_str_radix(&h[2..4], 16).unwrap_or(41) as f64 / 255.0;
+    let sb = u8::from_str_radix(&h[4..6], 16).unwrap_or(59) as f64 / 255.0;
+    let to_lin = |c: f64| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let (r, g, b) = (to_lin(sr), to_lin(sg), to_lin(sb));
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+}
+
+/// Helper: convert Oklab (L, a, b) -> hex "#rrggbb"
+fn oklab_to_hex(l_ok: f64, a_ok: f64, b_ok: f64) -> String {
+    let l_ = l_ok + 0.3963377774 * a_ok + 0.2158037573 * b_ok;
+    let m_ = l_ok - 0.1055613458 * a_ok - 0.0638541728 * b_ok;
+    let s_ = l_ok - 0.0894841775 * a_ok - 1.2914855480 * b_ok;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    let r = (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s).clamp(0.0, 1.0);
+    let g = (-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s).clamp(0.0, 1.0);
+    let b = (-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s).clamp(0.0, 1.0);
+    let to_srgb = |c: f64| -> u8 {
+        let v = if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    format!("#{:02x}{:02x}{:02x}", to_srgb(r), to_srgb(g), to_srgb(b))
+}
+
+/// Extracts TRUE full-duration 96-slice HD Movie Barcode by probing duration + HDR transfer,
+/// sampling 32 evenly fast-seeking keyframes across `[3%..97%]` (globally bounded parallelism
+/// and timeline-preserving gap fill), and perceptually upsampling in Oklab to 96 continuous slices!
 pub async fn extract_real_movie_barcode_async(media_path: &Path) -> Vec<String> {
     if !media_path.is_file() {
         return Vec::new();
     }
+    const KEYFRAMES: usize = 32;
+    const TARGET_SLICES: usize = 96;
+
     let (dur, is_hdr) = probe_duration_and_hdr(media_path).await;
     let sem = barcode_semaphore();
-    let mut tasks = Vec::with_capacity(12);
+    let mut tasks = Vec::with_capacity(KEYFRAMES);
 
-    for i in 0..12 {
-        let ratio = 0.05 + 0.90 * (i as f64) / 11.0;
+    for i in 0..KEYFRAMES {
+        let ratio = 0.03 + 0.94 * (i as f64) / ((KEYFRAMES - 1) as f64);
         let ts = (dur * ratio).max(0.0);
         let p = media_path.to_path_buf();
         let sem_c = sem.clone();
@@ -1276,35 +1367,57 @@ pub async fn extract_real_movie_barcode_async(media_path: &Path) -> Vec<String> 
         }));
     }
 
-    let mut slots: Vec<Option<String>> = Vec::with_capacity(12);
+    let mut slots: Vec<Option<String>> = Vec::with_capacity(KEYFRAMES);
     for t in tasks {
         slots.push(t.await.ok().flatten());
     }
     if slots.iter().all(Option::is_none) {
         return Vec::new();
     }
+
     // Preserve exact temporal alignment: fill any missed slot from its nearest valid timeline neighbor
-    let mut colors = Vec::with_capacity(12);
-    for i in 0..12 {
+    let mut keyframes = Vec::with_capacity(KEYFRAMES);
+    for i in 0..KEYFRAMES {
         if let Some(ref c) = slots[i] {
-            colors.push(c.clone());
+            keyframes.push(c.clone());
         } else {
             let mut found = None;
-            for dist in 1..12 {
+            for dist in 1..KEYFRAMES {
                 if i >= dist
                     && let Some(ref left) = slots[i - dist]
                 {
                     found = Some(left.clone());
                     break;
                 }
-                if i + dist < 12
+                if i + dist < KEYFRAMES
                     && let Some(ref right) = slots[i + dist]
                 {
                     found = Some(right.clone());
                     break;
                 }
             }
-            colors.push(found.unwrap_or_else(|| "#1e293b".into()));
+            keyframes.push(found.unwrap_or_else(|| "#1e293b".into()));
+        }
+    }
+
+    // Perceptually upsample 32 real keyframe colors -> 96 continuous HD Movie Barcode slices in Oklab
+    let ok_keys: Vec<(f64, f64, f64)> = keyframes.iter().map(|h| hex_to_oklab(h)).collect();
+    let mut colors = Vec::with_capacity(TARGET_SLICES);
+    for idx in 0..TARGET_SLICES {
+        let pos = (idx as f64) * ((KEYFRAMES - 1) as f64) / ((TARGET_SLICES - 1) as f64);
+        let i0 = (pos.floor() as usize).min(KEYFRAMES - 1);
+        let i1 = (i0 + 1).min(KEYFRAMES - 1);
+        let t = pos - (i0 as f64);
+        if t <= 1e-6 || i0 == i1 {
+            colors.push(keyframes[i0].clone());
+        } else {
+            let (l0, a0, b0) = ok_keys[i0];
+            let (l1, a1, b1) = ok_keys[i1];
+            colors.push(oklab_to_hex(
+                l0 + (l1 - l0) * t,
+                a0 + (a1 - a0) * t,
+                b0 + (b1 - b0) * t,
+            ));
         }
     }
     colors
@@ -1997,8 +2110,8 @@ mod tests {
         let bars = extract_real_movie_barcode_async(&tmp).await;
         let _ = std::fs::remove_file(&tmp);
 
-        assert_eq!(bars.len(), 12);
-        // First bar (t=3s) is black; last bars (t>30s) MUST be bright red, proving full-duration sampling!
+        assert_eq!(bars.len(), 96);
+        // First bars (t=2s) are black; second-half bars (t>30s) MUST be bright red, proving full-duration 96-slice HD sampling!
         let red_count = bars
             .iter()
             .filter(|hex| {
@@ -2007,8 +2120,8 @@ mod tests {
             })
             .count();
         assert!(
-            red_count >= 5,
-            "Expected >=5 red bars from second half of 60s clip, got {bars:?}"
+            red_count >= 38,
+            "Expected >=38 red bars from second half of 60s clip, got {red_count}"
         );
     }
 }

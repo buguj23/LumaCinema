@@ -1,14 +1,25 @@
 #include "ipc/HubClient.hpp"
 #include "core/UrlSanitizer.hpp"
 
+#include <QClipboard>
+#include <QColor>
+#include <QDateTime>
 #include <QDir>
+#include <QFileInfo>
+#include <QFont>
+#include <QGuiApplication>
+#include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLinearGradient>
 #include <QLocalSocket>
+#include <QPainter>
+#include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
 #include <QTimer>
 #include <algorithm>
+#include <cmath>
 
 namespace luma {
 
@@ -338,6 +349,7 @@ void HubClient::refreshAll() {
     refreshFavorites();
     refreshFolders();
     refreshTickets();
+    refreshScrapbook();
     refreshSources();
     refreshIptv(m_lastIptvGroup, m_lastIptvQuery);
     browseFolder(m_browsePath);
@@ -1031,6 +1043,320 @@ void HubClient::requestFramePreview(const QString &path, double timestampSec) {
                                                 res.value(QStringLiteral("timestamp")).toDouble());
                      }
                  });
+}
+
+void HubClient::searchDialogue(const QString &query, int limit) {
+    const QString q = query.trimmed();
+    const uint64_t seq = ++m_dialogueSeq;
+    if (q.size() < 2) {
+        if (!m_dialogueHits.isEmpty() || m_dialogueSearching) {
+            m_dialogueHits.clear();
+            m_dialogueSearching = false;
+            emit dialogueHitsChanged();
+        }
+        return;
+    }
+    m_dialogueSearching = true;
+    emit dialogueHitsChanged();
+    callRpcAsync(QStringLiteral("dialogue.search"),
+                 {{QStringLiteral("query"), q}, {QStringLiteral("limit"), std::clamp(limit, 1, 60)}},
+                 5000,
+                 [this, seq](bool ok, const QVariantMap &res) {
+                     if (seq != m_dialogueSeq) return;
+                     m_dialogueSearching = false;
+                     m_dialogueHits = ok ? res.value(QStringLiteral("hits")).toList() : QVariantList{};
+                     emit dialogueHitsChanged();
+                 });
+}
+
+void HubClient::clearDialogueHits() {
+    ++m_dialogueSeq;
+    if (!m_dialogueHits.isEmpty() || m_dialogueSearching) {
+        m_dialogueHits.clear();
+        m_dialogueSearching = false;
+        emit dialogueHitsChanged();
+    }
+}
+
+void HubClient::indexDialogues(const QString &mediaPath) {
+    QVariantMap params;
+    if (!mediaPath.trimmed().isEmpty()) {
+        params[QStringLiteral("mediaPath")] = UrlSanitizer::redact(mediaPath.trimmed());
+    }
+    params[QStringLiteral("allowEmbedded")] = true;
+    callRpcAsync(QStringLiteral("dialogue.index"), params, 60000, [this](bool ok, const QVariantMap &res) {
+        if (ok && res.value(QStringLiteral("ok")).toBool()) {
+            const int files = res.value(QStringLiteral("indexedFiles")).toInt();
+            const int cues = res.value(QStringLiteral("indexedCues")).toInt();
+            if (cues > 0) {
+                emit toastMessage(QStringLiteral("台词索引完成：%1 部影片 · %2 条对白支持瞬移搜索").arg(files).arg(cues), false);
+            } else {
+                emit toastMessage(QStringLiteral("未检测到新的外挂或内封文本字幕"), false);
+            }
+        } else {
+            emit toastMessage(QStringLiteral("台词索引失败：luma-hub 未连接"), true);
+        }
+    });
+}
+
+void HubClient::captureScrapbookFrame(const QString &mediaPath,
+                                      const QString &title,
+                                      double timestampSec,
+                                      const QString &subtitleText,
+                                      const QString &note) {
+    const QString cleanPath = UrlSanitizer::redact(mediaPath.trimmed());
+    if (cleanPath.isEmpty() || m_capturingScrapbook) return;
+    m_capturingScrapbook = true;
+    emit scrapbookChanged();
+    QVariantMap params;
+    params[QStringLiteral("mediaPath")] = cleanPath;
+    params[QStringLiteral("title")] = title.trimmed().isEmpty() ? QStringLiteral("Untitled") : title.trimmed();
+    params[QStringLiteral("timestampSec")] = std::max(0.0, timestampSec);
+    params[QStringLiteral("subtitleText")] = subtitleText.trimmed();
+    params[QStringLiteral("note")] = note.trimmed();
+    callRpcAsync(QStringLiteral("scrapbook.capture"), params, 18000, [this](bool ok, const QVariantMap &res) {
+        m_capturingScrapbook = false;
+        const bool saved = ok && res.value(QStringLiteral("ok")).toBool();
+        const QVariantMap frame = res.value(QStringLiteral("frame")).toMap();
+        if (saved) {
+            refreshScrapbook();
+            const QString sub = frame.value(QStringLiteral("subtitleText")).toString().trimmed();
+            emit toastMessage(sub.isEmpty()
+                                  ? QStringLiteral("已定格名场面静帧与 5 色 Oklab 色卡 · 收入分镜本")
+                                  : QStringLiteral("已定格名场面与台词「%1」· 收入分镜本").arg(sub.left(24)),
+                              false);
+        } else {
+            emit toastMessage(QStringLiteral("定格名场面失败：luma-hub 未连接或文件不可读"), true);
+        }
+        emit scrapbookChanged();
+        emit scrapbookCaptured(saved, frame);
+    });
+}
+
+void HubClient::refreshScrapbook(const QString &mediaPathFilter) {
+    QVariantMap params;
+    if (!mediaPathFilter.trimmed().isEmpty()) {
+        params[QStringLiteral("mediaPath")] = UrlSanitizer::redact(mediaPathFilter.trimmed());
+    }
+    callRpcAsync(QStringLiteral("scrapbook.list"), params, 6000, [this](bool ok, const QVariantMap &res) {
+        if (ok) {
+            m_scrapbookFrames = res.value(QStringLiteral("frames")).toList();
+            emit scrapbookChanged();
+        }
+    });
+}
+
+void HubClient::deleteScrapbookFrame(int id) {
+    if (id <= 0) return;
+    callRpcAsync(QStringLiteral("scrapbook.delete"), {{QStringLiteral("id"), id}}, 5000, [this](bool ok, const QVariantMap &) {
+        if (ok) {
+            refreshScrapbook();
+            emit toastMessage(QStringLiteral("已从分镜本移除该静帧"), false);
+        }
+    });
+}
+
+QString HubClient::stitchScrapbookFrames(const QVariantList &frames, const QString &filmTitle) {
+    if (frames.isEmpty()) {
+        emit toastMessage(QStringLiteral("请先选择 2～4 张分镜静帧再拼接台词长图"), true);
+        return QString();
+    }
+    struct Panel {
+        QImage img;
+        QString subtitle;
+        double tsSec = 0.0;
+        QString title;
+        QStringList palette;
+    };
+    QList<Panel> panels;
+    const int maxPanels = std::min<int>(static_cast<int>(frames.size()), 4);
+    for (int i = 0; i < maxPanels; ++i) {
+        const QVariantMap m = frames[i].toMap();
+        const QString imgPath = m.value(QStringLiteral("imagePath")).toString();
+        QImage img(imgPath);
+        if (img.isNull()) continue;
+        Panel p;
+        p.img = img.convertToFormat(QImage::Format_ARGB32);
+        p.subtitle = m.value(QStringLiteral("subtitleText")).toString().trimmed();
+        p.tsSec = m.value(QStringLiteral("timestampSec")).toDouble();
+        p.title = m.value(QStringLiteral("title")).toString().trimmed();
+        for (const QVariant &c : m.value(QStringLiteral("palette")).toList()) {
+            const QString hex = c.toString().trimmed();
+            if (hex.startsWith(QLatin1Char('#'))) p.palette << hex;
+        }
+        panels.push_back(std::move(p));
+    }
+    if (panels.isEmpty()) {
+        emit toastMessage(QStringLiteral("所选分镜静帧图片不存在，无法拼接"), true);
+        return QString();
+    }
+
+    // Cinema Atelier Multi-Panel Dialogue Strip layout (1280px wide, darkroom border, gold-ivory subtitle engraving)
+    const int canvasW = 1280;
+    const int margin = 36;
+    const int frameW = canvasW - margin * 2;
+    const int gap = 14;
+    const int headerH = 64;
+    const int footerH = 74;
+
+    QList<int> panelHeights;
+    int totalPanelsH = 0;
+    for (int i = 0; i < panels.size(); ++i) {
+        const double aspect = (panels[i].img.width() > 0 && panels[i].img.height() > 0)
+                                  ? static_cast<double>(panels[i].img.height()) / panels[i].img.width()
+                                  : (9.0 / 16.0);
+        // Classic cinema subtitle strip: first panel shows full composition; subsequent panels crop sleek cinema widescreen strip if >= 3 panels
+        const double targetRatio = (panels.size() >= 3 && i > 0) ? std::min(aspect, 0.42) : std::clamp(aspect, 0.40, 0.62);
+        const int ph = std::max(220, static_cast<int>(std::lround(frameW * targetRatio)));
+        panelHeights.push_back(ph);
+        totalPanelsH += ph + (i > 0 ? gap : 0);
+    }
+
+    const int canvasH = headerH + totalPanelsH + footerH + margin;
+    QImage out(canvasW, canvasH, QImage::Format_ARGB32);
+    out.fill(QColor(QStringLiteral("#090a0d")));
+
+    QPainter painter(&out);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.setRenderHint(QPainter::TextAntialiasing, true);
+
+    // Header: film title + subtle gold rule
+    const QString displayTitle = !filmTitle.trimmed().isEmpty()
+                                     ? filmTitle.trimmed()
+                                     : panels.first().title;
+    QFont titleFont(QStringLiteral("Noto Sans CJK SC"), 18, QFont::DemiBold);
+    painter.setFont(titleFont);
+    painter.setPen(QColor(QStringLiteral("#f5f4f0")));
+    painter.drawText(QRect(margin, 18, frameW - 220, 34), Qt::AlignLeft | Qt::AlignVCenter, displayTitle);
+
+    QFont monoFont(QStringLiteral("JetBrains Mono"), 11, QFont::Medium);
+    painter.setFont(monoFont);
+    painter.setPen(QColor(QStringLiteral("#9ca3af")));
+    painter.drawText(QRect(canvasW - margin - 220, 20, 220, 30),
+                     Qt::AlignRight | Qt::AlignVCenter,
+                     QStringLiteral("LUMACINEMA · %1 FRAMES").arg(panels.size()));
+
+    painter.setPen(QColor(255, 255, 255, 28));
+    painter.drawLine(margin, headerH - 8, canvasW - margin, headerH - 8);
+
+    // Draw each film panel + bottom cinema subtitle scrim + engraved dialogue
+    int curY = headerH;
+    QFont subFont(QStringLiteral("Noto Sans CJK SC"), 22, QFont::Medium);
+    QFont tcFont(QStringLiteral("JetBrains Mono"), 10, QFont::Normal);
+
+    auto fmtTc = [](double sec) -> QString {
+        const int s = std::max(0, static_cast<int>(std::floor(sec)));
+        const int hh = s / 3600;
+        const int mm = (s % 3600) / 60;
+        const int ss = s % 60;
+        return hh > 0 ? QStringLiteral("%1:%2:%3")
+                            .arg(hh, 2, 10, QLatin1Char('0'))
+                            .arg(mm, 2, 10, QLatin1Char('0'))
+                            .arg(ss, 2, 10, QLatin1Char('0'))
+                      : QStringLiteral("%1:%2")
+                            .arg(mm, 2, 10, QLatin1Char('0'))
+                            .arg(ss, 2, 10, QLatin1Char('0'));
+    };
+
+    for (int i = 0; i < panels.size(); ++i) {
+        const Panel &p = panels[i];
+        const int ph = panelHeights[i];
+        const QRect dst(margin, curY, frameW, ph);
+
+        // Aspect-fill crop centered on lower-middle cinema composition
+        const QImage scaled = p.img.scaled(frameW, ph, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+        const int sx = std::max(0, (scaled.width() - frameW) / 2);
+        const int sy = std::max(0, static_cast<int>((scaled.height() - ph) * 0.62));
+        painter.drawImage(dst, scaled, QRect(sx, sy, frameW, ph));
+
+        // Cinema bottom gradient scrim for effortless subtitle legibility
+        const int scrimH = std::min(ph / 2, 120);
+        QLinearGradient scrim(0, dst.bottom() - scrimH, 0, dst.bottom());
+        scrim.setColorAt(0.0, QColor(8, 9, 12, 0));
+        scrim.setColorAt(0.55, QColor(8, 9, 12, 145));
+        scrim.setColorAt(1.0, QColor(8, 9, 12, 225));
+        painter.fillRect(QRect(dst.left(), dst.bottom() - scrimH, dst.width(), scrimH + 1), scrim);
+
+        // Subtle archival border
+        painter.setPen(QColor(255, 255, 255, 34));
+        painter.drawRect(dst);
+
+        // Tiny top-right timecode stamp
+        painter.setFont(tcFont);
+        painter.setPen(QColor(245, 244, 240, 170));
+        painter.drawText(QRect(dst.right() - 100, dst.top() + 8, 90, 18),
+                         Qt::AlignRight | Qt::AlignVCenter,
+                         fmtTc(p.tsSec));
+
+        // Cinema subtitle text (with crisp dark drop shadow)
+        if (!p.subtitle.isEmpty()) {
+            painter.setFont(subFont);
+            const QRect textRect(dst.left() + 36, dst.bottom() - 78, dst.width() - 72, 66);
+            painter.setPen(QColor(0, 0, 0, 215));
+            painter.drawText(textRect.translated(0, 2), Qt::AlignHCenter | Qt::AlignBottom | Qt::TextWordWrap, p.subtitle);
+            painter.setPen(QColor(QStringLiteral("#faf7ee")));
+            painter.drawText(textRect, Qt::AlignHCenter | Qt::AlignBottom | Qt::TextWordWrap, p.subtitle);
+        }
+
+        curY += ph + gap;
+    }
+
+    // Footer: 5-color Oklab palette strip + archival signature
+    const int footY = curY + 8;
+    QStringList footerPalette = panels.first().palette;
+    if (!footerPalette.isEmpty()) {
+        const int swW = 34;
+        const int swH = 16;
+        for (int c = 0; c < footerPalette.size() && c < 5; ++c) {
+            const QRect sr(margin + c * (swW + 6), footY + 12, swW, swH);
+            painter.fillRect(sr, QColor(footerPalette[c]));
+            painter.setPen(QColor(255, 255, 255, 42));
+            painter.drawRect(sr);
+        }
+    }
+    painter.setFont(monoFont);
+    painter.setPen(QColor(QStringLiteral("#7a8294")));
+    painter.drawText(QRect(margin, footY + 8, frameW, 24),
+                     Qt::AlignRight | Qt::AlignVCenter,
+                     QStringLiteral("CAPTURED BY LUMACINEMA · %1")
+                         .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm"))));
+
+    painter.end();
+
+    QString outDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    if (outDir.isEmpty()) outDir = QDir::homePath();
+    outDir += QStringLiteral("/LumaCinema");
+    QDir().mkpath(outDir);
+
+    QString safeTitle = displayTitle;
+    safeTitle.replace(QRegularExpression(QStringLiteral("[^\\w\\p{Han}-]+")), QStringLiteral("_"));
+    if (safeTitle.isEmpty()) safeTitle = QStringLiteral("Film");
+    const QString outPath = outDir + QStringLiteral("/Scrapbook_%1_%2.png")
+                                         .arg(safeTitle.left(32), QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss")));
+
+    if (out.save(outPath, "PNG")) {
+        if (auto *cb = QGuiApplication::clipboard()) {
+            cb->setImage(out);
+        }
+        emit toastMessage(QStringLiteral("已导出 %1 格高清台词长图并复制至剪贴板：%2").arg(panels.size()).arg(QFileInfo(outPath).fileName()), false);
+        return outPath;
+    }
+    emit toastMessage(QStringLiteral("导出台词长图失败：无法写入目录 %1").arg(outDir), true);
+    return QString();
+}
+
+void HubClient::fetchSimilarColorFilms(const QString &mediaPath, const QString &hex, int limit) {
+    const uint64_t seq = ++m_similarSeq;
+    QVariantMap params;
+    if (!mediaPath.trimmed().isEmpty()) params[QStringLiteral("path")] = mediaPath.trimmed();
+    if (!hex.trimmed().isEmpty()) params[QStringLiteral("hex")] = hex.trimmed();
+    params[QStringLiteral("limit")] = std::clamp(limit, 1, 16);
+    callRpcAsync(QStringLiteral("library.similar_color"), params, 5000, [this, seq](bool ok, const QVariantMap &res) {
+        if (seq != m_similarSeq) return;
+        m_similarColorItems = ok ? res.value(QStringLiteral("items")).toList() : QVariantList{};
+        emit similarColorChanged();
+    });
 }
 
 } // namespace luma

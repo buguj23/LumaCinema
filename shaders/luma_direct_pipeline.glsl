@@ -30,7 +30,7 @@
 //!TYPE DYNAMIC float
 0.0
 
-//!PARAM outBt2020
+//!PARAM outPrimaries
 //!TYPE DYNAMIC float
 0.0
 
@@ -134,17 +134,40 @@ vec3 fromNormLinear(vec3 nLin) {
     return linearToBt1886(clamp(nLin, 0.0, 1.0));
 }
 
-// Exact D65-white-normalized Oklab transform (Rec.709 & BT.2020)
-// Verified: ||M_inv * M_fwd - I||_inf < 1e-8 and M_fwd * (1,1,1) == (1,1,1) exactly!
+// Exact CIE Y luminance coefficients for all 4 supported display primary spaces:
+// 0 = Rec.709 / sRGB, 1 = Display P3 (D65), 2 = BT.2020, 3 = Adobe RGB (D65)
+vec3 primariesLumaCoeff() {
+    int p = int(outPrimaries + 0.5);
+    if (p == 1) return vec3(0.22897456, 0.69173852, 0.07928691);
+    if (p == 2) return vec3(0.26270021, 0.67799807, 0.05930172);
+    if (p == 3) return vec3(0.29734498, 0.62736357, 0.07529146);
+    return vec3(0.21263901, 0.71516868, 0.07219232);
+}
+
+// Exact D65-white-normalized Oklab transform (Rec.709, Display P3, BT.2020, Adobe RGB)
+// Verified: ||M_inv * M_fwd - I||_inf < 2e-10 and ||M_fwd * (1,1,1) - (1,1,1)||_inf <= 1e-10 across all 4 color spaces!
 vec3 linearRgbToOklab(vec3 c) {
+    int p = int(outPrimaries + 0.5);
     float l, m, s;
-    if (outBt2020 > 0.5) {
-        l = 0.6167557879 * c.r + 0.3601984021 * c.g + 0.0230458100 * c.b;
-        m = 0.2651330603 * c.r + 0.6358393714 * c.g + 0.0990275683 * c.b;
-        s = 0.1001026313 * c.r + 0.2039065205 * c.g + 0.6959908482 * c.b;
+    if (p == 1) {
+        // Display P3 (D65)
+        l = 0.4813798544 * c.r + 0.4621183697 * c.g + 0.0565017758 * c.b;
+        m = 0.2288319449 * c.r + 0.6532168129 * c.g + 0.1179512422 * c.b;
+        s = 0.0839457557 * c.r + 0.2241652689 * c.g + 0.6918889754 * c.b;
+    } else if (p == 2) {
+        // BT.2020 (D65)
+        l = 0.6167557872 * c.r + 0.3601983994 * c.g + 0.0230458134 * c.b;
+        m = 0.2651330640 * c.r + 0.6358393641 * c.g + 0.0990275718 * c.b;
+        s = 0.1001026342 * c.r + 0.2039065194 * c.g + 0.6959908464 * c.b;
+    } else if (p == 3) {
+        // Adobe RGB (D65)
+        l = 0.5764322615 * c.r + 0.3699132211 * c.g + 0.0536545174 * c.b;
+        m = 0.2963164739 * c.r + 0.5916761267 * c.g + 0.1120073994 * c.b;
+        s = 0.1234782548 * c.r + 0.2194986958 * c.g + 0.6570230494 * c.b;
     } else {
+        // Rec.709 / sRGB (D65)
         l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
-        m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b;
+        m = 0.2119034982 * c.r + 0.6806995452 * c.g + 0.1073969566 * c.b;
         s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b;
     }
     float l_ = pow(max(l, 0.0), 1.0 / 3.0);
@@ -158,23 +181,38 @@ vec3 linearRgbToOklab(vec3 c) {
 }
 
 vec3 oklabToLinearRgb(vec3 lab) {
+    int p = int(outPrimaries + 0.5);
     float l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
     float m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
     float s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
     float l = l_ * l_ * l_;
     float m = m_ * m_ * m_;
     float s = s_ * s_ * s_;
-    if (outBt2020 > 0.5) {
+    if (p == 1) {
         return vec3(
-            +2.1399067200 * l - 1.2463894955 * m + 0.1064827755 * s,
-            -0.8847358342 * l + 2.1632309413 * m - 0.2784951071 * s,
-            -0.0485737534 * l - 0.4545031403 * m + 1.5030768938 * s
+            +3.1277689867 * l - 2.2571357953 * m + 0.1293668086 * s,
+            -1.0910090474 * l + 2.4133317580 * m - 0.3223227107 * s,
+            -0.0260108132 * l - 0.5080413256 * m + 1.5340521389 * s
+        );
+    }
+    if (p == 2) {
+        return vec3(
+            +2.1399067357 * l - 1.2463895087 * m + 0.1064827730 * s,
+            -0.8847358625 * l + 2.1632309819 * m - 0.2784951194 * s,
+            -0.0485737580 * l - 0.4545031429 * m + 1.5030769009 * s
+        );
+    }
+    if (p == 3) {
+        return vec3(
+            +2.5540368479 * l - 1.6219762025 * m + 0.0679393546 * s,
+            -1.2684380041 * l + 2.6097574004 * m - 0.3413193963 * s,
+            -0.0562347472 * l - 0.5670418341 * m + 1.6232765812 * s
         );
     }
     return vec3(
-        +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        +4.0767416613 * l - 3.3077115901 * m + 0.2309699287 * s,
+        -1.2684380041 * l + 2.6097574004 * m - 0.3413193963 * s,
+        -0.0041960865 * l - 0.7034186144 * m + 1.7076147009 * s
     );
 }
 
@@ -200,7 +238,7 @@ vec3 oklabToGamutLinearRgb(vec3 lab) {
 }
 
 vec3 applyToneAndColorNormLinear(vec3 nLin) {
-    vec3 lumaCoeff = (outBt2020 > 0.5) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
+    vec3 lumaCoeff = primariesLumaCoeff();
     if (toneLift > 1.001) {
         float L = dot(nLin, lumaCoeff);
         if (L > 1e-6 && L < 0.999) {
@@ -256,7 +294,7 @@ vec3 falseColorLut(float y) {
 
 // Calibrated exposure meter [0..1] relative to real display peak (PQ/HLG/SDR aligned to cinema IRE stops!)
 float calibratedMeterLuma(vec3 nLin) {
-    vec3 lumaCoeff = (outBt2020 > 0.5) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
+    vec3 lumaCoeff = primariesLumaCoeff();
     float y = clamp(dot(nLin, lumaCoeff), 0.0, 1.0);
     return pow(y, 1.0 / 2.4);
 }

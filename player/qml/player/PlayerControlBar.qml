@@ -25,6 +25,48 @@ Item {
     property real previewThumbTs: -1
     property string previewMediaPath: ""
 
+    // Chromatic Timeline: pull film Color DNA / 96-slice Movie Barcode for the active media path
+    readonly property var filmColorDna: {
+        var cur = player.currentPath || ""
+        if (cur.length > 0 && hub) {
+            // 1. Check tickets first (contains full 96-slice Oklab Movie Barcode!)
+            var tks = hub.tickets || []
+            for (var i = 0; i < tks.length; ++i) {
+                if (tks[i] && tks[i].path === cur && tks[i].barcode && tks[i].barcode.length >= 4) {
+                    return tks[i].barcode
+                }
+            }
+            // 2. Check Frame Scrapbook stills for this film (5-color Oklab palettes!)
+            var scraps = hub.scrapbookFrames || []
+            for (var s = 0; s < scraps.length; ++s) {
+                if (scraps[s] && scraps[s].mediaPath === cur && scraps[s].palette && scraps[s].palette.length >= 2) {
+                    return scraps[s].palette
+                }
+            }
+            // 3. Fall back to library item ambient accentColor (synthesizes a rich darkroom tonal ramp)
+            var lib = hub.allLibraryItems || hub.libraryItems || []
+            for (var j = 0; j < lib.length; ++j) {
+                if (lib[j] && lib[j].path === cur && lib[j].accentColor && /^#[0-9a-fA-F]{6}$/.test(lib[j].accentColor)) {
+                    var c = Qt.color(lib[j].accentColor)
+                    return [
+                        Qt.darker(c, 1.55).toString(),
+                        c.toString(),
+                        Qt.lighter(c, 1.25).toString(),
+                        Qt.darker(c, 1.25).toString()
+                    ]
+                }
+            }
+        }
+        return []
+    }
+
+    function dnaColorAt(ratio) {
+        var dna = filmColorDna
+        if (!dna || dna.length === 0) return "#d99a26"
+        var idx = Math.min(dna.length - 1, Math.max(0, Math.floor(ratio * dna.length)))
+        return String(dna[idx] || "#d99a26")
+    }
+
     signal toggleHdrDrawer()
     signal toggleSubDrawer()
     signal toggleAudioDrawer()
@@ -359,8 +401,19 @@ Item {
                         y: -height - 12
                         radius: 8
                         x: Math.min(Math.max(0, bar.hoverRatio * trackArea.width - width / 2), Math.max(0, trackArea.width - width))
-                        color: "#f20d0f14"
-                        border.width: 1; border.color: "#38ffffff"
+                        color: "#f40b0c10"
+                        border.width: 1.5
+                        border.color: bar.filmColorDna.length > 0 ? Qt.lighter(bar.dnaColorAt(bar.hoverRatio), 1.25) : "#44ffffff"
+                        Behavior on border.color { ColorAnimation { duration: 120 } }
+
+                        // Subtle accent top glow matching hovered film Color DNA
+                        Rectangle {
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                            anchors.leftMargin: 10; anchors.rightMargin: 10; anchors.topMargin: 1
+                            height: 1.5; radius: 1
+                            color: bar.dnaColorAt(bar.hoverRatio)
+                            opacity: 0.8
+                        }
 
                         Column {
                             anchors.centerIn: parent
@@ -389,58 +442,105 @@ Item {
                         }
                     }
 
-                    // Optical hairline rail (GPU Scale only — zero layout height reflow!)
-                    Rectangle {
+                    // Chromatic Timeline Rail: quiet 3px hairline when idle, expands smoothly into film Color DNA spectrum on hover/scrub!
+                    Item {
+                        id: timelineRail
                         anchors.verticalCenter: parent.verticalCenter
                         width: parent.width
-                        height: 3.5
-                        radius: 2
-                        color: "#2cffffff"
-                        transform: Scale {
-                            origin.y: 1.75
-                            yScale: (scrubMa.containsMouse || bar.scrubbing) ? 1.45 : 0.85
-                            Behavior on yScale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
-                        }
+                        readonly property bool expanded: scrubMa.containsMouse || bar.scrubbing
+                        readonly property real progressRatio: bar.scrubbing
+                                ? bar.scrubRatio
+                                : (player.duration > 0 ? Math.min(1.0, Math.max(0.0, player.position / player.duration)) : 0)
+                        height: expanded ? (bar.filmColorDna.length > 0 ? 11 : 6) : 3
+                        Behavior on height { enabled: !Theme.reducedMotion; NumberAnimation { duration: 170; easing.type: Easing.OutQuint } }
 
                         Rectangle {
-                            height: parent.height
-                            radius: 2
-                            width: {
-                                var r = bar.scrubbing
-                                      ? bar.scrubRatio
-                                      : (player.duration > 0 ? Math.min(1.0, Math.max(0.0, player.position / player.duration)) : 0)
-                                return parent.width * r
-                            }
-                            color: "#f5f4f0"
-                        }
+                            anchors.fill: parent
+                            radius: height * 0.5
+                            color: "#2cffffff"
+                            clip: true
 
-                        // Chapter notches
-                        Repeater {
-                            model: player.chapters.length > 1 ? player.chapters : 0
+                            // Continuous Movie Color DNA spectrum strip (painted once per film/resize, zero per-frame JS!)
+                            Canvas {
+                                id: dnaCanvas
+                                anchors.fill: parent
+                                visible: bar.filmColorDna.length > 0
+                                opacity: timelineRail.expanded ? 0.96 : 0.28
+                                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180 } }
+                                onWidthChanged: if (visible) requestPaint()
+                                onHeightChanged: if (visible) requestPaint()
+                                Connections {
+                                    target: bar
+                                    function onFilmColorDnaChanged() { dnaCanvas.requestPaint() }
+                                }
+                                onPaint: {
+                                    var ctx = getContext("2d")
+                                    ctx.clearRect(0, 0, width, height)
+                                    var dna = bar.filmColorDna
+                                    if (!dna || dna.length === 0 || width <= 0) return
+                                    var grad = ctx.createLinearGradient(0, 0, width, 0)
+                                    var n = dna.length
+                                    for (var i = 0; i < n; ++i) {
+                                        var stop = n === 1 ? 0.0 : (i / (n - 1))
+                                        grad.addColorStop(stop, String(dna[i]))
+                                    }
+                                    ctx.fillStyle = grad
+                                    ctx.fillRect(0, 0, width, height)
+                                }
+                            }
+
+                            // Fallback solid optical progress fill when film has no Color DNA yet
                             Rectangle {
-                                required property int index
-                                required property var modelData
-                                visible: index > 0 && player.duration > 0
-                                x: parent.width * Math.min(1.0, Math.max(0.0, (modelData.time || 0) / Math.max(0.1, player.duration)))
-                                width: 2
+                                visible: bar.filmColorDna.length === 0
                                 height: parent.height
-                                color: "#f0090a0c"
+                                radius: parent.radius
+                                width: parent.width * timelineRail.progressRatio
+                                color: "#f5f4f0"
+                            }
+
+                            // When Color DNA is visible, softly dim the unplayed future portion so current progress reads immediately
+                            Rectangle {
+                                visible: bar.filmColorDna.length > 0
+                                x: parent.width * timelineRail.progressRatio
+                                width: Math.max(0, parent.width - x)
+                                height: parent.height
+                                color: timelineRail.expanded ? "#6e06070a" : "#b806070a"
+                            }
+
+                            // Luminous top rim on played portion
+                            Rectangle {
+                                height: 1.5
+                                width: parent.width * timelineRail.progressRatio
+                                color: "#99ffffff"
+                            }
+
+                            // Chapter notches
+                            Repeater {
+                                model: player.chapters.length > 1 ? player.chapters : 0
+                                Rectangle {
+                                    required property int index
+                                    required property var modelData
+                                    visible: index > 0 && player.duration > 0
+                                    x: parent.width * Math.min(1.0, Math.max(0.0, (modelData.time || 0) / Math.max(0.1, player.duration)))
+                                    width: 1.5
+                                    height: parent.height
+                                    color: "#e606070a"
+                                }
                             }
                         }
                     }
 
-                    // Playhead knob
+                    // Precision Optical Playhead Needle
                     Rectangle {
                         visible: (scrubMa.containsMouse || bar.scrubbing) && player.duration > 0
-                        x: {
-                            var r = bar.scrubbing
-                                  ? bar.scrubRatio
-                                  : (player.duration > 0 ? Math.min(1.0, Math.max(0.0, player.position / player.duration)) : 0)
-                            return trackArea.width * r - 5.5
-                        }
+                        x: trackArea.width * timelineRail.progressRatio - width * 0.5
                         anchors.verticalCenter: parent.verticalCenter
-                        width: 11; height: 11; radius: 5.5
+                        width: bar.filmColorDna.length > 0 ? 3 : 11
+                        height: bar.filmColorDna.length > 0 ? 15 : 11
+                        radius: bar.filmColorDna.length > 0 ? 1.5 : 5.5
                         color: "#ffffff"
+                        border.width: bar.filmColorDna.length > 0 ? 0.5 : 0
+                        border.color: "#88000000"
                     }
 
                     MouseArea {

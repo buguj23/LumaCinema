@@ -37,6 +37,11 @@ class HubClient : public QObject {
     Q_PROPERTY(QVariantList favoriteItems READ favoriteItems NOTIFY favoritesChanged)
     Q_PROPERTY(QVariantList folderBookmarks READ folderBookmarks NOTIFY foldersChanged)
     Q_PROPERTY(QVariantList tickets READ tickets NOTIFY ticketsChanged)
+    Q_PROPERTY(QVariantList dialogueHits READ dialogueHits NOTIFY dialogueHitsChanged)
+    Q_PROPERTY(bool dialogueSearching READ dialogueSearching NOTIFY dialogueHitsChanged)
+    Q_PROPERTY(QVariantList scrapbookFrames READ scrapbookFrames NOTIFY scrapbookChanged)
+    Q_PROPERTY(bool capturingScrapbook READ capturingScrapbook NOTIFY scrapbookChanged)
+    Q_PROPERTY(QVariantList similarColorItems READ similarColorItems NOTIFY similarColorChanged)
     Q_PROPERTY(QVariantList sources READ sources NOTIFY sourcesChanged)
     Q_PROPERTY(QVariantList remoteBrowseEntries READ remoteBrowseEntries NOTIFY remoteBrowseChanged)
     Q_PROPERTY(QString remoteBrowseTitle READ remoteBrowseTitle NOTIFY remoteBrowseChanged)
@@ -76,6 +81,11 @@ public:
     QVariantList favoriteItems() const { return m_favoriteItems; }
     QVariantList folderBookmarks() const { return m_folderBookmarks; }
     QVariantList tickets() const { return m_tickets; }
+    QVariantList dialogueHits() const { return m_dialogueHits; }
+    bool dialogueSearching() const { return m_dialogueSearching; }
+    QVariantList scrapbookFrames() const { return m_scrapbookFrames; }
+    bool capturingScrapbook() const { return m_capturingScrapbook; }
+    QVariantList similarColorItems() const { return m_similarColorItems; }
     QVariantList sources() const { return m_sources; }
     QVariantList remoteBrowseEntries() const { return m_remoteBrowseEntries; }
     QString remoteBrowseTitle() const { return m_remoteBrowseTitle; }
@@ -127,6 +137,20 @@ public:
     Q_INVOKABLE void deleteTicket(int id);
     Q_INVOKABLE void refreshTickets();
 
+    // Dialogue Jump (FTS5 trigram subtitle search) & Frame Scrapbook + Multi-Panel Subtitle Stitcher
+    Q_INVOKABLE void searchDialogue(const QString &query, int limit = 16);
+    Q_INVOKABLE void clearDialogueHits();
+    Q_INVOKABLE void indexDialogues(const QString &mediaPath = QString());
+    Q_INVOKABLE void captureScrapbookFrame(const QString &mediaPath,
+                                           const QString &title,
+                                           double timestampSec,
+                                           const QString &subtitleText = QString(),
+                                           const QString &note = QString());
+    Q_INVOKABLE void refreshScrapbook(const QString &mediaPathFilter = QString());
+    Q_INVOKABLE void deleteScrapbookFrame(int id);
+    Q_INVOKABLE QString stitchScrapbookFrames(const QVariantList &frames, const QString &filmTitle = QString());
+    Q_INVOKABLE void fetchSimilarColorFilms(const QString &mediaPath, const QString &hex = QString(), int limit = 6);
+
     Q_INVOKABLE void addRemoteSource(const QString &name, const QString &protocol, const QString &url, const QString &username = QString(), const QString &secret = QString());
     Q_INVOKABLE void testRemoteSource(int id);
     Q_INVOKABLE void browseRemoteSource(int id, const QString &subpath = QString());
@@ -156,6 +180,10 @@ signals:
     void favoritesChanged();
     void foldersChanged();
     void ticketsChanged();
+    void dialogueHitsChanged();
+    void scrapbookChanged();
+    void scrapbookCaptured(bool ok, const QVariantMap &frame);
+    void similarColorChanged();
     void sourcesChanged();
     void remoteBrowseChanged();
     void iptvChanged();
@@ -228,6 +256,11 @@ private:
     QVariantList m_favoriteItems;
     QVariantList m_folderBookmarks;
     QVariantList m_tickets;
+    QVariantList m_dialogueHits;
+    bool m_dialogueSearching = false;
+    QVariantList m_scrapbookFrames;
+    bool m_capturingScrapbook = false;
+    QVariantList m_similarColorItems;
     QVariantList m_sources;
     QVariantList m_remoteBrowseEntries;
     QString m_remoteBrowseTitle;
@@ -251,6 +284,8 @@ private:
     uint64_t m_iptvSeq = 0;
     uint64_t m_localBrowseSeq = 0;
     uint64_t m_previewSeq = 0;
+    uint64_t m_dialogueSeq = 0;
+    uint64_t m_similarSeq = 0;
     std::shared_ptr<SafeEmitter<HubClient>> m_emitter;
 };
 

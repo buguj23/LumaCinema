@@ -81,6 +81,43 @@ void MediaLibraryModel::setRawItems(const QVariantList &rawItems) {
 
 namespace {
 
+// Perceptual Oklab Hue sorting key for Darkroom Light Table View ("spectrum" sort):
+// Low-chroma (monochrome/B&W) posters gather softly at the end ordered by lightness;
+// chromatic posters flow continuously around the Oklab hue wheel (red -> amber -> green -> cyan -> blue -> violet).
+double oklabSpectrumKey(const QVariantMap &item) {
+    QString hex = item.value(QStringLiteral("accentColor")).toString();
+    if (hex.length() < 7) {
+        const QVariantList pal = item.value(QStringLiteral("colorPalette")).toList();
+        if (!pal.isEmpty()) hex = pal.first().toString();
+    }
+    if (hex.length() < 7 || !hex.startsWith(QLatin1Char('#'))) {
+        return 1000.0;
+    }
+    bool okR = false, okG = false, okB = false;
+    const double sr = hex.mid(1, 2).toInt(&okR, 16) / 255.0;
+    const double sg = hex.mid(3, 2).toInt(&okG, 16) / 255.0;
+    const double sb = hex.mid(5, 2).toInt(&okB, 16) / 255.0;
+    if (!okR || !okG || !okB) return 1000.0;
+
+    auto toLin = [](double c) {
+        return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+    };
+    const double r = toLin(sr), g = toLin(sg), b = toLin(sb);
+    const double l = std::cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const double m = std::cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const double s = std::cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    const double L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+    const double A = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+    const double B = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+    const double C = std::sqrt(A * A + B * B);
+    if (C < 0.028) {
+        return 400.0 + (1.0 - L) * 100.0; // Monochrome / Noir films grouped gracefully by luminance
+    }
+    double hueDeg = std::atan2(B, A) * (180.0 / 3.14159265358979323846);
+    if (hueDeg < 0.0) hueDeg += 360.0;
+    return hueDeg;
+}
+
 // Parse natural numeric (season, episode) key so S01E20 always precedes S01E100
 std::pair<int, int> parseSeasonEpisodeKey(const QString &se) {
     static const QRegularExpression re(QStringLiteral("(?:[Ss](\\d+))?[Ee](\\d+)"));
@@ -260,6 +297,10 @@ void MediaLibraryModel::sortDisplayItems(QVariantList &items, const QString &sor
             const double da = a.value(QStringLiteral("durationSec")).toDouble();
             const double db = b.value(QStringLiteral("durationSec")).toDouble();
             if (da != db) return sortAsc ? (da < db) : (da > db);
+        } else if (sortBy == QStringLiteral("spectrum")) {
+            const double ha = oklabSpectrumKey(a);
+            const double hb = oklabSpectrumKey(b);
+            if (std::abs(ha - hb) > 1e-4) return sortAsc ? (ha < hb) : (ha > hb);
         }
         return QString::compare(a.value(QStringLiteral("title")).toString(),
                                 b.value(QStringLiteral("title")).toString(),

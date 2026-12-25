@@ -220,6 +220,12 @@ Window {
         player.setToneMode(hub.getSetting("toneMode", "standard") || "standard")
         player.setToneMapping(hub.getSetting("toneMapping", "spline") || "spline")
         player.setGamutMode(hub.getSetting("gamutMode", "perceptual") || "perceptual")
+        player.setDisplayColorMode(hub.getSetting("displayColorMode", "auto") || "auto")
+        player.setDisplayPrimaries(hub.getSetting("displayPrimaries", "auto") || "auto")
+        player.setDisplayTrc(hub.getSetting("displayTrc", "auto") || "auto")
+        player.setCustomIccPath(hub.getSetting("customIccPath", "") || "")
+        player.setFilmGamutMode(hub.getSetting("filmGamutMode", "reference") || "reference")
+        player.setSourcePrimariesOverride(hub.getSetting("sourcePrimariesOverride", "auto") || "auto")
         player.setShaderPreset(hub.getSetting("shaderPreset", "none") || "none")
         player.setInterpolationMode(hub.getSetting("interpolationMode", "off") || "off")
 
@@ -398,6 +404,13 @@ Window {
     Shortcut { sequence: "Alt+L";       enabled: win.playerShortcutsReady; onActivated: { player.clearAbLoop(); playerView.pokeChrome() } }
     Shortcut { sequence: "Alt+T";       enabled: win.playerShortcutsReady; onActivated: { win.alwaysOnTop = !win.alwaysOnTop; player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶") } }
     Shortcut { sequence: "G";           enabled: win.playerShortcutsReady; onActivated: { player.setHdrAnalysisMode((player.hdrAnalysisMode + 1) % 4); playerView.pokeChrome() } }
+    Shortcut { sequence: "Shift+G";     enabled: win.playerShortcutsReady; onActivated: playerView.captureScrapbookMoment() }
+    Shortcut { sequence: "Shift+N";     enabled: win.playerShortcutsReady; onActivated: {
+        var next = !pipewire.nightModeEnabled
+        pipewire.setNightModeEnabled(next)
+        hub.setSetting("pwNightMode", next ? "1" : "0")
+        player.showOsd(next ? "深夜独映模式已开启 · 对白增强 + 暗房微光" : "已退出深夜独映模式")
+    } }
     Shortcut { sequence: "S";           enabled: win.playerShortcutsReady; onActivated: player.takeScreenshot("") }
     Shortcut { sequence: ".";           enabled: win.playerShortcutsReady; onActivated: { player.frameStep(); playerView.pokeChrome() } }
     Shortcut { sequence: ",";           enabled: win.playerShortcutsReady; onActivated: { player.frameBackStep(); playerView.pokeChrome() } }
@@ -492,10 +505,25 @@ Window {
             color: Theme.bgCanvas
             clip: true
 
+            // Atmospheric Optical Canvas: darkroom micro-grain + Oklab ambient poster spill / museum cotton paper
+            ShaderEffect {
+                id: atelierCanvasFx
+                anchors.fill: parent
+                z: 0
+                visible: shellView.visible
+                property real isDark: Theme.darkMode ? 1.0 : 0.0
+                property real ambientStrength: Theme.ambientSpillStrength
+                property vector2d viewportSize: Qt.vector2d(Math.max(1, width), Math.max(1, height))
+                property color baseColor: Theme.bgCanvas
+                property color ambientColor: Theme.ambientSpillColor
+                fragmentShader: "qrc:/luma/ui_grain.frag.qsb"
+            }
+
             // On-demand lazy route Loaders — only the active route is instantiated
             Loader {
                 id: libLoader
                 anchors.fill: parent
+                z: 1
                 active: win.currentRoute === "library"
                 sourceComponent: LibraryView {
                     folderFilter: win.activeFolderFilter
@@ -614,7 +642,10 @@ Window {
                 anchors.fill: parent
                 active: win.currentRoute === "tickets"
                 sourceComponent: TicketWalletView {
-                    onOpenNewTicketModal: ticketModal.openFor("", "", "", 0, -1.0)
+                    onOpenNewTicketModal: ticketModal.openFor("", "", "", 0, -1.0, "")
+                    onOpenTicketFromScrapbook: function(path, title, timestampSec, quote) {
+                        ticketModal.openFor(path, title, "", 0, timestampSec, quote)
+                    }
                     onConfirmDeleteTicket: function(id, title) {
                         confirmDlg.ask("删除观影票根", "确定删除纪念票根「" + title + "」？", "删除", function() {
                             hub.deleteTicket(id)
@@ -718,9 +749,15 @@ Window {
                     if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], headers)
                     win.openAndPlay(ch.url, 0, false, ch.name || "", headers, 0, true)
                 }
+                onQuickJumpDialogue: function(hit) {
+                    if (!hit || !hit.mediaPath) return
+                    win.playMediaSmart(hit.mediaPath, Number(hit.startSec || 0), false, hit.title || "", hit.sourceId || 0)
+                    win.showToast("台词瞬移 ↦ " + Theme.formatTime(hit.startSec || 0), false)
+                }
                 onCommandTriggered: function(cmdId) {
                     if (cmdId === "open_file") fileDialog.open()
                     else if (cmdId === "open_url") openUrlModal.showModal()
+                    else if (cmdId === "index_dialogues") { hub.indexDialogues(); win.showToast("正在扫描片库字幕建立台词索引…", false) }
                     else if (cmdId === "theme_dark") { Theme.applyThemePreference("dark", desktop.systemDark); hub.setSetting("themePreference", "dark"); hub.setSetting("darkMode", "1") }
                     else if (cmdId === "theme_light") { Theme.applyThemePreference("light", desktop.systemDark); hub.setSetting("themePreference", "light"); hub.setSetting("darkMode", "0") }
                     else if (cmdId === "route_settings_shortcuts") { win.activeSettingsSection = "shortcuts"; win.currentRoute = "settings" }

@@ -59,6 +59,19 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.6.0" date="2026-12-25">
+      <description>
+        <p>
+          Display Color Management (KWin ICC / DRM EDID auto-detection and exact 4-gamut
+          Rec.709 / Display P3 / BT.2020 / Adobe RGB Oklab pipeline), Cinema Atelier optical
+          materiality shaders, 4-material Ticket stubs with drag-to-tear ritual, 96-slice HD
+          Movie Barcode, 3D Fanned Ticket Deck, Dialogue Jump subtitle search, Frame Scrapbook
+          with multi-panel subtitle stitcher, ARRI/Sony Venice Cinema Viewfinder HUD with
+          PipeWire 6-channel PPM/LUFS &amp; safe-frame guides, Midnight Screening mode, and
+          Oklab perceptual color curation across UI &amp; MCP 2025-06-18.
+        </p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-24">
       <description>
         <p>

@@ -1,13 +1,28 @@
 import QtQuick
+import QtQuick.Dialogs
 import "../components"
 
-// LumaCinema v0.4 Settings View — Responsive 960x600 Layout + Live Search + On-Demand Hardware Telemetry
+// LumaCinema v0.6 Settings View — Responsive Layout + Live Search + Display Color Management + On-Demand Hardware Telemetry
 Item {
     id: settingsView
     property string activeSection: "appearance"
     property string filterText: ""
     signal sectionSelected(string section)
     signal confirmResetSettings()
+
+    FileDialog {
+        id: iccFileDialog
+        title: "选择显示器 ICC 色彩配置文件"
+        nameFilters: ["ICC Profile (*.icc *.icm)", "All Files (*)"]
+        onAccepted: {
+            player.setCustomIccPath(selectedFile.toString())
+            hub.setSetting("customIccPath", player.customIccPath)
+            if (player.displayColorMode !== "icc") {
+                player.setDisplayColorMode("icc")
+                hub.setSetting("displayColorMode", "icc")
+            }
+        }
+    }
 
     onActiveSectionChanged: {
         if (activeSection === "library") vulkan.ensureInitialized()
@@ -29,7 +44,7 @@ Item {
     readonly property bool showAppearanceTheme: (activeSection === "appearance" || searching) && matches("外观 主题 浅色 深色 跟随系统 首页样式 欢迎页 片库 媒体中心 theme dark light system home")
     readonly property bool showAppearanceAccent: (activeSection === "appearance" || searching) && matches("强调色 颜色 hex accent color")
     readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 模糊 毛玻璃 blur motion")
-    readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 观感 标准 层次 明亮 动态 快进 步长 字幕 硬解 软解 自动连播 播完 截图 全屏 隐藏")
+    readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 色域 dp3 display p3 srgb adobe bt2020 icc 显示器 色彩管理 校色 观感 标准 层次 明亮 动态 快进 步长 字幕 硬解 软解 自动连播 播完 截图 全屏 隐藏 gamut color profile")
     readonly property bool showShortcuts: (activeSection === "shortcuts" || searching) && matches("快捷键 热键 键盘 空格 方向键 倍速 全屏 截图 示波器 shortcut key")
     readonly property bool showAudio: (activeSection === "audio" || searching) && matches("音频 pipewire 直通 深夜 对白 耳机 空间 声道 passthrough night")
     readonly property bool showHardware: (activeSection === "library" || searching) && matches("硬件 vulkan 显卡 显存 vram gpu 解码")
@@ -321,6 +336,179 @@ Item {
                     }
                 }
 
+                // ========== 显示器色域与色彩管理 (Distribution-Ready Multi-Monitor) ==========
+                Column {
+                    visible: settingsView.showPlayback
+                    width: parent.width; spacing: 8
+                    Text { text: "显示器色域与色彩管理"; color: Theme.ink2; font.pixelSize: 12 }
+                    Rectangle {
+                        width: parent.width; height: cmCol.implicitHeight + 32; radius: 14
+                        color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                        Column {
+                            id: cmCol
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                            anchors.margins: 16; spacing: 14
+
+                            // Live Detected Display Gamut Banner
+                            Rectangle {
+                                width: parent.width; height: detCol.implicitHeight + 18; radius: 10
+                                color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
+                                Column {
+                                    id: detCol
+                                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                    anchors.margins: 10; spacing: 4
+                                    Row {
+                                        width: parent.width; spacing: 8
+                                        Rectangle {
+                                            width: 7; height: 7; radius: 3.5; anchors.verticalCenter: parent.verticalCenter
+                                            color: displayColor.detectedGamut === "display-p3" || displayColor.detectedGamut === "bt.2020"
+                                                   ? Theme.badgeOk : Theme.accent
+                                        }
+                                        Text {
+                                            text: "当前屏幕探测：" + displayColor.detailLine
+                                            color: Theme.ink1; font.pixelSize: 12; font.weight: Font.Medium
+                                            elide: Text.ElideRight; width: parent.width - 82
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+                                        IconButton {
+                                            label: "重新探测"; compact: true; buttonHeight: 24; outlined: true
+                                            onClicked: displayColor.refresh()
+                                        }
+                                    }
+                                    Text {
+                                        text: "实测覆盖：sRGB " + Math.round(displayColor.srgbCoveragePct) + "% · Display P3 "
+                                              + Math.round(displayColor.p3CoveragePct) + "% · Adobe RGB "
+                                              + Math.round(displayColor.adobeCoveragePct) + "% · 链路：" + player.colorPipelineSummary
+                                        color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                                        width: parent.width; wrapMode: Text.Wrap
+                                    }
+                                }
+                            }
+
+                            Item {
+                                width: parent.width; height: Math.max(44, cm1Col.implicitHeight + 4)
+                                Column {
+                                    id: cm1Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(120, parent.width - 266)
+                                    Text { text: "显示器色管策略"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                    Text { text: "自动遵循 Wayland 合成器 / 硬件 EDID，避免双重 ICC；可切 ICC 3D LUT 或手动原色"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                }
+                                SegmentedControl {
+                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                    width: 252; onDarkSurface: false
+                                    currentValue: player.displayColorMode
+                                    options: [
+                                        { value: "auto",   label: "自动(推荐)" },
+                                        { value: "icc",    label: "ICC 3D LUT" },
+                                        { value: "manual", label: "手动原色" }
+                                    ]
+                                    onSelected: function(v) { player.setDisplayColorMode(v); hub.setSetting("displayColorMode", v) }
+                                }
+                            }
+
+                            Item {
+                                visible: player.displayColorMode === "manual"
+                                width: parent.width; height: Math.max(44, cm2Col.implicitHeight + 4)
+                                Column {
+                                    id: cm2Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(120, parent.width - 336)
+                                    Text { text: "目标显示器物理色域"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                    Text { text: "手动指定面板原生原色空间（用于无色管环境或专业外接屏）"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                }
+                                SegmentedControl {
+                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                    width: 324; onDarkSurface: false
+                                    currentValue: player.displayPrimaries
+                                    options: [
+                                        { value: "auto",       label: "自动" },
+                                        { value: "bt.709",     label: "sRGB" },
+                                        { value: "display-p3", label: "DP3" },
+                                        { value: "adobe",      label: "Adobe" },
+                                        { value: "bt.2020",    label: "BT.2020" }
+                                    ]
+                                    onSelected: function(v) { player.setDisplayPrimaries(v); hub.setSetting("displayPrimaries", v) }
+                                }
+                            }
+
+                            Item {
+                                visible: player.displayColorMode === "manual"
+                                width: parent.width; height: Math.max(44, cmTrcCol.implicitHeight + 4)
+                                Column {
+                                    id: cmTrcCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(120, parent.width - 336)
+                                    Text { text: "目标传递函数 (Gamma / EOTF)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                    Text { text: "暗房观影推荐 BT.1886 (2.4)，桌面常规选 sRGB / 2.2"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                }
+                                SegmentedControl {
+                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                    width: 324; onDarkSurface: false
+                                    currentValue: player.displayTrc
+                                    options: [
+                                        { value: "auto",     label: "自动" },
+                                        { value: "bt.1886",  label: "BT.1886" },
+                                        { value: "srgb",     label: "sRGB" },
+                                        { value: "gamma2.2", label: "2.2" },
+                                        { value: "pq",       label: "PQ" }
+                                    ]
+                                    onSelected: function(v) { player.setDisplayTrc(v); hub.setSetting("displayTrc", v) }
+                                }
+                            }
+
+                            Item {
+                                visible: player.displayColorMode === "icc"
+                                width: parent.width; height: Math.max(44, cmIccCol.implicitHeight + 4)
+                                Column {
+                                    id: cmIccCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(120, parent.width - 196)
+                                    Text { text: "校色 ICC 配置文件"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                    Text {
+                                        text: player.customIccPath.length > 0
+                                              ? player.customIccPath
+                                              : (displayColor.iccPath.length > 0 ? ("跟随系统：" + displayColor.iccPath) : "未检测到系统 ICC，可手动选择 .icc")
+                                        color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                                        width: parent.width; elide: Text.ElideMiddle
+                                    }
+                                }
+                                Row {
+                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 8
+                                    IconButton {
+                                        label: "选择 ICC"; compact: true; buttonHeight: 30; outlined: true
+                                        onClicked: iccFileDialog.open()
+                                    }
+                                    IconButton {
+                                        visible: player.customIccPath.length > 0
+                                        label: "跟随系统"; compact: true; buttonHeight: 30; outlined: true
+                                        onClicked: { player.setCustomIccPath(""); hub.setSetting("customIccPath", "") }
+                                    }
+                                }
+                            }
+
+                            Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
+
+                            Item {
+                                width: parent.width; height: Math.max(44, cmFilmCol.implicitHeight + 4)
+                                Column {
+                                    id: cmFilmCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(120, parent.width - 266)
+                                    Text { text: "默认影片显示色域"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                    Text { text: "标准参考精准还原 Rec.709/P3/BT.2020；影院 DP3 优先以广色域呈现"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                }
+                                SegmentedControl {
+                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                    width: 252; onDarkSurface: false
+                                    currentValue: player.filmGamutMode
+                                    options: [
+                                        { value: "reference", label: "标准参考" },
+                                        { value: "cinema_p3", label: "影院 DP3" },
+                                        { value: "native",    label: "原生直通" }
+                                    ]
+                                    onSelected: function(v) { player.setFilmGamutMode(v); hub.setSetting("filmGamutMode", v) }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // ========== 播放与 HDR (960px responsive!) ==========
                 Rectangle {
                     visible: settingsView.showPlayback
@@ -488,13 +676,15 @@ Item {
                                 { key: ", / .",           desc: "逐帧后退 / 逐帧前进" },
                                 { key: "F / 双击画面",    desc: "进入 / 退出全屏播放" },
                                 { key: "H / B / G",       desc: "HDR 画质面板 / A/B 分屏对比 / 切换示波器与斑马纹" },
-                                { key: "I / Shift + I",   desc: "MediaInfo 规格 / 实时统计与码率曲线浮层" },
+                                { key: "I / Shift + I",   desc: "MediaInfo 规格 / 实时统计与 ARRI 摄影机取景器 HUD" },
+                                { key: "Shift + G",       desc: "定格名场面静帧 + 5 色 Oklab 色卡 + 当前字幕收入分镜本" },
+                                { key: "Shift + N",       desc: "切换深夜独映模式（对白增强压缩 + 暗房微光）" },
                                 { key: "P",               desc: "打开 / 关闭当前播放队列与剧集切换抽屉" },
                                 { key: "Shift+L / Alt+L", desc: "A-B 片段循环设点（A → B → 清除）/ 立即清除循环" },
                                 { key: "Alt + T",         desc: "切换窗口置顶迷你画中画模式" },
                                 { key: "S",               desc: "异步高清截图（带字幕）" },
                                 { key: "PageUp / PageDn", desc: "直播上一台 / 下一台（或章节切换）" },
-                                { key: "Ctrl+K / O / U",  desc: "全局搜索 / 打开本地文件 / 打开网络流 URL" }
+                                { key: "Ctrl+K / O / U",  desc: "全局搜索 & 台词瞬移 / 打开本地文件 / 打开网络流 URL" }
                             ]
                             Item {
                                 required property var modelData
@@ -700,7 +890,7 @@ Item {
                     Column {
                         id: abCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
-                        Text { text: "LumaCinema v" + (Qt.application.version || "0.5.0"); color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
+                        Text { text: "LumaCinema v" + (Qt.application.version || "0.6.0"); color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
                         Text { text: "Linux-First 暗房影院播放器与个人电影档案室 · C++23 / Qt 6.12 Quick (固定分桶零重解码 RoundedImage + 零多 Pass 暗房悬浮岛 + BT.1886/Oklab 感知 RHI 后处理) / libmpv 0.42 (gpu-next + libplacebo spline + 16-bit MVTools / RIFE 4.26) / PipeWire 1.6 热插拔 / Rust Tokio (多路复用 IPC + FTS5 Trigram + Oklch 主色 + MCP 2025-06-18)"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width }
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
                         Row {

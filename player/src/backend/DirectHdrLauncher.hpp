@@ -29,6 +29,11 @@ struct DirectHdrLaunchParams {
     QString toneMapping;
     QString toneMode;
     QString gamutMode;
+    QString targetColorspaceHint; // "auto" | "yes" | "no"
+    QString targetPrim;           // ""/"auto" | "bt.709" | "display-p3" | "dci-p3" | "adobe" | "bt.2020"
+    QString targetTrc;            // ""/"auto" | "bt.1886" | "srgb" | "gamma2.2" | "gamma2.4" | "pq" | "hlg"
+    QString iccProfilePath;       // explicit ICC path when libplacebo 3D LUT profiling is active
+    QString sourcePrimariesOverride; // ""/"auto" | "bt.709" | "display-p3" | "dci-p3" | "bt.2020"
     QString shaderPreset;
     QString interpolationMode;
     QString interpScriptFile;

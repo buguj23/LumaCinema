@@ -30,6 +30,7 @@ Item {
     signal openUrlRequested()
     signal quickPlayMedia(var item)
     signal quickPlayChannel(var channel)
+    signal quickJumpDialogue(var hit)
     signal commandTriggered(string cmdId)
 
     onCurrentRouteChanged: {
@@ -226,7 +227,7 @@ Item {
         }
     }
 
-    // Right Cluster: Quiet Search Trigger + Quick Routes (收藏/记录) + Actions + Theme + Settings + Window Controls
+    // Right Cluster: Broadcast Projector Tally Lamp + Search + Quick Routes + Actions + Theme + Settings + Window Controls
     Row {
         id: rightCluster
         anchors.right: parent.right
@@ -234,6 +235,110 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 4
         z: 55
+
+        // Broadcast Projector Tally Lamp (physical optical LED + monospace hardware engraving)
+        Rectangle {
+            id: tallyLamp
+            visible: bar.width >= 1040
+            height: 26
+            width: tallyRow.implicitWidth + 16
+            radius: 6
+            anchors.verticalCenter: parent.verticalCenter
+            color: bar.overDarkHero ? "#2807080a" : (Theme.darkMode ? "#cc101216" : Theme.bgRaised)
+            border.width: 1
+            border.color: tallyMa.containsMouse
+                          ? (bar.overDarkHero ? "#55ffffff" : Theme.borderFocus)
+                          : (bar.overDarkHero ? "#24ffffff" : Theme.borderSubtle)
+
+            readonly property bool isScanning: !!(hub && hub.scanning)
+            readonly property bool isPlayingBg: !!(player && player.hasMedia && !player.paused)
+            readonly property bool isHdrSignal: !!(player && player.hasMedia && player.hdrFormatTag && player.hdrFormatTag !== "SDR" && player.hdrFormatTag.length > 0)
+            readonly property color ledColor: {
+                if (isScanning) return "#f5a524"
+                if (isPlayingBg && player.isAudioOnly) return "#34d399"
+                if (isPlayingBg) return isHdrSignal ? "#f59e0b" : "#ef4444"
+                if (displayColor && displayColor.detectedGamut === "display-p3") return "#34d399"
+                return "#6b7280"
+            }
+            readonly property string plaqueText: {
+                if (isScanning) return "SCANNING"
+                if (player && player.hasMedia) {
+                    if (player.isAudioOnly) return "LOSSLESS · PW"
+                    var parts = []
+                    var hdr = String(player.hdrFormatTag || "SDR")
+                    parts.push(hdr === "Dolby Vision" ? "DV" : hdr)
+                    var prim = (player.effectiveTargetPrimaries || "").toLowerCase()
+                    if (prim.indexOf("p3") >= 0) parts.push("DP3")
+                    else if (prim.indexOf("2020") >= 0) parts.push("BT2020")
+                    else if (prim.indexOf("adobe") >= 0) parts.push("ADOBE")
+                    else parts.push("709")
+                    var fpsVal = Number((player.mediaInfo && player.mediaInfo.fps) ? player.mediaInfo.fps : 0)
+                    if (fpsVal > 1.0) parts.push(fpsVal.toFixed(fpsVal % 1 > 0.05 ? 3 : 0))
+                    return parts.join(" · ")
+                }
+                if (displayColor && displayColor.summaryTag && displayColor.summaryTag.length > 0) {
+                    return displayColor.summaryTag
+                }
+                return "ATELIER"
+            }
+
+            // Recessed subtle top highlight
+            Rectangle {
+                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                anchors.leftMargin: 5; anchors.rightMargin: 5; anchors.topMargin: 1
+                height: 1; color: "#1cffffff"
+            }
+
+            Row {
+                id: tallyRow
+                anchors.centerIn: parent
+                spacing: 6
+
+                // Optical physical LED dot with subtle halo
+                Item {
+                    width: 8; height: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 10; height: 10; radius: 5
+                        color: tallyLamp.ledColor
+                        opacity: (tallyLamp.isScanning || tallyLamp.isPlayingBg) ? 0.34 : 0.16
+                        SequentialAnimation on opacity {
+                            running: (tallyLamp.isScanning || tallyLamp.isPlayingBg) && !Theme.reducedMotion
+                            loops: Animation.Infinite
+                            NumberAnimation { from: 0.18; to: 0.45; duration: 900; easing.type: Easing.InOutSine }
+                            NumberAnimation { from: 0.45; to: 0.18; duration: 900; easing.type: Easing.InOutSine }
+                        }
+                    }
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 5; height: 5; radius: 2.5
+                        color: tallyLamp.ledColor
+                    }
+                }
+
+                Text {
+                    text: tallyLamp.plaqueText
+                    color: bar.overDarkHero ? "#e6e8ec" : Theme.ink2
+                    font.family: Theme.fontMono
+                    font.pixelSize: 10
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: 0.6
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+
+            MouseArea {
+                id: tallyMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                    if (player && player.hasMedia) bar.routeSelected("player")
+                    else bar.routeSelected("settings")
+                }
+            }
+        }
 
         // Quiet Search Input Capsule + 0ms SearchDropdown
         Item {
@@ -336,6 +441,7 @@ Item {
                 onClosed: { bar.searchDropOpen = false; searchInput.focus = false }
                 onPlayMedia: function(item) { bar.recordSearchQuery(bar.searchText); bar.quickPlayMedia(item) }
                 onPlayChannel: function(ch) { bar.recordSearchQuery(bar.searchText); bar.quickPlayChannel(ch) }
+                onJumpDialogue: function(hit) { bar.recordSearchQuery(bar.searchText); bar.quickJumpDialogue(hit) }
                 onFilterPicked: function(f) { bar.filterPicked(f) }
                 onCommandTriggered: function(cmdId) { bar.commandTriggered(cmdId) }
                 onQueryPicked: function(q) {

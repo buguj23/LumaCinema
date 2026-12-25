@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Dialogs
 import "../components"
 
-// LumaCinema v0.4 — Full-Bleed Cinema Stage + Contact Sheet + Ticket Strip + Archival Poster Wall
+// LumaCinema v0.6 — Full-Bleed Cinema Stage + Contact Sheet + Ticket Strip + Archival Poster Wall + Darkroom Light Table
 Item {
     id: libView
 
@@ -11,9 +11,24 @@ Item {
     property string activeFilter: "all" // all | 4k | series | extras | favorites | unwatched
     property real initialScrollY: 0
     property int initialHeroIndex: 0
+    property string prevSortBeforeLightTable: "recent"
+    property bool prevSortAscBeforeLightTable: false
     property string viewMode: {
         var m = hub.settings ? String(hub.settings.libraryViewMode || "poster") : "poster"
-        return (m === "gallery" || m === "list") ? m : "poster"
+        return (m === "gallery" || m === "list" || m === "lighttable") ? m : "poster"
+    }
+    onViewModeChanged: {
+        if (viewMode === "lighttable") {
+            if (hub.libraryModel.sortBy !== "spectrum") {
+                prevSortBeforeLightTable = hub.libraryModel.sortBy
+                prevSortAscBeforeLightTable = hub.libraryModel.sortAsc
+                hub.libraryModel.sortBy = "spectrum"
+                hub.libraryModel.sortAsc = true
+            }
+        } else if (hub.libraryModel.sortBy === "spectrum") {
+            hub.libraryModel.sortBy = prevSortBeforeLightTable || "recent"
+            hub.libraryModel.sortAsc = prevSortAscBeforeLightTable
+        }
     }
     property int heroIndex: 0
     property var selectedDetail: null
@@ -57,10 +72,15 @@ Item {
         target: hub
         function onSettingsChanged() {
             var m = (hub.settings && hub.settings.libraryViewMode) ? String(hub.settings.libraryViewMode) : "poster"
-            libView.viewMode = (m === "gallery" || m === "list") ? m : "poster"
-            hub.libraryModel.sortBy = (hub.settings && hub.settings.librarySortBy) ? String(hub.settings.librarySortBy) : "recent"
-            hub.libraryModel.sortAsc = (hub.settings && hub.settings.librarySortAsc !== undefined)
-                                       ? (String(hub.settings.librarySortAsc) === "1") : false
+            libView.viewMode = (m === "gallery" || m === "list" || m === "lighttable") ? m : "poster"
+            if (libView.viewMode === "lighttable") {
+                hub.libraryModel.sortBy = "spectrum"
+                hub.libraryModel.sortAsc = true
+            } else {
+                hub.libraryModel.sortBy = (hub.settings && hub.settings.librarySortBy) ? String(hub.settings.librarySortBy) : "recent"
+                hub.libraryModel.sortAsc = (hub.settings && hub.settings.librarySortAsc !== undefined)
+                                           ? (String(hub.settings.librarySortAsc) === "1") : false
+            }
         }
     }
 
@@ -106,6 +126,7 @@ Item {
 
     readonly property var sortOptions: [
         { id: "recent",   label: "最近添加" },
+        { id: "spectrum", label: "暗房光谱 (Oklab)" },
         { id: "title",    label: "片名 A-Z" },
         { id: "year",     label: "发行年份" },
         { id: "rating",   label: "评分高低" },
@@ -217,16 +238,23 @@ Item {
                                           ? ("file://" + heroItem.clearlogoPath) : ""
     readonly property color heroAccent: (heroItem.accentColor && /^#[0-9a-fA-F]{6}$/.test(heroItem.accentColor))
                                         ? heroItem.accentColor : "#2b3340"
+    onHeroAccentChanged: {
+        if (heroItem && heroItem.accentColor) Theme.setAmbientFromHex(heroItem.accentColor)
+    }
 
     // Full-bleed responsive poster wall geometry (pixel-symmetric side padding!)
     readonly property bool landscapeMode: viewMode === "gallery"
     readonly property bool listMode: viewMode === "list"
+    readonly property bool lightTableMode: viewMode === "lighttable"
     readonly property real pagePad: 28
-    readonly property real gridGap: 16
+    readonly property real gridGap: lightTableMode ? 8 : 16
     readonly property real availGridW: Math.max(360, posterGrid.width - pagePad * 2)
-    readonly property int gridCols: listMode ? 1 : Math.max(2, Math.floor((availGridW + gridGap) / (landscapeMode ? 280 : 184)))
+    readonly property int gridCols: listMode ? 1
+                                  : Math.max(2, Math.floor((availGridW + gridGap) / (landscapeMode ? 280 : (lightTableMode ? 132 : 184))))
     readonly property real cardWidth: listMode ? availGridW : Math.floor((availGridW - (gridCols - 1) * gridGap) / gridCols)
-    readonly property real cardHeight: listMode ? 68 : ((landscapeMode ? Math.round(cardWidth * 9 / 16) : Math.round(cardWidth * 1.44)) + 44)
+    readonly property real cardHeight: listMode ? 68
+                                     : (lightTableMode ? Math.round(cardWidth * 1.44 + 14)
+                                                       : ((landscapeMode ? Math.round(cardWidth * 9 / 16) : Math.round(cardWidth * 1.44)) + 44))
     readonly property real symmetricSidePad: listMode ? pagePad
                                                       : Math.max(pagePad, Math.floor((posterGrid.width - (gridCols * cardWidth + (gridCols - 1) * gridGap)) / 2))
 
@@ -248,7 +276,7 @@ Item {
         bottomMargin: 44
         clip: true
         cellWidth: libView.listMode ? posterGrid.width : (libView.cardWidth + libView.gridGap)
-        cellHeight: libView.cardHeight + (libView.listMode ? 8 : 20)
+        cellHeight: libView.cardHeight + (libView.listMode ? 8 : (libView.lightTableMode ? 8 : 20))
         cacheBuffer: 640
         boundsBehavior: Flickable.StopAtBounds
         model: hub.libraryModel
@@ -818,20 +846,25 @@ Item {
                                     }
                                 }
 
-                                // Real 12-Point Movie Barcode Strip along ticket stub bottom
+                                // Real 96-Slice HD Movie Barcode Strip along ticket stub bottom (single-pass Canvas!)
                                 Item {
                                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                                     anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.bottomMargin: 8
                                     height: 10
-                                    Row {
+                                    Canvas {
                                         anchors.fill: parent
-                                        Repeater {
-                                            model: bc
-                                            Rectangle {
-                                                required property string modelData
-                                                width: parent.width / Math.max(1, bc.length)
-                                                height: parent.height
-                                                color: modelData
+                                        property var colors: bc
+                                        onColorsChanged: requestPaint()
+                                        onWidthChanged: requestPaint()
+                                        onPaint: {
+                                            var ctx = getContext("2d")
+                                            ctx.clearRect(0, 0, width, height)
+                                            if (!colors || colors.length === 0 || width <= 0) return
+                                            var n = colors.length
+                                            var step = width / n
+                                            for (var i = 0; i < n; ++i) {
+                                                ctx.fillStyle = String(colors[i])
+                                                ctx.fillRect(Math.floor(i * step), 0, Math.ceil(step) + 1, height)
                                             }
                                         }
                                     }
@@ -957,7 +990,7 @@ Item {
                                 }
                             }
 
-                            // 3-Mode View Switcher: 海报 2:3 | 影廊 16:9 | 列表 (real IconButtons with tooltips!)
+                            // 4-Mode View Switcher: 海报 2:3 | 影廊 16:9 | 暗房观片台 (Oklab 光谱) | 列表
                             Rectangle {
                                 height: 28; width: vmRow.implicitWidth + 6; radius: 8
                                 color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
@@ -967,9 +1000,10 @@ Item {
                                     anchors.centerIn: parent; spacing: 2
                                     Repeater {
                                         model: [
-                                            { id: "poster",  icon: "grid",    tip: "竖版海报 (2:3)" },
-                                            { id: "gallery", icon: "gallery", tip: "宽屏影廊 (16:9)" },
-                                            { id: "list",    icon: "list",    tip: "紧凑列表" }
+                                            { id: "poster",     icon: "grid",    tip: "竖版海报 (2:3)" },
+                                            { id: "gallery",    icon: "gallery", tip: "宽屏影廊 (16:9)" },
+                                            { id: "lighttable", icon: "palette", tip: "暗房观片台 (Oklab 色谱排列)" },
+                                            { id: "list",       icon: "list",    tip: "紧凑列表" }
                                         ]
                                         IconButton {
                                             required property var modelData
@@ -1096,7 +1130,7 @@ Item {
 
             // Poster (2:3) & Gallery (16:9) Cards — pixel-symmetric page margin!
             PosterCard {
-                visible: !libView.listMode
+                visible: !libView.listMode && !libView.lightTableMode
                 x: libView.symmetricSidePad
                 width: libView.cardWidth
                 landscapeMode: libView.landscapeMode
@@ -1118,6 +1152,87 @@ Item {
                     }
                 }
                 onContextMenuRequested: function(gx, gy, item) { libView.posterContextMenuRequested(gx, gy, item) }
+            }
+
+            // Darkroom Light Table Mode (4th View Mode): pure illuminated contact-sheet slides sorted along Oklab Hue rainbow!
+            Rectangle {
+                id: lightSlide
+                visible: libView.lightTableMode
+                x: libView.symmetricSidePad
+                width: libView.cardWidth
+                height: Math.round(width * 1.44) + 12
+                radius: 4
+                readonly property var it: gridCell.itemData || ({})
+                readonly property string artUrl: (it.posterPath && it.posterPath.length > 0)
+                                                 ? ("file://" + it.posterPath)
+                                                 : ((it.backdropPath && it.backdropPath.length > 0) ? ("file://" + it.backdropPath) : "")
+                readonly property color filmHue: (it.accentColor && /^#[0-9a-fA-F]{6}$/.test(it.accentColor))
+                                                 ? it.accentColor : "#2d323e"
+                color: Theme.darkMode ? "#111317" : "#f7f5f0"
+                border.width: ltMa.containsMouse ? 1.5 : 1
+                border.color: ltMa.containsMouse ? Qt.lighter(filmHue, 1.35) : Qt.rgba(filmHue.r, filmHue.g, filmHue.b, 0.45)
+                scale: ltMa.containsMouse && !Theme.reducedMotion ? 1.03 : 1.0
+                z: ltMa.containsMouse ? 10 : 1
+                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+
+                RoundedImage {
+                    id: ltImg
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                    anchors.margins: 2
+                    height: parent.height - 14
+                    radius: 3
+                    source: (lightSlide.visible && lightSlide.artUrl.length > 0) ? lightSlide.artUrl : ""
+                    maxDecodeWidth: 280
+                }
+
+                // Luminous Oklab film color-swatch strip along the slide bottom frame
+                Rectangle {
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                    anchors.margins: 2
+                    height: 8; radius: 2
+                    color: lightSlide.filmHue
+                    opacity: ltMa.containsMouse ? 1.0 : 0.84
+                }
+
+                // Quiet hover title overlay inside slide (zero clutter while browsing the color wall)
+                Rectangle {
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 12; anchors.leftMargin: 2; anchors.rightMargin: 2
+                    height: 36; radius: 2
+                    opacity: ltMa.containsMouse ? 1.0 : 0.0
+                    visible: opacity > 0.01
+                    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 130 } }
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: "#0007080a" }
+                        GradientStop { position: 1.0; color: "#e607080a" }
+                    }
+                    Text {
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                        anchors.margins: 6
+                        text: lightSlide.it.title || "Untitled"
+                        color: "#f5f4f0"; font.pixelSize: 11; font.weight: Font.Medium
+                        elide: Text.ElideRight
+                    }
+                }
+
+                MouseArea {
+                    id: ltMa
+                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    onEntered: if (lightSlide.it.accentColor) Theme.setAmbientFromHex(lightSlide.it.accentColor)
+                    onClicked: function(m) {
+                        if (m.button === Qt.RightButton) {
+                            var pt = ltMa.mapToItem(null, m.x, m.y)
+                            libView.posterContextMenuRequested(pt.x, pt.y, gridCell.itemData)
+                        } else {
+                            libView.selectedDetail = gridCell.itemData
+                        }
+                    }
+                    onDoubleClicked: {
+                        if (lightSlide.it.episodes && lightSlide.it.episodes.length > 1) libView.playQueue(lightSlide.it.episodes, 0)
+                        else libView.playQueue(hub.libraryModel.allDisplayItems(), gridCell.index)
+                    }
+                }
             }
 
             // Compact Cinema List Row (3rd View Mode)

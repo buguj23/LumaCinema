@@ -120,6 +120,50 @@ pub struct IptvChannel {
     pub referrer: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleCue {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DialogueHit {
+    pub media_path: String,
+    pub title: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+    pub poster_path: String,
+    pub source_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrapbookFrame {
+    pub id: i64,
+    pub media_path: String,
+    pub title: String,
+    pub timestamp_sec: f64,
+    pub subtitle_text: String,
+    pub image_path: String,
+    pub palette: Vec<String>,
+    pub note: String,
+    pub created_at: String,
+}
+
+pub struct NewScrapbookFrame<'a> {
+    pub media_path: &'a str,
+    pub title: &'a str,
+    pub timestamp_sec: f64,
+    pub subtitle_text: &'a str,
+    pub image_path: &'a str,
+    pub palette: Vec<String>,
+    pub note: &'a str,
+}
+
 const SPEC_4K: i64 = 1 << 0;
 const SPEC_HDR: i64 = 1 << 1;
 const SPEC_DV: i64 = 1 << 2;
@@ -340,6 +384,28 @@ impl LibraryDb {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS subtitle_cues (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_path TEXT NOT NULL,
+                start_sec REAL NOT NULL,
+                end_sec REAL NOT NULL,
+                text TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sub_cues_path ON subtitle_cues(media_path);
+
+            CREATE TABLE IF NOT EXISTS scrapbook_frames (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_path TEXT NOT NULL,
+                title TEXT NOT NULL,
+                timestamp_sec REAL NOT NULL,
+                subtitle_text TEXT NOT NULL DEFAULT '',
+                image_path TEXT NOT NULL DEFAULT '',
+                palette_json TEXT NOT NULL DEFAULT '[]',
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_scrapbook_path ON scrapbook_frames(media_path);
             "#,
         )?;
 
@@ -542,6 +608,38 @@ impl LibraryDb {
                 [],
             );
         }
+
+        // Subtitle Dialogue Jump FTS5 index (trigram when available for instant CJK/Latin substring lookup)
+        let sub_fts_sql = if has_trigram_fts {
+            r#"
+            CREATE VIRTUAL TABLE IF NOT EXISTS subtitle_cues_fts USING fts5(
+                text, content='subtitle_cues', content_rowid='id', tokenize='trigram'
+            );
+            DROP TRIGGER IF EXISTS sub_cues_ai;
+            DROP TRIGGER IF EXISTS sub_cues_ad;
+            CREATE TRIGGER sub_cues_ai AFTER INSERT ON subtitle_cues BEGIN
+                INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
+            END;
+            CREATE TRIGGER sub_cues_ad AFTER DELETE ON subtitle_cues BEGIN
+                INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
+            END;
+            "#
+        } else {
+            r#"
+            CREATE VIRTUAL TABLE IF NOT EXISTS subtitle_cues_fts USING fts5(
+                text, content='subtitle_cues', content_rowid='id', tokenize='unicode61'
+            );
+            DROP TRIGGER IF EXISTS sub_cues_ai;
+            DROP TRIGGER IF EXISTS sub_cues_ad;
+            CREATE TRIGGER sub_cues_ai AFTER INSERT ON subtitle_cues BEGIN
+                INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
+            END;
+            CREATE TRIGGER sub_cues_ad AFTER DELETE ON subtitle_cues BEGIN
+                INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
+            END;
+            "#
+        };
+        let _ = conn.execute_batch(sub_fts_sql);
 
         // Open dedicated WAL read-only connection pool so concurrent UI/MCP reads never block
         // behind background scan writes or progress updates.
@@ -1758,6 +1856,243 @@ impl LibraryDb {
             })
         })?;
         Ok(rows.flatten().collect())
+    }
+
+    // =========================================================================
+    // DIALOGUE JUMP (SQLite FTS5 Subtitle Indexing & Sub-second Quote Search)
+    // =========================================================================
+    pub fn replace_subtitle_cues(
+        &self,
+        media_path: &str,
+        cues: &[SubtitleCue],
+    ) -> rusqlite::Result<usize> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM subtitle_cues WHERE media_path = ?1",
+            params![media_path],
+        )?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO subtitle_cues (media_path, start_sec, end_sec, text) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for cue in cues {
+                let clean = cue.text.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                stmt.execute(params![
+                    media_path,
+                    cue.start_sec.max(0.0),
+                    cue.end_sec.max(cue.start_sec),
+                    clean
+                ])?;
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn search_dialogue(&self, query: &str, limit: usize) -> rusqlite::Result<Vec<DialogueHit>> {
+        let q = query.trim();
+        if q.chars().count() < 2 {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 60) as i64;
+        let conn = self.lock_reader();
+
+        // Use FTS5 trigram MATCH for queries >= 3 chars (O(log N) even across 500k subtitle lines!)
+        // and clean escaped LIKE fallback for 2-char CJK words like "星际" or "夜晚".
+        if self.has_trigram_fts && q.chars().count() >= 3 {
+            let escaped = q.replace('"', "\"\"");
+            let fts_expr = format!("\"{escaped}\"");
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT c.media_path, COALESCE(m.title, c.media_path), c.start_sec, c.end_sec, c.text, \
+                 COALESCE(m.poster_path, ''), COALESCE(m.source_id, 0) \
+                 FROM subtitle_cues_fts f \
+                 JOIN subtitle_cues c ON c.id = f.rowid \
+                 LEFT JOIN media_items m ON m.path = c.media_path \
+                 WHERE subtitle_cues_fts MATCH ?1 \
+                 LIMIT ?2",
+            ) {
+                let rows = stmt.query_map(params![fts_expr, lim], |row| {
+                    Ok(DialogueHit {
+                        media_path: row.get(0)?,
+                        title: row.get(1)?,
+                        start_sec: row.get(2)?,
+                        end_sec: row.get(3)?,
+                        text: row.get(4)?,
+                        poster_path: row.get(5)?,
+                        source_id: row.get(6)?,
+                    })
+                })?;
+                let out: Vec<DialogueHit> = rows.flatten().collect();
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+            }
+        }
+
+        let like_pat = format!(
+            "%{}%",
+            q.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        let mut stmt = conn.prepare(
+            "SELECT c.media_path, COALESCE(m.title, c.media_path), c.start_sec, c.end_sec, c.text, \
+             COALESCE(m.poster_path, ''), COALESCE(m.source_id, 0) \
+             FROM subtitle_cues c \
+             LEFT JOIN media_items m ON m.path = c.media_path \
+             WHERE c.text LIKE ?1 ESCAPE '\\' \
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![like_pat, lim], |row| {
+            Ok(DialogueHit {
+                media_path: row.get(0)?,
+                title: row.get(1)?,
+                start_sec: row.get(2)?,
+                end_sec: row.get(3)?,
+                text: row.get(4)?,
+                poster_path: row.get(5)?,
+                source_id: row.get(6)?,
+            })
+        })?;
+        Ok(rows.flatten().collect())
+    }
+
+    // =========================================================================
+    // FRAME SCRAPBOOK (名场面分镜本 & Multi-Panel Subtitle Stitcher)
+    // =========================================================================
+    pub fn create_scrapbook_frame(
+        &self,
+        req: NewScrapbookFrame<'_>,
+    ) -> rusqlite::Result<ScrapbookFrame> {
+        let conn = self.lock_conn();
+        let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let clean_path = redact_url_credentials(req.media_path);
+        let pal_json = serde_json::to_string(&req.palette).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO scrapbook_frames (media_path, title, timestamp_sec, subtitle_text, image_path, palette_json, note, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &clean_path,
+                req.title,
+                req.timestamp_sec.max(0.0),
+                req.subtitle_text,
+                req.image_path,
+                pal_json,
+                req.note,
+                created_at
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(ScrapbookFrame {
+            id,
+            media_path: clean_path,
+            title: req.title.to_string(),
+            timestamp_sec: req.timestamp_sec.max(0.0),
+            subtitle_text: req.subtitle_text.to_string(),
+            image_path: req.image_path.to_string(),
+            palette: req.palette,
+            note: req.note.to_string(),
+            created_at,
+        })
+    }
+
+    pub fn list_scrapbook_frames(
+        &self,
+        media_path_filter: Option<&str>,
+    ) -> rusqlite::Result<Vec<ScrapbookFrame>> {
+        let conn = self.lock_reader();
+        let mut out = Vec::new();
+        if let Some(mp) = media_path_filter
+            && !mp.trim().is_empty()
+        {
+            let clean = redact_url_credentials(mp);
+            let mut stmt = conn.prepare(
+                "SELECT id, media_path, title, timestamp_sec, subtitle_text, image_path, palette_json, note, created_at \
+                 FROM scrapbook_frames WHERE media_path = ?1 ORDER BY timestamp_sec ASC, id DESC LIMIT 200",
+            )?;
+            let rows = stmt.query_map(params![clean], |row| {
+                let pal_str: String = row.get(6)?;
+                Ok(ScrapbookFrame {
+                    id: row.get(0)?,
+                    media_path: row.get(1)?,
+                    title: row.get(2)?,
+                    timestamp_sec: row.get(3)?,
+                    subtitle_text: row.get(4)?,
+                    image_path: row.get(5)?,
+                    palette: serde_json::from_str(&pal_str).unwrap_or_default(),
+                    note: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            })?;
+            out.extend(rows.flatten());
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, media_path, title, timestamp_sec, subtitle_text, image_path, palette_json, note, created_at \
+                 FROM scrapbook_frames ORDER BY id DESC LIMIT 200",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let pal_str: String = row.get(6)?;
+                Ok(ScrapbookFrame {
+                    id: row.get(0)?,
+                    media_path: row.get(1)?,
+                    title: row.get(2)?,
+                    timestamp_sec: row.get(3)?,
+                    subtitle_text: row.get(4)?,
+                    image_path: row.get(5)?,
+                    palette: serde_json::from_str(&pal_str).unwrap_or_default(),
+                    note: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            })?;
+            out.extend(rows.flatten());
+        }
+        Ok(out)
+    }
+
+    pub fn delete_scrapbook_frame(&self, id: i64) -> rusqlite::Result<bool> {
+        let conn = self.lock_conn();
+        let n = conn.execute("DELETE FROM scrapbook_frames WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn get_scrapbook_frames_by_ids(
+        &self,
+        ids: &[i64],
+    ) -> rusqlite::Result<Vec<ScrapbookFrame>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_reader();
+        let mut out = Vec::with_capacity(ids.len());
+        let mut stmt = conn.prepare(
+            "SELECT id, media_path, title, timestamp_sec, subtitle_text, image_path, palette_json, note, created_at \
+             FROM scrapbook_frames WHERE id = ?1",
+        )?;
+        for &id in ids {
+            if let Ok(frame) = stmt.query_row(params![id], |row| {
+                let pal_str: String = row.get(6)?;
+                Ok(ScrapbookFrame {
+                    id: row.get(0)?,
+                    media_path: row.get(1)?,
+                    title: row.get(2)?,
+                    timestamp_sec: row.get(3)?,
+                    subtitle_text: row.get(4)?,
+                    image_path: row.get(5)?,
+                    palette: serde_json::from_str(&pal_str).unwrap_or_default(),
+                    note: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            }) {
+                out.push(frame);
+            }
+        }
+        Ok(out)
     }
 
     /// Resolves ephemeral auth headers strictly for a matching registered source & origin so

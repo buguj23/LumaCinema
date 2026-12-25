@@ -2,6 +2,7 @@
 
 #include "audio/PipeWireController.hpp"
 #include "backend/DirectHdrLauncher.hpp"
+#include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/SafeDispatch.hpp"
 #include "gpu/VulkanTelemetry.hpp"
@@ -100,6 +101,16 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(QString toneMode READ toneMode WRITE setToneMode NOTIFY enhanceChanged)
     Q_PROPERTY(QString toneMapping READ toneMapping WRITE setToneMapping NOTIFY enhanceChanged)
     Q_PROPERTY(QString gamutMode READ gamutMode WRITE setGamutMode NOTIFY enhanceChanged)
+    // Distribution-grade Dual-Layer Color Management (Display Profile + Film Display Gamut)
+    Q_PROPERTY(QString displayColorMode READ displayColorMode WRITE setDisplayColorMode NOTIFY colorManagementChanged)
+    Q_PROPERTY(QString displayPrimaries READ displayPrimaries WRITE setDisplayPrimaries NOTIFY colorManagementChanged)
+    Q_PROPERTY(QString displayTrc READ displayTrc WRITE setDisplayTrc NOTIFY colorManagementChanged)
+    Q_PROPERTY(QString customIccPath READ customIccPath WRITE setCustomIccPath NOTIFY colorManagementChanged)
+    Q_PROPERTY(QString filmGamutMode READ filmGamutMode WRITE setFilmGamutMode NOTIFY colorManagementChanged)
+    Q_PROPERTY(QString sourcePrimariesOverride READ sourcePrimariesOverride WRITE setSourcePrimariesOverride NOTIFY colorManagementChanged)
+    Q_PROPERTY(int shaderOutPrimaries READ shaderOutPrimaries NOTIFY colorManagementChanged)
+    Q_PROPERTY(QString colorPipelineSummary READ colorPipelineSummary NOTIFY colorManagementChanged)
+    Q_PROPERTY(QString effectiveTargetPrimaries READ effectiveTargetPrimaries NOTIFY colorManagementChanged)
     Q_PROPERTY(QString shaderPreset READ shaderPreset WRITE setShaderPreset NOTIFY enhanceChanged)
     Q_PROPERTY(QString interpolationMode READ interpolationMode WRITE setInterpolationMode NOTIFY enhanceChanged)
     Q_PROPERTY(bool mvtoolsAvailable READ mvtoolsAvailable CONSTANT)
@@ -176,6 +187,7 @@ class MpvPlayerController : public QObject {
 public:
     explicit MpvPlayerController(VulkanTelemetry *vulkan,
                                  PipeWireController *pipewire,
+                                 DisplayColorProbe *displayColor = nullptr,
                                  QObject *parent = nullptr);
     ~MpvPlayerController() override;
 
@@ -210,6 +222,15 @@ public:
     QString toneMode() const { return m_toneMode; }
     QString toneMapping() const { return m_toneMapping; }
     QString gamutMode() const { return m_gamutMode; }
+    QString displayColorMode() const { return m_displayColorMode; }
+    QString displayPrimaries() const { return m_displayPrimaries; }
+    QString displayTrc() const { return m_displayTrc; }
+    QString customIccPath() const { return m_customIccPath; }
+    QString filmGamutMode() const { return m_filmGamutMode; }
+    QString sourcePrimariesOverride() const { return m_sourcePrimariesOverride; }
+    int shaderOutPrimaries() const;
+    QString colorPipelineSummary() const;
+    QString effectiveTargetPrimaries() const;
     QString shaderPreset() const { return m_shaderPreset; }
     QString interpolationMode() const { return m_interpolationMode; }
     bool mvtoolsAvailable() const { return m_mvtoolsAvailable; }
@@ -349,6 +370,7 @@ public:
     Q_INVOKABLE void selectChapter(int index);
     Q_INVOKABLE void selectAudioDevice(const QString &deviceName);
     Q_INVOKABLE void takeScreenshot(const QString &outputPath = QString());
+    Q_INVOKABLE QString currentSubtitleText() const;
     Q_INVOKABLE void showOsd(const QString &text);
     Q_INVOKABLE void clearError();
     Q_INVOKABLE void flushProgress();
@@ -362,6 +384,12 @@ public:
     Q_INVOKABLE void setToneMode(const QString &mode);
     Q_INVOKABLE void setToneMapping(const QString &curve);
     Q_INVOKABLE void setGamutMode(const QString &mode);
+    Q_INVOKABLE void setDisplayColorMode(const QString &mode);
+    Q_INVOKABLE void setDisplayPrimaries(const QString &prim);
+    Q_INVOKABLE void setDisplayTrc(const QString &trc);
+    Q_INVOKABLE void setCustomIccPath(const QString &path);
+    Q_INVOKABLE void setFilmGamutMode(const QString &mode);
+    Q_INVOKABLE void setSourcePrimariesOverride(const QString &prim);
     Q_INVOKABLE void setShaderPreset(const QString &preset);
     Q_INVOKABLE void setInterpolationMode(const QString &mode);
     Q_INVOKABLE void setHdrAnalysisMode(int mode);
@@ -405,6 +433,7 @@ signals:
     void audioStateChanged();
     void backendChanged();
     void enhanceChanged();
+    void colorManagementChanged();
     void pictureChanged();
     void videoRectChanged();
     void mediaInfoChanged();
@@ -432,6 +461,7 @@ private:
     void initMpv();
     void syncTimers();
     void applyCinemaToneCurve();
+    void applyColorManagement();
     void applySubtitleStyle();
     void applyShaderPreset();
     void applyCustomShaders();
@@ -456,6 +486,7 @@ private:
     mpv_handle *m_mpv = nullptr;
     VulkanTelemetry *m_vulkan = nullptr;
     PipeWireController *m_pipewire = nullptr;
+    DisplayColorProbe *m_displayColor = nullptr;
     DirectHdrLauncher *m_directLauncher = nullptr;
     std::shared_ptr<SafeEmitter<MpvPlayerController>> m_emitter;
     std::shared_ptr<FrameTimingBuffer> m_timingBuf;
@@ -506,6 +537,12 @@ private:
     QString m_toneMode = QStringLiteral("standard");
     QString m_toneMapping = QStringLiteral("spline");
     QString m_gamutMode = QStringLiteral("perceptual");
+    QString m_displayColorMode = QStringLiteral("auto"); // "auto" | "icc" | "manual"
+    QString m_displayPrimaries = QStringLiteral("auto"); // "auto" | "bt.709" | "display-p3" | "dci-p3" | "adobe" | "bt.2020"
+    QString m_displayTrc = QStringLiteral("auto");       // "auto" | "bt.1886" | "srgb" | "gamma2.2" | "gamma2.4" | "pq" | "hlg"
+    QString m_customIccPath;
+    QString m_filmGamutMode = QStringLiteral("reference"); // "reference" | "cinema_p3" | "native"
+    QString m_sourcePrimariesOverride = QStringLiteral("auto"); // "auto" | "bt.709" | "display-p3" | "dci-p3" | "bt.2020"
     QString m_shaderPreset = QStringLiteral("none");
     QString m_interpolationMode = QStringLiteral("off");
     bool m_mvtoolsAvailable = false;

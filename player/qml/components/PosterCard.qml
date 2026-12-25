@@ -1,10 +1,10 @@
 import QtQuick
 
-// LumaCinema v0.4 — Frameless Archival Poster Card
-// - Crisp 6px film-print corners (zero bubbly SaaS card rounding)
-// - Maximum 1 restrained top-right micro-tag (no rainbow badge pile)
-// - Clean 2-line typography footer (Title + Year / Rating; file size moved to DetailSheet)
-// - Pure GPU hover polish: crisp 1px edge highlight + fade-in play emblem (zero layout-shifting float!)
+// LumaCinema v0.6 — Cinema Atelier Archival Poster Card
+// - Physical series slipcase stack spines (fan outward on hover)
+// - Pointer-tracked coated-paper specular foil sweep (poster_sheen.frag.qsb) + ±2.2° GPU micro-tilt
+// - Perforated 35mm film-frame progress ruler
+// - Oklab ambient spill trigger on hover + zero-layout-shift GPU interaction
 Item {
     id: card
     width: 164
@@ -26,6 +26,19 @@ Item {
     readonly property int artHeight: landscapeMode ? Math.round(width * 9 / 16) : Math.round(width * 1.44)
     readonly property bool hovered: cardMa.containsMouse || heartMa.containsMouse || playMa.containsMouse
     readonly property bool hasProgress: (itemData && (itemData.progress || 0) > 0.01 && !itemData.isWatched)
+    readonly property bool isSeriesStack: !landscapeMode && !!itemData && ((itemData.episodeCount || 0) > 1)
+    property real ptrX: 0.5
+    property real ptrY: 0.35
+    property real hoverAmount: hovered ? 1.0 : 0.0
+    Behavior on hoverAmount { enabled: !Theme.reducedMotion; NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+
+    onHoveredChanged: {
+        if (hovered && itemData) {
+            var hex = itemData.accentColor || itemData.dominantColor || itemData.colorHex || ""
+            if (!hex && itemData.colorPalette && itemData.colorPalette.length > 0) hex = String(itemData.colorPalette[0])
+            if (hex && hex.length >= 7) Theme.setAmbientFromHex(hex)
+        }
+    }
     readonly property string posterUrl: {
         if (!itemData) return ""
         if (landscapeMode) {
@@ -106,6 +119,52 @@ Item {
             width: parent.width
             height: card.artHeight
 
+            // Physical series slipcase stack (2 offset archival spines behind grouped series)
+            Rectangle {
+                visible: card.isSeriesStack
+                z: 0
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: parent.width * 0.88
+                height: parent.height
+                y: card.hovered ? -9 : -6
+                radius: 6
+                color: Theme.darkMode ? "#171920" : "#dcd8d0"
+                border.width: 1
+                border.color: Theme.darkMode ? "#1cffffff" : "#22000000"
+                rotation: card.hovered ? -2.2 : -0.6
+                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
+                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 240; easing.type: Easing.OutQuint } }
+            }
+            Rectangle {
+                visible: card.isSeriesStack
+                z: 0
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: parent.width * 0.94
+                height: parent.height
+                y: card.hovered ? -5 : -3
+                radius: 6
+                color: Theme.darkMode ? "#1d2028" : "#e5e1d9"
+                border.width: 1
+                border.color: Theme.darkMode ? "#26ffffff" : "#2a000000"
+                rotation: card.hovered ? 1.5 : 0.4
+                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 200; easing.type: Easing.OutQuint } }
+                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
+            }
+
+            // Grounded physical contact shadow (darkroom shelf depth)
+            Rectangle {
+                z: 0
+                anchors.left: parent.left; anchors.right: parent.right
+                anchors.leftMargin: 6; anchors.rightMargin: 6
+                y: parent.height - 6
+                height: card.hovered ? 13 : 9
+                radius: 7
+                color: Theme.darkMode ? "#66000000" : "#24000000"
+                opacity: card.hovered ? 0.95 : 0.65
+                Behavior on height { enabled: !Theme.reducedMotion; NumberAnimation { duration: 200 } }
+                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 200 } }
+            }
+
             MouseArea {
                 id: cardMa
                 z: 0
@@ -113,6 +172,16 @@ Item {
                 hoverEnabled: true
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                 cursorShape: Qt.PointingHandCursor
+                onPositionChanged: function(m) {
+                    if (width > 0 && height > 0) {
+                        card.ptrX = Math.max(0.0, Math.min(1.0, m.x / width))
+                        card.ptrY = Math.max(0.0, Math.min(1.0, m.y / height))
+                    }
+                }
+                onExited: {
+                    card.ptrX = 0.5
+                    card.ptrY = 0.35
+                }
                 onClicked: function(m) {
                     if (m.button === Qt.RightButton) {
                         var pt = cardMa.mapToItem(null, m.x, m.y)
@@ -128,13 +197,32 @@ Item {
                 z: 1
                 anchors.fill: parent
                 radius: 6
+                clip: true
                 border.width: (card.hovered || card.activeFocus) ? 1.5 : 1
                 border.color: (card.hovered || card.activeFocus)
                               ? (Theme.darkMode ? "#b8ffffff" : Theme.accent)
                               : Theme.borderSubtle
-                scale: (cardMa.pressed && !Theme.reducedMotion) ? 0.982 : 1.0
+                scale: (cardMa.pressed && !Theme.reducedMotion) ? 0.982 : (card.hovered && !Theme.reducedMotion ? 1.012 : 1.0)
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                 Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+
+                // GPU-only ±2.2° optical tilt tracking pointer position
+                transform: [
+                    Rotation {
+                        origin.x: posterBox.width * 0.5
+                        origin.y: posterBox.height * 0.5
+                        axis { x: 0; y: 1; z: 0 }
+                        angle: (!Theme.reducedMotion && card.hovered) ? (card.ptrX - 0.5) * 4.4 : 0.0
+                        Behavior on angle { enabled: !Theme.reducedMotion; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+                    },
+                    Rotation {
+                        origin.x: posterBox.width * 0.5
+                        origin.y: posterBox.height * 0.5
+                        axis { x: 1; y: 0; z: 0 }
+                        angle: (!Theme.reducedMotion && card.hovered) ? (0.5 - card.ptrY) * 4.0 : 0.0
+                        Behavior on angle { enabled: !Theme.reducedMotion; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+                    }
+                ]
 
                 gradient: Gradient {
                     GradientStop { position: 0.0; color: card.grad[0] }
@@ -260,15 +348,77 @@ Item {
                     VectorIcon { anchors.centerIn: parent; name: "check"; size: 10; color: "#ffffff" }
                 }
 
-                // Razor-thin 2px optical progress line
+                // Directional 1px overhead catchlight on poster print top edge
                 Rectangle {
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                    anchors.leftMargin: 5; anchors.rightMargin: 5; anchors.topMargin: 1
+                    height: 1
+                    color: card.hovered ? "#44ffffff" : "#1affffff"
+                }
+
+                // Coated-paper / Blu-ray slipcase diagonal specular foil sweep (active only on hover!)
+                Loader {
+                    anchors.fill: parent
+                    anchors.margins: 1
+                    active: card.hoverAmount > 0.01 && !Theme.reducedMotion
+                    sourceComponent: ShaderEffect {
+                        property real hoverAmt: card.hoverAmount
+                        property vector2d mouseUv: Qt.vector2d(card.ptrX, card.ptrY)
+                        property color accentTint: card.microTagWarm ? "#f5c451" : Theme.ambientSpillColor
+                        fragmentShader: "qrc:/luma/poster_sheen.frag.qsb"
+                    }
+                }
+
+                // Perforated 35mm film-frame progress ruler
+                Item {
                     visible: card.hasProgress
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                    anchors.leftMargin: 8; anchors.rightMargin: 8; anchors.bottomMargin: 8
-                    height: 2; radius: 1; color: "#40ffffff"
+                    anchors.leftMargin: 8; anchors.rightMargin: 8; anchors.bottomMargin: 7
+                    height: 7
+
+                    // Filmstrip base rail
                     Rectangle {
-                        height: parent.height; radius: 1
-                        width: parent.width * Math.min(1.0, card.itemData.progress || 0)
+                        anchors.left: parent.left; anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 3; radius: 1.5
+                        color: "#44000000"
+                        border.width: 1; border.color: "#22ffffff"
+                    }
+
+                    // Micro sprocket ticks across the rail
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: 2; anchors.rightMargin: 2
+                        spacing: Math.max(4, Math.floor((width - 4) / 14))
+                        Repeater {
+                            model: 12
+                            Rectangle {
+                                width: 1.5; height: 2
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: "#34ffffff"
+                            }
+                        }
+                    }
+
+                    // Watched film segment in warm cinema amber-gold / ivory
+                    Rectangle {
+                        id: progressFill
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 3; radius: 1.5
+                        width: Math.max(4, parent.width * Math.min(1.0, card.itemData.progress || 0))
+                        gradient: Gradient {
+                            orientation: Gradient.Horizontal
+                            GradientStop { position: 0.0; color: "#e8b44c" }
+                            GradientStop { position: 1.0; color: "#fff4d4" }
+                        }
+                    }
+
+                    // Bright playhead needle
+                    Rectangle {
+                        x: Math.min(parent.width - 2, Math.max(0, progressFill.width - 1))
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 2; height: 7; radius: 1
                         color: "#ffffff"
                     }
                 }

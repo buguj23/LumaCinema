@@ -21,6 +21,8 @@ qt_standard_project_setup(REQUIRES 6.8)
 
 # Shared core library so both luma-cinema and CTest unit tests link cleanly
 add_library(luma-core STATIC
+    src/core/DisplayColorProbe.hpp
+    src/core/DisplayColorProbe.cpp
     src/core/HwDecRouter.hpp
     src/core/HwDecRouter.cpp
     src/core/MediaHelpers.hpp
@@ -35,7 +37,7 @@ add_library(luma-core STATIC
     src/ipc/HubClient.cpp
 )
 target_include_directories(luma-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(luma-core PUBLIC Qt6::Core Qt6::Network)
+target_link_libraries(luma-core PUBLIC Qt6::Core Qt6::Gui Qt6::Network)
 target_compile_options(luma-core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 qt_add_executable(luma-cinema
@@ -82,6 +84,7 @@ qt_add_qml_module(luma-cinema
         qml/components/PosterCard.qml
         qml/components/TicketCard.qml
         qml/components/TicketShowcaseModal.qml
+        qml/components/TicketTearOverlay.qml
         qml/player/PlayerView.qml
         qml/player/PlayerControlBar.qml
         qml/player/HdrEnhanceDrawer.qml
@@ -103,12 +106,15 @@ qt_add_qml_module(luma-cinema
         qml/views/SettingsView.qml
 )
 
-# Pre-compile real-time Qt RHI post-processing shader (ZERO runtime GLSL compiles, ZERO /tmp writes!)
+# Pre-compile real-time Qt RHI post-processing & Cinema Atelier material shaders (ZERO runtime GLSL compiles!)
 qt_add_shaders(luma-cinema "luma_shaders"
     PREFIX "/luma"
     BASE "shaders"
     FILES
         shaders/luma_post.frag
+        shaders/ui_grain.frag
+        shaders/poster_sheen.frag
+        shaders/ticket_material.frag
 )
 
 # Copy Direct HDR libplacebo shader, 2026 neural GLSL presets & VapourSynth scripts alongside the binary

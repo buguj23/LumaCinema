@@ -101,13 +101,21 @@ QVariant mpvNodeToVariant(const mpv_node &node) {
 
 MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
                                          PipeWireController *pipewire,
+                                         DisplayColorProbe *displayColor,
                                          QObject *parent)
     : QObject(parent),
       m_vulkan(vulkan),
       m_pipewire(pipewire),
+      m_displayColor(displayColor),
       m_directLauncher(new DirectHdrLauncher(this)),
       m_emitter(std::make_shared<SafeEmitter<MpvPlayerController>>(this)),
       m_timingBuf(std::make_shared<FrameTimingBuffer>()) {
+    if (m_displayColor) {
+        connect(m_displayColor, &DisplayColorProbe::profileChanged, this, [this]() {
+            applyColorManagement();
+            emit colorManagementChanged();
+        });
+    }
     m_osdTimer = new QTimer(this);
     m_osdTimer->setSingleShot(true);
     m_osdTimer->setInterval(1700);
@@ -177,6 +185,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         m_hwdecReason = m_directLauncher->lastHwdecReason();
         syncTimers();
         emit backendChanged();
+        emit colorManagementChanged();
         emit playbackStateChanged();
         emit mediaInfoChanged();
     });
@@ -423,6 +432,7 @@ void MpvPlayerController::initMpv() {
     mpv_set_wakeup_callback(m_mpv, onMpvWakeup, ctx);
 
     applyCinemaToneCurve();
+    applyColorManagement();
     applySubtitleStyle();
     applyShaderPreset();
     applyInterpolationMode();
@@ -1364,6 +1374,17 @@ void MpvPlayerController::flushProgress() {
     }
 }
 
+QString MpvPlayerController::currentSubtitleText() const {
+    if (!m_mpv || m_directHdrActive) return QString();
+    char *raw = mpv_get_property_string(m_mpv, "sub-text");
+    if (!raw) return QString();
+    QString out = QString::fromUtf8(raw).trimmed();
+    mpv_free(raw);
+    out.replace(QLatin1Char('\r'), QLatin1Char(' '));
+    out.replace(QLatin1Char('\n'), QStringLiteral(" / "));
+    return out.simplified();
+}
+
 void MpvPlayerController::takeScreenshot(const QString &outputPath) {
     const QString mode = m_screenshotMode;
     QString target = outputPath;
@@ -1401,12 +1422,12 @@ QString MpvPlayerController::buildDirectShaderOpts() const {
                                  : m_mediaInfo.value(QStringLiteral("gamma")).toString().toLower();
     const QString effPrim = !m_directOutPrimaries.isEmpty()
                                 ? m_directOutPrimaries.toLower()
-                                : m_mediaInfo.value(QStringLiteral("primaries")).toString().toLower();
+                                : effectiveTargetPrimaries().toLower();
     double outTransfer = 0.0; // 0 = SDR BT.1886, 1 = PQ ST.2084, 2 = HLG ARIB STD-B67
     if (effGamma == QStringLiteral("pq")) outTransfer = 1.0;
     else if (effGamma == QStringLiteral("hlg")) outTransfer = 2.0;
 
-    const double outBt2020 = effPrim.contains(QStringLiteral("2020")) ? 1.0 : 0.0;
+    const double outPrimaries = static_cast<double>(DisplayColorProbe::gamutToShaderIndex(effPrim));
     const double targetPeakNits = (m_directOutMaxLuma > 50.0)
                                       ? std::clamp(m_directOutMaxLuma, 100.0, 10000.0)
                                       : ((outTransfer > 0.5) ? 1000.0 : 203.0);
@@ -1426,7 +1447,7 @@ QString MpvPlayerController::buildDirectShaderOpts() const {
          << QStringLiteral("hdrSat=%1").arg(static_cast<double>(m_hdrSaturation) / 100.0, 0, 'f', 3)
          << QStringLiteral("haMode=%1").arg(static_cast<double>(m_hdrAnalysisMode), 0, 'f', 1)
          << QStringLiteral("outTransfer=%1").arg(outTransfer, 0, 'f', 1)
-         << QStringLiteral("outBt2020=%1").arg(outBt2020, 0, 'f', 1)
+         << QStringLiteral("outPrimaries=%1").arg(outPrimaries, 0, 'f', 1)
          << QStringLiteral("targetPeakNits=%1").arg(targetPeakNits, 0, 'f', 1)
          << QStringLiteral("vidX=%1").arg(m_videoRect.x(), 0, 'f', 4)
          << QStringLiteral("vidY=%1").arg(m_videoRect.y(), 0, 'f', 4)
@@ -1467,6 +1488,47 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     p.toneMapping = m_toneMapping;
     p.toneMode = m_toneMode;
     p.gamutMode = m_gamutMode;
+    p.sourcePrimariesOverride = m_sourcePrimariesOverride;
+
+    // Resolve Dual-Layer Display + Film Gamut routing (zero double-ICC on Wayland!)
+    const bool wayland = m_displayColor ? m_displayColor->waylandSession()
+                                        : QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
+    const QString detectedIcc = m_displayColor ? m_displayColor->iccPath() : QString();
+    const QString detectedGamut = m_displayColor ? m_displayColor->detectedGamut() : QStringLiteral("bt.709");
+    const QString effectiveIcc = (!m_customIccPath.isEmpty() && QFileInfo::exists(m_customIccPath)) ? m_customIccPath : detectedIcc;
+
+    if (m_filmGamutMode == QStringLiteral("native")) {
+        p.targetColorspaceHint = QStringLiteral("no");
+        p.targetPrim = QStringLiteral("auto");
+        p.targetTrc = QStringLiteral("auto");
+    } else if (m_displayColorMode == QStringLiteral("icc") && !effectiveIcc.isEmpty()) {
+        // Explicit libplacebo 3D LUT ICC profiling (disable compositor hint to prevent double ICC transform!)
+        p.targetColorspaceHint = QStringLiteral("no");
+        p.iccProfilePath = effectiveIcc;
+    } else if (m_displayColorMode == QStringLiteral("manual")) {
+        const bool hdrTrc = (m_displayTrc == QStringLiteral("pq") || m_displayTrc == QStringLiteral("hlg"));
+        p.targetColorspaceHint = hdrTrc ? QStringLiteral("yes") : QStringLiteral("no");
+        p.targetPrim = m_displayPrimaries;
+        p.targetTrc = m_displayTrc;
+    } else {
+        // Auto mode: Wayland hands exact source colorspace to wp_color_management_v1 (KWin maps to i1Display3 ICC
+        // with zero double-profiling AND unlocks full Display P3 gamut for wide-gamut films!).
+        // X11 / unmanaged sessions fall back cleanly to detected ICC or detected EDID primaries!
+        if (wayland) {
+            p.targetColorspaceHint = m_sdrToHdrEnabled ? QStringLiteral("yes") : QStringLiteral("auto");
+            if (m_filmGamutMode == QStringLiteral("cinema_p3")) {
+                p.targetPrim = QStringLiteral("display-p3");
+            }
+        } else if (!effectiveIcc.isEmpty()) {
+            p.targetColorspaceHint = QStringLiteral("no");
+            p.iccProfilePath = effectiveIcc;
+        } else {
+            p.targetColorspaceHint = QStringLiteral("no");
+            p.targetPrim = (m_filmGamutMode == QStringLiteral("cinema_p3"))
+                               ? QStringLiteral("display-p3")
+                               : detectedGamut;
+        }
+    }
     p.shaderPreset = m_shaderPreset;
     p.interpolationMode = m_interpolationMode;
     if (m_interpolationMode == QStringLiteral("rife") && m_rifeAvailable) {
@@ -1718,9 +1780,19 @@ void MpvPlayerController::applyShaderPreset() {
 }
 
 void MpvPlayerController::applyInterpolationMode() {
+    QStringList baseVf;
+    if (m_sourcePrimariesOverride != QStringLiteral("auto")) {
+        baseVf << QStringLiteral("format=primaries=%1").arg(m_sourcePrimariesOverride);
+    }
+    auto composeVf = [&](const QString &extra) -> QString {
+        QStringList all = baseVf;
+        if (!extra.isEmpty()) all << extra;
+        return all.join(QLatin1Char(','));
+    };
+
     if (m_directHdrActive) {
         if (m_interpolationMode == QStringLiteral("oversample")) {
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), QString()});
+            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(QString())});
             m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-sync"), QStringLiteral("display-resample")});
             m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("interpolation"), true});
             m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("tscale"), QStringLiteral("oversample")});
@@ -1734,7 +1806,7 @@ void MpvPlayerController::applyInterpolationMode() {
                 }
                 const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=4:concurrent-frames=4:user-data=%2")
                                            .arg(script, buildH273ColorUserData());
-                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), vfSpec});
+                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(vfSpec)});
             }
         } else if (m_interpolationMode == QStringLiteral("mvtools") && m_mvtoolsAvailable) {
             const QString script = shaderPath(QStringLiteral("luma_mvtools_interp.vpy"));
@@ -1746,10 +1818,10 @@ void MpvPlayerController::applyInterpolationMode() {
                 }
                 const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=4:concurrent-frames=4:user-data=%2")
                                            .arg(script, buildH273ColorUserData());
-                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), vfSpec});
+                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(vfSpec)});
             }
         } else {
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), QString()});
+            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(QString())});
             m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("interpolation"), false});
             m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-sync"), QStringLiteral("audio")});
         }
@@ -1757,7 +1829,7 @@ void MpvPlayerController::applyInterpolationMode() {
     }
     if (!m_mpv) return;
     if (m_interpolationMode == QStringLiteral("oversample")) {
-        mpv_set_property_string(m_mpv, "vf", "");
+        mpv_set_property_string(m_mpv, "vf", composeVf(QString()).toUtf8().constData());
         applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
         // Required prerequisites for mpv interpolation in embedded vo=libmpv (which cannot query compositor refresh directly!)
         double hz = 60.0;
@@ -1779,7 +1851,7 @@ void MpvPlayerController::applyInterpolationMode() {
             }
             const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=4:concurrent-frames=4:user-data=%2")
                                        .arg(script, buildH273ColorUserData());
-            mpv_set_property_string(m_mpv, "vf", vfSpec.toUtf8().constData());
+            mpv_set_property_string(m_mpv, "vf", composeVf(vfSpec).toUtf8().constData());
             return;
         }
     } else if (m_interpolationMode == QStringLiteral("mvtools") && m_mvtoolsAvailable) {
@@ -1792,11 +1864,11 @@ void MpvPlayerController::applyInterpolationMode() {
             }
             const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=4:concurrent-frames=4:user-data=%2")
                                        .arg(script, buildH273ColorUserData());
-            mpv_set_property_string(m_mpv, "vf", vfSpec.toUtf8().constData());
+            mpv_set_property_string(m_mpv, "vf", composeVf(vfSpec).toUtf8().constData());
             return;
         }
     } else {
-        mpv_set_property_string(m_mpv, "vf", "");
+        mpv_set_property_string(m_mpv, "vf", composeVf(QString()).toUtf8().constData());
         mpv_set_property_string(m_mpv, "interpolation", "no");
         mpv_set_property_string(m_mpv, "video-sync", "audio");
         applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
@@ -1829,6 +1901,228 @@ void MpvPlayerController::setGamutMode(const QString &mode) {
     m_gamutMode = mode;
     applyCinemaToneCurve();
     emit enhanceChanged();
+    emit colorManagementChanged();
+}
+
+QString MpvPlayerController::effectiveTargetPrimaries() const {
+    if (m_filmGamutMode == QStringLiteral("native")) {
+        return m_displayColor ? m_displayColor->detectedGamut() : QStringLiteral("bt.709");
+    }
+    if (m_filmGamutMode == QStringLiteral("cinema_p3")) {
+        return QStringLiteral("display-p3");
+    }
+    if (m_displayColorMode == QStringLiteral("manual") && m_displayPrimaries != QStringLiteral("auto")) {
+        return m_displayPrimaries;
+    }
+    if (m_displayColorMode == QStringLiteral("icc")) {
+        if (!m_customIccPath.isEmpty() && QFileInfo::exists(m_customIccPath)) {
+            const auto parsed = DisplayColorProbe::parseIccFile(m_customIccPath);
+            if (parsed.valid) return DisplayColorProbe::classifyGamut(parsed.primaries);
+        }
+        return m_displayColor ? m_displayColor->detectedGamut() : QStringLiteral("bt.709");
+    }
+    // Auto mode:
+    if (m_directHdrActive) {
+        if (!m_directOutPrimaries.isEmpty()) return m_directOutPrimaries.toLower();
+        return m_displayColor ? m_displayColor->detectedGamut() : QStringLiteral("bt.709");
+    }
+    // Embedded OpenGL surface: when compositor (KWin Wayland ICC) manages the surface as sRGB,
+    // libmpv targets bt.709 so KWin maps cleanly to display ICC; on unmanaged X11/Wayland, targets panel gamut directly.
+    if (m_displayColor && m_displayColor->compositorManagesColor()) {
+        return QStringLiteral("bt.709");
+    }
+    return m_displayColor ? m_displayColor->detectedGamut() : QStringLiteral("bt.709");
+}
+
+int MpvPlayerController::shaderOutPrimaries() const {
+    return DisplayColorProbe::gamutToShaderIndex(effectiveTargetPrimaries());
+}
+
+QString MpvPlayerController::colorPipelineSummary() const {
+    const QString srcRaw = (m_sourcePrimariesOverride != QStringLiteral("auto"))
+                               ? m_sourcePrimariesOverride
+                               : m_mediaInfo.value(QStringLiteral("primaries")).toString();
+    const QString srcLabel = srcRaw.isEmpty()
+                                 ? QStringLiteral("Rec.709")
+                                 : DisplayColorProbe::gamutDisplayLabel(srcRaw);
+
+    QString targetLabel;
+    if (m_filmGamutMode == QStringLiteral("native")) {
+        targetLabel = QStringLiteral("面板原生直通");
+    } else if (m_displayColorMode == QStringLiteral("icc")) {
+        const QString iccPath = (!m_customIccPath.isEmpty() && QFileInfo::exists(m_customIccPath))
+                                    ? m_customIccPath
+                                    : (m_displayColor ? m_displayColor->iccPath() : QString());
+        targetLabel = iccPath.isEmpty()
+                          ? DisplayColorProbe::gamutDisplayLabel(effectiveTargetPrimaries())
+                          : QStringLiteral("%1 (3D LUT ICC)").arg(DisplayColorProbe::gamutDisplayLabel(effectiveTargetPrimaries()));
+    } else if (m_displayColorMode == QStringLiteral("manual")) {
+        targetLabel = DisplayColorProbe::gamutDisplayLabel(m_displayPrimaries);
+    } else if (m_directHdrActive && m_displayColor && m_displayColor->compositorManagesColor()) {
+        targetLabel = QStringLiteral("%1 (Wayland 色管)").arg(m_displayColor->detectedGamutLabel());
+    } else if (m_displayColor && m_displayColor->compositorManagesColor()) {
+        targetLabel = QStringLiteral("%1 (系统 ICC)").arg(m_displayColor->detectedGamutLabel());
+    } else {
+        targetLabel = DisplayColorProbe::gamutDisplayLabel(effectiveTargetPrimaries());
+    }
+
+    if (m_filmGamutMode == QStringLiteral("cinema_p3")) {
+        targetLabel = QStringLiteral("Display P3 影院广色域");
+    }
+    return QStringLiteral("%1 → %2").arg(srcLabel, targetLabel);
+}
+
+void MpvPlayerController::applyColorManagement() {
+    const QString detectedIcc = m_displayColor ? m_displayColor->iccPath() : QString();
+    const QString detectedGamut = m_displayColor ? m_displayColor->detectedGamut() : QStringLiteral("bt.709");
+    const bool compositorManaged = m_displayColor && m_displayColor->compositorManagesColor();
+    const QString effectiveIcc = (!m_customIccPath.isEmpty() && QFileInfo::exists(m_customIccPath))
+                                     ? m_customIccPath
+                                     : detectedIcc;
+
+    QString targetPrim = QStringLiteral("auto");
+    QString targetTrc = QStringLiteral("auto");
+    QString iccProfile;
+    QString csHint = m_sdrToHdrEnabled ? QStringLiteral("yes") : QStringLiteral("auto");
+
+    if (m_filmGamutMode == QStringLiteral("native")) {
+        csHint = QStringLiteral("no");
+        targetPrim = QStringLiteral("auto");
+        targetTrc = QStringLiteral("auto");
+        iccProfile.clear();
+    } else if (m_displayColorMode == QStringLiteral("icc") && !effectiveIcc.isEmpty()) {
+        csHint = QStringLiteral("no");
+        iccProfile = effectiveIcc;
+    } else if (m_displayColorMode == QStringLiteral("manual")) {
+        const bool hdrTrc = (m_displayTrc == QStringLiteral("pq") || m_displayTrc == QStringLiteral("hlg"));
+        csHint = hdrTrc ? QStringLiteral("yes") : QStringLiteral("no");
+        targetPrim = m_displayPrimaries;
+        targetTrc = m_displayTrc;
+    } else {
+        // Auto mode
+        if (m_directHdrActive) {
+            if (m_displayColor && m_displayColor->waylandSession()) {
+                csHint = m_sdrToHdrEnabled ? QStringLiteral("yes") : QStringLiteral("auto");
+                if (m_filmGamutMode == QStringLiteral("cinema_p3")) targetPrim = QStringLiteral("display-p3");
+            } else if (!effectiveIcc.isEmpty()) {
+                csHint = QStringLiteral("no");
+                iccProfile = effectiveIcc;
+            } else {
+                csHint = QStringLiteral("no");
+                targetPrim = (m_filmGamutMode == QStringLiteral("cinema_p3")) ? QStringLiteral("display-p3") : detectedGamut;
+            }
+        } else {
+            // Embedded vo=libmpv
+            if (m_filmGamutMode == QStringLiteral("cinema_p3")) {
+                targetPrim = QStringLiteral("display-p3");
+            } else if (compositorManaged) {
+                // KWin Wayland ICC manages the Qt OpenGL surface as sRGB -> keep libmpv strictly in bt.709 (ZERO double ICC!)
+                targetPrim = QStringLiteral("bt.709");
+            } else if (!effectiveIcc.isEmpty()) {
+                iccProfile = effectiveIcc;
+            } else {
+                targetPrim = detectedGamut;
+            }
+        }
+    }
+
+    if (m_directHdrActive) {
+        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("target-colorspace-hint"), csHint});
+        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("icc-profile"), iccProfile});
+        if (iccProfile.isEmpty()) {
+            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("target-prim"), targetPrim});
+            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("target-trc"), targetTrc});
+        }
+        m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
+        applyInterpolationMode(); // re-applies composed sourcePrimariesOverride vf chain
+        return;
+    }
+
+    if (!m_mpv) return;
+    mpv_set_property_string(m_mpv, "icc-profile", iccProfile.toUtf8().constData());
+    if (iccProfile.isEmpty()) {
+        mpv_set_property_string(m_mpv, "target-prim", targetPrim.toUtf8().constData());
+        mpv_set_property_string(m_mpv, "target-trc", targetTrc.toUtf8().constData());
+    }
+    applyInterpolationMode();
+}
+
+void MpvPlayerController::setDisplayColorMode(const QString &mode) {
+    QString norm = mode.trimmed().toLower();
+    if (norm != QStringLiteral("auto") && norm != QStringLiteral("icc") && norm != QStringLiteral("manual")) {
+        norm = QStringLiteral("auto");
+    }
+    if (m_displayColorMode == norm) return;
+    m_displayColorMode = norm;
+    applyColorManagement();
+    emit colorManagementChanged();
+}
+
+void MpvPlayerController::setDisplayPrimaries(const QString &prim) {
+    static const QStringList kAllowed = {
+        QStringLiteral("auto"), QStringLiteral("bt.709"), QStringLiteral("display-p3"),
+        QStringLiteral("dci-p3"), QStringLiteral("adobe"), QStringLiteral("bt.2020"),
+    };
+    const QString norm = kAllowed.contains(prim) ? prim : QStringLiteral("auto");
+    if (m_displayPrimaries == norm) return;
+    m_displayPrimaries = norm;
+    applyColorManagement();
+    emit colorManagementChanged();
+}
+
+void MpvPlayerController::setDisplayTrc(const QString &trc) {
+    static const QStringList kAllowed = {
+        QStringLiteral("auto"), QStringLiteral("bt.1886"), QStringLiteral("srgb"),
+        QStringLiteral("gamma2.2"), QStringLiteral("gamma2.4"), QStringLiteral("pq"), QStringLiteral("hlg"),
+    };
+    const QString norm = kAllowed.contains(trc) ? trc : QStringLiteral("auto");
+    if (m_displayTrc == norm) return;
+    m_displayTrc = norm;
+    applyColorManagement();
+    emit colorManagementChanged();
+}
+
+void MpvPlayerController::setCustomIccPath(const QString &path) {
+    QString clean = path.trimmed();
+    if (clean.startsWith(QStringLiteral("file://"))) {
+        clean = QUrl(clean).toLocalFile();
+    }
+    if (m_customIccPath == clean) return;
+    m_customIccPath = clean;
+    applyColorManagement();
+    emit colorManagementChanged();
+}
+
+void MpvPlayerController::setFilmGamutMode(const QString &mode) {
+    QString norm = mode.trimmed().toLower();
+    if (norm != QStringLiteral("reference") && norm != QStringLiteral("cinema_p3") && norm != QStringLiteral("native")) {
+        norm = QStringLiteral("reference");
+    }
+    if (m_filmGamutMode == norm) return;
+    m_filmGamutMode = norm;
+    applyColorManagement();
+    emit colorManagementChanged();
+    if (!m_suppressOsd) {
+        const QString lbl = (norm == QStringLiteral("cinema_p3"))
+                                ? QStringLiteral("影院 Display P3")
+                                : (norm == QStringLiteral("native") ? QStringLiteral("面板原生直通") : QStringLiteral("标准参考色域"));
+        showOsd(QStringLiteral("影片色域：%1").arg(lbl));
+    }
+}
+
+void MpvPlayerController::setSourcePrimariesOverride(const QString &prim) {
+    static const QStringList kAllowed = {
+        QStringLiteral("auto"), QStringLiteral("bt.709"), QStringLiteral("display-p3"),
+        QStringLiteral("dci-p3"), QStringLiteral("bt.2020"),
+    };
+    const QString norm = kAllowed.contains(prim) ? prim : QStringLiteral("auto");
+    if (m_sourcePrimariesOverride == norm) return;
+    m_sourcePrimariesOverride = norm;
+    applyColorManagement();
+    emit colorManagementChanged();
+    if (!m_suppressOsd) {
+        showOsd(QStringLiteral("片源色域标记：%1").arg(DisplayColorProbe::gamutDisplayLabel(norm)));
+    }
 }
 
 void MpvPlayerController::setShaderPreset(const QString &preset) {
@@ -2761,6 +3055,7 @@ void MpvPlayerController::refreshMediaInfo() {
 
     m_mediaInfo = info;
     emit mediaInfoChanged();
+    emit colorManagementChanged();
     emit bitrateChanged();
 }
 
@@ -2828,6 +3123,16 @@ QVariantMap MpvPlayerController::inspectColorPipeline() const {
     out[QStringLiteral("toneLiftFactor")] = toneLiftFactor();
     out[QStringLiteral("toneMapping")] = m_toneMapping;
     out[QStringLiteral("gamutMode")] = m_gamutMode;
+    out[QStringLiteral("displayColorMode")] = m_displayColorMode;
+    out[QStringLiteral("displayPrimaries")] = m_displayPrimaries;
+    out[QStringLiteral("displayTrc")] = m_displayTrc;
+    out[QStringLiteral("customIccPath")] = m_customIccPath;
+    out[QStringLiteral("filmGamutMode")] = m_filmGamutMode;
+    out[QStringLiteral("sourcePrimariesOverride")] = m_sourcePrimariesOverride;
+    out[QStringLiteral("effectiveTargetPrimaries")] = effectiveTargetPrimaries();
+    out[QStringLiteral("shaderOutPrimaries")] = shaderOutPrimaries();
+    out[QStringLiteral("colorPipelineSummary")] = colorPipelineSummary();
+    if (m_displayColor) out[QStringLiteral("displayColor")] = m_displayColor->telemetry();
     out[QStringLiteral("shaderPreset")] = m_shaderPreset;
     out[QStringLiteral("availableCustomShaders")] = m_availableCustomShaders;
     out[QStringLiteral("activeCustomShaders")] = m_activeCustomShaders;

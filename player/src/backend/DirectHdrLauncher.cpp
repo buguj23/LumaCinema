@@ -209,6 +209,10 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
                                    || p.shaderPreset == QStringLiteral("fsrcnnx")
                                    || p.shaderPreset == QStringLiteral("chroma"));
 
+    const QString effectiveCsHint = !p.targetColorspaceHint.isEmpty()
+                                        ? p.targetColorspaceHint
+                                        : (p.sdrToHdrEnabled ? QStringLiteral("yes") : QStringLiteral("auto"));
+
     QStringList args;
     // Isolate from user's ~/.config/mpv/mpv.conf & Lua scripts to avoid broken external hooks
     args << QStringLiteral("--no-config")
@@ -220,7 +224,7 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
          << QStringLiteral("--vo=gpu-next")
          << QStringLiteral("--gpu-api=vulkan")
          << QStringLiteral("--gpu-context=%1").arg(isWayland ? QStringLiteral("waylandvk") : QStringLiteral("x11vk"))
-         << QStringLiteral("--target-colorspace-hint=%1").arg(p.sdrToHdrEnabled ? QStringLiteral("yes") : QStringLiteral("auto"))
+         << QStringLiteral("--target-colorspace-hint=%1").arg(effectiveCsHint)
          << QStringLiteral("--target-colorspace-hint-mode=source-dynamic")
          << QStringLiteral("--target-contrast=auto")
          << QStringLiteral("--hdr-compute-peak=yes")
@@ -228,8 +232,21 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
          << QStringLiteral("--tone-mapping=%1").arg(p.toneMapping.isEmpty() ? QStringLiteral("spline") : p.toneMapping)
          << QStringLiteral("--tone-mapping-knee-offset=%1").arg(p.toneMode == QStringLiteral("detail") ? QStringLiteral("1.6") : QStringLiteral("1.0"))
          << QStringLiteral("--hdr-contrast-recovery=%1").arg(p.toneMode == QStringLiteral("detail") ? QStringLiteral("0.3") : QStringLiteral("0.0"))
-         << QStringLiteral("--gamut-mapping-mode=%1").arg(p.gamutMode.isEmpty() ? QStringLiteral("perceptual") : p.gamutMode)
-         << QStringLiteral("--hwdec=%1").arg(effectiveHwdec)
+         << QStringLiteral("--gamut-mapping-mode=%1").arg(p.gamutMode.isEmpty() ? QStringLiteral("perceptual") : p.gamutMode);
+
+    if (!p.iccProfilePath.isEmpty() && QFileInfo::exists(p.iccProfilePath)) {
+        args << QStringLiteral("--icc-profile=%1").arg(p.iccProfilePath)
+             << QStringLiteral("--icc-intent=1");
+    } else {
+        if (!p.targetPrim.isEmpty() && p.targetPrim != QStringLiteral("auto")) {
+            args << QStringLiteral("--target-prim=%1").arg(p.targetPrim);
+        }
+        if (!p.targetTrc.isEmpty() && p.targetTrc != QStringLiteral("auto")) {
+            args << QStringLiteral("--target-trc=%1").arg(p.targetTrc);
+        }
+    }
+
+    args << QStringLiteral("--hwdec=%1").arg(effectiveHwdec)
          << QStringLiteral("--scale=%1").arg(usesNeuralPreset ? QStringLiteral("ewa_lanczos") : QStringLiteral("spline36"))
          << QStringLiteral("--cscale=spline36")
          << QStringLiteral("--dscale=mitchell")
@@ -361,17 +378,24 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
         args << QStringLiteral("--deband=no");
     }
 
-    // Motion Interpolation: mpv native oversample, VapourSynth MVTools, or VapourSynth Practical-RIFE 4.25
+    // Motion Interpolation & Source Primaries Override (composed cleanly in a single --vf chain)
+    QStringList vfChain;
+    if (!p.sourcePrimariesOverride.isEmpty() && p.sourcePrimariesOverride != QStringLiteral("auto")) {
+        vfChain << QStringLiteral("format=primaries=%1").arg(p.sourcePrimariesOverride);
+    }
     if (p.interpolationMode == QStringLiteral("oversample")) {
         args << QStringLiteral("--video-sync=display-resample")
              << QStringLiteral("--interpolation=yes")
              << QStringLiteral("--tscale=oversample");
     } else if (useVsInterp) {
-        QString vfArg = QStringLiteral("--vf=vapoursynth=%1:buffered-frames=4:concurrent-frames=4").arg(p.interpScriptFile);
+        QString vsFilter = QStringLiteral("vapoursynth=%1:buffered-frames=4:concurrent-frames=4").arg(p.interpScriptFile);
         if (!p.interpColorUserData.isEmpty()) {
-            vfArg += QStringLiteral(":user-data=%1").arg(p.interpColorUserData);
+            vsFilter += QStringLiteral(":user-data=%1").arg(p.interpColorUserData);
         }
-        args << vfArg;
+        vfChain << vsFilter;
+    }
+    if (!vfChain.isEmpty()) {
+        args << QStringLiteral("--vf=%1").arg(vfChain.join(QLatin1Char(',')));
     }
 
     QString launchTarget = p.mediaPath;

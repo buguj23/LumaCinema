@@ -24,6 +24,9 @@ Item {
             localFav = !!itemData.isFavorite
             localWatched = !!itemData.isWatched
             batchWatchedOverride = -1
+            if (itemData.accentColor && /^#[0-9a-fA-F]{6}$/.test(itemData.accentColor)) {
+                hub.fetchSimilarColorFilms(itemData.path || "", itemData.accentColor, 5)
+            }
         }
     }
     onVisibleChanged: {
@@ -331,6 +334,76 @@ Item {
                                         modal.closed()
                                         modal.playEpisodeQueue(eps, index)
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Oklab Perceptual Color Curation Shelf ("同色系影片")
+                Column {
+                    visible: !!(modal.activeItem && modal.activeItem.accentColor && hub.similarColorItems && hub.similarColorItems.length > 0)
+                    width: parent.width
+                    spacing: 8
+
+                    Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
+                    Row {
+                        spacing: 8
+                        Rectangle {
+                            width: 10; height: 10; radius: 5; anchors.verticalCenter: parent.verticalCenter
+                            color: (modal.activeItem && modal.activeItem.accentColor) ? modal.activeItem.accentColor : "#334155"
+                            border.width: 1; border.color: Theme.borderStrong
+                        }
+                        Text {
+                            text: "同色系影片 · Oklab 光谱策展"
+                            color: Theme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold
+                        }
+                    }
+                    Row {
+                        width: parent.width
+                        spacing: 10
+                        Repeater {
+                            model: hub.similarColorItems
+                            Rectangle {
+                                required property var modelData
+                                width: Math.floor((parent.width - 40) / 5)
+                                height: 118
+                                radius: 8
+                                color: simMa.containsMouse ? Theme.bgControl : Theme.bgSunken
+                                border.width: 1
+                                border.color: simMa.containsMouse ? Theme.accent : Theme.borderSubtle
+                                clip: true
+
+                                Column {
+                                    anchors.fill: parent; spacing: 0
+                                    Item {
+                                        width: parent.width; height: 84
+                                        RoundedImage {
+                                            anchors.fill: parent; radius: 0
+                                            source: (modelData.posterPath && modelData.posterPath.length > 0)
+                                                    ? ("file://" + modelData.posterPath)
+                                                    : ((modelData.backdropPath && modelData.backdropPath.length > 0) ? ("file://" + modelData.backdropPath) : "")
+                                            maxDecodeWidth: 160
+                                        }
+                                        Rectangle {
+                                            anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                                            height: 4
+                                            color: (modelData.accentColor && modelData.accentColor.length >= 7) ? modelData.accentColor : "#334155"
+                                        }
+                                    }
+                                    Text {
+                                        width: parent.width - 10; anchors.horizontalCenter: parent.horizontalCenter
+                                        height: 32; verticalAlignment: Text.AlignVCenter
+                                        text: modelData.title || "Untitled"
+                                        color: Theme.ink1; font.pixelSize: 10; font.weight: Font.Medium
+                                        elide: Text.ElideRight; maximumLineCount: 2; wrapMode: Text.Wrap
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: simMa
+                                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: modal.itemData = modelData
                                 }
                             }
                         }

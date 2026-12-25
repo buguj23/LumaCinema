@@ -1,0 +1,569 @@
+use crate::db::{LibraryDb, SubtitleCue};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command as TokioCommand;
+
+const MAX_SUBTITLE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CUES_PER_MEDIA: usize = 5000;
+const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt"];
+
+fn strip_markup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_brace = false;
+    let mut in_angle = false;
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '{' {
+            in_brace = true;
+            i += 1;
+            continue;
+        }
+        if in_brace {
+            if ch == '}' {
+                in_brace = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '<' {
+            in_angle = true;
+            i += 1;
+            continue;
+        }
+        if in_angle {
+            if ch == '>' {
+                in_angle = false;
+            }
+            i += 1;
+            continue;
+        }
+        // Handle ASS soft/hard line breaks (\N, \n, \h)
+        if ch == '\\' && i + 1 < chars.len() {
+            let nxt = chars[i + 1];
+            if nxt == 'N' || nxt == 'n' || nxt == 'h' {
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+        }
+        if ch == '\r' || ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    // Collapse consecutive spaces
+    let mut clean = String::with_capacity(out.len());
+    let mut prev_space = true;
+    for ch in out.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                clean.push(' ');
+                prev_space = true;
+            }
+        } else {
+            clean.push(ch);
+            prev_space = false;
+        }
+    }
+    clean.trim().to_string()
+}
+
+fn parse_timestamp_sec(raw: &str) -> Option<f64> {
+    let token = raw.split_whitespace().next()?;
+    let norm = token.replace(',', ".");
+    let parts: Vec<&str> = norm.split(':').collect();
+    match parts.len() {
+        3 => {
+            let h = parts[0].trim().parse::<f64>().ok()?;
+            let m = parts[1].trim().parse::<f64>().ok()?;
+            let s = parts[2].trim().parse::<f64>().ok()?;
+            if h.is_finite() && m.is_finite() && s.is_finite() && h >= 0.0 && m >= 0.0 && s >= 0.0 {
+                Some(h * 3600.0 + m * 60.0 + s)
+            } else {
+                None
+            }
+        }
+        2 => {
+            let m = parts[0].trim().parse::<f64>().ok()?;
+            let s = parts[1].trim().parse::<f64>().ok()?;
+            if m.is_finite() && s.is_finite() && m >= 0.0 && s >= 0.0 {
+                Some(m * 60.0 + s)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Parses `.srt` and `.vtt` subtitle text into clean dialogue cues.
+pub fn parse_srt_or_vtt(content: &str) -> Vec<SubtitleCue> {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut cues: Vec<SubtitleCue> = Vec::new();
+    let mut lines = text.lines().peekable();
+
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if !trimmed.contains("-->") {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once("-->") else {
+            continue;
+        };
+        let (Some(start_sec), Some(end_sec)) = (parse_timestamp_sec(lhs), parse_timestamp_sec(rhs))
+        else {
+            continue;
+        };
+
+        let mut body = String::new();
+        for b_line in lines.by_ref() {
+            let bt = b_line.trim();
+            if bt.is_empty() {
+                break;
+            }
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            body.push_str(bt);
+        }
+        let clean = strip_markup(&body);
+        if clean.chars().count() < 2 {
+            continue;
+        }
+        if let Some(last) = cues.last()
+            && last.text == clean
+            && (start_sec - last.start_sec).abs() < 1.0
+        {
+            continue;
+        }
+        cues.push(SubtitleCue {
+            start_sec,
+            end_sec: end_sec.max(start_sec),
+            text: clean,
+        });
+        if cues.len() >= MAX_CUES_PER_MEDIA {
+            break;
+        }
+    }
+    cues
+}
+
+/// Parses `.ass` / `.ssa` subtitle text into clean dialogue cues (ignores vector drawing lines).
+pub fn parse_ass(content: &str) -> Vec<SubtitleCue> {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut in_events = false;
+    let mut start_col = 1usize;
+    let mut end_col = 2usize;
+    let mut text_col = 9usize;
+    let mut cues: Vec<SubtitleCue> = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_events = line.eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(fmt) = line
+            .strip_prefix("Format:")
+            .or_else(|| line.strip_prefix("format:"))
+        {
+            for (idx, field) in fmt.split(',').enumerate() {
+                let f = field.trim().to_ascii_lowercase();
+                match f.as_str() {
+                    "start" => start_col = idx,
+                    "end" => end_col = idx,
+                    "text" => text_col = idx,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let Some(rest) = line
+            .strip_prefix("Dialogue:")
+            .or_else(|| line.strip_prefix("dialogue:"))
+        else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.splitn(text_col + 1, ',').collect();
+        if fields.len() <= text_col || fields.len() <= start_col || fields.len() <= end_col {
+            continue;
+        }
+        let raw_text = fields[text_col];
+        // Skip ASS vector drawing paths (\p1..\p9)
+        if raw_text.contains("\\p1") || raw_text.contains("\\p2") || raw_text.contains("\\p4") {
+            continue;
+        }
+        let (Some(start_sec), Some(end_sec)) = (
+            parse_timestamp_sec(fields[start_col]),
+            parse_timestamp_sec(fields[end_col]),
+        ) else {
+            continue;
+        };
+        let clean = strip_markup(raw_text);
+        if clean.chars().count() < 2 {
+            continue;
+        }
+        if let Some(last) = cues.last()
+            && last.text == clean
+            && (start_sec - last.start_sec).abs() < 1.0
+        {
+            continue;
+        }
+        cues.push(SubtitleCue {
+            start_sec,
+            end_sec: end_sec.max(start_sec),
+            text: clean,
+        });
+        if cues.len() >= MAX_CUES_PER_MEDIA {
+            break;
+        }
+    }
+    cues
+}
+
+pub fn parse_subtitle_file(path: &Path) -> Vec<SubtitleCue> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SUBTITLE_FILE_BYTES {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    // Support UTF-8 and UTF-16LE/BE (common for Windows-exported .srt/.ass files)
+    let content = if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "ass" || ext == "ssa" {
+        parse_ass(&content)
+    } else {
+        parse_srt_or_vtt(&content)
+    }
+}
+
+/// Discovers matching sidecar subtitle files alongside a media file (e.g. `Movie.zh.srt`, `Movie.ass`).
+pub fn discover_sidecar_subtitles(media_path: &Path) -> Vec<PathBuf> {
+    let Some(parent) = media_path.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = media_path.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let stem_lower = stem.to_ascii_lowercase();
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<(i32, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !SUB_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+        let s_stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if s_stem == stem_lower
+            || s_stem.starts_with(&format!("{stem_lower}."))
+            || s_stem.starts_with(&format!("{stem_lower}_"))
+            || s_stem.starts_with(&format!("{stem_lower}-"))
+        {
+            // Rank Chinese / bilingual tracks ahead of generic tracks
+            let mut score = 0i32;
+            if s_stem.contains("zh")
+                || s_stem.contains("chs")
+                || s_stem.contains("cht")
+                || s_stem.contains("sc")
+                || s_stem.contains("tc")
+                || s_stem.contains("cn")
+            {
+                score += 10;
+            }
+            if ext == "ass" || ext == "srt" {
+                score += 2;
+            }
+            matches.push((score, p));
+        }
+    }
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    matches.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Extracts the first text subtitle track embedded inside an MKV/MP4 via `ffmpeg` (strict 6s timeout).
+async fn extract_embedded_subtitles_async(media_path: &Path) -> Vec<SubtitleCue> {
+    if !media_path.is_file() {
+        return Vec::new();
+    }
+    let raw = media_path.to_string_lossy();
+    let input_arg = if raw.starts_with("file:") {
+        raw.into_owned()
+    } else {
+        format!("file:{raw}")
+    };
+    let mut cmd = TokioCommand::new("ffmpeg");
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            &input_arg,
+            "-map",
+            "0:s:0",
+            "-c:s",
+            "srt",
+            "-f",
+            "srt",
+            "pipe:1",
+        ]);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await else {
+        return Vec::new();
+    };
+    if !out.status.success() || out.stdout.is_empty() || out.stdout.len() > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_srt_or_vtt(&text)
+}
+
+/// Indexes sidecar (or embedded fallback) subtitles for a single media file into `subtitle_cues_fts`.
+pub async fn index_media_subtitles_async(
+    db: &LibraryDb,
+    media_path: &Path,
+    allow_embedded_probe: bool,
+) -> usize {
+    let mp = media_path.to_path_buf();
+    let sidecar_cues = tokio::task::spawn_blocking(move || {
+        let sidecars = discover_sidecar_subtitles(&mp);
+        let mut merged: Vec<SubtitleCue> = Vec::new();
+        // Index up to 2 best sidecar files (e.g. Chinese + English) so bilingual search works seamlessly!
+        for sub in sidecars.into_iter().take(2) {
+            let parsed = parse_subtitle_file(&sub);
+            merged.extend(parsed);
+            if merged.len() >= MAX_CUES_PER_MEDIA {
+                merged.truncate(MAX_CUES_PER_MEDIA);
+                break;
+            }
+        }
+        merged
+    })
+    .await
+    .unwrap_or_default();
+
+    let cues = if !sidecar_cues.is_empty() {
+        sidecar_cues
+    } else if allow_embedded_probe {
+        extract_embedded_subtitles_async(media_path).await
+    } else {
+        Vec::new()
+    };
+
+    if cues.is_empty() {
+        return 0;
+    }
+    let db_c = db.clone();
+    let path_str = media_path.to_string_lossy().to_string();
+    tokio::task::spawn_blocking(move || db_c.replace_subtitle_cues(&path_str, &cues).unwrap_or(0))
+        .await
+        .unwrap_or(0)
+}
+
+/// Extracts a curated 5-color perceptual Oklab palette from a still image (sorted dark → light).
+pub async fn extract_frame_palette_5_async(img_path: &Path) -> Vec<String> {
+    if !img_path.is_file() {
+        return Vec::new();
+    }
+    let raw = img_path.to_string_lossy();
+    let input_arg = if raw.starts_with("file:") {
+        raw.into_owned()
+    } else {
+        format!("file:{raw}")
+    };
+    let mut cmd = TokioCommand::new("ffmpeg");
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            &input_arg,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=32:18:flags=area",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
+        return Vec::new();
+    };
+    if !out.status.success() || out.stdout.len() < 15 {
+        return Vec::new();
+    }
+    extract_palette_5_from_rgb(&out.stdout)
+}
+
+pub fn extract_palette_5_from_rgb(rgb: &[u8]) -> Vec<String> {
+    if rgb.len() < 3 {
+        return Vec::new();
+    }
+    // Bucket pixels into 12 hue slices × 3 lightness bands (+ 3 neutral bands) = 39 Oklab cells
+    const CELLS: usize = 39;
+    let mut w = [0.0f64; CELLS];
+    let mut sl = [0.0f64; CELLS];
+    let mut sa = [0.0f64; CELLS];
+    let mut sb = [0.0f64; CELLS];
+
+    for px in rgb.chunks_exact(3) {
+        let (l, a, b) = super::rgb_u8_to_oklab(px[0], px[1], px[2]);
+        let chroma = (a * a + b * b).sqrt();
+        let l_band = if l < 0.36 {
+            0
+        } else if l < 0.68 {
+            1
+        } else {
+            2
+        };
+        let cell = if chroma < 0.035 {
+            36 + l_band
+        } else {
+            let mut hue = b.atan2(a);
+            if hue < 0.0 {
+                hue += std::f64::consts::TAU;
+            }
+            let h_bin = ((hue / std::f64::consts::TAU) * 12.0).floor() as usize % 12;
+            h_bin * 3 + l_band
+        };
+        // Mildly boost chromatic pixels so vivid cinema accents are preserved alongside shadows
+        let weight = 1.0 + chroma * 6.0;
+        w[cell] += weight;
+        sl[cell] += l * weight;
+        sa[cell] += a * weight;
+        sb[cell] += b * weight;
+    }
+
+    let mut candidates: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for i in 0..CELLS {
+        if w[i] > 0.0 {
+            candidates.push((w[i], sl[i] / w[i], sa[i] / w[i], sb[i] / w[i]));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Greedy perceptual diversity selection (Oklab Euclidean distance >= 0.11, relaxing if needed)
+    let mut chosen: Vec<(f64, f64, f64)> = Vec::with_capacity(5);
+    for min_dist in [0.14f64, 0.09, 0.04, 0.0] {
+        for &(_, l, a, b) in &candidates {
+            if chosen.len() >= 5 {
+                break;
+            }
+            let too_close = chosen.iter().any(|&(cl, ca, cb)| {
+                let d = ((l - cl).powi(2) + (a - ca).powi(2) + (b - cb).powi(2)).sqrt();
+                d < min_dist
+            });
+            if !too_close {
+                chosen.push((l, a, b));
+            }
+        }
+        if chosen.len() >= 5 {
+            break;
+        }
+    }
+    // Sort from shadow -> highlight for gallery-grade color card strip
+    chosen.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    chosen
+        .into_iter()
+        .map(|(l, a, b)| super::oklab_to_srgb_hex_pub(l, a, b))
+        .collect()
+}
+
+/// Perceptual Oklab Euclidean distance between two `#rrggbb` hex colors.
+pub fn oklab_distance_hex(hex1: &str, hex2: &str) -> f64 {
+    let (l1, a1, b1) = super::hex_to_oklab_pub(hex1);
+    let (l2, a2, b2) = super::hex_to_oklab_pub(hex2);
+    ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_srt_and_strips_markup() {
+        let sample = "\u{feff}1\r\n00:01:02,500 --> 00:01:05,250\r\n<i>Hello</i> world!\r\nSecond line\r\n\r\n2\r\n00:02:10,000 --> 00:02:13,000\r\n{\\an8}花样年华的秘密\r\n";
+        let cues = parse_srt_or_vtt(sample);
+        assert_eq!(cues.len(), 2);
+        assert!((cues[0].start_sec - 62.5).abs() < 1e-6);
+        assert_eq!(cues[0].text, "Hello world! Second line");
+        assert!((cues[1].start_sec - 130.0).abs() < 1e-6);
+        assert_eq!(cues[1].text, "花样年华的秘密");
+    }
+
+    #[test]
+    fn parses_ass_dialogues_and_skips_drawings() {
+        let sample = "[Script Info]\nTitle: Test\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:12.40,0:00:15.80,Default,,0,0,0,,{\\fad(200,200)}如果有多一张船票\\N你会不会跟我走\nDialogue: 0,0:00:16.00,0:00:18.00,Draw,,0,0,0,,{\\p1}m 0 0 l 100 100\n";
+        let cues = parse_ass(sample);
+        assert_eq!(cues.len(), 1);
+        assert!((cues[0].start_sec - 12.4).abs() < 1e-6);
+        assert_eq!(cues[0].text, "如果有多一张船票 你会不会跟我走");
+    }
+
+    #[test]
+    fn extracts_five_distinct_oklab_palette_colors() {
+        let mut rgb = Vec::new();
+        for _ in 0..40 {
+            rgb.extend_from_slice(&[18, 22, 34]); // deep shadow
+            rgb.extend_from_slice(&[198, 62, 42]); // crimson
+            rgb.extend_from_slice(&[235, 184, 72]); // amber gold
+            rgb.extend_from_slice(&[42, 138, 156]); // teal
+            rgb.extend_from_slice(&[240, 236, 224]); // ivory highlight
+        }
+        let pal = extract_palette_5_from_rgb(&rgb);
+        assert_eq!(pal.len(), 5);
+        assert!(pal.iter().all(|c| c.starts_with('#') && c.len() == 7));
+        assert!(oklab_distance_hex(&pal[0], &pal[4]) > 0.3);
+    }
+}

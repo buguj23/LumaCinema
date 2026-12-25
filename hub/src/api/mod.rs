@@ -621,6 +621,235 @@ pub async fn dispatch_rpc(
                     .unwrap_or_default();
             json!({ "tickets": tickets })
         }
+        "dialogue.search" => {
+            let q = params
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(24)
+                .clamp(1, 100) as usize;
+            let db_c = db.clone();
+            let hits = tokio::task::spawn_blocking(move || {
+                db_c.search_dialogue(&q, limit).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            json!({ "ok": true, "hits": hits })
+        }
+        "dialogue.index" => {
+            let media_path = params
+                .get("mediaPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let allow_embedded = params
+                .get("allowEmbedded")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if !media_path.is_empty() {
+                let cues = scanner::subtitles::index_media_subtitles_async(
+                    db,
+                    Path::new(&media_path),
+                    allow_embedded,
+                )
+                .await;
+                json!({ "ok": true, "indexedFiles": if cues > 0 { 1 } else { 0 }, "indexedCues": cues })
+            } else {
+                let db_c = db.clone();
+                let items = tokio::task::spawn_blocking(move || {
+                    db_c.list_media(None, None, None, 2000, 0)
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+                let mut total_files = 0usize;
+                let mut total_cues = 0usize;
+                for it in items {
+                    let p = PathBuf::from(&it.path);
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let n = scanner::subtitles::index_media_subtitles_async(db, &p, allow_embedded)
+                        .await;
+                    if n > 0 {
+                        total_files += 1;
+                        total_cues += n;
+                    }
+                }
+                json!({ "ok": true, "indexedFiles": total_files, "indexedCues": total_cues })
+            }
+        }
+        "scrapbook.capture" => {
+            let media_path = params
+                .get("mediaPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let title = params
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Untitled")
+                .to_string();
+            let ts_sec = params
+                .get("timestampSec")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let subtitle_text = params
+                .get("subtitleText")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let note = params
+                .get("note")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if media_path.is_empty() {
+                json!({ "ok": false, "error": "Missing mediaPath" })
+            } else {
+                let scrap_dir = thumb_dir.join("scrapbook");
+                let p_ref = Path::new(&media_path);
+                let img_path =
+                    scanner::capture_still_frame_async(p_ref, ts_sec.max(0.0), &scrap_dir, "scrap")
+                        .await
+                        .unwrap_or_default();
+                let palette = if !img_path.is_empty() {
+                    scanner::subtitles::extract_frame_palette_5_async(Path::new(&img_path)).await
+                } else {
+                    Vec::new()
+                };
+                let db_c = db.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    db_c.create_scrapbook_frame(crate::db::NewScrapbookFrame {
+                        media_path: &media_path,
+                        title: &title,
+                        timestamp_sec: ts_sec,
+                        subtitle_text: &subtitle_text,
+                        image_path: &img_path,
+                        palette,
+                        note: &note,
+                    })
+                })
+                .await;
+                match res {
+                    Ok(Ok(frame)) => json!({ "ok": true, "frame": frame }),
+                    Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                }
+            }
+        }
+        "scrapbook.list" => {
+            let media_path = params
+                .get("mediaPath")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let db_c = db.clone();
+            let frames = tokio::task::spawn_blocking(move || {
+                db_c.list_scrapbook_frames(media_path.as_deref())
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            json!({ "frames": frames })
+        }
+        "scrapbook.get_by_ids" => {
+            let ids: Vec<i64> = params
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_i64).take(8).collect())
+                .unwrap_or_default();
+            let db_c = db.clone();
+            let frames = tokio::task::spawn_blocking(move || {
+                db_c.get_scrapbook_frames_by_ids(&ids).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            json!({ "ok": true, "frames": frames })
+        }
+        "scrapbook.delete" => {
+            let fid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let db_c = db.clone();
+            let scrap_dir = thumb_dir.join("scrapbook");
+            let res = tokio::task::spawn_blocking(move || {
+                if let Ok(existing) = db_c.get_scrapbook_frames_by_ids(&[fid])
+                    && let Some(f) = existing.first()
+                    && !f.image_path.is_empty()
+                {
+                    let img = PathBuf::from(&f.image_path);
+                    if img.starts_with(&scrap_dir) {
+                        let _ = std::fs::remove_file(&img);
+                    }
+                }
+                db_c.delete_scrapbook_frame(fid)
+            })
+            .await;
+            match res {
+                Ok(Ok(deleted)) => json!({ "ok": deleted }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
+        }
+        "library.similar_color" => {
+            let target_path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let target_hex = params
+                .get("hex")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(6)
+                .clamp(1, 24) as usize;
+            let db_c = db.clone();
+            let items = tokio::task::spawn_blocking(move || {
+                let all = db_c
+                    .list_media(None, None, None, 1000, 0)
+                    .unwrap_or_default();
+                let seed_hex = if target_hex.starts_with('#') && target_hex.len() >= 7 {
+                    target_hex
+                } else {
+                    all.iter()
+                        .find(|m| m.path == target_path && m.accent_color.starts_with('#'))
+                        .map(|m| m.accent_color.clone())
+                        .unwrap_or_default()
+                };
+                if !seed_hex.starts_with('#') || seed_hex.len() < 7 {
+                    return Vec::new();
+                }
+                let mut scored: Vec<(f64, crate::db::MediaItem)> = all
+                    .into_iter()
+                    .filter(|m| {
+                        m.path != target_path
+                            && m.accent_color.starts_with('#')
+                            && m.accent_color.len() >= 7
+                    })
+                    .map(|m| {
+                        let d = scanner::subtitles::oklab_distance_hex(&seed_hex, &m.accent_color);
+                        (d, m)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                scored.into_iter().take(limit).map(|(_, m)| m).collect()
+            })
+            .await
+            .unwrap_or_default();
+            json!({ "ok": true, "items": items })
+        }
         "sources.add" => {
             let name = params
                 .get("name")
@@ -995,5 +1224,106 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.to_string_lossy()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.to_string_lossy()));
+    }
+
+    #[tokio::test]
+    async fn api_dialogue_jump_and_scrapbook_roundtrip() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("luma_wave2_test_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let td = dir.join("thumbs");
+        let db = LibraryDb::open(&db_path).unwrap();
+        let mcp = test_mcp_info();
+
+        // Create a dummy film file + sidecar .srt subtitle
+        let film = dir.join("InTheMoodForLove.mkv");
+        let srt = dir.join("InTheMoodForLove.zh.srt");
+        std::fs::write(&film, b"dummy").unwrap();
+        std::fs::write(
+            &srt,
+            "1\n00:12:34,500 --> 00:12:38,000\n如果有多一张船票，你会不会跟我一起走？\n\n2\n00:45:00,000 --> 00:45:03,200\n那些消逝了的岁月，仿佛隔着一块积着灰尘的玻璃。\n",
+        )
+        .unwrap();
+
+        // 1. Index sidecar subtitle via dialogue.index
+        let idx_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "dialogue.index",
+            "params": { "mediaPath": film.to_string_lossy(), "title": "花样年华", "allowEmbedded": false }
+        });
+        let idx_resp = dispatch_rpc(&idx_req.to_string(), &db, &td, &mcp).await;
+        assert_eq!(idx_resp["result"]["ok"], true);
+        assert_eq!(idx_resp["result"]["indexedCues"], 2);
+
+        // 2. Search CJK dialogue phrase (>=3 chars FTS5 trigram AND 2-char LIKE fallback)
+        let s1 = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":11,"method":"dialogue.search","params":{"query":"一张船票"}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        let hits1 = s1["result"]["hits"].as_array().unwrap();
+        assert_eq!(hits1.len(), 1);
+        assert!((hits1[0]["startSec"].as_f64().unwrap() - 754.5).abs() < 0.01);
+
+        let s2 = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":12,"method":"dialogue.search","params":{"query":"灰尘"}})
+                .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(s2["result"]["hits"].as_array().unwrap().len(), 1);
+
+        // 3. Frame Scrapbook CRUD roundtrip
+        let cap = dispatch_rpc(
+            &json!({
+                "jsonrpc":"2.0","id":13,"method":"scrapbook.capture",
+                "params":{"mediaPath":film.to_string_lossy(),"title":"花样年华","timestampSec":754.5,"subtitleText":"如果有多一张船票"}
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(cap["result"]["ok"], true);
+        let fid = cap["result"]["frame"]["id"].as_i64().unwrap();
+
+        let listed = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":14,"method":"scrapbook.list","params":{}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(listed["result"]["frames"].as_array().unwrap().len(), 1);
+
+        let by_ids = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":15,"method":"scrapbook.get_by_ids","params":{"ids":[fid]}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(by_ids["result"]["frames"].as_array().unwrap().len(), 1);
+
+        let del = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":16,"method":"scrapbook.delete","params":{"id":fid}})
+                .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(del["result"]["ok"], true);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

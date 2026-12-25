@@ -1,3 +1,4 @@
+#include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/MediaHelpers.hpp"
 #include "core/MediaLibraryModel.hpp"
@@ -493,6 +494,54 @@ void testSingleInstanceGuard() {
            "Primary SingleInstanceGuard receives normalized media path and directHdr=true flag");
 }
 
+void testDisplayColorProbe() {
+    // 1. Exact Display P3 EDID chromaticity byte encoding test
+    QByteArray edid(128, '\0');
+    const unsigned char hdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+    for (int i = 0; i < 8; ++i) edid[i] = static_cast<char>(hdr[i]);
+    auto encode10 = [](double v) -> unsigned {
+        return static_cast<unsigned>(std::lround(std::clamp(v, 0.0, 0.999) * 1024.0)) & 0x3FFu;
+    };
+    const unsigned rx = encode10(0.680), ry = encode10(0.320);
+    const unsigned gx = encode10(0.265), gy = encode10(0.690);
+    const unsigned bx = encode10(0.150), by = encode10(0.060);
+    const unsigned wx = encode10(0.3127), wy = encode10(0.3290);
+    edid[25] = static_cast<char>(((rx & 3u) << 6) | ((ry & 3u) << 4) | ((gx & 3u) << 2) | (gy & 3u));
+    edid[26] = static_cast<char>(((bx & 3u) << 6) | ((by & 3u) << 4) | ((wx & 3u) << 2) | (wy & 3u));
+    edid[27] = static_cast<char>(rx >> 2);
+    edid[28] = static_cast<char>(ry >> 2);
+    edid[29] = static_cast<char>(gx >> 2);
+    edid[30] = static_cast<char>(gy >> 2);
+    edid[31] = static_cast<char>(bx >> 2);
+    edid[32] = static_cast<char>(by >> 2);
+    edid[33] = static_cast<char>(wx >> 2);
+    edid[34] = static_cast<char>(wy >> 2);
+
+    const ChromaticityTriangle tri = DisplayColorProbe::parseEdidBytes(edid);
+    expect(tri.valid && std::abs(tri.rx - 0.680) < 0.002 && std::abs(tri.gy - 0.690) < 0.002,
+           "DisplayColorProbe parses hardware EDID 10-bit Display P3 chromaticities accurately");
+
+    double srgbPct = 0.0, p3Pct = 0.0, adobePct = 0.0, bt2020Pct = 0.0;
+    const QString cls = DisplayColorProbe::classifyGamut(tri, &srgbPct, &p3Pct, &adobePct, &bt2020Pct);
+    expect(cls == QStringLiteral("display-p3") && srgbPct > 99.0 && p3Pct > 99.0,
+           "DisplayColorProbe classifies Display P3 panel with >99% sRGB & P3 coverage");
+
+    // 2. Adobe RGB classification distinction (deep green, sRGB red)
+    ChromaticityTriangle adobeTri{0.640, 0.330, 0.210, 0.710, 0.150, 0.060, 0.3127, 0.3290, true};
+    expect(DisplayColorProbe::classifyGamut(adobeTri) == QStringLiteral("adobe"),
+           "DisplayColorProbe distinguishes Adobe RGB from Display P3");
+
+    // 3. BT.2020 & sRGB classification + shader primary indices
+    ChromaticityTriangle bt2020Tri{0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290, true};
+    expect(DisplayColorProbe::classifyGamut(bt2020Tri) == QStringLiteral("bt.2020"),
+           "DisplayColorProbe classifies BT.2020 panel");
+    expect(DisplayColorProbe::gamutToShaderIndex(QStringLiteral("bt.709")) == 0 &&
+               DisplayColorProbe::gamutToShaderIndex(QStringLiteral("display-p3")) == 1 &&
+               DisplayColorProbe::gamutToShaderIndex(QStringLiteral("bt.2020")) == 2 &&
+               DisplayColorProbe::gamutToShaderIndex(QStringLiteral("adobe")) == 3,
+           "DisplayColorProbe maps all 4 color gamuts to exact Oklab shader primary indices");
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -505,5 +554,6 @@ int main(int argc, char *argv[]) {
     testMediaLibraryModel();
     testSingleInstanceGuard();
     testHubClientDelayedResponseAndStaleOrder();
+    testDisplayColorProbe();
     return g_failures == 0 ? 0 : 1;
 }

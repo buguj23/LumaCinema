@@ -1,12 +1,23 @@
 import QtQuick
 import "../components"
 
-// Spinning Vinyl Record Turntable + Real Album Cover + Animated Tonearm for Audio-Only Playback
+// LumaCinema v0.6 — Physical Vinyl Turntable + Sliding Cardboard Sleeve + Real PipeWire 16-Band RT Spectrum
 Item {
     id: stage
     anchors.fill: parent
 
     readonly property bool spinning: visible && player.hasMedia && !player.paused && !player.eofReached && !Theme.reducedMotion
+    readonly property bool wantSpectrum: visible && player.hasMedia && !player.paused && !player.eofReached
+
+    onWantSpectrumChanged: {
+        if (pipewire) pipewire.setSpectrumActive(wantSpectrum)
+    }
+    Component.onCompleted: {
+        if (pipewire && wantSpectrum) pipewire.setSpectrumActive(true)
+    }
+    Component.onDestruction: {
+        if (pipewire) pipewire.setSpectrumActive(false)
+    }
     readonly property string codecUpper: (player.mediaInfo.audioCodec || "AUDIO").toUpperCase()
     readonly property bool isLossless: codecUpper === "FLAC" || codecUpper === "ALAC" || codecUpper === "PCM_S16LE"
                                     || codecUpper === "PCM_S24LE" || codecUpper === "WAV" || codecUpper === "DSD"
@@ -47,176 +58,235 @@ Item {
         anchors.centerIn: parent
         spacing: Math.min(54, Math.max(24, parent.width * 0.05))
 
-        // Turntable Platter + Tonearm
+        // Turntable Platter + Sliding Cardboard LP Sleeve + Articulated Tonearm
         Item {
-            width: Math.min(260, Math.max(180, stage.height * 0.56))
-            height: width
+            id: turntableAssembly
+            readonly property real discSize: Math.min(256, Math.max(176, stage.height * 0.54))
+            readonly property bool showSleeve: stage.albumArtUrl.length > 0 && stage.width >= 760
+            width: showSleeve ? (discSize + 88) : discSize
+            height: discSize
             anchors.verticalCenter: parent.verticalCenter
 
-            // Outer Platter Shadow Ring + Click Vinyl to Toggle Play/Pause!
-            Item {
-                anchors.fill: parent
-                scale: (vinylClickMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
-                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+            // Physical LP Cardboard Jacket (vinyl slides gracefully out when playing!)
+            Rectangle {
+                id: lpSleeve
+                visible: turntableAssembly.showSleeve
+                z: 4
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                width: turntableAssembly.discSize * 0.94
+                height: width
+                radius: 6
+                color: "#12141a"
+                border.width: 1
+                border.color: "#38ffffff"
 
+                // Spine wear crease on left edge of cardboard jacket
                 Rectangle {
-                    anchors.fill: parent
-                    radius: width / 2
-                    color: "#08090c"
-                    border.width: 2
-                    border.color: vinylClickMa.containsMouse ? "#44ffffff" : "#22ffffff"
-                    Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+                    x: 8; anchors.top: parent.top; anchors.bottom: parent.bottom
+                    width: 1; color: "#28ffffff"; z: 3
+                }
+                // Overhead specular rim
+                Rectangle {
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                    anchors.leftMargin: 6; anchors.rightMargin: 6; anchors.topMargin: 1
+                    height: 1; color: "#36ffffff"; z: 3
                 }
 
-                MouseArea {
-                    id: vinylClickMa
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: player.togglePause()
+                RoundedImage {
+                    anchors.fill: parent; anchors.margins: 1; radius: 5
+                    source: stage.albumArtUrl
+                    maxDecodeWidth: 420
+                }
+
+                // Right opening shadow mouth where vinyl slides out
+                Rectangle {
+                    anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom
+                    width: 12; radius: 4
+                    gradient: Gradient {
+                        orientation: Gradient.Horizontal
+                        GradientStop { position: 0.0; color: "#00000000" }
+                        GradientStop { position: 1.0; color: "#88000000" }
+                    }
                 }
             }
 
-            // Rotating Vinyl Disc (pauses cleanly in-place without snapping to 0°; respects Theme.reducedMotion!)
+            // Sliding Vinyl Platter Group (glides out from sleeve when spinning)
             Item {
-                id: vinylDisc
-                anchors.fill: parent
-                anchors.margins: 8
+                id: platterGroup
+                z: 2
+                width: turntableAssembly.discSize
+                height: turntableAssembly.discSize
+                anchors.verticalCenter: parent.verticalCenter
+                x: turntableAssembly.showSleeve ? (stage.spinning ? 88 : 54) : 0
+                Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 540; easing.type: Easing.OutQuint } }
 
-                NumberAnimation {
-                    id: discSpinAnim
-                    target: vinylDisc
-                    property: "rotation"
-                    from: 0
-                    to: 360
-                    duration: 12000
-                    loops: Animation.Infinite
-                    running: stage.visible && !Theme.reducedMotion
-                    paused: discSpinAnim.running && !stage.spinning
+                // Outer Platter Shadow Ring + Click Vinyl to Toggle Play/Pause!
+                Item {
+                    anchors.fill: parent
+                    scale: (vinylClickMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
+                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: width / 2
+                        color: "#08090c"
+                        border.width: 2
+                        border.color: vinylClickMa.containsMouse ? "#44ffffff" : "#22ffffff"
+                        Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+                    }
+
+                    MouseArea {
+                        id: vinylClickMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: player.togglePause()
+                    }
                 }
 
-                Rectangle {
+                // Rotating Vinyl Disc (pauses cleanly in-place without snapping to 0°; respects Theme.reducedMotion!)
+                Item {
+                    id: vinylDisc
                     anchors.fill: parent
-                    radius: width / 2
-                    gradient: Gradient {
-                        GradientStop { position: 0.0; color: "#1c1f26" }
-                        GradientStop { position: 0.45; color: "#0d0f13" }
-                        GradientStop { position: 0.55; color: "#222630" }
-                        GradientStop { position: 1.0; color: "#0d0f13" }
-                    }
-                    border.width: 1; border.color: "#28ffffff"
+                    anchors.margins: 8
 
-                    // Subtle vinyl groove rings
-                    Repeater {
-                        model: [0.86, 0.74, 0.62, 0.50]
-                        Rectangle {
-                            required property real modelData
-                            anchors.centerIn: parent
-                            width: parent.width * modelData
-                            height: width
-                            radius: width / 2
-                            color: "transparent"
-                            border.width: 1
-                            border.color: "#16ffffff"
-                        }
+                    NumberAnimation {
+                        id: discSpinAnim
+                        target: vinylDisc
+                        property: "rotation"
+                        from: 0
+                        to: 360
+                        duration: 12000
+                        loops: Animation.Infinite
+                        running: stage.visible && !Theme.reducedMotion
+                        paused: discSpinAnim.running && !stage.spinning
                     }
 
-                    // Center Album Label (uses albumArtUrl check so RoundedImage.ready NEVER creates a size binding loop!)
                     Rectangle {
-                        id: centerLabel
-                        anchors.centerIn: parent
-                        width: parent.width * (stage.albumArtUrl.length > 0 ? 0.48 : 0.36)
-                        height: width
+                        anchors.fill: parent
                         radius: width / 2
-                        color: stage.isLossless ? "#d97706" : Theme.accent
-                        border.width: 2
-                        border.color: coverImg.ready ? "#66ffffff" : "#44ffffff"
+                        gradient: Gradient {
+                            GradientStop { position: 0.0; color: "#1c1f26" }
+                            GradientStop { position: 0.45; color: "#0d0f13" }
+                            GradientStop { position: 0.55; color: "#222630" }
+                            GradientStop { position: 1.0; color: "#0d0f13" }
+                        }
+                        border.width: 1; border.color: "#28ffffff"
 
-                        RoundedImage {
-                            id: coverImg
-                            anchors.fill: parent
-                            anchors.margins: 2
-                            radius: width / 2
-                            source: stage.albumArtUrl
-                            maxDecodeWidth: 320
+                        // Subtle vinyl groove rings
+                        Repeater {
+                            model: [0.88, 0.78, 0.68, 0.58, 0.48]
+                            Rectangle {
+                                required property real modelData
+                                anchors.centerIn: parent
+                                width: parent.width * modelData
+                                height: width
+                                radius: width / 2
+                                color: "transparent"
+                                border.width: 1
+                                border.color: "#16ffffff"
+                            }
                         }
 
-                        // Inner engraved ring (shown only when no album cover exists)
+                        // Center Album Label
                         Rectangle {
-                            visible: !coverImg.ready
+                            id: centerLabel
                             anchors.centerIn: parent
-                            width: parent.width * 0.78
+                            width: parent.width * (stage.albumArtUrl.length > 0 ? 0.46 : 0.36)
                             height: width
                             radius: width / 2
-                            color: "transparent"
-                            border.width: 1
-                            border.color: "#40ffffff"
-                        }
+                            color: stage.isLossless ? "#d97706" : Theme.accent
+                            border.width: 2
+                            border.color: coverImg.ready ? "#66ffffff" : "#44ffffff"
 
-                        Text {
-                            visible: !coverImg.ready
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            anchors.top: parent.top
-                            anchors.topMargin: Math.round(parent.height * 0.17)
-                            text: stage.isHiRes ? "HI-RES" : (stage.isLossless ? "LOSSLESS" : "LUMA")
-                            color: "#f8fafc"
-                            font.family: Theme.fontMono
-                            font.pixelSize: Math.max(8, Math.round(parent.width * 0.12))
-                            font.weight: Font.Bold
-                        }
+                            RoundedImage {
+                                id: coverImg
+                                anchors.fill: parent
+                                anchors.margins: 2
+                                radius: width / 2
+                                source: stage.albumArtUrl
+                                maxDecodeWidth: 320
+                            }
 
-                        Text {
-                            visible: !coverImg.ready
+                            // Inner engraved ring (shown only when no album cover exists)
+                            Rectangle {
+                                visible: !coverImg.ready
+                                anchors.centerIn: parent
+                                width: parent.width * 0.78
+                                height: width
+                                radius: width / 2
+                                color: "transparent"
+                                border.width: 1
+                                border.color: "#40ffffff"
+                            }
+
+                            Text {
+                                visible: !coverImg.ready
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                anchors.top: parent.top
+                                anchors.topMargin: Math.round(parent.height * 0.17)
+                                text: stage.isHiRes ? "HI-RES" : (stage.isLossless ? "LOSSLESS" : "LUMA")
+                                color: "#f8fafc"
+                                font.family: Theme.fontMono
+                                font.pixelSize: Math.max(8, Math.round(parent.width * 0.12))
+                                font.weight: Font.Bold
+                            }
+
+                            Text {
+                                visible: !coverImg.ready
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                anchors.bottom: parent.bottom
+                                anchors.bottomMargin: Math.round(parent.height * 0.17)
+                                text: "33⅓ RPM"
+                                color: "#e2e8f0"
+                                font.family: Theme.fontMono
+                                font.pixelSize: Math.max(7, Math.round(parent.width * 0.10))
+                            }
+
+                            // Metallic spindle collar + hole
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: 14; height: 14; radius: 7
+                                color: "#090a0d"
+                                border.width: 2; border.color: "#d4dce8"
+                            }
+                        }
+                    }
+                }
+
+                // Physical Tonearm with lift/drop animation on Play/Pause!
+                Item {
+                    id: tonearmPivot
+                    z: 6
+                    width: 24; height: 24
+                    anchors.top: parent.top; anchors.right: parent.right
+                    anchors.topMargin: 6; anchors.rightMargin: 6
+                    rotation: stage.spinning ? 20 : -14
+                    Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutCubic } }
+
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 22; height: 22; radius: 11
+                        color: "#2b303b"
+                        border.width: 1.5; border.color: "#66ffffff"
+                    }
+
+                    Rectangle {
+                        x: 10; y: 12
+                        width: 4; height: Math.max(96, vinylDisc.height * 0.54)
+                        radius: 2
+                        color: "#cfd5e0"
+
+                        // Cartridge head
+                        Rectangle {
                             anchors.horizontalCenter: parent.horizontalCenter
                             anchors.bottom: parent.bottom
-                            anchors.bottomMargin: Math.round(parent.height * 0.17)
-                            text: "33⅓ RPM"
-                            color: "#e2e8f0"
-                            font.family: Theme.fontMono
-                            font.pixelSize: Math.max(7, Math.round(parent.width * 0.10))
+                            anchors.bottomMargin: -6
+                            width: 10; height: 16; radius: 3
+                            color: "#f3f5f8"
+                            border.width: 1; border.color: "#55000000"
                         }
-
-                        // Metallic spindle collar + hole
-                        Rectangle {
-                            anchors.centerIn: parent
-                            width: 14; height: 14; radius: 7
-                            color: "#090a0d"
-                            border.width: 2; border.color: "#d4dce8"
-                        }
-                    }
-                }
-            }
-
-            // Physical Tonearm with lift/drop animation on Play/Pause!
-            Item {
-                id: tonearmPivot
-                width: 24; height: 24
-                anchors.top: parent.top; anchors.right: parent.right
-                anchors.topMargin: 6; anchors.rightMargin: 6
-                rotation: stage.spinning ? 18 : -14
-                Behavior on rotation { NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutCubic } }
-
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: 22; height: 22; radius: 11
-                    color: "#2b303b"
-                    border.width: 1.5; border.color: "#66ffffff"
-                }
-
-                Rectangle {
-                    x: 10; y: 12
-                    width: 4; height: Math.max(96, vinylDisc.height * 0.54)
-                    radius: 2
-                    color: "#cfd5e0"
-
-                    // Cartridge head
-                    Rectangle {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        anchors.bottom: parent.bottom
-                        anchors.bottomMargin: -6
-                        width: 10; height: 16; radius: 3
-                        color: "#f3f5f8"
-                        border.width: 1; border.color: "#55000000"
                     }
                 }
             }
@@ -256,34 +326,56 @@ Item {
                         font.family: Theme.fontMono; font.pixelSize: 10
                     }
                 }
-                // GPU-only 4-bar playback level indicator (Scale transform — ZERO layout reflow!)
+                // Live PipeWire momentary LUFS readout
+                Rectangle {
+                    visible: player.hasMedia && pipewire && pipewire.spectrumActive
+                    height: 22; width: lufsTxt.implicitWidth + 12; radius: 6
+                    color: "#1c090a0d"; border.width: 1; border.color: "#26ffffff"
+                    Text {
+                        id: lufsTxt
+                        anchors.centerIn: parent
+                        text: (pipewire.momentaryLufs > -68 ? pipewire.momentaryLufs.toFixed(1) : "-∞") + " LUFS"
+                        color: pipewire.peakDbfs > -1.0 ? "#f87171" : "#9aa2b1"
+                        font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold
+                    }
+                }
+            }
+
+            // Real PipeWire 16-Band RT Goertzel Audio Spectrum (GPU Scale transform, zero fake animations!)
+            Rectangle {
+                visible: player.hasMedia
+                width: parent.width
+                height: 36
+                radius: 8
+                color: "#2206070a"
+                border.width: 1; border.color: "#1effffff"
+
                 Row {
-                    visible: player.hasMedia
-                    spacing: 3
-                    height: 16
-                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.left: parent.left; anchors.right: parent.right
+                    anchors.bottom: parent.bottom; anchors.top: parent.top
+                    anchors.leftMargin: 10; anchors.rightMargin: 10
+                    anchors.topMargin: 6; anchors.bottomMargin: 6
+                    spacing: 4
+
                     Repeater {
-                        model: [
-                            { lo: 0.25, hi: 0.82, dur: 520 },
-                            { lo: 0.36, hi: 1.00, dur: 430 },
-                            { lo: 0.30, hi: 0.75, dur: 610 },
-                            { lo: 0.25, hi: 0.94, dur: 470 }
-                        ]
-                        Rectangle {
-                            required property var modelData
-                            width: 2.5
-                            height: 16
-                            radius: 1.25
-                            color: stage.isHiRes ? "#fbbf24" : "#93c5fd"
-                            transform: Scale {
-                                id: eqScale
-                                origin.y: 8
-                                yScale: stage.spinning ? modelData.hi : modelData.lo
-                                SequentialAnimation on yScale {
-                                    running: stage.spinning
-                                    loops: Animation.Infinite
-                                    NumberAnimation { from: modelData.lo; to: modelData.hi; duration: modelData.dur; easing.type: Easing.InOutSine }
-                                    NumberAnimation { from: modelData.hi; to: modelData.lo; duration: modelData.dur; easing.type: Easing.InOutSine }
+                        model: 16
+                        Item {
+                            required property int index
+                            readonly property real bandVal: (pipewire && pipewire.spectrumBands && pipewire.spectrumBands.length > index)
+                                    ? Math.max(0.06, Math.min(1.0, Number(pipewire.spectrumBands[index]) || 0.06))
+                                    : 0.06
+                            width: Math.max(4, Math.floor((parent.width - 15 * 4) / 16))
+                            height: parent.height
+
+                            Rectangle {
+                                anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                                height: parent.height
+                                radius: 2
+                                color: stage.isHiRes ? "#f5b841" : (stage.isLossless ? "#74b0ff" : "#e5e6e8")
+                                opacity: 0.35 + bandVal * 0.65
+                                transform: Scale {
+                                    origin.y: parent.height
+                                    yScale: bandVal
                                 }
                             }
                         }

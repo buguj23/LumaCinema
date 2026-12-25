@@ -1,10 +1,9 @@
 pragma Singleton
 import QtQuick
 
-// LumaCinema v0.4 — Cinema Atelier Design System
-// Warm darkroom charcoal (#090A0C) & curated museum ivory paper (#F4F2ED).
-// Uses C++ QFontDatabase-probed font families (appFonts.sans / appFonts.mono)
-// so Linux systems NEVER fall back to NSimSun.
+// LumaCinema v0.6 — Cinema Atelier Optical Design System
+// Darkroom anodized glass & warm charcoal (#090A0C) / Curated museum ivory cotton paper (#F4F2ED).
+// Directional top specular rims, subtle Oklab ambient poster spill, and zero flat SaaS chrome.
 QtObject {
     id: theme
 
@@ -16,6 +15,38 @@ QtObject {
     property bool reducedMotion: false
     property string homeStyle: "library" // "welcome" | "library" | "hub"
     property int hudHideDelayMs: 3000    // 0 = never hide, >0 = ms
+
+    // Dynamic Oklab-inspired ambient poster spill color (5-8% darkroom bounce light)
+    property color ambientSpillColor: darkMode ? "#263348" : "#d8cfc0"
+    property real ambientSpillStrength: darkMode ? 0.075 : 0.045
+
+    function setAmbientFromHex(hex) {
+        if (hex && /^#[0-9a-fA-F]{6}$/.test(String(hex))) {
+            ambientSpillColor = String(hex)
+        }
+    }
+
+    // Perceptual Oklab hue angle (0..360) for Darkroom Light Table rainbow spectrum ordering
+    function hexToSpectrumKey(hex) {
+        if (!hex || !/^#[0-9a-fA-F]{6}$/.test(String(hex))) return 999.0
+        var c = Qt.color(String(hex))
+        // Convert sRGB -> linear -> Oklab a,b -> hue
+        var lin = function(v) { return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4) }
+        var r = lin(c.r), g = lin(c.g), b = lin(c.b)
+        var l = Math.cbrt(Math.max(0, 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b))
+        var m = Math.cbrt(Math.max(0, 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b))
+        var s = Math.cbrt(Math.max(0, 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b))
+        var L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+        var a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+        var bb = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        var chroma = Math.sqrt(a * a + bb * bb)
+        // Group low-chroma monochrome films smoothly at the silver-halide end of the light table
+        if (chroma < 0.028) return 400.0 + (1.0 - L) * 100.0
+        var deg = Math.atan2(bb, a) * 180.0 / Math.PI
+        if (deg < 0) deg += 360.0
+        // Rotate spectrum start so nocturnal cyan/blue transitions smoothly -> emerald -> amber -> vermilion -> magenta
+        return (deg + 140.0) % 360.0
+    }
 
     function applyThemePreference(pref, sysDark) {
         themePreference = pref || "dark"
@@ -91,10 +122,15 @@ QtObject {
     readonly property color bgControlActive: darkMode ? "#ffffff"   : "#ffffff"
     readonly property color fieldBg:         darkMode ? "#0d0f12" : "#efede7"
 
-    // Quiet hairline borders (6–10% ramp opacity)
-    readonly property color borderSubtle:    darkMode ? "#16ffffff" : "#14181612"
-    readonly property color borderStrong:    darkMode ? "#2cffffff" : "#24181612"
-    readonly property color borderFocus:     accent
+    // Quiet hairline borders & directional optical surface rims (breaks flat 4-sided 1px boxes!)
+    readonly property color borderSubtle:        darkMode ? "#16ffffff" : "#14181612"
+    readonly property color borderStrong:        darkMode ? "#2cffffff" : "#24181612"
+    readonly property color borderFocus:         accent
+    readonly property color specularRimTop:      darkMode ? "#30ffffff" : "#ccffffff"
+    readonly property color recessedShadowBot:   darkMode ? "#66000000" : "#18141210"
+    readonly property color contactShadow:       darkMode ? "#78000000" : "#1a181612"
+    readonly property color letterpressDivider:  darkMode ? "#12ffffff" : "#1c181612"
+    readonly property color letterpressHighlight:darkMode ? "#08ffffff" : "#bbffffff"
 
     // Three disciplined ink roles (warm-tinted ramp)
     readonly property color ink1: darkMode ? "#f3f2ef" : "#161513"

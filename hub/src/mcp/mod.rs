@@ -744,6 +744,40 @@ async fn handle_mcp_jsonrpc(
                         "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } }
                     },
                     {
+                        "name": "search_dialogue",
+                        "description": "Dialogue Jump: search indexed film subtitles (SRT/ASS/VTT) by memorable quote and return exact film path + timestamp seconds",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["query"],
+                            "properties": {
+                                "query": { "type": "string", "description": "Quote or phrase to search across all indexed subtitles" },
+                                "limit": { "type": "integer", "description": "Max dialogue hits to return (default 15)" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "curate_by_color",
+                        "description": "Oklab perceptual color curation: find films in the library closest to a target mood hex color or reference film path",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "hex": { "type": "string", "description": "Target mood hex color such as #1b3a5c (rainy cyan) or #b85d28 (warm amber)" },
+                                "referencePath": { "type": "string", "description": "Optional library media path whose accent color is used as seed" },
+                                "limit": { "type": "integer", "description": "Max curated films to return (default 8)" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "list_scrapbook",
+                        "description": "List captured Frame Scrapbook stills with timestamps, subtitle quotes, and 5-color Oklab palettes",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "mediaPath": { "type": "string", "description": "Optional film path filter" }
+                            }
+                        }
+                    },
+                    {
                         "name": "scan_folder",
                         "description": "Scan a local media folder into SQLite WAL/FTS5 library (batched + async thumbnails)",
                         "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } }
@@ -832,6 +866,96 @@ async fn handle_mcp_jsonrpc(
                     .await
                     .unwrap_or_default();
                     (json!({ "items": items }), false)
+                }
+                "search_dialogue" => {
+                    let q = args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(15)
+                        .clamp(1, 60) as usize;
+                    let db_c = db.clone();
+                    let hits = tokio::task::spawn_blocking(move || {
+                        db_c.search_dialogue(&q, limit).unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    (json!({ "hits": hits }), false)
+                }
+                "curate_by_color" => {
+                    let hex = args
+                        .get("hex")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let ref_path = args
+                        .get("referencePath")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8)
+                        .clamp(1, 24) as usize;
+                    let db_c = db.clone();
+                    let items = tokio::task::spawn_blocking(move || {
+                        let all = db_c
+                            .list_media(None, None, None, 1000, 0)
+                            .unwrap_or_default();
+                        let seed = if hex.starts_with('#') && hex.len() >= 7 {
+                            hex
+                        } else {
+                            all.iter()
+                                .find(|m| m.path == ref_path && m.accent_color.starts_with('#'))
+                                .map(|m| m.accent_color.clone())
+                                .unwrap_or_default()
+                        };
+                        if !seed.starts_with('#') || seed.len() < 7 {
+                            return Vec::new();
+                        }
+                        let mut scored: Vec<(f64, crate::db::MediaItem)> = all
+                            .into_iter()
+                            .filter(|m| {
+                                m.path != ref_path
+                                    && m.accent_color.starts_with('#')
+                                    && m.accent_color.len() >= 7
+                            })
+                            .map(|m| {
+                                let d =
+                                    scanner::subtitles::oklab_distance_hex(&seed, &m.accent_color);
+                                (d, m)
+                            })
+                            .collect();
+                        scored.sort_by(|a, b| {
+                            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        scored.into_iter().take(limit).map(|(_, m)| m).collect()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    (json!({ "items": items }), false)
+                }
+                "list_scrapbook" => {
+                    let mp = args
+                        .get("mediaPath")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let db_c = db.clone();
+                    let frames = tokio::task::spawn_blocking(move || {
+                        db_c.list_scrapbook_frames(mp.as_deref())
+                            .unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    (json!({ "frames": frames }), false)
                 }
                 "scan_folder" => {
                     if is_read_only_effective(db, read_only, check_db_ro_live).await {

@@ -19,14 +19,14 @@ Item {
     property double mediaTimestamp: -1.0
     property int rating: 5
 
-    function openFor(path, title, specs, sourceId, timestampSec) {
+    function openFor(path, title, specs, sourceId, timestampSec, initialNote) {
         mediaPath = path || ""
         mediaTitle = title || ""
         mediaSpecs = specs || ""
         mediaSourceId = sourceId || 0
         mediaTimestamp = (timestampSec !== undefined && timestampSec !== null) ? Number(timestampSec) : -1.0
         titleInput.text = mediaTitle
-        noteInput.text = ""
+        noteInput.text = (initialNote !== undefined && initialNote !== null) ? String(initialNote) : ""
         rating = 5
         open = true
         noteInput.forceActiveFocus()
@@ -131,7 +131,7 @@ Item {
             }
 
             Text {
-                text: modal.mediaPath.length > 0 ? "将截取高清影片剧照，并按全片时长均匀抽取 12 个时间点生成 Movie Barcode 色彩条形码。" : "纯手动纪念票根（未绑定视频文件）。"
+                text: modal.mediaPath.length > 0 ? "将截取高清影片剧照，并按全片时长提取 96 切片高清 Movie Barcode 色彩 DNA 与真实放映硬件指纹。" : "纯手动纪念票根（未绑定视频文件）。"
                 color: Theme.ink3; font.pixelSize: 11; wrapMode: Text.Wrap; width: parent.width
             }
 

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Automated color-math & shader integrity test suite for LumaCinema (CLR-01..04, TM-01..04)."""
+"""Automated color-math & shader integrity test suite for LumaCinema (CLR-01..04, TM-01..04, 4-gamut Oklab)."""
 import re
-import sys
 from pathlib import Path
 import numpy as np
 
@@ -23,40 +22,58 @@ def extract_3x3(src: str, anchor: str, offset: int = 0) -> np.ndarray:
     return np.array(nums[:9], dtype=np.float64).reshape(3, 3)
 
 
-def test_bt2020_oklab_matrices():
-    src = DIRECT_GLSL.read_text(encoding="utf-8")
-    fwd = extract_3x3(src, "if (outBt2020 > 0.5) {", 0)
-    inv_pos = src.find("vec3 oklabToLinearRgb")
-    assert inv_pos > 0
-    inv = extract_3x3(src[inv_pos:], "if (outBt2020 > 0.5) {", 0)
-
-    roundtrip_err = float(np.max(np.abs(inv @ fwd - np.eye(3))))
-    white_err = float(np.max(np.abs(fwd @ np.ones(3) - np.ones(3))))
-    print(f"[PASS] BT.2020 Oklab M_inv * M_fwd max error = {roundtrip_err:.2e} (< 1e-6)")
-    print(f"[PASS] BT.2020 Oklab D65 white preservation error = {white_err:.2e} (< 1e-7)")
-    assert roundtrip_err < 1e-6, f"BT.2020 Oklab inverse matrix error too large: {roundtrip_err}"
-    assert white_err < 1e-7, f"BT.2020 Oklab D65 white point drift: {white_err}"
-
-
-def test_rec709_oklab_matrices():
-    for path, anchor_f, anchor_i in (
-        (DIRECT_GLSL, "} else {", "} else {"),
-        (POST_FRAG, "vec3 linRec709ToOklab", "vec3 oklabToLinRec709"),
+def test_four_gamut_oklab_matrices():
+    gamut_specs = [
+        ("Display P3", "if (p == 1) {", "if (p == 1) {"),
+        ("BT.2020", "else if (p == 2) {", "if (p == 2) {"),
+        ("Adobe RGB", "else if (p == 3) {", "if (p == 3) {"),
+        ("Rec.709/sRGB", "} else {", "    return vec3("),
+    ]
+    for path, fwd_fn, inv_fn in (
+        (DIRECT_GLSL, "vec3 linearRgbToOklab", "vec3 oklabToLinearRgb"),
+        (POST_FRAG, "vec3 linRgbToOklab", "vec3 oklabToLinRgb"),
     ):
         src = path.read_text(encoding="utf-8")
-        if path == DIRECT_GLSL:
-            f_start = src.find("vec3 linearRgbToOklab")
-            i_start = src.find("vec3 oklabToLinearRgb")
-            fwd = extract_3x3(src[f_start:], "} else {", 0)
-            second_ret = src.find("return vec3(", src.find("return vec3(", i_start) + 12)
-            inv = extract_3x3(src[second_ret:], "return vec3(", 0)
-        else:
-            fwd = extract_3x3(src, anchor_f, 0)
-            i_pos = src.find(anchor_i)
-            inv = extract_3x3(src[i_pos:], "return vec3(", 0)
-        err = float(np.max(np.abs(inv @ fwd - np.eye(3))))
-        print(f"[PASS] {path.name} Rec.709 Oklab roundtrip error = {err:.2e} (< 1e-5)")
-        assert err < 1e-5, f"{path.name} Rec.709 Oklab error too large: {err}"
+        f_start = src.find(fwd_fn)
+        i_start = src.find(inv_fn)
+        assert f_start > 0 and i_start > 0, f"Missing Oklab functions in {path.name}"
+        f_body = src[f_start:i_start]
+        i_end = src.find("vec3 oklabToGamut", i_start)
+        i_body = src[i_start:i_end]
+
+        for name, f_anchor, i_anchor in gamut_specs:
+            fwd = extract_3x3(f_body, f_anchor, 0)
+            if name == "Rec.709/sRGB":
+                # Fallback return is the last `return vec3(` in oklabToLin*
+                last_ret = i_body.rfind("return vec3(")
+                assert last_ret > 0
+                inv = extract_3x3(i_body[last_ret:], "return vec3(", 0)
+            else:
+                inv = extract_3x3(i_body, i_anchor, 0)
+
+            roundtrip_err = float(np.max(np.abs(inv @ fwd - np.eye(3))))
+            white_err = float(np.max(np.abs(fwd @ np.ones(3) - np.ones(3))))
+            print(
+                f"[PASS] {path.name:26s} {name:13s} Oklab "
+                f"rt={roundtrip_err:.2e} (< 1e-8), D65 white={white_err:.2e} (< 1e-8)"
+            )
+            assert roundtrip_err < 1e-8, f"{path.name} {name} roundtrip error too large: {roundtrip_err}"
+            assert white_err < 1e-8, f"{path.name} {name} D65 white drift too large: {white_err}"
+
+
+def test_primaries_luma_coeffs():
+    for path in (DIRECT_GLSL, POST_FRAG):
+        src = path.read_text(encoding="utf-8")
+        start = src.find("vec3 primariesLumaCoeff()")
+        assert start > 0, f"Missing primariesLumaCoeff() in {path.name}"
+        end = src.find("}", start)
+        block = src[start:end]
+        vecs = re.findall(r"vec3\(\s*([\d.]+),\s*([\d.]+),\s*([\d.]+)\s*\)", block)
+        assert len(vecs) == 4, f"Expected 4 primaries luma vectors in {path.name}, got {len(vecs)}"
+        for idx, (r, g, b) in enumerate(vecs):
+            s = float(r) + float(g) + float(b)
+            assert abs(s - 1.0) < 1e-6, f"{path.name} primaries luma #{idx} sum != 1.0: {s}"
+        print(f"[PASS] {path.name:26s} all 4 CIE Y luma coefficient vectors sum to 1.0")
 
 
 def test_pq_and_hlg_roundtrip():
@@ -91,18 +108,19 @@ def test_pq_and_hlg_roundtrip():
 
 def test_shader_structure_guards():
     dsrc = DIRECT_GLSL.read_text(encoding="utf-8")
-    assert "outTransfer" in dsrc and "outBt2020" in dsrc and "targetPeakNits" in dsrc
+    assert "outTransfer" in dsrc and "outPrimaries" in dsrc and "targetPeakNits" in dsrc
     assert "oklabToGamutLinearRgb" in dsrc
     assert "tpdfDither" in dsrc
     assert "applyCASPerceptual" in dsrc
     psrc = POST_FRAG.read_text(encoding="utf-8")
-    assert "bt1886ToLinear" in psrc and "oklabToGamutLinRec709" in psrc and "tpdfDither" in psrc
-    print("[PASS] Shader structural invariants verified (PQ/HLG/BT1886, Soft Gamut Clip, Perceptual CAS, TPDF Dither)")
+    assert "bt1886ToLinear" in psrc and "outPrimaries" in psrc
+    assert "oklabToGamutLinRgb" in psrc and "tpdfDither" in psrc
+    print("[PASS] Shader structural invariants verified (4-Gamut Oklab, PQ/HLG/BT1886, Soft Gamut Clip, Perceptual CAS, TPDF Dither)")
 
 
 if __name__ == "__main__":
-    test_bt2020_oklab_matrices()
-    test_rec709_oklab_matrices()
+    test_four_gamut_oklab_matrices()
+    test_primaries_luma_coeffs()
     test_pq_and_hlg_roundtrip()
     test_shader_structure_guards()
     print("ALL COLOR MATH & SHADER INVARIANTS PASSED!")

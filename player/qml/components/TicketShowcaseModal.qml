@@ -18,6 +18,7 @@ Item {
     property var ticketData: ({})
     property int serialIndex: 1
     property string themeStyle: "classic"
+    property bool barcodeRingMode: false // false = 96-slice linear spectrum, true = concentric vinyl color ring
     property bool exportingClean: false
     property string pendingExportAction: ""
     property real tiltNormX: 0.0 // -1..+1
@@ -32,15 +33,18 @@ Item {
     readonly property bool hasPlayablePath: !!(activeData.path && activeData.path.length > 0)
     readonly property bool isSwiss: themeStyle === "swiss"
     readonly property bool isFilm: themeStyle === "film"
-    readonly property color cardBg: isSwiss ? "#f8f6f1" : (isFilm ? "#0c1220" : "#141720")
-    readonly property color cardBorder: isSwiss ? "#d8d3c8" : (isFilm ? "#55f59e0b" : "#55e6c27a")
-    readonly property color titleColor: isSwiss ? "#14161b" : "#f5f7fb"
-    readonly property color bodyColor: isSwiss ? "#3c414d" : "#d4dae6"
-    readonly property color mutedColor: isSwiss ? "#757b88" : "#959eb0"
-    readonly property color badgeBg: isSwiss ? "#e6ffffff" : (isFilm ? "#cc1c1408" : "#cc141720")
-    readonly property color badgeFg: isSwiss ? "#be123c" : (isFilm ? "#fbbf24" : "#f3d285")
-    readonly property color starColor: isSwiss ? "#d97706" : (isFilm ? "#f59e0b" : "#f3d285")
-    readonly property color perfColor: isSwiss ? "#c6c0b4" : (isFilm ? "#66f59e0b" : "#55e6c27a")
+    readonly property bool isHanken: themeStyle === "hanken"
+    readonly property real shaderMaterialMode: isSwiss ? 1.0 : (isFilm ? 2.0 : (isHanken ? 3.0 : 0.0))
+    readonly property color cardBg: isSwiss ? "#f6f3eb" : (isFilm ? "#0b0f19" : (isHanken ? "#f4efe2" : "#11131a"))
+    readonly property color cardBorder: isSwiss ? "#d8d2c5" : (isFilm ? "#55f59e0b" : (isHanken ? "#c9bea6" : "#55e6c27a"))
+    readonly property color titleColor: (isSwiss || isHanken) ? "#16171c" : "#f5f7fb"
+    readonly property color bodyColor: (isSwiss || isHanken) ? "#3b404b" : "#d4dae6"
+    readonly property color mutedColor: (isSwiss || isHanken) ? "#707582" : "#959eb0"
+    readonly property color badgeBg: isSwiss ? "#e6ffffff" : (isFilm ? "#cc1c1408" : (isHanken ? "#e6b91c1c" : "#cc141720"))
+    readonly property color badgeFg: isSwiss ? "#be123c" : (isFilm ? "#fbbf24" : (isHanken ? "#ffffff" : "#f3d285"))
+    readonly property color starColor: (isSwiss || isHanken) ? "#c87a12" : (isFilm ? "#f59e0b" : "#f3d285")
+    readonly property color perfColor: isSwiss ? "#c6c0b4" : (isFilm ? "#66f59e0b" : (isHanken ? "#b91c1c" : "#55e6c27a"))
+    readonly property color ticketAccent: (barcodeList.length > 0) ? String(barcodeList[Math.floor(barcodeList.length / 2)]) : "#d99a26"
 
     function present(data, serial) {
         ticketData = data || ({})
@@ -287,7 +291,7 @@ Item {
                                     border.width: 1; border.color: showcase.cardBorder
                                     Text {
                                         id: shAdmit; anchors.centerIn: parent
-                                        text: showcase.isFilm ? "35MM · REEL" : (showcase.isSwiss ? "CINEMA PASS" : "ADMIT ONE")
+                                        text: showcase.isFilm ? "35MM · REEL" : (showcase.isSwiss ? "CRITERION" : (showcase.isHanken ? "映画鑑賞券" : "IMAX · LASER"))
                                         color: showcase.badgeFg; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Bold
                                     }
                                 }
@@ -357,65 +361,148 @@ Item {
                         }
                     }
 
-                    // 4. Enlarged 12-Point Full-Duration Movie Barcode Stub
+                    // 4. Enlarged 96-Slice HD Movie Barcode Stub (Linear Spectrum OR Concentric Vinyl Color Ring!)
                     Column {
                         width: parent.width - 40
                         anchors.horizontalCenter: parent.horizontalCenter
-                        topPadding: 16
-                        bottomPadding: 18
+                        topPadding: 14
+                        bottomPadding: 16
                         spacing: 8
 
+                        // Mode A: Continuous 96-slice linear Movie Barcode
                         Item {
+                            visible: !showcase.barcodeRingMode
                             width: parent.width
-                            height: 34
+                            height: 40
 
-                            Row {
+                            Rectangle {
                                 anchors.fill: parent
-                                Repeater {
-                                    model: showcase.barcodeList
-                                    Item {
-                                        required property int index
-                                        required property string modelData
-                                        readonly property bool isFirst: index === 0
-                                        readonly property bool isLast: index === showcase.barcodeList.length - 1
-                                        width: parent.width / Math.max(1, showcase.barcodeList.length)
-                                        height: parent.height
-                                        Rectangle { anchors.fill: parent; radius: (parent.isFirst || parent.isLast) ? 7 : 0; color: parent.modelData }
-                                        Rectangle { visible: parent.isFirst && !parent.isLast; anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; width: Math.min(10, parent.width * 0.5); color: parent.modelData }
-                                        Rectangle { visible: parent.isLast && !parent.isFirst; anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: Math.min(10, parent.width * 0.5); color: parent.modelData }
+                                radius: 7
+                                clip: true
+                                color: "#0e1017"
+                                Canvas {
+                                    id: showcaseLinearCanvas
+                                    anchors.fill: parent
+                                    onWidthChanged: requestPaint()
+                                    Connections {
+                                        target: showcase
+                                        function onBarcodeListChanged() { showcaseLinearCanvas.requestPaint() }
+                                        function onOpenChanged() { if (showcase.open) showcaseLinearCanvas.requestPaint() }
+                                    }
+                                    onPaint: {
+                                        var ctx = getContext("2d")
+                                        ctx.clearRect(0, 0, width, height)
+                                        var list = showcase.barcodeList
+                                        if (!list || list.length === 0 || width <= 0) return
+                                        var n = list.length
+                                        var step = width / n
+                                        for (var i = 0; i < n; ++i) {
+                                            ctx.fillStyle = String(list[i])
+                                            ctx.fillRect(Math.floor(i * step), 0, Math.ceil(step) + 1, height)
+                                        }
                                     }
                                 }
                             }
                             Rectangle { anchors.fill: parent; radius: 7; color: "transparent"; border.width: 1; border.color: showcase.cardBorder }
                         }
 
+                        // Mode B: Concentric Vinyl Color DNA Ring Sculpture (00:00 outer -> END inner)
+                        Item {
+                            visible: showcase.barcodeRingMode
+                            width: parent.width
+                            height: 112
+
+                            Canvas {
+                                id: showcaseRingCanvas
+                                width: 108; height: 108
+                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                Connections {
+                                    target: showcase
+                                    function onBarcodeListChanged() { showcaseRingCanvas.requestPaint() }
+                                    function onBarcodeRingModeChanged() { if (showcase.barcodeRingMode) showcaseRingCanvas.requestPaint() }
+                                    function onOpenChanged() { if (showcase.open && showcase.barcodeRingMode) showcaseRingCanvas.requestPaint() }
+                                }
+                                onPaint: {
+                                    var ctx = getContext("2d")
+                                    ctx.clearRect(0, 0, width, height)
+                                    var list = showcase.barcodeList
+                                    if (!list || list.length === 0) return
+                                    var cx = width * 0.5
+                                    var cy = height * 0.5
+                                    var outerR = Math.min(cx, cy) - 2
+                                    var innerR = outerR * 0.24
+                                    var n = list.length
+                                    var ringW = (outerR - innerR) / n
+                                    for (var i = 0; i < n; ++i) {
+                                        var r = outerR - (i + 0.5) * ringW
+                                        ctx.beginPath()
+                                        ctx.arc(cx, cy, Math.max(1, r), 0, Math.PI * 2)
+                                        ctx.strokeStyle = String(list[i])
+                                        ctx.lineWidth = Math.max(1.2, ringW + 0.6)
+                                        ctx.stroke()
+                                    }
+                                    // Center vinyl spindle hole
+                                    ctx.beginPath()
+                                    ctx.arc(cx, cy, innerR * 0.88, 0, Math.PI * 2)
+                                    ctx.fillStyle = String(showcase.cardBg)
+                                    ctx.fill()
+                                    ctx.strokeStyle = String(showcase.cardBorder)
+                                    ctx.lineWidth = 1
+                                    ctx.stroke()
+                                }
+                            }
+
+                            Column {
+                                anchors.left: showcaseRingCanvas.right
+                                anchors.leftMargin: 16
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 5
+                                Text {
+                                    text: "VINYL COLOR RING · " + Math.max(12, showcase.barcodeList.length) + " SLICES"
+                                    color: showcase.badgeFg; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Bold
+                                }
+                                Text {
+                                    width: parent.width; wrapMode: Text.Wrap
+                                    text: "外圈 00:00 开场 → 中心片尾 · 以 Oklab 感知色彩还原全片光影年轮。"
+                                    color: showcase.mutedColor; font.family: Theme.fontSans; font.pixelSize: 11; lineHeight: 1.4
+                                }
+                                // Archival Vermilion Ink Stamp
+                                Rectangle {
+                                    width: stampTxt.implicitWidth + 16; height: 22; radius: 4
+                                    color: "#1cb91c1c"; border.width: 1.2; border.color: "#ccdc2626"
+                                    rotation: -2.4
+                                    Text {
+                                        id: stampTxt; anchors.centerIn: parent
+                                        text: showcase.isHanken ? "鑑賞済 · LUMA" : "ADMITTED · ARCHIVE"
+                                        color: "#ef4444"; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold; font.letterSpacing: 1.0
+                                    }
+                                }
+                            }
+                        }
+
                         Item {
                             width: parent.width; height: 14
                             Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "00:00"; color: showcase.mutedColor; font.family: Theme.fontMono; font.pixelSize: 10; opacity: 0.85 }
-                            Text { anchors.horizontalCenter: parent.horizontalCenter; anchors.verticalCenter: parent.verticalCenter; text: "LUMACINEMA · MEMORY PASS"; color: showcase.mutedColor; font.family: Theme.fontMono; font.pixelSize: 9; opacity: 0.72 }
+                            Text { anchors.horizontalCenter: parent.horizontalCenter; anchors.verticalCenter: parent.verticalCenter; text: "LUMACINEMA · COLLECTOR PASS"; color: showcase.mutedColor; font.family: Theme.fontMono; font.pixelSize: 9; opacity: 0.72 }
                             Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "END · " + Math.max(12, showcase.barcodeList.length) + "F"; color: showcase.mutedColor; font.family: Theme.fontMono; font.pixelSize: 10; opacity: 0.85 }
                         }
                     }
                 }
 
-                // Dynamic Specular Foil Sheen sweeping smoothly with pointer
-                Rectangle {
-                    visible: !Theme.reducedMotion && !showcase.exportingClean
+                // Real-time QSB Physical Material Shader (IMAX laser iridescence / Criterion cotton / 35mm backlight / Japanese washi)
+                ShaderEffect {
+                    visible: !Theme.reducedMotion
                     z: 10
-                    width: parent.width * 0.55
-                    height: parent.height * 1.4
-                    y: -parent.height * 0.2
-                    x: (showcase.tiltNormX * 0.45 + 0.22) * parent.width
-                    rotation: 18
-                    opacity: showcase.cardHovered ? (showcase.isSwiss ? 0.24 : 0.12) : 0.0
-                    Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
-                    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase } }
-                    gradient: Gradient {
-                        orientation: Gradient.Horizontal
-                        GradientStop { position: 0.0; color: "#00ffffff" }
-                        GradientStop { position: 0.5; color: "#ffffffff" }
-                        GradientStop { position: 1.0; color: "#00ffffff" }
-                    }
+                    anchors.fill: parent
+                    anchors.margins: 1
+                    property real materialMode: showcase.shaderMaterialMode
+                    property real tiltX: showcase.exportingClean ? 0.25 : showcase.tiltNormX
+                    property real tiltY: showcase.exportingClean ? -0.15 : showcase.tiltNormY
+                    property real hoverAmt: showcase.exportingClean ? 0.55 : (showcase.cardHovered ? 1.0 : 0.42)
+                    property vector2d cardSize: Qt.vector2d(width, height)
+                    property color accentColor: showcase.ticketAccent
+                    fragmentShader: "qrc:/luma/ticket_material.frag.qsb"
                 }
             }
         }
@@ -423,7 +510,7 @@ Item {
         // Action Dock below Ticket Showcase
         Row {
             anchors.horizontalCenter: parent.horizontalCenter
-            spacing: 10
+            spacing: 8
 
             IconButton {
                 visible: showcase.hasPlayablePath
@@ -433,6 +520,13 @@ Item {
                     showcase.dismiss()
                     showcase.playRequested(d.path, d.title || "", d.sourceId || 0)
                 }
+            }
+            IconButton {
+                iconName: "aperture"
+                label: showcase.barcodeRingMode ? "条形光谱" : "黑胶色环"
+                active: showcase.barcodeRingMode
+                onDarkSurface: true; outlined: true
+                onClicked: showcase.barcodeRingMode = !showcase.barcodeRingMode
             }
             IconButton {
                 iconName: "copy"; label: "复制票根图"; onDarkSurface: true; outlined: true

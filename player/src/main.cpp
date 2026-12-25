@@ -2,6 +2,7 @@
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvVideoItem.hpp"
 #include "core/DesktopBridge.hpp"
+#include "core/DisplayColorProbe.hpp"
 #include "core/RoundedImageProvider.hpp"
 #include "core/SingleInstanceGuard.hpp"
 #include "gpu/VulkanTelemetry.hpp"
@@ -188,8 +189,9 @@ int main(int argc, char *argv[]) {
     // `~MpvPlayerController()` runs while `hub` is STILL alive to receive flushProgress()!
     luma::VulkanTelemetry vulkan;
     luma::PipeWireController pipewire;
+    luma::DisplayColorProbe displayColor;
     luma::HubClient hub;
-    luma::MpvPlayerController player(&vulkan, &pipewire);
+    luma::MpvPlayerController player(&vulkan, &pipewire, &displayColor);
     luma::MprisService mpris(&player);
     luma::DesktopBridge desktop;
     luma::VerificationServer verifyServer(&player, verifyEnabled, parser.value(verifySockOpt));
@@ -211,8 +213,19 @@ int main(int argc, char *argv[]) {
     });
 
     QQmlApplicationEngine engine;
-    engine.addImageProvider(QStringLiteral("rounded"), new luma::RoundedImageProvider());
+    auto *roundedProvider = new luma::RoundedImageProvider();
+    auto syncArtworkColorSpace = [&displayColor, &player, roundedProvider]() {
+        // Use Display P3 artwork conversion ONLY on unmanaged wide-gamut displays (never double-profile under Wayland ICC!)
+        const bool unmanagedP3 = !displayColor.compositorManagesColor()
+                                 && (player.effectiveTargetPrimaries().contains(QStringLiteral("p3"), Qt::CaseInsensitive));
+        roundedProvider->setTargetDisplayP3(unmanagedP3);
+    };
+    syncArtworkColorSpace();
+    QObject::connect(&displayColor, &luma::DisplayColorProbe::profileChanged, &app, syncArtworkColorSpace);
+    QObject::connect(&player, &luma::MpvPlayerController::colorManagementChanged, &app, syncArtworkColorSpace);
+    engine.addImageProvider(QStringLiteral("rounded"), roundedProvider);
     engine.rootContext()->setContextProperty(QStringLiteral("appFonts"), appFonts);
+    engine.rootContext()->setContextProperty(QStringLiteral("displayColor"), &displayColor);
     engine.rootContext()->setContextProperty(QStringLiteral("player"), &player);
     engine.rootContext()->setContextProperty(QStringLiteral("vulkan"), &vulkan);
     engine.rootContext()->setContextProperty(QStringLiteral("pipewire"), &pipewire);
@@ -229,6 +242,7 @@ int main(int argc, char *argv[]) {
     if (!engine.rootObjects().isEmpty()) {
         if (auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first())) {
             mainWindow = win;
+            displayColor.attachWindow(win);
             verifyServer.setWindow(win);
             mpris.setWindow(win);
         }

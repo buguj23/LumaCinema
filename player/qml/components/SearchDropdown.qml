@@ -11,9 +11,29 @@ Item {
     signal closed()
     signal playMedia(var item)
     signal playChannel(var channel)
+    signal jumpDialogue(var hit)
     signal filterPicked(string filterId)
     signal commandTriggered(string cmdId)
     signal queryPicked(string q)
+
+    Timer {
+        id: dialogueDebounce
+        interval: 170
+        onTriggered: {
+            var q = drop.query.trim()
+            if (drop.open && q.length >= 2) hub.searchDialogue(q, 10)
+            else hub.clearDialogueHits()
+        }
+    }
+
+    onQueryChanged: {
+        if (open) {
+            if (query.trim().length >= 2) dialogueDebounce.restart()
+            else { dialogueDebounce.stop(); hub.clearDialogueHits() }
+        }
+    }
+
+    readonly property var matchedDialogue: (open && query.trim().length >= 2 && hub && hub.dialogueHits) ? hub.dialogueHits : []
 
     readonly property var matchedMedia: {
         var catalog = (hub.allLibraryItems && hub.allLibraryItems.length > 0) ? hub.allLibraryItems : hub.libraryItems
@@ -49,6 +69,7 @@ Item {
         var all = [
             { id: "open_file",   icon: "folder",   label: "打开本地影片 / 音频文件", keys: "打开 文件 视频 open file 播放" },
             { id: "open_url",    icon: "link",     label: "打开网络视频或直播 URL", keys: "网络 链接 url m3u8 rtsp 流" },
+            { id: "index_dialogues", icon: "subtitles", label: "索引片库台词字幕 (Dialogue Jump)", keys: "台词 字幕 索引 dialogue subtitle search" },
             { id: "theme_dark",  icon: "moon",     label: "切换为深色主题", keys: "深色 暗色 夜间 dark theme" },
             { id: "theme_light", icon: "sun",      label: "切换为浅色主题", keys: "浅色 亮色 日间 light theme" },
             { id: "route_settings_shortcuts", icon: "keyboard", label: "查看快捷键速查表", keys: "快捷键 shortcut 热键 键盘" },
@@ -66,7 +87,7 @@ Item {
         return out
     }
 
-    readonly property int totalNavigableCount: matchedMedia.length + matchedIptv.length + matchedCommands.length
+    readonly property int totalNavigableCount: matchedMedia.length + matchedDialogue.length + matchedIptv.length + matchedCommands.length
 
     function resetSelection() {
         selectedIndex = query.trim().length > 0 && totalNavigableCount > 0 ? 0 : -1
@@ -90,6 +111,12 @@ Item {
             return true
         }
         idx -= matchedMedia.length
+        if (idx < matchedDialogue.length) {
+            closed()
+            jumpDialogue(matchedDialogue[idx])
+            return true
+        }
+        idx -= matchedDialogue.length
         if (idx < matchedIptv.length) {
             closed()
             playChannel(matchedIptv[idx])
@@ -104,7 +131,15 @@ Item {
         return false
     }
 
-    onOpenChanged: { if (open) resetSelection() }
+    onOpenChanged: {
+        if (open) {
+            resetSelection()
+            if (query.trim().length >= 2) dialogueDebounce.restart()
+        } else {
+            dialogueDebounce.stop()
+            hub.clearDialogueHits()
+        }
+    }
 
     visible: open
 
@@ -215,6 +250,62 @@ Item {
                     }
                 }
 
+                // Section 1.5: Dialogue Jump (台词瞬移搜索 — click to jump straight to exact second!)
+                Column {
+                    visible: drop.matchedDialogue.length > 0 || (drop.query.trim().length >= 2 && hub.dialogueSearching)
+                    width: parent.width; spacing: 3
+                    Row {
+                        width: parent.width; leftPadding: 4; spacing: 6
+                        Text {
+                            text: hub.dialogueSearching ? "台词瞬移检索中…" : ("台词瞬移 · Dialogue Jump (" + drop.matchedDialogue.length + ")")
+                            color: Theme.badgeHdr; font.pixelSize: 11; font.weight: Font.Medium
+                        }
+                    }
+                    Repeater {
+                        model: drop.matchedDialogue
+                        Rectangle {
+                            required property var modelData
+                            required property int index
+                            readonly property int flatIdx: drop.matchedMedia.length + index
+                            readonly property bool kbSel: drop.selectedIndex === flatIdx
+                            width: parent.width; height: 48; radius: 8
+                            color: (kbSel || dlgMa.containsMouse) ? Theme.bgControl : "transparent"
+                            border.width: kbSel ? 1 : 0; border.color: Theme.accent
+                            Column {
+                                anchors.left: parent.left; anchors.leftMargin: 10
+                                anchors.right: parent.right; anchors.rightMargin: 10
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 2
+                                Text {
+                                    width: parent.width
+                                    text: "「" + (modelData.text || "") + "」"
+                                    color: Theme.ink1; font.pixelSize: 12; font.weight: Font.Medium
+                                    elide: Text.ElideRight
+                                }
+                                Row {
+                                    width: parent.width; spacing: 8
+                                    Text {
+                                        text: modelData.title || "未命名影片"
+                                        color: Theme.ink3; font.pixelSize: 10
+                                        elide: Text.ElideRight; width: Math.max(60, parent.width - 76)
+                                    }
+                                    Text {
+                                        text: "↦ " + Theme.formatTime(modelData.startSec || 0)
+                                        color: Theme.badgeHdr; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.DemiBold
+                                        width: 68; horizontalAlignment: Text.AlignRight
+                                    }
+                                }
+                            }
+                            MouseArea {
+                                id: dlgMa
+                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onEntered: drop.selectedIndex = flatIdx
+                                onClicked: { drop.closed(); drop.jumpDialogue(modelData) }
+                            }
+                        }
+                    }
+                }
+
                 // Section 2: IPTV Channels
                 Column {
                     visible: drop.matchedIptv.length > 0
@@ -225,7 +316,7 @@ Item {
                         Rectangle {
                             required property var modelData
                             required property int index
-                            readonly property int flatIdx: drop.matchedMedia.length + index
+                            readonly property int flatIdx: drop.matchedMedia.length + drop.matchedDialogue.length + index
                             readonly property bool kbSel: drop.selectedIndex === flatIdx
                             width: parent.width; height: 34; radius: 8
                             color: (kbSel || chMa.containsMouse) ? Theme.bgControl : "transparent"
@@ -256,7 +347,7 @@ Item {
                         Rectangle {
                             required property var modelData
                             required property int index
-                            readonly property int flatIdx: drop.matchedMedia.length + drop.matchedIptv.length + index
+                            readonly property int flatIdx: drop.matchedMedia.length + drop.matchedDialogue.length + drop.matchedIptv.length + index
                             readonly property bool kbSel: drop.selectedIndex === flatIdx
                             width: parent.width; height: 34; radius: 8
                             color: (kbSel || cmdMa.containsMouse) ? Theme.bgControl : "transparent"
