@@ -39,7 +39,7 @@ Item {
     readonly property bool isHanken: effectiveTheme === "hanken"
     readonly property bool isHolo: effectiveTheme === "holo"
     readonly property bool isVelvet: effectiveTheme === "velvet"
-    readonly property bool isLightStock: isSwiss || isHanken
+    readonly property bool isLightStock: isSwiss || isHanken || isHolo
     readonly property real shaderMaterialMode: {
         if (isSwiss) return 1.0
         if (isFilm) return 2.0
@@ -49,56 +49,56 @@ Item {
         return 0.0
     }
     readonly property string materialBadgeText: {
-        if (isFilm) return "35MM · REEL"
-        if (isSwiss) return "CRITERION"
-        if (isHanken) return "映画鑑賞券"
-        if (isHolo) return "HOLO · PRISM"
-        if (isVelvet) return "VELVET · AG"
-        return "IMAX · PASS"
+        if (isFilm) return "SILVER · 35MM"
+        if (isSwiss) return "COTTON · 350G"
+        if (isHanken) return "越前和紙"
+        if (isHolo) return "PEARL · MICA"
+        if (isVelvet) return "LINEN · CLOTH"
+        return "BLACK · FOIL"
     }
     readonly property color cardBg: {
-        if (isSwiss) return "#f6f3eb"
-        if (isFilm) return "#0b0f19"
-        if (isHanken) return "#f4efe2"
-        if (isHolo) return "#0d101b"
-        if (isVelvet) return "#111217"
-        return "#11131a"
+        if (isSwiss) return "#f6f2e8"   // 350gsm Museum Cotton Rag
+        if (isFilm) return "#171614"    // Silver-Halide Darkroom Baryta
+        if (isHanken) return "#f0e9da"  // Handmade Echizen Kozo Washi
+        if (isHolo) return "#eeece6"    // Japanese Mineral Pearl-Mica Paper
+        if (isVelvet) return "#1d1e20"  // Bookbinder's Charcoal Linen Cloth
+        return "#141312"                // 400gsm Uncoated Matte Black Cotton
     }
     readonly property color cardBorder: {
-        if (isSwiss) return "#d8d2c5"
-        if (isFilm) return "#55e59b25"
-        if (isHanken) return "#c9bea6"
-        if (isHolo) return "#667dd3fc"
-        if (isVelvet) return "#52cbd5e1"
-        return "#4ce6c27a"
+        if (isSwiss) return "#d6cfc0"
+        if (isFilm) return "#36332e"
+        if (isHanken) return "#cec3ae"
+        if (isHolo) return "#d3d1c9"
+        if (isVelvet) return "#393b3f"
+        return "#3b352a"
     }
-    readonly property color titleColor: isLightStock ? "#16171c" : "#f5f7fb"
-    readonly property color bodyColor: isLightStock ? "#3b404b" : "#cfd5e2"
-    readonly property color mutedColor: isLightStock ? "#707582" : "#8f98aa"
+    readonly property color titleColor: isLightStock ? "#171614" : "#f2ede4"
+    readonly property color bodyColor: isLightStock ? "#46423b" : "#c7c1b6"
+    readonly property color mutedColor: isLightStock ? "#7d776b" : "#8b857a"
     readonly property color badgeBg: {
-        if (isSwiss) return "#e6ffffff"
-        if (isFilm) return "#cc1c1408"
-        if (isHanken) return "#e6b91c1c"
-        if (isHolo) return "#cc10192b"
-        if (isVelvet) return "#cc181a22"
-        return "#cc141720"
+        if (isSwiss) return "#e8f6f2e8"
+        if (isFilm) return "#d4171614"
+        if (isHanken) return "#e69b2c2c"
+        if (isHolo) return "#e8eeece6"
+        if (isVelvet) return "#d41d1e20"
+        return "#d4141312"
     }
     readonly property color badgeFg: {
-        if (isSwiss) return "#be123c"
-        if (isFilm) return "#fbbf24"
-        if (isHanken) return "#ffffff"
-        if (isHolo) return "#bae6fd"
-        if (isVelvet) return "#e2e8f0"
-        return "#f3d285"
+        if (isSwiss) return "#8f2b2b"
+        if (isFilm) return "#d8d1c2"
+        if (isHanken) return "#faf6ee"
+        if (isHolo) return "#5b5c58"
+        if (isVelvet) return "#cfd2d6"
+        return "#c9a66b"
     }
-    readonly property color starColor: isLightStock ? "#c87a12" : (isFilm ? "#f59e0b" : (isHolo ? "#7dd3fc" : (isVelvet ? "#cbd5e1" : "#f3d285")))
+    readonly property color starColor: isLightStock ? "#9a6b28" : (isFilm ? "#d4cbb8" : (isVelvet ? "#c9ccd1" : "#c9a66b"))
     readonly property color perfColor: {
-        if (isSwiss) return "#c6c0b4"
-        if (isFilm) return "#66f59e0b"
-        if (isHanken) return "#b91c1c"
-        if (isHolo) return "#667dd3fc"
-        if (isVelvet) return "#55cbd5e1"
-        return "#55e6c27a"
+        if (isSwiss) return "#c7bfb0"
+        if (isFilm) return "#4a463f"
+        if (isHanken) return "#b38d7e"
+        if (isHolo) return "#c2c0b7"
+        if (isVelvet) return "#4d5056"
+        return "#5a4d36"
     }
     readonly property color ticketAccent: (barcodeList.length > 0) ? String(barcodeList[Math.floor(barcodeList.length / 2)]) : "#d99a26"
 
@@ -143,7 +143,7 @@ Item {
     Rectangle {
         id: ticketSurface
         anchors.fill: parent
-        radius: 15
+        radius: 8
         color: ticket.cardBg
         border.width: 1
         border.color: (ticket.interactive && cardMa.containsMouse && !ticket.exportingClean) ? ticket.badgeFg : ticket.cardBorder
@@ -157,19 +157,18 @@ Item {
         Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
         Behavior on color { ColorAnimation { duration: Theme.durBase } }
 
-        // Velvet Silver inner double-hairline frame
+        // Archival letterpress blind-embossed inner hairline frame
         Rectangle {
-            visible: ticket.isVelvet
             anchors.fill: parent
             anchors.margins: 5
-            radius: 11
+            radius: 4
             color: "transparent"
             border.width: 1
-            border.color: "#22e2e8f0"
+            border.color: ticket.isLightStock ? "#1c171614" : "#1cf2ede4"
             z: 6
         }
 
-        // 35mm Cinema Sprocket Holes along top & bottom edges in "film" theme
+        // Restrained monochrome darkroom 35mm contact sprocket ticks when "film" stock active
         Row {
             visible: ticket.isFilm
             anchors.top: parent.top; anchors.topMargin: 4
@@ -177,7 +176,7 @@ Item {
             spacing: 16; z: 6
             Repeater {
                 model: 14
-                Rectangle { width: 8; height: 4; radius: 1.5; color: "#38fbbf24" }
+                Rectangle { width: 7; height: 3; radius: 0.5; color: "#38d8d1c2" }
             }
         }
         Row {
@@ -187,7 +186,7 @@ Item {
             spacing: 16; z: 6
             Repeater {
                 model: 14
-                Rectangle { width: 8; height: 4; radius: 1.5; color: "#38fbbf24" }
+                Rectangle { width: 7; height: 3; radius: 0.5; color: "#38d8d1c2" }
             }
         }
 

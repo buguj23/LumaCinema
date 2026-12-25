@@ -20,6 +20,48 @@ Item {
     property var selectedStitchIds: []
     property real camX: 0.0
     property real camY: 0.0
+    property string filterMediaPath: ""   // empty = ALL storyboards; non-empty = THIS ticket's film storyboards!
+    property string filterTitle: ""
+    property bool generatingFilmFrames: false
+
+    // Seamless Infinite Random Orthogonal (正) & Diagonal (斜) Looping Drift!
+    property bool wallActive: false
+    property bool autoDrift: true
+    property real driftTargetVx: 22.0
+    property real driftTargetVy: 15.0
+    property real driftVx: 22.0
+    property real driftVy: 15.0
+    property real driftCycleElapsed: 0.0
+    property string driftLabel: "斜向漫游"
+    property int lastDriftIdx: -1
+
+    readonly property var driftModes: [
+        { vx:  26.0, vy:   0.0, label: "横向漫游 →" },
+        { vx: -26.0, vy:   0.0, label: "横向漫游 ←" },
+        { vx:   0.0, vy:  24.0, label: "纵向漫游 ↓" },
+        { vx:   0.0, vy: -24.0, label: "纵向漫游 ↑" },
+        { vx:  22.0, vy:  15.5, label: "斜向漫游 ↘" },
+        { vx: -22.0, vy:  15.5, label: "斜向漫游 ↙" },
+        { vx:  22.0, vy: -15.5, label: "斜向漫游 ↗" },
+        { vx: -22.0, vy: -15.5, label: "斜向漫游 ↖" }
+    ]
+
+    function pickRandomDrift(immediate) {
+        var idx = Math.floor(Math.random() * driftModes.length)
+        if (idx === lastDriftIdx) idx = (idx + 1 + Math.floor(Math.random() * 3)) % driftModes.length
+        lastDriftIdx = idx
+        var m = driftModes[idx]
+        driftTargetVx = m.vx
+        driftTargetVy = m.vy
+        driftLabel = m.label
+        driftCycleElapsed = 0.0
+        if (immediate) {
+            driftVx = m.vx
+            driftVy = m.vy
+        }
+    }
+
+    Component.onCompleted: pickRandomDrift(true)
 
     readonly property bool daylight: !Theme.darkMode
     readonly property color wallBg: daylight ? "#fafaf9" : "#070707"
@@ -28,9 +70,42 @@ Item {
     readonly property color accentCol: daylight ? "#c94a38" : "#fd5c47"
     readonly property color secondaryCol: "#6a48ff"
 
-    readonly property var frames: hub.scrapbookFrames || []
+    readonly property var frames: {
+        var all = hub.scrapbookFrames || []
+        if (!filterMediaPath || filterMediaPath.length === 0) return all
+        var out = []
+        for (var i = 0; i < all.length; ++i) {
+            if (all[i] && String(all[i].mediaPath || "") === filterMediaPath) out.push(all[i])
+        }
+        return out
+    }
     readonly property bool hasFocus: focusedIdx >= 0 && focusedIdx < frames.length
     readonly property var focusedFrame: hasFocus ? frames[focusedIdx] : null
+
+    onFilterMediaPathChanged: {
+        focusedIdx = -1
+        camX = 0
+        camY = 0
+    }
+
+    Connections {
+        target: hub
+        function onForgeFramesReady(ok, path, durationSec, list, errMsg) {
+            if (!foliaWall.generatingFilmFrames || path !== foliaWall.filterMediaPath) return
+            foliaWall.generatingFilmFrames = false
+            if (ok && list && list.length > 0) {
+                for (var i = 0; i < list.length; ++i) {
+                    var f = list[i]
+                    if (f && f.imagePath) {
+                        hub.saveScrapbookFrame(path, foliaWall.filterTitle || "未命名影片",
+                                               Number(f.timestampSec || 0), String(f.imagePath),
+                                               "分镜 #" + (i + 1), "")
+                    }
+                }
+                hub.refreshScrapbook()
+            }
+        }
+    }
 
     // Exact getBravaisScale from folia-major/src/library/suites/bravais/bravaisConstants.ts
     readonly property real wallScale: width < 640 ? 0.52 : (width < 1100 ? 0.64 : 0.76)
@@ -111,9 +186,16 @@ Item {
         return v
     }
 
+    // Exact 2x2 Periodic Seamlessly-Tileable World (periodW = 2*blockW, periodH = 2*blockH)
+    // Guarantees infinite zero-seam wrap-around in straight (正) AND diagonal (斜) motion!
+    readonly property real periodW: Math.max(300, blockW * 2)
+    readonly property real periodH: Math.max(240, blockH * 2)
+
     function orientedSlots(bc, br) {
-        var tIdx = (((bc + br * 2) % 4) + 4) % 4
-        var refl = mixBlockCoords(bc, br) % 4
+        var pc = ((bc % 2) + 2) % 2
+        var pr = ((br % 2) + 2) % 2
+        var tIdx = (((pc + pr * 2) % 4) + 4) % 4
+        var refl = mixBlockCoords(pc, pr) % 4
         var base = rawTemplates[tIdx]
         var out = []
         for (var i = 0; i < base.length; ++i) {
@@ -125,22 +207,25 @@ Item {
         return out
     }
 
-    // Generate dense multi-block 12x8 wall tiles covering the full viewport & vertical scroll depth
+    readonly property int gridBlocksX: Math.max(3, Math.ceil(width / Math.max(300, blockW)) + 2)
+    readonly property int gridBlocksY: Math.max(3, Math.ceil(height / Math.max(240, blockH)) + 2)
+
     readonly property var wallTiles: {
         var list = frames
         var n = list.length
-        var blocksX = Math.max(2, Math.ceil((width + 240) / Math.max(300, blockW)))
-        var blocksY = Math.max(2, Math.ceil(Math.max(height + 240, Math.ceil(n / 12) * blockH) / Math.max(240, blockH)))
         var tiles = []
-        var seq = 0
-        for (var br = 0; br < blocksY; ++br) {
-            for (var bc = 0; bc < blocksX; ++bc) {
+        for (var br = 0; br < gridBlocksY; ++br) {
+            for (var bc = 0; bc < gridBlocksX; ++bc) {
+                var pc = bc % 2
+                var pr = br % 2
+                var blockSlotOffset = (pr * 2 + pc) * 12
                 var slots = orientedSlots(bc, br)
                 for (var si = 0; si < slots.length; ++si) {
                     var sl = slots[si]
-                    var frameIdx = n > 0 ? (seq % n) : -1
+                    var periodicSeq = blockSlotOffset + si
+                    var frameIdx = n > 0 ? (periodicSeq % n) : -1
                     tiles.push({
-                        seq: seq,
+                        seq: br * 1000 + bc * 24 + si,
                         frameIdx: frameIdx,
                         frame: frameIdx >= 0 ? list[frameIdx] : null,
                         x: Math.round(bc * blockW + sl.x * pitchPx),
@@ -149,15 +234,37 @@ Item {
                         h: Math.round(sl.rows * pitchPx - gapPx),
                         large: (sl.cols * sl.rows) >= 16
                     })
-                    seq++
                 }
             }
         }
         return tiles
     }
 
-    readonly property real maxCamX: Math.max(0, Math.max(2, Math.ceil((width + 240) / Math.max(300, blockW))) * blockW - width)
-    readonly property real maxCamY: Math.max(0, Math.max(2, Math.ceil(Math.max(height + 240, Math.ceil(frames.length / 12) * blockH) / Math.max(240, blockH))) * blockH - height)
+    function wrapMod(v, mod) {
+        return ((v % mod) + mod) % mod
+    }
+
+    HoverHandler { id: wallHover }
+
+    // Continuous Seamless Infinite Loop Driver (random straight 正 / diagonal 斜, eases down gently on hover/focus)
+    FrameAnimation {
+        id: foliaDriftAnim
+        running: foliaWall.wallActive && foliaWall.autoDrift && !foliaWall.hasFocus && foliaWall.frames.length > 0 && !Theme.reducedMotion
+        onTriggered: {
+            var dt = Math.min(0.05, Math.max(0.004, frameTime))
+            foliaWall.driftCycleElapsed += dt
+            if (foliaWall.driftCycleElapsed >= 16.0) {
+                foliaWall.pickRandomDrift(false)
+            }
+            // Gently slow to 25% when cursor hovers to read a tile, full glide otherwise
+            var speedScale = wallHover.hovered ? 0.28 : 1.0
+            var blend = 1.0 - Math.exp(-2.2 * dt)
+            foliaWall.driftVx += (foliaWall.driftTargetVx * speedScale - foliaWall.driftVx) * blend
+            foliaWall.driftVy += (foliaWall.driftTargetVy * speedScale - foliaWall.driftVy) * blend
+            foliaWall.camX = foliaWall.wrapMod(foliaWall.camX + foliaWall.driftVx * dt, foliaWall.periodW)
+            foliaWall.camY = foliaWall.wrapMod(foliaWall.camY + foliaWall.driftVy * dt, foliaWall.periodH)
+        }
+    }
 
     function toggleStitch(fid) {
         var next = selectedStitchIds.slice(0)
@@ -219,27 +326,27 @@ Item {
         }
     }
 
-    // Smooth vertical/horizontal wheel camera pan on the tiled storyboard wall
+    // Smooth infinite wrap-around wheel pan on the tiled storyboard wall
     WheelHandler {
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.TouchScreen
         onWheel: function(ev) {
-            var dx = (ev.pixelDelta && Math.abs(ev.pixelDelta.x) > 0) ? -ev.pixelDelta.x : -(ev.angleDelta ? ev.angleDelta.x : 0) * 0.65
-            var dy = (ev.pixelDelta && Math.abs(ev.pixelDelta.y) > 0) ? -ev.pixelDelta.y : -(ev.angleDelta ? ev.angleDelta.y : 0) * 0.65
-            foliaWall.camX = Math.max(0, Math.min(foliaWall.maxCamX, foliaWall.camX + dx))
-            foliaWall.camY = Math.max(0, Math.min(foliaWall.maxCamY, foliaWall.camY + dy))
+            var dx = (ev.pixelDelta && Math.abs(ev.pixelDelta.x) > 0) ? -ev.pixelDelta.x : -(ev.angleDelta ? ev.angleDelta.x : 0) * 0.72
+            var dy = (ev.pixelDelta && Math.abs(ev.pixelDelta.y) > 0) ? -ev.pixelDelta.y : -(ev.angleDelta ? ev.angleDelta.y : 0) * 0.72
+            foliaWall.camX = foliaWall.wrapMod(foliaWall.camX + dx, foliaWall.periodW)
+            foliaWall.camY = foliaWall.wrapMod(foliaWall.camY + dy, foliaWall.periodH)
             ev.accepted = true
         }
     }
 
     // =========================================================================
-    // WORLD CANVAS: 12x8 MODULAR SHARP-CORNER STORYBOARD WALL (.lattice-world)
+    // WORLD CANVAS: INFINITE SEAMLESS 12x8 STORYBOARD WALL (.lattice-world)
     // =========================================================================
     Item {
         id: wallWorld
-        x: Math.round(-foliaWall.camX) + 8
-        y: Math.round(-foliaWall.camY) + 58
-        width: foliaWall.blockW * 3
-        height: foliaWall.blockH * 4
+        x: Math.round(-foliaWall.camX)
+        y: Math.round(-foliaWall.camY)
+        width: foliaWall.blockW * foliaWall.gridBlocksX
+        height: foliaWall.blockH * foliaWall.gridBlocksY
 
         Repeater {
             model: foliaWall.wallTiles
@@ -393,21 +500,134 @@ Item {
         border.width: 1; border.color: foliaWall.daylight ? "#14000000" : "#22000000"
     }
 
+    // Quiet sharp Folia filter indicator (visible ONLY when viewing a single ticket's film storyboards)
+    Rectangle {
+        visible: foliaWall.filterMediaPath.length > 0
+        z: 18
+        anchors.top: parent.top; anchors.right: parent.right
+        anchors.topMargin: 64; anchors.rightMargin: 20
+        height: 28; width: scopeRow.implicitWidth + 20; radius: 0
+        color: foliaWall.daylight ? "#e8fafaf9" : "#d80c0c0e"
+        border.width: 1; border.color: foliaWall.accentCol
+
+        Row {
+            id: scopeRow; anchors.centerIn: parent; spacing: 10
+            Text {
+                text: (foliaWall.filterTitle || "当前影片") + " · " + foliaWall.frames.length + " 帧分镜"
+                color: foliaWall.posterInk; font.family: Theme.fontSans; font.pixelSize: 11; font.weight: Font.Medium
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Rectangle { width: 1; height: 11; color: foliaWall.posterInk; opacity: 0.25; anchors.verticalCenter: parent.verticalCenter }
+            Text {
+                text: "全部"
+                color: scopeAllMa.containsMouse ? foliaWall.accentCol : foliaWall.posterInk
+                opacity: scopeAllMa.containsMouse ? 1.0 : 0.72
+                font.pixelSize: 11; font.weight: Font.DemiBold
+                anchors.verticalCenter: parent.verticalCenter
+                MouseArea {
+                    id: scopeAllMa; anchors.fill: parent; anchors.margins: -4; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    onClicked: { foliaWall.filterMediaPath = ""; foliaWall.filterTitle = "" }
+                }
+            }
+        }
+    }
+
     // Empty Storyboard Wall Notice (clean .lattice-empty styling from Lattice.css)
     Column {
         visible: foliaWall.frames.length === 0
         z: 10
         anchors.centerIn: parent
-        spacing: 8
+        spacing: 10
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: "分镜墙暂无静帧"
-            color: foliaWall.posterInk; font.family: Theme.fontSans; font.pixelSize: 17; font.weight: Font.Bold; font.letterSpacing: 2.0
+            text: foliaWall.filterMediaPath.length > 0
+                  ? ("「" + (foliaWall.filterTitle || "该影片") + "」暂无分镜帧")
+                  : "分镜墙暂无静帧"
+            color: foliaWall.posterInk; font.family: Theme.fontSans; font.pixelSize: 17; font.weight: Font.Bold; font.letterSpacing: 1.4
         }
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: "锻造票根时保存剩余抽卡，或观影时按 Shift+G 定格名场面，即自动陈列于此"
+            text: foliaWall.filterMediaPath.length > 0
+                  ? "可直接从该片自动抽取 10 帧分镜，或向右滑动返回莱茵档案阵列"
+                  : "锻造票根时保存剩余抽卡，或观影时按 Shift+G 定格名场面，即自动陈列于此"
             color: foliaWall.posterInk; opacity: 0.55; font.pixelSize: 12
+        }
+        Row {
+            visible: foliaWall.filterMediaPath.length > 0
+            anchors.horizontalCenter: parent.horizontalCenter
+            spacing: 12
+            Rectangle {
+                height: 32; width: genLbl.implicitWidth + 24; radius: 0
+                color: genMa.containsMouse ? foliaWall.accentCol : foliaWall.posterInk
+                Text {
+                    id: genLbl; anchors.centerIn: parent
+                    text: foliaWall.generatingFilmFrames ? "正在抽取分镜…" : "从该片抽取 10 帧分镜"
+                    color: foliaWall.wallBg; font.pixelSize: 12; font.weight: Font.DemiBold
+                }
+                MouseArea {
+                    id: genMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    enabled: !foliaWall.generatingFilmFrames
+                    onClicked: {
+                        foliaWall.generatingFilmFrames = true
+                        hub.extractForgeFrames(foliaWall.filterMediaPath, 10, false)
+                    }
+                }
+            }
+            Rectangle {
+                height: 32; width: allLbl.implicitWidth + 20; radius: 0
+                color: "transparent"; border.width: 1; border.color: foliaWall.posterInk; opacity: 0.72
+                Text { id: allLbl; anchors.centerIn: parent; text: "查看全部分镜"; color: foliaWall.posterInk; font.pixelSize: 12 }
+                MouseArea {
+                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                    onClicked: { foliaWall.filterMediaPath = ""; foliaWall.filterTitle = "" }
+                }
+            }
+        }
+    }
+
+    // Minimal folia-major bottom-right drift direction / pause control (0px sharp corner!)
+    Row {
+        visible: foliaWall.frames.length > 0 && !foliaWall.hasFocus
+        z: 18
+        anchors.right: parent.right; anchors.bottom: parent.bottom
+        anchors.rightMargin: 18; anchors.bottomMargin: 18
+        spacing: 6
+
+        Rectangle {
+            height: 28; width: driftDirLbl.implicitWidth + 18; radius: 0
+            color: foliaWall.daylight ? "#e8fafaf9" : "#cc0c0c0e"
+            border.width: 1; border.color: driftDirMa.containsMouse ? foliaWall.accentCol : (foliaWall.daylight ? "#221c1917" : "#28ffffff")
+            Accessible.role: Accessible.Button; Accessible.name: "随机切换分镜墙流动方向"
+            Text {
+                id: driftDirLbl; anchors.centerIn: parent
+                text: foliaWall.autoDrift ? foliaWall.driftLabel : "已暂停漫游"
+                color: driftDirMa.containsMouse ? foliaWall.accentCol : foliaWall.posterInk
+                font.family: Theme.fontMono; font.pixelSize: 10
+            }
+            MouseArea {
+                id: driftDirMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                    foliaWall.autoDrift = true
+                    foliaWall.pickRandomDrift(false)
+                }
+            }
+        }
+
+        Rectangle {
+            width: 28; height: 28; radius: 0
+            color: foliaWall.daylight ? "#e8fafaf9" : "#cc0c0c0e"
+            border.width: 1; border.color: driftPauseMa.containsMouse ? foliaWall.accentCol : (foliaWall.daylight ? "#221c1917" : "#28ffffff")
+            Accessible.role: Accessible.Button; Accessible.name: foliaWall.autoDrift ? "暂停分镜墙流动" : "继续分镜墙流动"
+            VectorIcon {
+                anchors.centerIn: parent
+                name: foliaWall.autoDrift ? "pause" : "play"
+                size: 11
+                color: driftPauseMa.containsMouse ? foliaWall.accentCol : foliaWall.posterInk
+            }
+            MouseArea {
+                id: driftPauseMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                onClicked: foliaWall.autoDrift = !foliaWall.autoDrift
+            }
         }
     }
 

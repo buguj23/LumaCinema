@@ -87,6 +87,11 @@ Item {
         foliaWall.closeExpanded()
         annualPosterOpen = false
         var nextIdx = (m === "folia" || m === "mosaic") ? 1 : 0
+        if (nextIdx === 1) {
+            foliaWall.filterMediaPath = ""
+            foliaWall.filterTitle = ""
+            foliaWall.pickRandomDrift(true)
+        }
         pageIndex = nextIdx
         swipeOffsetX = (nextIdx === 1) ? -walletView.width : 0
         hub.setSetting("ticketWalletMode", nextIdx === 1 ? "folia" : "archive")
@@ -173,12 +178,26 @@ Item {
 
     function selectSlabIndex(idx) {
         if (idx < 0 || idx >= filteredTickets.length) return
-        if (idx === focusedIndex) {
-            openActiveTicketShowcase()
-        } else {
+        if (idx !== focusedIndex) {
             focusedIndex = idx
             emitSelectionWave(idx, columnGroupIdx)
         }
+        var target = filteredTickets[idx]
+        var ser = Math.max(1, filteredTickets.length - idx)
+        if (target) pokerOverlay.present(target, ser)
+    }
+
+    function enterFilmStoryboards(mediaPath, title) {
+        pokerOverlay.dismiss()
+        foliaWall.closeExpanded()
+        annualPosterOpen = false
+        foliaWall.filterMediaPath = mediaPath || ""
+        foliaWall.filterTitle = title || ""
+        foliaWall.pickRandomDrift(true)
+        pageIndex = 1
+        swipeDragging = false
+        swipeOffsetX = -walletView.width
+        hub.setSetting("ticketWalletMode", "folia")
     }
 
     onWidthChanged: {
@@ -221,21 +240,23 @@ Item {
         function onDarkModeChanged() { rhine3dCanvas.requestPaint() }
     }
 
-    // Smooth on-demand 60fps driver for 3D slab lift, shoulder, and RhineLab wave ripples (stops automatically at rest!)
+    // Smooth RhineLab motion driver: 60fps during spring lift/waves, ~30fps gentle 8s/13s idle breathing
+    property real idlePhase: 0.0
+    property real idlePaintAccum: 0.0
     FrameAnimation {
         id: rhineMotionAnim
-        running: false
+        running: walletView.visible && walletView.pageIndex === 0 && !walletView.showcaseOpen && !Theme.reducedMotion
         onTriggered: {
             var dt = Math.min(0.05, Math.max(0.004, frameTime))
             walletView.waveClock += dt
+            walletView.idlePhase += dt
             var k = 1.0 - Math.exp(-8.5 * dt)
             walletView.animRowFocus += (walletView.focusedIndex - walletView.animRowFocus) * k
             walletView.animLaneFocus += (walletView.columnGroupIdx - walletView.animLaneFocus) * k
-            walletView.animSelectedLift += (2.15 - walletView.animSelectedLift) * (1.0 - Math.exp(-7.2 * dt))
-            var targetHov = (walletView.hoveredSlabIdx >= 0 && walletView.hoveredSlabIdx !== walletView.focusedIndex) ? 0.36 : 0.0
+            walletView.animSelectedLift += (2.25 - walletView.animSelectedLift) * (1.0 - Math.exp(-7.2 * dt))
+            var targetHov = (walletView.hoveredSlabIdx >= 0 && walletView.hoveredSlabIdx !== walletView.focusedIndex) ? 0.34 : 0.0
             walletView.animHoverLift += (targetHov - walletView.animHoverLift) * (1.0 - Math.exp(-12.0 * dt))
 
-            // Prune expired ripples (> 2.2s)
             var kept = []
             for (var i = 0; i < walletView.activeWaves.length; ++i) {
                 if ((walletView.waveClock - walletView.activeWaves[i].startTime) < 2.2) {
@@ -244,20 +265,15 @@ Item {
             }
             walletView.activeWaves = kept
 
-            rhine3dCanvas.requestPaint()
-
-            var settled = Math.abs(walletView.focusedIndex - walletView.animRowFocus) < 0.002
-                          && Math.abs(walletView.columnGroupIdx - walletView.animLaneFocus) < 0.002
-                          && Math.abs(2.15 - walletView.animSelectedLift) < 0.003
-                          && Math.abs(targetHov - walletView.animHoverLift) < 0.003
-                          && kept.length === 0
-            if (settled) {
-                walletView.animRowFocus = walletView.focusedIndex
-                walletView.animLaneFocus = walletView.columnGroupIdx
-                walletView.animSelectedLift = 2.15
-                walletView.animHoverLift = targetHov
+            var busy = kept.length > 0
+                       || Math.abs(walletView.focusedIndex - walletView.animRowFocus) > 0.002
+                       || Math.abs(walletView.columnGroupIdx - walletView.animLaneFocus) > 0.002
+                       || Math.abs(2.25 - walletView.animSelectedLift) > 0.004
+                       || Math.abs(targetHov - walletView.animHoverLift) > 0.004
+            walletView.idlePaintAccum += dt
+            if (busy || walletView.idlePaintAccum >= 0.032) {
+                walletView.idlePaintAccum = 0.0
                 rhine3dCanvas.requestPaint()
-                running = false
             }
         }
     }
@@ -299,6 +315,10 @@ Item {
         var flickDist = 64
         if (walletView.pageIndex === 0) {
             if (-dx >= commitDist || (-dx >= flickDist && velX < -420)) {
+                // Swiping left WITHOUT clicking a ticket -> show ALL storyboards with fresh random drift!
+                foliaWall.filterMediaPath = ""
+                foliaWall.filterTitle = ""
+                foliaWall.pickRandomDrift(true)
                 walletView.pageIndex = 1
                 hub.setSetting("ticketWalletMode", "folia")
             }
@@ -521,20 +541,23 @@ Item {
                                + Math.round(a[2] + (b[2] - a[2]) * c) + ")"
                     }
 
-                    // Calibrated RhineLabUI surface palettes (src/scene.ts + src/theme-material.ts)
+                    // Calibrated RhineLabUI photographic translucent frosted-polymer palettes (src/scene.ts + src/theme-material.ts)
                     var fogRgb     = dark ? [17, 24, 27]     : [232, 229, 225]
-                    var topLight   = dark ? [116, 127, 132]  : [253, 250, 245]
-                    var topSel     = dark ? [146, 158, 162]  : [255, 254, 251]
-                    var frontTop   = dark ? [98, 107, 112]   : [248, 244, 237]
-                    var frontBot   = dark ? [30, 39, 43]     : [198, 185, 169]
-                    var frontSelT  = dark ? [126, 137, 142]  : [254, 252, 248]
-                    var frontSelB  = dark ? [52, 65, 70]     : [224, 214, 200]
-                    var leftCap    = dark ? [72, 82, 87]     : [236, 229, 219]
-                    var leftSel    = dark ? [96, 108, 113]   : [247, 243, 236]
-                    var slotShade  = dark ? [19, 26, 30]     : [184, 168, 148]
-                    var edgeRgb    = dark ? [114, 126, 131]  : [212, 203, 191]
-                    var inlayRgb   = dark ? [198, 163, 107]  : [196, 174, 144]
-                    var inlaySel   = dark ? [216, 179, 118]  : [166, 125, 72]
+                    var topLight   = dark ? [104, 114, 119]  : [252, 249, 244]
+                    var topGroove  = dark ? [74, 83, 88]     : [236, 228, 217]
+                    var topSel     = dark ? [136, 148, 152]  : [255, 254, 250]
+                    var frontTop   = dark ? [84, 93, 98]     : [246, 241, 233]
+                    var frontMid   = dark ? [46, 55, 60]     : [226, 216, 203]
+                    var frontBot   = dark ? [22, 30, 34]     : [189, 174, 156]
+                    var frontSelT  = dark ? [118, 129, 134]  : [253, 251, 246]
+                    var frontSelB  = dark ? [44, 56, 61]     : [219, 209, 195]
+                    var leftCapT   = dark ? [72, 81, 86]     : [239, 232, 222]
+                    var leftCapB   = dark ? [30, 38, 42]     : [204, 191, 174]
+                    var leftSel    = dark ? [98, 109, 114]   : [248, 244, 237]
+                    var aoShadow   = dark ? [11, 16, 19]     : [176, 161, 142]
+                    var rimRgb     = dark ? [122, 133, 138]  : [255, 253, 249]
+                    var inlayRgb   = dark ? [138, 118, 86]   : [216, 203, 186]
+                    var inlaySel   = dark ? [208, 172, 112]  : [176, 134, 78]
 
                     var colSpacing = 5.2
                     var rowSpacing = 0.62
@@ -549,8 +572,9 @@ Item {
                     var hovIdx = walletView.hoveredSlabIdx
                     var waves = walletView.activeWaves
                     var nowClock = walletView.waveClock
+                    var idleT = walletView.idlePhase
 
-                    // Build visible slab instances covering full viewport edge-to-edge (7 columns x 39 rows)
+                    // Build visible slab instances covering full viewport edge-to-edge (8 columns x 39 rows)
                     var slabs = []
                     for (var laneRel = -3; laneRel <= 4; ++laneRel) {
                         for (var rowRel = -14; rowRel <= 24; ++rowRel) {
@@ -563,13 +587,16 @@ Item {
                             var isSel = isActiveLane && ((ticketCount > 0 && absRow === selIdx) || (ticketCount === 0 && absRow === 0))
                             var isHov = hasTicket && absRow === hovIdx && !isSel
 
-                            // RhineLab continuous shoulder + extraction lift + traveling ripple wave
+                            // RhineLab continuous shoulder + subtle 8s/13s sculptural breathing field (from DESIGN.md!)
                             var dr = absRow - selRowF
-                            var laneAttn = isActiveLane ? 1.0 : (Math.abs(laneRel) === 1 ? 0.28 : 0.08)
-                            var shoulder = 0.42 * laneAttn * Math.exp(-(dr * dr) / 7.5)
-                            var lift = shoulder
+                            var laneAttn = isActiveLane ? 1.0 : (Math.abs(laneRel) === 1 ? 0.34 : 0.14)
+                            var shoulder = 0.48 * laneAttn * Math.exp(-(dr * dr) / 9.5)
+                            var breathe = Theme.reducedMotion ? 0.0
+                                          : (0.065 * Math.sin(idleT * 0.785 + absRow * 0.36 + laneRel * 0.85)
+                                             + 0.042 * Math.sin(idleT * 0.483 - absRow * 0.22 + laneRel * 0.55))
+                            var lift = shoulder + breathe
                             if (isSel) {
-                                lift = walletView.animSelectedLift
+                                lift = walletView.animSelectedLift + breathe * 0.35
                             } else if (isHov) {
                                 lift += walletView.animHoverLift
                             }
@@ -584,7 +611,7 @@ Item {
                                     var band = dist - front
                                     var env = Math.exp(-(band * band) / 5.5) * Math.exp(-age * 1.45)
                                     if (!isSel) {
-                                        lift += 0.34 * env * Math.cos(band * 1.35)
+                                        lift += 0.38 * env * Math.cos(band * 1.35)
                                     }
                                 }
                             }
@@ -602,8 +629,8 @@ Item {
                     slabs.sort(function(a, b) { return b.depth - a.depth })
 
                     var nextHits = []
-                    var fogNear = dark ? 76.0 : 81.0
-                    var fogFar  = dark ? 97.0 : 103.0
+                    var fogNear = dark ? 73.0 : 77.5
+                    var fogFar  = dark ? 95.0 : 100.5
 
                     for (var si = 0; si < slabs.length; ++si) {
                         var sl = slabs[si]
@@ -620,124 +647,210 @@ Item {
                         var pBotFR = proj(x1, y0, z1)
                         var pBotBL = proj(x0, y0, z0)
 
-                        // Quick viewport cull
                         var minX = Math.min(pTopBL.x, pBotFL.x), maxX = Math.max(pTopFR.x, pTopBR.x)
                         var minY = Math.min(pTopBR.y, pTopBL.y), maxY = Math.max(pBotFL.y, pBotFR.y)
                         if (maxX < -40 || minX > W + 40 || maxY < -40 || minY > H + 40) continue
 
-                        var fogAmt = Math.max(0.0, Math.min(0.92, (sl.depth - fogNear) / (fogFar - fogNear)))
-                        if (sl.isSel) fogAmt *= 0.25
+                        var fogAmt = Math.max(0.0, Math.min(0.94, (sl.depth - fogNear) / (fogFar - fogNear)))
+                        if (sl.isSel) fogAmt *= 0.18
 
-                        // 1. Subtle inter-slab slot occlusion shadow beneath front edge
-                        ctx.fillStyle = lerpRgb(slotShade, fogRgb, fogAmt * 0.85 + (dark ? 0.35 : 0.45))
+                        // 1. Soft photographic inter-slab ambient occlusion shadow cast into slot behind/below!
+                        var pAoL = proj(x0 - 0.04, y0, z1 + 0.16)
+                        var pAoR = proj(x1 + 0.04, y0, z1 + 0.16)
+                        var aoG = ctx.createLinearGradient(pTopFL.x, pTopFL.y, pAoL.x, pAoL.y)
+                        aoG.addColorStop(0.0, dark ? "rgba(10,15,18,0.0)" : "rgba(160,142,120,0.0)")
+                        aoG.addColorStop(0.65, dark ? ("rgba(10,15,18," + ((1.0 - fogAmt) * 0.42).toFixed(2) + ")")
+                                                    : ("rgba(168,150,128," + ((1.0 - fogAmt) * 0.32).toFixed(2) + ")"))
+                        aoG.addColorStop(1.0, dark ? ("rgba(10,15,18," + ((1.0 - fogAmt) * 0.58).toFixed(2) + ")")
+                                                   : ("rgba(155,137,114," + ((1.0 - fogAmt) * 0.40).toFixed(2) + ")"))
+                        ctx.fillStyle = aoG
                         ctx.beginPath()
-                        ctx.moveTo(pTopFL.x, pTopFL.y + 3)
-                        ctx.lineTo(pTopFR.x, pTopFR.y + 3)
-                        ctx.lineTo(pBotFR.x, pBotFR.y)
-                        ctx.lineTo(pBotFL.x, pBotFL.y)
-                        ctx.closePath()
-                        ctx.fill()
+                        ctx.moveTo(pTopFL.x, pTopFL.y); ctx.lineTo(pTopFR.x, pTopFR.y)
+                        ctx.lineTo(pAoR.x, pAoR.y);     ctx.lineTo(pAoL.x, pAoL.y)
+                        ctx.closePath(); ctx.fill()
 
-                        // 2. Front broad frosted-polymer face (+Z) with vertical optical height gradient
+                        // 2. Front broad frosted-polymer face (+Z) with 3-stop subsurface warm translucency!
                         var fg = ctx.createLinearGradient(pTopFL.x, pTopFL.y, pBotFL.x, pBotFL.y)
                         fg.addColorStop(0.0, lerpRgb(sl.isSel ? frontSelT : frontTop, fogRgb, fogAmt))
-                        fg.addColorStop(0.55, lerpRgb(sl.isSel ? frontSelB : frontBot, fogRgb, fogAmt * 0.92))
-                        fg.addColorStop(1.0, lerpRgb(slotShade, fogRgb, fogAmt * 0.9))
+                        fg.addColorStop(0.42, lerpRgb(sl.isSel ? frontSelT : frontMid, fogRgb, fogAmt * 0.94))
+                        fg.addColorStop(1.0, lerpRgb(sl.isSel ? frontSelB : frontBot, fogRgb, fogAmt * 0.88))
                         ctx.fillStyle = fg
                         ctx.beginPath()
-                        ctx.moveTo(pTopFL.x, pTopFL.y)
-                        ctx.lineTo(pTopFR.x, pTopFR.y)
-                        ctx.lineTo(pBotFR.x, pBotFR.y)
-                        ctx.lineTo(pBotFL.x, pBotFL.y)
-                        ctx.closePath()
-                        ctx.fill()
+                        ctx.moveTo(pTopFL.x, pTopFL.y); ctx.lineTo(pTopFR.x, pTopFR.y)
+                        ctx.lineTo(pBotFR.x, pBotFR.y); ctx.lineTo(pBotFL.x, pBotFL.y)
+                        ctx.closePath(); ctx.fill()
 
-                        // Faint frosted internal optical ring silhouette on the elevated active cassette!
-                        if (sl.isSel && fogAmt < 0.6) {
-                            var ringC = proj(sl.wx + 0.55, y0 + 2.15, z1)
-                            var ringR = Math.abs(proj(sl.wx + 1.55, y0 + 2.15, z1).x - ringC.x)
-                            ctx.save()
-                            ctx.strokeStyle = dark ? "rgba(187,195,188,0.16)" : "rgba(165,152,138,0.22)"
-                            ctx.lineWidth = Math.max(1.2, ringR * 0.08)
+                        // Subtle translucent inner frosted optical cavity (double-shell glass feel on every visible slab!)
+                        if (fogAmt < 0.72) {
+                            var ic0 = proj(x0 + 0.14, y1 - 0.12, z1)
+                            var ic1 = proj(x1 - 0.14, y1 - 0.12, z1)
+                            var ic2 = proj(x1 - 0.14, y0 + 0.18, z1)
+                            var ic3 = proj(x0 + 0.14, y0 + 0.18, z1)
+                            ctx.strokeStyle = dark
+                                              ? ("rgba(180,192,196," + ((1.0 - fogAmt) * (sl.isSel ? 0.18 : 0.08)).toFixed(2) + ")")
+                                              : ("rgba(255,253,248," + ((1.0 - fogAmt) * (sl.isSel ? 0.65 : 0.35)).toFixed(2) + ")")
+                            ctx.lineWidth = sl.isSel ? 1.1 : 0.7
                             ctx.beginPath()
-                            ctx.ellipse(ringC.x, ringC.y, ringR, ringR * 1.18, -0.35, 0, Math.PI * 2)
-                            ctx.stroke()
-                            ctx.strokeStyle = dark ? "rgba(198,163,107,0.22)" : "rgba(185,148,104,0.24)"
-                            ctx.lineWidth = 1.0
-                            ctx.beginPath()
-                            ctx.ellipse(ringC.x, ringC.y, ringR * 0.62, ringR * 0.72, -0.35, 0, Math.PI * 2)
-                            ctx.stroke()
-                            ctx.restore()
+                            ctx.moveTo(ic0.x, ic0.y); ctx.lineTo(ic1.x, ic1.y)
+                            ctx.lineTo(ic2.x, ic2.y); ctx.lineTo(ic3.x, ic3.y)
+                            ctx.closePath(); ctx.stroke()
                         }
 
-                        // 3. Left end-cap vertical spine (-X face)
-                        ctx.fillStyle = lerpRgb(sl.isSel ? leftSel : leftCap, fogRgb, fogAmt)
+                        // 3. Left end-cap vertical spine (-X face) with soft height AO gradient
+                        var lg = ctx.createLinearGradient(pTopBL.x, pTopBL.y, pBotBL.x, pBotBL.y)
+                        lg.addColorStop(0.0, lerpRgb(sl.isSel ? leftSel : leftCapT, fogRgb, fogAmt))
+                        lg.addColorStop(1.0, lerpRgb(leftCapB, fogRgb, fogAmt * 0.90))
+                        ctx.fillStyle = lg
                         ctx.beginPath()
-                        ctx.moveTo(pTopBL.x, pTopBL.y)
-                        ctx.lineTo(pTopFL.x, pTopFL.y)
-                        ctx.lineTo(pBotFL.x, pBotFL.y)
-                        ctx.lineTo(pBotBL.x, pBotBL.y)
-                        ctx.closePath()
-                        ctx.fill()
+                        ctx.moveTo(pTopBL.x, pTopBL.y); ctx.lineTo(pTopFL.x, pTopFL.y)
+                        ctx.lineTo(pBotFL.x, pBotFL.y); ctx.lineTo(pBotBL.x, pBotBL.y)
+                        ctx.closePath(); ctx.fill()
 
-                        // 4. Luminous frosted top chamfer face (+Y face)
+                        // 4. Luminous frosted top chamfer face (+Y face) + subtle recessed double-track groove!
                         ctx.fillStyle = lerpRgb(sl.isSel ? topSel : topLight, fogRgb, fogAmt)
                         ctx.beginPath()
-                        ctx.moveTo(pTopBL.x, pTopBL.y)
-                        ctx.lineTo(pTopBR.x, pTopBR.y)
-                        ctx.lineTo(pTopFR.x, pTopFR.y)
-                        ctx.lineTo(pTopFL.x, pTopFL.y)
-                        ctx.closePath()
-                        ctx.fill()
+                        ctx.moveTo(pTopBL.x, pTopBL.y); ctx.lineTo(pTopBR.x, pTopBR.y)
+                        ctx.lineTo(pTopFR.x, pTopFR.y); ctx.lineTo(pTopFL.x, pTopFL.y)
+                        ctx.closePath(); ctx.fill()
 
-                        // Crisp architectural top/spine hairline bevel edges
-                        ctx.strokeStyle = lerpRgb(edgeRgb, fogRgb, fogAmt * 0.85)
-                        ctx.lineWidth = sl.isSel ? 1.15 : 0.75
+                        // Subtle recessed center groove running along top ridge of cassette (authentic RhineLab shell detail!)
+                        var g0 = proj(x0 + 0.18, y1, z0 + 0.10)
+                        var g1 = proj(x1 - 0.36, y1, z0 + 0.10)
+                        var g2 = proj(x1 - 0.36, y1, z1 - 0.10)
+                        var g3 = proj(x0 + 0.18, y1, z1 - 0.10)
+                        ctx.fillStyle = lerpRgb(topGroove, fogRgb, fogAmt * 0.85 + 0.25)
+                        ctx.beginPath()
+                        ctx.moveTo(g0.x, g0.y); ctx.lineTo(g1.x, g1.y)
+                        ctx.lineTo(g2.x, g2.y); ctx.lineTo(g3.x, g3.y)
+                        ctx.closePath(); ctx.fill()
+
+                        // Soft luminous specular top front lip (NO harsh dark wireframe stroke!)
+                        ctx.strokeStyle = lerpRgb(rimRgb, fogRgb, fogAmt * 0.88)
+                        ctx.lineWidth = sl.isSel ? 1.2 : 0.75
                         ctx.beginPath()
                         ctx.moveTo(pTopBL.x, pTopBL.y)
-                        ctx.lineTo(pTopBR.x, pTopBR.y)
-                        ctx.lineTo(pTopFR.x, pTopFR.y)
                         ctx.lineTo(pTopFL.x, pTopFL.y)
-                        ctx.closePath()
+                        ctx.lineTo(pTopFR.x, pTopFR.y)
                         ctx.stroke()
 
-                        // Signature RhineLab amber Index_Inlay flush at top-right corner of cassette!
-                        var pIn0 = proj(x1 - 0.34, y1, z0 + 0.04)
-                        var pIn1 = proj(x1 - 0.05, y1, z0 + 0.04)
-                        var pIn2 = proj(x1 - 0.05, y1, z1 - 0.02)
-                        var pIn3 = proj(x1 - 0.34, y1, z1 - 0.02)
-                        ctx.fillStyle = lerpRgb((sl.isSel || sl.isHov) ? inlaySel : inlayRgb, fogRgb, fogAmt * 0.7)
+                        // Petite flush RhineLab Index_Inlay notch (subtle champagne on array, warm amber on selected/hovered!)
+                        var pIn0 = proj(x1 - 0.22, y1, z0 + 0.05)
+                        var pIn1 = proj(x1 - 0.05, y1, z0 + 0.05)
+                        var pIn2 = proj(x1 - 0.05, y1, z1 - 0.03)
+                        var pIn3 = proj(x1 - 0.22, y1, z1 - 0.03)
+                        ctx.fillStyle = lerpRgb((sl.isSel || sl.isHov) ? inlaySel : inlayRgb, fogRgb, fogAmt * 0.75)
                         ctx.beginPath()
                         ctx.moveTo(pIn0.x, pIn0.y); ctx.lineTo(pIn1.x, pIn1.y)
                         ctx.lineTo(pIn2.x, pIn2.y); ctx.lineTo(pIn3.x, pIn3.y)
                         ctx.closePath(); ctx.fill()
 
                         // Micro Titanium Fastener dot next to Index_Inlay
-                        var pPin = proj(x1 - 0.24, y1 - 0.24, z1)
-                        ctx.fillStyle = lerpRgb(dark ? [177, 185, 187] : [132, 128, 120], fogRgb, fogAmt * 0.8)
+                        var pPin = proj(x1 - 0.19, y1 - 0.22, z1)
+                        ctx.fillStyle = lerpRgb(dark ? [166, 176, 178] : [142, 136, 128], fogRgb, fogAmt * 0.82)
                         ctx.beginPath()
-                        ctx.arc(pPin.x, pPin.y, sl.isSel ? 2.1 : 1.5, 0, Math.PI * 2)
+                        ctx.arc(pPin.x, pPin.y, sl.isSel ? 1.8 : 1.25, 0, Math.PI * 2)
                         ctx.fill()
 
-                        // Signature RhineLab minimal printed micro-label on the elevated active cassette ONLY!
-                        // (Zero movie photos — pure monochrome printed cassette stock typography!)
+                        // Real Cinema Ticket Architecture strictly clipped INSIDE the elevated frosted RhineLab slab!
                         if (sl.isSel) {
-                            var pLbl = proj(x0 + 0.32, y1 - 0.56, z1)
-                            var pLblR = proj(x0 + 1.48, y1 - 0.56, z1)
+                            ctx.save()
+                            // Clip strictly inside the front face quad so ZERO text or barcode EVER overflows outside!
+                            ctx.beginPath()
+                            ctx.moveTo(pTopFL.x, pTopFL.y); ctx.lineTo(pTopFR.x, pTopFR.y)
+                            ctx.lineTo(pBotFR.x, pBotFR.y); ctx.lineTo(pBotFL.x, pBotFL.y)
+                            ctx.closePath()
+                            ctx.clip()
+
+                            // Translucent frosted internal twin optical rings behind glass cover
+                            var ringC = proj(sl.wx + 0.72, y0 + 2.05, z1)
+                            var ringR = Math.abs(proj(sl.wx + 1.62, y0 + 2.05, z1).x - ringC.x)
+                            ctx.strokeStyle = dark ? "rgba(187,195,188,0.14)" : "rgba(155,142,126,0.18)"
+                            ctx.lineWidth = Math.max(1.2, ringR * 0.075)
+                            ctx.beginPath(); ctx.ellipse(ringC.x, ringC.y, ringR, ringR * 1.18, -0.35, 0, Math.PI * 2); ctx.stroke()
+                            ctx.strokeStyle = dark ? "rgba(200,165,102,0.20)" : "rgba(180,144,98,0.20)"
+                            ctx.lineWidth = 0.9
+                            ctx.beginPath(); ctx.ellipse(ringC.x, ringC.y, ringR * 0.60, ringR * 0.70, -0.35, 0, Math.PI * 2); ctx.stroke()
+
+                            var tk = walletView.activeTicket
+                            var pLbl = proj(x0 + 0.32, y1 - 0.48, z1)
+                            var pLblR = proj(x1 - 0.40, y1 - 0.48, z1)
                             var ang = Math.atan2(pLblR.y - pLbl.y, pLblR.x - pLbl.x)
                             var spanW = Math.hypot(pLblR.x - pLbl.x, pLblR.y - pLbl.y)
+                            var pPerfL = proj(x0 + 0.10, y0 + 1.15, z1)
+                            var pPerfR = proj(x1 - 0.10, y0 + 1.15, z1)
+
+                            // Perforated ticket stub tear seam
+                            ctx.strokeStyle = dark ? "rgba(224,227,220,0.24)" : "rgba(48,46,40,0.20)"
+                            ctx.lineWidth = 0.9
+                            ctx.setLineDash([4, 4])
+                            ctx.beginPath(); ctx.moveTo(pPerfL.x, pPerfL.y); ctx.lineTo(pPerfR.x, pPerfR.y); ctx.stroke()
+                            ctx.setLineDash([])
+
+                            // Twin side boarding-pass semicircular notches
+                            var notchL = proj(x0, y0 + 1.15, z1)
+                            var notchR = proj(x1, y0 + 1.15, z1)
+                            ctx.fillStyle = lerpRgb(aoShadow, fogRgb, 0.35)
+                            ctx.beginPath(); ctx.arc(notchL.x, notchL.y, 4.2, 0, Math.PI * 2); ctx.fill()
+                            ctx.beginPath(); ctx.arc(notchR.x, notchR.y, 4.2, 0, Math.PI * 2); ctx.fill()
+
+                            // Perspective-aligned restrained Swiss Cinema Ticket Letterpress
                             ctx.save()
                             ctx.translate(pLbl.x, pLbl.y)
                             ctx.rotate(ang)
-                            ctx.fillStyle = dark ? "rgba(224,227,220,0.72)" : "rgba(40,42,36,0.68)"
-                            var mainFs = Math.max(7, Math.round(spanW * 0.115))
-                            ctx.font = "700 " + mainFs + "px sans-serif"
-                            ctx.fillText("LUMA ARCHIVE", 0, 0)
-                            var tw = ctx.measureText("LUMA ARCHIVE").width
-                            ctx.fillRect(tw + 6, -Math.max(3, mainFs * 0.42), Math.max(12, spanW * 0.20), Math.max(2, mainFs * 0.24))
-                            ctx.fillStyle = dark ? "rgba(166,176,177,0.58)" : "rgba(100,96,88,0.65)"
-                            ctx.font = "500 " + Math.max(6, Math.round(spanW * 0.095)) + "px monospace"
-                            ctx.fillText("L-" + ("000" + walletView.activeSerialNumber).slice(-3), 0, Math.max(10, mainFs * 1.25))
+                            var headFs = Math.max(7, Math.round(spanW * 0.040))
+                            ctx.fillStyle = dark ? "rgba(224,227,220,0.72)" : "rgba(38,38,34,0.68)"
+                            ctx.font = "700 " + headFs + "px sans-serif"
+                            ctx.fillText("ADMIT ONE  //  LUMA ARCHIVE", 0, 0)
+                            var tw = ctx.measureText("ADMIT ONE  //  LUMA ARCHIVE").width
+                            ctx.fillStyle = dark ? "rgba(200,165,102,0.82)" : "rgba(150,109,50,0.76)"
+                            ctx.fillRect(tw + 6, -Math.max(2.5, headFs * 0.42), Math.max(12, spanW * 0.065), Math.max(2, headFs * 0.22))
+
+                            ctx.fillStyle = dark ? "rgba(166,176,177,0.58)" : "rgba(104,98,90,0.65)"
+                            ctx.font = "500 " + Math.max(6, Math.round(spanW * 0.032)) + "px monospace"
+                            ctx.fillText("TICKET NO. L-" + ("000" + walletView.activeSerialNumber).slice(-3)
+                                         + (tk && tk.watchedAt ? ("  ·  " + String(tk.watchedAt).slice(0, 10)) : ""), 0, Math.max(10, headFs * 1.45))
+
+                            // Measure-clamped film title so it NEVER exceeds the right inner margin!
+                            if (tk && tk.title) {
+                                var titleFs = Math.max(9, Math.round(spanW * 0.056))
+                                ctx.fillStyle = dark ? "rgba(242,237,228,0.86)" : "rgba(24,24,20,0.82)"
+                                ctx.font = "700 " + titleFs + "px sans-serif"
+                                var maxTitleW = spanW * 0.88
+                                var rawTitle = String(tk.title)
+                                while (rawTitle.length > 3 && ctx.measureText(rawTitle).width > maxTitleW) {
+                                    rawTitle = rawTitle.slice(0, -2) + "…"
+                                }
+                                ctx.fillText(rawTitle, 0, Math.max(25, headFs * 3.6))
+
+                                var stars = "★".repeat(Math.max(1, Math.min(5, Number(tk.rating || 5))))
+                                ctx.fillStyle = dark ? "rgba(200,165,102,0.82)" : "rgba(150,109,50,0.78)"
+                                ctx.font = "600 " + Math.max(7, Math.round(spanW * 0.038)) + "px sans-serif"
+                                ctx.fillText(stars, 0, Math.max(38, headFs * 5.25))
+                            }
+                            ctx.restore()
+
+                            // Subtle Chromatic Ticket Stub Barcode Band below perforation (zero photos!)
+                            if (tk && tk.barcode && tk.barcode.length > 0) {
+                                var bList = tk.barcode
+                                var slices = Math.min(24, bList.length)
+                                ctx.globalAlpha = dark ? 0.38 : 0.44
+                                for (var bi = 0; bi < slices; ++bi) {
+                                    var t0 = bi / slices
+                                    var t1 = (bi + 1) / slices
+                                    var bx0 = x0 + 0.34 + (x1 - x0 - 0.68) * t0
+                                    var bx1 = x0 + 0.34 + (x1 - x0 - 0.68) * t1
+                                    var bp0 = proj(bx0, y0 + 0.86, z1)
+                                    var bp1 = proj(bx1, y0 + 0.86, z1)
+                                    var bp2 = proj(bx1, y0 + 0.56, z1)
+                                    var bp3 = proj(bx0, y0 + 0.56, z1)
+                                    ctx.fillStyle = String(bList[Math.floor((bi * bList.length) / slices)])
+                                    ctx.beginPath()
+                                    ctx.moveTo(bp0.x, bp0.y); ctx.lineTo(bp1.x, bp1.y)
+                                    ctx.lineTo(bp2.x, bp2.y); ctx.lineTo(bp3.x, bp3.y)
+                                    ctx.closePath(); ctx.fill()
+                                }
+                                ctx.globalAlpha = 1.0
+                            }
                             ctx.restore()
                         }
 
@@ -752,18 +865,26 @@ Item {
 
                     hitPolygons = nextHits
 
-                    // Exact RhineLabUI .archive-atmosphere subtle edge mist (NO rectangular box behind text!)
-                    var topMist = ctx.createLinearGradient(0, 0, 0, H * 0.38)
-                    topMist.addColorStop(0.0, dark ? "rgba(17,24,27,0.82)" : "rgba(232,229,225,0.58)")
+                    // Photographic RhineLabUI .archive-atmosphere studio mist veil (clears brand & perimeter softly!)
+                    var topMist = ctx.createLinearGradient(0, 0, 0, H * 0.42)
+                    topMist.addColorStop(0.0, dark ? "rgba(17,24,27,0.88)" : "rgba(232,229,225,0.74)")
+                    topMist.addColorStop(0.55, dark ? "rgba(17,24,27,0.32)" : "rgba(232,229,225,0.22)")
                     topMist.addColorStop(1.0, dark ? "rgba(17,24,27,0.0)"  : "rgba(232,229,225,0.0)")
                     ctx.fillStyle = topMist
-                    ctx.fillRect(0, 0, W, H * 0.38)
+                    ctx.fillRect(0, 0, W, H * 0.42)
 
-                    var botMist = ctx.createLinearGradient(0, H * 0.76, 0, H)
+                    var brandMist = ctx.createRadialGradient(W * 0.14, H * 0.16, 10, W * 0.14, H * 0.16, W * 0.28)
+                    brandMist.addColorStop(0.0, dark ? "rgba(17,24,27,0.72)" : "rgba(232,229,225,0.68)")
+                    brandMist.addColorStop(1.0, dark ? "rgba(17,24,27,0.0)"  : "rgba(232,229,225,0.0)")
+                    ctx.fillStyle = brandMist
+                    ctx.fillRect(0, 0, W * 0.45, H * 0.45)
+
+                    var botMist = ctx.createLinearGradient(0, H * 0.72, 0, H)
                     botMist.addColorStop(0.0, dark ? "rgba(17,24,27,0.0)"  : "rgba(232,229,225,0.0)")
-                    botMist.addColorStop(1.0, dark ? "rgba(17,24,27,0.88)" : "rgba(232,229,225,0.68)")
+                    botMist.addColorStop(0.55, dark ? "rgba(17,24,27,0.45)" : "rgba(232,229,225,0.34)")
+                    botMist.addColorStop(1.0, dark ? "rgba(17,24,27,0.92)" : "rgba(232,229,225,0.80)")
                     ctx.fillStyle = botMist
-                    ctx.fillRect(0, H * 0.76, W, H * 0.24)
+                    ctx.fillRect(0, H * 0.72, W, H * 0.28)
                 }
             }
 
@@ -1386,6 +1507,7 @@ Item {
             width: walletView.width
             height: walletView.height
             visible: walletView.swipeOffsetX < -1
+            wallActive: walletView.visible && walletView.pageIndex === 1 && !walletView.swipeDragging && !walletView.showcaseOpen
 
             onPlayFrameRequested: function(mp, ts, title) {
                 walletView.playMedia(mp, ts, false, title, 0)
@@ -1437,7 +1559,7 @@ Item {
     }
 
     // =========================================================================
-    // POP-UP TICKET + 4 UNIFORM-SIZE POKER-CARD FAN OVERLAY
+    // POP-UP TICKET + 4 UNIFORM-SIZE MUSEUM COTTON-RAG POKER FAN OVERLAY
     // =========================================================================
     TicketPokerFanOverlay {
         id: pokerOverlay
@@ -1446,6 +1568,9 @@ Item {
         }
         onDeleteRequested: function(id, title) {
             walletView.confirmDeleteTicket(id, title)
+        }
+        onSwipeToFilmStoryboards: function(mediaPath, title) {
+            walletView.enterFilmStoryboards(mediaPath, title)
         }
     }
 

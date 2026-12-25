@@ -56,6 +56,8 @@ Item {
         if (Theme.homeStyle === "welcome") return
         var maxScroll = Math.max(0, posterGrid.contentHeight - posterGrid.height)
         var target = posterGrid.originY + Math.min(libraryRevealY, maxScroll)
+        wheelGlideAnim.stop()
+        wheelAnimating = false
         if (Theme.reducedMotion) {
             posterGrid.contentY = target
         } else {
@@ -67,6 +69,8 @@ Item {
     }
 
     function scrollToHeroTop() {
+        wheelGlideAnim.stop()
+        wheelAnimating = false
         if (Theme.reducedMotion) {
             posterGrid.contentY = posterGrid.originY
         } else {
@@ -79,26 +83,54 @@ Item {
 
     property real wheelTargetY: 0
     property bool wheelAnimating: false
+    property double lastSnapMs: 0
 
     function clampScrollY(yVal) {
         var maxScroll = Math.max(0, posterGrid.contentHeight - posterGrid.height)
         return Math.max(posterGrid.originY, Math.min(posterGrid.originY + maxScroll, yVal))
     }
 
+    function triggerBallisticVertical(goingDown) {
+        var now = Date.now()
+        if (now - lastSnapMs < 240) return true
+        var relY = currentScrollY
+        if (Theme.homeStyle !== "welcome" && libraryRevealY > 40) {
+            if (goingDown && relY < libraryRevealY * 0.48) {
+                lastSnapMs = now
+                scrollToLibrary()
+                return true
+            }
+            if (!goingDown && relY > 4 && relY <= libraryRevealY + 36) {
+                lastSnapMs = now
+                scrollToHeroTop()
+                return true
+            }
+        }
+        return false
+    }
+
     function applySilkyWheel(pixelDy, angleDy) {
         var maxScroll = Math.max(0, posterGrid.contentHeight - posterGrid.height)
         if (maxScroll <= 1) return
-        heroScrollAnim.stop()
+
+        // Instant Hero <-> Library ballistic snap on first vertical nudge!
+        var dyVal = Math.abs(pixelDy) > 0 ? pixelDy : angleDy
+        if (Math.abs(dyVal) >= 8) {
+            var goingDown = dyVal < 0
+            if (triggerBallisticVertical(goingDown)) return
+        }
+
+        if (heroScrollAnim.running) return
         if (Math.abs(pixelDy) > 0) {
-            // 1:1 zero-damping native trackpad / two-finger touch tracking
+            // Fast 1:1 zero-damping native trackpad / two-finger touch tracking
             wheelGlideAnim.stop()
             wheelAnimating = false
-            posterGrid.contentY = clampScrollY(posterGrid.contentY - pixelDy)
+            posterGrid.contentY = clampScrollY(posterGrid.contentY - pixelDy * 1.35)
             wheelTargetY = posterGrid.contentY
         } else if (Math.abs(angleDy) > 0) {
-            // Crisp, light, zero-syrup mouse wheel glide (115ms OutQuad, accumulative)
+            // Fast, crisp mouse wheel glide (240px/notch, zero syrup)
             var base = wheelAnimating ? wheelTargetY : posterGrid.contentY
-            var step = -(angleDy / 120.0) * 116.0
+            var step = -(angleDy / 120.0) * 240.0
             wheelTargetY = clampScrollY(base + step)
             if (Theme.reducedMotion) {
                 posterGrid.contentY = wheelTargetY
@@ -116,8 +148,8 @@ Item {
         id: wheelGlideAnim
         target: posterGrid
         property: "contentY"
-        duration: 115
-        easing.type: Easing.OutQuad
+        duration: 120
+        easing.type: Easing.OutExpo
         onStopped: libView.wheelAnimating = false
     }
 
@@ -125,8 +157,9 @@ Item {
         id: heroScrollAnim
         target: posterGrid
         property: "contentY"
-        duration: 340
-        easing.type: Easing.OutCubic
+        duration: 280
+        easing.type: Easing.OutBack
+        easing.overshoot: 0.42
     }
 
     // Keyboard navigation on the full-screen Hero showcase (yields to any focused TextInput)
@@ -402,10 +435,10 @@ Item {
         cellHeight: libView.cardHeight + (libView.listMode ? 8 : (libView.lightTableMode ? 8 : 20))
         cacheBuffer: 640
         boundsBehavior: Flickable.StopAtBounds
-        flickDeceleration: 2400
-        maximumFlickVelocity: 4800
+        flickDeceleration: 1800
+        maximumFlickVelocity: 7500
         model: hub.libraryModel
-        footer: Item { width: 1; height: Math.max(72, Math.round(libView.height * 0.22)) }
+        footer: Item { width: 1; height: Math.max(120, Math.round(libView.height * 0.34)) }
 
         onMovementStarted: { heroScrollAnim.stop(); wheelGlideAnim.stop(); libView.wheelAnimating = false }
         onContentYChanged: {
@@ -422,7 +455,7 @@ Item {
             }
         }
 
-        // Root silky wheel / touchpad two-finger scroll handler (never swallowed by nested carousels!)
+        // Root silky wheel / touchpad two-finger 4-way handler (instant Hero snap + fast wheel!)
         WheelHandler {
             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.TouchScreen
             onWheel: function(event) {
@@ -432,9 +465,9 @@ Item {
                 var ay = event.angleDelta ? event.angleDelta.y : 0
                 var absX = Math.abs(px) > 0 ? Math.abs(px) : Math.abs(ax)
                 var absY = Math.abs(py) > 0 ? Math.abs(py) : Math.abs(ay)
-                var horizontalIntent = (absX > absY * 1.35 && absX > 10)
-                                       || ((event.modifiers & Qt.ShiftModifier) && absY > 10)
-                if (horizontalIntent && libView.heroPool.length > 1 && libView.currentScrollY < libView.heroFullHeight * 0.72) {
+                var horizontalIntent = (absX > absY * 1.25 && absX > 6)
+                                       || ((event.modifiers & Qt.ShiftModifier) && absY > 6)
+                if (horizontalIntent && libView.heroPool.length > 1 && libView.currentScrollY < libView.heroFullHeight * 0.78) {
                     event.accepted = true
                     if (!heroWheelCooldown.running) {
                         var delta = absX > absY ? (Math.abs(px) > 0 ? px : ax) : (Math.abs(py) > 0 ? py : ay)
@@ -448,30 +481,112 @@ Item {
             }
         }
 
-        // Middle-mouse button 1:1 vertical drag scrolling (zero damping!)
-        MouseArea {
-            z: 30
-            anchors.fill: parent
-            acceptedButtons: Qt.MiddleButton
-            property real lastDragY: 0
-            onPressed: function(m) {
-                lastDragY = m.y
+        // Shared 4-Way Snappy Gesture Helper (Middle-Button Mouse + Touchscreen Finger)
+        Item {
+            id: gestureLogic
+            property string lockAxis: ""
+            property bool firedAction: false
+            property real startX: 0
+            property real startY: 0
+            property real lastY: 0
+            property double lastMs: 0
+            property real velY: 0
+
+            function begin(px, py) {
+                lockAxis = ""
+                firedAction = false
+                startX = px
+                startY = py
+                lastY = py
+                lastMs = Date.now()
+                velY = 0
                 heroScrollAnim.stop()
                 wheelGlideAnim.stop()
                 libView.wheelAnimating = false
             }
-            onPositionChanged: function(m) {
-                if (pressedButtons & Qt.MiddleButton) {
-                    var dy = lastDragY - m.y
-                    lastDragY = m.y
-                    posterGrid.contentY = libView.clampScrollY(posterGrid.contentY + dy)
+
+            function move(px, py) {
+                var dx = px - startX
+                var dy = py - startY
+                if (lockAxis === "" && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
+                    lockAxis = (Math.abs(dx) > Math.abs(dy) * 1.12) ? "x" : "y"
+                }
+                if (lockAxis === "x") {
+                    if (!firedAction && Math.abs(dx) >= 22 && libView.heroPool.length > 1) {
+                        firedAction = true
+                        libView.stepHero(dx < 0 ? 1 : -1)
+                    }
+                } else if (lockAxis === "y") {
+                    if (!firedAction && Math.abs(dy) >= 18) {
+                        if (libView.triggerBallisticVertical(dy < 0)) {
+                            firedAction = true
+                            return
+                        }
+                    }
+                    if (!firedAction) {
+                        var now = Date.now()
+                        var dt = Math.max(4, now - lastMs)
+                        var stepY = lastY - py
+                        velY = ((py - lastY) / dt) * 1000.0
+                        lastY = py
+                        lastMs = now
+                        posterGrid.contentY = libView.clampScrollY(posterGrid.contentY + stepY * 1.35)
+                    }
                 }
             }
+
+            function finish() {
+                if (lockAxis === "y" && !firedAction && Math.abs(velY) > 180) {
+                    var coast = -velY * 0.22
+                    libView.wheelTargetY = libView.clampScrollY(posterGrid.contentY + coast)
+                    if (!Theme.reducedMotion) {
+                        wheelGlideAnim.stop()
+                        wheelGlideAnim.from = posterGrid.contentY
+                        wheelGlideAnim.to = libView.wheelTargetY
+                        libView.wheelAnimating = true
+                        wheelGlideAnim.start()
+                    } else {
+                        posterGrid.contentY = libView.wheelTargetY
+                    }
+                }
+                lockAxis = ""
+                firedAction = false
+            }
+        }
+
+        DragHandler {
+            id: middleBtnGesture
+            enabled: !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
+            target: null
+            acceptedButtons: Qt.MiddleButton
+            acceptedDevices: PointerDevice.Mouse
+            dragThreshold: 6
+            grabPermissions: PointerHandler.CanTakeOverFromItems | PointerHandler.CanTakeOverFromHandlersOfDifferentType
+            onActiveChanged: {
+                if (active) gestureLogic.begin(centroid.position.x, centroid.position.y)
+                else gestureLogic.finish()
+            }
+            onCentroidChanged: if (active) gestureLogic.move(centroid.position.x, centroid.position.y)
+        }
+
+        DragHandler {
+            id: touchScreenGesture
+            enabled: !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
+            target: null
+            acceptedButtons: Qt.LeftButton
+            acceptedDevices: PointerDevice.TouchScreen
+            dragThreshold: 8
+            grabPermissions: PointerHandler.CanTakeOverFromItems | PointerHandler.CanTakeOverFromHandlersOfDifferentType
+            onActiveChanged: {
+                if (active) gestureLogic.begin(centroid.position.x, centroid.position.y)
+                else gestureLogic.finish()
+            }
+            onCentroidChanged: if (active) gestureLogic.move(centroid.position.x, centroid.position.y)
         }
 
         Timer {
             id: heroWheelCooldown
-            interval: 260
+            interval: 210
             repeat: false
         }
 
@@ -499,7 +614,7 @@ Item {
                     orientation: ListView.Horizontal
                     snapMode: ListView.SnapOneItem
                     highlightRangeMode: ListView.StrictlyEnforceRange
-                    highlightMoveDuration: Theme.reducedMotion ? 0 : 340
+                    highlightMoveDuration: Theme.reducedMotion ? 0 : 240
                     highlightMoveVelocity: -1
                     boundsBehavior: Flickable.StopAtBounds
                     interactive: false

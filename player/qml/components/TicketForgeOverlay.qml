@@ -88,12 +88,12 @@ Item {
     readonly property bool hasLocalFilm: mediaPath.length > 0 && mediaPath.indexOf("http://") !== 0 && mediaPath.indexOf("https://") !== 0
 
     readonly property var materialCatalog: [
-        { id: "classic", name: "IMAX 箔金",  tag: "IMAX · PASS",  swatch: "#11131a", rim: "#f3d285", desc: "黑金拉丝箔" },
-        { id: "swiss",   name: "棉纸压纹",   tag: "CRITERION",    swatch: "#f6f3eb", rim: "#be123c", desc: "美术馆棉纸" },
-        { id: "film",    name: "35mm 胶片",  tag: "35MM · REEL",  swatch: "#0b0f19", rim: "#fbbf24", desc: "透光赛璐珞" },
-        { id: "hanken",  name: "映画半券",   tag: "映画鑑賞券",   swatch: "#f4efe2", rim: "#b91c1c", desc: "日式和纸朱印" },
-        { id: "holo",    name: "全息镭射",   tag: "HOLO · PRISM", swatch: "#0e1426", rim: "#7dd3fc", desc: "薄膜分光衍射" },
-        { id: "velvet",  name: "暗银丝绒",   tag: "VELVET · AG",  swatch: "#13151b", rim: "#cbd5e1", desc: "微绒铂银细线" }
+        { id: "swiss",   name: "棉纸压纹",   tag: "COTTON · 350G", swatch: "#f6f2e8", rim: "#8f2b2b", desc: "美术馆 350g 棉纸" },
+        { id: "classic", name: "黑卡哑金",   tag: "BLACK · FOIL",  swatch: "#141312", rim: "#c9a66b", desc: "400g 黑棉纸哑金" },
+        { id: "hanken",  name: "越前和纸",   tag: "越前和紙",      swatch: "#f0e9da", rim: "#9b2c2c", desc: "桑皮手工长纤维" },
+        { id: "holo",    name: "云母珠光",   tag: "PEARL · MICA",  swatch: "#eeece6", rim: "#8c8a82", desc: "矿物贝母丝光纸" },
+        { id: "film",    name: "银盐暗房",   tag: "SILVER · 35MM", swatch: "#171614", rim: "#b5aea0", desc: "暗房巴里塔印相" },
+        { id: "velvet",  name: "精装亚麻",   tag: "LINEN · CLOTH", swatch: "#1d1e20", rim: "#9fa4ad", desc: "典藏书布经纬纹" }
     ]
 
     function materialMeta(matId) {
@@ -134,9 +134,9 @@ Item {
         finalTimestampSec = initialTimestampSec
         finalAccentColor = "#d99a26"
 
-        selectedMaterial = (hub.settings && hub.settings.ticketTheme) ? String(hub.settings.ticketTheme) : "classic"
+        selectedMaterial = (hub.settings && hub.settings.ticketTheme) ? String(hub.settings.ticketTheme) : "swiss"
         if (selectedMaterial === "obsidian") selectedMaterial = "velvet"
-        renderedMaterial = "classic"
+        renderedMaterial = "swiss"
         materialApplied = false
         rollerProgress = 0.0
         rollerActive = false
@@ -1020,7 +1020,7 @@ Item {
             Rectangle {
                 id: liveTicket
                 anchors.fill: parent
-                radius: 15
+                radius: 8
                 clip: true
 
                 readonly property bool isSwiss: forge.materialApplied && forge.renderedMaterial === "swiss"
@@ -1028,38 +1028,39 @@ Item {
                 readonly property bool isHanken: forge.materialApplied && forge.renderedMaterial === "hanken"
                 readonly property bool isHolo: forge.materialApplied && forge.renderedMaterial === "holo"
                 readonly property bool isVelvet: forge.materialApplied && forge.renderedMaterial === "velvet"
-                readonly property bool isLightStock: isSwiss || isHanken
+                readonly property bool isLightStock: isSwiss || isHanken || isHolo
                 readonly property real matMode: isSwiss ? 1.0 : (isFilm ? 2.0 : (isHanken ? 3.0 : (isHolo ? 4.0 : (isVelvet ? 5.0 : 0.0))))
 
-                color: !forge.materialApplied ? "#13151d"
-                       : (isSwiss ? "#f6f3eb" : (isFilm ? "#0b0f19" : (isHanken ? "#f4efe2" : (isHolo ? "#0d101b" : (isVelvet ? "#111217" : "#11131a")))))
-                border.width: 1.5
+                color: !forge.materialApplied ? "#151412"
+                       : (isSwiss ? "#f6f2e8" : (isFilm ? "#171614" : (isHanken ? "#f0e9da" : (isHolo ? "#eeece6" : (isVelvet ? "#1d1e20" : "#141312")))))
+                border.width: 1
                 border.color: (forge.stage === "title" && ticketStampMa.containsMouse)
-                              ? "#f3d285"
-                              : (!forge.materialApplied ? "#4ce6c27a"
-                                 : (isSwiss ? "#d8d2c5" : (isFilm ? "#66fbbf24" : (isHanken ? "#c9bea6" : (isHolo ? "#777dd3fc" : (isVelvet ? "#66cbd5e1" : "#66e6c27a"))))))
+                              ? "#c9a66b"
+                              : (!forge.materialApplied ? "#42c9a66b"
+                                 : (isSwiss ? "#d6cfc0" : (isFilm ? "#3a3731" : (isHanken ? "#cec3ae" : (isHolo ? "#d3d1c9" : (isVelvet ? "#3c3e44" : "#3f382c"))))))
                 Behavior on color { ColorAnimation { duration: 300 } }
                 Behavior on border.color { ColorAnimation { duration: 220 } }
 
-                // Velvet silver filigree inner hairline
+                // Letterpress inner blind-embossed frame
                 Rectangle {
-                    visible: liveTicket.isVelvet
-                    anchors.fill: parent; anchors.margins: 6; radius: 10
-                    color: "transparent"; border.width: 1; border.color: "#2ce2e8f0"; z: 8
+                    visible: forge.materialApplied
+                    anchors.fill: parent; anchors.margins: 6; radius: 4
+                    color: "transparent"; border.width: 1
+                    border.color: liveTicket.isLightStock ? "#1c171614" : "#1cf2ede4"; z: 8
                 }
 
-                // 35mm Sprockets when "film" material active
+                // Subtle monochrome darkroom sprockets when "film" stock active
                 Row {
                     visible: liveTicket.isFilm
                     anchors.top: parent.top; anchors.topMargin: 4; anchors.horizontalCenter: parent.horizontalCenter
                     spacing: 18; z: 8
-                    Repeater { model: 15; Rectangle { width: 9; height: 4; radius: 1.5; color: "#44fbbf24" } }
+                    Repeater { model: 15; Rectangle { width: 7; height: 3; radius: 0.5; color: "#38d8d1c2" } }
                 }
                 Row {
                     visible: liveTicket.isFilm
                     anchors.bottom: parent.bottom; anchors.bottomMargin: 4; anchors.horizontalCenter: parent.horizontalCenter
                     spacing: 18; z: 8
-                    Repeater { model: 15; Rectangle { width: 9; height: 4; radius: 1.5; color: "#44fbbf24" } }
+                    Repeater { model: 15; Rectangle { width: 7; height: 3; radius: 0.5; color: "#38d8d1c2" } }
                 }
 
                 // Perforated boarding-pass side notches

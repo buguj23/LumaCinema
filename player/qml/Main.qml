@@ -343,11 +343,19 @@ Window {
             if (route === "theme:light") { Theme.applyThemePreference("light", desktop.systemDark); return }
             if (route === "theme:dark") { Theme.applyThemePreference("dark", desktop.systemDark); return }
             if (route === "theme:system") { Theme.applyThemePreference("system", desktop.systemDark); return }
-            if (route === "tickets:archive" || route === "tickets:folia" || route === "tickets:mosaic") {
+            if (route === "tickets:archive" || route === "tickets:folia" || route === "tickets:folia_film" || route === "tickets:mosaic") {
                 ticketForge.dismiss()
                 win.currentRoute = "tickets"
                 var mode = route.split(":")[1]
-                Qt.callLater(function() { if (ticketsLoader.item) ticketsLoader.item.setWalletMode(mode) })
+                Qt.callLater(function() {
+                    if (!ticketsLoader.item) return
+                    if (mode === "folia_film") {
+                        var tk = ticketsLoader.item.activeTicket
+                        ticketsLoader.item.enterFilmStoryboards(tk ? String(tk.path || "") : "", tk ? String(tk.title || "") : "")
+                    } else {
+                        ticketsLoader.item.setWalletMode(mode)
+                    }
+                })
                 return
             }
             if (route === "tickets:poker" || route.indexOf("tickets:showcase") === 0) {

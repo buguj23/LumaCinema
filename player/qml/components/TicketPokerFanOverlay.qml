@@ -1,14 +1,16 @@
 import QtQuick
 import QtQuick.Layouts
 
-// LumaCinema v0.7 — Ticket Extraction + Uniform-Size Poker-Card Fan Overlay
-// Triggered when clicking a RhineLab 3D archive slab (or ACCESS FILE / Enter):
-//   1. The forged 6-material physical ticket pops out cleanly at top-center (revealing the movie still)
-//   2. Four strictly UNIFORM-SIZE collector cards fan out below in a curved poker-hand arc:
-//      - Card 01: Movie Still + Replay / Jump-to-Frame / Download 2x PNG / Live 6-Material Switch
-//      - Card 02: Rating (keyboard-accessible 1..5 stars) + Inline Editable Review Note + 96-Slice Barcode
-//      - Card 03: Rotating Vinyl Record Player (film still label + brass tonearm + real RMS soundtrack playback)
-//      - Card 04: Random Film Sound Echo (real 16-band RMS acoustic matrix + click to draw random film audio)
+// LumaCinema v0.7 — Museum Cotton-Rag Ticket Extraction & 4 Uniform-Size Poker Fan Cards
+// Triggered when clicking a ticket slab in RhineLab (or ACCESS FILE / Enter):
+//   - Top-center: full unclipped 6-material physical ticket rises cleanly into focus
+//   - Bottom arc: 4 strictly UNIFORM-SIZE tactile cotton-rag collector cards fan out with real paper depth:
+//       01 · STILL   — Gallery passe-partout print + 6 museum archival paper swatches + replay/export
+//       02 · REVIEW  — Signed critic's ruled stationery card (keyboard 5-star rating + inline note + 96-slice DNA)
+//       03 · VINYL   — Precision recessed turntable with dual-cone lacquer sheen, circular still label & brass tonearm
+//       04 · ECHO    — Studio dB graduated acoustic monitor + 16-band real RMS needles + random 20s film sound
+//   - Context-Aware Swipe: press-and-hold swipe LEFT while inspecting a ticket -> glides straight into
+//     Folia Storyboard Wall filtered specifically to THIS ticket's film!
 Item {
     id: fanOverlay
     anchors.fill: parent
@@ -27,13 +29,21 @@ Item {
     property bool open: false
     property var ticketData: ({})
     property int serialIndex: 1
-    property real fanProgress: 0.0      // 0 = stacked behind ticket, 1 = full poker fan spread
-    property int activeCardIdx: -1      // -1 = natural fan, 0..3 = lifted/focused card
+    property real fanProgress: 0.0
+    property int activeCardIdx: -1
     property int hoveredCardIdx: -1
     property bool editingReview: false
 
+    // Press-and-hold left swipe tracking (slides into THIS ticket's film storyboard wall!)
+    property bool leftSwiping: false
+    property real leftSwipeDx: 0.0
+    property real swipeStartX: 0.0
+    property real swipeLastX: 0.0
+    property double swipeLastMs: 0
+    property real swipeVelX: 0.0
+
     // Live editable ticket fields
-    property string liveMaterial: "classic"
+    property string liveMaterial: "swiss"
     property string liveStillPath: ""
     property double liveStillTimestampSec: -1.0
     property string editTitle: ""
@@ -43,14 +53,14 @@ Item {
     property bool exportingClean: false
     property string pendingExportAction: ""
 
-    // Audio visual state (distinguishes Card 03 Vinyl OST vs Card 04 Random Echo!)
-    property string lastAudioMode: "vinyl" // "vinyl" | "random"
+    // Audio visual state (Card 03 Vinyl OST vs Card 04 Random Echo)
+    property string lastAudioMode: "vinyl"
     property real vinylSpinDeg: 0.0
     property real vizPhase: 0.0
-    property var currentWaveform: []
 
     signal playRequested(string path, double resumeSec, string title, int sourceId)
     signal deleteRequested(int id, string title)
+    signal swipeToFilmStoryboards(string mediaPath, string title)
     signal dismissed()
 
     readonly property var activeData: ticketData || ({})
@@ -62,35 +72,45 @@ Item {
     readonly property bool vinylPlaying: isThisAudio && ticketAudio.playing && lastAudioMode === "vinyl"
     readonly property bool randomPlaying: isThisAudio && ticketAudio.playing && lastAudioMode === "random"
 
-    // Strict RhineLab Light/Dark surface tokens (matching LBEILC/RhineLabUI theme.css)
-    readonly property color veilColor:     Theme.darkMode ? "#f211181b" : "#f2e8e5e1"
-    readonly property color cardBg:        Theme.darkMode ? "#161f24" : "#f4f2ed"
-    readonly property color cardBgRaised:  Theme.darkMode ? "#1b262c" : "#faf9f5"
-    readonly property color cardBorder:    Theme.darkMode ? "#536166" : "#bdb8ad"
-    readonly property color cardBorderHi:  Theme.darkMode ? "#c5a16b" : "#080a08"
-    readonly property color ink1:          Theme.darkMode ? "#e0e3dc" : "#080a08"
-    readonly property color ink2:          Theme.darkMode ? "#a6b0b1" : "#626059"
-    readonly property color ink3:          Theme.darkMode ? "#6d787b" : "#888379"
-    readonly property color accentInk:     Theme.darkMode ? "#c5a16b" : "#8f6734"
+    // Tactile Museum Cotton-Rag Palette (Warm Gallery Rag Light / Warm Obsidian Cotton Dark — ZERO sterile teal!)
+    readonly property color veilColor:      Theme.darkMode ? "#f3101518" : "#f3e8e5e1"
+    readonly property color paperBg:        Theme.darkMode ? "#181715" : "#f7f4ec"
+    readonly property color paperBgAlt:     Theme.darkMode ? "#131210" : "#efeae0"
+    readonly property color paperEdge:      Theme.darkMode ? "#38342d" : "#d6cfc0"
+    readonly property color paperInnerRule: Theme.darkMode ? "#26231e" : "#e4decf"
+    readonly property color paperHiEdge:    Theme.darkMode ? "#c8a566" : "#8c652c"
+    readonly property color ink1:           Theme.darkMode ? "#f2ede4" : "#181714"
+    readonly property color ink2:           Theme.darkMode ? "#ada69a" : "#5a554c"
+    readonly property color ink3:           Theme.darkMode ? "#777166" : "#8c867a"
+    readonly property color brass:          Theme.darkMode ? "#c8a566" : "#966d32"
+    readonly property color sealRed:        Theme.darkMode ? "#c25048" : "#9b2c2c"
+    readonly property color shadowColor:    Theme.darkMode ? "#80000000" : "#22181510"
 
-    // STRICT UNIFORM DIMENSIONS FOR ALL 4 POKER CARDS (clear spacing so zero controls get covered!)
-    readonly property real cardW: Math.min(242, Math.max(192, Math.floor((fanOverlay.width - 120) / 4.35)))
-    readonly property real cardH: Math.min(324, Math.max(252, Math.round(cardW * 1.34)))
-    readonly property real spreadStep: Math.min(cardW * 1.05, (fanOverlay.width - cardW - 56) / 3.0)
+    // STRICTLY UNIFORM DIMENSIONS FOR ALL 4 POKER COLLECTOR CARDS
+    readonly property real cardW: Math.min(244, Math.max(194, Math.floor((fanOverlay.width - 116) / 4.35)))
+    readonly property real cardH: Math.min(326, Math.max(254, Math.round(cardW * 1.34)))
+    readonly property real spreadStep: Math.min(cardW * 1.05, (fanOverlay.width - cardW - 52) / 3.0)
 
     readonly property var materialCatalog: [
-        { id: "classic", name: "IMAX 箔金",  swatch: "#11131a", rim: "#d5a348" },
-        { id: "swiss",   name: "棉纸压纹",   swatch: "#f6f3eb", rim: "#be123c" },
-        { id: "film",    name: "35mm 胶片",  swatch: "#0b0f19", rim: "#f59e0b" },
-        { id: "hanken",  name: "映画半券",   swatch: "#f4efe2", rim: "#b91c1c" },
-        { id: "holo",    name: "全息镭射",   swatch: "#0e1426", rim: "#38bdf8" },
-        { id: "velvet",  name: "暗银丝绒",   swatch: "#13151b", rim: "#cbd5e1" }
+        { id: "swiss",   name: "棉纸压纹", swatch: "#f6f2e8", rim: "#8f2b2b" },
+        { id: "classic", name: "黑卡哑金", swatch: "#141312", rim: "#c9a66b" },
+        { id: "hanken",  name: "越前和纸", swatch: "#f0e9da", rim: "#9b2c2c" },
+        { id: "holo",    name: "云母珠光", swatch: "#eeece6", rim: "#8c8a82" },
+        { id: "film",    name: "银盐暗房", swatch: "#171614", rim: "#b5aea0" },
+        { id: "velvet",  name: "精装亚麻", swatch: "#1d1e20", rim: "#9fa4ad" }
     ]
+
+    function materialName(id) {
+        for (var i = 0; i < materialCatalog.length; ++i) {
+            if (materialCatalog[i].id === id) return materialCatalog[i].name
+        }
+        return "棉纸压纹"
+    }
 
     function present(data, serial) {
         ticketData = data || ({})
         serialIndex = serial || 1
-        var m = String(activeData.materialTheme || "classic")
+        var m = String(activeData.materialTheme || "swiss")
         liveMaterial = (m === "obsidian") ? "velvet" : m
         liveStillPath = String(activeData.stillPath || "")
         liveStillTimestampSec = (activeData.stillTimestampSec !== undefined && activeData.stillTimestampSec !== null)
@@ -102,6 +122,8 @@ Item {
         hoveredCardIdx = -1
         editingReview = false
         pressWipeAmt = 0.0
+        leftSwiping = false
+        leftSwipeDx = 0.0
         open = true
 
         fanOpenAnim.stop()
@@ -118,78 +140,70 @@ Item {
         editingReview = false
         activeCardIdx = -1
         hoveredCardIdx = -1
+        leftSwiping = false
+        leftSwipeDx = 0.0
         open = false
         dismissed()
     }
 
-    function applyMaterial(matId) {
-        if (liveMaterial === matId) return
-        liveMaterial = matId
-        if (!Theme.reducedMotion) reEmbossAnim.restart()
-        if (ticketId > 0) hub.updateTicket(ticketId, { materialTheme: matId })
+    function persistEdits() {
+        if (ticketId <= 0) return
+        hub.updateTicket(ticketId, editTitle.trim() || String(activeData.title || ""), editRating, editNote, liveMaterial, liveStillPath, liveStillTimestampSec)
+        hub.refreshTickets()
     }
 
-    function saveReviewEdits() {
-        editingReview = false
-        if (ticketId <= 0) return
-        hub.updateTicket(ticketId, {
-            title: editTitle.trim() || activeData.title || "观影票根",
-            note: editNote.trim(),
-            rating: editRating
-        })
+    function switchMaterial(matId) {
+        if (liveMaterial === matId) return
+        liveMaterial = matId
+        hub.setSetting("ticketTheme", matId)
+        if (!Theme.reducedMotion) {
+            pressWipeAnim.stop()
+            pressWipeAnim.restart()
+        }
+        persistEdits()
     }
 
     function triggerAudio(mode) {
         if (!hasPlayablePath) return
-        if (mode === "vinyl" && isThisAudio && lastAudioMode === "vinyl") {
+        var wantRandom = (mode === "random")
+        if (!wantRandom && isThisAudio && lastAudioMode === "vinyl") {
             ticketAudio.togglePlay()
             return
         }
         lastAudioMode = mode
         ticketAudio.setLoading(true)
-        var isRandom = (mode === "random")
-        var ts = isRandom ? -1.0 : (liveStillTimestampSec >= 0 ? liveStillTimestampSec : -1.0)
-        hub.extractTicketAudioClip(ticketId, String(activeData.path), editTitle || String(activeData.title || ""), ts, isRandom, 20.0)
+        var ts = wantRandom ? -1.0 : (liveStillTimestampSec >= 0 ? liveStillTimestampSec : -1.0)
+        hub.extractTicketAudioClip(ticketId, String(activeData.path || ""), editTitle || String(activeData.title || ""), ts, wantRandom, 20.0)
     }
 
-    function triggerTicketExport(action) {
+    function triggerCleanExport(action) {
         exportingClean = true
         pendingExportAction = action
-        exportDelay.restart()
-        exportSafety.restart()
-    }
-
-    NumberAnimation {
-        id: fanOpenAnim
-        target: fanOverlay
-        property: "fanProgress"
-        from: 0.0; to: 1.0
-        duration: 460
-        easing.type: Easing.OutExpo
-    }
-
-    SequentialAnimation {
-        id: reEmbossAnim
-        NumberAnimation { target: fanOverlay; property: "pressWipeAmt"; from: 0.02; to: 0.98; duration: 460; easing.type: Easing.OutCubic }
-        ScriptAction { script: fanOverlay.pressWipeAmt = 0.0 }
+        exportDelayTimer.restart()
+        exportSafetyTimer.restart()
     }
 
     Timer {
-        id: exportDelay
-        interval: 36; repeat: false
+        id: exportDelayTimer
+        interval: 32; repeat: false
         onTriggered: {
             if (fanOverlay.pendingExportAction === "copy") desktop.copyItemImage(poppedTicketCard)
             else if (fanOverlay.pendingExportAction === "png") desktop.exportItemToPng(poppedTicketCard, fanOverlay.editTitle || "ticket", false)
             fanOverlay.pendingExportAction = ""
         }
     }
-    Timer { id: exportSafety; interval: 1500; repeat: false; onTriggered: fanOverlay.exportingClean = false }
+
+    Timer {
+        id: exportSafetyTimer
+        interval: 1400; repeat: false
+        onTriggered: fanOverlay.exportingClean = false
+    }
 
     Connections {
         target: desktop
         function onItemGrabFinished() {
             if (fanOverlay.exportingClean) {
-                exportSafety.stop()
+                exportSafetyTimer.stop()
                 fanOverlay.exportingClean = false
             }
         }
@@ -198,858 +212,1154 @@ Item {
     Connections {
         target: hub
         function onTicketAudioClipReady(ok, tid, title, audioPath, timestampSec, clipDurationSec, waveform, errorMsg) {
-            if (!fanOverlay.open || tid !== fanOverlay.ticketId) return
+            if (!fanOverlay.open) return
             ticketAudio.setLoading(false)
             if (ok && audioPath && audioPath.length > 0) {
-                fanOverlay.currentWaveform = waveform || []
-                ticketAudio.playClip(tid, title, audioPath, timestampSec, fanOverlay.currentWaveform)
+                ticketAudio.playClip(tid, title, audioPath, timestampSec, waveform || [])
             }
         }
     }
 
-    // 30fps visualizer & vinyl platter spin ONLY when playing audio inside this overlay!
-    Timer {
-        id: audioAnimTimer
-        interval: 33
-        running: fanOverlay.open && fanOverlay.isThisAudio && ticketAudio.playing && !Theme.reducedMotion
-        repeat: true
+    // Smooth vinyl rotation + live acoustic oscilloscope repaint ONLY while playing (0% idle CPU!)
+    FrameAnimation {
+        running: fanOverlay.open && (fanOverlay.vinylPlaying || fanOverlay.randomPlaying)
         onTriggered: {
-            if (fanOverlay.vinylPlaying) fanOverlay.vinylSpinDeg = (fanOverlay.vinylSpinDeg + 1.65) % 360.0
-            fanOverlay.vizPhase += 0.06 + ticketAudio.energyLevel * 0.07
-            vinylRingCanvas.requestPaint()
-            randomEchoCanvas.requestPaint()
+            if (fanOverlay.vinylPlaying && !Theme.reducedMotion) {
+                fanOverlay.vinylSpinDeg = (fanOverlay.vinylSpinDeg + frameTime * 42.0) % 360.0
+                vinylRingCanvas.requestPaint()
+            }
+            if (fanOverlay.randomPlaying) {
+                fanOverlay.vizPhase += frameTime * 6.0
+                randomEchoCanvas.requestPaint()
+            }
         }
     }
 
-    // =========================================================================
-    // RHINELAB ATMOSPHERIC VEIL (click outside returns cleanly to 3D archive)
-    // =========================================================================
+    NumberAnimation {
+        id: fanOpenAnim
+        target: fanOverlay
+        property: "fanProgress"
+        from: 0.0; to: 1.0
+        duration: 420
+        easing.type: Easing.OutExpo
+    }
+
+    SequentialAnimation {
+        id: pressWipeAnim
+        NumberAnimation { target: fanOverlay; property: "pressWipeAmt"; from: 0.01; to: 0.99; duration: 480; easing.type: Easing.InOutCubic }
+        ScriptAction { script: fanOverlay.pressWipeAmt = 0.0 }
+    }
+
+    // Press-and-Hold Left Swipe while inspecting a ticket -> THIS film's Storyboard Wall!
+    DragHandler {
+        id: ticketToStoryboardSwipe
+        enabled: fanOverlay.open && !fanOverlay.editingReview
+        target: null
+        xAxis.enabled: true
+        yAxis.enabled: false
+        acceptedButtons: Qt.LeftButton
+        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchScreen | PointerDevice.TouchPad
+        dragThreshold: 14
+        grabPermissions: PointerHandler.CanTakeOverFromItems | PointerHandler.CanTakeOverFromHandlersOfDifferentType
+
+        onActiveChanged: {
+            if (active) {
+                fanOverlay.leftSwiping = true
+                fanOverlay.swipeStartX = centroid.position.x
+                fanOverlay.swipeLastX = centroid.position.x
+                fanOverlay.swipeLastMs = Date.now()
+                fanOverlay.swipeVelX = 0
+                fanOverlay.leftSwipeDx = 0
+            } else if (fanOverlay.leftSwiping) {
+                var dx = centroid.position.x - fanOverlay.swipeStartX
+                var commitDist = Math.max(96, Math.min(168, Math.round(fanOverlay.width * 0.16)))
+                var shouldOpenFilmStoryboards = (-dx >= commitDist || (-dx >= 60 && fanOverlay.swipeVelX < -420))
+                fanOverlay.leftSwiping = false
+                fanOverlay.leftSwipeDx = 0
+                if (shouldOpenFilmStoryboards) {
+                    var mp = String(fanOverlay.activeData.path || "")
+                    var tt = fanOverlay.editTitle || String(fanOverlay.activeData.title || "")
+                    fanOverlay.dismiss()
+                    fanOverlay.swipeToFilmStoryboards(mp, tt)
+                }
+            }
+        }
+
+        onCentroidChanged: {
+            if (!active || !fanOverlay.leftSwiping) return
+            var now = Date.now()
+            var dt = Math.max(4, now - fanOverlay.swipeLastMs)
+            fanOverlay.swipeVelX = ((centroid.position.x - fanOverlay.swipeLastX) / dt) * 1000.0
+            fanOverlay.swipeLastX = centroid.position.x
+            fanOverlay.swipeLastMs = now
+            var dx = centroid.position.x - fanOverlay.swipeStartX
+            fanOverlay.leftSwipeDx = dx < 0 ? Math.max(-fanOverlay.width * 0.55, dx) : (dx * 0.10)
+        }
+    }
+
+    Behavior on leftSwipeDx {
+        enabled: !fanOverlay.leftSwiping && !Theme.reducedMotion
+        NumberAnimation { duration: 240; easing.type: Easing.OutExpo }
+    }
+
+    // Backdrop veil (click outside dismisses)
     Rectangle {
         anchors.fill: parent
         color: fanOverlay.veilColor
         MouseArea {
             anchors.fill: parent
-            onClicked: {
-                if (fanOverlay.editingReview) fanOverlay.saveReviewEdits()
-                else fanOverlay.dismiss()
-            }
+            onClicked: fanOverlay.dismiss()
         }
     }
 
-    // Top Header Bar (exact RhineLab flat borderless back-button + delete action)
+    // Sliding content wrapper (tracks 1:1 with left swipe into film storyboards!)
     Item {
-        z: 50
-        anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
-        anchors.topMargin: 60; anchors.leftMargin: 32; anchors.rightMargin: 32
-        height: 36
+        id: contentCarrier
+        anchors.fill: parent
+        x: Math.round(fanOverlay.leftSwipeDx)
 
-        // Exact RhineLab .back-button
-        Row {
-            anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-            spacing: 14
-            Text {
-                text: "←"
-                color: backMa.containsMouse ? fanOverlay.accentInk : fanOverlay.ink1
-                font.pixelSize: 18
-                anchors.verticalCenter: parent.verticalCenter
-            }
-            Text {
-                text: "返回档案阵列"
-                color: backMa.containsMouse ? fanOverlay.accentInk : fanOverlay.ink1
-                font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium; font.letterSpacing: 0.8
-                anchors.verticalCenter: parent.verticalCenter
-            }
-            Rectangle {
-                height: 20; width: 32; color: "transparent"
-                border.width: 1; border.color: fanOverlay.cardBorder
-                anchors.verticalCenter: parent.verticalCenter
-                Text { anchors.centerIn: parent; text: "ESC"; color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 9 }
-            }
-            MouseArea {
-                id: backMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                onClicked: fanOverlay.dismiss()
-            }
-        }
+        // =====================================================================
+        // TOP HEADER STRIP (Borderless RhineLab return control + file metadata)
+        // =====================================================================
+        Item {
+            z: 25
+            anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
+            anchors.topMargin: 64; anchors.leftMargin: 36; anchors.rightMargin: 36
+            height: 30
 
-        Row {
-            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-            spacing: 20
-            Text {
-                text: "FILE L-" + ("000" + fanOverlay.serialIndex).slice(-3) + "  ·  " + (fanOverlay.activeData.watchedAt || "")
-                color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 11
-                anchors.verticalCenter: parent.verticalCenter
-            }
-            Text {
-                text: "删除票根"
-                color: delLinkMa.containsMouse ? "#dc2626" : fanOverlay.ink3
-                font.pixelSize: 12
-                anchors.verticalCenter: parent.verticalCenter
-                MouseArea {
-                    id: delLinkMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        var id = fanOverlay.ticketId
-                        var ttl = fanOverlay.editTitle || fanOverlay.activeData.title || ""
-                        fanOverlay.dismiss()
-                        fanOverlay.deleteRequested(id, ttl)
-                    }
+            Row {
+                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                spacing: 12
+                Accessible.role: Accessible.Button; Accessible.name: "返回票根阵列"
+                activeFocusOnTab: true
+                Keys.onReturnPressed: fanOverlay.dismiss()
+                Keys.onSpacePressed: fanOverlay.dismiss()
+
+                Text {
+                    text: "←"
+                    color: backMa.containsMouse ? fanOverlay.brass : fanOverlay.ink1
+                    font.pixelSize: 17; anchors.verticalCenter: parent.verticalCenter
                 }
-            }
-        }
-    }
-
-    // =========================================================================
-    // POPPED-UP PHYSICAL TICKET SLAB (Top-Center — full unclipped 356x292 ticket scaled cleanly!)
-    // =========================================================================
-    Item {
-        id: poppedTicketAnchor
-        z: 20
-        readonly property real ticketScale: fanOverlay.height < 660 ? 0.68 : 0.80
-        anchors.horizontalCenter: parent.horizontalCenter
-        y: Math.max(92, Math.round(fanOverlay.height * 0.115))
-        width: Math.round(356 * ticketScale)
-        height: Math.round(292 * ticketScale)
-
-        scale: 0.88 + 0.12 * fanOverlay.fanProgress
-        transform: Translate { y: (1.0 - fanOverlay.fanProgress) * 44 }
-
-        // Physical contact shadow beneath popped-up ticket
-        Rectangle {
-            anchors.fill: parent; anchors.topMargin: 10; anchors.leftMargin: 6; anchors.rightMargin: -6; anchors.bottomMargin: -10
-            radius: 12; color: Theme.darkMode ? "#66000000" : "#22080a08"
-        }
-
-        TicketCard {
-            id: poppedTicketCard
-            anchors.centerIn: parent
-            width: 356
-            height: 292
-            scale: poppedTicketAnchor.ticketScale
-            interactive: false
-            exportingClean: true
-            pressWipe: fanOverlay.pressWipeAmt
-            overrideThemeStyle: fanOverlay.liveMaterial
-            serialIndex: fanOverlay.serialIndex
-            ticketData: ({
-                id: fanOverlay.ticketId,
-                path: fanOverlay.activeData.path || "",
-                title: fanOverlay.editTitle || fanOverlay.activeData.title || "",
-                rating: fanOverlay.editRating,
-                note: fanOverlay.editNote,
-                watchedAt: fanOverlay.activeData.watchedAt || "",
-                specs: fanOverlay.activeData.specs || "",
-                barcode: fanOverlay.barcodeList,
-                stillPath: fanOverlay.liveStillPath,
-                materialTheme: fanOverlay.liveMaterial
-            })
-        }
-    }
-
-    // =========================================================================
-    // 4 UNIFORM-SIZE POKER-HAND FAN CARDS (Curved Arc Spread from Behind Ticket!)
-    // =========================================================================
-    Item {
-        id: pokerFanStage
-        z: 30
-        anchors.left: parent.left; anchors.right: parent.right
-        y: poppedTicketAnchor.y + poppedTicketAnchor.height + (fanOverlay.height < 660 ? 14 : 26)
-        height: fanOverlay.cardH + 44
-
-        readonly property real centerX: width * 0.5
-
-        // Helper for shared uniform poker-card geometry + arc lift physics
-        function cardOffsetX(idx) {
-            var norm = idx - 1.5 // -1.5, -0.5, +0.5, +1.5
-            return norm * fanOverlay.spreadStep * fanOverlay.fanProgress
-        }
-        function cardArcY(idx) {
-            var norm = idx - 1.5
-            var arc = (norm * norm) * 11.0 * fanOverlay.fanProgress
-            var lifted = (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx)
-            return arc + (1.0 - fanOverlay.fanProgress) * -90 - (lifted ? 22 : 0)
-        }
-        function cardAngle(idx) {
-            var lifted = (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx)
-            if (lifted) return 0.0
-            var norm = idx - 1.5
-            return norm * 6.4 * fanOverlay.fanProgress
-        }
-        function cardZ(idx) {
-            if (fanOverlay.activeCardIdx === idx) return 45
-            if (fanOverlay.hoveredCardIdx === idx) return 40
-            return 10 + idx
-        }
-
-        // ---------------------------------------------------------------------
-        // CARD 01 (index 0): 剧照与操控卡 (Still + Replay + Download + 6 Materials)
-        // ---------------------------------------------------------------------
-        Rectangle {
-            id: card0
-            readonly property int idx: 0
-            width: fanOverlay.cardW
-            height: fanOverlay.cardH
-            x: pokerFanStage.centerX - width * 0.5 + pokerFanStage.cardOffsetX(idx)
-            y: pokerFanStage.cardArcY(idx)
-            z: pokerFanStage.cardZ(idx)
-            rotation: pokerFanStage.cardAngle(idx)
-            scale: (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx) ? 1.035 : (0.92 + 0.08 * fanOverlay.fanProgress)
-            opacity: Math.min(1.0, fanOverlay.fanProgress * 1.6)
-            color: fanOverlay.cardBgRaised
-            border.width: (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx) ? 1.5 : 1
-            border.color: (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx) ? fanOverlay.cardBorderHi : fanOverlay.cardBorder
-            clip: true
-
-            Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-            Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
-
-            MouseArea {
-                anchors.fill: parent; hoverEnabled: true; z: 0
-                onEntered: fanOverlay.hoveredCardIdx = 0
-                onExited: if (fanOverlay.hoveredCardIdx === 0) fanOverlay.hoveredCardIdx = -1
-                onClicked: fanOverlay.activeCardIdx = (fanOverlay.activeCardIdx === 0 ? -1 : 0)
-            }
-
-            ColumnLayout {
-                anchors.fill: parent; anchors.margins: 14; spacing: 10; z: 2
-
-                // Card Index Header
-                Item {
-                    Layout.fillWidth: true; Layout.preferredHeight: 16
-                    Text { anchors.left: parent.left; text: "01 / STILL"; color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold; font.letterSpacing: 1.0 }
-                    Text {
-                        anchors.right: parent.right
-                        text: fanOverlay.liveStillTimestampSec >= 0 ? Theme.formatTime(fanOverlay.liveStillTimestampSec) : "FULL"
-                        color: fanOverlay.accentInk; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
-                    }
+                Text {
+                    text: "返回档案阵列"
+                    color: backMa.containsMouse ? fanOverlay.brass : fanOverlay.ink1
+                    font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium; font.letterSpacing: 0.6
+                    anchors.verticalCenter: parent.verticalCenter
                 }
-
-                // Crisp 16:9 Movie Still Artwork (hidden on RhineLab rack, unveiled here!)
                 Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: Math.round((fanOverlay.cardW - 28) * 9 / 16)
-                    color: "#0b0d12"; border.width: 1; border.color: fanOverlay.cardBorder; clip: true
-                    Image {
-                        anchors.fill: parent
-                        source: fanOverlay.stillUrl
-                        fillMode: Image.PreserveAspectCrop; asynchronous: true; sourceSize.width: 640
-                    }
-                    VectorIcon {
-                        visible: fanOverlay.stillUrl.length === 0
-                        anchors.centerIn: parent; name: "film"; size: 22; color: fanOverlay.ink3
+                    height: 19; width: 30; color: "transparent"
+                    border.width: 1; border.color: fanOverlay.paperEdge
+                    anchors.verticalCenter: parent.verticalCenter
+                    Text { anchors.centerIn: parent; text: "ESC"; color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 9 }
+                }
+                MouseArea {
+                    id: backMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    onClicked: fanOverlay.dismiss()
+                }
+            }
+
+            Row {
+                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                spacing: 20
+                Text {
+                    text: "FILE L-" + ("000" + fanOverlay.serialIndex).slice(-3) + "  ·  " + (fanOverlay.activeData.watchedAt || "")
+                    color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                    text: "删除票根"
+                    color: delLinkMa.containsMouse ? fanOverlay.sealRed : fanOverlay.ink3
+                    font.pixelSize: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    MouseArea {
+                        id: delLinkMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            var id = fanOverlay.ticketId
+                            var ttl = fanOverlay.editTitle || fanOverlay.activeData.title || ""
+                            fanOverlay.dismiss()
+                            fanOverlay.deleteRequested(id, ttl)
+                        }
                     }
                 }
+            }
+        }
 
-                // 6-Material Tactile Stock Strip (click any swatch to re-emboss live!)
-                Column {
-                    Layout.fillWidth: true; spacing: 5
-                    Text { text: "票面材质"; color: fanOverlay.ink3; font.pixelSize: 10 }
-                    Row {
-                        width: parent.width; spacing: 6
-                        Repeater {
-                            model: fanOverlay.materialCatalog
+        // =====================================================================
+        // POPPED-UP PHYSICAL TICKET SLAB (Full Unclipped 356x292 Scaled Cleanly)
+        // =====================================================================
+        Item {
+            id: poppedTicketAnchor
+            z: 20
+            readonly property real ticketScale: fanOverlay.height < 660 ? 0.68 : 0.79
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: Math.max(94, Math.round(fanOverlay.height * 0.115))
+            width: Math.round(356 * ticketScale)
+            height: Math.round(292 * ticketScale)
+
+            scale: 0.88 + 0.12 * fanOverlay.fanProgress
+            transform: Translate { y: (1.0 - fanOverlay.fanProgress) * 40 }
+
+            // Layered physical gallery shadow beneath ticket
+            Rectangle {
+                anchors.fill: parent; anchors.topMargin: 12; anchors.leftMargin: 6; anchors.rightMargin: -6; anchors.bottomMargin: -12
+                radius: 8; color: fanOverlay.shadowColor
+            }
+
+            TicketCard {
+                id: poppedTicketCard
+                anchors.centerIn: parent
+                width: 356
+                height: 292
+                scale: poppedTicketAnchor.ticketScale
+                interactive: false
+                exportingClean: true
+                pressWipe: fanOverlay.pressWipeAmt
+                overrideThemeStyle: fanOverlay.liveMaterial
+                serialIndex: fanOverlay.serialIndex
+                ticketData: ({
+                    id: fanOverlay.ticketId,
+                    path: fanOverlay.activeData.path || "",
+                    title: fanOverlay.editTitle || fanOverlay.activeData.title || "",
+                    rating: fanOverlay.editRating,
+                    note: fanOverlay.editNote,
+                    watchedAt: fanOverlay.activeData.watchedAt || "",
+                    specs: fanOverlay.activeData.specs || "",
+                    barcode: fanOverlay.barcodeList,
+                    stillPath: fanOverlay.liveStillPath,
+                    materialTheme: fanOverlay.liveMaterial
+                })
+            }
+        }
+
+        // =====================================================================
+        // 4 STRICTLY UNIFORM-SIZE MUSEUM COTTON-RAG POKER FAN CARDS
+        // =====================================================================
+        Item {
+            id: pokerFanStage
+            z: 30
+            anchors.left: parent.left; anchors.right: parent.right
+            y: poppedTicketAnchor.y + poppedTicketAnchor.height + (fanOverlay.height < 660 ? 16 : 26)
+            height: fanOverlay.cardH + 44
+
+            readonly property real centerX: width * 0.5
+
+            function cardOffsetX(idx) {
+                var norm = idx - 1.5
+                return norm * fanOverlay.spreadStep * fanOverlay.fanProgress
+            }
+            function cardArcY(idx) {
+                var norm = idx - 1.5
+                var arc = (norm * norm) * 10.5 * fanOverlay.fanProgress
+                var lifted = (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx)
+                return arc + (1.0 - fanOverlay.fanProgress) * -84 - (lifted ? 24 : 0)
+            }
+            function cardAngle(idx) {
+                var lifted = (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx)
+                if (lifted) return 0.0
+                var norm = idx - 1.5
+                return norm * 5.8 * fanOverlay.fanProgress
+            }
+            function cardZ(idx) {
+                if (fanOverlay.activeCardIdx === idx) return 45
+                if (fanOverlay.hoveredCardIdx === idx) return 40
+                return 10 + idx
+            }
+
+            // -----------------------------------------------------------------
+            // CARD 01 (index 0): 剧照与印材卡 (Gallery Passe-Partout Print + 6 Paper Stocks)
+            // -----------------------------------------------------------------
+            Item {
+                id: card0
+                readonly property int idx: 0
+                readonly property bool isLifted: fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx
+                width: fanOverlay.cardW; height: fanOverlay.cardH
+                x: pokerFanStage.centerX - width * 0.5 + pokerFanStage.cardOffsetX(idx)
+                y: pokerFanStage.cardArcY(idx)
+                z: pokerFanStage.cardZ(idx)
+                rotation: pokerFanStage.cardAngle(idx)
+                scale: isLifted ? 1.04 : (0.93 + 0.07 * fanOverlay.fanProgress)
+                opacity: Math.min(1.0, fanOverlay.fanProgress * 1.55)
+
+                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+
+                // Soft layered paper cast shadow
+                Rectangle {
+                    anchors.fill: parent; anchors.topMargin: 10; anchors.leftMargin: 5; anchors.rightMargin: -5; anchors.bottomMargin: -10
+                    radius: 5; color: fanOverlay.shadowColor
+                }
+
+                Rectangle {
+                    anchors.fill: parent; radius: 5; clip: true
+                    color: fanOverlay.paperBg
+                    border.width: 1
+                    border.color: card0.isLifted ? fanOverlay.paperHiEdge : fanOverlay.paperEdge
+
+                    // Real Cotton Rag Paper Fiber Shader Surface
+                    ShaderEffect {
+                        anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
+                        property real materialMode: Theme.darkMode ? 0.0 : 1.0
+                        property real tiltX: card0.isLifted ? 0.25 : -0.2
+                        property real tiltY: card0.isLifted ? -0.15 : 0.1
+                        property real hoverAmt: card0.isLifted ? 0.75 : 0.35
+                        property real pressWipe: 0.0
+                        property real photoFlash: 0.0
+                        property vector2d cardSize: Qt.vector2d(width, height)
+                        property color accentColor: fanOverlay.brass
+                        fragmentShader: "qrc:/luma/ticket_material.frag.qsb"
+                    }
+
+                    // Blind-debossed inner museum hairline frame
+                    Rectangle {
+                        anchors.fill: parent; anchors.margins: 6; radius: 2; z: 1
+                        color: "transparent"; border.width: 1; border.color: fanOverlay.paperInnerRule
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent; hoverEnabled: true; z: 1
+                        onEntered: fanOverlay.hoveredCardIdx = 0
+                        onExited: if (fanOverlay.hoveredCardIdx === 0) fanOverlay.hoveredCardIdx = -1
+                        onClicked: fanOverlay.activeCardIdx = 0
+                    }
+
+                    ColumnLayout {
+                        anchors.fill: parent; anchors.margins: 16; spacing: 10; z: 3
+
+                        // Folio Header
+                        Column {
+                            Layout.fillWidth: true; spacing: 6
+                            Item {
+                                width: parent.width; height: 14
+                                Text { anchors.left: parent.left; text: "NO. 01 · 剧照印材"; color: fanOverlay.ink2; font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.Medium; font.letterSpacing: 0.8 }
+                                Text {
+                                    anchors.right: parent.right
+                                    text: fanOverlay.liveStillTimestampSec >= 0 ? Theme.formatTime(fanOverlay.liveStillTimestampSec) : "STILL"
+                                    color: fanOverlay.brass; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold
+                                }
+                            }
+                            Rectangle { width: parent.width; height: 1; color: fanOverlay.paperInnerRule }
+                        }
+
+                        // Gallery Passe-Partout Matted Film Print
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Math.round(fanOverlay.cardH * 0.38)
+                            color: fanOverlay.paperBgAlt
+                            border.width: 1; border.color: fanOverlay.paperEdge
                             Rectangle {
-                                required property var modelData
-                                readonly property bool sel: fanOverlay.liveMaterial === modelData.id
-                                width: Math.floor((card0.width - 28 - 30) / 6)
-                                height: 20
-                                color: modelData.swatch
-                                border.width: sel ? 2 : 1
-                                border.color: sel ? modelData.rim : fanOverlay.cardBorder
-                                Accessible.role: Accessible.RadioButton
-                                Accessible.name: "材质：" + modelData.name
-                                activeFocusOnTab: true
-                                Keys.onReturnPressed: fanOverlay.applyMaterial(modelData.id)
-                                Keys.onSpacePressed: fanOverlay.applyMaterial(modelData.id)
-                                MouseArea {
-                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                    onClicked: fanOverlay.applyMaterial(modelData.id)
+                                anchors.fill: parent; anchors.margins: 4; clip: true
+                                color: Theme.darkMode ? "#0e0d0c" : "#e5dfd3"
+                                Image {
+                                    anchors.fill: parent; source: fanOverlay.stillUrl
+                                    fillMode: Image.PreserveAspectCrop; asynchronous: true; sourceSize.width: 480
+                                }
+                                VectorIcon { visible: fanOverlay.stillUrl.length === 0; anchors.centerIn: parent; name: "ticket"; size: 20; color: fanOverlay.ink3 }
+                            }
+                        }
+
+                        // 6 Tactile Archival Paper Stock Swatches
+                        Column {
+                            Layout.fillWidth: true; spacing: 6
+                            Item {
+                                width: parent.width; height: 14
+                                Text { anchors.left: parent.left; text: "票面纸材"; color: fanOverlay.ink3; font.pixelSize: 10 }
+                                Text { anchors.right: parent.right; text: fanOverlay.materialName(fanOverlay.liveMaterial); color: fanOverlay.ink1; font.pixelSize: 10; font.weight: Font.DemiBold }
+                            }
+                            Row {
+                                width: parent.width; spacing: 5
+                                Repeater {
+                                    model: fanOverlay.materialCatalog
+                                    Item {
+                                        id: swChip
+                                        required property var modelData
+                                        readonly property bool sel: fanOverlay.liveMaterial === modelData.id
+                                        width: Math.floor((parent.width - 25) / 6); height: 26
+                                        Accessible.role: Accessible.RadioButton
+                                        Accessible.name: "切换纸材：" + modelData.name
+                                        activeFocusOnTab: true
+                                        Keys.onReturnPressed: fanOverlay.switchMaterial(modelData.id)
+                                        Keys.onSpacePressed: fanOverlay.switchMaterial(modelData.id)
+
+                                        Rectangle {
+                                            anchors.fill: parent; radius: 2
+                                            color: swChip.modelData.swatch
+                                            border.width: swChip.sel ? 1.8 : 1
+                                            border.color: swChip.sel ? fanOverlay.brass : fanOverlay.paperEdge
+                                            // Subtle inner letterpress mark
+                                            Rectangle {
+                                                anchors.fill: parent; anchors.margins: 3; radius: 1
+                                                color: "transparent"; border.width: 0.8; border.color: swChip.modelData.rim; opacity: 0.45
+                                            }
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                fanOverlay.activeCardIdx = 0
+                                                fanOverlay.switchMaterial(swChip.modelData.id)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillHeight: true }
+
+                        // Minimalist Editorial Action Strip (NO clunky white HTML block buttons!)
+                        Column {
+                            Layout.fillWidth: true; spacing: 7
+                            Rectangle { width: parent.width; height: 1; color: fanOverlay.paperInnerRule }
+                            RowLayout {
+                                Layout.fillWidth: true; width: parent.width; spacing: 6
+
+                                Rectangle {
+                                    Layout.fillWidth: true; Layout.preferredHeight: 30; radius: 2
+                                    color: replayMa.containsMouse ? fanOverlay.brass : "transparent"
+                                    border.width: 1; border.color: replayMa.containsMouse ? fanOverlay.brass : fanOverlay.ink1
+                                    Accessible.role: Accessible.Button; Accessible.name: "重温影片"
+                                    Row {
+                                        anchors.centerIn: parent; spacing: 5
+                                        VectorIcon {
+                                            name: "play"; size: 10
+                                            color: replayMa.containsMouse ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+                                        Text {
+                                            text: fanOverlay.liveStillTimestampSec >= 0 ? "从此帧重温" : "重温影片"
+                                            color: replayMa.containsMouse ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                            font.pixelSize: 11; font.weight: Font.Medium
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+                                    }
+                                    MouseArea {
+                                        id: replayMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        enabled: fanOverlay.hasPlayablePath
+                                        onClicked: {
+                                            var p = String(fanOverlay.activeData.path || "")
+                                            var t = fanOverlay.editTitle || String(fanOverlay.activeData.title || "")
+                                            var ts = fanOverlay.liveStillTimestampSec >= 0 ? fanOverlay.liveStillTimestampSec : 0
+                                            fanOverlay.dismiss()
+                                            fanOverlay.playRequested(p, ts, t, 0)
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 2
+                                    color: dlMa.containsMouse ? fanOverlay.paperBgAlt : "transparent"
+                                    border.width: 1; border.color: fanOverlay.paperEdge
+                                    Accessible.role: Accessible.Button; Accessible.name: "下载高清票根"
+                                    VectorIcon { anchors.centerIn: parent; name: "download"; size: 12; color: dlMa.containsMouse ? fanOverlay.brass : fanOverlay.ink2 }
+                                    MouseArea { id: dlMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: fanOverlay.triggerCleanExport("png") }
+                                }
+
+                                Rectangle {
+                                    Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 2
+                                    color: cpMa.containsMouse ? fanOverlay.paperBgAlt : "transparent"
+                                    border.width: 1; border.color: fanOverlay.paperEdge
+                                    Accessible.role: Accessible.Button; Accessible.name: "复制票根图片"
+                                    VectorIcon { anchors.centerIn: parent; name: "copy"; size: 12; color: cpMa.containsMouse ? fanOverlay.brass : fanOverlay.ink2 }
+                                    MouseArea { id: cpMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: fanOverlay.triggerCleanExport("copy") }
                                 }
                             }
                         }
                     }
                 }
-
-                Item { Layout.fillHeight: true }
-
-                // Flat RhineLab-style Action Hairlines (Replay / Jump / Download / Copy)
-                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: fanOverlay.cardBorder; opacity: 0.6 }
-
-                RowLayout {
-                    Layout.fillWidth: true; spacing: 6
-                    Rectangle {
-                        visible: fanOverlay.hasPlayablePath
-                        Layout.fillWidth: true; Layout.preferredHeight: 30
-                        color: repMa.containsMouse ? fanOverlay.accentInk : fanOverlay.ink1
-                        Behavior on color { ColorAnimation { duration: 120 } }
-                        Text {
-                            anchors.centerIn: parent
-                            text: fanOverlay.liveStillTimestampSec >= 2.0 ? "从此帧重温" : "重温影片"
-                            color: Theme.darkMode ? "#11181b" : "#f4f2ed"
-                            font.pixelSize: 11; font.weight: Font.DemiBold
-                        }
-                        MouseArea {
-                            id: repMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                var d = fanOverlay.activeData
-                                var ts = fanOverlay.liveStillTimestampSec >= 2.0 ? fanOverlay.liveStillTimestampSec : 0
-                                ticketAudio.stop()
-                                fanOverlay.dismiss()
-                                fanOverlay.playRequested(d.path, ts, fanOverlay.editTitle || d.title || "", d.sourceId || 0)
-                            }
-                        }
-                    }
-                    Rectangle {
-                        Layout.preferredWidth: 32; Layout.preferredHeight: 30
-                        color: dlMa.containsMouse ? (Theme.darkMode ? "#26ffffff" : "#16080a08") : "transparent"
-                        border.width: 1; border.color: fanOverlay.cardBorder
-                        Accessible.role: Accessible.Button; Accessible.name: "保存 2 倍高清票根图"
-                        VectorIcon { anchors.centerIn: parent; name: "download"; size: 13; color: fanOverlay.ink1 }
-                        MouseArea { id: dlMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: fanOverlay.triggerTicketExport("png") }
-                    }
-                    Rectangle {
-                        Layout.preferredWidth: 32; Layout.preferredHeight: 30
-                        color: cpMa.containsMouse ? (Theme.darkMode ? "#26ffffff" : "#16080a08") : "transparent"
-                        border.width: 1; border.color: fanOverlay.cardBorder
-                        Accessible.role: Accessible.Button; Accessible.name: "复制票根图像"
-                        VectorIcon { anchors.centerIn: parent; name: "copy"; size: 13; color: fanOverlay.ink1 }
-                        MouseArea { id: cpMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: fanOverlay.triggerTicketExport("copy") }
-                    }
-                }
-            }
-        }
-
-        // ---------------------------------------------------------------------
-        // CARD 02 (index 1): 评分与评价卡 (Interactive Rating + Collector Review + Barcode)
-        // ---------------------------------------------------------------------
-        Rectangle {
-            id: card1
-            readonly property int idx: 1
-            width: fanOverlay.cardW
-            height: fanOverlay.cardH
-            x: pokerFanStage.centerX - width * 0.5 + pokerFanStage.cardOffsetX(idx)
-            y: pokerFanStage.cardArcY(idx)
-            z: pokerFanStage.cardZ(idx)
-            rotation: pokerFanStage.cardAngle(idx)
-            scale: (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx) ? 1.035 : (0.92 + 0.08 * fanOverlay.fanProgress)
-            opacity: Math.min(1.0, fanOverlay.fanProgress * 1.5)
-            color: fanOverlay.cardBgRaised
-            border.width: (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx) ? 1.5 : 1
-            border.color: (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx) ? fanOverlay.cardBorderHi : fanOverlay.cardBorder
-            clip: true
-
-            Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-            Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
-
-            MouseArea {
-                anchors.fill: parent; hoverEnabled: true; z: 0
-                onEntered: fanOverlay.hoveredCardIdx = 1
-                onExited: if (fanOverlay.hoveredCardIdx === 1) fanOverlay.hoveredCardIdx = -1
-                onClicked: fanOverlay.activeCardIdx = (fanOverlay.activeCardIdx === 1 ? -1 : 1)
             }
 
-            ColumnLayout {
-                anchors.fill: parent; anchors.margins: 14; spacing: 10; z: 2
+            // -----------------------------------------------------------------
+            // CARD 02 (index 1): 评分与影评手记卡 (Signed Critic's Ruled Stationery)
+            // -----------------------------------------------------------------
+            Item {
+                id: card1
+                readonly property int idx: 1
+                readonly property bool isLifted: fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx
+                width: fanOverlay.cardW; height: fanOverlay.cardH
+                x: pokerFanStage.centerX - width * 0.5 + pokerFanStage.cardOffsetX(idx)
+                y: pokerFanStage.cardArcY(idx)
+                z: pokerFanStage.cardZ(idx)
+                rotation: pokerFanStage.cardAngle(idx)
+                scale: isLifted ? 1.04 : (0.93 + 0.07 * fanOverlay.fanProgress)
+                opacity: Math.min(1.0, fanOverlay.fanProgress * 1.48)
 
-                Item {
-                    Layout.fillWidth: true; Layout.preferredHeight: 16
-                    Text { anchors.left: parent.left; text: "02 / REVIEW"; color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold; font.letterSpacing: 1.0 }
-                    Text {
-                        anchors.right: parent.right
-                        text: fanOverlay.editingReview ? "完成" : "编辑"
-                        color: fanOverlay.accentInk; font.pixelSize: 10; font.weight: Font.Medium
-                        MouseArea {
-                            anchors.fill: parent; anchors.margins: -4; cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                if (fanOverlay.editingReview) fanOverlay.saveReviewEdits()
-                                else { fanOverlay.activeCardIdx = 1; fanOverlay.editingReview = true; reviewNoteEdit.forceActiveFocus() }
-                            }
-                        }
-                    }
+                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+
+                Rectangle {
+                    anchors.fill: parent; anchors.topMargin: 10; anchors.leftMargin: 5; anchors.rightMargin: -5; anchors.bottomMargin: -10
+                    radius: 5; color: fanOverlay.shadowColor
                 }
 
-                // Film Title & Specs
-                Column {
-                    Layout.fillWidth: true; spacing: 3
-                    Text {
-                        visible: !fanOverlay.editingReview
-                        width: parent.width; text: fanOverlay.editTitle || "未命名影片"
-                        color: fanOverlay.ink1; font.family: Theme.fontSans; font.pixelSize: 15; font.weight: Font.Bold
-                        elide: Text.ElideRight
+                Rectangle {
+                    anchors.fill: parent; radius: 5; clip: true
+                    color: fanOverlay.paperBg
+                    border.width: 1
+                    border.color: card1.isLifted ? fanOverlay.paperHiEdge : fanOverlay.paperEdge
+
+                    ShaderEffect {
+                        anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
+                        property real materialMode: Theme.darkMode ? 0.0 : 1.0
+                        property real tiltX: card1.isLifted ? 0.15 : -0.08
+                        property real tiltY: card1.isLifted ? -0.1 : 0.08
+                        property real hoverAmt: card1.isLifted ? 0.75 : 0.35
+                        property real pressWipe: 0.0
+                        property real photoFlash: 0.0
+                        property vector2d cardSize: Qt.vector2d(width, height)
+                        property color accentColor: fanOverlay.brass
+                        fragmentShader: "qrc:/luma/ticket_material.frag.qsb"
                     }
+
                     Rectangle {
-                        visible: fanOverlay.editingReview
-                        width: parent.width; height: 28; color: "transparent"
-                        border.width: 1; border.color: fanOverlay.cardBorderHi
-                        TextInput {
-                            anchors.fill: parent; anchors.leftMargin: 6; anchors.rightMargin: 6
-                            verticalAlignment: TextInput.AlignVCenter
-                            text: fanOverlay.editTitle; color: fanOverlay.ink1; font.pixelSize: 13; clip: true
-                            Accessible.role: Accessible.EditableText; Accessible.name: "影片片名"
-                            activeFocusOnTab: true
-                            onTextChanged: fanOverlay.editTitle = text
-                            onAccepted: fanOverlay.saveReviewEdits()
-                        }
+                        anchors.fill: parent; anchors.margins: 6; radius: 2; z: 1
+                        color: "transparent"; border.width: 1; border.color: fanOverlay.paperInnerRule
                     }
-                    Text {
-                        width: parent.width; text: fanOverlay.activeData.specs || "LumaCinema"
-                        color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 9; elide: Text.ElideRight
-                    }
-                }
 
-                // Keyboard-Accessible 5-Star Rating Control
-                Item {
-                    Layout.fillWidth: true; Layout.preferredHeight: 28
-                    activeFocusOnTab: true
-                    Accessible.role: Accessible.Slider
-                    Accessible.name: "观影评分：" + fanOverlay.editRating + " 星"
-                    Keys.onLeftPressed: {
-                        fanOverlay.editRating = Math.max(1, fanOverlay.editRating - 1)
-                        fanOverlay.saveReviewEdits()
+                    MouseArea {
+                        anchors.fill: parent; hoverEnabled: true; z: 1
+                        onEntered: fanOverlay.hoveredCardIdx = 1
+                        onExited: if (fanOverlay.hoveredCardIdx === 1) fanOverlay.hoveredCardIdx = -1
+                        onClicked: fanOverlay.activeCardIdx = 1
                     }
-                    Keys.onRightPressed: {
-                        fanOverlay.editRating = Math.min(5, fanOverlay.editRating + 1)
-                        fanOverlay.saveReviewEdits()
-                    }
-                    Row {
-                        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                        Repeater {
-                            model: 5
+
+                    ColumnLayout {
+                        anchors.fill: parent; anchors.margins: 16; spacing: 10; z: 3
+
+                        // Folio Header
+                        Column {
+                            Layout.fillWidth: true; spacing: 6
+                            Item {
+                                width: parent.width; height: 14
+                                Text { anchors.left: parent.left; text: "NO. 02 · 影评手记"; color: fanOverlay.ink2; font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.Medium; font.letterSpacing: 0.8 }
+                                Text {
+                                    anchors.right: parent.right
+                                    text: fanOverlay.editingReview ? "完成" : "编辑"
+                                    color: editToggleMa.containsMouse ? fanOverlay.ink1 : fanOverlay.brass
+                                    font.pixelSize: 10; font.weight: Font.DemiBold
+                                    MouseArea {
+                                        id: editToggleMa; anchors.fill: parent; anchors.margins: -4; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            fanOverlay.activeCardIdx = 1
+                                            if (fanOverlay.editingReview) {
+                                                fanOverlay.editingReview = false
+                                                fanOverlay.persistEdits()
+                                            } else {
+                                                fanOverlay.editingReview = true
+                                                reviewNoteEdit.forceActiveFocus()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle { width: parent.width; height: 1; color: fanOverlay.paperInnerRule }
+                        }
+
+                        // Film Title & Quiet Specs
+                        Column {
+                            Layout.fillWidth: true; spacing: 3
                             Text {
-                                required property int index
-                                text: "★"; font.pixelSize: 18
-                                color: (index + 1) <= fanOverlay.editRating ? fanOverlay.accentInk : fanOverlay.cardBorder
-                                MouseArea {
-                                    anchors.fill: parent; anchors.margins: -3; cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        fanOverlay.editRating = index + 1
-                                        fanOverlay.saveReviewEdits()
+                                width: parent.width
+                                text: fanOverlay.editTitle || fanOverlay.activeData.title || "未命名影片"
+                                color: fanOverlay.ink1; font.family: Theme.fontSans; font.pixelSize: 15; font.weight: Font.Bold
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                width: parent.width
+                                text: fanOverlay.activeData.specs || "LumaCinema Archive"
+                                color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 9; elide: Text.ElideRight
+                            }
+                        }
+
+                        // Sculpted 5-Star Rating Strip + Large Editorial Score
+                        Item {
+                            Layout.fillWidth: true; Layout.preferredHeight: 28
+                            activeFocusOnTab: true
+                            Accessible.role: Accessible.Slider
+                            Accessible.name: "观影评分：" + fanOverlay.editRating + " 星"
+                            Keys.onLeftPressed: { fanOverlay.editRating = Math.max(1, fanOverlay.editRating - 1); fanOverlay.persistEdits() }
+                            Keys.onRightPressed: { fanOverlay.editRating = Math.min(5, fanOverlay.editRating + 1); fanOverlay.persistEdits() }
+
+                            Row {
+                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 5
+                                Repeater {
+                                    model: 5
+                                    Text {
+                                        required property int index
+                                        text: "★"
+                                        font.pixelSize: 17
+                                        color: (index + 1) <= fanOverlay.editRating ? fanOverlay.brass : fanOverlay.paperEdge
+                                        MouseArea {
+                                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                fanOverlay.activeCardIdx = 1
+                                                fanOverlay.editRating = index + 1
+                                                fanOverlay.persistEdits()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 2
+                                Text {
+                                    text: fanOverlay.editRating + ".0"
+                                    color: fanOverlay.ink1; font.family: Theme.fontSans; font.pixelSize: 18; font.weight: Font.Light
+                                    anchors.baseline: denomTxt.baseline
+                                }
+                                Text {
+                                    id: denomTxt; text: "/ 5"
+                                    color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 10
+                                }
+                            }
+                        }
+
+                        // Ruled Cotton Stationery Writing Field
+                        Item {
+                            Layout.fillWidth: true; Layout.fillHeight: true
+
+                            // Delicate stationery horizontal ruling lines
+                            Column {
+                                anchors.fill: parent; topPadding: 20; spacing: 22
+                                Repeater {
+                                    model: 4
+                                    Rectangle { width: parent.width; height: 1; color: fanOverlay.paperInnerRule }
+                                }
+                            }
+
+                            Text {
+                                visible: !fanOverlay.editingReview
+                                anchors.fill: parent; anchors.topMargin: 2
+                                text: (fanOverlay.editNote && fanOverlay.editNote.trim().length > 0)
+                                      ? ("「" + fanOverlay.editNote.trim() + "」")
+                                      : "点击右上角「编辑」，写下这一场放映的手记。"
+                                color: (fanOverlay.editNote && fanOverlay.editNote.trim().length > 0) ? fanOverlay.ink1 : fanOverlay.ink3
+                                font.family: Theme.fontSans; font.pixelSize: 12; lineHeight: 1.65
+                                wrapMode: Text.Wrap; elide: Text.ElideRight; maximumLineCount: 4
+                            }
+
+                            Rectangle {
+                                visible: fanOverlay.editingReview
+                                anchors.fill: parent; radius: 2
+                                color: fanOverlay.paperBgAlt; border.width: 1; border.color: fanOverlay.brass
+                                TextEdit {
+                                    id: reviewNoteEdit
+                                    anchors.fill: parent; anchors.margins: 7
+                                    text: fanOverlay.editNote; color: fanOverlay.ink1; font.pixelSize: 12
+                                    wrapMode: TextEdit.Wrap; clip: true
+                                    Accessible.role: Accessible.EditableText; Accessible.name: "观影短评"
+                                    activeFocusOnTab: true
+                                    onTextChanged: fanOverlay.editNote = text
+                                }
+                            }
+                        }
+
+                        // Recessed 96-Slice Film Color DNA Footer
+                        Rectangle {
+                            Layout.fillWidth: true; Layout.preferredHeight: 16
+                            color: fanOverlay.paperBgAlt; border.width: 1; border.color: fanOverlay.paperEdge
+                            Canvas {
+                                id: reviewBarcodeCanvas
+                                anchors.fill: parent; anchors.margins: 2
+                                onWidthChanged: requestPaint()
+                                Connections {
+                                    target: fanOverlay
+                                    function onBarcodeListChanged() { reviewBarcodeCanvas.requestPaint() }
+                                    function onOpenChanged() { if (fanOverlay.open) reviewBarcodeCanvas.requestPaint() }
+                                }
+                                onPaint: {
+                                    var ctx = getContext("2d")
+                                    ctx.clearRect(0, 0, width, height)
+                                    var list = fanOverlay.barcodeList
+                                    if (!list || list.length === 0 || width <= 0) return
+                                    var step = width / list.length
+                                    for (var i = 0; i < list.length; ++i) {
+                                        ctx.fillStyle = String(list[i])
+                                        ctx.fillRect(Math.floor(i * step), 0, Math.ceil(step) + 1, height)
                                     }
                                 }
                             }
                         }
                     }
-                    Text {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                        text: fanOverlay.editRating.toFixed(1) + " / 5"
-                        color: fanOverlay.ink2; font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.Bold
-                    }
-                }
-
-                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: fanOverlay.cardBorder; opacity: 0.5 }
-
-                // Review Body (Reading mode or Inline Edit mode)
-                Item {
-                    Layout.fillWidth: true; Layout.fillHeight: true
-                    Text {
-                        visible: !fanOverlay.editingReview
-                        anchors.fill: parent
-                        text: fanOverlay.editNote.length > 0 ? fanOverlay.editNote : "点击右上角「编辑」写下这段观影评语"
-                        color: fanOverlay.editNote.length > 0 ? fanOverlay.ink1 : fanOverlay.ink3
-                        font.family: Theme.fontSans; font.pixelSize: 12; lineHeight: 1.6
-                        wrapMode: Text.Wrap; elide: Text.ElideRight
-                    }
-                    Rectangle {
-                        visible: fanOverlay.editingReview
-                        anchors.fill: parent; color: "transparent"
-                        border.width: 1; border.color: fanOverlay.cardBorder
-                        TextEdit {
-                            id: reviewNoteEdit
-                            anchors.fill: parent; anchors.margins: 6
-                            text: fanOverlay.editNote; color: fanOverlay.ink1; font.pixelSize: 12
-                            wrapMode: TextEdit.Wrap; clip: true
-                            Accessible.role: Accessible.EditableText; Accessible.name: "观影短评"
-                            activeFocusOnTab: true
-                            onTextChanged: fanOverlay.editNote = text
-                        }
-                    }
-                }
-
-                // Bottom 96-Slice Color DNA Hairline Strip
-                Canvas {
-                    id: reviewBarcodeCanvas
-                    Layout.fillWidth: true; Layout.preferredHeight: 14
-                    onWidthChanged: requestPaint()
-                    Connections {
-                        target: fanOverlay
-                        function onBarcodeListChanged() { reviewBarcodeCanvas.requestPaint() }
-                        function onOpenChanged() { if (fanOverlay.open) reviewBarcodeCanvas.requestPaint() }
-                    }
-                    onPaint: {
-                        var ctx = getContext("2d")
-                        ctx.clearRect(0, 0, width, height)
-                        var list = fanOverlay.barcodeList
-                        if (!list || list.length === 0 || width <= 0) return
-                        var step = width / list.length
-                        for (var i = 0; i < list.length; ++i) {
-                            ctx.fillStyle = String(list[i])
-                            ctx.fillRect(Math.floor(i * step), 0, Math.ceil(step) + 1, height)
-                        }
-                    }
                 }
             }
-        }
 
-        // ---------------------------------------------------------------------
-        // CARD 03 (index 2): 黑胶播放器卡 (Vinyl Record Player — Film Music)
-        // ---------------------------------------------------------------------
-        Rectangle {
-            id: card2
-            readonly property int idx: 2
-            width: fanOverlay.cardW
-            height: fanOverlay.cardH
-            x: pokerFanStage.centerX - width * 0.5 + pokerFanStage.cardOffsetX(idx)
-            y: pokerFanStage.cardArcY(idx)
-            z: pokerFanStage.cardZ(idx)
-            rotation: pokerFanStage.cardAngle(idx)
-            scale: (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx) ? 1.035 : (0.92 + 0.08 * fanOverlay.fanProgress)
-            opacity: Math.min(1.0, fanOverlay.fanProgress * 1.4)
-            color: fanOverlay.cardBgRaised
-            border.width: (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx || fanOverlay.vinylPlaying) ? 1.5 : 1
-            border.color: fanOverlay.vinylPlaying ? fanOverlay.accentInk : ((fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx) ? fanOverlay.cardBorderHi : fanOverlay.cardBorder)
-            clip: true
+            // -----------------------------------------------------------------
+            // CARD 03 (index 2): 黑胶原声卡 (Precision Turntable + Circular Still Label)
+            // -----------------------------------------------------------------
+            Item {
+                id: card2
+                readonly property int idx: 2
+                readonly property bool isLifted: fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx
+                width: fanOverlay.cardW; height: fanOverlay.cardH
+                x: pokerFanStage.centerX - width * 0.5 + pokerFanStage.cardOffsetX(idx)
+                y: pokerFanStage.cardArcY(idx)
+                z: pokerFanStage.cardZ(idx)
+                rotation: pokerFanStage.cardAngle(idx)
+                scale: isLifted ? 1.04 : (0.93 + 0.07 * fanOverlay.fanProgress)
+                opacity: Math.min(1.0, fanOverlay.fanProgress * 1.42)
 
-            Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-            Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
 
-            MouseArea {
-                anchors.fill: parent; hoverEnabled: true; z: 0
-                onEntered: fanOverlay.hoveredCardIdx = 2
-                onExited: if (fanOverlay.hoveredCardIdx === 2) fanOverlay.hoveredCardIdx = -1
-                onClicked: fanOverlay.activeCardIdx = 2
-            }
-
-            ColumnLayout {
-                anchors.fill: parent; anchors.margins: 14; spacing: 8; z: 2
-
-                Item {
-                    Layout.fillWidth: true; Layout.preferredHeight: 16
-                    Text { anchors.left: parent.left; text: "03 / VINYL"; color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold; font.letterSpacing: 1.0 }
-                    Row {
-                        anchors.right: parent.right; spacing: 5
-                        Rectangle {
-                            width: 5; height: 5; anchors.verticalCenter: parent.verticalCenter
-                            color: fanOverlay.vinylPlaying ? fanOverlay.accentInk : fanOverlay.cardBorder
-                        }
-                        Text {
-                            text: (hub.extractingTicketAudio && fanOverlay.lastAudioMode === "vinyl")
-                                  ? "读取中"
-                                  : (fanOverlay.vinylPlaying ? "播放中" : "影片原声")
-                            color: fanOverlay.vinylPlaying ? fanOverlay.accentInk : fanOverlay.ink3
-                            font.family: Theme.fontMono; font.pixelSize: 9
-                        }
-                    }
-                }
-
-                // Interactive Spinning Vinyl Turntable + Real RMS Outer Ring + Pivoting Brass Tonearm!
-                Item {
-                    id: vinylStage
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-
-                    readonly property real discSize: Math.min(width - 14, height - 10)
-
-                    // Outer real-RMS acoustic breathing ring
-                    Canvas {
-                        id: vinylRingCanvas
-                        anchors.centerIn: parent
-                        width: vinylStage.discSize + 14
-                        height: width
-                        onWidthChanged: requestPaint()
-                        onPaint: {
-                            var ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-                            var cx = width * 0.5, cy = height * 0.5
-                            var r = vinylStage.discSize * 0.5 + 3
-                            var e = fanOverlay.vinylPlaying ? ticketAudio.energyLevel : 0.0
-                            ctx.strokeStyle = fanOverlay.vinylPlaying
-                                              ? ("rgba(197, 161, 107, " + (0.35 + e * 0.6).toFixed(2) + ")")
-                                              : (Theme.darkMode ? "rgba(83,97,102,0.45)" : "rgba(189,184,173,0.6)")
-                            ctx.lineWidth = 1.2 + e * 1.8
-                            ctx.beginPath()
-                            ctx.arc(cx, cy, r, 0, Math.PI * 2)
-                            ctx.stroke()
-                        }
-                    }
-
-                    // Physical Spinning Black Vinyl Disc with Grooves & Film-Still Label
-                    Item {
-                        id: vinylDisc
-                        anchors.centerIn: parent
-                        width: vinylStage.discSize
-                        height: vinylStage.discSize
-                        rotation: fanOverlay.vinylSpinDeg
-
-                        Canvas {
-                            anchors.fill: parent
-                            onWidthChanged: requestPaint()
-                            onPaint: {
-                                var ctx = getContext("2d")
-                                ctx.clearRect(0, 0, width, height)
-                                var cx = width * 0.5, cy = height * 0.5, r = width * 0.5 - 1
-                                // Deep vinyl lacquer base
-                                ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2)
-                                ctx.fillStyle = "#111316"; ctx.fill()
-                                // Subtle diagonal specular light sheen across vinyl grooves
-                                var g = ctx.createLinearGradient(0, 0, width, height)
-                                g.addColorStop(0.0, "rgba(255,255,255,0.03)")
-                                g.addColorStop(0.45, "rgba(255,255,255,0.12)")
-                                g.addColorStop(0.55, "rgba(255,255,255,0.02)")
-                                g.addColorStop(1.0, "rgba(255,255,255,0.08)")
-                                ctx.fillStyle = g; ctx.fill()
-                                // Concentric precision micro-grooves
-                                for (var gr = r * 0.44; gr < r * 0.94; gr += 4.2) {
-                                    ctx.beginPath(); ctx.arc(cx, cy, gr, 0, Math.PI * 2)
-                                    ctx.strokeStyle = "rgba(255,255,255,0.075)"; ctx.lineWidth = 0.7; ctx.stroke()
-                                }
-                                // Outer beveled edge
-                                ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2)
-                                ctx.strokeStyle = "rgba(255,255,255,0.22)"; ctx.lineWidth = 1; ctx.stroke()
-                            }
-                        }
-
-                        // Circular Center Record Label (cropped film still!)
-                        RoundedImage {
-                            anchors.centerIn: parent
-                            width: Math.round(parent.width * 0.38)
-                            height: width
-                            radius: width * 0.5
-                            source: fanOverlay.stillUrl
-                            maxDecodeWidth: 160
-                        }
-                        Rectangle {
-                            anchors.centerIn: parent
-                            width: Math.round(parent.width * 0.38); height: width; radius: width * 0.5
-                            color: "transparent"; border.width: 1.5; border.color: "#ccdfd6c5"
-                        }
-                        // Center metallic spindle hole
-                        Rectangle {
-                            anchors.centerIn: parent
-                            width: 7; height: 7; radius: 3.5
-                            color: fanOverlay.cardBgRaised; border.width: 1; border.color: "#88000000"
-                        }
-                    }
-
-                    // Machined Brass Tonearm (pivots smoothly onto vinyl groove when playing!)
-                    Item {
-                        anchors.top: parent.top; anchors.right: parent.right
-                        anchors.topMargin: 2; anchors.rightMargin: 6
-                        width: 14; height: Math.round(vinylStage.discSize * 0.58)
-                        transformOrigin: Item.Top
-                        rotation: fanOverlay.vinylPlaying ? 26 : 6
-                        Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 360; easing.type: Easing.OutCubic } }
-
-                        Rectangle { anchors.horizontalCenter: parent.horizontalCenter; y: 0; width: 12; height: 12; radius: 6; color: fanOverlay.accentInk; border.width: 1; border.color: fanOverlay.ink1 }
-                        Rectangle { anchors.horizontalCenter: parent.horizontalCenter; y: 10; width: 2; height: parent.height - 16; color: fanOverlay.accentInk }
-                        Rectangle { anchors.horizontalCenter: parent.horizontalCenter; y: parent.height - 8; width: 6; height: 8; color: fanOverlay.ink1 }
-                    }
-
-                    // Click Vinyl Disc directly to play/pause film music!
-                    MouseArea {
-                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
-                        onClicked: {
-                            fanOverlay.activeCardIdx = 2
-                            fanOverlay.triggerAudio("vinyl")
-                        }
-                    }
-                }
-
-                // Bottom Hairline Progress + Play/Pause Strip
-                Column {
-                    Layout.fillWidth: true; spacing: 6
-                    Item {
-                        width: parent.width; height: 6
-                        Rectangle {
-                            anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                            height: 1.5; color: fanOverlay.cardBorder
-                            Rectangle {
-                                height: parent.height; color: fanOverlay.accentInk
-                                width: parent.width * ((fanOverlay.isThisAudio && fanOverlay.lastAudioMode === "vinyl" && ticketAudio.durationSec > 0)
-                                                       ? Math.max(0.0, Math.min(1.0, ticketAudio.positionSec / ticketAudio.durationSec)) : 0.0)
-                            }
-                        }
-                    }
-                    Rectangle {
-                        width: parent.width; height: 30
-                        color: vBtnMa.containsMouse ? fanOverlay.accentInk : (fanOverlay.vinylPlaying ? fanOverlay.ink1 : "transparent")
-                        border.width: 1; border.color: fanOverlay.vinylPlaying ? fanOverlay.ink1 : fanOverlay.cardBorder
-                        Accessible.role: Accessible.Button; Accessible.name: "播放或暂停影片原声音乐"
-                        Row {
-                            anchors.centerIn: parent; spacing: 6
-                            VectorIcon {
-                                name: fanOverlay.vinylPlaying ? "pause" : "play"; size: 11
-                                color: (vBtnMa.containsMouse || fanOverlay.vinylPlaying) ? (Theme.darkMode ? "#11181b" : "#f4f2ed") : fanOverlay.ink1
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                            Text {
-                                text: fanOverlay.vinylPlaying
-                                      ? ("暂停 · " + Theme.formatTime(ticketAudio.positionSec))
-                                      : "点击唱片播放原声"
-                                color: (vBtnMa.containsMouse || fanOverlay.vinylPlaying) ? (Theme.darkMode ? "#11181b" : "#f4f2ed") : fanOverlay.ink1
-                                font.pixelSize: 11; font.weight: Font.Medium
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                        }
-                        MouseArea {
-                            id: vBtnMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
-                            onClicked: {
-                                fanOverlay.activeCardIdx = 2
-                                fanOverlay.triggerAudio("vinyl")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ---------------------------------------------------------------------
-        // CARD 04 (index 3): 随机声音卡 (Random Film Sound Echo + 16-Band RMS Matrix)
-        // ---------------------------------------------------------------------
-        Rectangle {
-            id: card3
-            readonly property int idx: 3
-            width: fanOverlay.cardW
-            height: fanOverlay.cardH
-            x: pokerFanStage.centerX - width * 0.5 + pokerFanStage.cardOffsetX(idx)
-            y: pokerFanStage.cardArcY(idx)
-            z: pokerFanStage.cardZ(idx)
-            rotation: pokerFanStage.cardAngle(idx)
-            scale: (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx) ? 1.035 : (0.92 + 0.08 * fanOverlay.fanProgress)
-            opacity: Math.min(1.0, fanOverlay.fanProgress * 1.35)
-            color: fanOverlay.cardBgRaised
-            border.width: (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx || fanOverlay.randomPlaying) ? 1.5 : 1
-            border.color: fanOverlay.randomPlaying ? fanOverlay.accentInk : ((fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx) ? fanOverlay.cardBorderHi : fanOverlay.cardBorder)
-            clip: true
-
-            Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-            Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
-
-            MouseArea {
-                anchors.fill: parent; hoverEnabled: true; z: 0
-                onEntered: fanOverlay.hoveredCardIdx = 3
-                onExited: if (fanOverlay.hoveredCardIdx === 3) fanOverlay.hoveredCardIdx = -1
-                onClicked: fanOverlay.activeCardIdx = 3
-            }
-
-            ColumnLayout {
-                anchors.fill: parent; anchors.margins: 14; spacing: 8; z: 2
-
-                Item {
-                    Layout.fillWidth: true; Layout.preferredHeight: 16
-                    Text { anchors.left: parent.left; text: "04 / ECHO"; color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold; font.letterSpacing: 1.0 }
-                    Text {
-                        anchors.right: parent.right
-                        text: (fanOverlay.isThisAudio && fanOverlay.lastAudioMode === "random")
-                              ? ("TC " + Theme.formatTime(ticketAudio.clipTimestampSec))
-                              : "RANDOM"
-                        color: fanOverlay.randomPlaying ? fanOverlay.accentInk : fanOverlay.ink3
-                        font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
-                    }
-                }
-
-                // Real-Time 16-Band RMS Acoustic Oscilloscope Matrix
                 Rectangle {
-                    Layout.fillWidth: true; Layout.fillHeight: true
-                    color: Theme.darkMode ? "#10171a" : "#ebe8e0"
-                    border.width: 1; border.color: fanOverlay.cardBorder; clip: true
+                    anchors.fill: parent; anchors.topMargin: 10; anchors.leftMargin: 5; anchors.rightMargin: -5; anchors.bottomMargin: -10
+                    radius: 5; color: fanOverlay.shadowColor
+                }
 
-                    Canvas {
-                        id: randomEchoCanvas
-                        anchors.fill: parent; anchors.margins: 10
-                        onWidthChanged: requestPaint()
-                        onHeightChanged: requestPaint()
-                        onPaint: {
-                            var ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-                            var midY = height * 0.5
-                            // Crisp architectural reference baseline
-                            ctx.strokeStyle = Theme.darkMode ? "rgba(166,176,177,0.18)" : "rgba(8,10,8,0.14)"
-                            ctx.lineWidth = 1
-                            ctx.beginPath(); ctx.moveTo(0, midY); ctx.lineTo(width, midY); ctx.stroke()
+                Rectangle {
+                    anchors.fill: parent; radius: 5; clip: true
+                    color: fanOverlay.paperBg
+                    border.width: 1
+                    border.color: (fanOverlay.vinylPlaying || card2.isLifted) ? fanOverlay.paperHiEdge : fanOverlay.paperEdge
 
-                            var bands = (fanOverlay.randomPlaying && ticketAudio.spectrumBands && ticketAudio.spectrumBands.length >= 16)
-                                        ? ticketAudio.spectrumBands : []
-                            var n = 16
-                            var step = width / n
-                            for (var i = 0; i < n; ++i) {
-                                var v = bands.length > i ? Number(bands[i]) : (0.20 + 0.14 * Math.abs(Math.sin(i * 0.65 + 0.4)))
-                                var barH = Math.max(6, v * (height * 0.78))
-                                var bx = i * step + step * 0.24
-                                var bw = Math.max(2.5, step * 0.48)
-                                ctx.fillStyle = fanOverlay.randomPlaying
-                                                ? (i % 3 === 0 ? "#c5a16b" : (Theme.darkMode ? "#e0e3dc" : "#222520"))
-                                                : (i % 4 === 0
-                                                   ? (Theme.darkMode ? "rgba(197,161,107,0.56)" : "rgba(143,103,52,0.52)")
-                                                   : (Theme.darkMode ? "rgba(224,227,220,0.36)" : "rgba(8,10,8,0.28)"))
-                                ctx.fillRect(bx, midY - barH * 0.5, bw, barH)
-                            }
-                        }
+                    ShaderEffect {
+                        anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
+                        property real materialMode: Theme.darkMode ? 0.0 : 1.0
+                        property real tiltX: card2.isLifted ? -0.15 : 0.08
+                        property real tiltY: card2.isLifted ? -0.1 : 0.08
+                        property real hoverAmt: card2.isLifted ? 0.75 : 0.35
+                        property real pressWipe: 0.0
+                        property real photoFlash: 0.0
+                        property vector2d cardSize: Qt.vector2d(width, height)
+                        property color accentColor: fanOverlay.brass
+                        fragmentShader: "qrc:/luma/ticket_material.frag.qsb"
                     }
 
-                    Text {
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                        anchors.margins: 8; horizontalAlignment: Text.AlignHCenter
-                        text: (hub.extractingTicketAudio && fanOverlay.lastAudioMode === "random")
-                              ? "正在随机定位影片音轨…"
-                              : (fanOverlay.randomPlaying
-                                 ? ("截取自 " + Theme.formatTime(ticketAudio.clipTimestampSec) + " · " + Theme.formatTime(ticketAudio.positionSec) + "/" + Theme.formatTime(ticketAudio.durationSec))
-                                 : "随机抽取影片任意时刻 20 秒声音")
-                        color: fanOverlay.ink2; font.family: Theme.fontMono; font.pixelSize: 9; elide: Text.ElideRight
+                    Rectangle {
+                        anchors.fill: parent; anchors.margins: 6; radius: 2; z: 1
+                        color: "transparent"; border.width: 1; border.color: fanOverlay.paperInnerRule
                     }
 
                     MouseArea {
-                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
-                        onClicked: {
-                            fanOverlay.activeCardIdx = 3
-                            fanOverlay.triggerAudio("random")
-                        }
+                        anchors.fill: parent; hoverEnabled: true; z: 1
+                        onEntered: fanOverlay.hoveredCardIdx = 2
+                        onExited: if (fanOverlay.hoveredCardIdx === 2) fanOverlay.hoveredCardIdx = -1
+                        onClicked: fanOverlay.activeCardIdx = 2
                     }
-                }
 
-                // Bottom Random Trigger / Pause Controls
-                RowLayout {
-                    Layout.fillWidth: true; spacing: 6
-                    Rectangle {
-                        Layout.fillWidth: true; Layout.preferredHeight: 30
-                        color: rBtnMa.containsMouse ? fanOverlay.accentInk : fanOverlay.ink1
-                        Accessible.role: Accessible.Button; Accessible.name: "随机抽取影片声音片段"
-                        Row {
-                            anchors.centerIn: parent; spacing: 6
-                            VectorIcon { name: "shuffle"; size: 11; color: Theme.darkMode ? "#11181b" : "#f4f2ed"; anchors.verticalCenter: parent.verticalCenter }
-                            Text {
-                                text: fanOverlay.randomPlaying ? "换一段声音" : "随机播放声音"
-                                color: Theme.darkMode ? "#11181b" : "#f4f2ed"
-                                font.pixelSize: 11; font.weight: Font.DemiBold
-                                anchors.verticalCenter: parent.verticalCenter
+                    ColumnLayout {
+                        anchors.fill: parent; anchors.margins: 16; spacing: 9; z: 3
+
+                        // Folio Header
+                        Column {
+                            Layout.fillWidth: true; spacing: 6
+                            Item {
+                                width: parent.width; height: 14
+                                Text { anchors.left: parent.left; text: "NO. 03 · 黑胶原声"; color: fanOverlay.ink2; font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.Medium; font.letterSpacing: 0.8 }
+                                Row {
+                                    anchors.right: parent.right; spacing: 5
+                                    Rectangle {
+                                        width: 5; height: 5; radius: 2.5; anchors.verticalCenter: parent.verticalCenter
+                                        color: fanOverlay.vinylPlaying ? fanOverlay.brass : fanOverlay.paperEdge
+                                    }
+                                    Text {
+                                        text: (hub.extractingTicketAudio && fanOverlay.lastAudioMode === "vinyl")
+                                              ? "采音中" : (fanOverlay.vinylPlaying ? "33 RPM" : "OST")
+                                        color: fanOverlay.vinylPlaying ? fanOverlay.brass : fanOverlay.ink3
+                                        font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold
+                                    }
+                                }
+                            }
+                            Rectangle { width: parent.width; height: 1; color: fanOverlay.paperInnerRule }
+                        }
+
+                        // Precision Recessed Platter + Real Specular-Cone Vinyl + Brass Tonearm
+                        Item {
+                            id: vinylStage
+                            Layout.fillWidth: true; Layout.fillHeight: true
+                            readonly property real discSize: Math.min(width - 14, height - 10)
+
+                            // Recessed platter well & live RMS breathing aura ring
+                            Canvas {
+                                id: vinylRingCanvas
+                                anchors.centerIn: parent
+                                width: vinylStage.discSize + 14; height: width
+                                onWidthChanged: requestPaint()
+                                onPaint: {
+                                    var ctx = getContext("2d")
+                                    ctx.clearRect(0, 0, width, height)
+                                    var cx = width * 0.5, cy = height * 0.5
+                                    var r = vinylStage.discSize * 0.5 + 3.5
+                                    var e = fanOverlay.vinylPlaying ? ticketAudio.energyLevel : 0.0
+                                    ctx.fillStyle = Theme.darkMode ? "rgba(8,8,7,0.55)" : "rgba(24,23,20,0.06)"
+                                    ctx.beginPath(); ctx.arc(cx, cy, r + 2, 0, Math.PI * 2); ctx.fill()
+                                    ctx.strokeStyle = fanOverlay.vinylPlaying
+                                                      ? ("rgba(200, 165, 102, " + (0.40 + e * 0.55).toFixed(2) + ")")
+                                                      : (Theme.darkMode ? "rgba(200,165,102,0.22)" : "rgba(150,109,50,0.28)")
+                                    ctx.lineWidth = 1.0 + e * 1.6
+                                    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke()
+                                }
+                            }
+
+                            // Rotating Pressed Black Vinyl Disc
+                            Item {
+                                id: vinylDisc
+                                anchors.centerIn: parent
+                                width: vinylStage.discSize; height: width
+                                rotation: fanOverlay.vinylSpinDeg
+
+                                Canvas {
+                                    anchors.fill: parent
+                                    onWidthChanged: requestPaint()
+                                    onPaint: {
+                                        var ctx = getContext("2d")
+                                        ctx.clearRect(0, 0, width, height)
+                                        var cx = width * 0.5, cy = height * 0.5, r = width * 0.5 - 1
+
+                                        // Deep obsidian lacquer disc
+                                        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2)
+                                        ctx.fillStyle = "#101010"; ctx.fill()
+
+                                        // Realistic dual opposite studio light specular reflection cones across vinyl!
+                                        ctx.save()
+                                        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.clip()
+                                        for (var k = 0; k < 2; ++k) {
+                                            var a0 = (k === 0 ? -0.95 : 2.19)
+                                            ctx.beginPath()
+                                            ctx.moveTo(cx, cy)
+                                            ctx.arc(cx, cy, r, a0 - 0.34, a0 + 0.34)
+                                            ctx.closePath()
+                                            var cg = ctx.createRadialGradient(cx, cy, r * 0.25, cx, cy, r)
+                                            cg.addColorStop(0.0, "rgba(255,248,232,0.02)")
+                                            cg.addColorStop(0.55, "rgba(255,248,232,0.14)")
+                                            cg.addColorStop(1.0, "rgba(255,248,232,0.04)")
+                                            ctx.fillStyle = cg; ctx.fill()
+                                        }
+                                        ctx.restore()
+
+                                        // Fine micro-grooves + lead-out band
+                                        for (var gr = r * 0.43; gr < r * 0.95; gr += 3.6) {
+                                            ctx.beginPath(); ctx.arc(cx, cy, gr, 0, Math.PI * 2)
+                                            ctx.strokeStyle = (Math.abs(gr - r * 0.68) < 2.2) ? "rgba(255,255,255,0.13)" : "rgba(255,255,255,0.065)"
+                                            ctx.lineWidth = 0.65; ctx.stroke()
+                                        }
+                                        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2)
+                                        ctx.strokeStyle = "rgba(200,165,102,0.34)"; ctx.lineWidth = 1.0; ctx.stroke()
+                                    }
+                                }
+
+                                // True Circular Film-Still Center Record Label
+                                RoundedImage {
+                                    anchors.centerIn: parent
+                                    width: Math.round(parent.width * 0.40); height: width
+                                    radius: width * 0.5
+                                    source: fanOverlay.stillUrl
+                                    maxDecodeWidth: 160
+                                }
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: Math.round(parent.width * 0.40); height: width; radius: width * 0.5
+                                    color: "transparent"; border.width: 1.5; border.color: "#d4b57c"
+                                }
+                                // Brushed brass spindle hub
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 8; height: 8; radius: 4
+                                    color: "#c8a566"; border.width: 1.5; border.color: "#141312"
+                                }
+                            }
+
+                            // Sculpted Brass Precision Tonearm
+                            Item {
+                                anchors.top: parent.top; anchors.right: parent.right
+                                anchors.topMargin: 2; anchors.rightMargin: 6
+                                width: 16; height: Math.round(vinylStage.discSize * 0.60)
+                                transformOrigin: Item.Top
+                                rotation: fanOverlay.vinylPlaying ? 26 : 5
+                                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 360; easing.type: Easing.OutCubic } }
+
+                                Rectangle { anchors.horizontalCenter: parent.horizontalCenter; y: 0; width: 14; height: 14; radius: 7; color: fanOverlay.paperBgAlt; border.width: 1.5; border.color: fanOverlay.brass }
+                                Rectangle { anchors.horizontalCenter: parent.horizontalCenter; y: 4; width: 6; height: 6; radius: 3; color: fanOverlay.brass }
+                                Rectangle { anchors.horizontalCenter: parent.horizontalCenter; y: 12; width: 1.8; height: parent.height - 20; color: fanOverlay.brass }
+                                Rectangle { anchors.horizontalCenter: parent.horizontalCenter; y: parent.height - 10; width: 7; height: 10; radius: 1; color: fanOverlay.ink1 }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
+                                onClicked: {
+                                    fanOverlay.activeCardIdx = 2
+                                    fanOverlay.triggerAudio("vinyl")
+                                }
                             }
                         }
-                        MouseArea {
-                            id: rBtnMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
-                            onClicked: {
-                                fanOverlay.activeCardIdx = 3
-                                fanOverlay.triggerAudio("random")
+
+                        // Minimalist Scrub Rule + Tactile Ink Trigger
+                        Column {
+                            Layout.fillWidth: true; spacing: 7
+                            Rectangle {
+                                width: parent.width; height: 1.5; color: fanOverlay.paperInnerRule
+                                Rectangle {
+                                    height: parent.height; color: fanOverlay.brass
+                                    width: parent.width * ((fanOverlay.isThisAudio && fanOverlay.lastAudioMode === "vinyl" && ticketAudio.durationSec > 0)
+                                                           ? Math.max(0.0, Math.min(1.0, ticketAudio.positionSec / ticketAudio.durationSec)) : 0.0)
+                                }
                             }
-                        }
-                    }
-                    Rectangle {
-                        visible: fanOverlay.isThisAudio && fanOverlay.lastAudioMode === "random"
-                        Layout.preferredWidth: 32; Layout.preferredHeight: 30
-                        color: "transparent"; border.width: 1; border.color: fanOverlay.cardBorder
-                        Accessible.role: Accessible.Button; Accessible.name: ticketAudio.playing ? "暂停随机声音" : "继续随机声音"
-                        VectorIcon { anchors.centerIn: parent; name: ticketAudio.playing ? "pause" : "play"; size: 11; color: fanOverlay.ink1 }
-                        MouseArea {
-                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                            onClicked: ticketAudio.togglePlay()
+                            Rectangle {
+                                width: parent.width; height: 30; radius: 2
+                                color: (vBtnMa.containsMouse || fanOverlay.vinylPlaying) ? fanOverlay.brass : "transparent"
+                                border.width: 1; border.color: (vBtnMa.containsMouse || fanOverlay.vinylPlaying) ? fanOverlay.brass : fanOverlay.paperEdge
+                                Accessible.role: Accessible.Button; Accessible.name: "播放或暂停影片原声音乐"
+                                Row {
+                                    anchors.centerIn: parent; spacing: 6
+                                    VectorIcon {
+                                        name: fanOverlay.vinylPlaying ? "pause" : "play"; size: 10
+                                        color: (vBtnMa.containsMouse || fanOverlay.vinylPlaying) ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                    Text {
+                                        text: fanOverlay.vinylPlaying
+                                              ? ("暂停原声 · " + Theme.formatTime(ticketAudio.positionSec))
+                                              : "点击唱片播放原声"
+                                        color: (vBtnMa.containsMouse || fanOverlay.vinylPlaying) ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                        font.pixelSize: 11; font.weight: Font.Medium
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+                                MouseArea {
+                                    id: vBtnMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
+                                    onClicked: {
+                                        fanOverlay.activeCardIdx = 2
+                                        fanOverlay.triggerAudio("vinyl")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+
+            // -----------------------------------------------------------------
+            // CARD 04 (index 3): 随机影声卡 (Studio Graduated dB Acoustic Monitor)
+            // -----------------------------------------------------------------
+            Item {
+                id: card3
+                readonly property int idx: 3
+                readonly property bool isLifted: fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx
+                width: fanOverlay.cardW; height: fanOverlay.cardH
+                x: pokerFanStage.centerX - width * 0.5 + pokerFanStage.cardOffsetX(idx)
+                y: pokerFanStage.cardArcY(idx)
+                z: pokerFanStage.cardZ(idx)
+                rotation: pokerFanStage.cardAngle(idx)
+                scale: isLifted ? 1.04 : (0.93 + 0.07 * fanOverlay.fanProgress)
+                opacity: Math.min(1.0, fanOverlay.fanProgress * 1.36)
+
+                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+
+                Rectangle {
+                    anchors.fill: parent; anchors.topMargin: 10; anchors.leftMargin: 5; anchors.rightMargin: -5; anchors.bottomMargin: -10
+                    radius: 5; color: fanOverlay.shadowColor
+                }
+
+                Rectangle {
+                    anchors.fill: parent; radius: 5; clip: true
+                    color: fanOverlay.paperBg
+                    border.width: 1
+                    border.color: (fanOverlay.randomPlaying || card3.isLifted) ? fanOverlay.paperHiEdge : fanOverlay.paperEdge
+
+                    ShaderEffect {
+                        anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
+                        property real materialMode: Theme.darkMode ? 0.0 : 1.0
+                        property real tiltX: card3.isLifted ? -0.25 : 0.2
+                        property real tiltY: card3.isLifted ? -0.15 : 0.1
+                        property real hoverAmt: card3.isLifted ? 0.75 : 0.35
+                        property real pressWipe: 0.0
+                        property real photoFlash: 0.0
+                        property vector2d cardSize: Qt.vector2d(width, height)
+                        property color accentColor: fanOverlay.brass
+                        fragmentShader: "qrc:/luma/ticket_material.frag.qsb"
+                    }
+
+                    Rectangle {
+                        anchors.fill: parent; anchors.margins: 6; radius: 2; z: 1
+                        color: "transparent"; border.width: 1; border.color: fanOverlay.paperInnerRule
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent; hoverEnabled: true; z: 1
+                        onEntered: fanOverlay.hoveredCardIdx = 3
+                        onExited: if (fanOverlay.hoveredCardIdx === 3) fanOverlay.hoveredCardIdx = -1
+                        onClicked: fanOverlay.activeCardIdx = 3
+                    }
+
+                    ColumnLayout {
+                        anchors.fill: parent; anchors.margins: 16; spacing: 9; z: 3
+
+                        // Folio Header
+                        Column {
+                            Layout.fillWidth: true; spacing: 6
+                            Item {
+                                width: parent.width; height: 14
+                                Text { anchors.left: parent.left; text: "NO. 04 · 随机影声"; color: fanOverlay.ink2; font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.Medium; font.letterSpacing: 0.8 }
+                                Text {
+                                    anchors.right: parent.right
+                                    text: (fanOverlay.isThisAudio && fanOverlay.lastAudioMode === "random")
+                                          ? ("TC " + Theme.formatTime(ticketAudio.clipTimestampSec))
+                                          : "20s CLIP"
+                                    color: fanOverlay.randomPlaying ? fanOverlay.brass : fanOverlay.ink3
+                                    font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold
+                                }
+                            }
+                            Rectangle { width: parent.width; height: 1; color: fanOverlay.paperInnerRule }
+                        }
+
+                        // Graduated Studio Acoustic Oscilloscope Bay
+                        Rectangle {
+                            Layout.fillWidth: true; Layout.fillHeight: true; radius: 2
+                            color: fanOverlay.paperBgAlt
+                            border.width: 1; border.color: fanOverlay.paperEdge
+                            clip: true
+
+                            Canvas {
+                                id: randomEchoCanvas
+                                anchors.fill: parent; anchors.margins: 10; anchors.bottomMargin: 24
+                                onWidthChanged: requestPaint()
+                                onHeightChanged: requestPaint()
+                                Connections {
+                                    target: Theme
+                                    function onDarkModeChanged() { randomEchoCanvas.requestPaint() }
+                                }
+                                onPaint: {
+                                    var ctx = getContext("2d")
+                                    ctx.clearRect(0, 0, width, height)
+                                    var dark = Theme.darkMode
+                                    var midY = height * 0.5
+
+                                    // Precision dB horizontal calibration grid (-6 / 0 / -6)
+                                    ctx.strokeStyle = dark ? "rgba(242,237,228,0.08)" : "rgba(24,23,20,0.08)"
+                                    ctx.lineWidth = 0.8
+                                    for (var gy = 1; gy <= 3; ++gy) {
+                                        var yy = Math.round((height * gy) / 4) + 0.5
+                                        ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(width, yy); ctx.stroke()
+                                    }
+                                    ctx.strokeStyle = dark ? "rgba(200,165,102,0.28)" : "rgba(150,109,50,0.28)"
+                                    ctx.beginPath(); ctx.moveTo(0, Math.round(midY) + 0.5); ctx.lineTo(width, Math.round(midY) + 0.5); ctx.stroke()
+
+                                    // 16-Band Symmetric Studio Level Needles + Peak Caps
+                                    var bands = (fanOverlay.randomPlaying && ticketAudio.spectrumBands && ticketAudio.spectrumBands.length >= 16)
+                                                ? ticketAudio.spectrumBands : []
+                                    var n = 16
+                                    var step = width / n
+                                    for (var i = 0; i < n; ++i) {
+                                        var idle = 0.16 + 0.22 * Math.abs(Math.sin(i * 0.58 + 0.5)) * (1.0 - Math.abs(i - 7.5) / 10.5)
+                                        var v = bands.length > i ? Number(bands[i]) : idle
+                                        var barH = Math.max(6, v * (height * 0.82))
+                                        var bx = Math.round(i * step + step * 0.30)
+                                        var bw = Math.max(2, Math.round(step * 0.38))
+                                        var isBrass = (i % 3 === 1) || (v > 0.65)
+                                        ctx.fillStyle = fanOverlay.randomPlaying
+                                                        ? (isBrass ? "#c8a566" : (dark ? "#e8e2d6" : "#262420"))
+                                                        : (isBrass
+                                                           ? (dark ? "rgba(200,165,102,0.62)" : "rgba(150,109,50,0.58)")
+                                                           : (dark ? "rgba(242,237,228,0.28)" : "rgba(24,23,20,0.22)"))
+                                        ctx.fillRect(bx, midY - barH * 0.5, bw, barH)
+
+                                        // Delicate peak cap dots at top & bottom of each needle
+                                        ctx.fillStyle = dark ? "rgba(200,165,102,0.85)" : "rgba(150,109,50,0.85)"
+                                        ctx.fillRect(bx, midY - barH * 0.5 - 3, bw, 1.5)
+                                        ctx.fillRect(bx, midY + barH * 0.5 + 1.5, bw, 1.5)
+                                    }
+                                }
+                            }
+
+                            // Micro dB scale label top-left
+                            Text {
+                                anchors.top: parent.top; anchors.left: parent.left; anchors.margins: 6
+                                text: "0 dB"
+                                color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 8
+                            }
+
+                            // Bottom Acoustic Timecode Caption
+                            Text {
+                                anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                                anchors.margins: 7; horizontalAlignment: Text.AlignHCenter
+                                text: (hub.extractingTicketAudio && fanOverlay.lastAudioMode === "random")
+                                      ? "正在定位随机音轨…"
+                                      : (fanOverlay.randomPlaying
+                                         ? (Theme.formatTime(ticketAudio.clipTimestampSec) + " · " + Theme.formatTime(ticketAudio.positionSec) + " / " + Theme.formatTime(ticketAudio.durationSec))
+                                         : "点击随机抽取影片 20 秒原声")
+                                color: fanOverlay.ink2; font.family: Theme.fontMono; font.pixelSize: 9; elide: Text.ElideRight
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
+                                onClicked: {
+                                    fanOverlay.activeCardIdx = 3
+                                    fanOverlay.triggerAudio("random")
+                                }
+                            }
+                        }
+
+                        // Minimalist Tactile Trigger Row
+                        Column {
+                            Layout.fillWidth: true; spacing: 7
+                            Rectangle { width: parent.width; height: 1; color: fanOverlay.paperInnerRule }
+                            RowLayout {
+                                Layout.fillWidth: true; width: parent.width; spacing: 6
+                                Rectangle {
+                                    Layout.fillWidth: true; Layout.preferredHeight: 30; radius: 2
+                                    color: rBtnMa.containsMouse ? fanOverlay.brass : "transparent"
+                                    border.width: 1; border.color: rBtnMa.containsMouse ? fanOverlay.brass : fanOverlay.ink1
+                                    Accessible.role: Accessible.Button; Accessible.name: "随机抽取影片声音片段"
+                                    Row {
+                                        anchors.centerIn: parent; spacing: 6
+                                        VectorIcon {
+                                            name: "shuffle"; size: 11
+                                            color: rBtnMa.containsMouse ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+                                        Text {
+                                            text: fanOverlay.randomPlaying ? "换一段声景" : "随机播放声音"
+                                            color: rBtnMa.containsMouse ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                            font.pixelSize: 11; font.weight: Font.Medium
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+                                    }
+                                    MouseArea {
+                                        id: rBtnMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
+                                        onClicked: {
+                                            fanOverlay.activeCardIdx = 3
+                                            fanOverlay.triggerAudio("random")
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    visible: fanOverlay.isThisAudio && fanOverlay.lastAudioMode === "random"
+                                    Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 2
+                                    color: "transparent"; border.width: 1; border.color: fanOverlay.paperEdge
+                                    Accessible.role: Accessible.Button; Accessible.name: ticketAudio.playing ? "暂停随机声音" : "继续随机声音"
+                                    VectorIcon { anchors.centerIn: parent; name: ticketAudio.playing ? "pause" : "play"; size: 11; color: fanOverlay.ink1 }
+                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: ticketAudio.togglePlay() }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Subtle bottom hairline progress visible ONLY while left-swiping from popped ticket into its film's storyboards
+    Item {
+        z: 60
+        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+        height: 2
+        readonly property real commitDist: Math.max(96, Math.min(168, Math.round(fanOverlay.width * 0.16)))
+        readonly property real ratio: Math.max(0.0, Math.min(1.0, (-fanOverlay.leftSwipeDx) / commitDist))
+        visible: fanOverlay.leftSwiping && ratio > 0.05
+        Rectangle { anchors.fill: parent; color: Theme.darkMode ? "#26ffffff" : "#18080a08" }
+        Rectangle {
+            anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.right: parent.right
+            width: Math.round(parent.width * parent.ratio)
+            color: parent.ratio >= 0.99 ? fanOverlay.brass : fanOverlay.ink1
         }
     }
 }
