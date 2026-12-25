@@ -602,7 +602,7 @@ Window {
                 id: atelierCanvasFx
                 anchors.fill: parent
                 z: 0
-                visible: shellView.visible
+                visible: shellView.visible && win.currentRoute !== "tickets"
                 property real isDark: Theme.darkMode ? 1.0 : 0.0
                 property real ambientStrength: Theme.ambientSpillStrength
                 property vector2d viewportSize: Qt.vector2d(Math.max(1, width), Math.max(1, height))

@@ -397,9 +397,9 @@ Item {
         Item {
             id: poppedTicketAnchor
             z: 20
-            readonly property real ticketScale: fanOverlay.height < 660 ? 0.68 : 0.79
+            readonly property real ticketScale: fanOverlay.height < 660 ? 0.64 : (fanOverlay.height < 860 ? 0.72 : 0.79)
             anchors.horizontalCenter: parent.horizontalCenter
-            y: Math.max(94, Math.round(fanOverlay.height * 0.115))
+            y: Math.max(88, Math.round(fanOverlay.height * 0.105))
             width: Math.round(356 * ticketScale)
             height: Math.round(292 * ticketScale)
 
@@ -458,7 +458,7 @@ Item {
                 var norm = idx - 1.5
                 var arc = (norm * norm) * 10.5 * fanOverlay.fanProgress
                 var lifted = (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx)
-                return arc + (1.0 - fanOverlay.fanProgress) * -84 - (lifted ? 24 : 0)
+                return arc + (1.0 - fanOverlay.fanProgress) * 44 - (lifted ? 24 : 0)
             }
             function cardAngle(idx) {
                 var lifted = (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx)

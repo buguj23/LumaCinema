@@ -2,6 +2,7 @@
 #include "audio/TicketAudioPlayer.hpp"
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvVideoItem.hpp"
+#include "ui/RhineArchiveItem.hpp"
 #include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/RoundedImageProvider.hpp"
@@ -185,6 +186,7 @@ int main(int argc, char *argv[]) {
     }
 
     qmlRegisterType<luma::MpvVideoItem>("LumaCinema", 1, 0, "MpvVideoItem");
+    qmlRegisterType<luma::RhineArchiveItem>("LumaCinema", 1, 0, "RhineArchiveItem");
 
     // CRITICAL LIFETIME ORDER (LOG-01): declare `hub` BEFORE `player` so when main() exits,
     // `~MpvPlayerController()` runs while `hub` is STILL alive to receive flushProgress()!

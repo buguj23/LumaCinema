@@ -53,6 +53,8 @@ qt_add_executable(luma-cinema
     src/backend/MpvVideoItem.cpp
     src/backend/MpvPlayerController.hpp
     src/backend/MpvPlayerController.cpp
+    src/ui/RhineArchiveItem.hpp
+    src/ui/RhineArchiveItem.cpp
     src/audio/PipeWireController.hpp
     src/audio/PipeWireController.cpp
     src/audio/TicketAudioPlayer.hpp
@@ -89,6 +91,7 @@ qt_add_qml_module(luma-cinema
         qml/components/FoliaStoryboardWall.qml
         qml/components/TicketTearOverlay.qml
         qml/components/TicketForgeOverlay.qml
+        qml/components/RhineRollingText.qml
         qml/components/AtelierPageHeader.qml
         qml/player/PlayerView.qml
         qml/player/PlayerControlBar.qml
