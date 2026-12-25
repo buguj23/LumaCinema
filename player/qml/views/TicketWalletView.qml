@@ -519,9 +519,12 @@ Item {
             }
 
             // Vertical mouse wheel / middle-button / 2-finger touchpad scroll in RhineLab Archive!
+            // ALL 8 lanes — including lane 0 with stored colored tickets — glide and loop cyclically together!
             if (walletView.pageIndex === 0 && Math.abs(dy) > 0) {
                 var norm = hasPixel ? (-dy / 48.0) : (-dy / 120.0)
                 var dir = norm >= 0 ? 1 : -1
+                rhineArchive.cancelExtraction()
+                rhineArchive.cancelMomentum()
 
                 if (hasPixel) {
                     var nowMs = Date.now()
@@ -539,15 +542,8 @@ Item {
                             rhineArchive.impulseScrollWave(dir * 0.9, dir)
                         }
                     }
-                    walletView.wheelRowAccum += norm
-                    if (Math.abs(walletView.wheelRowAccum) >= 0.72) {
-                        var step = walletView.wheelRowAccum > 0 ? 1 : -1
-                        walletView.wheelRowAccum = 0.0
-                        walletView.stepSelectionClamped(step)
-                    }
                 } else {
                     rhineArchive.impulseScrollWave(norm, dir)
-                    walletView.stepSelectionClamped(dir)
                 }
                 ev.accepted = true
             } else {

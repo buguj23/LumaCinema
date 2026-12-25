@@ -198,8 +198,10 @@ private:
     void startLoopIfNeeded();
     void stopLoop();
     bool hasPendingMotion() const;
+    static int ticketLoopPeriod(int ticketCount);
     static int ticketSlotRow(int ticketIdx);
     static int rowToTicketIdx(int absRow, int ticketCount);
+    static int nearestSlotRowForTicket(int ticketIdx, int ticketCount, double refRow);
     void scheduleStaggeredLaneRails(double targetRow, int originLane);
     void snapAllLaneRails(double row);
     void syncHoverFromPointer();
@@ -307,6 +309,7 @@ private:
     // Extraction & decryption (src/decryption.ts)
     bool m_extracting = false;
     int m_extractTicketIdx = -1;
+    int m_extractAbsRow = 0;
     bool m_extractFired = false;
     double m_extractElapsed = 0.0;
     double m_decClarity = 0.0;
