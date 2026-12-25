@@ -36,6 +36,8 @@ Item {
         anchors.fill: parent
         bottomMargin: 44
         clip: true
+        highlightFollowsCurrentItem: false
+        highlightMoveDuration: 0
         model: hub.favoriteItems
         cellWidth: favView.cardWidth + favView.gridGap
         cellHeight: favView.cardHeight + 20

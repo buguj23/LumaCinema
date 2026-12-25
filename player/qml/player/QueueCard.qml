@@ -37,6 +37,19 @@ GlassIsland {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 4
                 IconButton {
+                    label: player.queueLoopMode === "one" ? "单曲"
+                           : (player.queueLoopMode === "all" ? "循环"
+                              : (player.queueLoopMode === "shuffle" ? "随机" : "顺序"))
+                    compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
+                    active: player.queueLoopMode !== "off"
+                    tooltip: "切换队列循环/随机模式"
+                    onClicked: {
+                        var order = ["off", "all", "one", "shuffle"]
+                        var next = order[(order.indexOf(player.queueLoopMode) + 1) % order.length]
+                        player.setQueueLoopMode(next)
+                    }
+                }
+                IconButton {
                     iconName: "prev"; compact: true; buttonHeight: 24; onDarkSurface: true
                     enabled: player.queueIndex > 0
                     tooltip: "上一项"
@@ -64,10 +77,13 @@ GlassIsland {
 
         ListView {
             visible: player.queueTitles.length > 0
-            width: parent.width
+            width: Math.max(0, parent.width)
             height: Math.max(40, parent.height - 46)
             spacing: 4
             clip: true
+            highlightFollowsCurrentItem: false
+            highlightResizeDuration: 0
+            highlightMoveDuration: 0
             boundsBehavior: Flickable.StopAtBounds
             model: player.queueTitles
 
@@ -75,7 +91,7 @@ GlassIsland {
                 required property int index
                 required property string modelData
                 readonly property bool isCurrent: index === player.queueIndex
-                width: ListView.view.width
+                width: Math.max(0, ListView.view.width)
                 height: 36
                 radius: 9
                 color: isCurrent ? "#383b82f6" : (qMa.containsMouse ? "#1affffff" : "transparent")
@@ -85,25 +101,33 @@ GlassIsland {
                 Behavior on color { ColorAnimation { duration: Theme.durFast } }
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
+                MouseArea {
+                    id: qMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: player.playQueueIndex(index)
+                }
+
                 Row {
                     anchors.left: parent.left; anchors.right: parent.right
-                    anchors.leftMargin: 10; anchors.rightMargin: 10
+                    anchors.leftMargin: 10; anchors.rightMargin: 8
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 8
+                    spacing: 6
 
                     Text {
                         visible: !parent.parent.isCurrent
                         text: (index + 1) >= 100 ? String(index + 1) : ("00" + (index + 1)).slice(-2)
                         color: "#7c8596"
                         font.family: Theme.fontMono; font.pixelSize: 11
-                        width: 24
+                        width: 22
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     VectorIcon {
                         visible: parent.parent.isCurrent
                         name: player.paused ? "pause" : "play"
                         size: 11; color: "#60a5fa"
-                        width: 20
+                        width: 22
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
@@ -112,17 +136,25 @@ GlassIsland {
                         font.family: Theme.fontSans; font.pixelSize: 12
                         font.weight: parent.parent.isCurrent ? Font.DemiBold : Font.Normal
                         elide: Text.ElideRight
-                        width: parent.width - 28
+                        width: Math.max(40, parent.width - 82)
                         anchors.verticalCenter: parent.verticalCenter
                     }
-                }
-
-                MouseArea {
-                    id: qMa
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: player.playQueueIndex(index)
+                    Row {
+                        spacing: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: qMa.containsMouse || parent.parent.isCurrent
+                        IconButton {
+                            label: "↑"; compact: true; buttonHeight: 20; onDarkSurface: true
+                            enabled: index > 0
+                            tooltip: "上移"
+                            onClicked: player.moveQueueItem(index, index - 1)
+                        }
+                        IconButton {
+                            iconName: "close"; compact: true; buttonHeight: 20; onDarkSurface: true
+                            tooltip: "从队列移除"
+                            onClicked: player.removeQueueIndex(index)
+                        }
+                    }
                 }
             }
         }

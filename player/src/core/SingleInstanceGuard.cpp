@@ -91,15 +91,16 @@ bool SingleInstanceGuard::tryForwardToPrimary(const QString &mediaArg, bool dire
         return false;
     }
 
-    // Wait briefly for primary ACK so we know the handoff was received
+    // Wait briefly for primary ACK so we know the handoff was received.
+    // If ACK times out, primary is hung/dead -> return false instead of silently dropping the file!
     if (sock.waitForReadyRead(timeoutMs)) {
         const QByteArray reply = sock.readLine(256);
         sock.disconnectFromServer();
         return reply.contains("\"ok\":true");
     }
 
-    sock.disconnectFromServer();
-    return true;
+    sock.abort();
+    return false;
 }
 
 bool SingleInstanceGuard::startPrimary() {

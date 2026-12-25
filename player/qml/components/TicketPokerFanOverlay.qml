@@ -179,7 +179,14 @@ Item {
 
     function persistEdits() {
         if (ticketId <= 0) return
-        hub.updateTicket(ticketId, editTitle.trim() || String(activeData.title || ""), editRating, editNote, liveMaterial, liveStillPath, liveStillTimestampSec)
+        hub.updateTicket(ticketId, {
+            title: editTitle.trim() || String(activeData.title || ""),
+            rating: editRating,
+            note: editNote,
+            materialTheme: liveMaterial,
+            stillPath: liveStillPath,
+            timestampSec: liveStillTimestampSec
+        })
         hub.refreshTickets()
     }
 

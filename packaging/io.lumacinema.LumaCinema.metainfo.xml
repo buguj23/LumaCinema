@@ -26,6 +26,17 @@
 
   <launchable type="desktop-id">io.lumacinema.LumaCinema.desktop</launchable>
 
+  <screenshots>
+    <screenshot type="default">
+      <caption>Cinema Atelier poster wall and local media library in darkroom and warm-paper themes</caption>
+      <image>https://raw.githubusercontent.com/buguj23/LumaCinema/main/docs/screenshots/library.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Real-time Wayland/Vulkan HDR tone mapping, A/B split comparison, and ITU-R BS.1770-4 audio telemetry</caption>
+      <image>https://raw.githubusercontent.com/buguj23/LumaCinema/main/docs/screenshots/player_hdr.png</image>
+    </screenshot>
+  </screenshots>
+
   <categories>
     <category>AudioVideo</category>
     <category>Video</category>
@@ -62,12 +73,14 @@
     <release version="0.7.0" date="2026-12-25">
       <description>
         <p>
-          Aligns Practical-RIFE 4.26/4.25 ONNX and NCNN runtime probing with VapourSynth script
-          execution and adds transparent stderr selection/bypass diagnostics, completes keyboard
-          navigation and Qt Accessible metadata across ticket modals, player drawers, and
-          secondary views, compacts secondary page headers for 960x600 layouts while removing
-          decorative orbs and uppercase labels, and synchronizes version metadata and technical
-          documentation across the project.
+          Hardens SSRF/DNS-rebinding defenses, Linux Secret Service credential storage, and
+          Landlock LSM sandboxing for FFmpeg child processes; upgrades the MCP server to protocol
+          2025-11-25 with tool annotations, output schemas, resources, and prompts; replaces
+          multi-process barcode and accent extraction with true single-pass 96-slice Movie Barcode
+          sampling and in-process JPEG/PNG/WebP color decoding; lifts library and IPTV pagination
+          ceilings with FTS5 indexing and EPG metadata; adds real ITU-R BS.1770-4 K-weighted LUFS
+          loudness metering; and aligns Practical-RIFE probing, anime/fansub filename parsing, and
+          960x600 responsive layouts.
         </p>
       </description>
     </release>
@@ -76,11 +89,11 @@
         <p>
           Display Color Management (KWin ICC / DRM EDID auto-detection and formula-verified
           4-gamut Rec.709 / Display P3 / BT.2020 / Adobe RGB Oklab pipeline), Cinema Atelier
-          optical materiality shaders, 4-material Ticket stubs with drag-to-tear ritual, 96-slice
-          Movie Barcode, 3D Fanned Ticket Deck, Dialogue Jump subtitle search, Frame Scrapbook
-          with multi-panel subtitle stitcher, Cinema Viewfinder HUD with PipeWire 6-channel
-          PPM/LUFS &amp; safe-frame guides, Midnight Screening mode, and Oklab perceptual color
-          curation across UI &amp; MCP 2025-06-18.
+          optical materiality shaders, 4-material Ticket stubs with drag-to-tear ritual, true
+          96-slice Movie Barcode, 3D Fanned Ticket Deck, Dialogue Jump subtitle search, Frame
+          Scrapbook with multi-panel subtitle stitcher, Cinema Viewfinder HUD with PipeWire
+          ITU-R BS.1770-4 K-weighted LUFS &amp; safe-frame guides, Midnight Screening mode, and
+          Oklab perceptual color curation across UI &amp; MCP.
         </p>
       </description>
     </release>

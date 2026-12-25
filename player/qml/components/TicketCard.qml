@@ -444,12 +444,21 @@ Item {
                     height: 32
                 }
 
-                // Perforated tear-line visual accent
-                Row {
-                    width: parent.width; spacing: 5; clip: true; height: 2
-                    Repeater {
-                        model: 34
-                        Rectangle { width: 5; height: 1; color: ticket.perfColor; opacity: 0.72 }
+                // Perforated tear-line visual accent (single lightweight dashed Canvas instead of 34 Repeater nodes)
+                Canvas {
+                    id: perfLineCanvas
+                    width: parent.width; height: 2
+                    property color strokeCol: ticket.perfColor
+                    onStrokeColChanged: requestPaint()
+                    onWidthChanged: requestPaint()
+                    onPaint: {
+                        var ctx = getContext("2d")
+                        ctx.clearRect(0, 0, width, height)
+                        ctx.fillStyle = strokeCol
+                        ctx.globalAlpha = 0.72
+                        for (var x = 0; x < width; x += 10) {
+                            ctx.fillRect(x, 0, 5, 1)
+                        }
                     }
                 }
 

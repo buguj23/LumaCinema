@@ -113,8 +113,11 @@ Item {
                     function triggerSubmit() {
                         if (!modal.canSubmit) return
                         var u = modal.trimmedUrl
-                        var low = u.toLowerCase()
-                        var isLive = low.indexOf(".m3u8") >= 0 || low.indexOf("rtsp://") === 0 || low.indexOf("rtmp://") === 0 || low.indexOf("/live/") >= 0
+                        var low = u.toLowerCase().split("?")[0].split("#")[0]
+                        var isLive = low.endsWith(".m3u8") || low.endsWith(".m3u") || low.endsWith(".mpd")
+                                     || low.indexOf("rtsp://") === 0 || low.indexOf("rtsps://") === 0
+                                     || low.indexOf("rtmp://") === 0 || low.indexOf("rtmps://") === 0
+                                     || low.indexOf("rtp://") === 0 || low.indexOf("udp://") === 0
                         modal.open = false
                         modal.playUrl(u, titleIn.text.trim(), isLive)
                     }

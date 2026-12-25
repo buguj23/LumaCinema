@@ -37,11 +37,11 @@ Rectangle {
 
         Behavior on x {
             enabled: !Theme.reducedMotion
-            SpringAnimation { spring: 5.2; damping: 0.38; epsilon: 0.25 }
+            NumberAnimation { duration: 180; easing.type: Easing.OutQuint }
         }
         Behavior on width {
             enabled: !Theme.reducedMotion
-            SpringAnimation { spring: 5.2; damping: 0.38; epsilon: 0.25 }
+            NumberAnimation { duration: 180; easing.type: Easing.OutQuint }
         }
 
         // Subtle 1px top specular catch-light

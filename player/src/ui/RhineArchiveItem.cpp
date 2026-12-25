@@ -1118,7 +1118,12 @@ bool RhineArchiveItem::hasPendingMotion() const {
 
 void RhineArchiveItem::startLoopIfNeeded() {
     if (!m_animEnabled || m_reducedMotion) return;
-    const int desiredMs = hasPendingMotion() ? 16 : 50; // 60Hz interactive, 20Hz calm 8s/13s idle breathing
+    if (!hasPendingMotion()) {
+        // True 0.0% idle CPU/GPU when stationary! Any pointer/wheel/drag/click/theme event wakes 60Hz immediately.
+        stopLoop();
+        return;
+    }
+    constexpr int desiredMs = 16; // 60Hz silky interactive physics
     if (m_timerId != 0 && m_activeIntervalMs == desiredMs) return;
     if (m_timerId != 0) killTimer(m_timerId);
     m_activeIntervalMs = desiredMs;
@@ -1136,9 +1141,9 @@ void RhineArchiveItem::stopLoop() {
 void RhineArchiveItem::stepSimulation(double dt) {
     m_clock += dt;
 
-    // 1. Entrance scan wave (src/motion.ts archiveWave)
+    // 1. Entrance scan wave (src/motion.ts archiveWave — brisk ~2.0s sweep then 0.0% idle!)
     if (m_scanTime < 26.40) {
-        m_scanTime += dt * 1.15;
+        m_scanTime += dt * 2.2;
         m_scanBlend = (m_scanTime < 26.35) ? 1.0 : 0.0;
     } else {
         m_scanBlend = 0.0;
@@ -1312,11 +1317,8 @@ void RhineArchiveItem::stepSimulation(double dt) {
         return (m_clock - p.startTime) >= 2.6;
     }), m_laneScrollWaves.end());
 
-    // 8. Quiet sculptural idle breathing gain (starts gently after 2.2s idle)
-    const bool wantIdle = m_animEnabled && !m_reducedMotion && !m_extracting && !m_dragging &&
-                          (m_clock - m_lastInteraction > 2.2);
-    const double idleTarget = wantIdle ? 1.0 : 0.0;
-    m_idleGain += (idleTarget - m_idleGain) * (1.0 - std::exp(-dt * (wantIdle ? 0.8 : 4.0)));
+    // 8. Quiet sculptural idle breathing disabled at rest so stationary archive stays at 0.0% CPU/GPU!
+    m_idleGain = 0.0;
 
     // 9. Pulse gain dims during extraction so card rises cleanly
     const double pTarget = m_extracting ? 0.0 : 1.0;
@@ -1749,13 +1751,16 @@ void RhineArchiveItem::rebuildSceneGeometry() {
                  g2.x, g2.y, grCol, 1.0,
                  g3.x, g3.y, grCol, 1.0);
 
-        // 5. Specular top lip rim (no harsh dark wireframe!)
+        // 5. Specular top lip rim + sub-pixel anti-aliased silhouette feathering (eliminates diagonal stair-stepping!)
         const Rgb rimCol = lerpRgb(hasTicketPigment ? lerpRgb(pigRimL, pigRimD, dk) : lerpRgb(rimL, rimD, dk),
                                    fogRgb, fogAmt * 0.86);
-        const double rimHalf = sl.isSel ? 0.82 : (hasTicketPigment ? 0.62 : 0.48);
+        const double rimHalf = sl.isSel ? 0.85 : (hasTicketPigment ? 0.68 : 0.56);
+        pushLineQuad(verts, pTopBL.x, pTopBL.y, pTopBR.x, pTopBR.y, rimHalf * 0.82, tCol, 0.52);
+        pushLineQuad(verts, pTopBR.x, pTopBR.y, pTopFR.x, pTopFR.y, rimHalf * 0.82, tCol, 0.52);
         pushLineQuad(verts, pTopBL.x, pTopBL.y, pTopFL.x, pTopFL.y, rimHalf, rimCol, 0.92);
         pushLineQuad(verts, pTopFL.x, pTopFL.y, pTopFR.x, pTopFR.y, rimHalf, rimCol, 0.95);
-        pushLineQuad(verts, pTopFL.x, pTopFL.y, pBotFL.x, pBotFL.y, rimHalf * 0.72, rimCol, 0.42);
+        pushLineQuad(verts, pTopFL.x, pTopFL.y, pBotFL.x, pBotFL.y, rimHalf * 0.72, rimCol, 0.44);
+        pushLineQuad(verts, pTopBL.x, pTopBL.y, pBotBL.x, pBotBL.y, rimHalf * 0.65, lTop, 0.42);
 
         // 6. Flush RhineLab Index_Inlay notch: glows in the ticket's extracted signature pigment!
         const ProjPt in0 = cam.project(x1 - 0.22, y1, z0 + 0.05);

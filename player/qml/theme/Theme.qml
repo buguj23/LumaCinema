@@ -55,7 +55,7 @@ QtObject {
     }
 
     readonly property var accentSwatches: [
-        { id: "graphite", label: "暗房炭", hex: "#18191c", darkHex: "#f0eee9" },
+        { id: "graphite", label: "暗房炭", darkLabel: "暗房象牙白", hex: "#18191c", darkHex: "#f0eee9" },
         { id: "slate",    label: "石板灰", hex: "#475569", darkHex: "#94a3b8" },
         { id: "sky",      label: "晴空蓝", hex: "#0369a1", darkHex: "#38bdf8" },
         { id: "blue",     label: "光学蓝", hex: "#1d4ed8", darkHex: "#60a5fa" },
@@ -101,9 +101,11 @@ QtObject {
     readonly property string accentLabel: {
         if (accentName === "custom") return "自定义"
         for (var i = 0; i < accentSwatches.length; ++i) {
-            if (accentSwatches[i].id === accentName) return accentSwatches[i].label
+            if (accentSwatches[i].id === accentName) {
+                return (darkMode && accentSwatches[i].darkLabel) ? accentSwatches[i].darkLabel : accentSwatches[i].label
+            }
         }
-        return "暗房炭"
+        return darkMode ? "暗房象牙白" : "暗房炭"
     }
 
     // Shared Tooltip Warm-Group state (first hover waits 360ms, adjacent opens at 0ms)
@@ -132,11 +134,11 @@ QtObject {
     readonly property color letterpressDivider:  darkMode ? "#12ffffff" : "#1c181612"
     readonly property color letterpressHighlight:darkMode ? "#08ffffff" : "#bbffffff"
 
-    // Three disciplined ink roles (warm-tinted ramp)
+    // Three disciplined ink roles (warm-tinted ramp with WCAG AA contrast on #121418 darkroom cards)
     readonly property color ink1: darkMode ? "#f3f2ef" : "#161513"
-    readonly property color ink2: darkMode ? "#a8a9ad" : "#524f49"
-    readonly property color ink3: darkMode ? "#75777d" : "#7c786f"
-    readonly property color ink4: darkMode ? "#4e5057" : "#a39f95"
+    readonly property color ink2: darkMode ? "#bcbec6" : "#4e4b45"
+    readonly property color ink3: darkMode ? "#9298a6" : "#706c64"
+    readonly property color ink4: darkMode ? "#606572" : "#9c978d"
 
     // Player Theater Palette (100% Immune to Light Mode)
     readonly property color theaterBg:          "#050608"

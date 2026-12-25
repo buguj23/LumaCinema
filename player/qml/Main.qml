@@ -262,6 +262,15 @@ Window {
 
         player.setEndAction(hub.getSetting("endAction", "pause") || "pause")
         player.setScreenshotMode(hub.getSetting("screenshotMode", "save") || "save")
+        player.setScreenshotFormat(hub.getSetting("screenshotFormat", "png") || "png")
+        player.setScreenshotDir(hub.getSetting("screenshotDir", "") || "")
+        player.setSubCodepage(hub.getSetting("subCodepage", "auto") || "auto")
+        player.setPreferredAudioLang(hub.getSetting("preferredAudioLang", "ja,jpn,zh,chi,en,eng") || "ja,jpn,zh,chi,en,eng")
+        player.setPreferredSubLang(hub.getSetting("preferredSubLang", "zh,chi,chs,cht,zho,en,eng") || "zh,chi,chs,cht,zho,en,eng")
+        var locMb = parseInt(hub.getSetting("localCacheMB", "64"))
+        player.setLocalCacheMB(!isNaN(locMb) ? locMb : 64)
+        var remMb = parseInt(hub.getSetting("remoteCacheMB", "192"))
+        player.setRemoteCacheMB(!isNaN(remMb) ? remMb : 192)
 
         player.setHdrSubtitleDim(hub.getSetting("hdrSubtitleDim", "1") !== "0")
         player.setSubAssPreserve(hub.getSetting("subAssPreserve", "1") !== "0")
@@ -289,11 +298,15 @@ Window {
             player.setActiveCustomShaders([])
         }
 
-        player.selectAudioDevice(hub.getSetting("audioDevice", "auto") || "auto")
+        var savedAudioDev = hub.getSetting("audioDevice", "auto") || "auto"
+        player.selectAudioDevice(savedAudioDev)
+        pipewire.selectedSink = savedAudioDev
 
         pipewire.spatialProfile = hub.getSetting("spatialProfile", "stereo") || "stereo"
         pipewire.passthroughEnabled = (hub.getSetting("passthrough", "0") === "1")
         pipewire.nightModeEnabled = (hub.getSetting("nightMode", "0") === "1")
+        pipewire.loudnormEnabled = (hub.getSetting("loudnorm", "0") === "1")
+        pipewire.soxrEnabled = (hub.getSetting("soxr", "0") === "1")
         var db = parseFloat(hub.getSetting("dialogueBoostDb", "0.0"))
         pipewire.dialogueBoostDb = isNaN(db) ? 0.0 : db
 
@@ -426,8 +439,10 @@ Window {
             }
             if (route.length > 0) {
                 win.dismissTicketForge()
-                if (win.currentRoute === route) win.syncRouteData(route)
-                else win.currentRoute = route
+                var validRoutes = ["library", "servers", "history", "favorites", "tickets", "iptv", "settings", "player"]
+                var safeRoute = validRoutes.indexOf(route) >= 0 ? route : "library"
+                if (win.currentRoute === safeRoute) win.syncRouteData(safeRoute)
+                else win.currentRoute = safeRoute
             }
         }
         function onUiThemeRequested(mode) {
@@ -463,12 +478,12 @@ Window {
     Shortcut { sequence: "PgDown";      enabled: win.playerShortcutsReady; onActivated: { if (player.isLiveStream) player.playNextInQueue(); else player.nextChapter() } }
     Shortcut { sequence: "Space";       enabled: win.playerShortcutsReady; onActivated: { player.togglePause(); playerView.pokeChrome() } }
     Shortcut { sequence: "K";           enabled: win.playerShortcutsReady; onActivated: { player.togglePause(); playerView.pokeChrome() } }
-    Shortcut { sequence: "J";           enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "L";           enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "Left";        enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "Right";       enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "Shift+Left";  enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec * 3); playerView.pokeChrome() } }
-    Shortcut { sequence: "Shift+Right"; enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec * 3); playerView.pokeChrome() } }
+    Shortcut { sequence: "J";           enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec); playerView.triggerSeekFlash(-player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "L";           enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec); playerView.triggerSeekFlash(player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "Left";        enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec); playerView.triggerSeekFlash(-player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "Right";       enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec); playerView.triggerSeekFlash(player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "Shift+Left";  enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec * 3); playerView.triggerSeekFlash(-player.seekStepSec * 3); playerView.pokeChrome() } }
+    Shortcut { sequence: "Shift+Right"; enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec * 3); playerView.triggerSeekFlash(player.seekStepSec * 3); playerView.pokeChrome() } }
     Shortcut { sequence: "Home";        enabled: win.playerShortcutsReady; onActivated: { player.seekAbsolute(0); player.clearResumeHint(); playerView.pokeChrome() } }
     Shortcut { sequence: "End";         enabled: win.playerShortcutsReady; onActivated: { if (player.duration > 10) player.seekAbsolute(player.duration - 5); playerView.pokeChrome() } }
     Shortcut { sequence: "Up";          enabled: win.playerShortcutsReady; onActivated: { player.setVolume(player.volume + 5); playerView.pokeChrome() } }
@@ -489,10 +504,9 @@ Window {
     Shortcut { sequence: "Shift+G";     enabled: win.playerShortcutsReady; onActivated: playerView.captureScrapbookMoment() }
     Shortcut { sequence: "Shift+N";     enabled: win.playerShortcutsReady; onActivated: {
         var next = !pipewire.nightModeEnabled
-        pipewire.setNightModeEnabled(next)
+        pipewire.nightModeEnabled = next
         hub.setSetting("nightMode", next ? "1" : "0")
-        hub.setSetting("dialogueBoostDb", next ? "4.0" : "0.0")
-        player.showOsd(next ? "深夜独映模式已开启 · 对白增强 + 暗房微光" : "已退出深夜独映模式")
+        player.showOsd(next ? "深夜独映模式已开启 · 动态压限 + 对白增强" : "已退出深夜独映模式")
     } }
     Shortcut { sequence: "S";           enabled: win.playerShortcutsReady; onActivated: player.takeScreenshot("") }
     Shortcut { sequence: ".";           enabled: win.playerShortcutsReady; onActivated: { player.frameStep(); playerView.pokeChrome() } }
@@ -657,6 +671,10 @@ Window {
                         win.playQueueItems(items, startIdx)
                     }
                     onScanRequested: function(folderPath) { hub.scanFolder(folderPath) }
+                    onIndexDialoguesRequested: {
+                        hub.indexDialogues()
+                        win.showToast("正在扫描片库字幕建立台词瞬移索引…", false)
+                    }
                     onOpenFileRequested: fileDialog.open()
                     onOpenUrlRequested: openUrlModal.showModal()
                     onOpenHistoryRequested: win.currentRoute = "history"
@@ -679,6 +697,11 @@ Window {
                     onConfirmDeleteMedia: function(path, title) {
                         confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
                             hub.deleteMediaItem(path)
+                        })
+                    }
+                    onConfirmDeleteTicket: function(id, title) {
+                        confirmDlg.ask("删除观影票根", "确定删除纪念票根「" + title + "」？", "删除", function() {
+                            hub.deleteTicket(id)
                         })
                     }
                     onPosterContextMenuRequested: function(gx, gy, item) {
@@ -827,7 +850,7 @@ Window {
                 anchors.top: parent.top
                 currentRoute: win.currentRoute
                 activeFilter: win.activeLibFilter
-                overDarkHero: (win.currentRoute === "library" && Theme.homeStyle !== "welcome" && win.libraryScrollY < Math.max(260, win.height - 92))
+                overDarkHero: (win.currentRoute === "library" && Theme.homeStyle !== "welcome" && win.libraryScrollY < Math.max(240, Math.round(win.height * 0.84) - 72))
                               || (win.currentRoute === "tickets" && (!ticketsLoader.item || !ticketsLoader.item.isLightCanvas))
                               || (Theme.darkMode && (win.currentRoute === "iptv" || win.currentRoute === "servers" || win.currentRoute === "history" || win.currentRoute === "favorites" || win.currentRoute === "settings"))
                 targetWindow: win

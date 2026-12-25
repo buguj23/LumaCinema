@@ -368,9 +368,9 @@ def main() -> int:
         print(f"      luma-hub idle OS threads: {hub_threads} (was 42 in v0.2.1!)")
         assert 1 <= hub_threads <= 12, f"Expected <=12 idle threads in luma-hub, got {hub_threads}"
 
-        print("[3/9] Verifying MCP 2025-06-18 auth, CSRF, DNS-rebinding, header-smuggling & tools/list ...")
+        print("[3/9] Verifying MCP 2025-11-25 auth, CSRF, DNS-rebinding, header-smuggling, SSRF & tools/list ...")
         st, hdrs, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, None)
-        assert st == 401 and "MCP-Protocol-Version: 2025-06-18" in hdrs
+        assert st == 401 and "MCP-Protocol-Version: 2025-11-25" in hdrs
         st, _, _ = http_mcp_raw(mcp_port, f"localhost.attacker.com:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token)
         assert st == 403
         st, _, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token, origin="https://evil.example")
@@ -379,11 +379,21 @@ def main() -> int:
         assert st == 403, f"Empty Origin header must be rejected (403), got {st}"
         st, _, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token, extra_headers=[f"Host: 127.0.0.1:{mcp_port}"])
         assert st == 400, f"Duplicate Host header must be rejected (400), got {st}"
+        st, _, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token, extra_headers=["Content-Type: text/plain"])
+        assert st == 400, f"Duplicate Content-Type header must be rejected (400), got {st}"
         st, _, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token, extra_headers=["Transfer-Encoding: chunked"])
         assert st == 400, f"CL+TE smuggling must be rejected (400), got {st}"
         st, hdrs, body = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, mcp_token)
         assert st == 200 and '"set_hdr_tone_mode"' in body and '"dump_process_stats"' in body
-        assert "MCP-Protocol-Version: 2025-06-18" in hdrs
+        assert "MCP-Protocol-Version: 2025-11-25" in hdrs
+        st, hdrs2, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 3, "method": "resources/list"}, mcp_token, extra_headers=["MCP-Protocol-Version: 2025-06-18"])
+        assert st == 200 and "MCP-Protocol-Version: 2025-06-18" in hdrs2
+        ssrf_iptv = unix_rpc(str(hub_sock), "iptv.import", {"url": f"http://127.0.0.1:{mcp_port}/mcp"})["result"]
+        assert ssrf_iptv.get("ok") is False, f"iptv.import SSRF to loopback must be blocked, got {ssrf_iptv}"
+        ghost_upd = unix_rpc(str(hub_sock), "tickets.update", {"id": 999999, "rating": 3})["result"]
+        assert ghost_upd.get("updated") is False, f"Ghost tickets.update must return updated=False, got {ghost_upd}"
+        cstats = unix_rpc(str(hub_sock), "cache.stats", {})["result"]
+        assert cstats.get("ok") is True, f"cache.stats must succeed, got {cstats}"
 
         print("[4/9] Measuring EMPTY-library idle RSS BEFORE scan ...")
         player_proc = subprocess.Popen([str(PLAYER_BIN), "--enable-verify"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

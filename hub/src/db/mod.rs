@@ -1,3 +1,4 @@
+use crate::keyring::{KEYRING_SENTINEL_PREFIX, SecretStore, default_store, make_source_key};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -64,6 +65,7 @@ pub struct NewTicket<'a> {
     pub still_path: &'a str,
     pub material_theme: &'a str,
     pub still_timestamp_sec: f64,
+    pub accent_color: &'a str,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +86,8 @@ pub struct TicketItem {
     pub material_theme: String,
     #[serde(default)]
     pub still_timestamp_sec: f64,
+    #[serde(default)]
+    pub accent_color: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +128,12 @@ pub struct IptvChannel {
     pub user_agent: String,
     #[serde(default)]
     pub referrer: String,
+    #[serde(default)]
+    pub tvg_id: String,
+    #[serde(default)]
+    pub epg_url: String,
+    #[serde(default)]
+    pub catchup: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,7 +189,7 @@ fn compute_spec_flags(badges: &[String]) -> i64 {
     let mut flags = 0i64;
     for b in badges {
         let u = b.to_ascii_uppercase();
-        if u == "4K" || u == "8K" || u == "2160P" {
+        if u == "4K" || u == "4K60" || u == "8K" || u == "2160P" || u == "2160P60" {
             flags |= SPEC_4K;
         }
         if u == "HDR" || u == "HDR10" || u == "HDR10+" || u == "HLG" {
@@ -195,8 +205,33 @@ fn compute_spec_flags(badges: &[String]) -> i64 {
     flags
 }
 
+fn is_res_badge(s: &str) -> bool {
+    matches!(
+        s.to_ascii_uppercase().as_str(),
+        "8K" | "8K60" | "4K" | "4K60" | "2160P" | "2160P60" | "1080P" | "1080P60" | "720P" | "720P60"
+    )
+}
+
+fn is_video_codec_badge(s: &str) -> bool {
+    matches!(
+        s.to_ascii_uppercase().as_str(),
+        "HEVC" | "AVC" | "AV1" | "VP9" | "H.265" | "H.264" | "H265" | "H264"
+    )
+}
+
+fn is_audio_codec_badge(s: &str) -> bool {
+    matches!(
+        s.to_ascii_uppercase().as_str(),
+        "ATMOS" | "TRUEHD" | "FLAC" | "OPUS" | "DTS-HD" | "DTS" | "AAC" | "LOSSLESS" | "AC3" | "EAC3"
+    )
+}
+
+fn is_bitdepth_badge(s: &str) -> bool {
+    matches!(s.to_ascii_uppercase().as_str(), "10-BIT" | "12-BIT")
+}
+
 const READ_POOL_SIZE: usize = 4;
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 fn compute_is_uhd_hdr(spec_flags: i64) -> i64 {
     if (spec_flags & (SPEC_4K | SPEC_HDR | SPEC_DV)) != 0 {
@@ -212,7 +247,7 @@ fn path_prefix_range(norm_root: &str) -> (String, String) {
     (format!("{norm_root}/"), format!("{norm_root}0"))
 }
 
-fn is_forbidden_scan_root(norm_root: &str) -> bool {
+pub fn is_forbidden_scan_root(norm_root: &str) -> bool {
     norm_root.is_empty()
         || norm_root == "/"
         || matches!(
@@ -228,6 +263,12 @@ fn is_forbidden_scan_root(norm_root: &str) -> bool {
                 | "/lib64"
                 | "/bin"
                 | "/sbin"
+                | "/root"
+                | "/home"
+                | "/tmp"
+                | "/mnt"
+                | "/media"
+                | "/run"
         )
 }
 
@@ -237,6 +278,7 @@ pub struct LibraryDb {
     read_pool: Arc<Vec<Mutex<Connection>>>,
     read_rr: Arc<AtomicUsize>,
     has_trigram_fts: bool,
+    secret_store: Arc<dyn SecretStore>,
 }
 
 #[derive(Debug, Default)]
@@ -247,6 +289,7 @@ pub struct TicketUpdatePatch<'a> {
     pub material_theme: Option<&'a str>,
     pub still_path: Option<&'a str>,
     pub still_timestamp_sec: Option<f64>,
+    pub accent_color: Option<&'a str>,
 }
 
 impl LibraryDb {
@@ -273,7 +316,21 @@ impl LibraryDb {
 
     pub fn checkpoint_wal(&self) -> rusqlite::Result<()> {
         let conn = self.lock_conn();
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);")
+    }
+
+    #[cfg(test)]
+    pub fn with_secret_store(mut self, store: Arc<dyn SecretStore>) -> Self {
+        self.secret_store = store;
+        self
+    }
+
+    fn resolve_stored_secret(&self, stored: &str) -> String {
+        if let Some(key) = stored.strip_prefix(KEYRING_SENTINEL_PREFIX) {
+            self.secret_store.lookup(key).unwrap_or_default()
+        } else {
+            stored.to_string()
+        }
     }
 
     #[cfg(test)]
@@ -366,7 +423,8 @@ impl LibraryDb {
                 source_id INTEGER NOT NULL DEFAULT 0,
                 still_path TEXT NOT NULL DEFAULT '',
                 material_theme TEXT NOT NULL DEFAULT 'classic',
-                still_timestamp_sec REAL NOT NULL DEFAULT -1.0
+                still_timestamp_sec REAL NOT NULL DEFAULT -1.0,
+                accent_color TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS remote_sources (
@@ -394,7 +452,10 @@ impl LibraryDb {
                 is_favorite INTEGER NOT NULL DEFAULT 0,
                 logo_url TEXT NOT NULL DEFAULT '',
                 user_agent TEXT NOT NULL DEFAULT '',
-                referrer TEXT NOT NULL DEFAULT ''
+                referrer TEXT NOT NULL DEFAULT '',
+                tvg_id TEXT NOT NULL DEFAULT '',
+                epg_url TEXT NOT NULL DEFAULT '',
+                catchup TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_iptv_group ON iptv_channels(group_name);
 
@@ -465,8 +526,12 @@ impl LibraryDb {
                 "ALTER TABLE iptv_channels ADD COLUMN logo_url TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE iptv_channels ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE iptv_channels ADD COLUMN referrer TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE iptv_channels ADD COLUMN tvg_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE iptv_channels ADD COLUMN epg_url TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE iptv_channels ADD COLUMN catchup TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE tickets ADD COLUMN material_theme TEXT NOT NULL DEFAULT 'classic'",
                 "ALTER TABLE tickets ADD COLUMN still_timestamp_sec REAL NOT NULL DEFAULT -1.0",
+                "ALTER TABLE tickets ADD COLUMN accent_color TEXT NOT NULL DEFAULT ''",
             ] {
                 let _ = conn.execute(ddl, []);
             }
@@ -629,15 +694,20 @@ impl LibraryDb {
             );
         }
 
-        // Subtitle Dialogue Jump FTS5 index (trigram when available for instant CJK/Latin substring lookup)
+        // Subtitle Dialogue Jump FTS5 index (trigram when available, unicode61 fallback; includes UPDATE trigger!)
         let sub_fts_sql = if has_trigram_fts {
             r#"
             CREATE VIRTUAL TABLE IF NOT EXISTS subtitle_cues_fts USING fts5(
                 text, content='subtitle_cues', content_rowid='id', tokenize='trigram'
             );
             DROP TRIGGER IF EXISTS sub_cues_ai;
+            DROP TRIGGER IF EXISTS sub_cues_au;
             DROP TRIGGER IF EXISTS sub_cues_ad;
             CREATE TRIGGER sub_cues_ai AFTER INSERT ON subtitle_cues BEGIN
+                INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
+            END;
+            CREATE TRIGGER sub_cues_au AFTER UPDATE OF text ON subtitle_cues BEGIN
+                INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
                 INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
             END;
             CREATE TRIGGER sub_cues_ad AFTER DELETE ON subtitle_cues BEGIN
@@ -650,8 +720,13 @@ impl LibraryDb {
                 text, content='subtitle_cues', content_rowid='id', tokenize='unicode61'
             );
             DROP TRIGGER IF EXISTS sub_cues_ai;
+            DROP TRIGGER IF EXISTS sub_cues_au;
             DROP TRIGGER IF EXISTS sub_cues_ad;
             CREATE TRIGGER sub_cues_ai AFTER INSERT ON subtitle_cues BEGIN
+                INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
+            END;
+            CREATE TRIGGER sub_cues_au AFTER UPDATE OF text ON subtitle_cues BEGIN
+                INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
                 INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
             END;
             CREATE TRIGGER sub_cues_ad AFTER DELETE ON subtitle_cues BEGIN
@@ -660,6 +735,48 @@ impl LibraryDb {
             "#
         };
         let _ = conn.execute_batch(sub_fts_sql);
+
+        // IPTV Channels FTS5 index (eliminates full-table LIKE scans across 5,000+ channels!)
+        let iptv_fts_existed = conn
+            .prepare("SELECT name, group_name, tvg_id FROM iptv_channels_fts LIMIT 0")
+            .is_ok();
+        if !iptv_fts_existed {
+            let _ = conn.execute_batch(
+                "DROP TRIGGER IF EXISTS iptv_fts_ai; DROP TRIGGER IF EXISTS iptv_fts_au; DROP TRIGGER IF EXISTS iptv_fts_ad; DROP TABLE IF EXISTS iptv_channels_fts;",
+            );
+        }
+        let iptv_fts_tok = if has_trigram_fts { "trigram" } else { "unicode61" };
+        let iptv_fts_sql = format!(
+            r#"
+            CREATE VIRTUAL TABLE IF NOT EXISTS iptv_channels_fts USING fts5(
+                name, group_name, tvg_id, content='iptv_channels', content_rowid='id', tokenize='{iptv_fts_tok}'
+            );
+            DROP TRIGGER IF EXISTS iptv_fts_ai;
+            DROP TRIGGER IF EXISTS iptv_fts_au;
+            DROP TRIGGER IF EXISTS iptv_fts_ad;
+            CREATE TRIGGER iptv_fts_ai AFTER INSERT ON iptv_channels BEGIN
+                INSERT INTO iptv_channels_fts(rowid, name, group_name, tvg_id)
+                VALUES (new.id, new.name, new.group_name, new.tvg_id);
+            END;
+            CREATE TRIGGER iptv_fts_au AFTER UPDATE OF name, group_name, tvg_id ON iptv_channels BEGIN
+                INSERT INTO iptv_channels_fts(iptv_channels_fts, rowid, name, group_name, tvg_id)
+                VALUES('delete', old.id, old.name, old.group_name, old.tvg_id);
+                INSERT INTO iptv_channels_fts(rowid, name, group_name, tvg_id)
+                VALUES (new.id, new.name, new.group_name, new.tvg_id);
+            END;
+            CREATE TRIGGER iptv_fts_ad AFTER DELETE ON iptv_channels BEGIN
+                INSERT INTO iptv_channels_fts(iptv_channels_fts, rowid, name, group_name, tvg_id)
+                VALUES('delete', old.id, old.name, old.group_name, old.tvg_id);
+            END;
+            "#
+        );
+        let _ = conn.execute_batch(&iptv_fts_sql);
+        if !iptv_fts_existed {
+            let _ = conn.execute(
+                "INSERT INTO iptv_channels_fts(iptv_channels_fts) VALUES('rebuild')",
+                [],
+            );
+        }
 
         // Open dedicated WAL read-only connection pool so concurrent UI/MCP reads never block
         // behind background scan writes or progress updates.
@@ -683,6 +800,7 @@ impl LibraryDb {
             read_pool: Arc::new(readers),
             read_rr: Arc::new(AtomicUsize::new(0)),
             has_trigram_fts,
+            secret_store: default_store(),
         })
     }
 
@@ -751,7 +869,7 @@ impl LibraryDb {
         let mut seen = HashSet::with_capacity(items.len());
         {
             let mut existing_stmt = tx.prepare_cached(
-                "SELECT badges_json, size_bytes, mtime_sec FROM media_items WHERE path = ?1",
+                "SELECT badges_json, size_bytes, mtime_sec, enrichment_done FROM media_items WHERE path = ?1",
             )?;
             let mut stmt = tx.prepare_cached(
                 r#"
@@ -803,12 +921,13 @@ impl LibraryDb {
             for item in items {
                 let mut merged_badges = item.badges.clone();
                 let mut file_replaced = false;
-                if let Ok((existing_json, old_size, old_mtime)) =
+                if let Ok((existing_json, old_size, old_mtime, enriched)) =
                     existing_stmt.query_row(params![&item.path], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, i64>(1)?,
                             r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3).unwrap_or(0),
                         ))
                     })
                 {
@@ -817,10 +936,25 @@ impl LibraryDb {
                     let mtime_changed =
                         old_mtime > 0 && item.mtime_sec > 0 && old_mtime != item.mtime_sec;
                     file_replaced = size_changed || mtime_changed;
-                    // Union existing probed badges ONLY when the underlying media file has NOT been replaced in-place
+                    // Preserve real probed badges when underlying media file has NOT been replaced in-place;
+                    // if already ffprobe-enriched, let probed category badges override conflicting filename guesses!
                     if !file_replaced
                         && let Ok(existing) = serde_json::from_str::<Vec<String>>(&existing_json)
                     {
+                        if enriched != 0 {
+                            if existing.iter().any(|b| is_res_badge(b)) {
+                                merged_badges.retain(|x| !is_res_badge(x));
+                            }
+                            if existing.iter().any(|b| is_video_codec_badge(b)) {
+                                merged_badges.retain(|x| !is_video_codec_badge(x));
+                            }
+                            if existing.iter().any(|b| is_audio_codec_badge(b)) {
+                                merged_badges.retain(|x| !is_audio_codec_badge(x));
+                            }
+                            if existing.iter().any(|b| is_bitdepth_badge(b)) {
+                                merged_badges.retain(|x| !is_bitdepth_badge(x));
+                            }
+                        }
                         for b in existing {
                             if !merged_badges.iter().any(|x| x.eq_ignore_ascii_case(&b)) {
                                 merged_badges.push(b);
@@ -1160,15 +1294,19 @@ impl LibraryDb {
                 )
                 .unwrap_or_else(|_| "[]".into());
             let mut merged: Vec<String> = serde_json::from_str(&existing_json).unwrap_or_default();
-            let is_res = |s: &str| {
-                s.eq_ignore_ascii_case("8K")
-                    || s.eq_ignore_ascii_case("4K")
-                    || s.eq_ignore_ascii_case("1080P")
-                    || s.eq_ignore_ascii_case("720P")
-            };
-            // If ffprobe discovered the true pixel resolution, replace any conflicting filename-guessed resolution
-            if probed_badges.iter().any(|b| is_res(b)) {
-                merged.retain(|x| !is_res(x));
+            // Resolve conflicts by category whenever ffprobe discovered true stream properties:
+            // never keep contradictory filename-guessed badges (e.g. HEVC + AVC on the same file)!
+            if probed_badges.iter().any(|b| is_res_badge(b)) {
+                merged.retain(|x| !is_res_badge(x));
+            }
+            if probed_badges.iter().any(|b| is_video_codec_badge(b)) {
+                merged.retain(|x| !is_video_codec_badge(x));
+            }
+            if probed_badges.iter().any(|b| is_audio_codec_badge(b)) {
+                merged.retain(|x| !is_audio_codec_badge(x));
+            }
+            if probed_badges.iter().any(|b| is_bitdepth_badge(b)) {
+                merged.retain(|x| !is_bitdepth_badge(x));
             }
             for b in probed_badges {
                 if !merged.iter().any(|x| x.eq_ignore_ascii_case(b)) {
@@ -1251,18 +1389,15 @@ impl LibraryDb {
         Ok(removed)
     }
 
-    fn build_media_query(
+    fn build_media_query_parts(
         &self,
         query: Option<&str>,
         filter: Option<&str>,
         folder: Option<&str>,
-        limit: usize,
-        offset: usize,
+        after_id: Option<i64>,
         force_like_fallback: bool,
-    ) -> (String, Vec<String>, bool) {
-        let mut sql = String::from(
-            "SELECT m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.overview, m.rating, m.clearlogo_path, m.accent_color, m.genres_json, m.director, m.studio, m.actors_json, m.tmdb_id, m.imdb_id FROM media_items m",
-        );
+    ) -> (String, String, Vec<String>, bool) {
+        let mut from_join = String::from("FROM media_items m");
         let mut where_clauses: Vec<String> = Vec::new();
         let mut bind_vals: Vec<String> = Vec::new();
         let mut used_fts = false;
@@ -1299,13 +1434,13 @@ impl LibraryDb {
                     && !raw_tokens.is_empty()
                     && raw_tokens.iter().all(|w| w.chars().count() >= 3);
                 if use_trigram {
-                    sql.push_str(" INNER JOIN media_fts_trigram ft ON ft.rowid = m.id");
+                    from_join.push_str(" INNER JOIN media_fts_trigram ft ON ft.rowid = m.id");
                     where_clauses.push("media_fts_trigram MATCH ?".into());
                     let tri_expr: Vec<String> =
                         raw_tokens.iter().map(|w| format!("\"{w}\"")).collect();
                     bind_vals.push(tri_expr.join(" AND "));
                 } else {
-                    sql.push_str(" INNER JOIN media_fts f ON f.rowid = m.id");
+                    from_join.push_str(" INNER JOIN media_fts f ON f.rowid = m.id");
                     where_clauses.push("media_fts MATCH ?".into());
                     bind_vals.push(fts_tokens.join(" AND "));
                 }
@@ -1347,34 +1482,69 @@ impl LibraryDb {
             _ => {}
         }
 
-        if !where_clauses.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&where_clauses.join(" AND "));
+        if let Some(aid) = after_id.filter(|&v| v > 0) {
+            where_clauses.push(format!("m.id > {aid}"));
         }
-        sql.push_str(&format!(
-            " ORDER BY m.is_extra ASC, m.updated_at DESC, m.size_bytes DESC, m.id ASC LIMIT {} OFFSET {}",
-            limit.min(2000),
-            offset
-        ));
-        (sql, bind_vals, used_fts)
+
+        let where_sql = if where_clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", where_clauses.join(" AND "))
+        };
+        (from_join, where_sql, bind_vals, used_fts)
     }
 
-    pub fn list_media(
+    fn build_media_query(
         &self,
         query: Option<&str>,
         filter: Option<&str>,
         folder: Option<&str>,
         limit: usize,
         offset: usize,
-    ) -> rusqlite::Result<Vec<MediaItem>> {
+        after_id: Option<i64>,
+        force_like_fallback: bool,
+    ) -> (String, String, Vec<String>, bool) {
+        let (from_join, where_sql, bind_vals, used_fts) =
+            self.build_media_query_parts(query, filter, folder, after_id, force_like_fallback);
+        let eff_limit = if limit == 0 { 10_000 } else { limit.min(10_000) };
+        let order_clause = if after_id.is_some_and(|v| v > 0) {
+            format!(" ORDER BY m.id ASC LIMIT {eff_limit}")
+        } else {
+            format!(
+                " ORDER BY m.is_extra ASC, m.updated_at DESC, m.size_bytes DESC, m.id ASC LIMIT {eff_limit} OFFSET {offset}"
+            )
+        };
+        let select_sql = format!(
+            "SELECT m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.overview, m.rating, m.clearlogo_path, m.accent_color, m.genres_json, m.director, m.studio, m.actors_json, m.tmdb_id, m.imdb_id {from_join}{where_sql}{order_clause}"
+        );
+        // Count total across the full filtered set (excluding keyset `after_id` cursor)
+        let count_sql = if after_id.is_some_and(|v| v > 0) {
+            let (cf, cw, _, _) =
+                self.build_media_query_parts(query, filter, folder, None, force_like_fallback);
+            format!("SELECT COUNT(*) {cf}{cw}")
+        } else {
+            format!("SELECT COUNT(*) {from_join}{where_sql}")
+        };
+        (select_sql, count_sql, bind_vals, used_fts)
+    }
+
+    pub fn list_media_page(
+        &self,
+        query: Option<&str>,
+        filter: Option<&str>,
+        folder: Option<&str>,
+        limit: usize,
+        offset: usize,
+        after_id: Option<i64>,
+    ) -> rusqlite::Result<(Vec<MediaItem>, i64, bool)> {
         let conn = self.lock_reader();
-        let (sql, bind_vals, used_fts) =
-            self.build_media_query(query, filter, folder, limit, offset, false);
-        let mut stmt = conn.prepare(&sql)?;
+        let (sql, count_sql, bind_vals, used_fts) =
+            self.build_media_query(query, filter, folder, limit, offset, after_id, false);
         let params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals
             .iter()
             .map(|s| s as &dyn rusqlite::ToSql)
             .collect();
+        let mut stmt = conn.prepare(&sql)?;
         let items: Vec<MediaItem> = stmt
             .query_map(params_refs.as_slice(), Self::map_media_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1388,22 +1558,102 @@ impl LibraryDb {
                         .any(|c| !c.is_alphanumeric() && !c.is_whitespace())
             })
         {
-            let (fb_sql, fb_vals, _) =
-                self.build_media_query(query, filter, folder, limit, offset, true);
-            let mut fb_stmt = conn.prepare(&fb_sql)?;
+            let (fb_sql, fb_count_sql, fb_vals, _) =
+                self.build_media_query(query, filter, folder, limit, offset, after_id, true);
             let fb_refs: Vec<&dyn rusqlite::ToSql> =
                 fb_vals.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-            return fb_stmt
+            let mut fb_stmt = conn.prepare(&fb_sql)?;
+            let fb_items = fb_stmt
                 .query_map(fb_refs.as_slice(), Self::map_media_row)?
-                .collect::<rusqlite::Result<Vec<_>>>();
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let total: i64 = conn.query_row(&fb_count_sql, fb_refs.as_slice(), |r| r.get(0))?;
+            let has_more = if after_id.is_some_and(|v| v > 0) {
+                let eff_limit = if limit == 0 { 10_000 } else { limit.min(10_000) };
+                fb_items.len() >= eff_limit && (fb_items.len() as i64) < total
+            } else {
+                (offset + fb_items.len()) < (total.max(0) as usize)
+            };
+            return Ok((fb_items, total, has_more));
         }
+
+        let total: i64 = conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?;
+        let has_more = if after_id.is_some_and(|v| v > 0) {
+            let eff_limit = if limit == 0 { 10_000 } else { limit.min(10_000) };
+            items.len() >= eff_limit && (items.len() as i64) < total
+        } else {
+            (offset + items.len()) < (total.max(0) as usize)
+        };
+        Ok((items, total, has_more))
+    }
+
+    pub fn list_media(
+        &self,
+        query: Option<&str>,
+        filter: Option<&str>,
+        folder: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> rusqlite::Result<Vec<MediaItem>> {
+        let (items, _, _) = self.list_media_page(query, filter, folder, limit, offset, None)?;
         Ok(items)
+    }
+
+    /// Scans ALL local media items with a valid `accent_color` (no 1000-row cap!)
+    /// so perceptual Oklab color similarity NEVER misses exact matches in large libraries.
+    pub fn list_media_with_accent(&self) -> rusqlite::Result<Vec<MediaItem>> {
+        let conn = self.lock_reader();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.overview, m.rating, m.clearlogo_path, m.accent_color, m.genres_json, m.director, m.studio, m.actors_json, m.tmdb_id, m.imdb_id \
+             FROM media_items m \
+             WHERE m.folder_root != '__remote__' AND m.accent_color LIKE '#______%' \
+             ORDER BY m.is_extra ASC, m.id DESC",
+        )?;
+        let rows = stmt.query_map([], Self::map_media_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    }
+
+    pub fn get_media_accent_by_path(&self, path: &str) -> Option<String> {
+        let clean = redact_url_credentials(path);
+        if clean.is_empty() {
+            return None;
+        }
+        let conn = self.lock_reader();
+        conn.query_row(
+            "SELECT accent_color FROM media_items WHERE path = ?1",
+            params![&clean],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|s| s.starts_with('#') && s.len() >= 7)
+    }
+
+    pub fn clear_deleted_thumb_refs(&self, deleted_paths: &HashSet<String>) -> rusqlite::Result<()> {
+        if deleted_paths.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt_p = tx.prepare_cached(
+                "UPDATE media_items SET poster_path = '', enrichment_done = 0 WHERE poster_path = ?1",
+            )?;
+            let mut stmt_b = tx.prepare_cached(
+                "UPDATE media_items SET backdrop_path = '' WHERE backdrop_path = ?1",
+            )?;
+            for p in deleted_paths {
+                let _ = stmt_p.execute(params![p]);
+                let _ = stmt_b.execute(params![p]);
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     #[cfg(test)]
     pub fn explain_search_plan(&self, query: &str) -> rusqlite::Result<Vec<String>> {
         let conn = self.lock_reader();
-        let (sql, bind_vals, _) = self.build_media_query(Some(query), None, None, 50, 0, false);
+        let (sql, _, bind_vals, _) =
+            self.build_media_query(Some(query), None, None, 50, 0, None, false);
         let explain = format!("EXPLAIN QUERY PLAN {sql}");
         let mut stmt = conn.prepare(&explain)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals
@@ -1421,17 +1671,23 @@ impl LibraryDb {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn list_history(&self) -> rusqlite::Result<Vec<MediaItem>> {
+        self.list_history_paged(500, 0)
+    }
+
+    pub fn list_history_paged(&self, limit: usize, offset: usize) -> rusqlite::Result<Vec<MediaItem>> {
+        let eff_limit = if limit == 0 { 5000 } else { limit.min(5000) } as i64;
         let conn = self.lock_reader();
         let mut stmt = conn.prepare(
             r#"
             SELECT id, path, title, year, season_episode, container, badges_json, size_bytes, resume_sec, duration_sec, is_favorite, last_played_at, folder_root, poster_path, backdrop_path, source_id, is_watched, is_extra, overview, rating, clearlogo_path, accent_color, genres_json, director, studio, actors_json, tmdb_id, imdb_id
             FROM media_items
             WHERE last_played_at IS NOT NULL
-            ORDER BY last_played_at DESC LIMIT 200
+            ORDER BY last_played_at DESC LIMIT ?1 OFFSET ?2
             "#,
         )?;
-        let rows = stmt.query_map([], Self::map_media_row)?;
+        let rows = stmt.query_map(params![eff_limit, offset as i64], Self::map_media_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
     }
 
@@ -1707,8 +1963,14 @@ impl LibraryDb {
         }
     }
 
+    #[cfg(test)]
     pub fn list_favorites(&self) -> rusqlite::Result<Vec<MediaItem>> {
-        self.list_media(None, Some("favorites"), None, 500, 0)
+        self.list_favorites_paged(2000, 0)
+    }
+
+    pub fn list_favorites_paged(&self, limit: usize, offset: usize) -> rusqlite::Result<Vec<MediaItem>> {
+        let eff = if limit == 0 { 10_000 } else { limit.min(10_000) };
+        self.list_media(None, Some("favorites"), None, eff, offset)
     }
 
     pub fn item_count(&self) -> i64 {
@@ -1721,10 +1983,29 @@ impl LibraryDb {
         .unwrap_or(0)
     }
 
+    pub fn library_stats(&self) -> serde_json::Value {
+        let conn = self.lock_reader();
+        let q_cnt = |sql: &str| -> i64 {
+            conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0)
+        };
+        serde_json::json!({
+            "itemCount": q_cnt("SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__'"),
+            "uhdHdrCount": q_cnt("SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__' AND is_uhd_hdr = 1"),
+            "favoritesCount": q_cnt("SELECT COUNT(*) FROM media_items WHERE is_favorite = 1"),
+            "watchedCount": q_cnt("SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__' AND is_watched = 1"),
+            "ticketsCount": q_cnt("SELECT COUNT(*) FROM tickets"),
+            "scrapbookCount": q_cnt("SELECT COUNT(*) FROM scrapbook_frames"),
+            "iptvChannelCount": q_cnt("SELECT COUNT(*) FROM iptv_channels"),
+            "foldersCount": q_cnt("SELECT COUNT(*) FROM folder_bookmarks"),
+            "subtitleCueCount": q_cnt("SELECT COUNT(*) FROM subtitle_cues"),
+            "remoteSourcesCount": q_cnt("SELECT COUNT(*) FROM remote_sources"),
+        })
+    }
+
     // Folder bookmarks
     pub fn add_folder_bookmark(&self, name: &str, path: &str) -> rusqlite::Result<()> {
         let norm = path.trim().trim_end_matches('/');
-        if norm.is_empty() {
+        if is_forbidden_scan_root(norm) {
             return Ok(());
         }
         let conn = self.lock_conn();
@@ -1793,15 +2074,11 @@ impl LibraryDb {
         Ok(out)
     }
 
-    // Tickets (accepts real ffmpeg-extracted barcode palette if provided)
+    // Tickets (accepts real ffmpeg-extracted 96-slice barcode palette; never fabricates fake rainbow colors!)
     pub fn create_ticket(&self, req: NewTicket<'_>) -> rusqlite::Result<TicketItem> {
         let conn = self.lock_conn();
         let watched_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-        let final_barcode = if req.barcode.len() >= 6 {
-            req.barcode
-        } else {
-            fallback_palette(req.title)
-        };
+        let final_barcode = req.barcode;
         let barcode_json = serde_json::to_string(&final_barcode).unwrap_or_else(|_| "[]".into());
         let specs_final = if req.specs.trim().is_empty() {
             "LumaCinema".to_string()
@@ -1832,6 +2109,24 @@ impl LibraryDb {
             )
             .unwrap_or_default()
         };
+        let resolved_accent = if !req.accent_color.trim().is_empty() {
+            req.accent_color.trim().to_string()
+        } else {
+            let db_accent = conn
+                .query_row(
+                    "SELECT accent_color FROM media_items WHERE path = ?1",
+                    params![&clean_path],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap_or_default();
+            if !db_accent.is_empty() {
+                db_accent
+            } else if !final_barcode.is_empty() {
+                final_barcode[final_barcode.len() / 2].clone()
+            } else {
+                String::new()
+            }
+        };
         let material_clean = match req.material_theme.trim() {
             "swiss" | "film" | "hanken" | "holo" | "velvet" => {
                 req.material_theme.trim().to_string()
@@ -1845,8 +2140,8 @@ impl LibraryDb {
             -1.0
         };
         conn.execute(
-            "INSERT INTO tickets (path, title, rating, note, watched_at, specs, barcode_json, source_id, still_path, material_theme, still_timestamp_sec) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![&clean_path, req.title, req.rating.clamp(1, 5), req.note, watched_at, specs_final, barcode_json, resolved_sid, &resolved_still, &material_clean, ts_clean],
+            "INSERT INTO tickets (path, title, rating, note, watched_at, specs, barcode_json, source_id, still_path, material_theme, still_timestamp_sec, accent_color) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![&clean_path, req.title, req.rating.clamp(1, 5), req.note, watched_at, specs_final, barcode_json, resolved_sid, &resolved_still, &material_clean, ts_clean, &resolved_accent],
         )?;
         let id = conn.last_insert_rowid();
         Ok(TicketItem {
@@ -1862,29 +2157,25 @@ impl LibraryDb {
             still_path: resolved_still,
             material_theme: material_clean,
             still_timestamp_sec: ts_clean,
+            accent_color: resolved_accent,
         })
     }
 
     pub fn update_ticket(&self, id: i64, patch: TicketUpdatePatch<'_>) -> rusqlite::Result<bool> {
-        let conn = self.lock_conn();
-        let mut updated = false;
+        let mut set_clauses: Vec<&str> = Vec::new();
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+
         if let Some(t) = patch.title.map(str::trim).filter(|s| !s.is_empty()) {
-            conn.execute(
-                "UPDATE tickets SET title = ?2 WHERE id = ?1",
-                params![id, t],
-            )?;
-            updated = true;
+            set_clauses.push("title = ?");
+            bind_vals.push(rusqlite::types::Value::Text(t.to_string()));
         }
         if let Some(n) = patch.note {
-            conn.execute("UPDATE tickets SET note = ?2 WHERE id = ?1", params![id, n])?;
-            updated = true;
+            set_clauses.push("note = ?");
+            bind_vals.push(rusqlite::types::Value::Text(n.to_string()));
         }
         if let Some(r) = patch.rating {
-            conn.execute(
-                "UPDATE tickets SET rating = ?2 WHERE id = ?1",
-                params![id, r.clamp(1, 5)],
-            )?;
-            updated = true;
+            set_clauses.push("rating = ?");
+            bind_vals.push(rusqlite::types::Value::Integer(r.clamp(1, 5) as i64));
         }
         if let Some(m) = patch.material_theme.map(str::trim) {
             let valid = match m {
@@ -1892,39 +2183,108 @@ impl LibraryDb {
                 "obsidian" => "velvet",
                 _ => "classic",
             };
-            conn.execute(
-                "UPDATE tickets SET material_theme = ?2 WHERE id = ?1",
-                params![id, valid],
-            )?;
-            updated = true;
+            set_clauses.push("material_theme = ?");
+            bind_vals.push(rusqlite::types::Value::Text(valid.to_string()));
         }
         if let Some(sp) = patch.still_path.map(str::trim).filter(|s| !s.is_empty()) {
-            conn.execute(
-                "UPDATE tickets SET still_path = ?2 WHERE id = ?1",
-                params![id, sp],
-            )?;
-            updated = true;
+            set_clauses.push("still_path = ?");
+            bind_vals.push(rusqlite::types::Value::Text(sp.to_string()));
         }
         if let Some(ts) = patch
             .still_timestamp_sec
             .filter(|v| v.is_finite() && *v >= 0.0)
         {
-            conn.execute(
-                "UPDATE tickets SET still_timestamp_sec = ?2 WHERE id = ?1",
-                params![id, ts],
-            )?;
-            updated = true;
+            set_clauses.push("still_timestamp_sec = ?");
+            bind_vals.push(rusqlite::types::Value::Real(ts));
         }
-        Ok(updated)
+        if let Some(ac) = patch.accent_color.map(str::trim).filter(|s| !s.is_empty()) {
+            set_clauses.push("accent_color = ?");
+            bind_vals.push(rusqlite::types::Value::Text(ac.to_string()));
+        }
+
+        if set_clauses.is_empty() {
+            return Ok(false);
+        }
+
+        let sql = format!("UPDATE tickets SET {} WHERE id = ?", set_clauses.join(", "));
+        bind_vals.push(rusqlite::types::Value::Integer(id));
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let affected = tx.execute(&sql, rusqlite::params_from_iter(bind_vals))?;
+        tx.commit()?;
+        Ok(affected > 0)
     }
 
-    pub fn delete_ticket(&self, id: i64) -> rusqlite::Result<()> {
+    pub fn set_ticket_accent_color(&self, id: i64, accent_color: &str) -> rusqlite::Result<()> {
+        if accent_color.trim().is_empty() {
+            return Ok(());
+        }
         let conn = self.lock_conn();
-        conn.execute("DELETE FROM tickets WHERE id = ?1", params![id])?;
+        conn.execute(
+            "UPDATE tickets SET accent_color = ?2 WHERE id = ?1",
+            params![id, accent_color.trim()],
+        )?;
         Ok(())
     }
 
+    /// Deletes a ticket and returns `(deleted, orphan_still_path)` where `orphan_still_path` is `Some`
+    /// ONLY if no other ticket or media item still references that still image.
+    pub fn delete_ticket_returning_orphan_still(
+        &self,
+        id: i64,
+    ) -> rusqlite::Result<(bool, Option<String>)> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let still: Option<String> = tx
+            .query_row(
+                "SELECT still_path FROM tickets WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|s| !s.is_empty());
+        let affected = tx.execute("DELETE FROM tickets WHERE id = ?1", params![id])?;
+        let orphan = if affected > 0
+            && let Some(sp) = still
+        {
+            let refs_tickets: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM tickets WHERE still_path = ?1",
+                    params![&sp],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let refs_media: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM media_items WHERE poster_path = ?1 OR backdrop_path = ?1",
+                    params![&sp],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if refs_tickets == 0 && refs_media == 0 {
+                Some(sp)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok((affected > 0, orphan))
+    }
+
+    #[cfg(test)]
     pub fn list_tickets(&self) -> rusqlite::Result<Vec<TicketItem>> {
+        self.list_tickets_paged(500, 0)
+    }
+
+    pub fn list_tickets_paged(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> rusqlite::Result<Vec<TicketItem>> {
+        let eff_limit = if limit == 0 { 5000 } else { limit.min(5000) } as i64;
         let conn = self.lock_reader();
         let mut stmt = conn.prepare(
             "SELECT t.id, t.path, t.title, t.rating, t.note, t.watched_at, t.specs, t.barcode_json, t.source_id, \
@@ -1932,13 +2292,19 @@ impl LibraryDb {
                   WHEN COALESCE(m.backdrop_path, '') != '' THEN m.backdrop_path \
                   ELSE COALESCE(m.poster_path, '') END, \
              COALESCE(t.material_theme, 'classic'), \
-             COALESCE(t.still_timestamp_sec, -1.0) \
+             COALESCE(t.still_timestamp_sec, -1.0), \
+             COALESCE(NULLIF(t.accent_color, ''), NULLIF(m.accent_color, ''), '') \
              FROM tickets t \
              LEFT JOIN media_items m ON m.path = t.path \
-             ORDER BY t.id DESC LIMIT 100",
+             ORDER BY t.id DESC LIMIT ?1 OFFSET ?2",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![eff_limit, offset as i64], |row| {
             let bc_str: String = row.get(7)?;
+            let barcode: Vec<String> = serde_json::from_str(&bc_str).unwrap_or_default();
+            let mut accent_color = row.get::<_, Option<String>>(12)?.unwrap_or_default();
+            if accent_color.is_empty() && !barcode.is_empty() {
+                accent_color = barcode[barcode.len() / 2].clone();
+            }
             Ok(TicketItem {
                 id: row.get(0)?,
                 path: row.get(1)?,
@@ -1947,13 +2313,14 @@ impl LibraryDb {
                 note: row.get(4)?,
                 watched_at: row.get(5)?,
                 specs: row.get(6)?,
-                barcode: serde_json::from_str(&bc_str).unwrap_or_default(),
+                barcode,
                 source_id: row.get(8)?,
                 still_path: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                 material_theme: row
                     .get::<_, Option<String>>(10)?
                     .unwrap_or_else(|| "classic".into()),
                 still_timestamp_sec: row.get::<_, Option<f64>>(11)?.unwrap_or(-1.0),
+                accent_color,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2027,12 +2394,29 @@ impl LibraryDb {
         let lim = limit.clamp(1, 60) as i64;
         let conn = self.lock_reader();
 
-        // Use FTS5 trigram MATCH for queries >= 3 chars (O(log N) even across 500k subtitle lines!)
-        // and clean escaped LIKE fallback for 2-char CJK words like "星际" or "夜晚".
-        if self.has_trigram_fts && q.chars().count() >= 3 {
+        // Use FTS5 trigram MATCH for queries >= 3 chars (O(log N) across 500k+ subtitle lines),
+        // or unicode61 FTS5 token prefix MATCH when trigram tokenizer is unavailable,
+        // falling back to escaped LIKE for 2-char CJK substrings.
+        let fts_query_opt: Option<String> = if self.has_trigram_fts && q.chars().count() >= 3 {
             let escaped = q.replace('"', "\"\"");
-            let fts_expr = format!("\"{escaped}\"");
-            if let Ok(mut stmt) = conn.prepare(
+            Some(format!("\"{escaped}\""))
+        } else if !self.has_trigram_fts {
+            let tokens: Vec<String> = q
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(|w| format!("\"{w}\"*"))
+                .collect();
+            if tokens.is_empty() {
+                None
+            } else {
+                Some(tokens.join(" AND "))
+            }
+        } else {
+            None
+        };
+
+        if let Some(fts_expr) = fts_query_opt
+            && let Ok(mut stmt) = conn.prepare(
                 "SELECT c.media_path, COALESCE(m.title, c.media_path), c.start_sec, c.end_sec, c.text, \
                  COALESCE(m.poster_path, ''), COALESCE(m.source_id, 0) \
                  FROM subtitle_cues_fts f \
@@ -2040,22 +2424,22 @@ impl LibraryDb {
                  LEFT JOIN media_items m ON m.path = c.media_path \
                  WHERE subtitle_cues_fts MATCH ?1 \
                  LIMIT ?2",
-            ) {
-                let rows = stmt.query_map(params![fts_expr, lim], |row| {
-                    Ok(DialogueHit {
-                        media_path: row.get(0)?,
-                        title: row.get(1)?,
-                        start_sec: row.get(2)?,
-                        end_sec: row.get(3)?,
-                        text: row.get(4)?,
-                        poster_path: row.get(5)?,
-                        source_id: row.get(6)?,
-                    })
-                })?;
-                let out: Vec<DialogueHit> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-                if !out.is_empty() {
-                    return Ok(out);
-                }
+            )
+        {
+            let rows = stmt.query_map(params![fts_expr, lim], |row| {
+                Ok(DialogueHit {
+                    media_path: row.get(0)?,
+                    title: row.get(1)?,
+                    start_sec: row.get(2)?,
+                    end_sec: row.get(3)?,
+                    text: row.get(4)?,
+                    poster_path: row.get(5)?,
+                    source_id: row.get(6)?,
+                })
+            })?;
+            let out: Vec<DialogueHit> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            if !out.is_empty() {
+                return Ok(out);
             }
         }
 
@@ -2130,6 +2514,16 @@ impl LibraryDb {
         &self,
         media_path_filter: Option<&str>,
     ) -> rusqlite::Result<Vec<ScrapbookFrame>> {
+        self.list_scrapbook_frames_paged(media_path_filter, 1000, 0)
+    }
+
+    pub fn list_scrapbook_frames_paged(
+        &self,
+        media_path_filter: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> rusqlite::Result<Vec<ScrapbookFrame>> {
+        let eff_limit = if limit == 0 { 5000 } else { limit.min(5000) } as i64;
         let conn = self.lock_reader();
         if let Some(mp) = media_path_filter
             && !mp.trim().is_empty()
@@ -2137,9 +2531,9 @@ impl LibraryDb {
             let clean = redact_url_credentials(mp);
             let mut stmt = conn.prepare(
                 "SELECT id, media_path, title, timestamp_sec, subtitle_text, image_path, palette_json, note, created_at \
-                 FROM scrapbook_frames WHERE media_path = ?1 ORDER BY timestamp_sec ASC, id DESC LIMIT 200",
+                 FROM scrapbook_frames WHERE media_path = ?1 ORDER BY timestamp_sec ASC, id DESC LIMIT ?2 OFFSET ?3",
             )?;
-            let rows = stmt.query_map(params![clean], |row| {
+            let rows = stmt.query_map(params![clean, eff_limit, offset as i64], |row| {
                 let pal_str: String = row.get(6)?;
                 Ok(ScrapbookFrame {
                     id: row.get(0)?,
@@ -2157,9 +2551,9 @@ impl LibraryDb {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT id, media_path, title, timestamp_sec, subtitle_text, image_path, palette_json, note, created_at \
-                 FROM scrapbook_frames ORDER BY id DESC LIMIT 200",
+                 FROM scrapbook_frames ORDER BY id DESC LIMIT ?1 OFFSET ?2",
             )?;
-            let rows = stmt.query_map([], |row| {
+            let rows = stmt.query_map(params![eff_limit, offset as i64], |row| {
                 let pal_str: String = row.get(6)?;
                 Ok(ScrapbookFrame {
                     id: row.get(0)?,
@@ -2263,7 +2657,7 @@ impl LibraryDb {
         (0, Vec::new())
     }
 
-    // Remote sources (real credentials + real online status)
+    // Remote sources (Linux Secret Service keyring with transparent SQLite fallback in headless sandboxes)
     pub fn add_source(
         &self,
         name: &str,
@@ -2272,6 +2666,17 @@ impl LibraryDb {
         username: &str,
         secret: &str,
     ) -> rusqlite::Result<i64> {
+        let db_secret = if secret.is_empty() {
+            String::new()
+        } else {
+            let key = make_source_key(url);
+            if self.secret_store.store(&key, secret).is_ok() {
+                format!("{KEYRING_SENTINEL_PREFIX}{key}")
+            } else {
+                // Transparent fallback when Secret Service daemon is unavailable (e.g. headless CI)
+                secret.to_string()
+            }
+        };
         let conn = self.lock_conn();
         conn.execute(
             r#"
@@ -2283,7 +2688,7 @@ impl LibraryDb {
                 username = excluded.username,
                 secret = CASE WHEN excluded.secret != '' THEN excluded.secret ELSE remote_sources.secret END
             "#,
-            params![name, protocol, url, username, secret],
+            params![name, protocol, url, username, db_secret],
         )?;
         let id: i64 = conn.query_row(
             "SELECT id FROM remote_sources WHERE url = ?1",
@@ -2308,77 +2713,139 @@ impl LibraryDb {
     }
 
     pub fn get_source(&self, id: i64) -> rusqlite::Result<RemoteSource> {
-        let conn = self.lock_reader();
-        conn.query_row(
-            "SELECT id, name, protocol, url, username, secret, online, last_error FROM remote_sources WHERE id = ?1",
-            params![id],
-            |row| {
-                let sec: String = row.get(5)?;
-                Ok(RemoteSource {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    protocol: row.get(2)?,
-                    url: row.get(3)?,
-                    username: row.get(4)?,
-                    has_secret: !sec.is_empty(),
-                    secret: sec,
-                    online: row.get::<_, i64>(6)? != 0,
-                    last_error: row.get(7)?,
-                })
-            },
-        )
+        let raw_row = {
+            let conn = self.lock_reader();
+            conn.query_row(
+                "SELECT id, name, protocol, url, username, secret, online, last_error FROM remote_sources WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)? != 0,
+                        row.get::<_, String>(7)?,
+                    ))
+                },
+            )?
+        };
+        let resolved = self.resolve_stored_secret(&raw_row.5);
+        Ok(RemoteSource {
+            id: raw_row.0,
+            name: raw_row.1,
+            protocol: raw_row.2,
+            url: raw_row.3,
+            username: raw_row.4,
+            has_secret: !raw_row.5.is_empty(),
+            secret: resolved,
+            online: raw_row.6,
+            last_error: raw_row.7,
+        })
     }
 
     pub fn delete_source(&self, id: i64) -> rusqlite::Result<()> {
-        let conn = self.lock_conn();
-        conn.execute("DELETE FROM remote_sources WHERE id = ?1", params![id])?;
+        let stored_sec: Option<String> = {
+            let conn = self.lock_conn();
+            let sec = conn
+                .query_row(
+                    "SELECT secret FROM remote_sources WHERE id = ?1",
+                    params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok();
+            conn.execute("DELETE FROM remote_sources WHERE id = ?1", params![id])?;
+            sec
+        };
+        if let Some(sec) = stored_sec
+            && let Some(key) = sec.strip_prefix(KEYRING_SENTINEL_PREFIX)
+        {
+            let _ = self.secret_store.delete(key);
+        }
         Ok(())
     }
 
     pub fn list_sources(&self) -> rusqlite::Result<Vec<RemoteSource>> {
-        let conn = self.lock_reader();
-        let mut stmt = conn.prepare("SELECT id, name, protocol, url, username, secret, online, last_error FROM remote_sources ORDER BY id DESC")?;
-        let rows = stmt.query_map([], |row| {
-            let sec: String = row.get(5)?;
-            Ok(RemoteSource {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                protocol: row.get(2)?,
-                url: row.get(3)?,
-                username: row.get(4)?,
-                has_secret: !sec.is_empty(),
-                secret: sec,
-                online: row.get::<_, i64>(6)? != 0,
-                last_error: row.get(7)?,
+        let raw_rows: Vec<(i64, String, String, String, String, String, bool, String)> = {
+            let conn = self.lock_reader();
+            let mut stmt = conn.prepare(
+                "SELECT id, name, protocol, url, username, secret, online, last_error FROM remote_sources ORDER BY id DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)? != 0,
+                    row.get::<_, String>(7)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(raw_rows
+            .into_iter()
+            .map(|r| {
+                let resolved = self.resolve_stored_secret(&r.5);
+                RemoteSource {
+                    id: r.0,
+                    name: r.1,
+                    protocol: r.2,
+                    url: r.3,
+                    username: r.4,
+                    has_secret: !r.5.is_empty(),
+                    secret: resolved,
+                    online: r.6,
+                    last_error: r.7,
+                }
             })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .collect())
     }
 
-    // IPTV M3U channels (batched transaction, safe comma parsing, tvg-logo, #EXTGRP/#KODIPROP/#EXTVLCOPT support)
+    // IPTV M3U channels (batched transaction, safe comma parsing, tvg-logo, EPG tvg-id/x-tvg-url/catchup, #EXTGRP/#KODIPROP/#EXTVLCOPT support)
     pub fn import_m3u_content(&self, content: &str) -> rusqlite::Result<usize> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let mut imported = 0usize;
+        let mut playlist_epg_url = String::new();
         let mut pending_name = String::new();
         let mut pending_group = String::from("默认分组");
         let mut pending_logo = String::new();
         let mut pending_ua = String::new();
         let mut pending_ref = String::new();
+        let mut pending_tvg_id = String::new();
+        let mut pending_epg_url = String::new();
+        let mut pending_catchup = String::new();
 
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO iptv_channels (name, group_name, url, logo_url, user_agent, referrer) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                "INSERT INTO iptv_channels (name, group_name, url, logo_url, user_agent, referrer, tvg_id, epg_url, catchup) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
                  ON CONFLICT(url) DO UPDATE SET \
                  name = excluded.name, group_name = excluded.group_name, \
                  logo_url = CASE WHEN excluded.logo_url != '' THEN excluded.logo_url ELSE iptv_channels.logo_url END, \
-                 user_agent = excluded.user_agent, referrer = excluded.referrer"
+                 user_agent = excluded.user_agent, referrer = excluded.referrer, \
+                 tvg_id = CASE WHEN excluded.tvg_id != '' THEN excluded.tvg_id ELSE iptv_channels.tvg_id END, \
+                 epg_url = CASE WHEN excluded.epg_url != '' THEN excluded.epg_url ELSE iptv_channels.epg_url END, \
+                 catchup = CASE WHEN excluded.catchup != '' THEN excluded.catchup ELSE iptv_channels.catchup END"
             )?;
 
             for raw_line in content.lines() {
-                let line = raw_line.trim();
+                let line = raw_line.trim().trim_start_matches('\u{feff}');
                 if line.is_empty() {
+                    continue;
+                }
+                if line.starts_with("#EXTM3U") {
+                    if let Some(epg) = extract_attr(line, "x-tvg-url")
+                        .or_else(|| extract_attr(line, "url-tvg"))
+                        && (epg.starts_with("http://") || epg.starts_with("https://"))
+                    {
+                        playlist_epg_url = epg;
+                    }
                     continue;
                 }
                 if line.starts_with("#EXTINF:") {
@@ -2392,6 +2859,17 @@ impl LibraryDb {
                         } else {
                             String::new()
                         };
+                    pending_tvg_id = extract_attr(line, "tvg-id").unwrap_or_default();
+                    let raw_epg = extract_attr(line, "x-tvg-url")
+                        .or_else(|| extract_attr(line, "url-tvg"))
+                        .unwrap_or_default();
+                    pending_epg_url =
+                        if raw_epg.starts_with("http://") || raw_epg.starts_with("https://") {
+                            raw_epg
+                        } else {
+                            playlist_epg_url.clone()
+                        };
+                    pending_catchup = extract_attr(line, "catchup").unwrap_or_default();
                     pending_ua.clear();
                     pending_ref.clear();
                     if let Some(ch) = extract_extinf_title(line) {
@@ -2447,13 +2925,21 @@ impl LibraryDb {
                     } else {
                         pending_name.clone()
                     };
+                    let eff_epg = if pending_epg_url.is_empty() {
+                        &playlist_epg_url
+                    } else {
+                        &pending_epg_url
+                    };
                     stmt.execute(params![
                         ch_name,
                         pending_group,
                         line,
                         pending_logo,
                         pending_ua,
-                        pending_ref
+                        pending_ref,
+                        pending_tvg_id,
+                        eff_epg,
+                        pending_catchup
                     ])?;
                     imported += 1;
                     // Reset ALL pending channel metadata (including pending_group!) so next bare URL cannot inherit prior group
@@ -2462,12 +2948,95 @@ impl LibraryDb {
                     pending_logo.clear();
                     pending_ua.clear();
                     pending_ref.clear();
+                    pending_tvg_id.clear();
+                    pending_epg_url.clear();
+                    pending_catchup.clear();
                 }
             }
         }
 
         tx.commit()?;
         Ok(imported)
+    }
+
+    fn run_iptv_query(
+        &self,
+        conn: &Connection,
+        group: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+        use_fts: bool,
+    ) -> rusqlite::Result<(Vec<IptvChannel>, i64)> {
+        let mut from_join = String::from("FROM iptv_channels c");
+        let mut wheres: Vec<String> = Vec::new();
+        let mut binds: Vec<String> = Vec::new();
+
+        if let Some(g) = group
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "全部")
+        {
+            wheres.push("c.group_name = ?".into());
+            binds.push(g.to_string());
+        }
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            if use_fts {
+                from_join.push_str(" INNER JOIN iptv_channels_fts f ON f.rowid = c.id");
+                wheres.push("iptv_channels_fts MATCH ?".into());
+                if self.has_trigram_fts {
+                    let escaped = q.replace('"', "\"\"");
+                    binds.push(format!("\"{escaped}\""));
+                } else {
+                    let toks: Vec<String> = q
+                        .split(|ch: char| !ch.is_alphanumeric())
+                        .filter(|w| !w.is_empty())
+                        .map(|w| format!("\"{w}\"*"))
+                        .collect();
+                    binds.push(toks.join(" AND "));
+                }
+            } else {
+                wheres.push(
+                    "(c.name LIKE ? ESCAPE '\\' OR c.group_name LIKE ? ESCAPE '\\' OR c.tvg_id LIKE ? ESCAPE '\\')".into(),
+                );
+                let like = format!("%{}%", escape_like(q));
+                binds.push(like.clone());
+                binds.push(like.clone());
+                binds.push(like);
+            }
+        }
+
+        let where_sql = if wheres.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", wheres.join(" AND "))
+        };
+        let eff_limit = if limit == 0 { 10_000 } else { limit.min(10_000) };
+        let count_sql = format!("SELECT COUNT(*) {from_join}{where_sql}");
+        let select_sql = format!(
+            "SELECT c.id, c.name, c.group_name, c.url, c.is_favorite, c.logo_url, c.user_agent, c.referrer, c.tvg_id, c.epg_url, c.catchup \
+             {from_join}{where_sql} ORDER BY c.is_favorite DESC, c.id ASC LIMIT {eff_limit} OFFSET {offset}"
+        );
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            binds.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let total: i64 = conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?;
+        let mut stmt = conn.prepare(&select_sql)?;
+        let rows = stmt.query_map(params_refs.as_slice(), |row| {
+            Ok(IptvChannel {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                group_name: row.get(2)?,
+                url: row.get(3)?,
+                is_favorite: row.get::<_, i64>(4)? != 0,
+                logo_url: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                user_agent: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                referrer: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                tvg_id: row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                epg_url: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                catchup: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+            })
+        })?;
+        let channels = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((channels, total))
     }
 
     pub fn list_iptv(
@@ -2491,53 +3060,42 @@ impl LibraryDb {
             }
         }
 
-        let mut sql = String::from(
-            "SELECT id, name, group_name, url, is_favorite, logo_url, user_agent, referrer FROM iptv_channels WHERE 1=1",
-        );
-        let mut binds: Vec<String> = Vec::new();
-        if let Some(g) = group
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "全部")
+        let trimmed_q = query.map(str::trim).filter(|s| !s.is_empty());
+        let can_use_fts = trimmed_q.is_some_and(|q| {
+            if self.has_trigram_fts {
+                q.chars().count() >= 3
+            } else {
+                q.chars().any(char::is_alphanumeric)
+            }
+        });
+
+        if can_use_fts
+            && let Ok((channels, total)) =
+                self.run_iptv_query(&conn, group, trimmed_q, limit, offset, true)
+            && (total > 0 || trimmed_q.is_some_and(|q| q.chars().all(char::is_alphanumeric)))
         {
-            sql.push_str(" AND group_name = ?");
-            binds.push(g.to_string());
-        }
-        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND (name LIKE ? ESCAPE '\\' OR group_name LIKE ? ESCAPE '\\')");
-            let like = format!("%{}%", escape_like(q));
-            binds.push(like.clone());
-            binds.push(like);
+            return Ok((channels, groups, total));
         }
 
-        let count_sql = sql.replacen(
-            "SELECT id, name, group_name, url, is_favorite, logo_url, user_agent, referrer",
-            "SELECT COUNT(*)",
-            1,
-        );
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            binds.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-        let total: i64 = conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?;
-
-        sql.push_str(&format!(
-            " ORDER BY is_favorite DESC, id ASC LIMIT {} OFFSET {}",
-            limit.min(1000),
-            offset
-        ));
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_refs.as_slice(), |row| {
-            Ok(IptvChannel {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                group_name: row.get(2)?,
-                url: row.get(3)?,
-                is_favorite: row.get::<_, i64>(4)? != 0,
-                logo_url: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                user_agent: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                referrer: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
-            })
-        })?;
-        let channels = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let (channels, total) =
+            self.run_iptv_query(&conn, group, trimmed_q, limit, offset, false)?;
         Ok((channels, groups, total))
+    }
+
+    #[cfg(test)]
+    pub fn explain_iptv_search_plan(&self, query: &str) -> rusqlite::Result<Vec<String>> {
+        let conn = self.lock_reader();
+        let escaped = query.replace('"', "\"\"");
+        let fts_expr = if self.has_trigram_fts {
+            format!("\"{escaped}\"")
+        } else {
+            format!("\"{escaped}\"*")
+        };
+        let mut stmt = conn.prepare(
+            "EXPLAIN QUERY PLAN SELECT c.id FROM iptv_channels c INNER JOIN iptv_channels_fts f ON f.rowid = c.id WHERE iptv_channels_fts MATCH ?1",
+        )?;
+        let rows = stmt.query_map(params![fts_expr], |r| r.get::<_, String>(3))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
     }
 
     pub fn toggle_iptv_fav(&self, id: i64) -> rusqlite::Result<()> {
@@ -2556,14 +3114,21 @@ impl LibraryDb {
     }
 
     // Settings
-    pub fn get_setting(&self, key: &str) -> Option<String> {
+    pub fn try_get_setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
         let conn = self.lock_reader();
-        conn.query_row(
+        match conn.query_row(
             "SELECT value FROM app_settings WHERE key = ?1",
             params![key],
             |r| r.get(0),
-        )
-        .ok()
+        ) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn get_setting(&self, key: &str) -> Option<String> {
+        self.try_get_setting(key).ok().flatten()
     }
 
     pub fn try_get_all_settings(&self) -> rusqlite::Result<HashMap<String, String>> {
@@ -2664,21 +3229,6 @@ fn extract_extinf_title(line: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn fallback_palette(seed: &str) -> Vec<String> {
-    let palette = [
-        "#0f172a", "#1e293b", "#1d4ed8", "#0ea5e9", "#10b981", "#f59e0b", "#ea580c", "#e11d48",
-        "#7c3aed", "#4f46e5", "#334155", "#64748b",
-    ];
-    let mut hash: u64 = 14695981039346656037;
-    for b in seed.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(1099511628211);
-    }
-    (0..12)
-        .map(|i| palette[((hash.rotate_left((i * 5) as u32)) as usize) % palette.len()].to_string())
-        .collect()
 }
 
 pub fn is_live_stream_url(raw: &str) -> bool {
@@ -3369,9 +3919,11 @@ mod tests {
                 still_path: "/tmp/still_a.jpg",
                 material_theme: "holo",
                 still_timestamp_sec: 123.5,
+                accent_color: "#e5b864",
             })
             .unwrap();
         assert_eq!(t1.material_theme, "holo");
+        assert_eq!(t1.accent_color, "#e5b864");
         assert!((t1.still_timestamp_sec - 123.5).abs() < 0.01);
 
         let t2 = db
@@ -3386,11 +3938,16 @@ mod tests {
                 still_path: "",
                 material_theme: "obsidian",
                 still_timestamp_sec: -1.0,
+                accent_color: "",
             })
             .unwrap();
         assert_eq!(
             t2.material_theme, "velvet",
             "Legacy 'obsidian' should normalize seamlessly to 'velvet'"
+        );
+        assert!(
+            t2.barcode.is_empty(),
+            "Empty barcode must stay empty [] (never fabricate fake Tailwind rainbow!)"
         );
 
         let updated = db
@@ -3403,10 +3960,26 @@ mod tests {
                     material_theme: Some("velvet"),
                     still_path: Some("/tmp/still_b.jpg"),
                     still_timestamp_sec: Some(456.25),
+                    accent_color: Some("#336699"),
                 },
             )
             .unwrap();
         assert!(updated);
+
+        // Ghost / non-existent ticket ID MUST return updated = false!
+        let ghost_updated = db
+            .update_ticket(
+                999_999,
+                TicketUpdatePatch {
+                    title: Some("Ghost"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            !ghost_updated,
+            "Updating non-existent ghost ticket ID MUST return false!"
+        );
 
         let list = db.list_tickets().unwrap();
         let found = list.iter().find(|t| t.id == t1.id).unwrap();
@@ -3414,7 +3987,157 @@ mod tests {
         assert_eq!(found.note, "终章满月");
         assert_eq!(found.material_theme, "velvet");
         assert_eq!(found.still_path, "/tmp/still_b.jpg");
+        assert_eq!(found.accent_color, "#336699");
         assert!((found.still_timestamp_sec - 456.25).abs() < 0.01);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn keyring_sentinel_hides_plaintext_secret_in_sqlite_and_resolves_transparently() {
+        let (mut db, path) = temp_db("keyring_sentinel");
+        let mem = Arc::new(crate::keyring::MemorySecretStore::new());
+        db = db.with_secret_store(mem.clone());
+
+        let sid = db
+            .add_source(
+                "Private NAS",
+                "webdav",
+                "https://nas.example.com/dav",
+                "alice",
+                "UltraSecretToken!99",
+            )
+            .unwrap();
+        assert_eq!(mem.len(), 1);
+
+        // Inspect raw SQLite column directly — plaintext password MUST NOT exist on disk!
+        {
+            let raw_conn = Connection::open(&path).unwrap();
+            let stored: String = raw_conn
+                .query_row(
+                    "SELECT secret FROM remote_sources WHERE id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                stored.starts_with(KEYRING_SENTINEL_PREFIX),
+                "Expected keyring sentinel in SQLite, got: {stored}"
+            );
+            assert!(!stored.contains("UltraSecretToken"));
+        }
+
+        // get_source & resolve_headers_for_url transparently resolve the real secret
+        let src = db.get_source(sid).unwrap();
+        assert!(src.has_secret);
+        assert_eq!(src.secret, "UltraSecretToken!99");
+        let (_, hdrs) = db.resolve_headers_for_url("https://nas.example.com/dav/Film.mkv", sid);
+        assert_eq!(hdrs.len(), 1);
+        assert!(hdrs[0].starts_with("Authorization: Basic "));
+
+        // delete_source cleans up keyring entry too!
+        db.delete_source(sid).unwrap();
+        assert_eq!(mem.len(), 0);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn iptv_fts5_epg_fields_and_large_scale_pagination_work() {
+        let (db, path) = temp_db("iptv_fts_epg");
+        let mut m3u = String::from("#EXTM3U x-tvg-url=\"https://epg.example.com/guide.xml\"\n");
+        for i in 0..1200 {
+            m3u.push_str(&format!(
+                "#EXTINF:-1 tvg-id=\"ch_{i:04}\" catchup=\"default\" group-title=\"Group{}\",Channel {} HD\nhttp://tv.example/live/{i}.m3u8\n",
+                i % 10,
+                if i == 1111 { "银河影院4K".to_string() } else { format!("Test{i:04}") }
+            ));
+        }
+        assert_eq!(db.import_m3u_content(&m3u).unwrap(), 1200);
+
+        // Verify FTS5 virtual table index is used for IPTV queries!
+        let plan = db.explain_iptv_search_plan("银河影院").unwrap();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("VIRTUAL TABLE INDEX"),
+            "Expected iptv_channels_fts FTS5 virtual table index scan, got: {joined}"
+        );
+
+        let (hits, _, total) = db.list_iptv(None, Some("银河影院"), 100, 0).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tvg_id, "ch_1111");
+        assert_eq!(hits[0].epg_url, "https://epg.example.com/guide.xml");
+        assert_eq!(hits[0].catchup, "default");
+
+        // Verify >1000 channels can be retrieved without hitting old 1000 cap
+        let (all_ch, _, total_all) = db.list_iptv(None, None, 2000, 0).unwrap();
+        assert_eq!(total_all, 1200);
+        assert_eq!(all_ch.len(), 1200);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn similar_color_scans_beyond_1000_rows_and_probed_badges_resolve_conflicts() {
+        let (db, path) = temp_db("color_1200_badges");
+        let mut items = Vec::with_capacity(1200);
+        for i in 0..1200 {
+            items.push(MediaItem {
+                path: format!("/movies/film_{i:04}.mkv"),
+                title: format!("Film {i:04}"),
+                container: "mkv".into(),
+                badges: if i == 5 {
+                    vec!["1080P".into(), "HEVC".into(), "FLAC".into()]
+                } else {
+                    vec!["1080P".into()]
+                },
+                size_bytes: 1024,
+                folder_root: "/movies".into(),
+                accent_color: if i == 5 {
+                    "#d4a853".into()
+                } else {
+                    "#112233".into()
+                },
+                ..Default::default()
+            });
+        }
+        db.batch_sync_folder("/movies", &items).unwrap();
+
+        // list_media_with_accent MUST return all 1200 rows including index 5!
+        let accented = db.list_media_with_accent().unwrap();
+        assert_eq!(accented.len(), 1200);
+        assert!(accented.iter().any(|m| m.path == "/movies/film_0005.mkv" && m.accent_color == "#d4a853"));
+
+        // Verify ffprobe conflict resolution: filename guessed 1080P + HEVC + FLAC,
+        // real ffprobe reports 720P + AVC + Opus -> NO conflicting HEVC+AVC or 1080P+720P!
+        db.update_probed_metadata(
+            "/movies/film_0005.mkv",
+            None,
+            Some(120.0),
+            &["720P".into(), "AVC".into(), "Opus".into()],
+            None,
+        )
+        .unwrap();
+        let after = db
+            .list_media(Some("Film 0005"), None, None, 10, 0)
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        let b = &after[0].badges;
+        assert!(b.contains(&"720P".to_string()) && !b.contains(&"1080P".to_string()), "Got {b:?}");
+        assert!(b.contains(&"AVC".to_string()) && !b.contains(&"HEVC".to_string()), "Got {b:?}");
+        assert!(b.contains(&"Opus".to_string()) && !b.contains(&"FLAC".to_string()), "Got {b:?}");
+
+        // Forbidden top-level bare roots rejected while subdirs allowed
+        for bad in ["/", "/home", "/tmp", "/mnt", "/media", "/run", "/root", "/etc"] {
+            assert!(is_forbidden_scan_root(bad), "Expected forbidden root: {bad}");
+        }
+        for ok in ["/tmp/luma_sandbox", "/home/user/Videos", "/mnt/nas/movies", "/media/usb/films"] {
+            assert!(!is_forbidden_scan_root(ok), "Subdirectory should be allowed: {ok}");
+        }
 
         drop(db);
         cleanup_db(&path);

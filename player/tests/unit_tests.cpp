@@ -1,3 +1,4 @@
+#include "audio/PipeWireController.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/MediaHelpers.hpp"
@@ -5,6 +6,7 @@
 #include "core/SafeDispatch.hpp"
 #include "core/SingleInstanceGuard.hpp"
 #include "core/UrlSanitizer.hpp"
+#include "gpu/VulkanTelemetry.hpp"
 #include "ipc/HubClient.hpp"
 
 #include <QCoreApplication>
@@ -18,8 +20,10 @@
 #include <QLocalSocket>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <cmath>
 #include <iostream>
 #include <thread>
+#include <vector>
 
 using namespace luma;
 
@@ -82,8 +86,13 @@ void testHwDecRouter() {
 
     const auto vp9Direct = HwDecRouter::decide(RenderBackendMode::CinemaDirectWaylandVk,
                                                QStringLiteral("vp9"), true, true);
-    expect(vp9Direct.hwdecOption.startsWith(QStringLiteral("nvdec")),
-           "HwDecRouter routes VP9 on NVIDIA Direct HDR to nvdec (not unsupported Vulkan Video)");
+    expect(vp9Direct.hwdecOption.startsWith(QStringLiteral("vulkan")),
+           "HwDecRouter routes VP9 on NVIDIA Direct HDR to vulkan chain when VK_KHR_video_decode_vp9 is available");
+
+    const auto vp9DirectNoVk = HwDecRouter::decide(RenderBackendMode::CinemaDirectWaylandVk,
+                                                   QStringLiteral("vp9"), true, false);
+    expect(vp9DirectNoVk.hwdecOption.startsWith(QStringLiteral("nvdec")),
+           "HwDecRouter falls back VP9 on NVIDIA Direct HDR to nvdec when Vulkan Video is unavailable");
 
     const auto embeddedNv = HwDecRouter::decide(RenderBackendMode::EmbeddedQtGL,
                                                 QStringLiteral("hevc"), true, true);
@@ -493,6 +502,22 @@ void testSingleInstanceGuard() {
     expect(forwarded, "Secondary SingleInstanceGuard forwards media to live primary and receives ACK");
     expect(receivedMedia == sampleFile && receivedDirectHdr,
            "Primary SingleInstanceGuard receives normalized media path and directHdr=true flag");
+
+    // Hung primary (accepts connection but never sends ACK) MUST return false, NOT silently drop media!
+    const QString hungSockPath = tmp.filePath(QStringLiteral("hung-instance.sock"));
+    QLocalServer hungSrv;
+    expect(hungSrv.listen(hungSockPath), "Hung mock primary server listens cleanly");
+    bool hungForwarded = true;
+    std::thread hungClientThread([&]() {
+        SingleInstanceGuard secondary(hungSockPath);
+        hungForwarded = secondary.tryForwardToPrimary(QStringLiteral("file://") + sampleFile, false, 250);
+    });
+    QEventLoop hungLoop;
+    QTimer::singleShot(450, &hungLoop, &QEventLoop::quit);
+    hungLoop.exec();
+    hungClientThread.join();
+    hungSrv.close();
+    expect(!hungForwarded, "SingleInstanceGuard::tryForwardToPrimary returns false on ACK timeout (never drops file)");
 }
 
 void testHubClientForgeAndAudioRpcs() {
@@ -753,6 +778,54 @@ void testDisplayColorProbe() {
            "DisplayColorProbe maps all 4 color gamuts to exact Oklab shader primary indices");
 }
 
+void testVulkanTelemetryVramMath() {
+    // System-wide NVML used (2364 MB) + remaining Vulkan budget (5824 MB) on 8192 MB GPU:
+    // Available VRAM is 5824 MB (MUST NOT double-subtract 5824 - 2364 = 3460!).
+    const double sysAvail = VulkanTelemetry::computeAvailableVramMB(8192.0, 5824.0, 2364.0, true);
+    expect(std::abs(sysAvail - 5824.0) < 0.5,
+           "VulkanTelemetry::computeAvailableVramMB avoids double-subtracting NVML system-wide used VRAM");
+
+    const double procAvail = VulkanTelemetry::computeAvailableVramMB(8192.0, 6000.0, 1200.0, false);
+    expect(std::abs(procAvail - 4800.0) < 0.5,
+           "VulkanTelemetry::computeAvailableVramMB subtracts process-only VRAM usage from budget");
+}
+
+void testPipeWireBs1770Lufs() {
+    auto genStereoSine = [](double freqHz, double sampleRate, double amp, int durationMs) {
+        const int frames = static_cast<int>(sampleRate * durationMs / 1000.0);
+        std::vector<float> buf(static_cast<size_t>(frames) * 2u, 0.0f);
+        const double omega = 2.0 * 3.14159265358979323846 * freqHz / sampleRate;
+        for (int i = 0; i < frames; ++i) {
+            const float v = static_cast<float>(amp * std::sin(omega * i));
+            buf[static_cast<size_t>(i) * 2u] = v;
+            buf[static_cast<size_t>(i) * 2u + 1u] = v;
+        }
+        return buf;
+    };
+
+    const auto sine1k_48 = genStereoSine(1000.0, 48000.0, 0.5, 400);
+    const auto sine30_48 = genStereoSine(30.0, 48000.0, 0.5, 400);
+    const auto sine1k_192 = genStereoSine(1000.0, 192000.0, 0.5, 400);
+    const auto sine30_192 = genStereoSine(30.0, 192000.0, 0.5, 400);
+    const std::vector<float> silence(48000 * 2 / 5, 0.0f);
+
+    const double lufs1k48 = PipeWireController::computeBs1770Lufs(sine1k_48.data(), static_cast<int>(sine1k_48.size() / 2), 2, 48000);
+    const double lufs3048 = PipeWireController::computeBs1770Lufs(sine30_48.data(), static_cast<int>(sine30_48.size() / 2), 2, 48000);
+    const double lufs1k192 = PipeWireController::computeBs1770Lufs(sine1k_192.data(), static_cast<int>(sine1k_192.size() / 2), 2, 192000);
+    const double lufs30192 = PipeWireController::computeBs1770Lufs(sine30_192.data(), static_cast<int>(sine30_192.size() / 2), 2, 192000);
+    const double lufsSilent = PipeWireController::computeBs1770Lufs(silence.data(), static_cast<int>(silence.size() / 2), 2, 48000);
+
+    // 0.5 amplitude stereo 1 kHz sine: exact BS.1770-4 stereo energy = 2 * (0.5^2 / 2) = 0.25 -> -0.691 + 10*log10(0.25) = -6.71 LUFS (plus slight +0.4 dB shelf at 1 kHz -> ~ -6.3 LUFS)
+    expect(lufs1k48 > -7.2 && lufs1k48 < -5.8,
+           "PipeWireController::computeBs1770Lufs matches ITU-R BS.1770-4 1 kHz reference loudness");
+    expect(std::abs(lufs1k48 - lufs1k192) < 0.25,
+           "PipeWireController::computeBs1770Lufs stays sample-rate invariant between 48 kHz and 192 kHz");
+    expect((lufs1k48 - lufs3048) > 4.5 && (lufs1k192 - lufs30192) > 4.5,
+           "PipeWireController::computeBs1770Lufs applies genuine RLB 38 Hz high-pass K-weighting at 48 kHz & 192 kHz");
+    expect(lufsSilent <= -71.5,
+           "PipeWireController::computeBs1770Lufs reaches <= -71.5 LUFS floor on digital silence (-inf readout)");
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -767,5 +840,7 @@ int main(int argc, char *argv[]) {
     testHubClientDelayedResponseAndStaleOrder();
     testHubClientForgeAndAudioRpcs();
     testDisplayColorProbe();
+    testVulkanTelemetryVramMath();
+    testPipeWireBs1770Lufs();
     return g_failures == 0 ? 0 : 1;
 }

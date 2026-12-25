@@ -26,6 +26,8 @@ Item {
             batchWatchedOverride = -1
             if (itemData.accentColor && /^#[0-9a-fA-F]{6}$/.test(itemData.accentColor)) {
                 hub.fetchSimilarColorFilms(itemData.path || "", itemData.accentColor, 5)
+            } else {
+                hub.clearSimilarColorFilms()
             }
         }
     }
@@ -50,11 +52,17 @@ Item {
                                          ? Theme.formatEndsAt(activeItem.durationSec, activeItem.resumeSec || 0) : ""
     readonly property string creditsLine: {
         if (!activeItem) return ""
+        var fmtList = function(v) {
+            if (Array.isArray(v)) return v.filter(function(x) { return String(x).trim().length > 0 }).join(" / ")
+            return String(v || "").replace(/,(\S)/g, " / $1").trim()
+        }
         var parts = []
-        if (activeItem.genres && String(activeItem.genres).length > 0) parts.push("类型: " + activeItem.genres)
-        if (activeItem.director && String(activeItem.director).length > 0) parts.push("导演: " + activeItem.director)
-        if (activeItem.studio && String(activeItem.studio).length > 0) parts.push("制片: " + activeItem.studio)
-        if (activeItem.actors && String(activeItem.actors).length > 0) parts.push("主演: " + activeItem.actors)
+        var g = fmtList(activeItem.genres)
+        if (g.length > 0) parts.push("类型: " + g)
+        if (activeItem.director && String(activeItem.director).trim().length > 0) parts.push("导演: " + String(activeItem.director).trim())
+        if (activeItem.studio && String(activeItem.studio).trim().length > 0) parts.push("制片: " + String(activeItem.studio).trim())
+        var a = fmtList(activeItem.actors)
+        if (a.length > 0) parts.push("主演: " + a)
         return parts.join(" · ")
     }
 
@@ -74,12 +82,12 @@ Item {
         color: Theme.darkMode ? "#f011141a" : Theme.bgRaised
         border.width: 1
         border.color: Theme.darkMode ? "#34ffffff" : Theme.borderStrong
-        scale: modal.isOpen ? 1.0 : 0.93
+        scale: modal.isOpen ? 1.0 : 0.96
         transform: Translate {
-            y: modal.isOpen ? 0 : (Theme.reducedMotion ? 0 : 22)
-            Behavior on y { enabled: !Theme.reducedMotion; SpringAnimation { spring: 4.8; damping: 0.38; epsilon: 0.25 } }
+            y: modal.isOpen ? 0 : (Theme.reducedMotion ? 0 : 12)
+            Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: modal.isOpen ? 180 : 120; easing.type: modal.isOpen ? Easing.OutQuint : Easing.OutCubic } }
         }
-        Behavior on scale { enabled: !Theme.reducedMotion; SpringAnimation { spring: 5.0; damping: 0.40; epsilon: 0.002 } }
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: modal.isOpen ? 180 : 120; easing.type: modal.isOpen ? Easing.OutQuint : Easing.OutCubic } }
 
         // Atmospheric Cinema Backdrop Wash at top of DetailSheet (matches 放映厅 visual DNA!)
         Image {

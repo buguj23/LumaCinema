@@ -10,6 +10,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QRandomGenerator>
 #include <QGuiApplication>
 #include <QImage>
 #include <QScreen>
@@ -253,6 +254,92 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             emit playbackStateChanged();
             emit playbackFinished(m_currentPath, m_duration, m_duration, m_currentSourceId);
         }
+        bool mediaInfoDirty = false;
+        if (t.contains(QStringLiteral("hwdecCurrent"))) {
+            const QString hw = t.value(QStringLiteral("hwdecCurrent")).toString();
+            const QString normHw = hw.isEmpty() ? QStringLiteral("software") : hw;
+            if (m_hwdecActive != normHw) {
+                m_hwdecActive = normHw;
+                mediaInfoDirty = true;
+            }
+        }
+        if (t.contains(QStringLiteral("videoCodec"))) {
+            const QString vc = t.value(QStringLiteral("videoCodec")).toString();
+            if (!vc.isEmpty() && m_mediaInfo.value(QStringLiteral("videoCodec")).toString() != vc) {
+                m_mediaInfo[QStringLiteral("videoCodec")] = vc;
+                mediaInfoDirty = true;
+            }
+        }
+        if (t.contains(QStringLiteral("audioCodec"))) {
+            const QString ac = t.value(QStringLiteral("audioCodec")).toString();
+            if (!ac.isEmpty() && m_mediaInfo.value(QStringLiteral("audioCodec")).toString() != ac) {
+                m_mediaInfo[QStringLiteral("audioCodec")] = ac;
+                mediaInfoDirty = true;
+            }
+        }
+        if (t.contains(QStringLiteral("width")) && t.value(QStringLiteral("width")).toInt() > 0) {
+            const int w = t.value(QStringLiteral("width")).toInt();
+            if (m_mediaInfo.value(QStringLiteral("width")).toInt() != w) {
+                m_mediaInfo[QStringLiteral("width")] = w;
+                mediaInfoDirty = true;
+            }
+        }
+        if (t.contains(QStringLiteral("height")) && t.value(QStringLiteral("height")).toInt() > 0) {
+            const int h = t.value(QStringLiteral("height")).toInt();
+            if (m_mediaInfo.value(QStringLiteral("height")).toInt() != h) {
+                m_mediaInfo[QStringLiteral("height")] = h;
+                mediaInfoDirty = true;
+            }
+        }
+        if (t.contains(QStringLiteral("fps")) && t.value(QStringLiteral("fps")).toDouble() > 0.1) {
+            m_mediaInfo[QStringLiteral("fps")] = t.value(QStringLiteral("fps")).toDouble();
+        }
+        if (t.contains(QStringLiteral("videoBitrateKbps")) && t.value(QStringLiteral("videoBitrateKbps")).toDouble() > 0.1) {
+            m_videoBitrateKbps = t.value(QStringLiteral("videoBitrateKbps")).toDouble();
+            m_mediaInfo[QStringLiteral("videoBitrateKbps")] = m_videoBitrateKbps;
+        }
+        if (t.contains(QStringLiteral("hwPixelFormat")) || t.contains(QStringLiteral("pixelFormat"))) {
+            const QString hwPf = t.value(QStringLiteral("hwPixelFormat")).toString();
+            const QString swPf = t.value(QStringLiteral("pixelFormat")).toString();
+            const QString effPf = !hwPf.isEmpty() ? hwPf : swPf;
+            if (!effPf.isEmpty()) {
+                const QString low = effPf.toLower();
+                int bd = 8;
+                if (low.contains(QStringLiteral("p010")) || low.contains(QStringLiteral("p10")) || low.contains(QStringLiteral("10le")) || low.contains(QStringLiteral("gbrp10"))) bd = 10;
+                else if (low.contains(QStringLiteral("p012")) || low.contains(QStringLiteral("12le"))) bd = 12;
+                else if (low.contains(QStringLiteral("p016")) || low.contains(QStringLiteral("16le"))) bd = 16;
+                if (m_mediaInfo.value(QStringLiteral("bitDepth")).toInt() != bd) {
+                    m_mediaInfo[QStringLiteral("bitDepth")] = bd;
+                    m_mediaInfo[QStringLiteral("pixelFormat")] = effPf;
+                    mediaInfoDirty = true;
+                }
+            }
+        }
+        if (t.contains(QStringLiteral("primaries"))) {
+            const QString pr = t.value(QStringLiteral("primaries")).toString();
+            if (!pr.isEmpty() && m_mediaInfo.value(QStringLiteral("primaries")).toString() != pr) {
+                m_mediaInfo[QStringLiteral("primaries")] = pr;
+                mediaInfoDirty = true;
+                shaderOptsDirty = true;
+            }
+        }
+        if (t.contains(QStringLiteral("gamma"))) {
+            const QString gm = t.value(QStringLiteral("gamma")).toString();
+            if (!gm.isEmpty() && m_mediaInfo.value(QStringLiteral("gamma")).toString() != gm) {
+                m_mediaInfo[QStringLiteral("gamma")] = gm;
+                const bool isHdr = (gm == QStringLiteral("pq") || gm == QStringLiteral("hlg"));
+                m_mediaInfo[QStringLiteral("isHdr")] = isHdr;
+                m_hdrFormatTag = (gm == QStringLiteral("pq")) ? QStringLiteral("HDR10")
+                                 : ((gm == QStringLiteral("hlg")) ? QStringLiteral("HLG") : QString());
+                m_mediaInfo[QStringLiteral("hdrFormatTag")] = m_hdrFormatTag;
+                mediaInfoDirty = true;
+                shaderOptsDirty = true;
+            }
+        }
+        if (mediaInfoDirty) {
+            emit mediaInfoChanged();
+            emit colorManagementChanged();
+        }
         const QString og = t.value(QStringLiteral("outGamma")).toString();
         if (!og.isEmpty() && og != m_directOutGamma) {
             m_directOutGamma = og;
@@ -301,6 +388,8 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     if (m_pipewire) {
         connect(m_pipewire, &PipeWireController::audioConfigChanged,
                 this, &MpvPlayerController::applyPipeWireAudioConfig);
+        connect(m_pipewire, &PipeWireController::selectedSinkChanged,
+                this, &MpvPlayerController::selectAudioDevice);
     }
     m_mvtoolsAvailable = probeMvtoolsAvailable();
     m_rifeAvailable = probeRifeAvailable();
@@ -348,10 +437,24 @@ void MpvPlayerController::setStatsOverlayActive(bool active) {
     if (m_statsOverlayActive == active) return;
     m_statsOverlayActive = active;
     syncTimers();
+    if (active && m_mpv && hasMedia() && !m_directHdrActive) {
+        // Seed 2 initial chart points immediately so the 60s bitrate sparkline renders with zero blank delay!
+        const double kbps = mpvGetDouble(m_mpv, "video-bitrate") / 1000.0;
+        const double audioKbps = mpvGetDouble(m_mpv, "audio-bitrate") / 1000.0;
+        const double avgKbps = m_mediaInfo.value(QStringLiteral("avgVideoBitrateKbps")).toDouble();
+        const double seed = m_isAudioOnly ? audioKbps : (kbps > 0.1 ? kbps : (avgKbps > 0.1 ? avgKbps : m_videoBitrateKbps));
+        if (seed > 0.1 && m_bitrateHistory.size() < 2) {
+            while (m_bitrateHistory.size() < 2) m_bitrateHistory.append(seed);
+            emit bitrateChanged();
+        }
+    }
 }
 
 void MpvPlayerController::syncTimers() {
     const bool activeEmbedded = hasMedia() && !m_paused && !m_directHdrActive;
+    if (m_pipewire) {
+        m_pipewire->setPlaybackActive(hasMedia() && !paused());
+    }
     if (activeEmbedded) {
         if (!m_progressTimer->isActive()) m_progressTimer->start();
     } else {
@@ -395,10 +498,18 @@ void MpvPlayerController::initMpv() {
     mpv_set_option_string(m_mpv, "keep-open", "yes");
     mpv_set_option_string(m_mpv, "idle", "yes");
     mpv_set_option_string(m_mpv, "sub-auto", "fuzzy");
-    mpv_set_option_string(m_mpv, "slang", "zh,chi,chs,cht,zho,en,eng");
-    mpv_set_option_string(m_mpv, "alang", "ja,jpn,zh,chi,en,eng");
-    mpv_set_option_string(m_mpv, "demuxer-max-bytes", "64MiB");
+    mpv_set_option_string(m_mpv, "slang", m_preferredSubLang.toUtf8().constData());
+    mpv_set_option_string(m_mpv, "alang", m_preferredAudioLang.toUtf8().constData());
+    mpv_set_option_string(m_mpv, "sub-codepage", m_subCodepage.toUtf8().constData());
+    // Protect NVDEC hardware decoding when rendering heavy >8 MiB vector (\p1) ASS fansubs!
+    mpv_set_option_string(m_mpv, "sub-ass-use-video-data", "all");
+    mpv_set_option_string(m_mpv, "blend-subtitles", "no");
+    mpv_set_option_string(m_mpv, "vd-lavc-dr", "yes");
+    mpv_set_option_string(m_mpv, "demuxer-max-bytes", QStringLiteral("%1MiB").arg(m_localCacheMB).toUtf8().constData());
     mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "16MiB");
+    // Explicit 8-bit fruit dithering in embedded libmpv GL render API (dither-depth=auto disables dithering!)
+    mpv_set_option_string(m_mpv, "dither-depth", "8");
+    mpv_set_option_string(m_mpv, "dither", "fruit");
     mpv_set_option_string(m_mpv, "hdr-compute-peak", "yes");
     const QString voGpuTm = (m_toneMapping == QStringLiteral("spline") || m_toneMapping == QStringLiteral("st2094-40"))
                                 ? QStringLiteral("bt.2390")
@@ -514,7 +625,7 @@ void MpvPlayerController::applyHwDecRouting(const QString &codec) {
         return;
     }
     const bool isNvidia = m_vulkan && m_vulkan->primaryGpuName().contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
-    const bool vkVideo = m_vulkan && m_vulkan->supportsVulkanVideo();
+    const bool vkVideo = m_vulkan && (codec.isEmpty() ? m_vulkan->supportsVulkanVideo() : m_vulkan->supportsVulkanVideoCodec(codec));
     const auto decision = HwDecRouter::decide(
         m_directHdrActive ? RenderBackendMode::CinemaDirectWaylandVk : RenderBackendMode::EmbeddedQtGL,
         codec, isNvidia, vkVideo);
@@ -715,6 +826,11 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
         emit tracksChanged();
         return;
     }
+
+    // Adaptive demuxer cache: lighter 64 MiB for local SSD/HDD, deeper 192 MiB for remote/IPTV streams
+    const bool isRemote = target.contains(QStringLiteral("://"));
+    const int cacheMb = isRemote ? m_remoteCacheMB : m_localCacheMB;
+    mpv_set_property_string(m_mpv, "demuxer-max-bytes", QStringLiteral("%1MiB").arg(cacheMb).toUtf8().constData());
 
     if (!httpHeaders.isEmpty()) {
         const QByteArray joined = httpHeaders.join(QLatin1Char(',')).toUtf8();
@@ -1298,6 +1414,207 @@ void MpvPlayerController::setVideoRotate(int deg) {
     showOsd(QStringLiteral("画面旋转 %1°").arg(m_videoRotate));
 }
 
+bool MpvPlayerController::rifeEmbeddedSupported() const {
+    return m_rifeAvailable && qEnvironmentVariableIntValue("LUMA_ALLOW_EMBEDDED_RIFE") == 1;
+}
+
+void MpvPlayerController::setScreenshotFormat(const QString &fmt) {
+    const QString norm = (fmt == QStringLiteral("webp") || fmt == QStringLiteral("jxl")) ? fmt : QStringLiteral("png");
+    if (m_screenshotFormat == norm) return;
+    m_screenshotFormat = norm;
+    emit playbackStateChanged();
+}
+
+void MpvPlayerController::setScreenshotDir(const QString &dir) {
+    const QString clean = dir.trimmed();
+    if (m_screenshotDir == clean) return;
+    m_screenshotDir = clean;
+    emit playbackStateChanged();
+}
+
+void MpvPlayerController::setDeinterlace(bool enabled) {
+    if (m_deinterlace == enabled) return;
+    m_deinterlace = enabled;
+    if (m_directHdrActive) {
+        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("deinterlace"), enabled ? QStringLiteral("yes") : QStringLiteral("no")});
+    } else if (m_mpv) {
+        mpv_set_property_string(m_mpv, "deinterlace", enabled ? "yes" : "no");
+    }
+    emit pictureChanged();
+    showOsd(enabled ? QStringLiteral("硬件去交错已开启") : QStringLiteral("硬件去交错已关闭"));
+}
+
+void MpvPlayerController::setBrightness(int v) {
+    const int c = std::clamp(v, -100, 100);
+    if (m_brightness == c) return;
+    m_brightness = c;
+    if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("brightness"), c});
+    else if (m_mpv) mpv_set_property_string(m_mpv, "brightness", QByteArray::number(c).constData());
+    emit pictureChanged();
+}
+
+void MpvPlayerController::setContrast(int v) {
+    const int c = std::clamp(v, -100, 100);
+    if (m_contrast == c) return;
+    m_contrast = c;
+    if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("contrast"), c});
+    else if (m_mpv) mpv_set_property_string(m_mpv, "contrast", QByteArray::number(c).constData());
+    emit pictureChanged();
+}
+
+void MpvPlayerController::setSaturation(int v) {
+    const int c = std::clamp(v, -100, 100);
+    if (m_saturation == c) return;
+    m_saturation = c;
+    if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("saturation"), c});
+    else if (m_mpv) mpv_set_property_string(m_mpv, "saturation", QByteArray::number(c).constData());
+    emit pictureChanged();
+}
+
+void MpvPlayerController::setHue(int v) {
+    const int c = std::clamp(v, -100, 100);
+    if (m_hue == c) return;
+    m_hue = c;
+    if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hue"), c});
+    else if (m_mpv) mpv_set_property_string(m_mpv, "hue", QByteArray::number(c).constData());
+    emit pictureChanged();
+}
+
+void MpvPlayerController::setGammaAdjust(int v) {
+    const int c = std::clamp(v, -100, 100);
+    if (m_gammaAdjust == c) return;
+    m_gammaAdjust = c;
+    if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("gamma"), c});
+    else if (m_mpv) mpv_set_property_string(m_mpv, "gamma", QByteArray::number(c).constData());
+    emit pictureChanged();
+}
+
+void MpvPlayerController::resetPictureAdjustments() {
+    setBrightness(0);
+    setContrast(0);
+    setSaturation(0);
+    setHue(0);
+    setGammaAdjust(0);
+    showOsd(QStringLiteral("画面基础参数已重置"));
+}
+
+void MpvPlayerController::frameStepForward() {
+    if (!hasMedia() || m_isLiveStream) return;
+    if (m_directHdrActive) {
+        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("frame-step")});
+    } else if (m_mpv) {
+        const char *cmd[] = {"frame-step", nullptr};
+        mpv_command_async(m_mpv, 0, cmd);
+    }
+    showOsd(QStringLiteral("逐帧前进 +1 帧"));
+}
+
+void MpvPlayerController::frameStepBackward() {
+    if (!hasMedia() || m_isLiveStream) return;
+    if (m_directHdrActive) {
+        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("frame-back-step")});
+    } else if (m_mpv) {
+        const char *cmd[] = {"frame-back-step", nullptr};
+        mpv_command_async(m_mpv, 0, cmd);
+    }
+    showOsd(QStringLiteral("逐帧后退 -1 帧"));
+}
+
+void MpvPlayerController::setSubCodepage(const QString &cp) {
+    const QString clean = cp.trimmed().isEmpty() ? QStringLiteral("auto") : cp.trimmed();
+    if (m_subCodepage == clean) return;
+    m_subCodepage = clean;
+    if (m_directHdrActive) {
+        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-codepage"), m_subCodepage});
+    } else if (m_mpv) {
+        mpv_set_property_string(m_mpv, "sub-codepage", m_subCodepage.toUtf8().constData());
+        const char *reloadCmd[] = {"sub-reload", nullptr};
+        mpv_command_async(m_mpv, 0, reloadCmd);
+    }
+    emit timingOffsetChanged();
+    showOsd(QStringLiteral("字幕编码：%1").arg(m_subCodepage));
+}
+
+void MpvPlayerController::setPreferredAudioLang(const QString &langs) {
+    const QString clean = langs.trimmed().isEmpty() ? QStringLiteral("ja,jpn,zh,chi,en,eng") : langs.trimmed();
+    if (m_preferredAudioLang == clean) return;
+    m_preferredAudioLang = clean;
+    if (m_mpv) mpv_set_property_string(m_mpv, "alang", m_preferredAudioLang.toUtf8().constData());
+    emit audioStateChanged();
+}
+
+void MpvPlayerController::setPreferredSubLang(const QString &langs) {
+    const QString clean = langs.trimmed().isEmpty() ? QStringLiteral("zh,chi,chs,cht,zho,en,eng") : langs.trimmed();
+    if (m_preferredSubLang == clean) return;
+    m_preferredSubLang = clean;
+    if (m_mpv) mpv_set_property_string(m_mpv, "slang", m_preferredSubLang.toUtf8().constData());
+    emit timingOffsetChanged();
+}
+
+void MpvPlayerController::setLocalCacheMB(int mb) {
+    const int c = std::clamp(mb, 16, 512);
+    if (m_localCacheMB == c) return;
+    m_localCacheMB = c;
+    if (m_mpv && !m_playbackTarget.contains(QStringLiteral("://"))) {
+        mpv_set_property_string(m_mpv, "demuxer-max-bytes", QStringLiteral("%1MiB").arg(c).toUtf8().constData());
+    }
+    emit playbackStateChanged();
+}
+
+void MpvPlayerController::setRemoteCacheMB(int mb) {
+    const int c = std::clamp(mb, 32, 1024);
+    if (m_remoteCacheMB == c) return;
+    m_remoteCacheMB = c;
+    if (m_mpv && m_playbackTarget.contains(QStringLiteral("://"))) {
+        mpv_set_property_string(m_mpv, "demuxer-max-bytes", QStringLiteral("%1MiB").arg(c).toUtf8().constData());
+    }
+    emit playbackStateChanged();
+}
+
+void MpvPlayerController::setQueueLoopMode(const QString &mode) {
+    QString norm = mode;
+    if (norm != QStringLiteral("off") && norm != QStringLiteral("one")
+        && norm != QStringLiteral("all") && norm != QStringLiteral("shuffle")) {
+        norm = QStringLiteral("off");
+    }
+    if (m_queueLoopMode == norm) return;
+    m_queueLoopMode = norm;
+    emit queueChanged();
+}
+
+void MpvPlayerController::removeQueueIndex(int index) {
+    if (index < 0 || index >= m_queuePaths.size()) return;
+    m_queuePaths.removeAt(index);
+    if (index < m_queueTitles.size()) m_queueTitles.removeAt(index);
+    if (index < m_queueSourceIds.size()) m_queueSourceIds.removeAt(index);
+    if (index < m_queueHeaders.size()) m_queueHeaders.removeAt(index);
+    if (m_queuePaths.isEmpty()) {
+        m_queueIndex = -1;
+    } else if (index < m_queueIndex) {
+        --m_queueIndex;
+    } else if (index == m_queueIndex) {
+        m_queueIndex = std::min(m_queueIndex, static_cast<int>(m_queuePaths.size()) - 1);
+    }
+    emit queueChanged();
+}
+
+void MpvPlayerController::moveQueueItem(int fromIndex, int toIndex) {
+    const int n = static_cast<int>(m_queuePaths.size());
+    if (fromIndex < 0 || fromIndex >= n || toIndex < 0 || toIndex >= n || fromIndex == toIndex) return;
+    m_queuePaths.move(fromIndex, toIndex);
+    if (fromIndex < m_queueTitles.size() && toIndex < m_queueTitles.size()) m_queueTitles.move(fromIndex, toIndex);
+    if (fromIndex < m_queueSourceIds.size() && toIndex < m_queueSourceIds.size()) m_queueSourceIds.move(fromIndex, toIndex);
+    if (fromIndex < m_queueHeaders.size() && toIndex < m_queueHeaders.size()) m_queueHeaders.move(fromIndex, toIndex);
+    if (m_queueIndex == fromIndex) {
+        m_queueIndex = toIndex;
+    } else if (fromIndex < m_queueIndex && toIndex >= m_queueIndex) {
+        --m_queueIndex;
+    } else if (fromIndex > m_queueIndex && toIndex <= m_queueIndex) {
+        ++m_queueIndex;
+    }
+    emit queueChanged();
+}
+
 void MpvPlayerController::setAutoPlayNext(bool enabled) {
     if (m_autoPlayNext == enabled) return;
     m_autoPlayNext = enabled;
@@ -1406,18 +1723,22 @@ QString MpvPlayerController::currentSubtitleText() const {
 
 void MpvPlayerController::takeScreenshot(const QString &outputPath) {
     const QString mode = m_screenshotMode;
+    const QString ext = (m_screenshotFormat == QStringLiteral("webp") || m_screenshotFormat == QStringLiteral("jxl"))
+                            ? m_screenshotFormat
+                            : QStringLiteral("png");
     QString target = outputPath;
     if (target.isEmpty()) {
         const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz"));
         const uint64_t seq = m_nextScreenshotReplyId;
         if (mode == QStringLiteral("clipboard") && !m_directHdrActive) {
-            // Clipboard-only mode uses system temp dir — never pollutes ~/Pictures/LumaCinema!
             target = QDir::tempPath() + QStringLiteral("/lumacinema_clip_%1_%2.png").arg(stamp).arg(seq);
         } else {
-            const QString picDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation)
-                                   + QStringLiteral("/LumaCinema");
+            const QString picDir = !m_screenshotDir.trimmed().isEmpty()
+                                       ? m_screenshotDir.trimmed()
+                                       : (QStandardPaths::writableLocation(QStandardPaths::PicturesLocation)
+                                          + QStringLiteral("/LumaCinema"));
             QDir().mkpath(picDir);
-            target = picDir + QStringLiteral("/shot_%1_%2.png").arg(stamp).arg(seq);
+            target = picDir + QStringLiteral("/shot_%1_%2.%3").arg(stamp).arg(seq).arg(ext);
         }
     }
 
@@ -1824,7 +2145,9 @@ void MpvPlayerController::applyShaderPreset() {
     mpv_set_property_string(m_mpv, "correct-downscaling", "yes");
     mpv_set_property_string(m_mpv, "scale-antiring", "0.6");
     mpv_set_property_string(m_mpv, "cscale-antiring", "0.6");
-    mpv_set_property_string(m_mpv, "dither-depth", "auto");
+    // Explicit 8-bit fruit dithering in embedded OpenGL libmpv (dither-depth=auto turns dithering off!)
+    mpv_set_property_string(m_mpv, "dither-depth", "8");
+    mpv_set_property_string(m_mpv, "dither", "fruit");
     mpv_set_property_string(m_mpv, "sharpen", "0");
 
     mpv_set_property_string(m_mpv, "scale", neuralScale ? "ewa_lanczos" : "spline36");
@@ -2603,9 +2926,11 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
     if (!m_pipewire) return;
     const QString spdifStr = m_pipewire->buildMpvSpdifOption();
     const QString afStr = m_pipewire->buildMpvAudioFilter();
+    const QString resampStr = m_pipewire->buildMpvResamplerOption();
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-spdif"), spdifStr});
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("af"), afStr});
+        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-swresample-o"), resampStr});
         return;
     }
     if (!m_mpv) return;
@@ -2613,6 +2938,8 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
     mpv_set_property_string(m_mpv, "audio-spdif", spdif.constData());
     const QByteArray af = afStr.toUtf8();
     mpv_set_property_string(m_mpv, "af", af.constData());
+    const QByteArray rs = resampStr.toUtf8();
+    mpv_set_property_string(m_mpv, "audio-swresample-o", rs.constData());
 }
 
 void MpvPlayerController::drainMpvEvents() {
@@ -2706,12 +3033,20 @@ void MpvPlayerController::drainMpvEvents() {
                     // Pass m_duration (NOT 0.0!) so HubClient & Rust DB reliably mark is_watched = true
                     emit playbackFinished(m_currentPath, m_duration, m_duration, m_currentSourceId);
                 }
-                if (m_endAction == QStringLiteral("loop")) {
+                if (m_endAction == QStringLiteral("loop") || m_queueLoopMode == QStringLiteral("one")) {
                     replayFromStart();
                 } else if (m_endAction == QStringLiteral("close")) {
                     emit closePlayerRequested();
                 } else if (m_autoPlayNext && !m_autoPlaySuppressedForCurrent) {
-                    playNextInQueue();
+                    if (!playNextInQueue()) {
+                        if (m_queueLoopMode == QStringLiteral("all") && !m_queuePaths.isEmpty()) {
+                            playQueueIndex(0);
+                        } else if (m_queueLoopMode == QStringLiteral("shuffle") && m_queuePaths.size() > 1) {
+                            int nextIdx = QRandomGenerator::global()->bounded(static_cast<int>(m_queuePaths.size()));
+                            if (nextIdx == m_queueIndex) nextIdx = (nextIdx + 1) % static_cast<int>(m_queuePaths.size());
+                            playQueueIndex(nextIdx);
+                        }
+                    }
                 }
             }
             break;
@@ -2766,8 +3101,23 @@ void MpvPlayerController::drainMpvEvents() {
                 break;
             case 7:
                 if (*static_cast<char **>(prop->data) && !m_hasExplicitTitle) {
-                    const QString t = QString::fromUtf8(*static_cast<char **>(prop->data)).trimmed();
+                    QString t = QString::fromUtf8(*static_cast<char **>(prop->data)).trimmed();
                     if (!t.isEmpty() && !t.contains(QStringLiteral("://"))) {
+                        // Strip raw container extensions if mpv fell back to filename as media-title
+                        static const QStringList kMediaExts = {
+                            QStringLiteral(".mkv"), QStringLiteral(".mp4"), QStringLiteral(".m4v"),
+                            QStringLiteral(".mov"), QStringLiteral(".avi"), QStringLiteral(".webm"),
+                            QStringLiteral(".ts"),  QStringLiteral(".m2ts"), QStringLiteral(".flv"),
+                            QStringLiteral(".flac"), QStringLiteral(".mp3"), QStringLiteral(".wav"),
+                            QStringLiteral(".opus"), QStringLiteral(".ogg"), QStringLiteral(".m4a"),
+                            QStringLiteral(".dsf"), QStringLiteral(".dff"), QStringLiteral(".alac"),
+                        };
+                        for (const QString &ext : kMediaExts) {
+                            if (t.endsWith(ext, Qt::CaseInsensitive) && t.size() > ext.size() + 1) {
+                                t.chop(ext.size());
+                                break;
+                            }
+                        }
                         m_mediaTitle = t;
                         emit mediaStateChanged();
                     }

@@ -111,7 +111,7 @@ Item {
                     }
 
                     SegmentedControl {
-                        width: Math.min(440, parent.width); onDarkSurface: false
+                        width: Math.min(580, parent.width); onDarkSurface: false
                         currentValue: serversView.selectedProto
                         options: [
                             { value: "webdav",   label: "WebDAV / OpenList" },
@@ -227,10 +227,6 @@ Item {
                         border.color: srvNodeHover.hovered
                                       ? (Theme.darkMode ? "#50ffffff" : Theme.accent)
                                       : Theme.borderSubtle
-                        transform: Translate {
-                            y: (srvNodeHover.hovered && !Theme.reducedMotion) ? -2 : 0
-                            Behavior on y { enabled: !Theme.reducedMotion; SpringAnimation { spring: 5.5; damping: 0.42; epsilon: 0.2 } }
-                        }
                         Behavior on color { ColorAnimation { duration: Theme.durFast } }
                         Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
                         HoverHandler { id: srvNodeHover }
@@ -336,16 +332,19 @@ Item {
 
                     ListView {
                         visible: hub.remoteBrowseEntries.length > 0
-                        width: parent.width
+                        width: Math.max(0, parent.width)
                         height: Math.max(44, parent.height - 52)
                         spacing: 4; clip: true
+                        highlightFollowsCurrentItem: false
+                        highlightResizeDuration: 0
+                        highlightMoveDuration: 0
                         boundsBehavior: Flickable.StopAtBounds
                         interactive: contentHeight > height
                         model: hub.remoteBrowseEntries
                         delegate: Rectangle {
                             required property var modelData
                             readonly property bool hasPoster: !!(modelData.posterUrl && (String(modelData.posterUrl).indexOf("http://") === 0 || String(modelData.posterUrl).indexOf("https://") === 0))
-                            width: ListView.view.width; height: hasPoster ? 48 : 38; radius: 8
+                            width: Math.max(0, ListView.view.width); height: hasPoster ? 48 : 38; radius: 8
                             color: rMa.containsMouse ? Theme.bgControl : "transparent"
 
                             Row {
@@ -454,6 +453,7 @@ Item {
                         Row {
                             id: locBtns
                             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
+                            IconButton { iconName: "home"; label: "视频"; compact: true; outlined: true; tooltip: "跳转至默认视频目录"; onClicked: hub.browseFolder(desktop.defaultVideosDir || hub.defaultVideosDir) }
                             IconButton { iconName: "folder"; label: "收藏此目录"; compact: true; outlined: true; onClicked: hub.addFolderBookmark("", hub.browsePath) }
                             IconButton { iconName: "refresh"; label: "扫描入库"; compact: true; accentFilled: true; onClicked: hub.scanFolder(hub.browsePath) }
                         }
@@ -472,15 +472,18 @@ Item {
 
                     ListView {
                         visible: hub.browseEntries.length > 0
-                        width: parent.width
-                        height: parent.height - 54
+                        width: Math.max(0, parent.width)
+                        height: Math.max(44, parent.height - 54)
                         spacing: 4; clip: true
+                        highlightFollowsCurrentItem: false
+                        highlightResizeDuration: 0
+                        highlightMoveDuration: 0
                         boundsBehavior: Flickable.StopAtBounds
                         interactive: contentHeight > height
                         model: hub.browseEntries
                         delegate: Rectangle {
                             required property var modelData
-                            width: ListView.view.width; height: 38; radius: 8
+                            width: Math.max(0, ListView.view.width); height: 38; radius: 8
                             color: rowMa.containsMouse ? Theme.bgControl : "transparent"
 
                             Row {

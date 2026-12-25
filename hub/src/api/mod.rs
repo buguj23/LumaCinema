@@ -96,6 +96,7 @@ pub async fn run_unix_rpc_server(
         "[luma-hub] Unix JSON-RPC listening on {}",
         sock_path.display()
     );
+    crate::sandbox::sd_notify_ready();
 
     let rpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC_TASKS));
     loop {
@@ -322,16 +323,36 @@ pub async fn dispatch_rpc(
                 .get("folder")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+            let raw_limit = params.get("limit").and_then(Value::as_u64).unwrap_or(5000) as usize;
+            let eff_limit = if raw_limit == 0 {
+                10_000
+            } else {
+                raw_limit.min(10_000)
+            };
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let after_id = params.get("afterId").and_then(Value::as_i64);
             match tokio::task::spawn_blocking(move || {
-                db_c.list_media(q.as_deref(), f.as_deref(), folder.as_deref(), limit, offset)
+                db_c.list_media_page(
+                    q.as_deref(),
+                    f.as_deref(),
+                    folder.as_deref(),
+                    eff_limit,
+                    offset,
+                    after_id,
+                )
             })
             .await
             {
-                Ok(Ok(items)) => json!({ "ok": true, "items": items }),
-                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
-                Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+                Ok(Ok((items, total, has_more))) => json!({
+                    "ok": true,
+                    "items": items,
+                    "total": total,
+                    "hasMore": has_more,
+                    "limit": eff_limit,
+                    "offset": offset
+                }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false }),
             }
         }
         "library.scan" => {
@@ -394,8 +415,10 @@ pub async fn dispatch_rpc(
             json!({ "path": dir, "parent": parent, "entries": entries })
         }
         "history.list" => {
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let db_c = db.clone();
-            match tokio::task::spawn_blocking(move || db_c.list_history()).await {
+            match tokio::task::spawn_blocking(move || db_c.list_history_paged(limit, offset)).await {
                 Ok(Ok(items)) => json!({ "ok": true, "items": items }),
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
                 Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
@@ -475,8 +498,10 @@ pub async fn dispatch_rpc(
             }
         }
         "favorites.list" => {
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let db_c = db.clone();
-            match tokio::task::spawn_blocking(move || db_c.list_favorites()).await {
+            match tokio::task::spawn_blocking(move || db_c.list_favorites_paged(limit, offset)).await {
                 Ok(Ok(items)) => json!({ "ok": true, "items": items }),
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
                 Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
@@ -728,34 +753,56 @@ pub async fn dispatch_rpc(
                 })
                 .unwrap_or_default();
 
-            // Extract TRUE full-duration Movie Barcode + HD cinema still frame in parallel!
+            // Extract TRUE full-duration 96-slice Movie Barcode + HD cinema still frame in PARALLEL!
             let p_ref = std::path::Path::new(&path);
-            let barcode = scanner::extract_real_movie_barcode_async(p_ref).await;
-            let still_path = if !provided_still.is_empty() && Path::new(&provided_still).is_file() {
-                // Persist a permanent copy inside thumb_dir so forge cache cleanup never deletes a forged ticket's still
-                let dst = thumb_dir.join(format!(
-                    "ticket_forged_{}.jpg",
-                    chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
-                ));
-                let src_c = provided_still.clone();
-                let dst_c = dst.clone();
-                let copied = tokio::task::spawn_blocking(move || {
-                    if let Some(par) = dst_c.parent() {
-                        let _ = std::fs::create_dir_all(par);
-                    }
-                    std::fs::copy(&src_c, &dst_c).is_ok()
-                })
-                .await
-                .unwrap_or(false);
-                if copied {
-                    dst.to_string_lossy().to_string()
-                } else {
-                    provided_still
-                }
-            } else {
-                scanner::capture_still_frame_async(p_ref, ts_sec, thumb_dir, "ticket")
+            let still_fut = async {
+                if !provided_still.is_empty() && Path::new(&provided_still).is_file() {
+                    // Persist a permanent copy inside thumb_dir so forge cache cleanup never deletes a forged ticket's still
+                    let dst = thumb_dir.join(format!(
+                        "ticket_forged_{}.jpg",
+                        chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+                    ));
+                    let src_c = provided_still.clone();
+                    let dst_c = dst.clone();
+                    let copied = tokio::task::spawn_blocking(move || {
+                        if let Some(par) = dst_c.parent() {
+                            let _ = std::fs::create_dir_all(par);
+                        }
+                        std::fs::copy(&src_c, &dst_c).is_ok()
+                    })
                     .await
-                    .unwrap_or_default()
+                    .unwrap_or(false);
+                    if copied {
+                        dst.to_string_lossy().to_string()
+                    } else {
+                        provided_still
+                    }
+                } else {
+                    scanner::capture_still_frame_async(p_ref, ts_sec, thumb_dir, "ticket")
+                        .await
+                        .unwrap_or_default()
+                }
+            };
+            let (barcode, still_path) = tokio::join!(
+                scanner::extract_real_movie_barcode_async(p_ref),
+                still_fut
+            );
+
+            // Precompute ticket accent color in-process (<1 ms, zero ffmpeg subprocess!) so Qt UI never decodes JPEG on GUI thread!
+            let ticket_accent = if !still_path.is_empty() && Path::new(&still_path).is_file() {
+                scanner::extract_still_accent_hex(Path::new(&still_path))
+                    .await
+                    .unwrap_or_else(|| {
+                        if barcode.is_empty() {
+                            String::new()
+                        } else {
+                            barcode[barcode.len() / 2].clone()
+                        }
+                    })
+            } else if !barcode.is_empty() {
+                barcode[barcode.len() / 2].clone()
+            } else {
+                String::new()
             };
 
             // Optionally archive remaining gacha draw cards into scrapbook_frames linked to this film!
@@ -816,6 +863,7 @@ pub async fn dispatch_rpc(
                     still_path: &still_path,
                     material_theme: &material_theme,
                     still_timestamp_sec: ts_sec,
+                    accent_color: &ticket_accent,
                 })
             })
             .await;
@@ -848,6 +896,15 @@ pub async fn dispatch_rpc(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let still_ts = params.get("stillTimestampSec").and_then(Value::as_f64);
+            let computed_accent = match still_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sp) if Path::new(sp).is_file() => {
+                    scanner::extract_still_accent_hex(Path::new(sp)).await
+                }
+                _ => params
+                    .get("accentColor")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            };
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || {
                 db_c.update_ticket(
@@ -859,6 +916,7 @@ pub async fn dispatch_rpc(
                         material_theme: material.as_deref(),
                         still_path: still_path.as_deref(),
                         still_timestamp_sec: still_ts,
+                        accent_color: computed_accent.as_deref(),
                     },
                 )
             })
@@ -893,16 +951,54 @@ pub async fn dispatch_rpc(
         "tickets.delete" => {
             let tid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
             let db_c = db.clone();
-            match tokio::task::spawn_blocking(move || db_c.delete_ticket(tid)).await {
-                Ok(Ok(())) => json!({ "ok": true }),
+            let td_c = thumb_dir.to_path_buf();
+            match tokio::task::spawn_blocking(move || {
+                let (deleted, orphan_still) = db_c.delete_ticket_returning_orphan_still(tid)?;
+                if let Some(sp) = orphan_still {
+                    let sp_path = PathBuf::from(&sp);
+                    let fname = sp_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if fname.starts_with("ticket_forged_") && sp_path.starts_with(&td_c) {
+                        let _ = std::fs::remove_file(&sp_path);
+                    }
+                }
+                Ok::<bool, rusqlite::Error>(deleted)
+            })
+            .await
+            {
+                Ok(Ok(_)) => json!({ "ok": true }),
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         "tickets.list" => {
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let db_c = db.clone();
-            match tokio::task::spawn_blocking(move || db_c.list_tickets()).await {
-                Ok(Ok(tickets)) => json!({ "ok": true, "tickets": tickets }),
+            match tokio::task::spawn_blocking(move || db_c.list_tickets_paged(limit, offset)).await
+            {
+                Ok(Ok(mut tickets)) => {
+                    // Best-effort backfill accentColor on legacy tickets using <1ms in-process decode
+                    for t in &mut tickets {
+                        if t.accent_color.is_empty()
+                            && !t.still_path.is_empty()
+                            && Path::new(&t.still_path).is_file()
+                            && let Some(hex) =
+                                scanner::extract_still_accent_hex(Path::new(&t.still_path)).await
+                        {
+                            t.accent_color = hex.clone();
+                            let db_bf = db.clone();
+                            let tid = t.id;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = db_bf.set_ticket_accent_color(tid, &hex);
+                            })
+                            .await;
+                        }
+                    }
+                    json!({ "ok": true, "tickets": tickets })
+                }
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "tickets": [] }),
                 Err(e) => json!({ "ok": false, "error": e.to_string(), "tickets": [] }),
             }
@@ -1111,9 +1207,11 @@ pub async fn dispatch_rpc(
                 .get("mediaPath")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(1000) as usize;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || {
-                db_c.list_scrapbook_frames(media_path.as_deref())
+                db_c.list_scrapbook_frames_paged(media_path.as_deref(), limit, offset)
             })
             .await
             {
@@ -1179,13 +1277,11 @@ pub async fn dispatch_rpc(
             let db_c = db.clone();
             let res = tokio::task::spawn_blocking(
                 move || -> rusqlite::Result<Vec<crate::db::MediaItem>> {
-                    let all = db_c.list_media(None, None, None, 1000, 0)?;
+                    let all = db_c.list_media_with_accent()?;
                     let seed_hex = if target_hex.starts_with('#') && target_hex.len() >= 7 {
                         target_hex
                     } else {
-                        all.iter()
-                            .find(|m| m.path == target_path && m.accent_color.starts_with('#'))
-                            .map(|m| m.accent_color.clone())
+                        db_c.get_media_accent_by_path(&target_path)
                             .unwrap_or_default()
                     };
                     if !seed_hex.starts_with('#') || seed_hex.len() < 7 {
@@ -1378,30 +1474,44 @@ pub async fn dispatch_rpc(
                 .get("query")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+            let raw_limit = params.get("limit").and_then(Value::as_u64).unwrap_or(5000) as usize;
+            let eff_limit = if raw_limit == 0 {
+                10_000
+            } else {
+                raw_limit.min(10_000)
+            };
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || {
-                db_c.list_iptv(group.as_deref(), query.as_deref(), limit, offset)
+                db_c.list_iptv(group.as_deref(), query.as_deref(), eff_limit, offset)
             })
             .await
             {
                 Ok(Ok((channels, groups, total))) => {
-                    json!({ "ok": true, "channels": channels, "groups": groups, "total": total })
+                    let has_more = (offset + channels.len()) < (total.max(0) as usize);
+                    json!({
+                        "ok": true,
+                        "channels": channels,
+                        "groups": groups,
+                        "total": total,
+                        "hasMore": has_more
+                    })
                 }
                 Ok(Err(e)) => json!({
                     "ok": false,
                     "error": e.to_string(),
                     "channels": [],
                     "groups": ["全部"],
-                    "total": 0
+                    "total": 0,
+                    "hasMore": false
                 }),
                 Err(e) => json!({
                     "ok": false,
                     "error": e.to_string(),
                     "channels": [],
                     "groups": ["全部"],
-                    "total": 0
+                    "total": 0,
+                    "hasMore": false
                 }),
             }
         }
@@ -1527,6 +1637,34 @@ pub async fn dispatch_rpc(
                 }
             }
         }
+        "cache.stats" => {
+            let td_c = thumb_dir.to_path_buf();
+            match tokio::task::spawn_blocking(move || compute_cache_stats(&td_c)).await {
+                Ok(stats) => stats,
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
+        }
+        "cache.clear" => {
+            let scope = params
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("all")
+                .trim()
+                .to_ascii_lowercase();
+            let td_c = thumb_dir.to_path_buf();
+            let db_c = db.clone();
+            match tokio::task::spawn_blocking(move || clear_cache_scope(&td_c, &db_c, &scope)).await
+            {
+                Ok(Ok((freed_bytes, removed_files, norm_scope))) => json!({
+                    "ok": true,
+                    "scope": norm_scope,
+                    "freedBytes": freed_bytes,
+                    "removedFiles": removed_files
+                }),
+                Ok(Err(msg)) => json!({ "ok": false, "error": msg, "freedBytes": 0 }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "freedBytes": 0 }),
+            }
+        }
         "settings.reset" => {
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || db_c.reset_settings()).await {
@@ -1552,6 +1690,147 @@ pub async fn dispatch_rpc(
         "id": id,
         "result": result
     })
+}
+
+fn dir_files_bytes_and_count(dir: &Path) -> (u64, u64) {
+    if !dir.is_dir() {
+        return (0, 0);
+    }
+    let mut bytes = 0u64;
+    let mut count = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && let Ok(meta) = ent.metadata()
+            {
+                bytes = bytes.saturating_add(meta.len());
+                count += 1;
+            }
+        }
+    }
+    (bytes, count)
+}
+
+fn is_disposable_root_thumb(fname: &str) -> bool {
+    // Disposable auto-generated video thumbnails & temp files; NEVER wipe user collectibles (`ticket_forged_*`, `cover_*`)!
+    fname.starts_with("thumb_") || fname.contains(".tmp.")
+}
+
+fn compute_cache_stats(thumb_dir: &Path) -> Value {
+    let (scrub_bytes, scrub_count) = dir_files_bytes_and_count(&thumb_dir.join("scrub"));
+    let (audio_bytes, audio_count) = dir_files_bytes_and_count(&thumb_dir.join("ticket_audio"));
+    let (forge_bytes, forge_count) = dir_files_bytes_and_count(&thumb_dir.join("forge"));
+
+    let mut root_thumb_bytes = 0u64;
+    let mut root_thumb_count = 0u64;
+    if thumb_dir.is_dir()
+        && let Ok(rd) = std::fs::read_dir(thumb_dir)
+    {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                let fname = ent.file_name().to_string_lossy().to_string();
+                if is_disposable_root_thumb(&fname)
+                    && let Ok(meta) = ent.metadata()
+                {
+                    root_thumb_bytes = root_thumb_bytes.saturating_add(meta.len());
+                    root_thumb_count += 1;
+                }
+            }
+        }
+    }
+    let thumbs_bytes = root_thumb_bytes.saturating_add(forge_bytes);
+    let thumbs_count = root_thumb_count.saturating_add(forge_count);
+    let total_bytes = thumbs_bytes
+        .saturating_add(scrub_bytes)
+        .saturating_add(audio_bytes);
+
+    json!({
+        "ok": true,
+        "totalBytes": total_bytes,
+        "thumbsBytes": thumbs_bytes,
+        "scrubBytes": scrub_bytes,
+        "audioBytes": audio_bytes,
+        "thumbsCount": thumbs_count,
+        "scrubCount": scrub_count,
+        "audioCount": audio_count
+    })
+}
+
+fn delete_all_files_in_dir(dir: &Path) -> (u64, u64) {
+    if !dir.is_dir() {
+        return (0, 0);
+    }
+    let mut freed = 0u64;
+    let mut removed = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                let len = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&p).is_ok() {
+                    freed = freed.saturating_add(len);
+                    removed += 1;
+                }
+            }
+        }
+    }
+    (freed, removed)
+}
+
+fn clear_cache_scope(
+    thumb_dir: &Path,
+    db: &LibraryDb,
+    scope: &str,
+) -> Result<(u64, u64, String), String> {
+    let norm = if scope.is_empty() { "all" } else { scope };
+    if !matches!(norm, "all" | "scrub" | "audio" | "thumbs") {
+        return Err(format!(
+            "Invalid cache scope '{norm}' (expected all | scrub | audio | thumbs)"
+        ));
+    }
+    let mut freed = 0u64;
+    let mut removed = 0u64;
+
+    if norm == "all" || norm == "scrub" {
+        let (f, r) = delete_all_files_in_dir(&thumb_dir.join("scrub"));
+        freed = freed.saturating_add(f);
+        removed = removed.saturating_add(r);
+    }
+    if norm == "all" || norm == "audio" {
+        let (f, r) = delete_all_files_in_dir(&thumb_dir.join("ticket_audio"));
+        freed = freed.saturating_add(f);
+        removed = removed.saturating_add(r);
+    }
+    if norm == "all" || norm == "thumbs" {
+        let (f, r) = delete_all_files_in_dir(&thumb_dir.join("forge"));
+        freed = freed.saturating_add(f);
+        removed = removed.saturating_add(r);
+
+        let mut deleted_paths = std::collections::HashSet::new();
+        if thumb_dir.is_dir()
+            && let Ok(rd) = std::fs::read_dir(thumb_dir)
+        {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    let fname = ent.file_name().to_string_lossy().to_string();
+                    if is_disposable_root_thumb(&fname) {
+                        let len = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                        if std::fs::remove_file(&p).is_ok() {
+                            freed = freed.saturating_add(len);
+                            removed += 1;
+                            deleted_paths.insert(p.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = db.clear_deleted_thumb_refs(&deleted_paths);
+    }
+
+    Ok((freed, removed, norm.to_string()))
 }
 
 #[cfg(test)]
@@ -1854,6 +2133,150 @@ mod tests {
                 "{method} must include a non-empty error string, got: {resp}"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("luma_api_audit_fixes_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let td = dir.join("thumbs");
+        std::fs::create_dir_all(td.join("scrub")).unwrap();
+        std::fs::create_dir_all(td.join("ticket_audio")).unwrap();
+        std::fs::create_dir_all(td.join("forge")).unwrap();
+        let db = LibraryDb::open(&db_path).unwrap();
+        let mcp = test_mcp_info();
+
+        // 1. tickets.update on ghost ID returns { ok: true, updated: false }
+        let ghost = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tickets.update","params":{"id":999999,"title":"Nope"}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(ghost["result"]["ok"], true);
+        assert_eq!(ghost["result"]["updated"], false);
+
+        // 2. tickets.create with forged still -> tickets.delete cleans up orphan ticket_forged_*.jpg!
+        let src_still = td.join("forge/src_card.jpg");
+        std::fs::write(&src_still, vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap();
+        let created = dispatch_rpc(
+            &json!({
+                "jsonrpc":"2.0","id":2,"method":"tickets.create",
+                "params":{"path":"/movies/demo.mkv","title":"Demo","stillPath":src_still.to_string_lossy()}
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(created["result"]["ok"], true);
+        let tid = created["result"]["ticket"]["id"].as_i64().unwrap();
+        let forged_still = created["result"]["ticket"]["stillPath"].as_str().unwrap().to_string();
+        assert!(forged_still.contains("ticket_forged_"));
+        assert!(Path::new(&forged_still).is_file());
+
+        // 3. cache.stats & cache.clear (preserve forged ticket still, free scrub/audio/thumbs!)
+        std::fs::write(td.join("scrub/s1.jpg"), vec![1u8; 4096]).unwrap();
+        std::fs::write(td.join("ticket_audio/a1.ogg"), vec![2u8; 8192]).unwrap();
+        std::fs::write(td.join("thumb_deadbeef.jpg"), vec![3u8; 2048]).unwrap();
+
+        let cstats = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":3,"method":"cache.stats","params":{}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(cstats["result"]["ok"], true);
+        assert_eq!(cstats["result"]["scrubBytes"], 4096);
+        assert_eq!(cstats["result"]["audioBytes"], 8192);
+        assert_eq!(cstats["result"]["scrubCount"], 1);
+        assert_eq!(cstats["result"]["audioCount"], 1);
+        assert!(cstats["result"]["thumbsBytes"].as_u64().unwrap() >= 2048);
+
+        let clr_scrub = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":4,"method":"cache.clear","params":{"scope":"scrub"}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(clr_scrub["result"]["ok"], true);
+        assert_eq!(clr_scrub["result"]["freedBytes"], 4096);
+
+        let clr_all = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":5,"method":"cache.clear","params":{"scope":"all"}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(clr_all["result"]["ok"], true);
+        assert!(clr_all["result"]["freedBytes"].as_u64().unwrap() >= 8192 + 2048);
+        // Forged ticket still MUST survive cache.clear!
+        assert!(Path::new(&forged_still).is_file());
+
+        // Now delete ticket -> orphan ticket_forged_*.jpg MUST be removed!
+        let del = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":6,"method":"tickets.delete","params":{"id":tid}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(del["result"]["ok"], true);
+        assert!(
+            !Path::new(&forged_still).exists(),
+            "Deleting ticket should clean up unreferenced ticket_forged_*.jpg!"
+        );
+
+        // 4. library.list pagination + total + hasMore + similar_color beyond 1000 rows!
+        let mut items = Vec::with_capacity(1150);
+        for i in 0..1150 {
+            items.push(crate::db::MediaItem {
+                path: format!("/biglib/movie_{i:04}.mkv"),
+                title: format!("Movie {i:04}"),
+                container: "mkv".into(),
+                size_bytes: 1000,
+                folder_root: "/biglib".into(),
+                accent_color: if i == 3 { "#d4a853".into() } else { "#102030".into() },
+                ..Default::default()
+            });
+        }
+        db.batch_sync_folder("/biglib", &items).unwrap();
+
+        let p1 = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":7,"method":"library.list","params":{"limit":500,"offset":0}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(p1["result"]["total"], 1150);
+        assert_eq!(p1["result"]["hasMore"], true);
+        assert_eq!(p1["result"]["items"].as_array().unwrap().len(), 500);
+
+        let sim = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":8,"method":"library.similar_color","params":{"hex":"#d4a853","limit":3}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(sim["result"]["ok"], true);
+        let top = &sim["result"]["items"][0];
+        assert_eq!(
+            top["path"], "/biglib/movie_0003.mkv",
+            "similar_color MUST find exact match outside newest 1000 rows!"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

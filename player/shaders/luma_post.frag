@@ -195,8 +195,9 @@ void main() {
         return;
     }
 
+    bool hasRealEnh = (toneLift > 1.001 || casStrength > 0.001 || sdrBoost > 0.001 || hdrSat > 0.001);
     bool isSplitDivider = false;
-    bool applyEnh = true;
+    bool applyEnh = hasRealEnh;
     if (abActive > 0.5) {
         float splitScreenX = vidRect.x + abSplitX * vidRect.z;
         float pxDist = abs(uv.x - splitScreenX) * texSize.x;
@@ -208,8 +209,14 @@ void main() {
         }
     }
 
+    int mode = int(hdrAnalysisMode + 0.5);
+    if (!applyEnh && !isSplitDivider && mode == 0) {
+        fragColor = vec4(src.rgb, src.a) * qt_Opacity;
+        return;
+    }
+
     vec3 workEnc = applyEnh ? applyCASPerceptual(uv, src.rgb, casStrength) : src.rgb;
-    vec3 lin = bt1886ToLinear(workEnc);
+    vec3 lin = (applyEnh || mode == 1 || mode == 3) ? bt1886ToLinear(workEnc) : vec3(0.0);
     if (applyEnh) {
         lin = applyToneAndColorLinear(lin);
     }
@@ -219,16 +226,15 @@ void main() {
         col = clamp(col + vec3(tpdfDither(uv * texSize) / 255.0), 0.0, 1.0);
     }
 
-    int mode = int(hdrAnalysisMode + 0.5);
     vec3 meterLuma = primariesLumaCoeff();
     if (mode == 1 && !isSplitDivider) {
         float linY = dot(lin, meterLuma);
         float ire = linearToBt1886(vec3(linY)).r;
         col = mix(col, falseColorLut(ire), 0.78);
     } else if (mode == 2) {
-        // Bottom-left 48-scanline calibrated IRE Luma Waveform Scope
-        vec2 boxMin = vec2(0.03, 0.64);
-        vec2 boxMax = vec2(0.34, 0.94);
+        // Raised bottom-left 48-scanline calibrated IRE Luma Waveform Scope (strictly above PlayerControlBar!)
+        vec2 boxMin = vec2(0.03, 0.52);
+        vec2 boxMax = vec2(0.32, 0.78);
         if (vuv.x >= boxMin.x && vuv.x <= boxMax.x && vuv.y >= boxMin.y && vuv.y <= boxMax.y) {
             vec2 local = (vuv - boxMin) / (boxMax - boxMin);
             float targetY = 1.0 - local.y;

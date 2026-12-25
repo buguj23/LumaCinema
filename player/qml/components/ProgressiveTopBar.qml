@@ -93,15 +93,15 @@ Item {
         }
     }
 
-    // Adaptive Header Backdrop: smooth crossfade between Hero scrim and scrolled darkroom/ivory bar
+    // Adaptive Header Backdrop: deep WCAG AA scrim over bright Hero frames + crisp opaque glass when scrolled
     Rectangle {
         anchors.fill: parent
         opacity: bar.overDarkHero ? 1.0 : 0.0
         visible: opacity > 0.01
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
         gradient: Gradient {
-            GradientStop { position: 0.0; color: "#c807080a" }
-            GradientStop { position: 0.65; color: "#6407080a" }
+            GradientStop { position: 0.0; color: "#e607080a" }
+            GradientStop { position: 0.68; color: "#9c07080a" }
             GradientStop { position: 1.0; color: "#0007080a" }
         }
     }
@@ -111,7 +111,7 @@ Item {
         opacity: bar.overDarkHero ? 0.0 : 1.0
         visible: opacity > 0.01
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
-        color: Theme.darkMode ? "#eb090a0c" : "#f0f4f2ed"
+        color: Theme.darkMode ? "#f5090a0c" : "#f7f4f2ed"
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
             height: 1

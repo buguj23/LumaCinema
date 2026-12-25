@@ -87,7 +87,7 @@ Item {
             border.width: btn.activeFocus ? 1.5 : (((btn.active && !btn.accentFilled) || btn.outlined) ? 1 : 0)
             border.color: {
                 if (btn.activeFocus) return btn.onDarkSurface ? "#93c5fd" : Theme.accent
-                if (btn.active && !btn.accentFilled) return btn.onDarkSurface ? "#7c60a5fa" : Theme.accent
+                if (btn.active && !btn.accentFilled) return btn.onDarkSurface ? "#7c60a5fa" : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.34)
                 return btn.onDarkSurface ? "#28ffffff" : Theme.borderSubtle
             }
 

@@ -7,6 +7,7 @@
 #include "core/DisplayColorProbe.hpp"
 #include "core/RoundedImageProvider.hpp"
 #include "core/SingleInstanceGuard.hpp"
+#include "core/WaylandNativeBridge.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "ipc/HubClient.hpp"
 #include "ipc/MprisService.hpp"
@@ -28,6 +29,10 @@
 #include <QTimer>
 #include <QVariantMap>
 #include <clocale>
+
+#ifdef Q_OS_UNIX
+#include <sys/resource.h>
+#endif
 
 namespace {
 
@@ -77,6 +82,18 @@ void maybeAutoStartHub(const QString &hubSockPath) {
 } // namespace
 
 int main(int argc, char *argv[]) {
+#ifdef Q_OS_UNIX
+    // Raise soft RLIMIT_NOFILE from legacy 1024 -> min(hard, 65536) to prevent Vulkan/ORT/large-library FD exhaustion
+    struct rlimit rl{};
+    if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 65536) {
+        const rlim_t target = (rl.rlim_max == RLIM_INFINITY) ? static_cast<rlim_t>(65536)
+                                                             : std::min<rlim_t>(rl.rlim_max, 65536);
+        if (target > rl.rlim_cur) {
+            rl.rlim_cur = target;
+            ::setrlimit(RLIMIT_NOFILE, &rl);
+        }
+    }
+#endif
     // Embedded libmpv QQuickFramebufferObject requires OpenGL QRhi backend.
     // Force Desktop OpenGL (not OpenGL ES 3.2!) so libmpv unlocks compute shaders
     // (ArtCNN / CuNNy / hdr-compute-peak) and full desktop GLSL for user shaders.
@@ -204,6 +221,7 @@ int main(int argc, char *argv[]) {
     luma::TicketAudioPlayer ticketAudio;
     luma::MprisService mpris(&player);
     luma::DesktopBridge desktop;
+    luma::WaylandNativeBridge waylandBridge;
     luma::VerificationServer verifyServer(&player, verifyEnabled, parser.value(verifySockOpt));
 
     // Auto-start luma-hub daemon on demand when launched outside systemd/run.sh (E2E-01)
@@ -253,6 +271,7 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty(QStringLiteral("hub"), &hub);
     engine.rootContext()->setContextProperty(QStringLiteral("ticketAudio"), &ticketAudio);
     engine.rootContext()->setContextProperty(QStringLiteral("desktop"), &desktop);
+    engine.rootContext()->setContextProperty(QStringLiteral("waylandBridge"), &waylandBridge);
     engine.rootContext()->setContextProperty(QStringLiteral("verifyServer"), &verifyServer);
 
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed,
@@ -265,10 +284,19 @@ int main(int argc, char *argv[]) {
         if (auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first())) {
             mainWindow = win;
             displayColor.attachWindow(win);
+            waylandBridge.attachWindow(win);
             verifyServer.setWindow(win);
             mpris.setWindow(win);
         }
     }
+
+    auto syncWaylandPlaybackHints = [&player, &waylandBridge]() {
+        const bool activeVideo = player.hasMedia() && !player.paused() && !player.isAudioOnly() && !player.directHdrActive();
+        waylandBridge.setVideoPlaybackActive(activeVideo);
+    };
+    QObject::connect(&player, &luma::MpvPlayerController::playbackStateChanged, &waylandBridge, syncWaylandPlaybackHints);
+    QObject::connect(&player, &luma::MpvPlayerController::mediaStateChanged, &waylandBridge, syncWaylandPlaybackHints);
+    QObject::connect(&player, &luma::MpvPlayerController::backendChanged, &waylandBridge, syncWaylandPlaybackHints);
 
     QObject::connect(&instanceGuard, &luma::SingleInstanceGuard::activationRequested,
                      &player, [&player, mainWindow](const QString &media, bool directHdr) {

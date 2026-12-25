@@ -113,20 +113,22 @@ Item {
                 Rectangle {
                     visible: hub.historyItems.length > 0
                     width: 200; height: 32; radius: 16
-                    color: "#22ffffff"; border.width: 1
-                    border.color: histSearch.activeFocus ? "#90ffffff" : "#26ffffff"
+                    color: Theme.darkMode ? "#22ffffff" : "#ffffff"; border.width: 1
+                    border.color: histSearch.activeFocus
+                                  ? (Theme.darkMode ? "#90ffffff" : Theme.accent)
+                                  : (Theme.darkMode ? "#26ffffff" : Theme.borderSubtle)
                     Row {
                         anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
-                        VectorIcon { name: "search"; size: 12; color: "#cfd4de"; anchors.verticalCenter: parent.verticalCenter }
+                        VectorIcon { name: "search"; size: 12; color: Theme.darkMode ? "#cfd4de" : Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
                         TextInput {
                             id: histSearch
                             width: parent.width - 24; anchors.verticalCenter: parent.verticalCenter
-                            color: "#f5f4f0"; font.pixelSize: 12; clip: true
+                            color: Theme.darkMode ? "#f5f4f0" : Theme.ink1; font.pixelSize: 12; clip: true
                             activeFocusOnTab: true
                             Accessible.role: Accessible.EditableText
                             Accessible.name: "筛选播放记录"
                             onTextChanged: histView.searchFilter = text
-                            Text { visible: histSearch.text.length === 0; text: "筛选记录"; color: "#9ba3b2"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                            Text { visible: histSearch.text.length === 0; text: "筛选记录"; color: Theme.darkMode ? "#9ba3b2" : Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                         }
                     }
                 }
@@ -168,6 +170,9 @@ Item {
                 anchors.fill: parent
                 spacing: 8
                 clip: true
+                highlightFollowsCurrentItem: false
+                highlightResizeDuration: 0
+                highlightMoveDuration: 0
                 boundsBehavior: Flickable.StopAtBounds
                 model: histView.flatModel
 
@@ -206,7 +211,7 @@ Item {
                         scale: (rowMa.pressed && !Theme.reducedMotion) ? 0.992 : 1.0
                         transform: Translate {
                             y: (rowMa.containsMouse && !rowMa.pressed && !Theme.reducedMotion) ? -2 : 0
-                            Behavior on y { enabled: !Theme.reducedMotion; SpringAnimation { spring: 5.5; damping: 0.42; epsilon: 0.2 } }
+                            Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
                         }
                         Behavior on color { ColorAnimation { duration: Theme.durFast } }
                         Behavior on border.color { ColorAnimation { duration: Theme.durFast } }

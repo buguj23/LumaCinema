@@ -2,7 +2,8 @@ use crate::db::RemoteSource;
 use base64::Engine;
 use reqwest::Method;
 use serde::Serialize;
-use std::sync::OnceLock;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use url::Url;
 
@@ -26,9 +27,9 @@ pub struct RemoteEntry {
     pub poster_url: String,
 }
 
-fn is_restricted_ip(ip: std::net::IpAddr) -> bool {
+fn is_restricted_ip(ip: IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
+        IpAddr::V4(v4) => {
             let oct = v4.octets();
             let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64; // 100.64.0.0/10
             let is_zero_net = oct[0] == 0; // 0.0.0.0/8
@@ -41,11 +42,31 @@ fn is_restricted_ip(ip: std::net::IpAddr) -> bool {
                 || is_cgnat
                 || is_zero_net
         }
-        std::net::IpAddr::V6(v6) => {
+        IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_restricted_ip(std::net::IpAddr::V4(mapped));
+                return is_restricted_ip(IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
+            // Also guard deprecated IPv4-compatible IPv6 addresses (e.g. ::127.0.0.1)
+            let segs = v6.segments();
+            if segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+                && !(segs[6] == 0 && (segs[7] == 0 || segs[7] == 1))
+            {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                if is_restricted_ip(IpAddr::V4(v4)) {
+                    return true;
+                }
+            }
+            let seg0 = segs[0];
             let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
             let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
             v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
@@ -53,18 +74,80 @@ fn is_restricted_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+fn is_restricted_hostname(host: &str) -> bool {
+    let low = host.trim_end_matches('.').to_ascii_lowercase();
+    low.is_empty()
+        || low == "localhost"
+        || low.ends_with(".localhost")
+        || low.ends_with(".local")
+        || low.ends_with(".internal")
+        || low.ends_with(".home.arpa")
+}
+
 fn is_private_or_loopback_host(url: &Url) -> bool {
     match url.host() {
-        Some(url::Host::Domain(d)) => {
-            let low = d.to_ascii_lowercase();
-            low == "localhost"
-                || low.ends_with(".localhost")
-                || low.ends_with(".local")
-                || low.ends_with(".internal")
+        Some(url::Host::Domain(d)) => is_restricted_hostname(d),
+        Some(url::Host::Ipv4(ip)) => is_restricted_ip(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => is_restricted_ip(IpAddr::V6(ip)),
+        None => true,
+    }
+}
+
+fn validate_public_resolved_addrs(host: &str, addrs: &[SocketAddr]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err(format!("DNS 未返回有效地址: {host}"));
+    }
+    for addr in addrs {
+        if is_restricted_ip(addr.ip()) {
+            return Err(format!(
+                "已拦截 SSRF / DNS 重绑定：主机 '{host}' 解析到了受限地址 {}",
+                addr.ip()
+            ));
         }
-        Some(url::Host::Ipv4(ip)) => is_restricted_ip(std::net::IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => is_restricted_ip(std::net::IpAddr::V6(ip)),
-        None => false,
+    }
+    Ok(())
+}
+
+/// Custom DNS resolver for public URL fetches (`fetch_text_url` / IPTV M3U subscriptions).
+/// Resolves via `tokio::net::lookup_host` at connect time and rejects ANY restricted/private/
+/// loopback/link-local/CGNAT/ULA/IPv4-mapped IP — completely defeating DNS rebinding
+/// (e.g. `127.0.0.1.nip.io`) and redirect-to-private SSRF!
+struct SsrfSafeDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if is_restricted_hostname(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Blocked SSRF local hostname: {host}"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if is_restricted_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("Blocked SSRF restricted IP: {ip}"),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let iter: reqwest::dns::Addrs =
+                    Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(iter);
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            validate_public_resolved_addrs(&host, &addrs).map_err(|msg| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
     }
 }
 
@@ -89,6 +172,22 @@ fn ssrf_safe_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+fn strict_public_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many HTTP redirects");
+        }
+        let dest = attempt.url();
+        if !matches!(dest.scheme(), "http" | "https") {
+            return attempt.error("Blocked redirect to unsupported URI scheme");
+        }
+        if is_private_or_loopback_host(dest) {
+            return attempt.error("Blocked SSRF redirect to private or loopback address");
+        }
+        attempt.follow()
+    })
+}
+
 fn shared_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -100,6 +199,34 @@ fn shared_client() -> &'static reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+fn public_fetch_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .pool_max_idle_per_host(4)
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
+            .redirect(strict_public_redirect_policy())
+            .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+pub fn validate_public_fetch_url(url: &str) -> Result<Url, String> {
+    let parsed = Url::parse(url.trim()).map_err(|e| format!("无效远程 URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "已拦截不支持的协议 '{}'（仅允许 http / https）",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host().is_none() || is_private_or_loopback_host(&parsed) {
+        return Err("已拦截对本机回环或内网保留地址的 SSRF 请求".into());
+    }
+    Ok(parsed)
 }
 
 async fn read_body_bounded(
@@ -506,8 +633,13 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
 }
 
 pub async fn fetch_text_url(url: &str) -> Result<String, String> {
-    let client = shared_client();
-    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+    let parsed = validate_public_fetch_url(url)?;
+    let client = public_fetch_client();
+    let resp = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -953,5 +1085,115 @@ mod tests {
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].name, "good.mkv");
         assert_eq!(res[0].size_bytes, 777);
+    }
+
+    #[tokio::test]
+    async fn fetch_text_url_blocks_loopback_ssrf_and_dns_rebinding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        // Spawn a real loopback HTTP trap server — fetch_text_url MUST reject BEFORE connecting!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n#EXTM3U")
+                    .await;
+            }
+        });
+
+        let trap_url = format!("http://127.0.0.1:{}/internal.m3u", addr.port());
+        let err = fetch_text_url(&trap_url)
+            .await
+            .expect_err("Loopback SSRF MUST be blocked before connecting!");
+        assert!(err.contains("SSRF") || err.contains("拦截"), "Unexpected err: {err}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "Trap loopback server MUST NOT receive any TCP connection!"
+        );
+        srv.abort();
+
+        // Block all private, link-local, CGNAT, ULA, IPv4-mapped IPv6, and non-http schemes
+        for blocked in [
+            "http://localhost/playlist.m3u",
+            "http://sub.localhost/playlist.m3u",
+            "http://nas.local/playlist.m3u",
+            "http://127.1/playlist.m3u",
+            "http://[::1]/playlist.m3u",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/m3u",
+            "http://172.16.5.4/m3u",
+            "http://192.168.1.1/m3u",
+            "http://100.64.0.1/m3u",
+            "http://[fc00::1]/m3u",
+            "http://[fd12:3456::1]/m3u",
+            "http://[fe80::1]/m3u",
+            "http://[::ffff:127.0.0.1]/m3u",
+            "http://[::ffff:10.0.0.1]/m3u",
+            "http://0.0.0.0/m3u",
+            "file:///etc/passwd",
+            "gopher://127.0.0.1:6379/_INFO",
+        ] {
+            assert!(
+                validate_public_fetch_url(blocked).is_err(),
+                "Expected SSRF rejection for {blocked}"
+            );
+        }
+
+        // Public URL passes initial lexical validation
+        assert!(validate_public_fetch_url("https://93.184.216.34/playlist.m3u").is_ok());
+
+        // DNS Rebinding check: validate_public_resolved_addrs rejects ANY private/loopback IP
+        // (including dual-A-record rebinding attacks mixing public + loopback IPs!)
+        assert!(
+            validate_public_resolved_addrs(
+                "127.0.0.1.nip.io",
+                &[SocketAddr::from(([127, 0, 0, 1], 0))]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_public_resolved_addrs(
+                "rebind.attacker.test",
+                &[
+                    SocketAddr::from(([93, 184, 216, 34], 0)),
+                    SocketAddr::from(([127, 0, 0, 1], 0))
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_public_resolved_addrs(
+                "cgnat.attacker.test",
+                &[SocketAddr::from(([100, 64, 1, 2], 0))]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_public_resolved_addrs(
+                "ula.attacker.test",
+                &["[fd00::42]:0".parse::<SocketAddr>().unwrap()]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_public_resolved_addrs(
+                "v4mapped.attacker.test",
+                &["[::ffff:192.168.1.5]:0".parse::<SocketAddr>().unwrap()]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_public_resolved_addrs(
+                "public.example.com",
+                &[SocketAddr::from(([93, 184, 216, 34], 0))]
+            )
+            .is_ok()
+        );
     }
 }

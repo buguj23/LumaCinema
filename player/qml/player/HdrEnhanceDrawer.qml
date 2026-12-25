@@ -193,24 +193,50 @@ GlassIsland {
                                                 : (algo === "st2094-40" ? "#fb923c" : "#e2e6ef"))))
                                 ctx.lineWidth = 2
                                 ctx.beginPath()
-                                for (var i = 0; i <= 48; ++i) {
-                                    var x = i / 48.0
+                                // Authentic physical HDR EETF tone-mapping response curves (ITU-R BT.2390 Hermite, BT.2446a, Spline, ST2094-40)
+                                var peakNits = player.mediaInfo.isHdr ? Math.max(250, Number(player.mediaInfo.maxCll || 1000)) : 203.0
+                                var srcRatio = Math.max(1.0, peakNits / 203.0)
+                                for (var i = 0; i <= 64; ++i) {
+                                    var x = i / 64.0
                                     var tm = x
                                     if (algo === "bt.2390") {
-                                        if (x > 0.58) {
-                                            var t = (x - 0.58) / 0.42
-                                            tm = 0.58 + 0.42 * (1.0 - Math.pow(1.0 - t, 1.85))
+                                        // Genuine ITU-R BT.2390 EETF Hermite spline roll-off from knee point ks -> 1.0
+                                        var ks = Math.max(0.32, 1.5 / srcRatio - 0.5)
+                                        ks = Math.min(0.70, Math.max(0.38, ks))
+                                        if (x > ks) {
+                                            var b = (x - ks) / Math.max(0.01, 1.0 - ks)
+                                            var b2 = b * b, b3 = b2 * b
+                                            tm = (2 * b3 - 3 * b2 + 1) * ks
+                                                 + (b3 - 2 * b2 + b) * (1.0 - ks)
+                                                 + (-2 * b3 + 3 * b2) * 1.0
                                         }
                                     } else if (algo === "bt.2446a") {
-                                        tm = Math.log(1.0 + 3.2 * x) / Math.log(4.2)
+                                        // ITU-R BT.2446 Method A logarithmic highlight compression
+                                        tm = Math.log(1.0 + (2.0 + srcRatio * 0.5) * x) / Math.log(3.0 + srcRatio * 0.5)
                                     } else if (algo === "spline") {
-                                        tm = x + 0.08 * Math.sin(x * Math.PI) * (1.0 - 0.45 * x)
+                                        // libplacebo adaptive Hermite spline: linear shadow toe + smooth highlight roll-off
+                                        var knee = 0.52
+                                        if (x <= knee) {
+                                            tm = x * 1.08
+                                        } else {
+                                            var u = (x - knee) / (1.0 - knee)
+                                            var y0 = knee * 1.08
+                                            tm = y0 + (1.0 - y0) * (1.0 - Math.pow(1.0 - u, 2.35))
+                                        }
                                     } else if (algo === "st2094-40") {
-                                        tm = x <= 0.72 ? x * 1.04 : (0.7488 + 0.2512 * Math.pow((x - 0.72) / 0.28, 0.55))
+                                        // SMPTE ST 2094-40 (HDR10+): Bezier highlight preservation with sharp upper knee
+                                        var k40 = 0.62
+                                        if (x <= k40) {
+                                            tm = x * 1.06
+                                        } else {
+                                            var u40 = (x - k40) / (1.0 - k40)
+                                            var y40 = k40 * 1.06
+                                            tm = y40 + (1.0 - y40) * (1.0 - Math.pow(1.0 - u40, 2.8))
+                                        }
                                     }
                                     var y = (g * tm) / (1.0 + (g - 1.0) * tm)
                                     if (player.toneMode === "detail") {
-                                        y = y + 0.05 * Math.sin(x * Math.PI * 2.0) * (1.0 - x)
+                                        y = y + 0.04 * Math.sin(x * Math.PI * 2.0) * (1.0 - x)
                                     }
                                     y = Math.min(1.0, Math.max(0.0, y))
                                     var px = x * width
@@ -270,13 +296,14 @@ GlassIsland {
                         id: gamutCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                         anchors.margins: 12; spacing: 8
-                        Row {
-                            width: parent.width
-                            Text { text: "影片显示色域"; color: "#cfd5e0"; font.pixelSize: 11; width: parent.width - 140 }
+                        Column {
+                            width: parent.width; spacing: 3
+                            Text { text: "影片显示色域"; color: "#cfd5e0"; font.pixelSize: 11 }
                             Text {
+                                width: parent.width
                                 text: player.colorPipelineSummary
-                                color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 9
-                                horizontalAlignment: Text.AlignRight; elide: Text.ElideMiddle; width: 140
+                                color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10
+                                elide: Text.ElideRight
                             }
                         }
                         SegmentedControl {
@@ -385,6 +412,47 @@ GlassIsland {
                             Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "A/B 前后实时分屏对比"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
                             ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true; checked: player.abSplitEnabled; onToggled: function(v) { player.setAbSplitEnabled(v) } }
                         }
+
+                        Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
+
+                        // Basic Picture Calibration (Brightness / Contrast / Saturation / Gamma + Reset)
+                        Item {
+                            width: parent.width; height: 22
+                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "基础画面微调"; color: "#cfd5e0"; font.pixelSize: 11; font.weight: Font.Medium }
+                            IconButton {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                label: "复位"; compact: true; buttonHeight: 20; onDarkSurface: true; outlined: true
+                                visible: player.brightness !== 0 || player.contrast !== 0 || player.saturation !== 0 || player.gammaAdjust !== 0
+                                onClicked: player.resetPictureAdjustments()
+                            }
+                        }
+                        Column {
+                            width: parent.width; spacing: 3
+                            Item {
+                                width: parent.width; height: 18
+                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "亮度"; color: "#b6bfce"; font.pixelSize: 11 }
+                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: (player.brightness > 0 ? "+" : "") + player.brightness; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10 }
+                            }
+                            MiniSlider { width: parent.width; minVal: -50; maxVal: 50; value: player.brightness; onMoved: function(v) { player.setBrightness(Math.round(v)) } }
+                        }
+                        Column {
+                            width: parent.width; spacing: 3
+                            Item {
+                                width: parent.width; height: 18
+                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "对比度"; color: "#b6bfce"; font.pixelSize: 11 }
+                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: (player.contrast > 0 ? "+" : "") + player.contrast; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10 }
+                            }
+                            MiniSlider { width: parent.width; minVal: -50; maxVal: 50; value: player.contrast; onMoved: function(v) { player.setContrast(Math.round(v)) } }
+                        }
+                        Column {
+                            width: parent.width; spacing: 3
+                            Item {
+                                width: parent.width; height: 18
+                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "饱和度"; color: "#b6bfce"; font.pixelSize: 11 }
+                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: (player.saturation > 0 ? "+" : "") + player.saturation; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10 }
+                            }
+                            MiniSlider { width: parent.width; minVal: -50; maxVal: 50; value: player.saturation; onMoved: function(v) { player.setSaturation(Math.round(v)) } }
+                        }
                     }
                 }
 
@@ -469,7 +537,11 @@ GlassIsland {
                         text: player.interpolationMode === "off"        ? "保持 24fps 原始帧率节奏"
                             : player.interpolationMode === "oversample" ? "mpv tscale=oversample 消除 3:2 顿挫，不改变原始动作观感"
                             : player.interpolationMode === "mvtools"    ? (player.mvtoolsAvailable ? "VapourSynth 16-bit MVTools 60fps 光流补帧（含转场保护与源片色彩标记传递）" : "未检测到 VapourSynth MVTools 插件")
-                            : (player.rifeAvailable ? "Practical-RIFE 4.26/4.25 光流补帧（vs-mlrt CUDA / NCNN-Vulkan；作用于 ≤1080p SDR，PQ/HLG 与杜比视界默认直通跳过）" : "未检测到 RIFE 运行时（需安装 vs-mlrt 或 librife 及对应模型）")
+                            : (player.rifeAvailable
+                               ? (player.directHdrActive || player.rifeEmbeddedSupported
+                                  ? "Practical-RIFE 4.26/4.25 光流补帧已就绪（≤1080p SDR；HDR 片源自动直通保护）"
+                                  : "RIFE 需先点击顶部「HDR 直出」在独立进程中运行（当前内嵌模式会自动回退防抖动以防爆显存）")
+                               : "未检测到 RIFE 运行时（需安装 vs-mlrt 或 librife 及对应模型）")
                         color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.4
                     }
                 }
@@ -639,10 +711,20 @@ GlassIsland {
                                 checked: pipewire.nightModeEnabled
                                 onToggled: function(v) {
                                     pipewire.nightModeEnabled = v
-                                    if (v && pipewire.dialogueBoostDb < 1.0) pipewire.dialogueBoostDb = 4.0
-                                    if (!v) pipewire.dialogueBoostDb = 0.0
                                     hub.setSetting("nightMode", v ? "1" : "0")
-                                    hub.setSetting("dialogueBoostDb", pipewire.dialogueBoostDb.toFixed(1))
+                                }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width; height: 24
+                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "EBU R128 响度均衡 (loudnorm)"; color: "#d5dbe5"; font.pixelSize: 12 }
+                            ToggleSwitch {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
+                                checked: pipewire.loudnormEnabled
+                                onToggled: function(v) {
+                                    pipewire.loudnormEnabled = v
+                                    hub.setSetting("loudnorm", v ? "1" : "0")
                                 }
                             }
                         }
@@ -661,14 +743,46 @@ GlassIsland {
                             }
                         }
 
+                        // PipeWire Output Device Switcher (exposes live hot-plugged sinks!)
+                        Column {
+                            visible: pipewire.audioSinks && pipewire.audioSinks.length > 0
+                            width: parent.width; spacing: 4
+                            Text { text: "PipeWire 音频输出设备"; color: "#cfd5e0"; font.pixelSize: 11 }
+                            Flow {
+                                width: parent.width; spacing: 4
+                                IconButton {
+                                    label: "系统默认"; compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
+                                    active: pipewire.selectedSink === "auto" || pipewire.selectedSink === ""
+                                    onClicked: { pipewire.selectedSink = "auto"; hub.setSetting("audioDevice", "auto") }
+                                }
+                                Repeater {
+                                    model: pipewire.audioSinks
+                                    IconButton {
+                                        required property var modelData
+                                        label: String(modelData.description || modelData.name || "输出设备").slice(0, 22)
+                                        compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
+                                        active: pipewire.selectedSink === String(modelData.name || "")
+                                        onClicked: {
+                                            var nm = String(modelData.name || "auto")
+                                            pipewire.selectedSink = nm
+                                            hub.setSetting("audioDevice", nm)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
 
                         Text {
                             width: parent.width; wrapMode: Text.Wrap
                             text: (vulkan.primaryGpuName || "GPU 检测中")
-                                + (vulkan.vramBudgetMB > 0
-                                   ? ("\nVRAM " + Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramBudgetMB)
-                                      + " MB · 档位 " + vulkan.budgetTier + (vulkan.dp4aSupported ? " · DP4a" : ""))
+                                + (vulkan.vramTotalMB > 0
+                                   ? ("\nVRAM 已用 " + Math.round(vulkan.vramUsedMB) + " / 总 " + Math.round(vulkan.vramTotalMB)
+                                      + " MB · 可用 " + Math.round(vulkan.vramAvailableMB) + " MB · " + vulkan.budgetTier
+                                      + (vulkan.dp4aSupported ? " · DP4a" : "")
+                                      + (vulkan.supportsVkVp9 ? " · VK-VP9" : "")
+                                      + (vulkan.supportsNvOpticalFlow ? " · OFA" : ""))
                                    : (vulkan.dp4aSupported ? " · DP4a" : ""))
                             color: "#a8b2c4"; font.family: Theme.fontMono; font.pixelSize: 10; lineHeight: 1.4
                         }

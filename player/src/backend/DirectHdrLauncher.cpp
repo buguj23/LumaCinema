@@ -615,6 +615,39 @@ void DirectHdrLauncher::onIpcReadyRead() {
         case 11:
             if (data.isObject()) telemetry[QStringLiteral("osdDimensions")] = data.toObject().toVariantMap();
             break;
+        case 12:
+            if (data.isString()) telemetry[QStringLiteral("hwdecCurrent")] = data.toString();
+            break;
+        case 13:
+            if (data.isString()) telemetry[QStringLiteral("videoCodec")] = data.toString();
+            break;
+        case 14:
+            if (data.isDouble()) telemetry[QStringLiteral("width")] = data.toInt();
+            break;
+        case 15:
+            if (data.isDouble()) telemetry[QStringLiteral("height")] = data.toInt();
+            break;
+        case 16:
+            if (data.isString()) telemetry[QStringLiteral("gamma")] = data.toString();
+            break;
+        case 17:
+            if (data.isString()) telemetry[QStringLiteral("primaries")] = data.toString();
+            break;
+        case 18:
+            if (data.isString()) telemetry[QStringLiteral("hwPixelFormat")] = data.toString();
+            break;
+        case 19:
+            if (data.isString()) telemetry[QStringLiteral("pixelFormat")] = data.toString();
+            break;
+        case 20:
+            if (data.isDouble()) telemetry[QStringLiteral("fps")] = data.toDouble();
+            break;
+        case 21:
+            if (data.isDouble()) telemetry[QStringLiteral("videoBitrateKbps")] = data.toDouble() / 1000.0;
+            break;
+        case 22:
+            if (data.isString()) telemetry[QStringLiteral("audioCodec")] = data.toString();
+            break;
         default:
             break;
         }
@@ -718,7 +751,18 @@ void DirectHdrLauncher::pollStateAsync() {
         "{\"command\":[\"get_property\",\"video-out-params/gamma\"],\"request_id\":8}\n"
         "{\"command\":[\"get_property\",\"video-out-params/primaries\"],\"request_id\":9}\n"
         "{\"command\":[\"get_property\",\"video-out-params/max-luma\"],\"request_id\":10}\n"
-        "{\"command\":[\"get_property\",\"osd-dimensions\"],\"request_id\":11}\n";
+        "{\"command\":[\"get_property\",\"osd-dimensions\"],\"request_id\":11}\n"
+        "{\"command\":[\"get_property\",\"hwdec-current\"],\"request_id\":12}\n"
+        "{\"command\":[\"get_property\",\"video-format\"],\"request_id\":13}\n"
+        "{\"command\":[\"get_property\",\"video-params/w\"],\"request_id\":14}\n"
+        "{\"command\":[\"get_property\",\"video-params/h\"],\"request_id\":15}\n"
+        "{\"command\":[\"get_property\",\"video-params/gamma\"],\"request_id\":16}\n"
+        "{\"command\":[\"get_property\",\"video-params/primaries\"],\"request_id\":17}\n"
+        "{\"command\":[\"get_property\",\"video-params/hw-pixelformat\"],\"request_id\":18}\n"
+        "{\"command\":[\"get_property\",\"video-params/pixelformat\"],\"request_id\":19}\n"
+        "{\"command\":[\"get_property\",\"container-fps\"],\"request_id\":20}\n"
+        "{\"command\":[\"get_property\",\"video-bitrate\"],\"request_id\":21}\n"
+        "{\"command\":[\"get_property\",\"audio-codec-name\"],\"request_id\":22}\n";
     m_ipcSock->write(kPollBatch);
     m_ipcSock->flush();
 }

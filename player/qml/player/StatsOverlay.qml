@@ -33,12 +33,13 @@ Rectangle {
 
     function formatSmpte(sec, fpsVal) {
         var f = (fpsVal && fpsVal > 1.0) ? fpsVal : 24.0
+        var nominalFps = Math.max(1, Math.round(f))
         var s = Math.max(0.0, Number(sec || 0))
         var whole = Math.floor(s)
         var hh = Math.floor(whole / 3600)
         var mm = Math.floor((whole % 3600) / 60)
         var ss = whole % 60
-        var ff = Math.min(Math.floor(f) - 1, Math.floor((s - whole) * f))
+        var ff = Math.min(nominalFps - 1, Math.floor((s - whole) * nominalFps))
         return String(hh).padStart(2, "0") + ":" + String(mm).padStart(2, "0") + ":"
              + String(ss).padStart(2, "0") + ":" + String(Math.max(0, ff)).padStart(2, "0")
     }
@@ -96,11 +97,10 @@ Rectangle {
                     name: "stats"; size: 13; color: "#60a5fa"; anchors.verticalCenter: parent.verticalCenter
                 }
                 Text {
-                    text: hud.viewfinderMode ? "CINEMA VIEWFINDER" : "实时统计 (Shift+I)"
+                    text: hud.viewfinderMode ? "电影取景器" : "实时统计 (Shift+I)"
                     color: hud.viewfinderMode ? "#f5d07a" : "#ffffff"
-                    font.family: hud.viewfinderMode ? Theme.fontMono : Theme.fontSans
+                    font.family: Theme.fontSans
                     font.pixelSize: 11; font.weight: Font.DemiBold
-                    font.letterSpacing: hud.viewfinderMode ? 0.9 : 0
                     anchors.verticalCenter: parent.verticalCenter
                 }
             }
@@ -241,7 +241,7 @@ Rectangle {
                 v: ((player.mediaInfo.audioCodec || "-").toUpperCase())
                    + ((player.mediaInfo.audioBitDepth || 0) >= 24 ? (" " + player.mediaInfo.audioBitDepth + "b") : "")
                    + " " + (player.mediaInfo.audioChannels || "")
-                   + (vulkan.vramBudgetMB > 0 ? (" · VRAM " + Math.round(vulkan.vramUsedMB) + "/" + Math.round(vulkan.vramBudgetMB) + " MB") : "")
+                   + (vulkan.vramTotalMB > 0 ? (" · VRAM " + Math.round(vulkan.vramUsedMB) + "/" + Math.round(vulkan.vramTotalMB) + " MB") : "")
             }
         }
 
@@ -263,7 +263,7 @@ Rectangle {
                     Column {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 1
-                        Text { text: "TC (SMPTE)"; color: "#8c93a2"; font.family: Theme.fontMono; font.pixelSize: 8 }
+                        Text { text: "时间码 · SMPTE"; color: "#8c93a2"; font.family: Theme.fontSans; font.pixelSize: 9 }
                         Text {
                             text: hud.formatSmpte(player.position, player.liveStats.estimatedFps || player.mediaInfo.fps || 24.0)
                             color: "#f8f4e8"; font.family: Theme.fontMono; font.pixelSize: 15; font.weight: Font.Bold
@@ -297,16 +297,16 @@ Rectangle {
                     Row {
                         width: parent.width
                         Text {
-                            text: "PIPEWIRE PPM"
-                            color: "#94a3b8"; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold
-                            width: parent.width - 178
+                            text: "响度电平 · BS.1770-4"
+                            color: "#94a3b8"; font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.DemiBold
+                            width: parent.width - 182
                         }
                         Text {
-                            text: "LUFS " + Number(pipewire ? pipewire.momentaryLufs : -60).toFixed(1)
-                                  + " · PK " + Number(pipewire ? pipewire.peakDbfs : -60).toFixed(1) + " dB"
+                            text: "LUFS " + ((pipewire && pipewire.momentaryLufs > -68.0) ? Number(pipewire.momentaryLufs).toFixed(1) : "-∞")
+                                  + " · PK " + ((pipewire && pipewire.peakDbfs > -68.0) ? (Number(pipewire.peakDbfs).toFixed(1) + " dB") : "-∞")
                             color: (pipewire && pipewire.peakDbfs > -1.5) ? "#f87171" : "#6ee7b7"
                             font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
-                            horizontalAlignment: Text.AlignRight; width: 178
+                            horizontalAlignment: Text.AlignRight; width: 182
                         }
                     }
 
@@ -361,7 +361,7 @@ Rectangle {
             StatRow {
                 k: "渲染 / 显存"
                 v: (player.directHdrActive ? "Vulkan Direct HDR" : ("libmpv " + (player.hwdecActive || "sw")))
-                   + (vulkan.vramBudgetMB > 0 ? (" · " + Math.round(vulkan.vramUsedMB) + " MB") : "")
+                   + (vulkan.vramTotalMB > 0 ? (" · " + Math.round(vulkan.vramUsedMB) + " MB") : "")
             }
 
             // Cinema Aspect Safe-Frame Guide Selector

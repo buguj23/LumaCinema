@@ -309,14 +309,13 @@ Item {
                     font.weight: Font.Bold
                 }
 
-                Text {
+                // Clean icon-only fallback when media has no poster (never duplicates title already shown below card!)
+                VectorIcon {
                     visible: !card.isAudioItem && !posterImg.ready
-                    anchors.left: parent.left; anchors.right: parent.right
-                    anchors.bottom: parent.bottom; anchors.margins: 10
-                    text: card.itemData.title || "Untitled"
-                    color: "#e6e8ec"
-                    font.pixelSize: 12; font.weight: Font.Medium
-                    maximumLineCount: 2; wrapMode: Text.Wrap; elide: Text.ElideRight
+                    anchors.centerIn: parent
+                    name: "film"
+                    size: 28
+                    color: "#52ffffff"
                 }
 
                 // Single quiet top-right technical micro-tag (zero overlap with top-left heart!)
@@ -356,48 +355,34 @@ Item {
                     color: card.hovered ? "#44ffffff" : "#1affffff"
                 }
 
-                // Coated-paper / Blu-ray slipcase diagonal specular foil sweep (active only on hover!)
-                Loader {
+                // Zero-shader GPU diagonal optical highlight on hover (eliminates per-card ShaderEffect churn!)
+                Rectangle {
                     anchors.fill: parent
                     anchors.margins: 1
-                    active: card.hoverAmount > 0.01 && !Theme.reducedMotion
-                    sourceComponent: ShaderEffect {
-                        property real hoverAmt: card.hoverAmount
-                        property vector2d mouseUv: Qt.vector2d(card.ptrX, card.ptrY)
-                        property color accentTint: card.microTagWarm ? "#f5c451" : Theme.ambientSpillColor
-                        fragmentShader: "qrc:/luma/poster_sheen.frag.qsb"
+                    radius: 5
+                    opacity: card.hoverAmount * 0.22
+                    visible: opacity > 0.005
+                    gradient: Gradient {
+                        orientation: Gradient.Vertical
+                        GradientStop { position: 0.0; color: "#55ffffff" }
+                        GradientStop { position: 0.42; color: "#00ffffff" }
+                        GradientStop { position: 1.0; color: "#00000000" }
                     }
                 }
 
-                // Perforated 35mm film-frame progress ruler
+                // Clean cinema amber-gold progress ruler (zero 12-node Repeater bloat!)
                 Item {
                     visible: card.hasProgress
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                     anchors.leftMargin: 8; anchors.rightMargin: 8; anchors.bottomMargin: 7
                     height: 7
 
-                    // Filmstrip base rail
                     Rectangle {
                         anchors.left: parent.left; anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         height: 3; radius: 1.5
-                        color: "#44000000"
+                        color: "#52000000"
                         border.width: 1; border.color: "#22ffffff"
-                    }
-
-                    // Micro sprocket ticks across the rail
-                    Row {
-                        anchors.fill: parent
-                        anchors.leftMargin: 2; anchors.rightMargin: 2
-                        spacing: Math.max(4, Math.floor((width - 4) / 14))
-                        Repeater {
-                            model: 12
-                            Rectangle {
-                                width: 1.5; height: 2
-                                anchors.verticalCenter: parent.verticalCenter
-                                color: "#34ffffff"
-                            }
-                        }
                     }
 
                     // Watched film segment in warm cinema amber-gold / ivory

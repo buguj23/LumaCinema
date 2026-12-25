@@ -460,15 +460,16 @@ Item {
                             color: "#2cffffff"
                             clip: true
 
-                            // Continuous Movie Color DNA spectrum strip (painted once per film/resize, zero per-frame JS!)
+                            // Continuous Movie Color DNA spectrum strip (fixed 11px Canvas — ZERO 240Hz hover repaint storm!)
                             Canvas {
                                 id: dnaCanvas
-                                anchors.fill: parent
+                                width: parent.width
+                                height: 11
+                                anchors.verticalCenter: parent.verticalCenter
                                 visible: bar.filmColorDna.length > 0
                                 opacity: timelineRail.expanded ? 0.96 : 0.28
                                 Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180 } }
                                 onWidthChanged: if (visible) requestPaint()
-                                onHeightChanged: if (visible) requestPaint()
                                 Connections {
                                     target: bar
                                     function onFilmColorDnaChanged() { dnaCanvas.requestPaint() }
@@ -685,21 +686,41 @@ Item {
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: player.setMuted(!player.muted) }
                             }
                             Item {
-                                width: 62; height: 18; anchors.verticalCenter: parent.verticalCenter
+                                id: volTrackWrap
+                                width: 68; height: 22; anchors.verticalCenter: parent.verticalCenter
+                                readonly property real volRatio: player.muted ? 0 : Math.min(1.0, Math.max(0.0, player.volume / 150.0))
                                 Rectangle {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    width: parent.width; height: 3; radius: 1.5; color: "#36ffffff"
-                                    Rectangle { x: parent.width * (100.0 / 150.0); y: -1.5; width: 1.5; height: 6; radius: 1; color: "#78ffffff" }
+                                    width: parent.width; height: volMa.containsMouse || volMa.pressed ? 4 : 3
+                                    radius: 2; color: "#36ffffff"
+                                    Rectangle { x: parent.width * (100.0 / 150.0); y: -1.5; width: 1.5; height: 7; radius: 1; color: "#78ffffff" }
                                     Rectangle {
-                                        height: parent.height; radius: 1.5
-                                        width: parent.width * (player.muted ? 0 : Math.min(1.0, Math.max(0.0, player.volume / 150.0)))
+                                        height: parent.height; radius: 2
+                                        width: parent.width * volTrackWrap.volRatio
                                         color: player.volume > 100 ? "#60a5fa" : "#f5f4f0"
                                     }
                                 }
+                                // Tactile circular thumb knob (grows cleanly on hover/drag)
+                                Rectangle {
+                                    width: (volMa.containsMouse || volMa.pressed) ? 11 : 7
+                                    height: width; radius: width * 0.5
+                                    x: Math.max(0, Math.min(parent.width - width, parent.width * volTrackWrap.volRatio - width * 0.5))
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: player.volume > 100 ? "#93c5fd" : "#ffffff"
+                                    opacity: (volMa.containsMouse || volMa.pressed) ? 1.0 : 0.82
+                                    Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                                }
                                 MouseArea {
-                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    id: volMa
+                                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                     onPressed: function(mouse) { if (player.muted) player.setMuted(false); player.setVolume((mouse.x / Math.max(1, width)) * 150.0) }
                                     onPositionChanged: function(mouse) { if (pressed) { if (player.muted) player.setMuted(false); player.setVolume((mouse.x / Math.max(1, width)) * 150.0) } }
+                                    onWheel: function(wheel) {
+                                        if (player.muted) player.setMuted(false)
+                                        var delta = wheel.angleDelta.y > 0 ? 5 : -5
+                                        player.setVolume(Math.max(0, Math.min(150, player.volume + delta)))
+                                        wheel.accepted = true
+                                    }
                                 }
                             }
                             Text {
@@ -723,7 +744,7 @@ Item {
                     horizontalAlignment: Text.AlignHCenter
                     elide: Text.ElideRight
                     text: {
-                        if (player.chapters.length > 0 && player.chapterTitle && player.chapterTitle.length > 0) {
+                        if (player.chapters.length > 1 && player.chapterTitle && player.chapterTitle.length > 0) {
                             return player.chapterTitle
                         }
                         if (player.isAudioOnly) {

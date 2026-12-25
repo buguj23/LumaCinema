@@ -47,6 +47,9 @@ class HubClient : public QObject {
     Q_PROPERTY(QVariantList scrapbookFrames READ scrapbookFrames NOTIFY scrapbookChanged)
     Q_PROPERTY(bool capturingScrapbook READ capturingScrapbook NOTIFY scrapbookChanged)
     Q_PROPERTY(QVariantList similarColorItems READ similarColorItems NOTIFY similarColorChanged)
+    Q_PROPERTY(QVariantList searchResults READ searchResults NOTIFY searchResultsChanged)
+    Q_PROPERTY(QVariantMap cacheStats READ cacheStats NOTIFY cacheStatsChanged)
+    Q_PROPERTY(int libraryTotal READ libraryTotal NOTIFY libraryChanged)
     Q_PROPERTY(QVariantList sources READ sources NOTIFY sourcesChanged)
     Q_PROPERTY(QVariantList remoteBrowseEntries READ remoteBrowseEntries NOTIFY remoteBrowseChanged)
     Q_PROPERTY(QString remoteBrowseTitle READ remoteBrowseTitle NOTIFY remoteBrowseChanged)
@@ -96,6 +99,9 @@ public:
     QVariantList scrapbookFrames() const { return m_scrapbookFrames; }
     bool capturingScrapbook() const { return m_capturingScrapbook; }
     QVariantList similarColorItems() const { return m_similarColorItems; }
+    QVariantList searchResults() const { return m_searchResults; }
+    QVariantMap cacheStats() const { return m_cacheStats; }
+    int libraryTotal() const { return m_libraryTotal > 0 ? m_libraryTotal : static_cast<int>(m_libraryItems.size()); }
     QVariantList sources() const { return m_sources; }
     QVariantList remoteBrowseEntries() const { return m_remoteBrowseEntries; }
     QString remoteBrowseTitle() const { return m_remoteBrowseTitle; }
@@ -176,10 +182,20 @@ public:
                                            double timestampSec,
                                            const QString &subtitleText = QString(),
                                            const QString &note = QString());
+    Q_INVOKABLE void saveScrapbookFrame(const QString &mediaPath,
+                                        const QString &title,
+                                        double timestampSec,
+                                        const QString &imagePath = QString(),
+                                        const QString &subtitleText = QString());
     Q_INVOKABLE void refreshScrapbook(const QString &mediaPathFilter = QString());
     Q_INVOKABLE void deleteScrapbookFrame(int id);
     Q_INVOKABLE QString stitchScrapbookFrames(const QVariantList &frames, const QString &filmTitle = QString());
     Q_INVOKABLE void fetchSimilarColorFilms(const QString &mediaPath, const QString &hex = QString(), int limit = 6);
+    Q_INVOKABLE void clearSimilarColorFilms();
+    Q_INVOKABLE void searchLibraryFts(const QString &query, int limit = 30);
+    Q_INVOKABLE void clearSearchResults();
+    Q_INVOKABLE void refreshCacheStats();
+    Q_INVOKABLE void clearCache(const QString &scope = QStringLiteral("all"));
 
     Q_INVOKABLE void addRemoteSource(const QString &name, const QString &protocol, const QString &url, const QString &username = QString(), const QString &secret = QString());
     Q_INVOKABLE void testRemoteSource(int id);
@@ -229,6 +245,8 @@ signals:
     void scrapbookChanged();
     void scrapbookCaptured(bool ok, const QVariantMap &frame);
     void similarColorChanged();
+    void searchResultsChanged();
+    void cacheStatsChanged();
     void sourcesChanged();
     void remoteBrowseChanged();
     void iptvChanged();
@@ -268,6 +286,8 @@ private:
     void setConnectedState(bool connected);
     void startThumbPolling(int initialPending);
     void pollThumbStatus();
+    void fetchLibraryPage(uint64_t seq, bool isUnfiltered, int offset, QVariantList accum);
+    void fetchIptvPage(uint64_t seq, int offset, QVariantList accum);
     void patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll = false, bool completed = false);
     void patchHistoryFavoritesInPlace(const QSet<QString> &paths, bool favorite);
 
@@ -311,6 +331,10 @@ private:
     QVariantList m_scrapbookFrames;
     bool m_capturingScrapbook = false;
     QVariantList m_similarColorItems;
+    QVariantList m_searchResults;
+    QVariantMap m_cacheStats;
+    int m_libraryTotal = 0;
+    uint64_t m_searchSeq = 0;
     QVariantList m_sources;
     QVariantList m_remoteBrowseEntries;
     QString m_remoteBrowseTitle;

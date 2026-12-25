@@ -54,10 +54,35 @@ GlassIsland {
             width: parent.width
             spacing: 9
 
-            Text {
-                text: "MediaInfo 与色彩渲染管线"
-                color: "#ffffff"
-                font.family: Theme.fontSans; font.pixelSize: 15; font.weight: Font.DemiBold
+            Item {
+                width: parent.width; height: 26
+                Text {
+                    anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                    text: "MediaInfo 与色彩渲染管线"
+                    color: "#ffffff"
+                    font.family: Theme.fontSans; font.pixelSize: 15; font.weight: Font.DemiBold
+                }
+                IconButton {
+                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                    iconName: "copy"; label: "复制报告"; compact: true; buttonHeight: 24
+                    onDarkSurface: true; outlined: true
+                    tooltip: "复制完整 MediaInfo 规格报告到剪贴板"
+                    onClicked: {
+                        var lines = [
+                            "LumaCinema MediaInfo Report",
+                            "Title: " + (player.mediaTitle || "-"),
+                            "Backend: " + player.backendMode,
+                            "HwDec: " + (player.hwdecActive || "software") + " (" + (player.mediaInfo.pixelFormat || "-") + " " + (player.mediaInfo.bitDepth || 8) + "-bit)",
+                            "Video: " + (player.mediaInfo.videoCodec || "-").toUpperCase() + " " + (player.mediaInfo.width || 0) + "x" + (player.mediaInfo.height || 0) + " @ " + Number(player.mediaInfo.fps || 0).toFixed(3) + " fps",
+                            "Bitrate: " + sheet.formatVideoBitrate(),
+                            "Color: " + (player.mediaInfo.primaries || "bt.709") + " / " + (player.mediaInfo.gamma || "bt.1886") + " · " + player.colorPipelineSummary,
+                            "HDR: " + (player.mediaInfo.isHdr ? (player.hdrFormatTag || "HDR") : "SDR"),
+                            "Audio: " + (player.mediaInfo.audioCodec || "-").toUpperCase() + " " + (player.mediaInfo.audioChannels || "-") + " " + (player.mediaInfo.audioSampleRate || 0) + " Hz",
+                            "GPU: " + (vulkan.primaryGpuName || "-") + " (" + Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramTotalMB) + " MB)"
+                        ]
+                        desktop.copyText(lines.join("\n"), "完整 MediaInfo 规格报告已复制到剪贴板")
+                    }
+                }
             }
 
             // Static bound rows — ZERO 1Hz Repeater QQuickItem churn!
@@ -95,7 +120,7 @@ GlassIsland {
             InfoRow {
                 k: "显存遥测"
                 v: vulkan.vramTotalMB > 0
-                   ? (Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramBudgetMB) + " MB (总 " + Math.round(vulkan.vramTotalMB) + " MB · " + vulkan.budgetTier + ")")
+                   ? ("已用 " + Math.round(vulkan.vramUsedMB) + " / 总 " + Math.round(vulkan.vramTotalMB) + " MB (可用 " + Math.round(vulkan.vramAvailableMB) + " MB · " + vulkan.budgetTier + ")")
                    : "待检测 / 共享显存"
             }
             InfoRow {

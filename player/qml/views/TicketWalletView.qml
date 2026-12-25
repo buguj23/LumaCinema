@@ -41,15 +41,14 @@ Item {
     // Choreographed entrance reveal state (callout-rule draw + staggered summary/CTA)
     property real calloutReveal: 0.0
 
-    // Live footer rolling clock string (updated at 1Hz only while visible & active)
+    // Quiet footer clock string (minute-precision HH:MM so stationary archive stays at 0.0% CPU/GPU!)
     property string clockStr: formatClockNow()
 
     function formatClockNow() {
         var d = new Date()
         var hh = ("0" + d.getHours()).slice(-2)
         var mm = ("0" + d.getMinutes()).slice(-2)
-        var ss = ("0" + d.getSeconds()).slice(-2)
-        return hh + ":" + mm + ":" + ss
+        return hh + ":" + mm
     }
 
     // Horizontal stage swipe state (1:1 tracking while dragging, zero damping)
@@ -187,10 +186,12 @@ Item {
                                         ? filteredTickets[Math.max(0, Math.min(focusedIndex, filteredTickets.length - 1))]
                                         : null
 
-    // Per-ticket signature color: extracts dominant hue from the ticket's ACTUAL cover still photo first,
-    // falling back to chroma-weighted barcode analysis when no still is attached!
+    // Per-ticket signature color: prefers DB-precomputed accentColor (ZERO GUI-thread JPEG decode!),
+    // falling back to cached C++ still extraction & barcode analysis only for legacy tickets.
     function extractSignatureColor(tk) {
         if (!tk) return "#c8a566"
+        var pre = String(tk.accentColor || "").trim()
+        if (pre.length >= 7 && pre[0] === "#") return pre
         var sp = String(tk.stillPath || "")
         if (sp.length > 0) {
             var fromStill = rhineArchive.sampleStillColor(sp)
@@ -364,12 +365,15 @@ Item {
         easing.type: Easing.OutCubic
     }
 
-    // 1Hz rolling clock — strictly paused when hidden/unfocused/Folia/modal open
+    // Minute-precision quiet clock check (15s interval -> 0 GPU redraws/sec when idle!)
     Timer {
-        interval: 1000
+        interval: 15000
         repeat: true
         running: walletView.visible && walletView.pageIndex === 0 && !walletView.showcaseOpen && walletView.Window.active
-        onTriggered: walletView.clockStr = walletView.formatClockNow()
+        onTriggered: {
+            var next = walletView.formatClockNow()
+            if (next !== walletView.clockStr) walletView.clockStr = next
+        }
     }
 
     // RhineLab Keyboard Controls (↑/↓ select slab, ←/→ switch column group, Enter access file, N forge)
@@ -851,97 +855,106 @@ Item {
             }
 
             // -----------------------------------------------------------------
-            // TOP-LEFT .brand (exact LBEILC/RhineLabUI src/style.css lines 105-146)
+            // TOP-LEFT ARCHIVE HEADER (Refined Cinema Atelier Typography)
             // -----------------------------------------------------------------
             Column {
                 z: 10
                 anchors.top: parent.top; anchors.left: parent.left
                 anchors.topMargin: Math.round(64 + 14 * walletView.hudScale)
                 anchors.leftMargin: Math.round(44 * walletView.hudScale)
-                spacing: 2
+                spacing: 3
 
                 Text {
-                    text: "LUMA CINEMA"
+                    text: "LumaCinema"
                     color: walletView.rlInk
                     font.family: Theme.fontSans
-                    font.pixelSize: Math.round(34 * walletView.hudScale)
-                    font.weight: Font.Black
-                    font.letterSpacing: 1.8
+                    font.pixelSize: Math.round(28 * walletView.hudScale)
+                    font.weight: Font.Bold
+                    font.letterSpacing: 0.4
                 }
                 Text {
-                    text: "SYNTHESIZE SCREENING MEMORY"
-                    color: walletView.rlInk
+                    text: walletView.filteredTickets.length > 0
+                          ? ("观影票根典藏 · " + walletView.filteredTickets.length + " 枚  ·  按住左滑进入分镜墙")
+                          : "观影票根典藏 · 暂无已锻造票根"
+                    color: walletView.rlMuted
                     font.family: Theme.fontSans
-                    font.pixelSize: Math.round(13.5 * walletView.hudScale)
-                    font.weight: Font.DemiBold
-                    font.letterSpacing: 0.65
-                }
-                Row {
-                    spacing: Math.round(14 * walletView.hudScale)
-                    Text {
-                        text: "ARCHIVE"
-                        color: walletView.rlInk
-                        font.family: Theme.fontSans
-                        font.pixelSize: Math.round(26 * walletView.hudScale)
-                        font.weight: Font.Light
-                        font.letterSpacing: 1.8
-                    }
-                    Text {
-                        text: "OS"
-                        color: walletView.rlInk
-                        font.family: Theme.fontSans
-                        font.pixelSize: Math.round(26 * walletView.hudScale)
-                        font.weight: Font.Black
-                        font.letterSpacing: 2.2
-                    }
+                    font.pixelSize: Math.round(12.5 * walletView.hudScale)
                 }
             }
 
-            // Pure sculptural RhineLab 3D cassette matrix: 5 HUD overlay blocks removed per user request.
-            // Controls: hover wave, wheel/2-finger scroll wave, click slab to inspect, N to forge, left-swipe for Folia.
-
-
-            // Bottom-Right: .powered (POWERED BY LUMACINEMA ▬)
+            // Unobtrusive top-right quick actions (keeps 3D cassette array clean while ensuring discoverability)
             Row {
                 z: 12
-                anchors.right: parent.right; anchors.bottom: parent.bottom
-                anchors.rightMargin: Math.round(44 * walletView.hudScale)
-                anchors.bottomMargin: Math.round(80 * walletView.hudScale)
-                spacing: 5
+                anchors.top: parent.top; anchors.right: parent.right
+                anchors.topMargin: Math.round(64 + 16 * walletView.hudScale)
+                anchors.rightMargin: Math.round(36 * walletView.hudScale)
+                spacing: 8
 
-                Text {
-                    text: "POWERED BY"
-                    color: walletView.rlInk
-                    font.family: Theme.fontSans; font.pixelSize: Math.round(14 * walletView.hudScale)
-                    anchors.verticalCenter: parent.verticalCenter
+                IconButton {
+                    iconName: "gallery"
+                    label: "分镜墙"
+                    compact: true; outlined: true
+                    onDarkSurface: Theme.darkMode
+                    tooltip: "切换到分镜墙（也可按住向左滑动）"
+                    onClicked: walletView.setWalletMode("folia")
                 }
-                Text {
-                    text: "LUMACINEMA"
-                    color: walletView.rlInk
-                    font.family: Theme.fontSans; font.pixelSize: Math.round(14 * walletView.hudScale); font.weight: Font.Black
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-                Rectangle {
-                    width: 24; height: 5; radius: 0
-                    color: walletView.rlInk
-                    anchors.verticalCenter: parent.verticalCenter
+                IconButton {
+                    iconName: "plus"
+                    label: "锻造票根"
+                    compact: true; accentFilled: true
+                    tooltip: "手动为影片锻造一枚观影票根 (快捷键 N)"
+                    onClicked: walletView.openNewTicketModal()
                 }
             }
 
-            // Minimal clean footer: live clock only (all 5 requested HUD blocks removed!)
+            // Clean Empty-State Guide (shown ONLY when 0 tickets exist)
+            Rectangle {
+                z: 15
+                visible: walletView.filteredTickets.length === 0 && !walletView.showcaseOpen
+                anchors.centerIn: parent
+                width: Math.min(400, parent.width - 48)
+                height: emptyCol.implicitHeight + 40
+                radius: 12
+                color: Theme.darkMode ? "#d811181b" : "#e8f2efe9"
+                border.width: 1; border.color: walletView.rlRule
+
+                Column {
+                    id: emptyCol
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: 24; anchors.rightMargin: 24
+                    spacing: 10
+                    Text {
+                        width: parent.width; horizontalAlignment: Text.AlignHCenter
+                        text: "票夹尚无观影记忆"
+                        color: walletView.rlInk; font.pixelSize: 16; font.weight: Font.DemiBold
+                    }
+                    Text {
+                        width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
+                        text: "看完一部影片或点击下方按钮，挑选定格剧照与手作纸材，将它压入专属票根档案。"
+                        color: walletView.rlMuted; font.pixelSize: 12; lineHeight: 1.45
+                    }
+                    Item {
+                        width: parent.width; height: 36
+                        IconButton {
+                            anchors.centerIn: parent
+                            iconName: "ticket"; label: "锻造首张观影票根"; accentFilled: true
+                            onClicked: walletView.openNewTicketModal()
+                        }
+                    }
+                }
+            }
+
+            // Minimal clean footer: quiet minute clock (zero continuous 240Hz animation wakeups!)
             Row {
                 z: 12
                 anchors.right: parent.right; anchors.bottom: parent.bottom
                 anchors.rightMargin: Math.round(44 * walletView.hudScale)
                 anchors.bottomMargin: 24
                 spacing: 10
-                RhineRollingText {
-                    width: 68
+                Text {
                     text: walletView.clockStr
                     color: walletView.rlSubtle
-                    fontFamily: Theme.fontMono; fontPixelSize: 9; letterSpacing: 0.9
-                    elideMode: Text.ElideNone
-                    durationMs: 360
+                    font.family: Theme.fontMono; font.pixelSize: 10; font.letterSpacing: 0.9
                     anchors.verticalCenter: parent.verticalCenter
                 }
             }
@@ -968,9 +981,14 @@ Item {
                 for (var i = 0; i < list.length; ++i) {
                     if (String(list[i].path || "") === String(fr.mediaPath || "")) {
                         var t = list[i]
-                        hub.updateTicket(Number(t.id), String(t.title || ""), Number(t.rating || 5),
-                                         String(t.note || ""), String(t.materialTheme || "classic"),
-                                         String(fr.imagePath), Number(fr.timestampSec || -1))
+                        hub.updateTicket(Number(t.id), {
+                            title: String(t.title || ""),
+                            rating: Number(t.rating || 5),
+                            note: String(t.note || ""),
+                            materialTheme: String(t.materialTheme || "classic"),
+                            stillPath: String(fr.imagePath),
+                            timestampSec: Number(fr.timestampSec || -1)
+                        })
                         hub.refreshTickets()
                         return
                     }
@@ -1024,131 +1042,6 @@ Item {
         }
         onDismissed: {
             rhineArchive.cancelExtraction()
-        }
-    }
-
-    // =========================================================================
-    // ANNUAL SPECTRUM POSTER MODAL (Strict RhineLab Sharp-Edge Styling)
-    // =========================================================================
-    Item {
-        id: annualOverlay
-        anchors.fill: parent
-        z: 90
-        opacity: walletView.annualPosterOpen ? 1.0 : 0.0
-        visible: opacity > 0.01
-        enabled: walletView.annualPosterOpen
-        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190 } }
-
-        Rectangle {
-            anchors.fill: parent
-            color: Theme.darkMode ? "#d811181b" : "#dce8e5e1"
-            MouseArea { anchors.fill: parent; onClicked: walletView.annualPosterOpen = false }
-        }
-
-        Rectangle {
-            id: annualCard
-            anchors.centerIn: parent
-            width: Math.min(700, parent.width - 64)
-            height: annualCol.implicitHeight + 48
-            radius: 0
-            color: walletView.rlPanel
-            border.width: 1; border.color: walletView.rlRule
-
-            MouseArea { anchors.fill: parent }
-
-            Column {
-                id: annualCol
-                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                anchors.margins: 24; spacing: 14
-
-                Item {
-                    width: parent.width; height: 24
-                    Text {
-                        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                        text: "年度色彩光谱  ·  " + (new Date().getFullYear())
-                        color: walletView.rlInk; font.family: Theme.fontSans; font.pixelSize: 16; font.weight: Font.Bold
-                    }
-                    Text {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                        text: (hub.tickets ? hub.tickets.length : 0) + " 部影片  ·  均分 " + walletView.avgRating.toFixed(1)
-                        color: walletView.rlMuted; font.family: Theme.fontMono; font.pixelSize: 11
-                    }
-                }
-
-                Rectangle { width: parent.width; height: 1; color: walletView.rlRule }
-
-                Column {
-                    width: parent.width; spacing: 8
-                    Repeater {
-                        model: (hub.tickets || []).slice(0, 12)
-                        Row {
-                            required property var modelData
-                            width: parent.width; spacing: 12; height: 20
-                            Text {
-                                width: 150; text: modelData.title || ""
-                                color: walletView.rlInk; font.pixelSize: 11; elide: Text.ElideRight
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                            Row {
-                                width: Math.max(120, parent.width - 210); height: 14
-                                anchors.verticalCenter: parent.verticalCenter
-                                property var slices: modelData.barcode || []
-                                Repeater {
-                                    model: parent.slices.length
-                                    Rectangle {
-                                        required property int index
-                                        width: parent.width / Math.max(1, parent.slices.length)
-                                        height: 14
-                                        color: String(parent.slices[index])
-                                    }
-                                }
-                            }
-                            Text {
-                                width: 38; horizontalAlignment: Text.AlignRight
-                                text: "★ " + (modelData.rating || 5)
-                                color: walletView.rlAccent; font.family: Theme.fontMono; font.pixelSize: 10
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                        }
-                    }
-                }
-
-                Item {
-                    width: parent.width; height: 32
-                    Row {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 14
-                        Rectangle {
-                            height: 30; width: saveAnnualLbl.implicitWidth + 24; radius: 0
-                            color: saveAnnualMa.containsMouse ? walletView.rlAccent : walletView.rlInk
-                            Text {
-                                id: saveAnnualLbl; anchors.centerIn: parent; text: "保存光谱图"
-                                color: walletView.rlPaper; font.pixelSize: 11; font.weight: Font.Bold
-                            }
-                            MouseArea {
-                                id: saveAnnualMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    annualCard.grabToImage(function(res) {
-                                        var path = desktopBridge.picturesDir() + "/LumaCinema_Annual_" + (new Date().getFullYear()) + ".png"
-                                        if (res.saveToFile(path)) desktopBridge.revealInFileManager(path)
-                                    }, Qt.size(annualCard.width * 2, annualCard.height * 2))
-                                }
-                            }
-                        }
-                        Rectangle {
-                            height: 30; width: closeAnnualLbl.implicitWidth + 24; radius: 0
-                            color: "transparent"; border.width: 1; border.color: walletView.rlRule
-                            Text {
-                                id: closeAnnualLbl; anchors.centerIn: parent; text: "关闭"
-                                color: walletView.rlInk; font.pixelSize: 11
-                            }
-                            MouseArea {
-                                id: closeAnnualMa; anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                onClicked: walletView.annualPosterOpen = false
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }

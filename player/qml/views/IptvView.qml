@@ -254,22 +254,26 @@ Item {
                 }
             }
 
-            // Responsive Broadcast Channel Grid
+            // Responsive Broadcast Channel Grid (exact integer fit so 3 channels NEVER leave a right dead void!)
             GridView {
+                id: chGrid
                 visible: hub.iptvChannels.length > 0
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                cellWidth: iptvView.tileW + 16
+                readonly property int cols: Math.max(1, Math.floor((Math.max(300, width) + 16) / 316))
+                cellWidth: Math.floor(Math.max(300, width) / cols)
                 cellHeight: 72
                 clip: true
                 cacheBuffer: 420
+                highlightFollowsCurrentItem: false
+                highlightMoveDuration: 0
                 boundsBehavior: Flickable.StopAtBounds
                 model: hub.iptvChannels
 
                 delegate: Item {
                     id: chCell
                     required property var modelData
-                    width: iptvView.tileW
+                    width: Math.max(120, GridView.view.cellWidth - 16)
                     height: 64
 
                     Rectangle {
@@ -283,11 +287,7 @@ Item {
                         border.color: chMa.containsMouse
                                       ? (Theme.darkMode ? "#52ffffff" : Theme.accent)
                                       : Theme.borderSubtle
-                        scale: (chMa.pressed && !Theme.reducedMotion) ? 0.98 : 1.0
-                        transform: Translate {
-                            y: (chMa.containsMouse && !chMa.pressed && !Theme.reducedMotion) ? -2 : 0
-                            Behavior on y { enabled: !Theme.reducedMotion; SpringAnimation { spring: 5.5; damping: 0.42; epsilon: 0.2 } }
-                        }
+                        scale: (chMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
                         Behavior on color { ColorAnimation { duration: Theme.durFast } }
                         Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
                         Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }

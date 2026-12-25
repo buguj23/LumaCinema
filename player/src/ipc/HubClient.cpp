@@ -27,11 +27,21 @@ HubClient::HubClient(QObject *parent)
     : QObject(parent),
       m_libraryModel(new MediaLibraryModel(this)),
       m_emitter(std::make_shared<SafeEmitter<HubClient>>(this)) {
-    m_socketPath = UrlSanitizer::privateRuntimeDir() + QStringLiteral("/lumacinema-hub.sock");
+    const QString envSock = qEnvironmentVariable("LUMA_HUB_SOCKET").trimmed();
+    m_socketPath = !envSock.isEmpty()
+                       ? envSock
+                       : (UrlSanitizer::privateRuntimeDir() + QStringLiteral("/lumacinema-hub.sock"));
 
     m_defaultVideosDir = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
     if (m_defaultVideosDir.isEmpty() || !QDir(m_defaultVideosDir).exists()) {
-        m_defaultVideosDir = QDir::homePath();
+        const QString home = QDir::homePath();
+        if (QDir(home + QStringLiteral("/视频")).exists()) {
+            m_defaultVideosDir = home + QStringLiteral("/视频");
+        } else if (QDir(home + QStringLiteral("/Videos")).exists()) {
+            m_defaultVideosDir = home + QStringLiteral("/Videos");
+        } else {
+            m_defaultVideosDir = home;
+        }
     }
     m_browsePath = m_defaultVideosDir;
 
@@ -338,7 +348,7 @@ void HubClient::refreshAll() {
     refreshCurrentLibrary();
     // Ensure global search / audio-stage catalog has the full unfiltered library even if a filter is active
     if (!m_lastLibQuery.isEmpty() || m_lastLibFilter != QStringLiteral("all") || !m_lastLibFolder.isEmpty()) {
-        callRpcAsync(QStringLiteral("library.list"), {}, 8000, [this](bool ok, const QVariantMap &res) {
+        callRpcAsync(QStringLiteral("library.list"), {{QStringLiteral("limit"), 2000}}, 8000, [this](bool ok, const QVariantMap &res) {
             if (ok) {
                 m_allLibraryItems = res.value(QStringLiteral("items")).toList();
                 emit allLibraryChanged();
@@ -352,6 +362,7 @@ void HubClient::refreshAll() {
     refreshScrapbook();
     refreshSources();
     refreshIptv(m_lastIptvGroup, m_lastIptvQuery);
+    refreshCacheStats();
     browseFolder(m_browsePath);
 }
 
@@ -362,24 +373,47 @@ void HubClient::refreshLibrary(const QString &query, const QString &filter, cons
     refreshCurrentLibrary();
 }
 
-void HubClient::refreshCurrentLibrary() {
-    const uint64_t seq = ++m_libSeq;
-    const bool isUnfiltered = m_lastLibQuery.isEmpty() && m_lastLibFilter == QStringLiteral("all") && m_lastLibFolder.isEmpty();
+void HubClient::fetchLibraryPage(uint64_t seq, bool isUnfiltered, int offset, QVariantList accum) {
     QVariantMap params;
     if (!m_lastLibQuery.isEmpty()) params[QStringLiteral("query")] = m_lastLibQuery;
     if (!m_lastLibFilter.isEmpty()) params[QStringLiteral("filter")] = m_lastLibFilter;
     if (!m_lastLibFolder.isEmpty()) params[QStringLiteral("folder")] = m_lastLibFolder;
-    callRpcAsync(QStringLiteral("library.list"), params, 8000, [this, seq, isUnfiltered](bool ok, const QVariantMap &res) {
-        if (ok && seq == m_libSeq) {
-            m_libraryItems = res.value(QStringLiteral("items")).toList();
-            m_libraryModel->setRawItems(m_libraryItems);
-            emit libraryChanged();
-            if (isUnfiltered) {
-                m_allLibraryItems = m_libraryItems;
-                emit allLibraryChanged();
-            }
-        }
-    });
+    params[QStringLiteral("limit")] = 2000;
+    params[QStringLiteral("offset")] = offset;
+
+    callRpcAsync(QStringLiteral("library.list"), params, 10000,
+                 [this, seq, isUnfiltered, offset, accum = std::move(accum)](bool ok, const QVariantMap &res) mutable {
+                     if (!ok || seq != m_libSeq) return;
+                     const QVariantList page = res.value(QStringLiteral("items")).toList();
+                     accum.append(page);
+                     const int total = res.value(QStringLiteral("total"), static_cast<int>(accum.size())).toInt();
+                     const bool hasMore = res.value(QStringLiteral("hasMore"), false).toBool()
+                                          || (!page.isEmpty() && accum.size() < total);
+                     m_libraryTotal = total;
+                     if (hasMore && !page.isEmpty() && accum.size() < 20000) {
+                         // Publish first page immediately for zero-lag perceived latency, then stream remaining pages!
+                         if (offset == 0) {
+                             m_libraryItems = accum;
+                             m_libraryModel->setRawItems(m_libraryItems);
+                             emit libraryChanged();
+                         }
+                         fetchLibraryPage(seq, isUnfiltered, offset + static_cast<int>(page.size()), std::move(accum));
+                         return;
+                     }
+                     m_libraryItems = std::move(accum);
+                     m_libraryModel->setRawItems(m_libraryItems);
+                     emit libraryChanged();
+                     if (isUnfiltered) {
+                         m_allLibraryItems = m_libraryItems;
+                         emit allLibraryChanged();
+                     }
+                 });
+}
+
+void HubClient::refreshCurrentLibrary() {
+    const uint64_t seq = ++m_libSeq;
+    const bool isUnfiltered = m_lastLibQuery.isEmpty() && m_lastLibFilter == QStringLiteral("all") && m_lastLibFolder.isEmpty();
+    fetchLibraryPage(seq, isUnfiltered, 0, QVariantList{});
 }
 
 void HubClient::deleteMediaItem(const QString &path) {
@@ -1174,26 +1208,47 @@ void HubClient::importIptv(const QString &sourceOrContent) {
                  });
 }
 
+void HubClient::fetchIptvPage(uint64_t seq, int offset, QVariantList accum) {
+    QVariantMap params;
+    if (!m_lastIptvGroup.isEmpty()) params[QStringLiteral("group")] = m_lastIptvGroup;
+    if (!m_lastIptvQuery.isEmpty()) params[QStringLiteral("query")] = m_lastIptvQuery;
+    params[QStringLiteral("limit")] = 2000;
+    params[QStringLiteral("offset")] = offset;
+
+    callRpcAsync(QStringLiteral("iptv.list"), params, 10000,
+                 [this, seq, offset, accum = std::move(accum)](bool ok, const QVariantMap &res) mutable {
+                     if (!ok || seq != m_iptvSeq) return;
+                     const QVariantList page = res.value(QStringLiteral("channels")).toList();
+                     accum.append(page);
+                     if (offset == 0) {
+                         m_iptvGroups.clear();
+                         for (const QVariant &v : res.value(QStringLiteral("groups")).toList()) {
+                             m_iptvGroups.append(v.toString());
+                         }
+                         if (m_iptvGroups.isEmpty()) m_iptvGroups.append(QStringLiteral("全部"));
+                     }
+                     const int total = res.value(QStringLiteral("total"), static_cast<int>(accum.size())).toInt();
+                     m_iptvTotal = total;
+                     const bool hasMore = res.value(QStringLiteral("hasMore"), false).toBool()
+                                          || (!page.isEmpty() && accum.size() < total);
+                     if (hasMore && !page.isEmpty() && accum.size() < 20000) {
+                         if (offset == 0) {
+                             m_iptvChannels = accum;
+                             emit iptvChanged();
+                         }
+                         fetchIptvPage(seq, offset + static_cast<int>(page.size()), std::move(accum));
+                         return;
+                     }
+                     m_iptvChannels = std::move(accum);
+                     emit iptvChanged();
+                 });
+}
+
 void HubClient::refreshIptv(const QString &group, const QString &query) {
     const uint64_t seq = ++m_iptvSeq;
     m_lastIptvGroup = group.trimmed();
     m_lastIptvQuery = query.trimmed();
-    QVariantMap params;
-    if (!m_lastIptvGroup.isEmpty()) params[QStringLiteral("group")] = m_lastIptvGroup;
-    if (!m_lastIptvQuery.isEmpty()) params[QStringLiteral("query")] = m_lastIptvQuery;
-    params[QStringLiteral("limit")] = 500;
-    callRpcAsync(QStringLiteral("iptv.list"), params, 8000, [this, seq](bool ok, const QVariantMap &res) {
-        if (ok && seq == m_iptvSeq) {
-            m_iptvChannels = res.value(QStringLiteral("channels")).toList();
-            m_iptvGroups.clear();
-            for (const QVariant &v : res.value(QStringLiteral("groups")).toList()) {
-                m_iptvGroups.append(v.toString());
-            }
-            if (m_iptvGroups.isEmpty()) m_iptvGroups.append(QStringLiteral("全部"));
-            m_iptvTotal = res.value(QStringLiteral("total")).toInt();
-            emit iptvChanged();
-        }
-    });
+    fetchIptvPage(seq, 0, QVariantList{});
 }
 
 void HubClient::toggleIptvFavorite(int id) {
@@ -1575,6 +1630,15 @@ QString HubClient::stitchScrapbookFrames(const QVariantList &frames, const QStri
     return QString();
 }
 
+void HubClient::saveScrapbookFrame(const QString &mediaPath,
+                                   const QString &title,
+                                   double timestampSec,
+                                   const QString &imagePath,
+                                   const QString &subtitleText) {
+    Q_UNUSED(imagePath);
+    captureScrapbookFrame(mediaPath, title, timestampSec, subtitleText, QString());
+}
+
 void HubClient::fetchSimilarColorFilms(const QString &mediaPath, const QString &hex, int limit) {
     const uint64_t seq = ++m_similarSeq;
     QVariantMap params;
@@ -1586,6 +1650,65 @@ void HubClient::fetchSimilarColorFilms(const QString &mediaPath, const QString &
         m_similarColorItems = ok ? res.value(QStringLiteral("items")).toList() : QVariantList{};
         emit similarColorChanged();
     });
+}
+
+void HubClient::clearSimilarColorFilms() {
+    ++m_similarSeq;
+    if (!m_similarColorItems.isEmpty()) {
+        m_similarColorItems.clear();
+        emit similarColorChanged();
+    }
+}
+
+void HubClient::searchLibraryFts(const QString &query, int limit) {
+    const uint64_t seq = ++m_searchSeq;
+    const QString q = query.trimmed();
+    if (q.isEmpty()) {
+        if (!m_searchResults.isEmpty()) {
+            m_searchResults.clear();
+            emit searchResultsChanged();
+        }
+        return;
+    }
+    QVariantMap params;
+    params[QStringLiteral("query")] = q;
+    params[QStringLiteral("limit")] = std::clamp(limit, 1, 100);
+    callRpcAsync(QStringLiteral("library.list"), params, 5000, [this, seq](bool ok, const QVariantMap &res) {
+        if (seq != m_searchSeq) return;
+        m_searchResults = ok ? res.value(QStringLiteral("items")).toList() : QVariantList{};
+        emit searchResultsChanged();
+    });
+}
+
+void HubClient::clearSearchResults() {
+    ++m_searchSeq;
+    if (!m_searchResults.isEmpty()) {
+        m_searchResults.clear();
+        emit searchResultsChanged();
+    }
+}
+
+void HubClient::refreshCacheStats() {
+    callRpcAsync(QStringLiteral("cache.stats"), {}, 5000, [this](bool ok, const QVariantMap &res) {
+        if (ok && res.value(QStringLiteral("ok")).toBool()) {
+            m_cacheStats = res;
+            emit cacheStatsChanged();
+        }
+    });
+}
+
+void HubClient::clearCache(const QString &scope) {
+    const QString sc = scope.trimmed().isEmpty() ? QStringLiteral("all") : scope.trimmed();
+    callRpcAsync(QStringLiteral("cache.clear"), {{QStringLiteral("scope"), sc}}, 15000,
+                 [this](bool ok, const QVariantMap &res) {
+                     if (ok && res.value(QStringLiteral("ok")).toBool()) {
+                         const double freedMb = res.value(QStringLiteral("freedBytes")).toDouble() / (1024.0 * 1024.0);
+                         emit toastMessage(QStringLiteral("缓存已清理，释放 %1 MB").arg(freedMb, 0, 'f', 1), false);
+                         refreshCacheStats();
+                     } else {
+                         emit toastMessage(QStringLiteral("清理缓存失败"), true);
+                     }
+                 });
 }
 
 } // namespace luma

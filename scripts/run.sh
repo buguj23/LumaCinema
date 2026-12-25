@@ -24,12 +24,12 @@ trap cleanup EXIT INT TERM
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" ]]; then
     RUN_DIR="${XDG_RUNTIME_DIR}"
 else
-    RUN_DIR="/tmp/lumacinema-$(id -u)"
+    RUN_DIR="/tmp/lumacinema-uid-$(id -u)"
     mkdir -p -m 0700 "$RUN_DIR"
     chmod 0700 "$RUN_DIR"
 fi
 
-SOCK_PATH="${RUN_DIR}/lumacinema-hub.sock"
+SOCK_PATH="${LUMA_HUB_SOCKET:-${RUN_DIR}/lumacinema-hub.sock}"
 if ! [[ -S "$SOCK_PATH" ]] || ! pgrep -u "$(id -u)" -x luma-hub >/dev/null 2>&1; then
     LUMA_HUB_SOCKET="$SOCK_PATH" "$HUB_BIN" >"${RUN_DIR}/luma-hub.log" 2>&1 &
     HUB_PID=$!

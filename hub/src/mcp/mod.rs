@@ -14,7 +14,16 @@ const MAX_HEADER_LINE_BYTES: usize = 8192;
 const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_MCP_CONNS: usize = 64;
-const MCP_PROTOCOL_LATEST: &str = "2025-06-18";
+const MCP_PROTOCOL_LATEST: &str = "2025-11-25";
+
+fn normalize_protocol_version(raw: &str) -> &'static str {
+    match raw.trim() {
+        "2025-03-26" => "2025-03-26",
+        "2025-06-18" => "2025-06-18",
+        "2025-11-25" => "2025-11-25",
+        _ => MCP_PROTOCOL_LATEST,
+    }
+}
 
 pub async fn serve_mcp_http_listener(
     listener: TcpListener,
@@ -206,22 +215,32 @@ async fn read_chunked_body<R: AsyncBufRead + Unpin>(
     }
 }
 
-async fn write_http_with_headers(
+async fn write_http_with_headers_ver(
     stream: &mut TcpStream,
     status: &str,
+    proto_ver: &str,
     extra_headers: &str,
     body: &str,
 ) -> std::io::Result<()> {
     let resp = format!(
-        "HTTP/1.1 {status}\r\nMCP-Protocol-Version: {MCP_PROTOCOL_LATEST}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{extra_headers}Connection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nMCP-Protocol-Version: {proto_ver}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{extra_headers}Connection: close\r\n\r\n{body}",
         body.len(),
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await
 }
 
+async fn write_http_with_headers(
+    stream: &mut TcpStream,
+    status: &str,
+    extra_headers: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    write_http_with_headers_ver(stream, status, MCP_PROTOCOL_LATEST, extra_headers, body).await
+}
+
 async fn write_http(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
-    write_http_with_headers(stream, status, "", body).await
+    write_http_with_headers_ver(stream, status, MCP_PROTOCOL_LATEST, "", body).await
 }
 
 async fn handle_http_conn(
@@ -267,9 +286,11 @@ async fn handle_http_conn(
     let mut seen_host = false;
     let mut seen_origin = false;
     let mut seen_auth = false;
+    let mut seen_ct = false;
     let mut host_hdr = String::new();
     let mut content_type = String::new();
     let mut auth_hdr = String::new();
+    let mut req_proto_ver: Option<&'static str> = None;
     let mut header_count = 0usize;
     let mut saw_end_of_headers = false;
 
@@ -370,7 +391,21 @@ async fn handle_http_conn(
                     }
                     seen_origin = true;
                 }
-                "content-type" => content_type = val,
+                "content-type" => {
+                    if seen_ct {
+                        return write_http(
+                            reader.get_mut(),
+                            "400 Bad Request",
+                            r#"{"error":"Duplicate Content-Type header"}"#,
+                        )
+                        .await;
+                    }
+                    seen_ct = true;
+                    content_type = val;
+                }
+                "mcp-protocol-version" => {
+                    req_proto_ver = Some(normalize_protocol_version(&val));
+                }
                 "authorization" => {
                     if seen_auth {
                         return write_http(
@@ -441,19 +476,21 @@ async fn handle_http_conn(
         )
         .await;
     }
-    // MCP 2025-06-18 Streamable HTTP: DELETE /mcp closes session cleanly; GET /mcp returns 405 with Allow header
+    let resp_ver = req_proto_ver.unwrap_or(MCP_PROTOCOL_LATEST);
+    // MCP Streamable HTTP: DELETE /mcp closes session cleanly; GET /mcp returns 405 with Allow header
     if http_method == "DELETE" {
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nMCP-Protocol-Version: {MCP_PROTOCOL_LATEST}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nMCP-Protocol-Version: {resp_ver}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         reader.get_mut().write_all(resp.as_bytes()).await?;
         reader.get_mut().flush().await?;
         return Ok(());
     }
     if http_method != "POST" {
-        return write_http_with_headers(
+        return write_http_with_headers_ver(
             reader.get_mut(),
             "405 Method Not Allowed",
+            resp_ver,
             "Allow: POST, DELETE\r\n",
             r#"{"error":"Only POST /mcp (and DELETE /mcp) are accepted"}"#,
         )
@@ -542,16 +579,21 @@ async fn handle_http_conn(
             .await;
         }
         let resp = format!(
-            "HTTP/1.1 202 Accepted\r\nMCP-Protocol-Version: {MCP_PROTOCOL_LATEST}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 202 Accepted\r\nMCP-Protocol-Version: {resp_ver}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         reader.get_mut().write_all(resp.as_bytes()).await?;
         reader.get_mut().flush().await?;
         return Ok(());
     }
 
-    let resp = handle_mcp_jsonrpc(&req, &db, &verify_sock, &thumb_dir, &read_only, false).await;
+    let resp = handle_mcp_jsonrpc(&req, &db, &verify_sock, &thumb_dir, &read_only).await;
+    let effective_ver = resp
+        .get("result")
+        .and_then(|r| r.get("protocolVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or(resp_ver);
     let payload = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
-    write_http(reader.get_mut(), "200 OK", &payload).await
+    write_http_with_headers_ver(reader.get_mut(), "200 OK", effective_ver, "", &payload).await
 }
 
 pub async fn run_mcp_stdio(
@@ -600,8 +642,7 @@ pub async fn run_mcp_stdio(
                     stdout.flush().await?;
                 } else if req.get("id").is_some() {
                     let resp =
-                        handle_mcp_jsonrpc(&req, &db, &verify_sock, &thumb_dir, &read_only, true)
-                            .await;
+                        handle_mcp_jsonrpc(&req, &db, &verify_sock, &thumb_dir, &read_only).await;
                     let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
                     out.push('\n');
                     stdout.write_all(out.as_bytes()).await?;
@@ -624,20 +665,20 @@ pub async fn run_mcp_stdio(
     Ok(())
 }
 
-async fn is_read_only_effective(db: &LibraryDb, cached: &AtomicBool, check_db_live: bool) -> bool {
-    if cached.load(Ordering::Acquire) {
-        return true;
-    }
-    if !check_db_live {
-        return false;
-    }
+/// Checks live DB `mcp_read_only` setting FIRST so toggling read-only in UI Settings
+/// takes effect immediately even for already-running `--mcp-stdio` sessions; falls back
+/// to the cached atomic only when the setting is unset in DB or DB read fails.
+async fn is_read_only_effective(db: &LibraryDb, cached: &AtomicBool) -> bool {
     let db_c = db.clone();
-    tokio::task::spawn_blocking(move || {
-        db_c.get_setting("mcp_read_only")
-            .is_some_and(|v| v == "true" || v == "1")
-    })
-    .await
-    .unwrap_or(false)
+    match tokio::task::spawn_blocking(move || db_c.try_get_setting("mcp_read_only")).await {
+        Ok(Ok(Some(v))) => {
+            let ro = v == "true" || v == "1";
+            cached.store(ro, Ordering::Release);
+            ro
+        }
+        Ok(Ok(None)) => cached.load(Ordering::Acquire),
+        _ => cached.load(Ordering::Acquire),
+    }
 }
 
 async fn call_player_verify(sock_path: &Path, method: &str, params: Value) -> (Value, bool) {
@@ -706,7 +747,6 @@ async fn handle_mcp_jsonrpc(
     verify_sock: &Path,
     thumb_dir: &Path,
     read_only: &AtomicBool,
-    check_db_ro_live: bool,
 ) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -718,21 +758,176 @@ async fn handle_mcp_jsonrpc(
                 .get("protocolVersion")
                 .and_then(Value::as_str)
                 .unwrap_or(MCP_PROTOCOL_LATEST);
-            let negotiated = match requested {
-                "2025-03-26" => "2025-03-26",
-                _ => MCP_PROTOCOL_LATEST,
-            };
+            let negotiated = normalize_protocol_version(requested);
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
                     "protocolVersion": negotiated,
                     "serverInfo": { "name": "luma-cinema-mcp", "version": env!("CARGO_PKG_VERSION") },
-                    "capabilities": { "tools": {} }
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false }
+                    }
                 }
             })
         }
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "resources/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resources": [
+                    {
+                        "uri": "luma://library/stats",
+                        "name": "LumaCinema Library Statistics",
+                        "description": "Live SQLite WAL media library counts (films, 4K/HDR, favorites, tickets, scrapbook, IPTV channels, indexed subtitle cues, pending thumbnails)",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "luma://player/state",
+                        "name": "LumaCinema Live Player State",
+                        "description": "Live color pipeline, playback hwdec/HDR status, and process memory/VRAM telemetry from the running luma-cinema player",
+                        "mimeType": "application/json"
+                    }
+                ]
+            }
+        }),
+        "resources/read" => {
+            let uri = params
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            match uri {
+                "luma://library/stats" => {
+                    let db_c = db.clone();
+                    let ro_now = is_read_only_effective(db, read_only).await;
+                    let mut stats = tokio::task::spawn_blocking(move || db_c.library_stats())
+                        .await
+                        .unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = stats.as_object_mut() {
+                        obj.insert("pendingThumbs".into(), json!(scanner::pending_thumb_count()));
+                        obj.insert("hubVersion".into(), json!(env!("CARGO_PKG_VERSION")));
+                        obj.insert("mcpReadOnly".into(), json!(ro_now));
+                    }
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "contents": [{
+                                "uri": "luma://library/stats",
+                                "mimeType": "application/json",
+                                "text": serde_json::to_string_pretty(&stats).unwrap_or_else(|_| "{}".into())
+                            }]
+                        }
+                    })
+                }
+                "luma://player/state" => {
+                    let (color_val, color_err) =
+                        call_player_verify(verify_sock, "inspect_color_pipeline", json!({})).await;
+                    let (proc_val, proc_err) =
+                        call_player_verify(verify_sock, "dump_process_stats", json!({})).await;
+                    let online = !color_err || !proc_err;
+                    let state = json!({
+                        "online": online,
+                        "colorPipeline": color_val,
+                        "processStats": proc_val,
+                    });
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "contents": [{
+                                "uri": "luma://player/state",
+                                "mimeType": "application/json",
+                                "text": serde_json::to_string_pretty(&state).unwrap_or_else(|_| "{}".into())
+                            }]
+                        }
+                    })
+                }
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32002, "message": format!("Resource not found: {uri}") }
+                }),
+            }
+        }
+        "prompts/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "prompts": [
+                    {
+                        "name": "curate_tonight_by_palette",
+                        "description": "Curate tonight's double-feature screening lineup from the user's local library using perceptual Oklab color harmony and mood keywords",
+                        "arguments": [
+                            {
+                                "name": "mood",
+                                "description": "Desired evening atmosphere (e.g. 'rainy neo-noir cyan', 'warm 35mm amber', 'winter monochrome')",
+                                "required": false
+                            },
+                            {
+                                "name": "hex",
+                                "description": "Optional seed hex color such as #1b3a5c or #d4a853",
+                                "required": false
+                            },
+                            {
+                                "name": "limit",
+                                "description": "Maximum number of curated recommendations (default 5)",
+                                "required": false
+                            }
+                        ]
+                    }
+                ]
+            }
+        }),
+        "prompts/get" => {
+            let prompt_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let p_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if prompt_name == "curate_tonight_by_palette" {
+                let mood = p_args
+                    .get("mood")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("warm cinema darkroom");
+                let hex = p_args
+                    .get("hex")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.trim().starts_with('#'))
+                    .unwrap_or("#d4a853");
+                let limit = p_args
+                    .get("limit")
+                    .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+                    .unwrap_or(5)
+                    .clamp(1, 12);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "description": "Curate tonight's screening program by Oklab color palette",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": {
+                                    "type": "text",
+                                    "text": format!(
+                                        "Curate a screening program of up to {limit} films for tonight matching the mood \"{mood}\" (seed palette {hex}). First read resource `luma://library/stats` to understand the collection scale, then call `curate_by_color` with hex=\"{hex}\" and limit={limit}, and present each film with its title, year, specs, accent color harmony, and a concise viewing note."
+                                    )
+                                }
+                            }
+                        ]
+                    }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": format!("Unknown prompt: {prompt_name}") }
+                })
+            }
+        }
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -741,11 +936,18 @@ async fn handle_mcp_jsonrpc(
                     {
                         "name": "search_library",
                         "description": "Search indexed movies, shows, 4K/HDR/DV items in LumaCinema library using FTS5",
-                        "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } }
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+                        "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } },
+                        "outputSchema": {
+                            "type": "object",
+                            "properties": { "items": { "type": "array", "items": { "type": "object" } } },
+                            "required": ["items"]
+                        }
                     },
                     {
                         "name": "search_dialogue",
                         "description": "Dialogue Jump: search indexed film subtitles (SRT/ASS/VTT) by memorable quote and return exact film path + timestamp seconds",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "required": ["query"],
@@ -753,11 +955,17 @@ async fn handle_mcp_jsonrpc(
                                 "query": { "type": "string", "description": "Quote or phrase to search across all indexed subtitles" },
                                 "limit": { "type": "integer", "description": "Max dialogue hits to return (default 15)" }
                             }
+                        },
+                        "outputSchema": {
+                            "type": "object",
+                            "properties": { "hits": { "type": "array", "items": { "type": "object" } } },
+                            "required": ["hits"]
                         }
                     },
                     {
                         "name": "curate_by_color",
-                        "description": "Oklab perceptual color curation: find films in the library closest to a target mood hex color or reference film path",
+                        "description": "Oklab perceptual color curation: find films across the entire library closest to a target mood hex color or reference film path",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -765,26 +973,48 @@ async fn handle_mcp_jsonrpc(
                                 "referencePath": { "type": "string", "description": "Optional library media path whose accent color is used as seed" },
                                 "limit": { "type": "integer", "description": "Max curated films to return (default 8)" }
                             }
+                        },
+                        "outputSchema": {
+                            "type": "object",
+                            "properties": { "items": { "type": "array", "items": { "type": "object" } } },
+                            "required": ["items"]
                         }
                     },
                     {
                         "name": "list_scrapbook",
                         "description": "List captured Frame Scrapbook stills with timestamps, subtitle quotes, and 5-color Oklab palettes",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "mediaPath": { "type": "string", "description": "Optional film path filter" }
                             }
+                        },
+                        "outputSchema": {
+                            "type": "object",
+                            "properties": { "frames": { "type": "array", "items": { "type": "object" } } },
+                            "required": ["frames"]
                         }
                     },
                     {
                         "name": "scan_folder",
                         "description": "Scan a local media folder into SQLite WAL/FTS5 library (batched + async thumbnails)",
-                        "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } }
+                        "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+                        "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } },
+                        "outputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "indexed": { "type": "integer" },
+                                "pruned": { "type": "integer" },
+                                "pendingThumbs": { "type": "integer" },
+                                "total": { "type": "integer" }
+                            }
+                        }
                     },
                     {
                         "name": "player_control",
                         "description": "Control LumaCinema playback, HDR tone looks, A/B split, scope, or UI routes",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
                         "inputSchema": {
                             "type": "object",
                             "required": ["action"],
@@ -820,27 +1050,69 @@ async fn handle_mcp_jsonrpc(
                                 "userAgent": { "type": "string", "description": "Optional HTTP User-Agent for action=load_live" },
                                 "referrer": { "type": "string", "description": "Optional HTTP Referer for action=load_live" }
                             }
+                        },
+                        "outputSchema": {
+                            "type": "object",
+                            "properties": { "ok": { "type": "boolean" } }
                         }
                     },
                     {
                         "name": "capture_composited_frame",
-                        "description": "Capture live composited frame into sandboxed output filename (requires --enable-verify)",
-                        "inputSchema": { "type": "object", "properties": { "filename": { "type": "string" } } }
+                        "description": "Capture live composited frame into sandboxed output PNG filename (requires --enable-verify and Read-Only mode OFF)",
+                        "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
+                        "inputSchema": { "type": "object", "properties": { "filename": { "type": "string" } } },
+                        "outputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "ok": { "type": "boolean" },
+                                "path": { "type": "string" },
+                                "nonBlackRatio": { "type": "number" }
+                            }
+                        }
                     },
                     {
                         "name": "dump_frame_timings",
                         "description": "Dump 300-frame timing histogram, dropped frames, FPS, and Vulkan VRAM budget",
-                        "inputSchema": { "type": "object", "properties": {} }
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+                        "inputSchema": { "type": "object", "properties": {} },
+                        "outputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "ok": { "type": "boolean" },
+                                "sampleCount": { "type": "integer" },
+                                "p50FrameMs": { "type": "number" },
+                                "p99FrameMs": { "type": "number" }
+                            }
+                        }
                     },
                     {
                         "name": "dump_process_stats",
-                        "description": "Dump live player process memory (RSS/PSS), thread count, FD count, and GPU/Vulkan stats",
-                        "inputSchema": { "type": "object", "properties": {} }
+                        "description": "Dump live player process telemetry: rssMB, pssMB, threads, fdCount, engineActive, vramUsedMB, and vramBudgetMB",
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+                        "inputSchema": { "type": "object", "properties": {} },
+                        "outputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "ok": { "type": "boolean" },
+                                "rssMB": { "type": "number" },
+                                "pssMB": { "type": "number" },
+                                "threads": { "type": "integer" },
+                                "fdCount": { "type": "integer" },
+                                "engineActive": { "type": "boolean" },
+                                "vramUsedMB": { "type": "number" },
+                                "vramBudgetMB": { "type": "number" }
+                            }
+                        }
                     },
                     {
                         "name": "inspect_color_pipeline",
                         "description": "Inspect Wayland HDR color pipeline, tone mode, A/B split, hwdec route, and MediaInfo",
-                        "inputSchema": { "type": "object", "properties": {} }
+                        "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+                        "inputSchema": { "type": "object", "properties": {} },
+                        "outputSchema": {
+                            "type": "object",
+                            "properties": { "ok": { "type": "boolean" } }
+                        }
                     }
                 ]
             }
@@ -910,14 +1182,11 @@ async fn handle_mcp_jsonrpc(
                     let db_c = db.clone();
                     let res = tokio::task::spawn_blocking(
                         move || -> rusqlite::Result<Vec<crate::db::MediaItem>> {
-                            let all = db_c.list_media(None, None, None, 1000, 0)?;
+                            let all = db_c.list_media_with_accent()?;
                             let seed = if hex.starts_with('#') && hex.len() >= 7 {
                                 hex
                             } else {
-                                all.iter()
-                                    .find(|m| m.path == ref_path && m.accent_color.starts_with('#'))
-                                    .map(|m| m.accent_color.clone())
-                                    .unwrap_or_default()
+                                db_c.get_media_accent_by_path(&ref_path).unwrap_or_default()
                             };
                             if !seed.starts_with('#') || seed.len() < 7 {
                                 return Ok(Vec::new());
@@ -967,7 +1236,7 @@ async fn handle_mcp_jsonrpc(
                     }
                 }
                 "scan_folder" => {
-                    if is_read_only_effective(db, read_only, check_db_ro_live).await {
+                    if is_read_only_effective(db, read_only).await {
                         (
                             json!({ "ok": false, "error": "MCP is in Read-Only mode (toggle in Settings -> AI MCP Console)" }),
                             true,
@@ -1002,7 +1271,7 @@ async fn handle_mcp_jsonrpc(
                     }
                 }
                 "player_control" => {
-                    if is_read_only_effective(db, read_only, check_db_ro_live).await {
+                    if is_read_only_effective(db, read_only).await {
                         (
                             json!({ "ok": false, "error": "MCP is in Read-Only mode (toggle in Settings -> AI MCP Console)" }),
                             true,
@@ -1012,7 +1281,14 @@ async fn handle_mcp_jsonrpc(
                     }
                 }
                 "capture_composited_frame" => {
-                    call_player_verify(verify_sock, "capture_composited_frame", args).await
+                    if is_read_only_effective(db, read_only).await {
+                        (
+                            json!({ "ok": false, "error": "MCP is in Read-Only mode: capturing composited frames is blocked (toggle in Settings -> AI MCP Console)" }),
+                            true,
+                        )
+                    } else {
+                        call_player_verify(verify_sock, "capture_composited_frame", args).await
+                    }
                 }
                 "dump_frame_timings" => {
                     call_player_verify(verify_sock, "dump_frame_timings", args).await
@@ -1034,6 +1310,7 @@ async fn handle_mcp_jsonrpc(
                 "id": id,
                 "result": {
                     "isError": is_error,
+                    "structuredContent": tool_out,
                     "content": [{
                         "type": "text",
                         "text": serde_json::to_string_pretty(&tool_out).unwrap_or_default()
@@ -1085,7 +1362,7 @@ mod tests {
         let tok_s = token.clone();
         let ro_s = Arc::new(AtomicBool::new(false));
         let srv = tokio::spawn(async move {
-            for _ in 0..7 {
+            for _ in 0..8 {
                 let (s, _) = listener.accept().await.unwrap();
                 let _ = handle_http_conn(
                     s,
@@ -1133,12 +1410,16 @@ mod tests {
                 "Expected 200 for chunked POST, got: {resp}"
             );
             assert!(
-                resp.contains("MCP-Protocol-Version: 2025-06-18"),
-                "Missing MCP-Protocol-Version: {resp}"
+                resp.contains("MCP-Protocol-Version: 2025-11-25"),
+                "Missing MCP-Protocol-Version 2025-11-25: {resp}"
             );
             assert!(
                 resp.contains("dump_process_stats"),
                 "Missing dump_process_stats tool in tools/list: {resp}"
+            );
+            assert!(
+                resp.contains("readOnlyHint") && resp.contains("outputSchema"),
+                "Missing MCP 2025-11-25 annotations/outputSchema: {resp}"
             );
         }
 
@@ -1227,6 +1508,22 @@ mod tests {
             );
         }
 
+        // 8. Duplicate Content-Type header smuggling -> MUST be 400!
+        {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}",
+                addr.port()
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).await.unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "Duplicate Content-Type MUST be rejected with 400, got: {resp}"
+            );
+        }
+
         srv.await.unwrap();
         drop(db);
         let _ = std::fs::remove_file(&db_path);
@@ -1261,7 +1558,7 @@ mod tests {
                 "params": { "name": tool, "arguments": args }
             });
             let resp =
-                handle_mcp_jsonrpc(&req, &db, Path::new(""), Path::new(""), &ro, false).await;
+                handle_mcp_jsonrpc(&req, &db, Path::new(""), Path::new(""), &ro).await;
             assert_eq!(
                 resp["result"]["isError"], true,
                 "MCP tool {tool} must set isError:true on DB failure, got: {resp}"
@@ -1276,5 +1573,155 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.to_string_lossy()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.to_string_lossy()));
+    }
+
+    #[tokio::test]
+    async fn mcp_dynamic_read_only_toggle_screenshot_block_and_2025_11_25_features() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("luma_mcp_2025_11_25_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let td = dir.join("thumbs");
+        let db = LibraryDb::open(&db_path).unwrap();
+
+        // Simulate --mcp-stdio starting while mcp_read_only = 1 (cached = true)
+        db.set_setting("mcp_read_only", "1").unwrap();
+        let ro = AtomicBool::new(true);
+
+        // 1. In Read-Only mode, capture_composited_frame AND scan_folder MUST be rejected!
+        let cap_ro = handle_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "capture_composited_frame", "arguments": { "filename": "leak.png" } }
+            }),
+            &db,
+            Path::new("/nonexistent/verify.sock"),
+            &td,
+            &ro,
+        )
+        .await;
+        assert_eq!(cap_ro["result"]["isError"], true);
+        assert!(
+            cap_ro["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Read-Only"),
+            "capture_composited_frame MUST be blocked in read-only mode, got: {cap_ro}"
+        );
+
+        let scan_ro = handle_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "scan_folder", "arguments": { "path": dir.to_string_lossy() } }
+            }),
+            &db,
+            Path::new(""),
+            &td,
+            &ro,
+        )
+        .await;
+        assert_eq!(scan_ro["result"]["isError"], true);
+
+        // 2. Toggle mcp_read_only OFF in DB WITHOUT restarting MCP session -> MUST immediately allow!
+        db.set_setting("mcp_read_only", "0").unwrap();
+        let scan_rw = handle_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "scan_folder", "arguments": { "path": dir.to_string_lossy() } }
+            }),
+            &db,
+            Path::new(""),
+            &td,
+            &ro,
+        )
+        .await;
+        assert_eq!(
+            scan_rw["result"]["isError"], false,
+            "Dynamic DB read-only toggle OFF MUST take effect immediately without restart! got: {scan_rw}"
+        );
+        assert!(!ro.load(Ordering::Acquire));
+
+        // 3. Protocol version negotiation: 2025-11-25, 2025-06-18, 2025-03-26
+        for (req_v, exp_v) in [
+            ("2025-11-25", "2025-11-25"),
+            ("2025-06-18", "2025-06-18"),
+            ("2025-03-26", "2025-03-26"),
+            ("2099-01-01", "2025-11-25"),
+        ] {
+            let init = handle_mcp_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0", "id": 4, "method": "initialize",
+                    "params": { "protocolVersion": req_v }
+                }),
+                &db,
+                Path::new(""),
+                &td,
+                &ro,
+            )
+            .await;
+            assert_eq!(init["result"]["protocolVersion"], exp_v);
+            assert!(init["result"]["capabilities"]["resources"].is_object());
+            assert!(init["result"]["capabilities"]["prompts"].is_object());
+        }
+
+        // 4. resources/list & resources/read (luma://library/stats + luma://player/state)
+        let rlist = handle_mcp_jsonrpc(
+            &json!({"jsonrpc":"2.0","id":5,"method":"resources/list"}),
+            &db,
+            Path::new(""),
+            &td,
+            &ro,
+        )
+        .await;
+        let uris: Vec<&str> = rlist["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["uri"].as_str())
+            .collect();
+        assert!(uris.contains(&"luma://library/stats"));
+        assert!(uris.contains(&"luma://player/state"));
+
+        let rread = handle_mcp_jsonrpc(
+            &json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"luma://library/stats"}}),
+            &db,
+            Path::new(""),
+            &td,
+            &ro,
+        )
+        .await;
+        let stats_txt = rread["result"]["contents"][0]["text"].as_str().unwrap();
+        let stats_val: Value = serde_json::from_str(stats_txt).unwrap();
+        assert_eq!(stats_val["itemCount"], 0);
+        assert_eq!(stats_val["mcpReadOnly"], false);
+
+        // 5. prompts/list & prompts/get (curate_tonight_by_palette)
+        let plist = handle_mcp_jsonrpc(
+            &json!({"jsonrpc":"2.0","id":7,"method":"prompts/list"}),
+            &db,
+            Path::new(""),
+            &td,
+            &ro,
+        )
+        .await;
+        assert_eq!(plist["result"]["prompts"][0]["name"], "curate_tonight_by_palette");
+
+        let pget = handle_mcp_jsonrpc(
+            &json!({
+                "jsonrpc":"2.0","id":8,"method":"prompts/get",
+                "params":{"name":"curate_tonight_by_palette","arguments":{"mood":"neon rain","hex":"#1b3a5c","limit":"4"}}
+            }),
+            &db,
+            Path::new(""),
+            &td,
+            &ro,
+        )
+        .await;
+        let msg_txt = pget["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(msg_txt.contains("#1b3a5c") && msg_txt.contains("neon rain"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

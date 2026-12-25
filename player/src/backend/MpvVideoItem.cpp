@@ -49,6 +49,10 @@ public:
         : m_bridge(std::move(bridge)) {}
 
     ~MpvFboRenderer() override {
+        if (m_swapConn) {
+            QObject::disconnect(m_swapConn);
+            m_swapConn = {};
+        }
         if (m_renderCtx) {
             mpv_render_context_set_update_callback(m_renderCtx, nullptr, nullptr);
             mpv_render_context_free(m_renderCtx);
@@ -140,7 +144,13 @@ public:
         };
 
         mpv_render_context_render(m_renderCtx, params);
-        mpv_render_context_report_swap(m_renderCtx);
+        // Report swap AFTER actual QQuickWindow::frameSwapped (not before eglSwapBuffers!)
+        // for accurate libmpv 60p/240Hz frame pacing; fall back to immediate report if detached.
+        if (m_swapConn) {
+            m_pendingSwapReport.store(true, std::memory_order_release);
+        } else {
+            mpv_render_context_report_swap(m_renderCtx);
+        }
         QQuickOpenGLUtils::resetOpenGLState();
 
         // Measure REAL GPU swap cadence directly on the render thread (mutex-guarded shared_ptr, ZERO UB!)
@@ -155,6 +165,21 @@ public:
         auto *typed = static_cast<MpvVideoItem *>(item);
         if (typed) {
             m_bridge = typed->bridge();
+            QQuickWindow *win = typed->window();
+            if (win != m_attachedWindow) {
+                if (m_swapConn) {
+                    QObject::disconnect(m_swapConn);
+                    m_swapConn = {};
+                }
+                m_attachedWindow = win;
+                if (win) {
+                    m_swapConn = QObject::connect(win, &QQuickWindow::frameSwapped, win, [this]() {
+                        if (m_renderCtx && m_pendingSwapReport.exchange(false, std::memory_order_acq_rel)) {
+                            mpv_render_context_report_swap(m_renderCtx);
+                        }
+                    }, Qt::DirectConnection);
+                }
+            }
         }
     }
 
@@ -163,6 +188,9 @@ private:
     mpv_render_context *m_renderCtx = nullptr;
     CallbackContext *m_cbCtx = nullptr;
     GLenum m_fboInternalFormat = GL_RGBA16F;
+    QQuickWindow *m_attachedWindow = nullptr;
+    QMetaObject::Connection m_swapConn;
+    std::atomic<bool> m_pendingSwapReport{false};
 };
 
 } // namespace

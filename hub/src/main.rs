@@ -1,6 +1,8 @@
 mod api;
 mod db;
+mod keyring;
 mod mcp;
+mod sandbox;
 mod scanner;
 mod vfs;
 
@@ -139,6 +141,8 @@ async fn wait_for_shutdown_signal() {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    sandbox::raise_nofile_limit();
+
     let args: Vec<String> = std::env::args().collect();
     let stdio_mcp = args.iter().any(|a| a == "--mcp-stdio");
 
@@ -156,8 +160,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let rdir = runtime_dir();
     let _ = std::fs::create_dir_all(&rdir);
-    let hub_sock = rdir.join("lumacinema-hub.sock");
+    let hub_sock = resolve_hub_socket_path(&rdir);
+    if let Some(parent) = hub_sock.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let verify_sock = rdir.join("lumacinema-verify.sock");
+
+    #[cfg(target_os = "linux")]
+    if !stdio_mcp {
+        let abi = sandbox::landlock_abi_version();
+        if abi >= 1 {
+            eprintln!("[luma-hub] Landlock LSM ABI v{abi} enabled for FFmpeg/ffprobe child sandboxing");
+        }
+    }
 
     let init_ro = db
         .get_all_settings()
@@ -233,9 +248,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    sandbox::sd_notify_stopping();
     let _ = db_shutdown.checkpoint_wal();
     let _ = std::fs::remove_file(&hub_sock);
     Ok(())
+}
+
+fn resolve_hub_socket_path_from(runtime_dir: &Path, custom_env: Option<&str>) -> PathBuf {
+    if let Some(raw) = custom_env {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    runtime_dir.join("lumacinema-hub.sock")
+}
+
+fn resolve_hub_socket_path(runtime_dir: &Path) -> PathBuf {
+    let custom = std::env::var("LUMA_HUB_SOCKET").ok();
+    resolve_hub_socket_path_from(runtime_dir, custom.as_deref())
 }
 
 #[cfg(test)]
@@ -263,5 +294,22 @@ mod tests {
         let meta2 = std::fs::metadata(dir.join("mcp.token")).unwrap();
         assert_eq!(meta2.permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_socket_path_honors_luma_hub_socket_override() {
+        let rdir = Path::new("/run/user/1000");
+        assert_eq!(
+            resolve_hub_socket_path_from(rdir, None),
+            PathBuf::from("/run/user/1000/lumacinema-hub.sock")
+        );
+        assert_eq!(
+            resolve_hub_socket_path_from(rdir, Some("  ")),
+            PathBuf::from("/run/user/1000/lumacinema-hub.sock")
+        );
+        assert_eq!(
+            resolve_hub_socket_path_from(rdir, Some("/tmp/custom-luma/hub.sock")),
+            PathBuf::from("/tmp/custom-luma/hub.sock")
+        );
     }
 }

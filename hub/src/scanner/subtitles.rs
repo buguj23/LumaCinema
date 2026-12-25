@@ -1,12 +1,33 @@
 use crate::db::{LibraryDb, SubtitleCue};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command as TokioCommand;
 
-const MAX_SUBTITLE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SUBTITLE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CUES_PER_MEDIA: usize = 5000;
 const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt"];
+
+fn has_ass_drawing_tag(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'\\' && (bytes[i + 1] == b'p' || bytes[i + 1] == b'P') {
+            let d = bytes[i + 2];
+            if (b'1'..=b'9').contains(&d) {
+                // Ensure it is not a longer tag name (e.g. only digits/tag terminator after \pN)
+                let next_ok = i + 3 >= bytes.len()
+                    || !bytes[i + 3].is_ascii_alphabetic();
+                if next_ok {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
 
 fn strip_markup(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -153,17 +174,29 @@ pub fn parse_srt_or_vtt(content: &str) -> Vec<SubtitleCue> {
     cues
 }
 
-/// Parses `.ass` / `.ssa` subtitle text into clean dialogue cues (ignores vector drawing lines).
-pub fn parse_ass(content: &str) -> Vec<SubtitleCue> {
-    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+/// Parses `.ass` / `.ssa` subtitle lines from a streaming reader (low memory even on 32 MiB effects ASS!).
+fn parse_ass_lines<I, S>(lines: I) -> Vec<SubtitleCue>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut in_events = false;
     let mut start_col = 1usize;
     let mut end_col = 2usize;
     let mut text_col = 9usize;
     let mut cues: Vec<SubtitleCue> = Vec::new();
+    let mut first_line = true;
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
+    for raw_item in lines {
+        let mut line_str = raw_item.as_ref();
+        if first_line {
+            line_str = line_str.strip_prefix('\u{feff}').unwrap_or(line_str);
+            first_line = false;
+        }
+        let line = line_str.trim();
+        if line.is_empty() {
+            continue;
+        }
         if line.starts_with('[') && line.ends_with(']') {
             in_events = line.eq_ignore_ascii_case("[Events]");
             continue;
@@ -197,8 +230,8 @@ pub fn parse_ass(content: &str) -> Vec<SubtitleCue> {
             continue;
         }
         let raw_text = fields[text_col];
-        // Skip ASS vector drawing paths (\p1..\p9)
-        if raw_text.contains("\\p1") || raw_text.contains("\\p2") || raw_text.contains("\\p4") {
+        // Skip ASS vector drawing paths (\p1..\p9) immediately before allocating/stripping markup
+        if has_ass_drawing_tag(raw_text) {
             continue;
         }
         let (Some(start_sec), Some(end_sec)) = (
@@ -229,12 +262,129 @@ pub fn parse_ass(content: &str) -> Vec<SubtitleCue> {
     cues
 }
 
+/// Parses `.ass` / `.ssa` subtitle text into clean dialogue cues (ignores vector drawing lines).
+pub fn parse_ass(content: &str) -> Vec<SubtitleCue> {
+    parse_ass_lines(content.lines())
+}
+
+fn parse_ass_file_streaming(path: &Path) -> Option<Vec<SubtitleCue>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bom = [0u8; 2];
+    let n = file.read(&mut bom).ok()?;
+    if n >= 2 && (bom == [0xFF, 0xFE] || bom == [0xFE, 0xFF]) {
+        return None; // Let UTF-16 path handle BOM decoding
+    }
+    drop(file);
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::with_capacity(512);
+    let mut in_events = false;
+    let mut start_col = 1usize;
+    let mut end_col = 2usize;
+    let mut text_col = 9usize;
+    let mut cues: Vec<SubtitleCue> = Vec::new();
+    let mut first_line = true;
+
+    loop {
+        buf.clear();
+        let read_n = reader.read_until(b'\n', &mut buf).ok()?;
+        if read_n == 0 {
+            break;
+        }
+        // Fast raw-byte reject of huge vector-drawing lines before UTF-8 validation/allocation!
+        if in_events && buf.len() > 256 && buf.windows(3).any(|w| w[0] == b'\\' && (w[1] == b'p' || w[1] == b'P') && (b'1'..=b'9').contains(&w[2])) {
+            continue;
+        }
+        let line_cow = String::from_utf8_lossy(&buf);
+        let mut line_str = line_cow.as_ref();
+        if first_line {
+            line_str = line_str.strip_prefix('\u{feff}').unwrap_or(line_str);
+            first_line = false;
+        }
+        let line = line_str.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_events = line.eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(fmt) = line
+            .strip_prefix("Format:")
+            .or_else(|| line.strip_prefix("format:"))
+        {
+            for (idx, field) in fmt.split(',').enumerate() {
+                let f = field.trim().to_ascii_lowercase();
+                match f.as_str() {
+                    "start" => start_col = idx,
+                    "end" => end_col = idx,
+                    "text" => text_col = idx,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let Some(rest) = line
+            .strip_prefix("Dialogue:")
+            .or_else(|| line.strip_prefix("dialogue:"))
+        else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.splitn(text_col + 1, ',').collect();
+        if fields.len() <= text_col || fields.len() <= start_col || fields.len() <= end_col {
+            continue;
+        }
+        let raw_text = fields[text_col];
+        if has_ass_drawing_tag(raw_text) {
+            continue;
+        }
+        let (Some(start_sec), Some(end_sec)) = (
+            parse_timestamp_sec(fields[start_col]),
+            parse_timestamp_sec(fields[end_col]),
+        ) else {
+            continue;
+        };
+        let clean = strip_markup(raw_text);
+        if clean.chars().count() < 2 {
+            continue;
+        }
+        if let Some(last) = cues.last()
+            && last.text == clean
+            && (start_sec - last.start_sec).abs() < 1.0
+        {
+            continue;
+        }
+        cues.push(SubtitleCue {
+            start_sec,
+            end_sec: end_sec.max(start_sec),
+            text: clean,
+        });
+        if cues.len() >= MAX_CUES_PER_MEDIA {
+            break;
+        }
+    }
+    Some(cues)
+}
+
 pub fn parse_subtitle_file(path: &Path) -> Vec<SubtitleCue> {
     let Ok(meta) = std::fs::metadata(path) else {
         return Vec::new();
     };
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SUBTITLE_FILE_BYTES {
         return Vec::new();
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if (ext == "ass" || ext == "ssa")
+        && let Some(cues) = parse_ass_file_streaming(path)
+    {
+        return cues;
     }
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
@@ -256,11 +406,6 @@ pub fn parse_subtitle_file(path: &Path) -> Vec<SubtitleCue> {
         String::from_utf8_lossy(&bytes).into_owned()
     };
 
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
     if ext == "ass" || ext == "ssa" {
         parse_ass(&content)
     } else {
@@ -354,6 +499,7 @@ async fn extract_embedded_subtitles_async(media_path: &Path) -> Vec<SubtitleCue>
             "srt",
             "pipe:1",
         ]);
+    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[]);
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await else {
         return Vec::new();
     };
@@ -407,9 +553,18 @@ pub async fn index_media_subtitles_async(
 }
 
 /// Extracts a curated 5-color perceptual Oklab palette from a still image (sorted dark → light).
+/// Uses zero-subprocess in-process JPEG/PNG/WebP decoding (<1 ms), with Landlocked ffmpeg fallback.
 pub async fn extract_frame_palette_5_async(img_path: &Path) -> Vec<String> {
     if !img_path.is_file() {
         return Vec::new();
+    }
+    let ip_c = img_path.to_path_buf();
+    if let Ok(Some(rgb)) =
+        tokio::task::spawn_blocking(move || super::imgdecode::decode_image_to_small_rgb24(&ip_c, 32, 18))
+            .await
+        && rgb.len() >= 15
+    {
+        return extract_palette_5_from_rgb(&rgb);
     }
     let raw = img_path.to_string_lossy();
     let input_arg = if raw.starts_with("file:") {
@@ -437,6 +592,7 @@ pub async fn extract_frame_palette_5_async(img_path: &Path) -> Vec<String> {
             "rgb24",
             "pipe:1",
         ]);
+    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[img_path], &[]);
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
         return Vec::new();
     };
@@ -544,11 +700,45 @@ mod tests {
 
     #[test]
     fn parses_ass_dialogues_and_skips_drawings() {
-        let sample = "[Script Info]\nTitle: Test\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:12.40,0:00:15.80,Default,,0,0,0,,{\\fad(200,200)}如果有多一张船票\\N你会不会跟我走\nDialogue: 0,0:00:16.00,0:00:18.00,Draw,,0,0,0,,{\\p1}m 0 0 l 100 100\n";
+        let sample = "[Script Info]\nTitle: Test\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:12.40,0:00:15.80,Default,,0,0,0,,{\\pos(640,500)\\fad(200,200)}如果有多一张船票\\N你会不会跟我走\nDialogue: 0,0:00:16.00,0:00:18.00,Draw,,0,0,0,,{\\p1}m 0 0 l 100 100\nDialogue: 0,0:00:18.00,0:00:20.00,Draw2,,0,0,0,,{\\an7\\p3}m 0 0 l 50 50\n";
         let cues = parse_ass(sample);
         assert_eq!(cues.len(), 1);
         assert!((cues[0].start_sec - 12.4).abs() < 1e-6);
         assert_eq!(cues[0].text, "如果有多一张船票 你会不会跟我走");
+    }
+
+    #[test]
+    fn parses_large_10mb_effects_ass_file_streaming_without_dropping_dialogues() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("luma_large_ass_{}.ass", std::process::id()));
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            let mut w = std::io::BufWriter::new(f);
+            writeln!(w, "[Script Info]\nTitle: Heavy FX\n[Events]").unwrap();
+            writeln!(w, "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text").unwrap();
+            writeln!(w, "Dialogue: 0,0:00:10.00,0:00:14.00,Default,,0,0,0,,{{\\pos(960,980)}}芙莉莲的千年之旅开始了").unwrap();
+            // Write ~9.6 MiB of \p1 vector drawing curves (exceeding old 8 MiB hard cap!)
+            let draw_payload = "m 0 0 b 10 20 30 40 50 60 ".repeat(40);
+            for i in 0..9500 {
+                writeln!(
+                    w,
+                    "Dialogue: 0,0:01:00.{:02},0:01:01.{:02},FX,,0,0,0,,{{\\p1}}{}",
+                    i % 100,
+                    (i + 1) % 100,
+                    draw_payload
+                )
+                .unwrap();
+            }
+            writeln!(w, "Dialogue: 0,0:21:30.50,0:21:34.00,Default,,0,0,0,,葬送的芙莉莲终章台词").unwrap();
+        }
+        let sz = std::fs::metadata(&path).unwrap().len();
+        assert!(sz > 9 * 1024 * 1024, "Expected >9 MiB ASS test fixture, got {sz}");
+
+        let cues = parse_subtitle_file(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cues.len(), 2, "Expected 2 dialogue cues skipping all \\p1 drawings");
+        assert_eq!(cues[0].text, "芙莉莲的千年之旅开始了");
+        assert_eq!(cues[1].text, "葬送的芙莉莲终章台词");
     }
 
     #[test]

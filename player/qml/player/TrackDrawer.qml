@@ -13,6 +13,25 @@ GlassIsland {
     signal tabSelected(string tab)
     signal loadExternalSubtitleRequested()
 
+    function formatTrackLabel(m, fallback) {
+        if (!m) return fallback
+        var parts = []
+        if (m.title && String(m.title).trim().length > 0) parts.push(String(m.title).trim())
+        if (m.lang && String(m.lang).trim().length > 0) {
+            var langStr = String(m.lang).trim().toUpperCase()
+            if (parts.length === 0 || parts[0].toUpperCase().indexOf(langStr) < 0) parts.push(langStr)
+        }
+        if (m.codec && String(m.codec).trim().length > 0) parts.push(String(m.codec).trim().toUpperCase())
+        if (m["demux-channel-count"] && Number(m["demux-channel-count"]) > 0) {
+            var ch = Number(m["demux-channel-count"])
+            parts.push(ch === 2 ? "2.0" : (ch === 6 ? "5.1" : (ch === 8 ? "7.1" : (ch + "ch"))))
+        }
+        if (m.forced) parts.push("强制")
+        else if (m["default"]) parts.push("默认")
+        if (m.external) parts.push("外挂")
+        return "#" + m.id + "  " + (parts.length > 0 ? parts.join(" · ") : fallback)
+    }
+
     // Reusable tactile stepper row (crisp outlined pill buttons + tabular mono readout)
     component StepperRow: Item {
         id: sr
@@ -133,7 +152,7 @@ GlassIsland {
                             required property var modelData
                             width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                             active: player.activeSubtitleTrack === modelData.id
-                            label: "#" + modelData.id + "  " + (modelData.title || modelData.lang || modelData.codec || "字幕")
+                            label: drawer.formatTrackLabel(modelData, "字幕")
                             onClicked: player.selectSubtitleTrack(modelData.id)
                         }
                     }
@@ -170,7 +189,7 @@ GlassIsland {
                             visible: modelData.id !== player.activeSubtitleTrack
                             width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                             active: player.secondarySubtitleTrack === modelData.id
-                            label: "#" + modelData.id + "  " + (modelData.title || modelData.lang || modelData.codec || "字幕")
+                            label: drawer.formatTrackLabel(modelData, "字幕")
                             onClicked: player.selectSecondarySubtitleTrack(modelData.id)
                         }
                     }
@@ -347,6 +366,24 @@ GlassIsland {
                             onSelected: function(v) { player.setSecondarySubPos(v); hub.setSetting("secondarySubPos", v) }
                         }
                     }
+
+                    // Subtitle character encoding selector (prevents GBK / Big5 / Shift-JIS mojibake!)
+                    Column {
+                        width: parent.width; spacing: 5
+                        Text { text: "外挂字幕字符编码"; color: "#cfd5e0"; font.pixelSize: 11 }
+                        SegmentedControl {
+                            width: parent.width; onDarkSurface: true
+                            currentValue: player.subCodepage
+                            options: [
+                                { value: "auto",      label: "自动" },
+                                { value: "utf-8",     label: "UTF-8" },
+                                { value: "gb18030",   label: "GB18030" },
+                                { value: "big5",      label: "Big5" },
+                                { value: "shift-jis", label: "Shift-JIS" }
+                            ]
+                            onSelected: function(v) { player.setSubCodepage(v); hub.setSetting("subCodepage", v) }
+                        }
+                    }
                 }
             }
 
@@ -373,7 +410,7 @@ GlassIsland {
                             required property var modelData
                             width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                             active: player.activeAudioTrack === modelData.id
-                            label: "#" + modelData.id + "  " + (modelData.title || modelData.lang || modelData.codec || "音轨")
+                            label: drawer.formatTrackLabel(modelData, "音轨")
                             onClicked: player.selectAudioTrack(modelData.id)
                         }
                     }
@@ -406,7 +443,29 @@ GlassIsland {
 
                 Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
 
-                Text { text: "画面比例 · 缩放 · 解码"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
+                Text { text: "画面比例 · 缩放 · 去交错 · 逐帧"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
+                Item {
+                    width: parent.width; height: 28
+                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "实时去交错 (Deinterlace)"; color: "#cfd5e0"; font.pixelSize: 12 }
+                    ToggleSwitch {
+                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
+                        checked: player.deinterlace
+                        onToggled: function(v) { player.setDeinterlace(v) }
+                    }
+                }
+                Row {
+                    width: parent.width; spacing: 8
+                    IconButton {
+                        width: (parent.width - 8) / 2; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
+                        label: "‹ 上一帧 (,)"
+                        onClicked: player.frameStepBackward()
+                    }
+                    IconButton {
+                        width: (parent.width - 8) / 2; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
+                        label: "下一帧 (.) ›"
+                        onClicked: player.frameStepForward()
+                    }
+                }
                 SegmentedControl {
                     width: parent.width; onDarkSurface: true
                     currentValue: player.aspectMode

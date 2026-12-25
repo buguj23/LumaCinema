@@ -25,18 +25,43 @@ double srgbToLinear(double s) {
     return (s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4);
 }
 
-qint64 readVmRssKB() {
-    QFile f(QStringLiteral("/proc/self/status"));
-    if (!f.open(QIODevice::ReadOnly)) return 0;
-    const QList<QByteArray> lines = f.readAll().split('\n');
-    for (const QByteArray &line : lines) {
-        if (line.startsWith("VmRSS:")) {
-            const QByteArray rest = line.mid(6).trimmed();
-            const int sp = rest.indexOf(' ');
-            return (sp > 0 ? rest.left(sp) : rest).toLongLong();
+struct ProcStats {
+    qint64 rssKB = 0;
+    qint64 pssKB = 0;
+    int threads = 0;
+    int fdCount = 0;
+};
+
+ProcStats readProcessStats() {
+    ProcStats st;
+    QFile fStatus(QStringLiteral("/proc/self/status"));
+    if (fStatus.open(QIODevice::ReadOnly)) {
+        for (const QByteArray &line : fStatus.readAll().split('\n')) {
+            if (line.startsWith("VmRSS:")) {
+                const QByteArray rest = line.mid(6).trimmed();
+                const int sp = rest.indexOf(' ');
+                st.rssKB = (sp > 0 ? rest.left(sp) : rest).toLongLong();
+            } else if (line.startsWith("Threads:")) {
+                st.threads = line.mid(8).trimmed().toInt();
+            }
         }
     }
-    return 0;
+    QFile fSmaps(QStringLiteral("/proc/self/smaps_rollup"));
+    if (fSmaps.open(QIODevice::ReadOnly)) {
+        for (const QByteArray &line : fSmaps.readAll().split('\n')) {
+            if (line.startsWith("Pss:")) {
+                const QByteArray rest = line.mid(4).trimmed();
+                const int sp = rest.indexOf(' ');
+                st.pssKB = (sp > 0 ? rest.left(sp) : rest).toLongLong();
+                break;
+            }
+        }
+    }
+    QDir fdDir(QStringLiteral("/proc/self/fd"));
+    if (fdDir.exists()) {
+        st.fdCount = static_cast<int>(fdDir.entryList(QDir::NoDotAndDotDot | QDir::AllEntries).size());
+    }
+    return st;
 }
 
 } // namespace
@@ -202,12 +227,26 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
         return m_player ? QJsonObject::fromVariantMap(m_player->inspectColorPipeline()) : QJsonObject{};
     }
     if (method == QStringLiteral("dump_process_stats")) {
-        const qint64 rssKB = readVmRssKB();
-        return QJsonObject{
+        const ProcStats st = readProcessStats();
+        QJsonObject out{
             {QStringLiteral("ok"), true},
-            {QStringLiteral("rssMB"), static_cast<double>(rssKB) / 1024.0},
+            {QStringLiteral("rssMB"), static_cast<double>(st.rssKB) / 1024.0},
+            {QStringLiteral("pssMB"), static_cast<double>(st.pssKB) / 1024.0},
+            {QStringLiteral("threads"), st.threads},
+            {QStringLiteral("fdCount"), st.fdCount},
             {QStringLiteral("engineActive"), m_player ? m_player->engineActive() : false},
         };
+        if (m_player) {
+            const QVariantMap ft = m_player->dumpFrameTimings();
+            const QVariantMap vk = ft.value(QStringLiteral("vulkan")).toMap();
+            if (vk.contains(QStringLiteral("vramTotalMB"))) {
+                out[QStringLiteral("vramTotalMB")] = vk.value(QStringLiteral("vramTotalMB")).toDouble();
+                out[QStringLiteral("vramUsedMB")] = vk.value(QStringLiteral("vramUsedMB")).toDouble();
+                out[QStringLiteral("vramBudgetMB")] = vk.value(QStringLiteral("vramBudgetMB")).toDouble();
+                out[QStringLiteral("vramAvailableMB")] = vk.value(QStringLiteral("vramAvailableMB")).toDouble();
+            }
+        }
+        return out;
     }
     if (method == QStringLiteral("player_command") && m_player) {
         const QString action = params.value(QStringLiteral("action")).toString();

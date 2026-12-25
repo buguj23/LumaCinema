@@ -96,6 +96,21 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(bool hwdecEnabled READ hwdecEnabled WRITE setHwdecEnabled NOTIFY mediaInfoChanged)
     Q_PROPERTY(QString endAction READ endAction WRITE setEndAction NOTIFY playbackStateChanged)
     Q_PROPERTY(QString screenshotMode READ screenshotMode WRITE setScreenshotMode NOTIFY playbackStateChanged)
+    Q_PROPERTY(QString screenshotFormat READ screenshotFormat WRITE setScreenshotFormat NOTIFY playbackStateChanged)
+    Q_PROPERTY(QString screenshotDir READ screenshotDir WRITE setScreenshotDir NOTIFY playbackStateChanged)
+    Q_PROPERTY(bool deinterlace READ deinterlace WRITE setDeinterlace NOTIFY pictureChanged)
+    Q_PROPERTY(int brightness READ brightness WRITE setBrightness NOTIFY pictureChanged)
+    Q_PROPERTY(int contrast READ contrast WRITE setContrast NOTIFY pictureChanged)
+    Q_PROPERTY(int saturation READ saturation WRITE setSaturation NOTIFY pictureChanged)
+    Q_PROPERTY(int hue READ hue WRITE setHue NOTIFY pictureChanged)
+    Q_PROPERTY(int gammaAdjust READ gammaAdjust WRITE setGammaAdjust NOTIFY pictureChanged)
+    Q_PROPERTY(QString subCodepage READ subCodepage WRITE setSubCodepage NOTIFY timingOffsetChanged)
+    Q_PROPERTY(QString preferredAudioLang READ preferredAudioLang WRITE setPreferredAudioLang NOTIFY audioStateChanged)
+    Q_PROPERTY(QString preferredSubLang READ preferredSubLang WRITE setPreferredSubLang NOTIFY timingOffsetChanged)
+    Q_PROPERTY(int localCacheMB READ localCacheMB WRITE setLocalCacheMB NOTIFY playbackStateChanged)
+    Q_PROPERTY(int remoteCacheMB READ remoteCacheMB WRITE setRemoteCacheMB NOTIFY playbackStateChanged)
+    Q_PROPERTY(QString queueLoopMode READ queueLoopMode WRITE setQueueLoopMode NOTIFY queueChanged)
+    Q_PROPERTY(bool rifeEmbeddedSupported READ rifeEmbeddedSupported CONSTANT)
 
     // Cinema HDR Tone-Mapping, Look & Real Post-Processing Properties
     Q_PROPERTY(QString toneMode READ toneMode WRITE setToneMode NOTIFY enhanceChanged)
@@ -218,6 +233,21 @@ public:
     bool hwdecEnabled() const { return m_hwdecEnabled; }
     QString endAction() const { return m_endAction; }
     QString screenshotMode() const { return m_screenshotMode; }
+    QString screenshotFormat() const { return m_screenshotFormat; }
+    QString screenshotDir() const { return m_screenshotDir; }
+    bool deinterlace() const { return m_deinterlace; }
+    int brightness() const { return m_brightness; }
+    int contrast() const { return m_contrast; }
+    int saturation() const { return m_saturation; }
+    int hue() const { return m_hue; }
+    int gammaAdjust() const { return m_gammaAdjust; }
+    QString subCodepage() const { return m_subCodepage; }
+    QString preferredAudioLang() const { return m_preferredAudioLang; }
+    QString preferredSubLang() const { return m_preferredSubLang; }
+    int localCacheMB() const { return m_localCacheMB; }
+    int remoteCacheMB() const { return m_remoteCacheMB; }
+    QString queueLoopMode() const { return m_queueLoopMode; }
+    bool rifeEmbeddedSupported() const;
 
     QString toneMode() const { return m_toneMode; }
     QString toneMapping() const { return m_toneMapping; }
@@ -343,6 +373,25 @@ public:
     Q_INVOKABLE void setHwdecEnabled(bool enabled);
     Q_INVOKABLE void setEndAction(const QString &action);
     Q_INVOKABLE void setScreenshotMode(const QString &mode);
+    Q_INVOKABLE void setScreenshotFormat(const QString &fmt);
+    Q_INVOKABLE void setScreenshotDir(const QString &dir);
+    Q_INVOKABLE void setDeinterlace(bool enabled);
+    Q_INVOKABLE void setBrightness(int v);
+    Q_INVOKABLE void setContrast(int v);
+    Q_INVOKABLE void setSaturation(int v);
+    Q_INVOKABLE void setHue(int v);
+    Q_INVOKABLE void setGammaAdjust(int v);
+    Q_INVOKABLE void resetPictureAdjustments();
+    Q_INVOKABLE void frameStepForward();
+    Q_INVOKABLE void frameStepBackward();
+    Q_INVOKABLE void setSubCodepage(const QString &cp);
+    Q_INVOKABLE void setPreferredAudioLang(const QString &langs);
+    Q_INVOKABLE void setPreferredSubLang(const QString &langs);
+    Q_INVOKABLE void setLocalCacheMB(int mb);
+    Q_INVOKABLE void setRemoteCacheMB(int mb);
+    Q_INVOKABLE void setQueueLoopMode(const QString &mode);
+    Q_INVOKABLE void removeQueueIndex(int index);
+    Q_INVOKABLE void moveQueueItem(int fromIndex, int toIndex);
     Q_INVOKABLE void selectAudioTrack(int trackId);
     Q_INVOKABLE void selectSubtitleTrack(int trackId);
     Q_INVOKABLE void selectSecondarySubtitleTrack(int trackId);
@@ -533,6 +582,20 @@ private:
     bool m_hwdecEnabled = true;
     QString m_endAction = QStringLiteral("pause");
     QString m_screenshotMode = QStringLiteral("save");
+    QString m_screenshotFormat = QStringLiteral("png");
+    QString m_screenshotDir;
+    bool m_deinterlace = false;
+    int m_brightness = 0;
+    int m_contrast = 0;
+    int m_saturation = 0;
+    int m_hue = 0;
+    int m_gammaAdjust = 0;
+    QString m_subCodepage = QStringLiteral("auto");
+    QString m_preferredAudioLang = QStringLiteral("ja,jpn,zh,chi,en,eng");
+    QString m_preferredSubLang = QStringLiteral("zh,chi,chs,cht,zho,en,eng");
+    int m_localCacheMB = 64;
+    int m_remoteCacheMB = 192;
+    QString m_queueLoopMode = QStringLiteral("off");
 
     // Cinema HDR Tone Look & Enhance state
     QString m_toneMode = QStringLiteral("standard");

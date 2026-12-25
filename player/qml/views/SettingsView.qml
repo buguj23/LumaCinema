@@ -25,11 +25,17 @@ Item {
     }
 
     onActiveSectionChanged: {
-        if (activeSection === "library") vulkan.ensureInitialized()
+        if (activeSection === "library") {
+            vulkan.ensureInitialized()
+            hub.refreshCacheStats()
+        }
         if (activeSection === "ai") hub.refreshMcpInfo()
     }
     onShowHardwareChanged: {
-        if (showHardware) vulkan.ensureInitialized()
+        if (showHardware) {
+            vulkan.ensureInitialized()
+            hub.refreshCacheStats()
+        }
     }
     onShowAiChanged: {
         if (showAi) hub.refreshMcpInfo()
@@ -44,10 +50,10 @@ Item {
     readonly property bool showAppearanceTheme: (activeSection === "appearance" || searching) && matches("外观 主题 浅色 深色 跟随系统 首页样式 欢迎页 片库 媒体中心 theme dark light system home")
     readonly property bool showAppearanceAccent: (activeSection === "appearance" || searching) && matches("强调色 颜色 hex accent color")
     readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 模糊 毛玻璃 blur motion")
-    readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 色域 dp3 display p3 srgb adobe bt2020 icc 显示器 色彩管理 校色 观感 标准 层次 明亮 动态 快进 步长 字幕 硬解 软解 自动连播 播完 截图 全屏 隐藏 gamut color profile")
+    readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 色域 dp3 display p3 srgb adobe bt2020 icc 显示器 色彩管理 校色 观感 标准 层次 明亮 动态 快进 步长 字幕 编码 音轨 语言 缓存 缓冲 超分 着色器 补帧 硬解 软解 自动连播 播完 截图 格式 png webp jxl 全屏 隐藏 gamut color profile")
     readonly property bool showShortcuts: (activeSection === "shortcuts" || searching) && matches("快捷键 热键 键盘 空格 方向键 倍速 全屏 截图 示波器 shortcut key")
-    readonly property bool showAudio: (activeSection === "audio" || searching) && matches("音频 pipewire 直通 深夜 对白 耳机 空间 声道 passthrough night")
-    readonly property bool showHardware: (activeSection === "library" || searching) && matches("硬件 vulkan 显卡 显存 vram gpu 解码")
+    readonly property bool showAudio: (activeSection === "audio" || searching) && matches("音频 pipewire 直通 深夜 对白 耳机 空间 声道 响度 均衡 重采样 soxr loudnorm sofa hrtf bs2b passthrough night")
+    readonly property bool showHardware: (activeSection === "library" || searching) && matches("硬件 vulkan 显卡 显存 vram gpu 解码 wayland 片库 目录 缓存 清理 符号链接 symlink cache")
     readonly property bool showAi: (activeSection === "ai" || searching) && matches("ai mcp token 接口 助手 只读 curl")
     readonly property bool showAbout: (activeSection === "about" || searching) && matches("关于 版本 重置 恢复默认 about version reset")
 
@@ -64,120 +70,132 @@ Item {
             eyebrow: ""
             title: "影院设置"
             subtitle: (displayColor ? ("当前显示：" + displayColor.summaryTag + " · ") : "")
-                      + "外观、色彩管理、PipeWire 音频与本机 MCP 接口"
+                      + "外观、色彩管理、PipeWire 音频、硬件维护与 MCP 接口"
             accentTint: "#3a4152"
             sidePadding: 28
-
-            Rectangle {
-                width: Math.min(240, settingsView.width * 0.28); height: 32; radius: 16
-                color: Theme.darkMode ? "#22ffffff" : "#ffffff"; border.width: 1
-                border.color: setSearch.activeFocus
-                              ? (Theme.darkMode ? "#90ffffff" : Theme.accent)
-                              : (Theme.darkMode ? "#26ffffff" : Theme.borderSubtle)
-                Row {
-                    anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
-                    VectorIcon { name: "search"; size: 13; color: Theme.darkMode ? "#cfd4de" : Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
-                    TextInput {
-                        id: setSearch
-                        width: parent.width - 24; anchors.verticalCenter: parent.verticalCenter
-                        color: Theme.darkMode ? "#f5f4f0" : Theme.ink1; font.pixelSize: 12; clip: true
-                        activeFocusOnTab: true
-                        Accessible.role: Accessible.EditableText
-                        Accessible.name: "搜索设置项"
-                        onTextChanged: settingsView.filterText = text
-                        Text { visible: setSearch.text.length === 0; text: "搜索设置"; color: Theme.darkMode ? "#9ba3b2" : Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
-                    }
-                }
-            }
         }
 
     Row {
         width: parent.width
         height: Math.max(200, parent.height - settingsHeader.height)
 
-        // Left Category Nav with fluid Spring-Gliding Active Pill
+        // Left Category Nav with dedicated Settings filter box (avoids stacking two search pills under TopBar!)
         Item {
-            width: 204; height: parent.height
-            Item {
+            width: 212; height: parent.height
+            Column {
                 anchors.fill: parent; anchors.leftMargin: 20; anchors.rightMargin: 12; anchors.topMargin: 16
+                spacing: 12
 
-                readonly property int activeCatIdx: {
-                    if (settingsView.searching) return -1
-                    var ids = ["appearance", "playback", "shortcuts", "audio", "library", "ai", "about"]
-                    return ids.indexOf(settingsView.activeSection)
-                }
-
-                // Spring-gliding category highlight capsule
+                // Compact Left-Sidebar Settings Search Input
                 Rectangle {
-                    visible: parent.activeCatIdx >= 0
-                    x: 0
-                    y: Math.max(0, parent.activeCatIdx) * 40
-                    width: parent.width
-                    height: 36
-                    radius: 10
-                    color: Theme.darkMode ? "#1c202a" : Theme.bgRaised
+                    width: parent.width; height: 32; radius: 8
+                    color: Theme.fieldBg
                     border.width: 1
-                    border.color: Theme.darkMode ? "#38ffffff" : Theme.borderSubtle
-                    Behavior on y { enabled: !Theme.reducedMotion; SpringAnimation { spring: 5.0; damping: 0.38; epsilon: 0.25 } }
-
-                    // Left warm gold optical accent bar
-                    Rectangle {
-                        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                        anchors.leftMargin: 3
-                        width: 2.5; height: 16; radius: 1.25
-                        color: Theme.darkMode ? "#e8b44c" : Theme.accent
+                    border.color: setSearch.activeFocus ? Theme.accent : Theme.borderSubtle
+                    Row {
+                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 8; spacing: 7
+                        VectorIcon { name: "search"; size: 12; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
+                        TextInput {
+                            id: setSearch
+                            width: parent.width - (setSearch.text.length > 0 ? 36 : 20)
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: Theme.ink1; font.pixelSize: 12; clip: true
+                            activeFocusOnTab: true
+                            Accessible.role: Accessible.EditableText
+                            Accessible.name: "筛选设置项"
+                            onTextChanged: settingsView.filterText = text
+                            Text { visible: setSearch.text.length === 0; text: "筛选设置项"; color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                        }
+                        VectorIcon {
+                            visible: setSearch.text.length > 0
+                            name: "close"; size: 11; color: Theme.ink3
+                            anchors.verticalCenter: parent.verticalCenter
+                            MouseArea { anchors.fill: parent; anchors.margins: -4; cursorShape: Qt.PointingHandCursor; onClicked: setSearch.text = "" }
+                        }
                     }
                 }
 
-                Column {
-                    width: parent.width; spacing: 4
-                    Repeater {
-                        model: [
-                            { id: "appearance", icon: "palette",    label: "外观与首页" },
-                            { id: "playback",   icon: "play",       label: "播放与 HDR" },
-                            { id: "shortcuts",  icon: "keyboard",   label: "快捷键速查" },
-                            { id: "audio",      icon: "headphones", label: "音频与 PipeWire" },
-                            { id: "library",    icon: "cpu",        label: "硬件与显存" },
-                            { id: "ai",         icon: "bot",        label: "AI MCP 控制台" },
-                            { id: "about",      icon: "info",       label: "关于与重置" }
-                        ]
-                        Item {
-                            id: catBtn
-                            required property var modelData
-                            readonly property bool sel: !settingsView.searching && settingsView.activeSection === modelData.id
-                            width: parent.width; height: 36
-                            activeFocusOnTab: true
-                            Accessible.role: Accessible.PageTab
-                            Accessible.name: modelData.label
-                            function activateSection() {
-                                setSearch.text = ""
-                                settingsView.activeSection = modelData.id
-                                settingsView.sectionSelected(modelData.id)
-                                if (!Theme.reducedMotion) settingsSwapAnim.restart()
-                            }
-                            Keys.onReturnPressed: activateSection()
-                            Keys.onEnterPressed: activateSection()
-                            Keys.onSpacePressed: activateSection()
+                Item {
+                    width: parent.width
+                    height: Math.max(200, parent.height - 44)
 
-                            Rectangle {
-                                anchors.fill: parent; radius: 10
-                                color: (!catBtn.sel && sMa.containsMouse) ? Theme.bgControl : "transparent"
-                                border.width: catBtn.activeFocus ? 1.5 : 0
-                                border.color: Theme.accent
-                                scale: (sMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
-                                Behavior on color { ColorAnimation { duration: Theme.durFast } }
-                                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
-                            }
+                    readonly property int activeCatIdx: {
+                        if (settingsView.searching) return -1
+                        var ids = ["appearance", "playback", "shortcuts", "audio", "library", "ai", "about"]
+                        return ids.indexOf(settingsView.activeSection)
+                    }
 
-                            Row {
-                                anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 10
-                                VectorIcon { name: modelData.icon; size: 15; color: catBtn.sel ? Theme.ink1 : Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
-                                Text { text: modelData.label; color: catBtn.sel ? Theme.ink1 : Theme.ink2; font.pixelSize: 13; font.weight: catBtn.sel ? Font.DemiBold : Font.Normal; anchors.verticalCenter: parent.verticalCenter }
-                            }
-                            MouseArea {
-                                id: sMa
-                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: catBtn.activateSection()
+                    // Critically damped 180ms OutQuint active category pill (zero bounce/jitter)
+                    Rectangle {
+                        visible: parent.activeCatIdx >= 0
+                        x: 0
+                        y: Math.max(0, parent.activeCatIdx) * 40
+                        width: parent.width
+                        height: 36
+                        radius: 10
+                        color: Theme.darkMode ? "#1c202a" : Theme.bgRaised
+                        border.width: 1
+                        border.color: Theme.darkMode ? "#38ffffff" : Theme.borderSubtle
+                        Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutQuint } }
+
+                        Rectangle {
+                            anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                            anchors.leftMargin: 3
+                            width: 2.5; height: 16; radius: 1.25
+                            color: Theme.darkMode ? "#e8b44c" : Theme.accent
+                        }
+                    }
+
+                    Column {
+                        width: parent.width; spacing: 4
+                        Repeater {
+                            model: [
+                                { id: "appearance", icon: "palette",    label: "外观与首页" },
+                                { id: "playback",   icon: "play",       label: "播放与 HDR" },
+                                { id: "shortcuts",  icon: "keyboard",   label: "快捷键速查" },
+                                { id: "audio",      icon: "headphones", label: "音频与 PipeWire" },
+                                { id: "library",    icon: "cpu",        label: "硬件与片库维护" },
+                                { id: "ai",         icon: "bot",        label: "AI MCP 控制台" },
+                                { id: "about",      icon: "info",       label: "关于与重置" }
+                            ]
+                            Item {
+                                id: catBtn
+                                required property var modelData
+                                readonly property bool sel: !settingsView.searching && settingsView.activeSection === modelData.id
+                                width: parent.width; height: 36
+                                activeFocusOnTab: true
+                                Accessible.role: Accessible.PageTab
+                                Accessible.name: modelData.label
+                                function activateSection() {
+                                    setSearch.text = ""
+                                    settingsView.activeSection = modelData.id
+                                    settingsView.sectionSelected(modelData.id)
+                                    if (!Theme.reducedMotion) settingsSwapAnim.restart()
+                                }
+                                Keys.onReturnPressed: activateSection()
+                                Keys.onEnterPressed: activateSection()
+                                Keys.onSpacePressed: activateSection()
+
+                                Rectangle {
+                                    anchors.fill: parent; radius: 10
+                                    color: (!catBtn.sel && sMa.containsMouse) ? Theme.bgControl : "transparent"
+                                    border.width: catBtn.activeFocus ? 1.5 : 0
+                                    border.color: Theme.accent
+                                    scale: (sMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
+                                    Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                                }
+
+                                Row {
+                                    anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 10
+                                    VectorIcon { name: modelData.icon; size: 15; color: catBtn.sel ? Theme.ink1 : Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
+                                    Text { text: modelData.label; color: catBtn.sel ? Theme.ink1 : Theme.ink2; font.pixelSize: 13; font.weight: catBtn.sel ? Font.DemiBold : Font.Normal; anchors.verticalCenter: parent.verticalCenter }
+                                }
+                                MouseArea {
+                                    id: sMa
+                                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: catBtn.activateSection()
+                                }
                             }
                         }
                     }
@@ -187,7 +205,7 @@ Item {
 
         // Right Content with smooth section settle transition
         Flickable {
-            width: parent.width - 204; height: parent.height
+            width: parent.width - 212; height: parent.height
             contentWidth: width; contentHeight: rightCol.implicitHeight + 48
             boundsBehavior: Flickable.StopAtBounds
             clip: true
@@ -732,6 +750,159 @@ Item {
                                 onSelected: function(v) { player.setScreenshotMode(v); hub.setSetting("screenshotMode", v) }
                             }
                         }
+
+                        Item {
+                            width: parent.width; height: Math.max(44, pbFmtCol.implicitHeight + 4)
+                            Column {
+                                id: pbFmtCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 236)
+                                Text { text: "截图导出格式"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "PNG 无损兼容、WebP 轻量、JPEG XL (JXL) 兼顾广色域与体积"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            SegmentedControl {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                width: 222; onDarkSurface: false
+                                currentValue: player.screenshotFormat
+                                options: [{ value: "png", label: "PNG" }, { value: "webp", label: "WebP" }, { value: "jxl", label: "JXL" }]
+                                onSelected: function(v) { player.setScreenshotFormat(v); hub.setSetting("screenshotFormat", v) }
+                            }
+                        }
+
+                        Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
+
+                        Item {
+                            width: parent.width; height: Math.max(44, pbShCol.implicitHeight + 4)
+                            Column {
+                                id: pbShCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 310)
+                                Text { text: "默认神经超分着色器"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "新片起播时自动挂载的 GLSL 超分与色度栈"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            SegmentedControl {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                width: 296; onDarkSurface: false
+                                currentValue: player.shaderPreset
+                                options: [
+                                    { value: "none", label: "原画" },
+                                    { value: "artcnn", label: "ArtCNN" },
+                                    { value: "cunny", label: "CuNNy" },
+                                    { value: "fsrcnnx", label: "FSRCNNX" },
+                                    { value: "cfl", label: "CfL" }
+                                ]
+                                onSelected: function(v) { player.setShaderPreset(v); hub.setSetting("shaderPreset", v) }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width; height: Math.max(44, pbIntCol.implicitHeight + 4)
+                            Column {
+                                id: pbIntCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 270)
+                                Text { text: "默认运动补帧模式"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "防抖动消除 24p 3:2 顿挫；RIFE 光流补帧需切 Vulkan HDR 直出"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            SegmentedControl {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                width: 256; onDarkSurface: false
+                                currentValue: player.interpolationMode
+                                options: [
+                                    { value: "off", label: "关" },
+                                    { value: "oversample", label: "防抖动" },
+                                    { value: "mvtools", label: "MVTools" },
+                                    { value: "rife", label: "RIFE" }
+                                ]
+                                onSelected: function(v) { player.setInterpolationMode(v); hub.setSetting("interpolationMode", v) }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width; height: Math.max(44, pbAlangCol.implicitHeight + 4)
+                            Column {
+                                id: pbAlangCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 270)
+                                Text { text: "首选音轨语言"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "多音轨封装自动选轨优先级"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            SegmentedControl {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                width: 256; onDarkSurface: false
+                                currentValue: player.preferredAudioLang
+                                options: [
+                                    { value: "jpn,ja,zho,chi,zh,eng,en", label: "日/中/英" },
+                                    { value: "zho,chi,zh,cmn,eng,en,jpn,ja", label: "中/英/日" },
+                                    { value: "eng,en,zho,chi,zh,jpn,ja", label: "英/中/日" },
+                                    { value: "", label: "封装默认" }
+                                ]
+                                onSelected: function(v) { player.setPreferredAudioLang(v); hub.setSetting("preferredAudioLang", v) }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width; height: Math.max(44, pbSlangCol.implicitHeight + 4)
+                            Column {
+                                id: pbSlangCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 270)
+                                Text { text: "首选字幕语言"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "内封与外挂字幕自动选轨优先级"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            SegmentedControl {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                width: 256; onDarkSurface: false
+                                currentValue: player.preferredSubLang
+                                options: [
+                                    { value: "chs,sc,zh-hans,zho,chi,zh,cht,tc", label: "简体优先" },
+                                    { value: "cht,tc,zh-hant,zho,chi,zh,chs,sc", label: "繁体优先" },
+                                    { value: "eng,en,zho,chi,zh", label: "英文优先" },
+                                    { value: "jpn,ja,zho,chi,zh", label: "日文优先" }
+                                ]
+                                onSelected: function(v) { player.setPreferredSubLang(v); hub.setSetting("preferredSubLang", v) }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width; height: Math.max(44, pbEncCol.implicitHeight + 4)
+                            Column {
+                                id: pbEncCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 294)
+                                Text { text: "外挂字幕字符编码"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "解决老番 / 港台片源 GBK、Big5、Shift-JIS 字幕乱码"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            SegmentedControl {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                width: 280; onDarkSurface: false
+                                currentValue: player.subCodepage
+                                options: [
+                                    { value: "auto", label: "自动" },
+                                    { value: "utf8", label: "UTF-8" },
+                                    { value: "gb18030", label: "GBK" },
+                                    { value: "big5", label: "Big5" },
+                                    { value: "cp932", label: "SJIS" }
+                                ]
+                                onSelected: function(v) { player.setSubCodepage(v); hub.setSetting("subCodepage", v) }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width; height: Math.max(44, pbBufCol.implicitHeight + 4)
+                            Column {
+                                id: pbBufCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 254)
+                                Text { text: "远程流媒体缓存上限"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "WebDAV / NAS / Jellyfin 高码率 4K Remux 预读内存上限"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            SegmentedControl {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                width: 240; onDarkSurface: false
+                                currentValue: player.remoteCacheMB
+                                options: [
+                                    { value: 64, label: "64 MB" },
+                                    { value: 128, label: "128 MB" },
+                                    { value: 256, label: "256 MB" },
+                                    { value: 512, label: "512 MB" }
+                                ]
+                                onSelected: function(v) { player.setRemoteCacheMB(v); hub.setSetting("remoteCacheMB", String(v)) }
+                            }
+                        }
                     }
                 }
 
@@ -817,18 +988,24 @@ Item {
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
 
                         Item {
-                            width: parent.width; height: Math.max(42, au1Col.implicitHeight + 4)
+                            width: parent.width; height: Math.max(44, au1Col.implicitHeight + 4)
                             Column {
-                                id: au1Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; width: Math.max(120, parent.width - 68)
-                                Text { text: "耳机自然听感 (Bauer 交叉馈送 · bs2b)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
-                                Text { text: "通过 J. Meier 双耳声学模型柔化耳机头中效应，安全兼容 5.1/7.1 电影音轨"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                id: au1Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; width: Math.max(120, parent.width - 240)
+                                Text { text: "耳机双耳空间听感 (bs2b / SOFA HRTF)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
+                                Text { text: "自动检测本机 SOFA HRTF 球谐文件进行双耳卷积，未安装时回退 J. Meier bs2b 交叉馈送"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             }
-                            ToggleSwitch {
+                            SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                checked: pipewire.spatialProfile === "headphones-hrtf"
-                                onToggled: function(v) {
-                                    pipewire.spatialProfile = v ? "headphones-hrtf" : "stereo"
-                                    hub.setSetting("spatialProfile", pipewire.spatialProfile)
+                                width: 226; onDarkSurface: false
+                                currentValue: pipewire.spatialProfile
+                                options: [
+                                    { value: "stereo", label: "原生立体声" },
+                                    { value: "headphones-hrtf", label: "bs2b" },
+                                    { value: "headphones-sofa", label: "SOFA" }
+                                ]
+                                onSelected: function(v) {
+                                    pipewire.spatialProfile = v
+                                    hub.setSetting("spatialProfile", v)
                                 }
                             }
                         }
@@ -851,18 +1028,44 @@ Item {
                             width: parent.width; height: Math.max(42, au3Col.implicitHeight + 4)
                             Column {
                                 id: au3Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; width: Math.max(120, parent.width - 68)
-                                Text { text: "深夜影院模式（动态压限 + 人声对白清晰度 +4dB）"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
-                                Text { text: "小音量观影压低爆炸峰值、突出人物对白"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                Text { text: "深夜影院模式（单级压缩限幅，不篡改对白增益）"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
+                                Text { text: "小音量观影平滑压低爆炸峰值，与对白清晰度滑块单级融合避免双峰削波"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             }
                             ToggleSwitch {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 checked: pipewire.nightModeEnabled
                                 onToggled: function(v) {
                                     pipewire.nightModeEnabled = v
-                                    pipewire.dialogueBoostDb = v ? 4.0 : 0.0
                                     hub.setSetting("nightMode", v ? "1" : "0")
-                                    hub.setSetting("dialogueBoostDb", pipewire.dialogueBoostDb.toFixed(1))
                                 }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width; height: Math.max(42, auLnCol.implicitHeight + 4)
+                            Column {
+                                id: auLnCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; width: Math.max(120, parent.width - 68)
+                                Text { text: "EBU R128 智能响度均衡 (loudnorm -16 LUFS)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
+                                Text { text: "统一不同片源与 IPTV 频道响度差异，避免切集忽大忽小"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            ToggleSwitch {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                checked: pipewire.loudnormEnabled
+                                onToggled: function(v) { pipewire.loudnormEnabled = v; hub.setSetting("loudnorm", v ? "1" : "0") }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width; height: Math.max(42, auSoxrCol.implicitHeight + 4)
+                            Column {
+                                id: auSoxrCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; width: Math.max(120, parent.width - 68)
+                                Text { text: "SoXR 28-bit 高精度重采样"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
+                                Text { text: "使用 libsoxr 极高线性精度进行 44.1 / 48 / 96 / 192 kHz 采样率转换"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            ToggleSwitch {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                checked: pipewire.soxrEnabled
+                                onToggled: function(v) { pipewire.soxrEnabled = v; hub.setSetting("soxr", v ? "1" : "0") }
                             }
                         }
                     }
@@ -880,7 +1083,7 @@ Item {
                             Text {
                                 id: hwHeadTxt
                                 text: (vulkan.vulkanApiVersion && vulkan.vulkanApiVersion.length > 0 ? (vulkan.vulkanApiVersion + " ") : "")
-                                      + "显卡与显存遥测（按需探测，待机不唤醒独显）"
+                                      + "显卡、显存与 Wayland 协议遥测（按需探测，待机不唤醒独显）"
                                 color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold
                                 width: Math.max(120, parent.width - 104); wrapMode: Text.Wrap
                                 anchors.verticalCenter: parent.verticalCenter
@@ -888,9 +1091,94 @@ Item {
                             IconButton { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; iconName: "refresh"; label: "探测显存"; compact: true; onClicked: vulkan.refresh() }
                         }
                         Text { text: "主显卡: " + (vulkan.primaryGpuName || "检测中") + (vulkan.driverInfo.length > 0 ? (" (" + vulkan.driverInfo + ")") : ""); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "显存占用: " + (vulkan.vramTotalMB > 0 ? (Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramBudgetMB) + " MB (总量 " + Math.round(vulkan.vramTotalMB) + " MB · 档位 " + vulkan.budgetTier + ")") : "未检测到独立显存 / 共享内存"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "硬解分流: " + (vulkan.supportsVulkanVideo ? "Direct HDR 下 HEVC/AV1 走 Vulkan Video，H.264/VP9 走 NVDEC" : "NVDEC / VA-API"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "计算特性: Vulkan DP4a 8-bit 加速 " + (vulkan.dp4aSupported ? "已就绪" : "不可用") + " · Practical-RIFE 4.26/4.25 " + (player.rifeAvailable ? "已就绪" : "未安装") + " · 16-bit MVTools " + (player.mvtoolsAvailable ? "已就绪" : "未安装"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "显存占用: " + (vulkan.vramTotalMB > 0 ? (Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramTotalMB) + " MB · 可用 " + Math.round(vulkan.vramAvailableMB) + " MB · 档位 " + vulkan.budgetTier) : "未检测到独立显存 / 共享内存"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "硬解分流: " + (vulkan.supportsVulkanVideo ? ("Direct HDR 下 HEVC/AV1" + (vulkan.supportsVkVp9 ? "/VP9" : "") + " 走 Vulkan Video，H.264 走 NVDEC") : "NVDEC / VA-API"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "计算特性: DP4a " + (vulkan.dp4aSupported ? "就绪" : "不可用") + " · Optical Flow " + (vulkan.supportsNvOpticalFlow ? "就绪" : "无") + " · PresentTiming " + (vulkan.supportsPresentTiming ? "就绪" : "无") + " · RIFE " + (player.rifeAvailable ? "就绪" : "未装") + " · MVTools " + (player.mvtoolsAvailable ? "就绪" : "未装"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text {
+                            visible: !!waylandBridge
+                            text: "Wayland 协议: 休眠抑制 " + (waylandBridge && waylandBridge.idleInhibitAvailable ? "就绪" : "回退 DBus")
+                                  + " · 视频内容标记 " + (waylandBridge && waylandBridge.contentTypeAvailable ? "就绪" : "无")
+                                  + " · 合成器背景模糊 " + (waylandBridge && waylandBridge.nativeBlurAvailable ? "就绪" : "无")
+                            color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap
+                        }
+                    }
+                }
+
+                // ========== 片库扫描与缓存维护 ==========
+                Rectangle {
+                    visible: settingsView.showHardware
+                    width: parent.width; height: maintCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    Column {
+                        id: maintCol
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
+
+                        Item {
+                            width: parent.width; height: 28
+                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "片库目录与磁盘缓存维护"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold }
+                            IconButton { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; iconName: "refresh"; label: "刷新占用"; compact: true; onClicked: hub.refreshCacheStats() }
+                        }
+
+                        Item {
+                            width: parent.width; height: Math.max(42, symCol.implicitHeight + 4)
+                            Column {
+                                id: symCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; width: Math.max(120, parent.width - 68)
+                                Text { text: "扫描时跟随符号链接 (Symlink)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                Text { text: "开启后自动索引软链目录与外挂盘（内置 inode 防循环保护）"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                            }
+                            ToggleSwitch {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                checked: !hub.settings || String(hub.settings.scanFollowSymlinks || "1") !== "0"
+                                onToggled: function(v) { hub.setSetting("scanFollowSymlinks", v ? "1" : "0") }
+                            }
+                        }
+
+                        Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
+
+                        Text {
+                            readonly property var cs: hub.cacheStats || ({})
+                            text: "可清理缓存总计: " + Theme.formatSize(cs.totalBytes || 0)
+                                  + "（缩略图 " + Theme.formatSize(cs.thumbsBytes || 0)
+                                  + " · 进度条预览 " + Theme.formatSize(cs.scrubBytes || 0)
+                                  + " · 票根音频片段 " + Theme.formatSize(cs.audioBytes || 0) + "）"
+                            color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap
+                        }
+                        Text {
+                            text: "清理缓存不会删除你收藏的观影票根高清剧照与分镜本原图。"
+                            color: Theme.ink3; font.pixelSize: 11; width: parent.width; wrapMode: Text.Wrap
+                        }
+
+                        Flow {
+                            width: parent.width; spacing: 8
+                            IconButton { iconName: "trash"; label: "清理进度预览缓存"; compact: true; outlined: true; onClicked: hub.clearCache("scrub") }
+                            IconButton { iconName: "trash"; label: "清理票根音频缓存"; compact: true; outlined: true; onClicked: hub.clearCache("audio") }
+                            IconButton { iconName: "trash"; label: "清理全部可再生缓存"; compact: true; outlined: true; onClicked: hub.clearCache("all") }
+                        }
+
+                        Rectangle { visible: hub.folderBookmarks.length > 0; width: parent.width; height: 1; color: Theme.borderSubtle }
+
+                        Column {
+                            visible: hub.folderBookmarks.length > 0
+                            width: parent.width; spacing: 6
+                            Text { text: "已索引本地目录 (" + hub.folderBookmarks.length + ")"; color: Theme.ink2; font.pixelSize: 12; font.weight: Font.Medium }
+                            Repeater {
+                                model: hub.folderBookmarks
+                                Item {
+                                    required property var modelData
+                                    width: parent.width; height: 32
+                                    Text {
+                                        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                        width: Math.max(120, parent.width - 146)
+                                        text: modelData.path || modelData.name || ""
+                                        color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11; elide: Text.ElideMiddle
+                                    }
+                                    Row {
+                                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
+                                        IconButton { iconName: "refresh"; label: "重扫"; compact: true; buttonHeight: 26; outlined: true; onClicked: hub.scanFolder(modelData.path) }
+                                        IconButton { iconName: "trash"; compact: true; buttonHeight: 26; outlined: true; tooltip: "从片库移除该目录"; onClicked: hub.removeFolderBookmark(modelData.path, true) }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -904,7 +1192,7 @@ Item {
 
                         Item {
                             width: parent.width; height: 26
-                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "AI MCP 接入控制台 (2025-06-18)"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
+                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "AI MCP 接入控制台 (2025-11-25)"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
                             Rectangle {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 height: 22; width: stLbl.implicitWidth + 14; radius: 11
@@ -970,7 +1258,7 @@ Item {
                         id: abCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
                         Text { text: "LumaCinema v" + (Qt.application.version || "0.7.0"); color: Theme.ink1; font.pixelSize: 18; font.weight: Font.Bold }
-                        Text { text: "面向 Linux 的 HDR 影院播放器与本地媒体库。基于 C++23 / Qt 6 Quick、libmpv (gpu-next / libplacebo)、PipeWire 与 Rust Tokio (SQLite WAL / FTS5 / MCP 2025-06-18) 构建。"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width; lineHeight: 1.5 }
+                        Text { text: "面向 Linux 的 HDR 影院播放器与本地媒体库。基于 C++23 / Qt 6 Quick、libmpv (gpu-next / libplacebo)、PipeWire (ITU-R BS.1770-4) 与 Rust Tokio (SQLite WAL / FTS5 / MCP 2025-11-25) 构建。"; color: Theme.ink2; font.pixelSize: 13; wrapMode: Text.Wrap; width: parent.width; lineHeight: 1.5 }
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
                         Row {
                             spacing: 10

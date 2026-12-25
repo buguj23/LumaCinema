@@ -12,11 +12,46 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS
     DBus
     Multimedia
 )
+find_package(Qt6 6.8 OPTIONAL_COMPONENTS GuiPrivate)
 find_package(PkgConfig REQUIRED)
 find_package(Vulkan REQUIRED)
 
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv>=2.0)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
+pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
+find_program(WAYLAND_SCANNER_EXECUTABLE wayland-scanner)
+
+set(LUMA_WL_PROTO_SRCS "")
+set(LUMA_WL_PROTO_DIR "${CMAKE_CURRENT_BINARY_DIR}/wayland_protocols")
+set(_wl_bg_xml "/usr/share/wayland-protocols/staging/ext-background-effect/ext-background-effect-v1.xml")
+set(_wl_idle_xml "/usr/share/wayland-protocols/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml")
+set(_wl_ct_xml "/usr/share/wayland-protocols/staging/content-type/content-type-v1.xml")
+set(_wl_kblur_xml "/usr/share/plasma-wayland-protocols/blur.xml")
+set(LUMA_HAS_WAYLAND_NATIVE FALSE)
+
+if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivate
+   AND EXISTS "${_wl_bg_xml}" AND EXISTS "${_wl_idle_xml}" AND EXISTS "${_wl_ct_xml}" AND EXISTS "${_wl_kblur_xml}")
+    enable_language(C)
+    file(MAKE_DIRECTORY "${LUMA_WL_PROTO_DIR}")
+    function(luma_gen_wl_proto XML_FILE OUT_STEM)
+        set(_hdr "${LUMA_WL_PROTO_DIR}/wayland-${OUT_STEM}-client-protocol.h")
+        set(_src "${LUMA_WL_PROTO_DIR}/wayland-${OUT_STEM}-protocol.c")
+        add_custom_command(
+            OUTPUT "${_hdr}" "${_src}"
+            COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" client-header "${XML_FILE}" "${_hdr}"
+            COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" private-code "${XML_FILE}" "${_src}"
+            DEPENDS "${XML_FILE}"
+            COMMENT "Generating Wayland client protocol ${OUT_STEM}"
+        )
+        list(APPEND LUMA_WL_PROTO_SRCS "${_hdr}" "${_src}")
+        set(LUMA_WL_PROTO_SRCS "${LUMA_WL_PROTO_SRCS}" PARENT_SCOPE)
+    endfunction()
+    luma_gen_wl_proto("${_wl_bg_xml}" "ext-background-effect-v1")
+    luma_gen_wl_proto("${_wl_idle_xml}" "idle-inhibit-unstable-v1")
+    luma_gen_wl_proto("${_wl_ct_xml}" "content-type-v1")
+    luma_gen_wl_proto("${_wl_kblur_xml}" "kwin-blur")
+    set(LUMA_HAS_WAYLAND_NATIVE TRUE)
+endif()
 
 qt_standard_project_setup(REQUIRES 6.8)
 
@@ -45,6 +80,9 @@ qt_add_executable(luma-cinema
     src/main.cpp
     src/core/DesktopBridge.hpp
     src/core/RoundedImageProvider.hpp
+    src/core/WaylandNativeBridge.hpp
+    src/core/WaylandNativeBridge.cpp
+    ${LUMA_WL_PROTO_SRCS}
     src/gpu/VulkanTelemetry.hpp
     src/gpu/VulkanTelemetry.cpp
     src/backend/DirectHdrLauncher.hpp
@@ -143,6 +181,11 @@ add_custom_command(TARGET luma-cinema POST_BUILD
 )
 
 target_include_directories(luma-cinema PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(LUMA_HAS_WAYLAND_NATIVE)
+    target_include_directories(luma-cinema PRIVATE "${LUMA_WL_PROTO_DIR}")
+    target_compile_definitions(luma-cinema PRIVATE LUMA_HAS_WAYLAND_NATIVE=1)
+    target_link_libraries(luma-cinema PRIVATE PkgConfig::WAYLAND_CLIENT Qt6::GuiPrivate)
+endif()
 target_compile_definitions(luma-cinema PRIVATE LUMA_APP_VERSION="${PROJECT_VERSION}")
 
 target_link_libraries(luma-cinema PRIVATE
@@ -187,8 +230,14 @@ install(FILES
 
 # C++ Unit Tests (CTest)
 if(BUILD_TESTING)
-    add_executable(luma_unit_tests tests/unit_tests.cpp)
-    target_link_libraries(luma_unit_tests PRIVATE luma-core)
+    add_executable(luma_unit_tests
+        tests/unit_tests.cpp
+        src/gpu/VulkanTelemetry.hpp
+        src/gpu/VulkanTelemetry.cpp
+        src/audio/PipeWireController.hpp
+        src/audio/PipeWireController.cpp
+    )
+    target_link_libraries(luma_unit_tests PRIVATE luma-core Vulkan::Vulkan PkgConfig::PIPEWIRE)
     target_compile_options(luma_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME luma_unit_tests COMMAND luma_unit_tests)
 endif()

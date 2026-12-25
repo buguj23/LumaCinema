@@ -21,6 +21,7 @@ Item {
     width: 312
     height: 112
     visible: active || opacity > 0.01
+    enabled: active
     opacity: active ? 1.0 : 0.0
     Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 320; easing.type: Easing.OutQuint } }
 
@@ -108,9 +109,9 @@ Item {
                 spacing: 5
 
                 Text {
-                    text: "ADMIT ONE · 片尾留念"
+                    text: "片尾观影留念"
                     color: "#e6c27a"
-                    font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold; font.letterSpacing: 1.0
+                    font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.DemiBold
                 }
                 Text {
                     width: parent.width
@@ -150,9 +151,9 @@ Item {
 
                 Text {
                     anchors.centerIn: parent
-                    text: "ADMITTED"
+                    text: "已入册"
                     color: "#f87171"
-                    font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Bold; font.letterSpacing: 1.4
+                    font.family: Theme.fontSans; font.pixelSize: 11; font.weight: Font.Bold; font.letterSpacing: 1.2
                 }
             }
         }
@@ -223,9 +224,9 @@ Item {
                 }
                 Text {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: "DRAG ›"
+                    text: "向右拖动 ›"
                     color: "#b89f68"
-                    font.family: Theme.fontMono; font.pixelSize: 9; font.letterSpacing: 0.8
+                    font.family: Theme.fontSans; font.pixelSize: 9
                 }
             }
 

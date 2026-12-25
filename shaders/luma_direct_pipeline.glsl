@@ -118,22 +118,6 @@ float displayPeakLinear() {
     return 1.0;
 }
 
-// Converts encoded display-output pixel to display-peak-normalized linear light [0, 1]
-vec3 toNormLinear(vec3 c) {
-    int tr = int(outTransfer + 0.5);
-    if (tr == 1) return pqToLinear(c) / displayPeakLinear();
-    if (tr == 2) return hlgToLinear(c);
-    return bt1886ToLinear(c);
-}
-
-// Converts display-peak-normalized linear light back to encoded display-output pixel
-vec3 fromNormLinear(vec3 nLin) {
-    int tr = int(outTransfer + 0.5);
-    if (tr == 1) return linearToPq(clamp(nLin, 0.0, 1.0) * displayPeakLinear());
-    if (tr == 2) return linearToHlg(clamp(nLin, 0.0, 1.0));
-    return linearToBt1886(clamp(nLin, 0.0, 1.0));
-}
-
 // Exact CIE Y luminance coefficients for all 4 supported display primary spaces:
 // 0 = Rec.709 / sRGB, 1 = Display P3 (D65), 2 = BT.2020, 3 = Adobe RGB (D65)
 vec3 primariesLumaCoeff() {
@@ -142,6 +126,41 @@ vec3 primariesLumaCoeff() {
     if (p == 2) return vec3(0.26270021, 0.67799807, 0.05930172);
     if (p == 3) return vec3(0.29734498, 0.62736357, 0.07529146);
     return vec3(0.21263901, 0.71516868, 0.07219232);
+}
+
+// ITU-R BT.2100 HLG system gamma (nominal 1.2 at 1000 nits, scaled per BT.2100 Note 5f)
+float hlgSystemGamma() {
+    float lw = clamp(targetPeakNits, 200.0, 4000.0);
+    return clamp(1.2 + 0.42 * log(lw / 1000.0) / log(10.0), 1.0, 1.5);
+}
+
+// Converts encoded display-output pixel to display-peak-normalized linear light [0, 1]
+// For HLG (tr == 2), applies full ITU-R BT.2100 EOTF = OOTF(OETF^-1(E))!
+vec3 toNormLinear(vec3 c) {
+    int tr = int(outTransfer + 0.5);
+    if (tr == 1) return pqToLinear(c) / displayPeakLinear();
+    if (tr == 2) {
+        vec3 scene = hlgToLinear(c);
+        float ys = max(dot(scene, primariesLumaCoeff()), 1e-6);
+        float g = hlgSystemGamma();
+        return scene * pow(ys, g - 1.0);
+    }
+    return bt1886ToLinear(c);
+}
+
+// Converts display-peak-normalized linear light back to encoded display-output pixel
+// For HLG (tr == 2), applies exact inverse BT.2100 EOTF = OETF(OOTF^-1(Ed))!
+vec3 fromNormLinear(vec3 nLin) {
+    int tr = int(outTransfer + 0.5);
+    if (tr == 1) return linearToPq(clamp(nLin, 0.0, 1.0) * displayPeakLinear());
+    if (tr == 2) {
+        vec3 disp = clamp(nLin, 0.0, 1.0);
+        float yd = max(dot(disp, primariesLumaCoeff()), 1e-6);
+        float g = hlgSystemGamma();
+        vec3 scene = disp * pow(yd, (1.0 - g) / g);
+        return linearToHlg(clamp(scene, 0.0, 1.0));
+    }
+    return linearToBt1886(clamp(nLin, 0.0, 1.0));
 }
 
 // Exact D65-white-normalized Oklab transform (Rec.709, Display P3, BT.2020, Adobe RGB)
@@ -320,8 +339,9 @@ vec4 hook() {
         return src;
     }
 
+    bool hasRealEnh = (toneLift > 1.001 || casStrength > 0.001 || sdrBoost > 0.001 || hdrSat > 0.001);
     bool isSplitDivider = false;
-    bool applyEnh = true;
+    bool applyEnh = hasRealEnh;
     if (abActive > 0.5) {
         float splitScreenX = vRect.x + abSplitX * vRect.z;
         float pxDist = abs(uv.x - splitScreenX) * HOOKED_size.x;
@@ -333,8 +353,13 @@ vec4 hook() {
         }
     }
 
+    int mode = int(haMode + 0.5);
+    if (!applyEnh && !isSplitDivider && mode == 0) {
+        return src;
+    }
+
     vec3 workEnc = applyEnh ? applyCASPerceptual(uv, src.rgb, casStrength) : src.rgb;
-    vec3 nLin = toNormLinear(workEnc);
+    vec3 nLin = (applyEnh || mode == 1 || mode == 3) ? toNormLinear(workEnc) : vec3(0.0);
     if (applyEnh) {
         nLin = applyToneAndColorNormLinear(nLin);
     }
@@ -345,13 +370,12 @@ vec4 hook() {
         col = clamp(col + vec3(tpdfDither(uv * HOOKED_size) * ditherScale), 0.0, 1.0);
     }
 
-    int mode = int(haMode + 0.5);
     if (mode == 1 && !isSplitDivider) {
         float meterY = calibratedMeterLuma(nLin);
         col = mix(col, falseColorLut(meterY), 0.78);
     } else if (mode == 2) {
-        vec2 boxMin = vec2(0.03, 0.64);
-        vec2 boxMax = vec2(0.34, 0.94);
+        vec2 boxMin = vec2(0.03, 0.52);
+        vec2 boxMax = vec2(0.32, 0.78);
         if (vuv.x >= boxMin.x && vuv.x <= boxMax.x && vuv.y >= boxMin.y && vuv.y <= boxMax.y) {
             vec2 local = (vuv - boxMin) / (boxMax - boxMin);
             float targetY = 1.0 - local.y;

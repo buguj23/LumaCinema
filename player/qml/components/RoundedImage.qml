@@ -56,6 +56,14 @@ Item {
 
     clip: !isRoundedProvider
 
+    // Quiet skeleton placeholder while image decodes asynchronously off-thread
+    Rectangle {
+        anchors.fill: parent
+        radius: root.radius
+        visible: !root.ready && root.resolvedSource.length > 0
+        color: Theme.darkMode ? "#161920" : "#e6e3db"
+    }
+
     Image {
         id: img
         anchors.fill: parent
@@ -63,6 +71,11 @@ Item {
         sourceSize: Qt.size(root.bucketW, root.bucketH)
         fillMode: root.isRoundedProvider ? Image.Stretch : root.fillMode
         asynchronous: true
+        opacity: status === Image.Ready ? 1.0 : 0.0
+        Behavior on opacity {
+            enabled: !Theme.reducedMotion
+            NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
+        }
         cache: true
         smooth: true
         mipmap: false

@@ -77,6 +77,16 @@ Item {
         hub.captureScrapbookFrame(player.currentPath, player.mediaTitle, player.position, subLine, "")
     }
 
+    function triggerSeekFlash(deltaSec) {
+        if (!player.hasMedia || player.isAudioOnly || player.directHdrActive) return
+        var absSec = Math.max(1, Math.round(Math.abs(deltaSec)))
+        seekFlashHud.forward = (deltaSec >= 0)
+        seekFlashHud.labelText = (deltaSec >= 0 ? "+" : "-") + absSec + " 秒"
+        if (!Theme.reducedMotion) {
+            seekFlashAnim.restart()
+        }
+    }
+
     function computeEndingAtLabel(tick) {
         if (!player.hasMedia || player.duration <= 30 || player.isLiveStream) return ""
         var remSec = Math.max(0, (player.duration - player.position) / Math.max(0.25, player.speed))
@@ -232,9 +242,14 @@ Item {
             }
         }
         function onPlaybackFinished(path, pos, dur, sourceId) {
-            // Auto-launch the vivid 3D Spiral Ticket Forging Ceremony when a movie finishes!
+            // Only auto-launch the Ticket Forging Ceremony if the viewer genuinely watched the film
+            // (never on scrubbing to the final second!) AND not when auto-advancing to the next episode!
+            var minWatch = (dur > 0) ? Math.min(30.0, dur * 0.5) : 30.0
+            var willAutoPlayNext = player.hasNextInQueue && player.autoPlayNext
+                                   && playerRoot.nextEpDismissedForPath !== path
             if (!player.isLiveStream && !player.isAudioOnly && !player.directHdrActive &&
-                !playerRoot.nextEpCountdownActive &&
+                !willAutoPlayNext && !playerRoot.nextEpCountdownActive &&
+                playerRoot.watchedSeconds >= minWatch &&
                 path && path.length > 0 &&
                 path !== playerRoot.autoForgedForPath) {
                 playerRoot.autoForgedForPath = path
@@ -529,7 +544,10 @@ Item {
             property real hdrSat: player.hdrSaturation / 100.0
             property real hdrAnalysisMode: player.hdrAnalysisMode
             property real outPrimaries: player.shaderOutPrimaries
-            property vector2d texSize: Qt.vector2d(Math.max(1, width), Math.max(1, height))
+            property vector2d texSize: Qt.vector2d(
+                Math.max(1, width * (playerRoot.Window.window ? playerRoot.Window.window.devicePixelRatio : 1.0)),
+                Math.max(1, height * (playerRoot.Window.window ? playerRoot.Window.window.devicePixelRatio : 1.0))
+            )
             property vector4d vidRect: Qt.vector4d(
                 player.videoRect.x,
                 player.videoRect.y,
@@ -830,6 +848,63 @@ Item {
             }
         }
 
+        // Directional Optical Seek Flash (« 10 秒 / 10 秒 ») on keyboard seek
+        Item {
+            id: seekFlashHud
+            z: 41
+            anchors.verticalCenter: parent.verticalCenter
+            x: forward ? (parent.width * 0.72 - width * 0.5) : (parent.width * 0.28 - width * 0.5)
+            width: seekFlashRow.implicitWidth + 28
+            height: 44
+            property bool forward: true
+            property string labelText: "+10 秒"
+            opacity: 0.0
+            visible: opacity > 0.01
+            transform: Translate { id: seekFlashTx; x: 0 }
+
+            Rectangle {
+                anchors.fill: parent
+                radius: 22
+                color: "#d80c0e14"
+                border.width: 1
+                border.color: "#38ffffff"
+                Row {
+                    id: seekFlashRow
+                    anchors.centerIn: parent
+                    spacing: 6
+                    VectorIcon {
+                        visible: !seekFlashHud.forward
+                        name: "back10"; size: 15; color: "#f5f4f0"
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Text {
+                        text: seekFlashHud.labelText
+                        color: "#f5f4f0"
+                        font.family: Theme.fontMono; font.pixelSize: 13; font.weight: Font.DemiBold
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    VectorIcon {
+                        visible: seekFlashHud.forward
+                        name: "fwd10"; size: 15; color: "#f5f4f0"
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+            }
+
+            SequentialAnimation {
+                id: seekFlashAnim
+                ParallelAnimation {
+                    NumberAnimation { target: seekFlashHud; property: "opacity"; from: 0.0; to: 0.96; duration: 90; easing.type: Easing.OutCubic }
+                    NumberAnimation { target: seekFlashTx; property: "x"; from: seekFlashHud.forward ? -10 : 10; to: 0; duration: 120; easing.type: Easing.OutQuint }
+                }
+                PauseAnimation { duration: 180 }
+                ParallelAnimation {
+                    NumberAnimation { target: seekFlashHud; property: "opacity"; to: 0.0; duration: 180; easing.type: Easing.OutCubic }
+                    NumberAnimation { target: seekFlashTx; property: "x"; to: seekFlashHud.forward ? 8 : -8; duration: 180; easing.type: Easing.OutCubic }
+                }
+            }
+        }
+
         // Cinema Viewfinder Optical Safe-Frame Reticle Overlay (2.39:1 / 1.85:1 / 4:3)
         Item {
             id: aspectGuideOverlay
@@ -872,7 +947,7 @@ Item {
                 // Corner ratio readout tag
                 Text {
                     anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 8
-                    text: playerRoot.activeAspectGuide + (playerRoot.activeAspectGuide.indexOf(":") < 0 ? ":1" : "") + " FRAME GUIDE"
+                    text: playerRoot.activeAspectGuide + (playerRoot.activeAspectGuide.indexOf(":") < 0 ? ":1" : "") + " 画幅参考"
                     color: "#cce8b44c"; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
                 }
             }
@@ -1018,15 +1093,63 @@ Item {
             visible: player.hasMedia && player.isAudioOnly && !player.directHdrActive
         }
 
-        // TV-grade HDR Opening Badge (Dolby Vision / HDR10+ / HDR10 / HLG) — never overlaps drawers or ticket cue!
+        // TV-grade HDR Opening Badge (Dolby Vision / HDR10+ / HDR10 / HLG) — never overlaps drawers, A/B tag, or ticket cue!
         HdrSplash {
             id: hdrSplash
             z: 36
-            allowed: playerRoot.activeDrawer === "" && !playerRoot.ticketCueVisible
+            allowed: playerRoot.activeDrawer === "" && !playerRoot.ticketCueVisible && !player.abSplitEnabled
             anchors.top: parent.top
             anchors.right: parent.right
             anchors.topMargin: playerRoot.topSafeMargin + 4
             anchors.rightMargin: 22
+        }
+
+        // Optical center Play/Pause tactile ripple feedback (260ms, composite-only GPU scale + opacity!)
+        Item {
+            id: centerRipple
+            z: 34
+            anchors.centerIn: parent
+            width: 68; height: 68
+            visible: opacity > 0.01
+            opacity: 0.0
+            scale: 0.85
+            property string iconName: "play"
+
+            function pulse(pausedNow) {
+                if (Theme.reducedMotion || !player.hasMedia || player.isAudioOnly) return
+                iconName = pausedNow ? "pause" : "play"
+                rippleAnim.stop()
+                opacity = 0.90
+                scale = 0.85
+                rippleAnim.start()
+            }
+
+            Rectangle {
+                anchors.fill: parent; radius: 34
+                color: "#96080a0e"; border.width: 1; border.color: "#38ffffff"
+                VectorIcon {
+                    anchors.centerIn: parent
+                    name: centerRipple.iconName
+                    size: 24; color: "#f8f9fb"
+                }
+            }
+
+            ParallelAnimation {
+                id: rippleAnim
+                NumberAnimation { target: centerRipple; property: "scale"; from: 0.85; to: 1.14; duration: 260; easing.type: Easing.OutCubic }
+                NumberAnimation { target: centerRipple; property: "opacity"; from: 0.90; to: 0.0; duration: 260; easing.type: Easing.OutQuad }
+            }
+
+            Connections {
+                target: player
+                property bool lastPaused: true
+                function onPlaybackStateChanged() {
+                    if (player.hasMedia && player.paused !== lastPaused) {
+                        lastPaused = player.paused
+                        centerRipple.pulse(player.paused)
+                    }
+                }
+            }
         }
 
         // Shift+I Live Playback Telemetry & ARRI/Sony Venice Cinema Viewfinder HUD
@@ -1395,8 +1518,8 @@ Item {
                     playerRoot.contextMenuOpen = false
                     var next = !pipewire.nightModeEnabled
                     pipewire.setNightModeEnabled(next)
-                    hub.setSetting("pwNightMode", next ? "1" : "0")
-                    player.showOsd(next ? "深夜独映模式已开启 · 对白增强 + 暗房微光" : "已退出深夜独映模式")
+                    hub.setSetting("nightMode", next ? "1" : "0")
+                    player.showOsd(next ? "深夜独映模式已开启 · 动态压限 + 暗房微光" : "已退出深夜独映模式")
                 }
             }
             IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "info"; label: "MediaInfo 规格 (I)"; onClicked: playerRoot.toggleDrawer("info") }

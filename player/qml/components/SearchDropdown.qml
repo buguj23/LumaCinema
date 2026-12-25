@@ -18,26 +18,35 @@ Item {
 
     Timer {
         id: dialogueDebounce
-        interval: 170
+        interval: 150
         onTriggered: {
             var q = drop.query.trim()
-            if (drop.open && q.length >= 2) hub.searchDialogue(q, 10)
-            else hub.clearDialogueHits()
+            if (drop.open && q.length >= 1) {
+                hub.searchLibraryFts(q, 12)
+                if (q.length >= 2) hub.searchDialogue(q, 10)
+                else hub.clearDialogueHits()
+            } else {
+                hub.clearSearchResults()
+                hub.clearDialogueHits()
+            }
         }
     }
 
     onQueryChanged: {
         if (open) {
-            if (query.trim().length >= 2) dialogueDebounce.restart()
-            else { dialogueDebounce.stop(); hub.clearDialogueHits() }
+            if (query.trim().length >= 1) dialogueDebounce.restart()
+            else { dialogueDebounce.stop(); hub.clearSearchResults(); hub.clearDialogueHits() }
         }
     }
 
     readonly property var matchedDialogue: (open && query.trim().length >= 2 && hub && hub.dialogueHits) ? hub.dialogueHits : []
 
     readonly property var matchedMedia: {
-        var catalog = (hub.allLibraryItems && hub.allLibraryItems.length > 0) ? hub.allLibraryItems : hub.libraryItems
         var q = query.trim().toLowerCase()
+        if (q.length > 0 && hub && hub.searchResults && hub.searchResults.length > 0) {
+            return hub.searchResults.slice(0, 8)
+        }
+        var catalog = (hub.allLibraryItems && hub.allLibraryItems.length > 0) ? hub.allLibraryItems : hub.libraryItems
         if (q.length === 0) return catalog.slice(0, 4)
         var out = []
         for (var i = 0; i < catalog.length && out.length < 6; ++i) {
@@ -134,14 +143,21 @@ Item {
     onOpenChanged: {
         if (open) {
             resetSelection()
-            if (query.trim().length >= 2) dialogueDebounce.restart()
+            if (query.trim().length >= 1) dialogueDebounce.restart()
         } else {
             dialogueDebounce.stop()
+            hub.clearSearchResults()
             hub.clearDialogueHits()
         }
     }
 
-    visible: open
+    opacity: open ? 1.0 : 0.0
+    visible: opacity > 0.01
+    enabled: open
+    transformOrigin: Item.Top
+    scale: open ? 1.0 : 0.97
+    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: drop.open ? 140 : 100; easing.type: Easing.OutQuint } }
+    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: drop.open ? 140 : 100; easing.type: Easing.OutQuint } }
 
     Rectangle {
         anchors.fill: parent

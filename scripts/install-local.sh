@@ -105,7 +105,11 @@ fi
 
 if [[ ! -x "${BUILD_DIR}/player/luma-cinema" ]]; then
     echo "[INFO] Building C++ player (RelWithDebInfo)..."
-    cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=RelWithDebInfo
+    if command -v ninja >/dev/null 2>&1; then
+        cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+    else
+        cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=RelWithDebInfo
+    fi
     cmake --build "${BUILD_DIR}" -j"$(nproc)"
 fi
 
@@ -130,20 +134,27 @@ if [[ "$WITH_SYSTEMD" -eq 1 ]]; then
         echo "[INFO] Installed system-wide to ${PREFIX}. To enable the background hub for your user, run:"
         echo "       systemctl --user enable --now luma-hub.service (or re-run without sudo to write user unit)"
     else
-        mkdir -p "${SERVICE_DIR}"
+        mkdir -p "${SERVICE_DIR}" "${HOME}/.local/share/lumacinema" "${HOME}/.config/lumacinema" "${HOME}/.cache/lumacinema"
         cat > "${SERVICE_FILE}" <<EOF
 [Unit]
 Description=LumaCinema Media Hub Daemon
 After=graphical-session.target
+PartOf=graphical-session.target
 
 [Service]
-Type=simple
+Type=notify
 ExecStart=${PREFIX}/bin/luma-hub
 Restart=on-failure
 RestartSec=2
+MemoryHigh=384M
+MemoryMax=768M
+ProtectSystem=strict
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=-%h/.local/share/lumacinema -%h/.config/lumacinema -%h/.cache/lumacinema %t
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 EOF
         if command -v systemctl >/dev/null 2>&1; then
             systemctl --user daemon-reload || true

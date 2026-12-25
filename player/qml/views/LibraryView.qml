@@ -34,15 +34,24 @@ Item {
     property int heroIndex: 0
     property var selectedDetail: null
     readonly property bool detailOpen: selectedDetail !== null
-    readonly property bool showcaseOpen: homeTicketShowcase.open
+    readonly property bool showcaseOpen: homeTicketShowcaseLoader.item ? homeTicketShowcaseLoader.item.open : false
     readonly property bool popoversOpen: sortMenuOpen || folderMenuOpen
     function closeDetail() { selectedDetail = null }
-    function closeShowcase() { homeTicketShowcase.dismiss() }
+    function closeShowcase() { if (homeTicketShowcaseLoader.item) homeTicketShowcaseLoader.item.dismiss() }
     function closePopovers() { sortMenuOpen = false; folderMenuOpen = false }
+    function openHomeTicketShowcase(ticketData, serialIdx) {
+        homeTicketShowcaseLoader.pendingTicket = ticketData
+        homeTicketShowcaseLoader.pendingSerial = serialIdx
+        if (homeTicketShowcaseLoader.item) {
+            homeTicketShowcaseLoader.item.present(ticketData, serialIdx)
+        } else {
+            homeTicketShowcaseLoader.active = true
+        }
+    }
 
-    // Full-Viewport Hero (Image #4) -> Scroll Up Compact Hero + Tickets + Library (Image #5)
-    readonly property real heroFullHeight: Math.max(460, libView.height)
-    readonly property real heroCompactHeight: Math.max(336, Math.min(410, Math.round(libView.height * 0.44)))
+    // 84% Cinema Stage Hero -> Naturally peeks 16% of Library / Light Canvas below the fold!
+    readonly property real heroFullHeight: Math.max(440, Math.round(libView.height * 0.84))
+    readonly property real heroCompactHeight: Math.max(320, Math.min(396, Math.round(libView.height * 0.44)))
     readonly property real libraryRevealY: Theme.homeStyle === "welcome" ? 0 : Math.max(0, heroFullHeight - heroCompactHeight)
     readonly property real currentScrollY: Math.max(0, posterGrid.contentY - posterGrid.originY)
     readonly property real heroCollapseRatio: libraryRevealY > 1 ? Math.max(0, Math.min(1, currentScrollY / libraryRevealY)) : 1.0
@@ -113,14 +122,15 @@ Item {
         var maxScroll = Math.max(0, posterGrid.contentHeight - posterGrid.height)
         if (maxScroll <= 1) return
 
-        // Instant Hero <-> Library ballistic snap on first vertical nudge!
+        // Instant Hero <-> Library ballistic snap on first vertical nudge (always interruptible!)
         var dyVal = Math.abs(pixelDy) > 0 ? pixelDy : angleDy
         if (Math.abs(dyVal) >= 8) {
             var goingDown = dyVal < 0
             if (triggerBallisticVertical(goingDown)) return
         }
 
-        if (heroScrollAnim.running) return
+        // Interrupt any active Hero snap immediately if the user continues scrolling
+        if (heroScrollAnim.running) heroScrollAnim.stop()
         if (Math.abs(pixelDy) > 0) {
             // Fast 1:1 zero-damping native trackpad / two-finger touch tracking
             wheelGlideAnim.stop()
@@ -157,9 +167,8 @@ Item {
         id: heroScrollAnim
         target: posterGrid
         property: "contentY"
-        duration: 280
-        easing.type: Easing.OutBack
-        easing.overshoot: 0.42
+        duration: 240
+        easing.type: Easing.OutExpo
     }
 
     readonly property bool textInputFocused: {
@@ -302,6 +311,7 @@ Item {
     signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
     signal playQueue(var items, int startIdx)
     signal scanRequested(string folderPath)
+    signal indexDialoguesRequested()
     signal openFileRequested()
     signal openUrlRequested()
     signal openHistoryRequested()
@@ -312,6 +322,7 @@ Item {
     signal removeFolderBookmarkRequested(string folderPath, string folderName)
     signal filterChanged(string filterId)
     signal confirmDeleteMedia(string path, string title)
+    signal confirmDeleteTicket(int id, string title)
     signal posterContextMenuRequested(real gx, real gy, var item)
     signal scrollPositionUpdated(real yVal)
     signal heroIndexUpdated(int idx)
@@ -431,12 +442,27 @@ Item {
         }
     }
 
+    readonly property int maxContactThumbs: libView.width < 1080 ? 4 : (libView.width < 1380 ? 6 : 8)
+    readonly property var contactSheetEntries: {
+        var total = heroPool.length
+        if (total <= 1) return []
+        var maxN = Math.min(total, maxContactThumbs)
+        var start = Math.max(0, Math.min(safeHeroIdx - Math.floor(maxN / 2), total - maxN))
+        var out = []
+        for (var i = 0; i < maxN; ++i) {
+            out.push({ origIdx: start + i, item: heroPool[start + i] })
+        }
+        return out
+    }
+
     GridView {
         id: posterGrid
         anchors.fill: parent
         topMargin: 0
         bottomMargin: 44
         clip: true
+        highlightFollowsCurrentItem: false
+        highlightMoveDuration: 0
         cellWidth: libView.listMode ? posterGrid.width : (libView.cardWidth + libView.gridGap)
         cellHeight: libView.cardHeight + (libView.listMode ? 8 : (libView.lightTableMode ? 8 : 20))
         cacheBuffer: 640
@@ -444,6 +470,7 @@ Item {
         flickDeceleration: 1800
         maximumFlickVelocity: 7500
         model: hub.libraryModel
+        delegate: libView.listMode ? listDelegateComp : (libView.lightTableMode ? lightTableDelegateComp : posterDelegateComp)
         footer: Item { width: 1; height: Math.max(120, Math.round(libView.height * 0.34)) }
 
         onMovementStarted: { heroScrollAnim.stop(); wheelGlideAnim.stop(); libView.wheelAnimating = false }
@@ -946,15 +973,16 @@ Item {
                     Row {
                         spacing: 8
                         Repeater {
-                            model: libView.heroPool
+                            model: libView.contactSheetEntries
                             Item {
-                                required property int index
                                 required property var modelData
-                                readonly property bool activeFrame: libView.safeHeroIdx === index
-                                readonly property string thumbPath: (modelData.backdropPath && modelData.backdropPath.length > 0)
-                                                                    ? ("file://" + modelData.backdropPath)
-                                                                    : ((modelData.posterPath && modelData.posterPath.length > 0) ? ("file://" + modelData.posterPath) : "")
-                                width: 78; height: 46
+                                readonly property int origIdx: modelData.origIdx
+                                readonly property var entry: modelData.item || ({})
+                                readonly property bool activeFrame: libView.safeHeroIdx === origIdx
+                                readonly property string thumbPath: (entry.backdropPath && entry.backdropPath.length > 0)
+                                                                    ? ("file://" + entry.backdropPath)
+                                                                    : ((entry.posterPath && entry.posterPath.length > 0) ? ("file://" + entry.posterPath) : "")
+                                width: 74; height: 44
 
                                 Rectangle {
                                     anchors.fill: parent
@@ -981,7 +1009,7 @@ Item {
                                         color: "#b8090a0c"
                                         Text {
                                             anchors.centerIn: parent
-                                            text: "0" + (index + 1)
+                                            text: "0" + (origIdx + 1)
                                             color: activeFrame ? "#ffffff" : "#b8bcc4"
                                             font.family: Theme.fontMono; font.pixelSize: 8; font.weight: Font.Bold
                                         }
@@ -993,7 +1021,7 @@ Item {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: libView.heroIndex = index
+                                    onClicked: libView.heroIndex = origIdx
                                 }
                             }
                         }
@@ -1076,6 +1104,9 @@ Item {
                     ListView {
                         width: parent.width; height: 166
                         orientation: ListView.Horizontal
+                        highlightFollowsCurrentItem: false
+                        highlightResizeDuration: 0
+                        highlightMoveDuration: 0
                         spacing: 16; clip: true
                         model: libView.continueWatchingItems
                         delegate: Item {
@@ -1176,6 +1207,9 @@ Item {
                     ListView {
                         width: parent.width; height: 108
                         orientation: ListView.Horizontal
+                        highlightFollowsCurrentItem: false
+                        highlightResizeDuration: 0
+                        highlightMoveDuration: 0
                         spacing: 14; clip: true
                         model: libView.recentTickets
                         delegate: Item {
@@ -1196,17 +1230,14 @@ Item {
                                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                                 Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
 
-                                // Subtle physical ticket tear notches aligned cleanly to the perforation seam
+                                // Subtle physical ticket tear notches aligned cleanly to the perforation seam (1 node!)
                                 Rectangle { x: -5; y: 73; width: 10; height: 10; radius: 5; color: Theme.bgCanvas; border.width: 1; border.color: parent.border.color; z: 5 }
                                 Rectangle { x: parent.width - 5; y: 73; width: 10; height: 10; radius: 5; color: Theme.bgCanvas; border.width: 1; border.color: parent.border.color; z: 5 }
-                                Row {
+                                Rectangle {
                                     anchors.left: parent.left; anchors.right: parent.right
                                     anchors.leftMargin: 12; anchors.rightMargin: 12
-                                    y: 77; height: 1; spacing: 5; clip: true
-                                    Repeater {
-                                        model: 30
-                                        Rectangle { width: 5; height: 1; color: Theme.darkMode ? "#28d4b375" : "#22b48c46" }
-                                    }
+                                    y: 77; height: 1
+                                    color: Theme.darkMode ? "#28d4b375" : "#22b48c46"
                                 }
 
                                 Row {
@@ -1282,7 +1313,7 @@ Item {
                                 MouseArea {
                                     id: tkMa
                                     anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                    onClicked: homeTicketShowcase.present(modelData, Math.max(1, hub.tickets.length - index))
+                                    onClicked: libView.openHomeTicketShowcase(modelData, Math.max(1, hub.tickets.length - index))
                                 }
                             }
                         }
@@ -1429,6 +1460,18 @@ Item {
                                 }
                             }
 
+                            // Visible Dialogue Subtitle FTS5 Indexer Trigger (makes 台词瞬移 directly discoverable!)
+                            IconButton {
+                                visible: hub.libraryItems.length > 0
+                                iconName: "subtitles"
+                                label: "台词索引"
+                                compact: true; buttonHeight: 28; outlined: true
+                                tooltip: "扫描片库字幕建立台词全文瞬移索引（Ctrl+K 检索台词）"
+                                tooltipBelow: true
+                                anchors.verticalCenter: parent.verticalCenter
+                                onClicked: libView.indexDialoguesRequested()
+                            }
+
                             // On-demand Scan Folder trigger
                             IconButton {
                                 iconName: hub.scanning ? "refresh" : "folder-open"
@@ -1529,24 +1572,27 @@ Item {
             }
         }
 
-        delegate: Item {
-            id: gridCell
+    }
+
+    // 3 Lean View-Mode Delegate Components (eliminates 67% wasted hidden QML nodes per GridView cell!)
+    Component {
+        id: posterDelegateComp
+        Item {
+            id: pCell
             required property int index
             required property var itemData
             width: posterGrid.cellWidth
             height: posterGrid.cellHeight
 
-            // Poster (2:3) & Gallery (16:9) Cards — pixel-symmetric page margin!
             PosterCard {
-                visible: !libView.listMode && !libView.lightTableMode
                 x: libView.symmetricSidePad
                 width: libView.cardWidth
                 landscapeMode: libView.landscapeMode
-                itemData: gridCell.itemData
+                itemData: pCell.itemData
                 onClicked: function(item) { libView.selectedDetail = item }
                 onPlayClicked: function(item) {
                     if (item.episodes && item.episodes.length > 1) libView.playQueue(item.episodes, 0)
-                    else libView.playQueue(hub.libraryModel.allDisplayItems(), gridCell.index)
+                    else libView.playMedia(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
                 }
                 onFavoriteToggled: function(item) {
                     if (item.episodes && item.episodes.length > 1) {
@@ -1561,16 +1607,26 @@ Item {
                 }
                 onContextMenuRequested: function(gx, gy, item) { libView.posterContextMenuRequested(gx, gy, item) }
             }
+        }
+    }
 
-            // Darkroom Light Table Mode (4th View Mode): pure illuminated contact-sheet slides sorted along Oklab Hue rainbow!
+    Component {
+        id: lightTableDelegateComp
+        Item {
+            id: ltCell
+            required property int index
+            required property var itemData
+            width: posterGrid.cellWidth
+            height: posterGrid.cellHeight
+
+            // Darkroom Light Table Mode: illuminated contact-sheet slides sorted along Oklab Hue rainbow!
             Rectangle {
                 id: lightSlide
-                visible: libView.lightTableMode
                 x: libView.symmetricSidePad
                 width: libView.cardWidth
                 height: Math.round(width * 1.44) + 12
                 radius: 4
-                readonly property var it: gridCell.itemData || ({})
+                readonly property var it: ltCell.itemData || ({})
                 readonly property string artUrl: (it.posterPath && it.posterPath.length > 0)
                                                  ? ("file://" + it.posterPath)
                                                  : ((it.backdropPath && it.backdropPath.length > 0) ? ("file://" + it.backdropPath) : "")
@@ -1589,11 +1645,10 @@ Item {
                     anchors.margins: 2
                     height: parent.height - 14
                     radius: 3
-                    source: (lightSlide.visible && lightSlide.artUrl.length > 0) ? lightSlide.artUrl : ""
+                    source: lightSlide.artUrl
                     maxDecodeWidth: 280
                 }
 
-                // Luminous Oklab film color-swatch strip along the slide bottom frame
                 Rectangle {
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                     anchors.margins: 2
@@ -1602,7 +1657,6 @@ Item {
                     opacity: ltMa.containsMouse ? 1.0 : 0.84
                 }
 
-                // Quiet hover title overlay inside slide (zero clutter while browsing the color wall)
                 Rectangle {
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                     anchors.bottomMargin: 12; anchors.leftMargin: 2; anchors.rightMargin: 2
@@ -1631,22 +1685,32 @@ Item {
                     onClicked: function(m) {
                         if (m.button === Qt.RightButton) {
                             var pt = ltMa.mapToItem(null, m.x, m.y)
-                            libView.posterContextMenuRequested(pt.x, pt.y, gridCell.itemData)
+                            libView.posterContextMenuRequested(pt.x, pt.y, ltCell.itemData)
                         } else {
-                            libView.selectedDetail = gridCell.itemData
+                            libView.selectedDetail = ltCell.itemData
                         }
                     }
                     onDoubleClicked: {
                         if (lightSlide.it.episodes && lightSlide.it.episodes.length > 1) libView.playQueue(lightSlide.it.episodes, 0)
-                        else libView.playQueue(hub.libraryModel.allDisplayItems(), gridCell.index)
+                        else libView.playMedia(lightSlide.it.path, lightSlide.it.resumeSec || 0, false, lightSlide.it.title || "", lightSlide.it.sourceId || 0)
                     }
                 }
             }
+        }
+    }
 
-            // Compact Cinema List Row (3rd View Mode)
+    Component {
+        id: listDelegateComp
+        Item {
+            id: listCell
+            required property int index
+            required property var itemData
+            width: posterGrid.cellWidth
+            height: posterGrid.cellHeight
+
+            // Compact Cinema List Row
             Rectangle {
                 id: listRow
-                visible: libView.listMode
                 x: libView.pagePad
                 width: libView.availGridW
                 height: 64
@@ -1657,7 +1721,7 @@ Item {
                 scale: (listMa.pressed && !Theme.reducedMotion) ? 0.994 : 1.0
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
-                readonly property var it: gridCell.itemData || ({})
+                readonly property var it: listCell.itemData || ({})
                 readonly property bool isFinished: !!(it.isWatched || (it.progress || 0) >= 0.95
                                                       || ((it.durationSec || 0) > 0 && (it.resumeSec || 0) > 0 && (it.durationSec - it.resumeSec) <= 3))
                 readonly property var sortedBadges: {
@@ -1681,9 +1745,9 @@ Item {
                     onClicked: function(m) {
                         if (m.button === Qt.RightButton) {
                             var pt = listMa.mapToItem(null, m.x, m.y)
-                            libView.posterContextMenuRequested(pt.x, pt.y, gridCell.itemData)
+                            libView.posterContextMenuRequested(pt.x, pt.y, listCell.itemData)
                         } else {
-                            libView.selectedDetail = gridCell.itemData
+                            libView.selectedDetail = listCell.itemData
                         }
                     }
                 }
@@ -1695,7 +1759,7 @@ Item {
                     color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
                     RoundedImage {
                         id: lImg; anchors.fill: parent; anchors.margins: 1; radius: 4
-                        source: listRow.visible ? listRow.thumbUrl : ""; maxDecodeWidth: 180
+                        source: listRow.thumbUrl; maxDecodeWidth: 180
                     }
                     VectorIcon { visible: !lImg.ready; anchors.centerIn: parent; name: libView.isAudioContainer(parent.parent.it.container) ? "music" : "play"; size: 16; color: Theme.ink4 }
                 }
@@ -1706,7 +1770,7 @@ Item {
                     Row {
                         width: parent.width; spacing: 6
                         Text {
-                            text: gridCell.itemData.title || "Untitled"
+                            text: listCell.itemData.title || "Untitled"
                             color: Theme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold
                             elide: Text.ElideRight; width: Math.min(implicitWidth, parent.width - 140)
                             anchors.verticalCenter: parent.verticalCenter
@@ -1724,11 +1788,11 @@ Item {
                     }
                     Row {
                         spacing: 10
-                        Text { visible: (gridCell.itemData.rating || 0) > 0.05; text: "★ " + Number(gridCell.itemData.rating || 0).toFixed(1); color: Theme.badgeHdr; font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.DemiBold }
-                        Text { visible: (gridCell.itemData.year || 0) > 0; text: String(gridCell.itemData.year || ""); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11 }
-                        Text { visible: (gridCell.itemData.durationSec || 0) > 1; text: Theme.formatTime(gridCell.itemData.durationSec); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11 }
-                        Text { visible: (gridCell.itemData.sizeBytes || 0) > 0; text: Theme.formatSize(gridCell.itemData.sizeBytes); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11 }
-                        Text { visible: (gridCell.itemData.episodeCount || 0) > 1; text: "共 " + gridCell.itemData.episodeCount + " 集"; color: Theme.ink1; font.pixelSize: 11; font.weight: Font.Medium }
+                        Text { visible: (listCell.itemData.rating || 0) > 0.05; text: "★ " + Number(listCell.itemData.rating || 0).toFixed(1); color: Theme.badgeHdr; font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.DemiBold }
+                        Text { visible: (listCell.itemData.year || 0) > 0; text: String(listCell.itemData.year || ""); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11 }
+                        Text { visible: (listCell.itemData.durationSec || 0) > 1; text: Theme.formatTime(listCell.itemData.durationSec); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11 }
+                        Text { visible: (listCell.itemData.sizeBytes || 0) > 0; text: Theme.formatSize(listCell.itemData.sizeBytes); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11 }
+                        Text { visible: (listCell.itemData.episodeCount || 0) > 1; text: "共 " + listCell.itemData.episodeCount + " 集"; color: Theme.ink1; font.pixelSize: 11; font.weight: Font.Medium }
                     }
                 }
 
@@ -1738,10 +1802,10 @@ Item {
                     spacing: 6
                     IconButton {
                         iconName: "heart"; compact: true; buttonHeight: 28
-                        active: !!gridCell.itemData.isFavorite
-                        tooltip: gridCell.itemData.isFavorite ? "取消收藏" : "加入收藏"
+                        active: !!listCell.itemData.isFavorite
+                        tooltip: listCell.itemData.isFavorite ? "取消收藏" : "加入收藏"
                         onClicked: {
-                            var item = gridCell.itemData
+                            var item = listCell.itemData
                             if (item.episodes && item.episodes.length > 1) {
                                 var paths = []
                                 for (var i = 0; i < item.episodes.length; ++i) {
@@ -1755,18 +1819,18 @@ Item {
                     }
                     IconButton {
                         iconName: listRow.isFinished ? "refresh" : "play"
-                        label: listRow.isFinished ? "重播" : ((gridCell.itemData.progress || 0) > 0.02 ? "继续" : "播放")
+                        label: listRow.isFinished ? "重播" : ((listCell.itemData.progress || 0) > 0.02 ? "继续" : "播放")
                         compact: true; buttonHeight: 28
                         accentFilled: !listRow.isFinished
                         outlined: listRow.isFinished
                         onClicked: {
-                            var item = gridCell.itemData
+                            var item = listCell.itemData
                             if (listRow.isFinished) {
                                 libView.playMedia(item.path, 0, false, item.title || "", item.sourceId || 0)
                             } else if (item.episodes && item.episodes.length > 1) {
                                 libView.playQueue(item.episodes, 0)
                             } else {
-                                libView.playQueue(hub.libraryModel.allDisplayItems(), gridCell.index)
+                                libView.playMedia(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
                             }
                         }
                     }
@@ -1920,14 +1984,31 @@ Item {
         }
     }
 
-    TicketPokerFanOverlay {
-        id: homeTicketShowcase
+    Loader {
+        id: homeTicketShowcaseLoader
+        anchors.fill: parent
         z: 45
-        onPlayRequested: function(path, resumeSec, title, sourceId) {
-            libView.playMedia(path, resumeSec || 0, false, title, sourceId || 0)
+        active: false
+        property var pendingTicket: null
+        property int pendingSerial: 1
+        onLoaded: {
+            if (item && pendingTicket) {
+                item.present(pendingTicket, pendingSerial)
+                pendingTicket = null
+            }
         }
-        onDeleteRequested: function(id, title) {
-            hub.deleteTicket(id)
+        sourceComponent: TicketPokerFanOverlay {
+            onPlayRequested: function(path, resumeSec, title, sourceId) {
+                libView.playMedia(path, resumeSec || 0, false, title, sourceId || 0)
+            }
+            onDeleteRequested: function(id, title) {
+                libView.confirmDeleteTicket(id, title || "该观影票根")
+            }
+            onVisibleChanged: {
+                if (!visible && !open) {
+                    Qt.callLater(function() { homeTicketShowcaseLoader.active = false })
+                }
+            }
         }
     }
 }

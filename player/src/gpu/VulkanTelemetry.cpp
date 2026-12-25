@@ -205,6 +205,9 @@ void VulkanTelemetry::ensureInitialized() {
                 bool hasVkH264 = false;
                 bool hasVkH265 = false;
                 bool hasVkAv1 = false;
+                bool hasVkVp9 = false;
+                bool hasNvOpticalFlow = false;
+                bool hasPresentTiming = false;
                 bool hasDp4aExt = false;
                 bool hasPciBusInfo = false;
                 for (const auto &e : exts) {
@@ -213,6 +216,9 @@ void VulkanTelemetry::ensureInitialized() {
                     if (std::strcmp(e.extensionName, "VK_KHR_video_decode_h264") == 0) hasVkH264 = true;
                     if (std::strcmp(e.extensionName, "VK_KHR_video_decode_h265") == 0) hasVkH265 = true;
                     if (std::strcmp(e.extensionName, "VK_KHR_video_decode_av1") == 0) hasVkAv1 = true;
+                    if (std::strcmp(e.extensionName, "VK_KHR_video_decode_vp9") == 0) hasVkVp9 = true;
+                    if (std::strcmp(e.extensionName, "VK_NV_optical_flow") == 0) hasNvOpticalFlow = true;
+                    if (std::strcmp(e.extensionName, "VK_EXT_present_timing") == 0) hasPresentTiming = true;
                     if (std::strcmp(e.extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0) hasDp4aExt = true;
                     if (std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0) hasPciBusInfo = true;
                 }
@@ -268,6 +274,9 @@ void VulkanTelemetry::ensureInitialized() {
                 entry[QStringLiteral("discrete")] = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
                 entry[QStringLiteral("vramTotalMB")] = static_cast<double>(devLocalBytes) / (1024.0 * 1024.0);
                 entry[QStringLiteral("vulkanVideo")] = hasVkVideo;
+                entry[QStringLiteral("vkVp9")] = hasVkVp9;
+                entry[QStringLiteral("nvOpticalFlow")] = hasNvOpticalFlow;
+                entry[QStringLiteral("presentTiming")] = hasPresentTiming;
                 entry[QStringLiteral("dp4aSupported")] = hasDp4a;
                 entry[QStringLiteral("memoryBudget")] = hasMemBudget;
                 m_gpuList.append(entry);
@@ -282,6 +291,9 @@ void VulkanTelemetry::ensureInitialized() {
                     m_supportsVkH264 = hasVkH264;
                     m_supportsVkH265 = hasVkH265;
                     m_supportsVkAv1 = hasVkAv1;
+                    m_supportsVkVp9 = hasVkVp9;
+                    m_supportsNvOpticalFlow = hasNvOpticalFlow;
+                    m_supportsPresentTiming = hasPresentTiming;
                     m_dp4aSupported = hasDp4a;
                     m_impl->hasMemoryBudgetExt = hasMemBudget;
                     m_impl->primaryPciBusId = pciBusId;
@@ -342,25 +354,24 @@ void VulkanTelemetry::refresh() {
     }
 
     // VK_EXT_memory_budget heapBudget is ALREADY the remaining available budget for THIS process
-    // (minus other apps' VRAM usage), while heapUsage is THIS process's Vulkan usage.
+    // (already subtracting other processes' VRAM), while heapUsage is THIS process's Vulkan usage.
     // When heapUsage < 1 MB (OpenGL + NVDEC/VAAPI playback), probe NVML / DRM sysfs for system-wide
-    // VRAM used and compute freeMB from totalMB - sysUsedMB (NEVER double-subtract from heapBudget!).
-    bool usedIsSystemWide = false;
+    // VRAM used and compute availableMB from totalMB - sysUsedMB (NEVER double-subtract from heapBudget!).
+    m_usedIsSystemWide = false;
     if (m_vramUsedMB < 1.0) {
         double sysUsed = 0.0;
         double sysTotal = 0.0;
         if (probeSystemGpuVramMB(m_impl->nvml, m_impl->primaryPciBusId, sysUsed, sysTotal) && sysTotal > 0.0) {
             m_vramUsedMB = sysUsed;
-            usedIsSystemWide = true;
+            m_usedIsSystemWide = true;
             if (m_vramTotalMB < 1.0) m_vramTotalMB = sysTotal;
             if (m_vramBudgetMB < 1.0) m_vramBudgetMB = sysTotal;
         }
     }
 
-    const double freeMB = usedIsSystemWide
-                              ? std::max(0.0, m_vramTotalMB - m_vramUsedMB)
-                              : std::max(0.0, m_vramBudgetMB - m_vramUsedMB);
-    if (freeMB >= 3500.0) {
+    const double freeMB = computeAvailableVramMB(m_vramTotalMB, m_vramBudgetMB, m_vramUsedMB, m_usedIsSystemWide);
+    m_vramAvailableMB = freeMB;
+    if (freeMB >= 3200.0) {
         m_budgetTier = QStringLiteral("high-headroom");
         m_heavyAiAllowed = true;
     } else if (freeMB >= 1500.0) {
@@ -374,11 +385,21 @@ void VulkanTelemetry::refresh() {
     emit telemetryChanged();
 }
 
+double VulkanTelemetry::computeAvailableVramMB(double totalMB, double budgetMB, double usedMB, bool usedIsSystemWide) {
+    if (usedIsSystemWide) {
+        const double sysFree = std::max(0.0, totalMB - usedMB);
+        return (budgetMB > 0.0) ? std::min(budgetMB, sysFree) : sysFree;
+    }
+    // heapBudget is already available headroom (other processes already deducted), only deduct this process's heapUsage
+    return std::max(0.0, budgetMB - usedMB);
+}
+
 bool VulkanTelemetry::supportsVulkanVideoCodec(const QString &codec) const {
     if (!m_supportsVulkanVideo) return false;
     const QString c = codec.trimmed().toLower();
     if (c.contains(QStringLiteral("hevc")) || c.contains(QStringLiteral("h265"))) return m_supportsVkH265;
     if (c.contains(QStringLiteral("av1"))) return m_supportsVkAv1;
+    if (c.contains(QStringLiteral("vp9"))) return m_supportsVkVp9;
     if (c.contains(QStringLiteral("h264")) || c.contains(QStringLiteral("avc"))) return m_supportsVkH264;
     return false;
 }
@@ -392,9 +413,13 @@ QVariantMap VulkanTelemetry::snapshot() const {
     out[QStringLiteral("vramUsedMB")] = m_vramUsedMB;
     out[QStringLiteral("vramBudgetMB")] = m_vramBudgetMB;
     out[QStringLiteral("vramTotalMB")] = m_vramTotalMB;
+    out[QStringLiteral("vramAvailableMB")] = m_vramAvailableMB;
     out[QStringLiteral("vramUsageRatio")] = vramUsageRatio();
     out[QStringLiteral("budgetTier")] = m_budgetTier;
     out[QStringLiteral("supportsVulkanVideo")] = m_supportsVulkanVideo;
+    out[QStringLiteral("supportsVkVp9")] = m_supportsVkVp9;
+    out[QStringLiteral("supportsNvOpticalFlow")] = m_supportsNvOpticalFlow;
+    out[QStringLiteral("supportsPresentTiming")] = m_supportsPresentTiming;
     out[QStringLiteral("dp4aSupported")] = m_dp4aSupported;
     out[QStringLiteral("heavyAiAllowed")] = m_heavyAiAllowed;
     out[QStringLiteral("gpus")] = m_gpuList;

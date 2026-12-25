@@ -60,7 +60,19 @@ public:
         const QString movies = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
         if (!movies.isEmpty() && QDir(movies).exists()) return movies;
         const QString home = QDir::homePath();
-        if (QDir(home + QStringLiteral("/Videos")).exists()) return home + QStringLiteral("/Videos");
+        for (const QString &cand : {QStringLiteral("/视频"), QStringLiteral("/Videos")}) {
+            if (QDir(home + cand).exists()) return home + cand;
+        }
+        return home;
+    }
+
+    Q_INVOKABLE QString picturesDir() const {
+        const QString pics = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+        if (!pics.isEmpty() && QDir(pics).exists()) return pics;
+        const QString home = QDir::homePath();
+        for (const QString &cand : {QStringLiteral("/图片"), QStringLiteral("/Pictures")}) {
+            if (QDir(home + cand).exists()) return home + cand;
+        }
         return home;
     }
 

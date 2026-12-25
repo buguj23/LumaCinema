@@ -360,6 +360,7 @@ Item {
         }
 
         hub.setSetting("ticketTheme", selectedMaterial)
+        forgeSaveGuardTimer.restart()
         hub.generateTicketRich(
             mediaPath,
             customTitle.trim() || "LumaCinema 观影留念",
@@ -372,7 +373,10 @@ Item {
             finalStillPath,
             extras
         )
+    }
 
+    function launchFlightAfterPersist() {
+        forgeSaveGuardTimer.stop()
         stage = "fly_out"
         flightStarted()
         if (Theme.reducedMotion) {
@@ -381,6 +385,17 @@ Item {
         } else {
             sealStamped = true
             flyOutAnim.restart()
+        }
+    }
+
+    Timer {
+        id: forgeSaveGuardTimer
+        interval: 22000
+        repeat: false
+        onTriggered: {
+            if (forge.savingTicket && forge.stage !== "fly_out") {
+                forge.savingTicket = false
+            }
         }
     }
 
@@ -400,6 +415,15 @@ Item {
     // =========================================================================
     Connections {
         target: hub
+        function onTicketForged(ok, ticket) {
+            if (!forge.open || !forge.savingTicket) return
+            forgeSaveGuardTimer.stop()
+            if (ok) {
+                forge.launchFlightAfterPersist()
+            } else {
+                forge.savingTicket = false
+            }
+        }
         function onForgeFramesReady(ok, frames, durationSec) {
             if (!forge.open) return
             if (ok && frames && frames.length > 0) {
