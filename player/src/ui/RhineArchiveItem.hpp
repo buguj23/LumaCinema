@@ -25,6 +25,7 @@ class RhineArchiveItem : public QQuickItem {
     Q_PROPERTY(int selectedIndex READ selectedIndex WRITE setSelectedIndex NOTIFY selectedIndexChanged)
     Q_PROPERTY(int columnGroup READ columnGroup WRITE setColumnGroup NOTIFY columnGroupChanged)
     Q_PROPERTY(QVariantList activeBarcode READ activeBarcode WRITE setActiveBarcode NOTIFY activeBarcodeChanged)
+    Q_PROPERTY(QVariantList ticketColors READ ticketColors WRITE setTicketColors NOTIFY ticketColorsChanged)
     Q_PROPERTY(int hoveredIndex READ hoveredIndex NOTIFY hoveredIndexChanged)
     Q_PROPERTY(bool reducedMotion READ reducedMotion WRITE setReducedMotion NOTIFY reducedMotionChanged)
     Q_PROPERTY(bool animEnabled READ animEnabled WRITE setAnimEnabled NOTIFY animEnabledChanged)
@@ -63,6 +64,9 @@ public:
 
     QVariantList activeBarcode() const { return m_activeBarcode; }
     void setActiveBarcode(const QVariantList &bc);
+
+    QVariantList ticketColors() const { return m_ticketColors; }
+    void setTicketColors(const QVariantList &cols);
 
     int hoveredIndex() const { return m_hoveredIndex; }
     bool reducedMotion() const { return m_reducedMotion; }
@@ -113,6 +117,7 @@ signals:
     void selectedIndexChanged();
     void columnGroupChanged();
     void activeBarcodeChanged();
+    void ticketColorsChanged();
     void hoveredIndexChanged();
     void reducedMotionChanged();
     void animEnabledChanged();
@@ -217,6 +222,8 @@ private:
     int m_columnGroup = 0;
     QVariantList m_activeBarcode;
     std::vector<QColor> m_barcodeColors;
+    QVariantList m_ticketColors;
+    std::vector<QColor> m_ticketPalette;
     int m_hoveredIndex = -1;
     bool m_reducedMotion = false;
     bool m_animEnabled = true;

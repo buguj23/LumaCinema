@@ -100,7 +100,34 @@ Item {
         if (isVelvet) return "#4d5056"
         return "#5a4d36"
     }
-    readonly property color ticketAccent: (barcodeList.length > 0) ? String(barcodeList[Math.floor(barcodeList.length / 2)]) : "#d99a26"
+    readonly property var barcodeSamples: {
+        var raw = barcodeList || []
+        var len = raw.length
+        if (len === 0) return []
+        var target = Math.min(32, len)
+        var out = []
+        for (var i = 0; i < target; ++i) {
+            var idx = (target === 1) ? 0 : Math.floor(i * (len - 1) / (target - 1))
+            out.push(String(raw[idx]))
+        }
+        return out
+    }
+    readonly property color ticketAccent: {
+        var list = barcodeSamples
+        var best = ""
+        var bestScore = -1.0
+        for (var i = 0; i < list.length; ++i) {
+            var s = list[i]
+            if (s.length < 7 || s[0] !== "#") continue
+            var c = Qt.color(s)
+            var mx = Math.max(c.r, c.g, c.b), mn = Math.min(c.r, c.g, c.b)
+            var l = (mx + mn) * 0.5
+            var sat = (mx - mn < 0.001) ? 0.0 : ((mx - mn) / (1.0 - Math.abs(2.0 * l - 1.0)))
+            var score = sat * Math.max(0.05, 1.0 - Math.abs(l - 0.46) * 1.9)
+            if (score > bestScore) { bestScore = score; best = s }
+        }
+        return best.length > 0 ? best : "#c8a566"
+    }
 
     function triggerCleanCapture(action) {
         exportingClean = true
@@ -216,15 +243,31 @@ Item {
             onClicked: ticket.inspectRequested(ticket.ticketData, ticket.serialIndex)
         }
 
-        // Physical QSB Material Surface Layer (6 tactile materials + ceremony pressWipe/photoFlash)
+        // Passive Physical Paper Grain Layer (z: 1 BEHIND still/text/barcode so prints & color bar stay tack-sharp!)
         ShaderEffect {
             anchors.fill: parent; anchors.margins: 1
-            z: 8
+            z: 1
             visible: !Theme.reducedMotion
             property real materialMode: ticket.shaderMaterialMode
             property real tiltX: ticket.exportingClean ? 0.25 : ticket.hoverTiltX
             property real tiltY: ticket.exportingClean ? -0.15 : ticket.hoverTiltY
-            property real hoverAmt: ticket.exportingClean ? 0.55 : (cardMa.containsMouse ? 1.0 : 0.42)
+            property real hoverAmt: ticket.exportingClean ? 0.48 : (cardMa.containsMouse ? 0.85 : 0.38)
+            property real pressWipe: 0.0
+            property real photoFlash: 0.0
+            property vector2d cardSize: Qt.vector2d(width, height)
+            property color accentColor: ticket.ticketAccent
+            fragmentShader: "qrc:/luma/ticket_material.frag.qsb"
+        }
+
+        // Active Ceremony Press/Flash Overlay ONLY while pressing or flashing (0% overhead when settled!)
+        ShaderEffect {
+            anchors.fill: parent; anchors.margins: 1
+            z: 9
+            visible: !Theme.reducedMotion && (ticket.pressWipe > 0.001 || ticket.photoFlash > 0.001)
+            property real materialMode: ticket.shaderMaterialMode
+            property real tiltX: 0.2
+            property real tiltY: -0.15
+            property real hoverAmt: 0.75
             property real pressWipe: ticket.pressWipe
             property real photoFlash: ticket.photoFlash
             property vector2d cardSize: Qt.vector2d(width, height)
@@ -234,6 +277,7 @@ Item {
 
         Column {
             anchors.fill: parent
+            z: 2
             spacing: 0
 
             // Top Cinema Movie Still Banner (104px widescreen crop)
@@ -409,42 +453,43 @@ Item {
                     }
                 }
 
-                // Dynamic Full-Duration 96-Slice HD Movie Barcode Strip
+                // Crisp GPU-Native 32-Slice Movie DNA Color Strip (zero Canvas blur or overdraw!)
                 Item {
                     width: parent.width
-                    height: 24
+                    height: 22
 
                     Rectangle {
+                        id: cardBarcodeFrame
                         anchors.fill: parent
-                        radius: 6
+                        radius: 4
                         clip: true
-                        color: "#11131a"
+                        color: ticket.isLightStock ? "#e5dfd3" : "#11131a"
 
-                        Canvas {
-                            id: cardBarcodeCanvas
+                        Item {
+                            id: cardBarcodeTrack
                             anchors.fill: parent
-                            onWidthChanged: requestPaint()
-                            Connections {
-                                target: ticket
-                                function onBarcodeListChanged() { cardBarcodeCanvas.requestPaint() }
-                            }
-                            onPaint: {
-                                var ctx = getContext("2d")
-                                ctx.clearRect(0, 0, width, height)
-                                var list = ticket.barcodeList
-                                if (!list || list.length === 0 || width <= 0) return
-                                var n = list.length
-                                var step = width / n
-                                for (var i = 0; i < n; ++i) {
-                                    ctx.fillStyle = String(list[i])
-                                    ctx.fillRect(Math.floor(i * step), 0, Math.ceil(step) + 1, height)
+                            anchors.margins: 1
+                            Repeater {
+                                model: ticket.barcodeSamples
+                                Rectangle {
+                                    required property int index
+                                    required property string modelData
+                                    readonly property int total: Math.max(1, ticket.barcodeSamples.length)
+                                    readonly property real x0: Math.round(index * cardBarcodeTrack.width / total)
+                                    readonly property real x1: Math.round((index + 1) * cardBarcodeTrack.width / total)
+                                    x: x0
+                                    y: 0
+                                    width: Math.max(1, x1 - x0)
+                                    height: cardBarcodeTrack.height
+                                    color: modelData
+                                    antialiasing: false
                                 }
                             }
                         }
                     }
 
                     Rectangle {
-                        anchors.fill: parent; radius: 6
+                        anchors.fill: parent; radius: 4
                         color: "transparent"; border.width: 1; border.color: ticket.cardBorder
                     }
                 }

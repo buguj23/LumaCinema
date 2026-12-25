@@ -9,6 +9,7 @@
 #include <QOpenGLContext>
 #include <QOpenGLFramebufferObject>
 #include <QOpenGLFramebufferObjectFormat>
+#include <QQuickOpenGLUtils>
 #include <QQuickWindow>
 
 namespace luma {
@@ -140,6 +141,7 @@ public:
 
         mpv_render_context_render(m_renderCtx, params);
         mpv_render_context_report_swap(m_renderCtx);
+        QQuickOpenGLUtils::resetOpenGLState();
 
         // Measure REAL GPU swap cadence directly on the render thread (mutex-guarded shared_ptr, ZERO UB!)
         if (isFreshVideoFrame && !m_bridge->paused.load(std::memory_order_relaxed)) {

@@ -24,6 +24,7 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QStandardPaths>
+#include <QSurfaceFormat>
 #include <QTimer>
 #include <QVariantMap>
 #include <clocale>
@@ -77,9 +78,14 @@ void maybeAutoStartHub(const QString &hubSockPath) {
 
 int main(int argc, char *argv[]) {
     // Embedded libmpv QQuickFramebufferObject requires OpenGL QRhi backend.
-    // KDE plasma-integration reads ~/.config/kdeglobals during QGuiApplication ctor,
-    // so QQuickWindow::setGraphicsApi(OpenGL) MUST run AFTER QGuiApplication ctor.
+    // Force Desktop OpenGL (not OpenGL ES 3.2!) so libmpv unlocks compute shaders
+    // (ArtCNN / CuNNy / hdr-compute-peak) and full desktop GLSL for user shaders.
     qputenv("QSG_RHI_BACKEND", "opengl");
+    QSurfaceFormat glFmt = QSurfaceFormat::defaultFormat();
+    glFmt.setRenderableType(QSurfaceFormat::OpenGL);
+    glFmt.setVersion(4, 5);
+    glFmt.setProfile(QSurfaceFormat::CompatibilityProfile);
+    QSurfaceFormat::setDefaultFormat(glFmt);
 
     QGuiApplication app(argc, argv);
     QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);

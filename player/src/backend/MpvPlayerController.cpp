@@ -400,8 +400,14 @@ void MpvPlayerController::initMpv() {
     mpv_set_option_string(m_mpv, "demuxer-max-bytes", "64MiB");
     mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "16MiB");
     mpv_set_option_string(m_mpv, "hdr-compute-peak", "yes");
-    mpv_set_option_string(m_mpv, "tone-mapping", m_toneMapping.toUtf8().constData());
-    mpv_set_option_string(m_mpv, "gamut-mapping-mode", m_gamutMode.toUtf8().constData());
+    const QString voGpuTm = (m_toneMapping == QStringLiteral("spline") || m_toneMapping == QStringLiteral("st2094-40"))
+                                ? QStringLiteral("bt.2390")
+                                : m_toneMapping;
+    const QString voGpuGm = (m_gamutMode == QStringLiteral("perceptual"))
+                                ? QStringLiteral("desaturate")
+                                : m_gamutMode;
+    mpv_set_option_string(m_mpv, "tone-mapping", voGpuTm.toUtf8().constData());
+    mpv_set_option_string(m_mpv, "gamut-mapping-mode", voGpuGm.toUtf8().constData());
     mpv_set_option_string(m_mpv, "sub-shadow-offset", "1.5");
     mpv_set_option_string(m_mpv, "sub-border-size", QByteArray::number(m_subBorderSize, 'f', 1).constData());
     mpv_set_option_string(m_mpv, "sub-scale", QByteArray::number(m_subScale, 'f', 2).constData());
@@ -416,6 +422,10 @@ void MpvPlayerController::initMpv() {
         m_mpv = nullptr;
         emit errorOccurred(m_lastError);
         return;
+    }
+
+    if (qEnvironmentVariableIntValue("LUMA_MPV_LOG") == 1) {
+        mpv_request_log_messages(m_mpv, "v");
     }
 
     mpv_observe_property(m_mpv, 1, "pause", MPV_FORMAT_FLAG);
@@ -1601,9 +1611,16 @@ void MpvPlayerController::applyCinemaToneCurve() {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("gamut-mapping-mode"), m_gamutMode});
     }
     if (!m_mpv) return;
-    // Embedded vo=libmpv supports tone-mapping & gamut-mapping-mode; skip gpu-next-only options that vo_gpu ignores
-    mpv_set_property_string(m_mpv, "tone-mapping", m_toneMapping.toUtf8().constData());
-    mpv_set_property_string(m_mpv, "gamut-mapping-mode", m_gamutMode.toUtf8().constData());
+    // Embedded vo=libmpv (vo_gpu) does not implement libplacebo-only 'spline'/'st2094-40'/'perceptual';
+    // map them cleanly to vo_gpu's closest perceptual equivalents (Direct HDR keeps native libplacebo values).
+    const QString voGpuTm = (m_toneMapping == QStringLiteral("spline") || m_toneMapping == QStringLiteral("st2094-40"))
+                                ? QStringLiteral("bt.2390")
+                                : m_toneMapping;
+    const QString voGpuGm = (m_gamutMode == QStringLiteral("perceptual"))
+                                ? QStringLiteral("desaturate")
+                                : m_gamutMode;
+    mpv_set_property_string(m_mpv, "tone-mapping", voGpuTm.toUtf8().constData());
+    mpv_set_property_string(m_mpv, "gamut-mapping-mode", voGpuGm.toUtf8().constData());
 }
 
 void MpvPlayerController::applySubtitleStyle() {
@@ -2604,6 +2621,13 @@ void MpvPlayerController::drainMpvEvents() {
         if (!ev || ev->event_id == MPV_EVENT_NONE) break;
 
         switch (ev->event_id) {
+        case MPV_EVENT_LOG_MESSAGE:
+            if (auto *msg = static_cast<mpv_event_log_message *>(ev->data)) {
+                qInfo().noquote() << QStringLiteral("[mpv/%1/%2] %3")
+                    .arg(QString::fromUtf8(msg->prefix), QString::fromUtf8(msg->level),
+                         QString::fromUtf8(msg->text).trimmed());
+            }
+            break;
         case MPV_EVENT_COMMAND_REPLY:
             if (m_pendingScreenshots.contains(ev->reply_userdata)) {
                 const PendingScreenshot shot = m_pendingScreenshots.take(ev->reply_userdata);

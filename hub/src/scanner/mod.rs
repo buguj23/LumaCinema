@@ -1807,6 +1807,7 @@ fn hex_to_oklab(hex: &str) -> (f64, f64, f64) {
 }
 
 /// Helper: convert Oklab (L, a, b) -> hex "#rrggbb"
+#[allow(dead_code)]
 fn oklab_to_hex(l_ok: f64, a_ok: f64, b_ok: f64) -> String {
     let l_ = l_ok + 0.3963377774 * a_ok + 0.2158037573 * b_ok;
     let m_ = l_ok - 0.1055613458 * a_ok - 0.0638541728 * b_ok;
@@ -1836,7 +1837,6 @@ pub async fn extract_real_movie_barcode_async(media_path: &Path) -> Vec<String> 
         return Vec::new();
     }
     const KEYFRAMES: usize = 32;
-    const TARGET_SLICES: usize = 96;
 
     let (dur, is_hdr) = probe_duration_and_hdr(media_path).await;
     let sem = barcode_semaphore();
@@ -1886,27 +1886,8 @@ pub async fn extract_real_movie_barcode_async(media_path: &Path) -> Vec<String> 
         }
     }
 
-    // Perceptually upsample 32 real keyframe colors -> 96 continuous HD Movie Barcode slices in Oklab
-    let ok_keys: Vec<(f64, f64, f64)> = keyframes.iter().map(|h| hex_to_oklab(h)).collect();
-    let mut colors = Vec::with_capacity(TARGET_SLICES);
-    for idx in 0..TARGET_SLICES {
-        let pos = (idx as f64) * ((KEYFRAMES - 1) as f64) / ((TARGET_SLICES - 1) as f64);
-        let i0 = (pos.floor() as usize).min(KEYFRAMES - 1);
-        let i1 = (i0 + 1).min(KEYFRAMES - 1);
-        let t = pos - (i0 as f64);
-        if t <= 1e-6 || i0 == i1 {
-            colors.push(keyframes[i0].clone());
-        } else {
-            let (l0, a0, b0) = ok_keys[i0];
-            let (l1, a1, b1) = ok_keys[i1];
-            colors.push(oklab_to_hex(
-                l0 + (l1 - l0) * t,
-                a0 + (a1 - a0) * t,
-                b0 + (b1 - b0) * t,
-            ));
-        }
-    }
-    colors
+    // Return 32 authentic, crisp per-keyframe film colors directly (zero linear interpolation smearing!)
+    keyframes
 }
 
 async fn extract_embedded_cover_async(
@@ -2596,8 +2577,8 @@ mod tests {
         let bars = extract_real_movie_barcode_async(&tmp).await;
         let _ = std::fs::remove_file(&tmp);
 
-        assert_eq!(bars.len(), 96);
-        // First bars (t=2s) are black; second-half bars (t>30s) MUST be bright red, proving full-duration 96-slice HD sampling!
+        assert_eq!(bars.len(), 32);
+        // First bars (t=2s) are black; second-half bars (t>30s) MUST be bright red, proving full-duration 32-keyframe sampling!
         let red_count = bars
             .iter()
             .filter(|hex| {
@@ -2606,8 +2587,8 @@ mod tests {
             })
             .count();
         assert!(
-            red_count >= 38,
-            "Expected >=38 red bars from second half of 60s clip, got {red_count}"
+            red_count >= 12,
+            "Expected >=12 red bars from second half of 60s clip, got {red_count}"
         );
     }
 

@@ -142,7 +142,7 @@ vec4 hook() {
     pp -= fp;
 
 #ifdef HOOKED_gather
-    vec2 quad_idx[4] = {{0.0, 0.0}, {2.0, 0.0}, {0.0, 2.0}, {2.0, 2.0}};
+    vec2 quad_idx[4] = vec2[4](vec2(0.0, 0.0), vec2(2.0, 0.0), vec2(0.0, 2.0), vec2(2.0, 2.0));
 
     vec4 luma_quads[4];
     vec4 chroma_quads[4][2];
@@ -189,10 +189,10 @@ vec4 hook() {
     luma_pixels[14] = luma_quads[3].x;
     luma_pixels[15] = luma_quads[3].y;
 #else
-    vec2 pix_idx[16] = {{-0.5,-0.5}, {0.5,-0.5}, {1.5,-0.5}, {2.5,-0.5},
-                        {-0.5, 0.5}, {0.5, 0.5}, {1.5, 0.5}, {2.5, 0.5},
-                        {-0.5, 1.5}, {0.5, 1.5}, {1.5, 1.5}, {2.5, 1.5},
-                        {-0.5, 2.5}, {0.5, 2.5}, {1.5, 2.5}, {2.5, 2.5}};
+    vec2 pix_idx[16] = vec2[16](vec2(-0.5,-0.5), vec2(0.5,-0.5), vec2(1.5,-0.5), vec2(2.5,-0.5),
+                                vec2(-0.5, 0.5), vec2(0.5, 0.5), vec2(1.5, 0.5), vec2(2.5, 0.5),
+                                vec2(-0.5, 1.5), vec2(0.5, 1.5), vec2(1.5, 1.5), vec2(2.5, 1.5),
+                                vec2(-0.5, 2.5), vec2(0.5, 2.5), vec2(1.5, 2.5), vec2(2.5, 2.5));
 
     float luma_pixels[16];
     vec2 chroma_pixels[16];
@@ -214,8 +214,8 @@ vec4 hook() {
     vec2 chroma_min = min(min(min(chroma_pixels[5], chroma_pixels[6]), chroma_pixels[9]), chroma_pixels[10]);
     vec2 chroma_max = max(max(max(chroma_pixels[5], chroma_pixels[6]), chroma_pixels[9]), chroma_pixels[10]);
 
-    const int dx[16] = {-1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2};
-    const int dy[16] = {-1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2};
+    const int dx[16] = int[16](-1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2);
+    const int dy[16] = int[16](-1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2);
 
     for (int i = 0; i < 16; i++) {
         wd[i] = comp_wd(vec2(dx[i], dy[i]) - pp);
@@ -228,10 +228,10 @@ vec4 hook() {
 #endif
 
 #if (USE_12_TAP_REGRESSION == 1 || USE_8_TAP_REGRESSIONS == 1)
-    const int i12[12] = {1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14};
-    const int i4y[4] = {1, 2, 13, 14};
-    const int i4x[4] = {4, 7, 8, 11};
-    const int i4[4] = {5, 6, 9, 10};
+    const int i12[12] = int[12](1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14);
+    const int i4y[4] = int[4](1, 2, 13, 14);
+    const int i4x[4] = int[4](4, 7, 8, 11);
+    const int i4[4] = int[4](5, 6, 9, 10);
 
     float luma_sum_4 = 0.0;
     float luma_sum_4y = 0.0;
@@ -280,8 +280,8 @@ vec4 hook() {
 #endif
 
 #if (USE_8_TAP_REGRESSIONS == 1)
-    const int i8y[8] = {1, 2, 5, 6, 9, 10, 13, 14};
-    const int i8x[8] = {4, 5, 6, 7, 8, 9, 10, 11};
+    const int i8y[8] = int[8](1, 2, 5, 6, 9, 10, 13, 14);
+    const int i8x[8] = int[8](4, 5, 6, 7, 8, 9, 10, 11);
 
     float luma_avg_8y = (luma_sum_4 + luma_sum_4y) / 8.0;
     float luma_avg_8x = (luma_sum_4 + luma_sum_4x) / 8.0;

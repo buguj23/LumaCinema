@@ -72,24 +72,55 @@ Item {
     readonly property bool vinylPlaying: isThisAudio && ticketAudio.playing && lastAudioMode === "vinyl"
     readonly property bool randomPlaying: isThisAudio && ticketAudio.playing && lastAudioMode === "random"
 
-    // Tactile Museum Cotton-Rag Palette (Warm Gallery Rag Light / Warm Obsidian Cotton Dark — ZERO sterile teal!)
+    // Tactile Museum Paper Palette — dynamically harmonized with the ticket's selected 6-material paper stock!
+    readonly property bool isLightPaper: liveMaterial === "swiss" || liveMaterial === "hanken" || liveMaterial === "holo"
+    readonly property real stockShaderMode: {
+        if (liveMaterial === "swiss") return 1.0
+        if (liveMaterial === "film") return 2.0
+        if (liveMaterial === "hanken") return 3.0
+        if (liveMaterial === "holo") return 4.0
+        if (liveMaterial === "velvet") return 5.0
+        return 0.0
+    }
+    readonly property var barcodeSamples: {
+        var raw = barcodeList || []
+        var len = raw.length
+        if (len === 0) return []
+        var target = Math.min(32, len)
+        var out = []
+        for (var i = 0; i < target; ++i) {
+            var idx = (target === 1) ? 0 : Math.floor(i * (len - 1) / (target - 1))
+            out.push(String(raw[idx]))
+        }
+        return out
+    }
     readonly property color veilColor:      Theme.darkMode ? "#f3101518" : "#f3e8e5e1"
-    readonly property color paperBg:        Theme.darkMode ? "#181715" : "#f7f4ec"
-    readonly property color paperBgAlt:     Theme.darkMode ? "#131210" : "#efeae0"
-    readonly property color paperEdge:      Theme.darkMode ? "#38342d" : "#d6cfc0"
-    readonly property color paperInnerRule: Theme.darkMode ? "#26231e" : "#e4decf"
-    readonly property color paperHiEdge:    Theme.darkMode ? "#c8a566" : "#8c652c"
-    readonly property color ink1:           Theme.darkMode ? "#f2ede4" : "#181714"
-    readonly property color ink2:           Theme.darkMode ? "#ada69a" : "#5a554c"
-    readonly property color ink3:           Theme.darkMode ? "#777166" : "#8c867a"
-    readonly property color brass:          Theme.darkMode ? "#c8a566" : "#966d32"
-    readonly property color sealRed:        Theme.darkMode ? "#c25048" : "#9b2c2c"
-    readonly property color shadowColor:    Theme.darkMode ? "#80000000" : "#22181510"
+    readonly property color paperBg: {
+        if (liveMaterial === "swiss")  return "#f6f2e8"
+        if (liveMaterial === "hanken") return "#f0e9da"
+        if (liveMaterial === "holo")   return "#eeece6"
+        if (liveMaterial === "film")   return "#171614"
+        if (liveMaterial === "velvet") return "#1d1e20"
+        return "#141312"
+    }
+    readonly property color paperBgAlt:     isLightPaper ? "#e7e0d2" : "#100f0e"
+    readonly property color paperEdge:      isLightPaper ? "#cfc7b7" : "#38342d"
+    readonly property color paperInnerRule: isLightPaper ? "#dfd8c8" : "#26231e"
+    readonly property color paperHiEdge:    isLightPaper ? "#8c652c" : "#c8a566"
+    readonly property color ink1:           isLightPaper ? "#181714" : "#f2ede4"
+    readonly property color ink2:           isLightPaper ? "#565147" : "#ada69a"
+    readonly property color ink3:           isLightPaper ? "#827c70" : "#7c766b"
+    readonly property color brass:          isLightPaper ? "#966d32" : "#c8a566"
+    readonly property color sealRed:        isLightPaper ? "#9b2c2c" : "#c25048"
+    readonly property color headerInk1:     Theme.darkMode ? "#f2ede4" : "#181714"
+    readonly property color headerInk3:     Theme.darkMode ? "#8b857a" : "#78736a"
+    readonly property color headerEdge:     Theme.darkMode ? "#38342d" : "#cfc7b7"
+    readonly property color shadowColor:    Theme.darkMode ? "#88000000" : "#24181510"
 
-    // STRICTLY UNIFORM DIMENSIONS FOR ALL 4 POKER COLLECTOR CARDS
-    readonly property real cardW: Math.min(244, Math.max(194, Math.floor((fanOverlay.width - 116) / 4.35)))
-    readonly property real cardH: Math.min(326, Math.max(254, Math.round(cardW * 1.34)))
-    readonly property real spreadStep: Math.min(cardW * 1.05, (fanOverlay.width - cardW - 52) / 3.0)
+    // STRICTLY UNIFORM, COLLISION-FREE DIMENSIONS FOR ALL 4 POKER COLLECTOR CARDS
+    readonly property real cardW: Math.min(246, Math.max(186, Math.floor((fanOverlay.width - 160) / 4.28)))
+    readonly property real cardH: Math.min(318, Math.max(248, Math.round(cardW * 1.30)))
+    readonly property real spreadStep: Math.min(cardW + 22, (fanOverlay.width - cardW - 56) / 3.0)
 
     readonly property var materialCatalog: [
         { id: "swiss",   name: "棉纸压纹", swatch: "#f6f2e8", rim: "#8f2b2b" },
@@ -343,20 +374,20 @@ Item {
 
                     Text {
                         text: "←"
-                        color: backMa.containsMouse ? fanOverlay.brass : fanOverlay.ink1
+                        color: backMa.containsMouse ? fanOverlay.brass : fanOverlay.headerInk1
                         font.pixelSize: 17; anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
                         text: "返回档案阵列"
-                        color: backMa.containsMouse ? fanOverlay.brass : fanOverlay.ink1
+                        color: backMa.containsMouse ? fanOverlay.brass : fanOverlay.headerInk1
                         font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium; font.letterSpacing: 0.6
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Rectangle {
                         height: 19; width: 30; color: "transparent"
-                        border.width: 1; border.color: fanOverlay.paperEdge
+                        border.width: 1; border.color: fanOverlay.headerEdge
                         anchors.verticalCenter: parent.verticalCenter
-                        Text { anchors.centerIn: parent; text: "ESC"; color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 9 }
+                        Text { anchors.centerIn: parent; text: "ESC"; color: fanOverlay.headerInk3; font.family: Theme.fontMono; font.pixelSize: 9 }
                     }
                 }
                 MouseArea {
@@ -370,12 +401,12 @@ Item {
                 spacing: 20
                 Text {
                     text: "FILE L-" + ("000" + fanOverlay.serialIndex).slice(-3) + "  ·  " + (fanOverlay.activeData.watchedAt || "")
-                    color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                    color: fanOverlay.headerInk3; font.family: Theme.fontMono; font.pixelSize: 11
                     anchors.verticalCenter: parent.verticalCenter
                 }
                 Text {
                     text: "删除票根"
-                    color: delLinkMa.containsMouse ? fanOverlay.sealRed : fanOverlay.ink3
+                    color: delLinkMa.containsMouse ? fanOverlay.sealRed : fanOverlay.headerInk3
                     font.pixelSize: 12
                     anchors.verticalCenter: parent.verticalCenter
                     MouseArea {
@@ -397,9 +428,9 @@ Item {
         Item {
             id: poppedTicketAnchor
             z: 20
-            readonly property real ticketScale: fanOverlay.height < 660 ? 0.64 : (fanOverlay.height < 860 ? 0.72 : 0.79)
+            readonly property real ticketScale: fanOverlay.height < 680 ? 0.62 : (fanOverlay.height < 860 ? 0.72 : 0.78)
             anchors.horizontalCenter: parent.horizontalCenter
-            y: Math.max(88, Math.round(fanOverlay.height * 0.105))
+            y: Math.max(92, Math.round(fanOverlay.height * 0.105))
             width: Math.round(356 * ticketScale)
             height: Math.round(292 * ticketScale)
 
@@ -445,8 +476,9 @@ Item {
             id: pokerFanStage
             z: 30
             anchors.left: parent.left; anchors.right: parent.right
-            y: poppedTicketAnchor.y + poppedTicketAnchor.height + (fanOverlay.height < 660 ? 16 : 26)
-            height: fanOverlay.cardH + 44
+            y: Math.min(fanOverlay.height - fanOverlay.cardH - 28,
+                        poppedTicketAnchor.y + poppedTicketAnchor.height + (fanOverlay.height < 700 ? 18 : 30))
+            height: fanOverlay.cardH + 40
 
             readonly property real centerX: width * 0.5
 
@@ -456,15 +488,15 @@ Item {
             }
             function cardArcY(idx) {
                 var norm = idx - 1.5
-                var arc = (norm * norm) * 10.5 * fanOverlay.fanProgress
+                var arc = (norm * norm) * 7.0 * fanOverlay.fanProgress
                 var lifted = (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx)
-                return arc + (1.0 - fanOverlay.fanProgress) * 44 - (lifted ? 24 : 0)
+                return arc + (1.0 - fanOverlay.fanProgress) * 40 - (lifted ? 18 : 0)
             }
             function cardAngle(idx) {
                 var lifted = (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx)
                 if (lifted) return 0.0
                 var norm = idx - 1.5
-                return norm * 5.8 * fanOverlay.fanProgress
+                return norm * 2.8 * fanOverlay.fanProgress
             }
             function cardZ(idx) {
                 if (fanOverlay.activeCardIdx === idx) return 45
@@ -484,12 +516,12 @@ Item {
                 y: pokerFanStage.cardArcY(idx)
                 z: pokerFanStage.cardZ(idx)
                 rotation: pokerFanStage.cardAngle(idx)
-                scale: isLifted ? 1.04 : (0.93 + 0.07 * fanOverlay.fanProgress)
+                scale: isLifted ? 1.03 : (0.94 + 0.06 * fanOverlay.fanProgress)
                 opacity: Math.min(1.0, fanOverlay.fanProgress * 1.55)
 
-                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+                Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
 
                 // Soft layered paper cast shadow
                 Rectangle {
@@ -502,14 +534,15 @@ Item {
                     color: fanOverlay.paperBg
                     border.width: 1
                     border.color: card0.isLifted ? fanOverlay.paperHiEdge : fanOverlay.paperEdge
+                    Behavior on color { ColorAnimation { duration: Theme.durBase } }
 
-                    // Real Cotton Rag Paper Fiber Shader Surface
+                    // Stock-Synced Fine Archival Paper Shader Surface
                     ShaderEffect {
                         anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
-                        property real materialMode: Theme.darkMode ? 0.0 : 1.0
+                        property real materialMode: fanOverlay.stockShaderMode
                         property real tiltX: card0.isLifted ? 0.25 : -0.2
                         property real tiltY: card0.isLifted ? -0.15 : 0.1
-                        property real hoverAmt: card0.isLifted ? 0.75 : 0.35
+                        property real hoverAmt: card0.isLifted ? 0.72 : 0.32
                         property real pressWipe: 0.0
                         property real photoFlash: 0.0
                         property vector2d cardSize: Qt.vector2d(width, height)
@@ -629,12 +662,12 @@ Item {
                                         anchors.centerIn: parent; spacing: 5
                                         VectorIcon {
                                             name: "play"; size: 10
-                                            color: replayMa.containsMouse ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                            color: replayMa.containsMouse ? (fanOverlay.isLightPaper ? "#faf8f3" : "#141312") : fanOverlay.ink1
                                             anchors.verticalCenter: parent.verticalCenter
                                         }
                                         Text {
                                             text: fanOverlay.liveStillTimestampSec >= 0 ? "从此帧重温" : "重温影片"
-                                            color: replayMa.containsMouse ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                            color: replayMa.containsMouse ? (fanOverlay.isLightPaper ? "#faf8f3" : "#141312") : fanOverlay.ink1
                                             font.pixelSize: 11; font.weight: Font.Medium
                                             anchors.verticalCenter: parent.verticalCenter
                                         }
@@ -687,12 +720,12 @@ Item {
                 y: pokerFanStage.cardArcY(idx)
                 z: pokerFanStage.cardZ(idx)
                 rotation: pokerFanStage.cardAngle(idx)
-                scale: isLifted ? 1.04 : (0.93 + 0.07 * fanOverlay.fanProgress)
+                scale: isLifted ? 1.03 : (0.94 + 0.06 * fanOverlay.fanProgress)
                 opacity: Math.min(1.0, fanOverlay.fanProgress * 1.48)
 
-                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+                Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
 
                 Rectangle {
                     anchors.fill: parent; anchors.topMargin: 10; anchors.leftMargin: 5; anchors.rightMargin: -5; anchors.bottomMargin: -10
@@ -704,13 +737,14 @@ Item {
                     color: fanOverlay.paperBg
                     border.width: 1
                     border.color: card1.isLifted ? fanOverlay.paperHiEdge : fanOverlay.paperEdge
+                    Behavior on color { ColorAnimation { duration: Theme.durBase } }
 
                     ShaderEffect {
                         anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
-                        property real materialMode: Theme.darkMode ? 0.0 : 1.0
+                        property real materialMode: fanOverlay.stockShaderMode
                         property real tiltX: card1.isLifted ? 0.15 : -0.08
                         property real tiltY: card1.isLifted ? -0.1 : 0.08
-                        property real hoverAmt: card1.isLifted ? 0.75 : 0.35
+                        property real hoverAmt: card1.isLifted ? 0.72 : 0.32
                         property real pressWipe: 0.0
                         property real photoFlash: 0.0
                         property vector2d cardSize: Qt.vector2d(width, height)
@@ -778,9 +812,12 @@ Item {
                             }
                         }
 
-                        // Sculpted 5-Star Rating Strip + Large Editorial Score
-                        Item {
-                            Layout.fillWidth: true; Layout.preferredHeight: 28
+                        // Sculpted 5-Star Rating Strip + Cleanly Center-Aligned Editorial Score
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 28
+                            Layout.topMargin: 2
+                            spacing: 6
                             activeFocusOnTab: true
                             Accessible.role: Accessible.Slider
                             Accessible.name: "观影评分：" + fanOverlay.editRating + " 星"
@@ -788,13 +825,14 @@ Item {
                             Keys.onRightPressed: { fanOverlay.editRating = Math.min(5, fanOverlay.editRating + 1); fanOverlay.persistEdits() }
 
                             Row {
-                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 5
+                                Layout.alignment: Qt.AlignVCenter
+                                spacing: 4
                                 Repeater {
                                     model: 5
                                     Text {
                                         required property int index
                                         text: "★"
-                                        font.pixelSize: 17
+                                        font.pixelSize: 16
                                         color: (index + 1) <= fanOverlay.editRating ? fanOverlay.brass : fanOverlay.paperEdge
                                         MouseArea {
                                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
@@ -808,41 +846,48 @@ Item {
                                 }
                             }
 
+                            Item { Layout.fillWidth: true }
+
                             Row {
-                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 2
+                                Layout.alignment: Qt.AlignVCenter
+                                spacing: 3
                                 Text {
                                     text: fanOverlay.editRating + ".0"
-                                    color: fanOverlay.ink1; font.family: Theme.fontSans; font.pixelSize: 18; font.weight: Font.Light
-                                    anchors.baseline: denomTxt.baseline
+                                    color: fanOverlay.ink1; font.family: Theme.fontSans; font.pixelSize: 16; font.weight: Font.Medium
+                                    anchors.verticalCenter: parent.verticalCenter
                                 }
                                 Text {
-                                    id: denomTxt; text: "/ 5"
+                                    text: "/ 5"
                                     color: fanOverlay.ink3; font.family: Theme.fontMono; font.pixelSize: 10
+                                    anchors.verticalCenter: parent.verticalCenter
                                 }
                             }
                         }
 
-                        // Ruled Cotton Stationery Writing Field
+                        // Ruled Cotton Stationery Writing Field (lines precisely synced to 24px fixed lineHeight!)
                         Item {
                             Layout.fillWidth: true; Layout.fillHeight: true
 
-                            // Delicate stationery horizontal ruling lines
-                            Column {
-                                anchors.fill: parent; topPadding: 20; spacing: 22
-                                Repeater {
-                                    model: 4
-                                    Rectangle { width: parent.width; height: 1; color: fanOverlay.paperInnerRule }
+                            Repeater {
+                                model: 4
+                                Rectangle {
+                                    required property int index
+                                    x: 0; y: (index + 1) * 24 - 1
+                                    width: parent.width; height: 1
+                                    visible: y < parent.height - 2
+                                    color: fanOverlay.paperInnerRule
                                 }
                             }
 
                             Text {
                                 visible: !fanOverlay.editingReview
-                                anchors.fill: parent; anchors.topMargin: 2
+                                anchors.fill: parent
                                 text: (fanOverlay.editNote && fanOverlay.editNote.trim().length > 0)
                                       ? ("「" + fanOverlay.editNote.trim() + "」")
                                       : "点击右上角「编辑」，写下这一场放映的手记。"
                                 color: (fanOverlay.editNote && fanOverlay.editNote.trim().length > 0) ? fanOverlay.ink1 : fanOverlay.ink3
-                                font.family: Theme.fontSans; font.pixelSize: 12; lineHeight: 1.65
+                                font.family: Theme.fontSans; font.pixelSize: 12
+                                lineHeightMode: Text.FixedHeight; lineHeight: 24
                                 wrapMode: Text.Wrap; elide: Text.ElideRight; maximumLineCount: 4
                             }
 
@@ -862,28 +907,28 @@ Item {
                             }
                         }
 
-                        // Recessed 96-Slice Film Color DNA Footer
+                        // Crisp GPU-Native 32-Slice Film Color DNA Footer (zero Canvas smear or rotated aliasing!)
                         Rectangle {
-                            Layout.fillWidth: true; Layout.preferredHeight: 16
+                            Layout.fillWidth: true; Layout.preferredHeight: 16; radius: 2
                             color: fanOverlay.paperBgAlt; border.width: 1; border.color: fanOverlay.paperEdge
-                            Canvas {
-                                id: reviewBarcodeCanvas
+                            clip: true
+                            Item {
+                                id: reviewBarcodeTrack
                                 anchors.fill: parent; anchors.margins: 2
-                                onWidthChanged: requestPaint()
-                                Connections {
-                                    target: fanOverlay
-                                    function onBarcodeListChanged() { reviewBarcodeCanvas.requestPaint() }
-                                    function onOpenChanged() { if (fanOverlay.open) reviewBarcodeCanvas.requestPaint() }
-                                }
-                                onPaint: {
-                                    var ctx = getContext("2d")
-                                    ctx.clearRect(0, 0, width, height)
-                                    var list = fanOverlay.barcodeList
-                                    if (!list || list.length === 0 || width <= 0) return
-                                    var step = width / list.length
-                                    for (var i = 0; i < list.length; ++i) {
-                                        ctx.fillStyle = String(list[i])
-                                        ctx.fillRect(Math.floor(i * step), 0, Math.ceil(step) + 1, height)
+                                Repeater {
+                                    model: fanOverlay.barcodeSamples
+                                    Rectangle {
+                                        required property int index
+                                        required property string modelData
+                                        readonly property int total: Math.max(1, fanOverlay.barcodeSamples.length)
+                                        readonly property real x0: Math.round(index * reviewBarcodeTrack.width / total)
+                                        readonly property real x1: Math.round((index + 1) * reviewBarcodeTrack.width / total)
+                                        x: x0
+                                        y: 0
+                                        width: Math.max(1, x1 - x0)
+                                        height: reviewBarcodeTrack.height
+                                        color: modelData
+                                        antialiasing: false
                                     }
                                 }
                             }
@@ -904,12 +949,12 @@ Item {
                 y: pokerFanStage.cardArcY(idx)
                 z: pokerFanStage.cardZ(idx)
                 rotation: pokerFanStage.cardAngle(idx)
-                scale: isLifted ? 1.04 : (0.93 + 0.07 * fanOverlay.fanProgress)
+                scale: isLifted ? 1.03 : (0.94 + 0.06 * fanOverlay.fanProgress)
                 opacity: Math.min(1.0, fanOverlay.fanProgress * 1.42)
 
-                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+                Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
 
                 Rectangle {
                     anchors.fill: parent; anchors.topMargin: 10; anchors.leftMargin: 5; anchors.rightMargin: -5; anchors.bottomMargin: -10
@@ -921,13 +966,14 @@ Item {
                     color: fanOverlay.paperBg
                     border.width: 1
                     border.color: (fanOverlay.vinylPlaying || card2.isLifted) ? fanOverlay.paperHiEdge : fanOverlay.paperEdge
+                    Behavior on color { ColorAnimation { duration: Theme.durBase } }
 
                     ShaderEffect {
                         anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
-                        property real materialMode: Theme.darkMode ? 0.0 : 1.0
+                        property real materialMode: fanOverlay.stockShaderMode
                         property real tiltX: card2.isLifted ? -0.15 : 0.08
                         property real tiltY: card2.isLifted ? -0.1 : 0.08
-                        property real hoverAmt: card2.isLifted ? 0.75 : 0.35
+                        property real hoverAmt: card2.isLifted ? 0.72 : 0.32
                         property real pressWipe: 0.0
                         property real photoFlash: 0.0
                         property vector2d cardSize: Qt.vector2d(width, height)
@@ -991,11 +1037,11 @@ Item {
                                     var cx = width * 0.5, cy = height * 0.5
                                     var r = vinylStage.discSize * 0.5 + 3.5
                                     var e = fanOverlay.vinylPlaying ? ticketAudio.energyLevel : 0.0
-                                    ctx.fillStyle = Theme.darkMode ? "rgba(8,8,7,0.55)" : "rgba(24,23,20,0.06)"
+                                    ctx.fillStyle = fanOverlay.isLightPaper ? "rgba(24,23,20,0.06)" : "rgba(8,8,7,0.55)"
                                     ctx.beginPath(); ctx.arc(cx, cy, r + 2, 0, Math.PI * 2); ctx.fill()
                                     ctx.strokeStyle = fanOverlay.vinylPlaying
                                                       ? ("rgba(200, 165, 102, " + (0.40 + e * 0.55).toFixed(2) + ")")
-                                                      : (Theme.darkMode ? "rgba(200,165,102,0.22)" : "rgba(150,109,50,0.28)")
+                                                      : (fanOverlay.isLightPaper ? "rgba(150,109,50,0.28)" : "rgba(200,165,102,0.22)")
                                     ctx.lineWidth = 1.0 + e * 1.6
                                     ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke()
                                 }
@@ -1114,14 +1160,14 @@ Item {
                                     anchors.centerIn: parent; spacing: 6
                                     VectorIcon {
                                         name: fanOverlay.vinylPlaying ? "pause" : "play"; size: 10
-                                        color: (vBtnMa.containsMouse || fanOverlay.vinylPlaying) ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                        color: (vBtnMa.containsMouse || fanOverlay.vinylPlaying) ? (fanOverlay.isLightPaper ? "#faf8f3" : "#141312") : fanOverlay.ink1
                                         anchors.verticalCenter: parent.verticalCenter
                                     }
                                     Text {
                                         text: fanOverlay.vinylPlaying
                                               ? ("暂停原声 · " + Theme.formatTime(ticketAudio.positionSec))
                                               : "点击唱片播放原声"
-                                        color: (vBtnMa.containsMouse || fanOverlay.vinylPlaying) ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                        color: (vBtnMa.containsMouse || fanOverlay.vinylPlaying) ? (fanOverlay.isLightPaper ? "#faf8f3" : "#141312") : fanOverlay.ink1
                                         font.pixelSize: 11; font.weight: Font.Medium
                                         anchors.verticalCenter: parent.verticalCenter
                                     }
@@ -1152,12 +1198,12 @@ Item {
                 y: pokerFanStage.cardArcY(idx)
                 z: pokerFanStage.cardZ(idx)
                 rotation: pokerFanStage.cardAngle(idx)
-                scale: isLifted ? 1.04 : (0.93 + 0.07 * fanOverlay.fanProgress)
+                scale: isLifted ? 1.03 : (0.94 + 0.06 * fanOverlay.fanProgress)
                 opacity: Math.min(1.0, fanOverlay.fanProgress * 1.36)
 
-                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+                Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
+                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
 
                 Rectangle {
                     anchors.fill: parent; anchors.topMargin: 10; anchors.leftMargin: 5; anchors.rightMargin: -5; anchors.bottomMargin: -10
@@ -1169,13 +1215,14 @@ Item {
                     color: fanOverlay.paperBg
                     border.width: 1
                     border.color: (fanOverlay.randomPlaying || card3.isLifted) ? fanOverlay.paperHiEdge : fanOverlay.paperEdge
+                    Behavior on color { ColorAnimation { duration: Theme.durBase } }
 
                     ShaderEffect {
                         anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
-                        property real materialMode: Theme.darkMode ? 0.0 : 1.0
+                        property real materialMode: fanOverlay.stockShaderMode
                         property real tiltX: card3.isLifted ? -0.25 : 0.2
                         property real tiltY: card3.isLifted ? -0.15 : 0.1
-                        property real hoverAmt: card3.isLifted ? 0.75 : 0.35
+                        property real hoverAmt: card3.isLifted ? 0.72 : 0.32
                         property real pressWipe: 0.0
                         property real photoFlash: 0.0
                         property vector2d cardSize: Qt.vector2d(width, height)
@@ -1229,13 +1276,13 @@ Item {
                                 onWidthChanged: requestPaint()
                                 onHeightChanged: requestPaint()
                                 Connections {
-                                    target: Theme
-                                    function onDarkModeChanged() { randomEchoCanvas.requestPaint() }
+                                    target: fanOverlay
+                                    function onLiveMaterialChanged() { randomEchoCanvas.requestPaint(); vinylRingCanvas.requestPaint() }
                                 }
                                 onPaint: {
                                     var ctx = getContext("2d")
                                     ctx.clearRect(0, 0, width, height)
-                                    var dark = Theme.darkMode
+                                    var dark = !fanOverlay.isLightPaper
                                     var midY = height * 0.5
 
                                     // Precision dB horizontal calibration grid (-6 / 0 / -6)
@@ -1319,12 +1366,12 @@ Item {
                                         anchors.centerIn: parent; spacing: 6
                                         VectorIcon {
                                             name: "shuffle"; size: 11
-                                            color: rBtnMa.containsMouse ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                            color: rBtnMa.containsMouse ? (fanOverlay.isLightPaper ? "#faf8f3" : "#141312") : fanOverlay.ink1
                                             anchors.verticalCenter: parent.verticalCenter
                                         }
                                         Text {
                                             text: fanOverlay.randomPlaying ? "换一段声景" : "随机播放声音"
-                                            color: rBtnMa.containsMouse ? (Theme.darkMode ? "#141312" : "#faf8f3") : fanOverlay.ink1
+                                            color: rBtnMa.containsMouse ? (fanOverlay.isLightPaper ? "#faf8f3" : "#141312") : fanOverlay.ink1
                                             font.pixelSize: 11; font.weight: Font.Medium
                                             anchors.verticalCenter: parent.verticalCenter
                                         }

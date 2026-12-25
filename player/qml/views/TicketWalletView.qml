@@ -186,6 +186,41 @@ Item {
     readonly property var activeTicket: (filteredTickets.length > 0)
                                         ? filteredTickets[Math.max(0, Math.min(focusedIndex, filteredTickets.length - 1))]
                                         : null
+
+    // Per-ticket chroma-weighted signature film color extracted from its real barcode (skips dark fades / blank white!)
+    function extractSignatureColor(tk) {
+        if (!tk) return "#c8a566"
+        var bc = tk.barcode || []
+        var bestHex = ""
+        var bestScore = -1.0
+        for (var i = 0; i < bc.length; ++i) {
+            var s = String(bc[i] || "")
+            if (s.length < 7 || s[0] !== "#") continue
+            var c = Qt.color(s)
+            var r = c.r, g = c.g, b = c.b
+            var mx = Math.max(r, g, b), mn = Math.min(r, g, b)
+            var d = mx - mn
+            var l = (mx + mn) * 0.5
+            var sat = (d < 0.001) ? 0.0 : (d / (1.0 - Math.abs(2.0 * l - 1.0)))
+            // Prefer rich cinematic midtones (0.24..0.72 lightness) over dead black fades or blown-out white
+            var lWeight = Math.max(0.05, 1.0 - Math.abs(l - 0.46) * 1.9)
+            var score = sat * lWeight
+            if (score > bestScore) {
+                bestScore = score
+                bestHex = s
+            }
+        }
+        return bestHex.length > 0 ? bestHex : "#c8a566"
+    }
+
+    readonly property var ticketSignatureColors: {
+        var list = filteredTickets
+        var out = []
+        for (var i = 0; i < list.length; ++i) {
+            out.push(extractSignatureColor(list[i]))
+        }
+        return out
+    }
     readonly property int activeSerialNumber: filteredTickets.length > 0
                                               ? Math.max(1, filteredTickets.length - Math.max(0, Math.min(focusedIndex, filteredTickets.length - 1)))
                                               : 0
@@ -553,6 +588,7 @@ Item {
                 selectedIndex: walletView.focusedIndex
                 columnGroup: walletView.columnGroupIdx
                 activeBarcode: (walletView.activeTicket && walletView.activeTicket.barcode) ? walletView.activeTicket.barcode : []
+                ticketColors: walletView.ticketSignatureColors
                 reducedMotion: Theme.reducedMotion
                 animEnabled: walletView.visible
                              && walletView.pageIndex === 0

@@ -37,12 +37,12 @@ float valueNoise(vec2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-// Fine museum cotton rag paper fiber (shared physical printmaking foundation)
+// Fine museum cotton rag paper fiber (refined isotropic rag tooth — zero streaky woodgrain!)
 float cottonGrain(vec2 px) {
-    float fH = (hash21(floor(px * vec2(0.16, 1.0))) - 0.5) * 0.036;
-    float fV = (hash21(floor(px * vec2(1.0, 0.16))) - 0.5) * 0.028;
-    float tooth = (valueNoise(px * 0.35) - 0.5) * 0.042;
-    float fine = (ign(px) - 0.5) * 0.022;
+    float fH = (hash21(floor(px * vec2(0.28, 1.0))) - 0.5) * 0.012;
+    float fV = (hash21(floor(px * vec2(1.0, 0.28))) - 0.5) * 0.012;
+    float tooth = (valueNoise(px * 0.42) - 0.5) * 0.026;
+    float fine = (ign(px) - 0.5) * 0.016;
     return fH + fV + tooth + fine;
 }
 
