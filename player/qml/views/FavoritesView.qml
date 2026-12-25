@@ -1,7 +1,8 @@
 import QtQuick
 import "../components"
 
-// Virtualized GridView Favorites Wall with proper 180x294 spacing around 164x278 PosterCard (zero overlap!)
+// LumaCinema v0.6 — Cinema Atelier Curated Favorites Wall
+// Matches 放映厅's exact symmetric full-bleed responsive poster wall & optical header.
 Item {
     id: favView
     signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
@@ -10,69 +11,104 @@ Item {
     signal confirmDeleteMedia(string path, string title)
     property var selectedDetail: null
     readonly property bool detailOpen: selectedDetail !== null
+    readonly property real scrollY: favGrid.contentY
     function closeDetail() { selectedDetail = null }
 
-    Column {
+    readonly property real pagePad: 28
+    readonly property real gridGap: 16
+    readonly property real availGridW: Math.max(360, favGrid.width - pagePad * 2)
+    readonly property int gridCols: Math.max(2, Math.floor((availGridW + gridGap) / 184))
+    readonly property real cardWidth: Math.floor((availGridW - (gridCols - 1) * gridGap) / gridCols)
+    readonly property real cardHeight: Math.round(cardWidth * 1.44) + 44
+    readonly property real symmetricSidePad: Math.max(pagePad, Math.floor((favGrid.width - (gridCols * cardWidth + (gridCols - 1) * gridGap)) / 2))
+
+    readonly property string latestFavBackdrop: {
+        var list = hub.favoriteItems || []
+        for (var i = 0; i < list.length; ++i) {
+            if (list[i].backdropPath && list[i].backdropPath.length > 0) return "file://" + list[i].backdropPath
+            if (list[i].posterPath && list[i].posterPath.length > 0) return "file://" + list[i].posterPath
+        }
+        return ""
+    }
+
+    GridView {
+        id: favGrid
         anchors.fill: parent
-        anchors.topMargin: 64
-        anchors.leftMargin: 24
-        anchors.rightMargin: 14
-        anchors.bottomMargin: 16
-        spacing: 16
+        bottomMargin: 44
+        clip: true
+        model: hub.favoriteItems
+        cellWidth: favView.cardWidth + favView.gridGap
+        cellHeight: favView.cardHeight + 20
+        cacheBuffer: 600
+        boundsBehavior: Flickable.StopAtBounds
 
-        Text {
-            text: "我的收藏 (" + hub.favoriteItems.length + ")"
-            color: Theme.ink1
-            font.family: Theme.fontSans
-            font.pixelSize: 16
-            font.weight: Font.DemiBold
-        }
+        header: Column {
+            width: favGrid.width
+            spacing: 0
 
-        Rectangle {
-            visible: hub.favoriteItems.length === 0
-            width: parent.width - 10; height: 150; radius: Theme.radiusCard
-            color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
-            Text {
-                anchors.centerIn: parent
-                text: "暂无收藏影片 · 点击任意海报右上角爱心即可收藏"
-                color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 13
+            AtelierPageHeader {
+                width: parent.width
+                eyebrow: "CURATED · FAVORITE REELS"
+                title: "我的收藏"
+                subtitle: hub.favoriteItems.length > 0
+                          ? (hub.favoriteItems.length + " TITLES ARCHIVED  ·  PERSONAL SELECTION")
+                          : "PERSONAL SELECTION  ·  CLICK HEART ON ANY POSTER TO CURATE"
+                accentTint: "#6e2938"
+                backdropUrl: favView.latestFavBackdrop
+                sidePadding: favView.symmetricSidePad
             }
+
+            Item {
+                visible: hub.favoriteItems.length === 0
+                width: parent.width
+                height: 240
+                Rectangle {
+                    anchors.left: parent.left; anchors.right: parent.right
+                    anchors.leftMargin: favView.symmetricSidePad; anchors.rightMargin: favView.symmetricSidePad
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 172; radius: 14
+                    color: Theme.darkMode ? "#8812151b" : Theme.bgRaised
+                    border.width: 1; border.color: Theme.borderSubtle
+                    Column {
+                        anchors.centerIn: parent; spacing: 8
+                        VectorIcon { anchors.horizontalCenter: parent.horizontalCenter; name: "heart"; size: 28; color: Theme.ink3 }
+                        Text { anchors.horizontalCenter: parent.horizontalCenter; text: "尚未收藏任何影片"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
+                        Text { anchors.horizontalCenter: parent.horizontalCenter; text: "在放映厅悬停任意海报并点击爱心，即可收录至私人收藏馆"; color: Theme.ink3; font.pixelSize: 12 }
+                    }
+                }
+            }
+
+            Item { visible: hub.favoriteItems.length > 0; width: 1; height: 22 }
         }
 
-        GridView {
-            visible: hub.favoriteItems.length > 0
-            width: parent.width
-            height: Math.max(200, parent.height - 40)
-            clip: true
-            model: hub.favoriteItems
-            cellWidth: 180
-            cellHeight: 294
-            cacheBuffer: 400
-            boundsBehavior: Flickable.StopAtBounds
+        delegate: Item {
+            required property int index
+            required property var modelData
+            width: favGrid.cellWidth
+            height: favGrid.cellHeight
 
-            delegate: Item {
-                required property var modelData
-                width: 180; height: 294
-                PosterCard {
-                    itemData: modelData
-                    onClicked: function(item) { favView.selectedDetail = item }
-                    onPlayClicked: function(item) {
-                        if (item.episodes && item.episodes.length > 1) favView.playQueue(item.episodes, 0)
-                        else favView.playMedia(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
-                    }
-                    onFavoriteToggled: function(item) {
-                        if (item.episodes && item.episodes.length > 1) {
-                            var paths = []
-                            for (var i = 0; i < item.episodes.length; ++i) {
-                                if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
-                            }
-                            hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
-                        } else {
-                            hub.toggleFavorite(item.path, item.sourceId || 0)
-                        }
-                    }
-                    onContextMenuRequested: function(gx, gy, item) { favView.posterContextMenuRequested(gx, gy, item) }
+            PosterCard {
+                x: favView.symmetricSidePad - Math.floor((index % favView.gridCols) * 0)
+                width: favView.cardWidth
+                height: favView.cardHeight
+                itemData: modelData
+                onClicked: function(item) { favView.selectedDetail = item }
+                onPlayClicked: function(item) {
+                    if (item.episodes && item.episodes.length > 1) favView.playQueue(item.episodes, 0)
+                    else favView.playMedia(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
                 }
+                onFavoriteToggled: function(item) {
+                    if (item.episodes && item.episodes.length > 1) {
+                        var paths = []
+                        for (var i = 0; i < item.episodes.length; ++i) {
+                            if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
+                        }
+                        hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
+                    } else {
+                        hub.toggleFavorite(item.path, item.sourceId || 0)
+                    }
+                }
+                onContextMenuRequested: function(gx, gy, item) { favView.posterContextMenuRequested(gx, gy, item) }
             }
         }
     }

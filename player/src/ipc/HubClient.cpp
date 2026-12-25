@@ -741,6 +741,235 @@ void HubClient::generateTicket(const QString &path, const QString &title, int ra
     });
 }
 
+void HubClient::generateTicketRich(const QString &path,
+                                   const QString &title,
+                                   int rating,
+                                   const QString &note,
+                                   const QString &specs,
+                                   int sourceId,
+                                   double timestampSec,
+                                   const QString &materialTheme,
+                                   const QString &stillPath,
+                                   const QVariantList &extraScrapbookFrames) {
+    if (m_generatingTicket) return;
+    m_generatingTicket = true;
+    emit ticketGenerationChanged();
+
+    QVariantMap params;
+    params[QStringLiteral("path")] = UrlSanitizer::redact(path.trimmed());
+    params[QStringLiteral("title")] = title;
+    params[QStringLiteral("rating")] = rating;
+    params[QStringLiteral("note")] = note;
+    params[QStringLiteral("specs")] = specs;
+    params[QStringLiteral("sourceId")] = sourceId;
+    if (timestampSec >= 0.0) {
+        params[QStringLiteral("timestampSec")] = timestampSec;
+    }
+    const QString theme = materialTheme.trimmed().isEmpty() ? QStringLiteral("classic") : materialTheme.trimmed();
+    params[QStringLiteral("materialTheme")] = theme;
+    if (!stillPath.trimmed().isEmpty()) {
+        params[QStringLiteral("stillPath")] = stillPath.trimmed();
+    }
+    const bool hasExtraScrapbook = !extraScrapbookFrames.isEmpty();
+    if (hasExtraScrapbook) {
+        params[QStringLiteral("extraScrapbookFrames")] = extraScrapbookFrames;
+    }
+
+    callRpcAsync(QStringLiteral("tickets.create"), params, 30000, [this, hasExtraScrapbook](bool ok, const QVariantMap &res) {
+        m_generatingTicket = false;
+        emit ticketGenerationChanged();
+        const bool created = ok && res.value(QStringLiteral("ok")).toBool();
+        const QVariantMap ticketMap = created ? res.value(QStringLiteral("ticket")).toMap() : QVariantMap{};
+        if (created) {
+            refreshTickets();
+            if (hasExtraScrapbook) {
+                refreshScrapbook();
+            }
+            emit toastMessage(hasExtraScrapbook
+                                  ? QStringLiteral("纪念票根铸造完成，其余抽卡剧照已收入分镜本")
+                                  : QStringLiteral("纪念票根已铸造典藏"),
+                              false);
+        } else {
+            const QString err = res.value(QStringLiteral("error")).toString().trimmed();
+            emit toastMessage(err.isEmpty()
+                                  ? QStringLiteral("铸造票根失败：luma-hub 未连接或抽帧超时")
+                                  : (QStringLiteral("铸造票根失败：") + err),
+                              true);
+        }
+        emit ticketCreated(created);
+        emit ticketForged(created, ticketMap);
+    });
+}
+
+void HubClient::updateTicket(int id, const QVariantMap &patch) {
+    if (id <= 0) {
+        emit ticketUpdated(false, id);
+        return;
+    }
+    QVariantMap params;
+    for (auto it = patch.cbegin(); it != patch.cend(); ++it) {
+        if (it.key() != QStringLiteral("id")) {
+            params.insert(it.key(), it.value());
+        }
+    }
+    params[QStringLiteral("id")] = id;
+    callRpcAsync(QStringLiteral("tickets.update"), params, 8000, [this, id](bool ok, const QVariantMap &res) {
+        const bool updated = ok && res.value(QStringLiteral("ok")).toBool();
+        if (updated) {
+            refreshTickets();
+            emit toastMessage(QStringLiteral("票根信息已更新"), false);
+        } else {
+            emit toastMessage(QStringLiteral("更新票根失败：luma-hub 未连接"), true);
+        }
+        emit ticketUpdated(updated, id);
+    });
+}
+
+void HubClient::extractForgeFrames(const QString &path, int count, bool freshDraw) {
+    const QString cleanPath = UrlSanitizer::redact(path.trimmed());
+    const uint64_t seq = ++m_forgeSeq;
+    if (cleanPath.isEmpty()) {
+        m_forgingFrames = false;
+        m_forgeFrames.clear();
+        m_forgeDurationSec = 0.0;
+        emit forgeFramesChanged();
+        emit forgeFramesReady(false, m_forgeFrames, 0.0);
+        return;
+    }
+
+    m_forgingFrames = true;
+    emit forgeFramesChanged();
+
+    qint64 seed = 0;
+    if (freshDraw) {
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        seed = (((nowMs & 0xFFFFFFFFFFLL) << 8) ^ static_cast<qint64>(seq & 0xFF)) | 1LL;
+    }
+
+    QVariantMap params;
+    params[QStringLiteral("path")] = cleanPath;
+    params[QStringLiteral("count")] = std::clamp(count, 1, 16);
+    params[QStringLiteral("seed")] = seed;
+
+    callRpcAsync(QStringLiteral("media.extract_forge_frames"), params, 30000,
+                 [this, seq, freshDraw](bool ok, const QVariantMap &res) {
+                     if (seq != m_forgeSeq) return;
+                     m_forgingFrames = false;
+                     const bool succeeded = ok && res.value(QStringLiteral("ok")).toBool();
+                     if (succeeded) {
+                         m_forgeFrames = res.value(QStringLiteral("frames")).toList();
+                         m_forgeDurationSec = std::max(0.0, res.value(QStringLiteral("durationSec")).toDouble());
+                     } else if (!freshDraw) {
+                         m_forgeFrames.clear();
+                         m_forgeDurationSec = 0.0;
+                     }
+                     emit forgeFramesChanged();
+                     emit forgeFramesReady(succeeded, m_forgeFrames, m_forgeDurationSec);
+                 });
+}
+
+void HubClient::extractSingleFrame(const QString &path, double timestampSec) {
+    const QString cleanPath = UrlSanitizer::redact(path.trimmed());
+    const double clampedTs = std::max(0.0, timestampSec);
+    if (cleanPath.isEmpty()) {
+        emit singleFrameReady(false, QString(), clampedTs, QString());
+        return;
+    }
+
+    const uint64_t seq = ++m_singleFrameSeq;
+    QVariantMap params;
+    params[QStringLiteral("path")] = cleanPath;
+    params[QStringLiteral("timestampSec")] = clampedTs;
+
+    callRpcAsync(QStringLiteral("media.extract_single_frame"), params, 15000,
+                 [this, seq, clampedTs](bool ok, const QVariantMap &res) {
+                     if (seq != m_singleFrameSeq) return;
+                     const bool succeeded = ok && res.value(QStringLiteral("ok")).toBool();
+                     const QString imgPath = succeeded ? res.value(QStringLiteral("imagePath")).toString() : QString();
+                     const double ts = res.contains(QStringLiteral("timestampSec"))
+                                           ? res.value(QStringLiteral("timestampSec")).toDouble()
+                                           : clampedTs;
+                     const QString accentHex = succeeded ? res.value(QStringLiteral("accentHex")).toString() : QString();
+                     emit singleFrameReady(succeeded, imgPath, ts, accentHex);
+                 });
+}
+
+void HubClient::extractTicketAudioClip(int ticketId,
+                                       const QString &path,
+                                       const QString &title,
+                                       double timestampSec,
+                                       bool randomMode,
+                                       double durationSec) {
+    const QString cleanPath = UrlSanitizer::redact(path.trimmed());
+    const uint64_t seq = ++m_ticketAudioSeq;
+    if (cleanPath.isEmpty()) {
+        if (m_extractingTicketAudio) {
+            m_extractingTicketAudio = false;
+            emit ticketAudioStateChanged();
+        }
+        const QString err = QStringLiteral("缺少影片路径，无法提取票根原声");
+        emit toastMessage(err, true);
+        emit ticketAudioClipReady(false, ticketId, title, QString(), 0.0, 0.0, QVariantList{}, err);
+        return;
+    }
+
+    if (!m_extractingTicketAudio) {
+        m_extractingTicketAudio = true;
+        emit ticketAudioStateChanged();
+    }
+
+    QVariantMap params;
+    params[QStringLiteral("path")] = cleanPath;
+    params[QStringLiteral("timestampSec")] = timestampSec;
+    params[QStringLiteral("randomMode")] = randomMode;
+    params[QStringLiteral("durationSec")] = std::clamp(durationSec, 3.0, 60.0);
+
+    callRpcAsync(QStringLiteral("tickets.extract_audio_clip"), params, 25000,
+                 [this, seq, ticketId, title](bool ok, const QVariantMap &res) {
+                     if (seq != m_ticketAudioSeq) return;
+                     m_extractingTicketAudio = false;
+                     emit ticketAudioStateChanged();
+
+                     const bool succeeded = ok && res.value(QStringLiteral("ok")).toBool();
+                     const QString audioPath = succeeded ? res.value(QStringLiteral("audioPath")).toString() : QString();
+                     const double ts = res.value(QStringLiteral("timestampSec")).toDouble();
+                     const double clipDur = res.value(QStringLiteral("clipDurationSec")).toDouble();
+                     const QVariantList waveform = succeeded ? res.value(QStringLiteral("waveform")).toList() : QVariantList{};
+                     QString errMsg = succeeded ? QString() : res.value(QStringLiteral("error")).toString().trimmed();
+                     if (!succeeded) {
+                         if (errMsg.isEmpty()) {
+                             errMsg = ok ? QStringLiteral("无法提取原声片段：影片可能无音轨或文件不可用")
+                                         : QStringLiteral("提取原声片段失败：luma-hub 未连接或处理超时");
+                         }
+                         emit toastMessage(errMsg, true);
+                     }
+                     emit ticketAudioClipReady(succeeded, ticketId, title, audioPath, ts, clipDur, waveform, errMsg);
+                 });
+}
+
+void HubClient::fetchDialogueCues(const QString &mediaPath, int limit) {
+    const QString cleanPath = UrlSanitizer::redact(mediaPath.trimmed());
+    const uint64_t seq = ++m_dialogueCuesSeq;
+    if (cleanPath.isEmpty()) {
+        if (!m_activeDialogueCues.isEmpty()) {
+            m_activeDialogueCues.clear();
+            emit activeDialogueCuesChanged();
+        }
+        return;
+    }
+    QVariantMap params;
+    params[QStringLiteral("mediaPath")] = cleanPath;
+    params[QStringLiteral("limit")] = std::clamp(limit, 1, 2000);
+    callRpcAsync(QStringLiteral("dialogue.list_for_media"), params, 5000,
+                 [this, seq](bool ok, const QVariantMap &res) {
+                     if (seq != m_dialogueCuesSeq) return;
+                     m_activeDialogueCues = (ok && res.value(QStringLiteral("ok")).toBool())
+                                                ? res.value(QStringLiteral("cues")).toList()
+                                                : QVariantList{};
+                     emit activeDialogueCuesChanged();
+                 });
+}
+
 void HubClient::captureStillAsCover(const QString &path, double timestampSec) {
     const QString cleanPath = UrlSanitizer::redact(path);
     if (cleanPath.isEmpty()) return;

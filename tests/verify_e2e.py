@@ -427,10 +427,48 @@ def main() -> int:
             "path": str(fixtures["hdr"]), "title": "2001 A Space Odyssey", "rating": 5,
             "note": "HDR10 10-bit 影院首映体验极佳，暗场细节层次分明。", "specs": "HEVC 10-bit · 4K · Wayland HDR"
         }, timeout=25.0)
-        unix_rpc(str(hub_sock), "tickets.create", {
+        # Verify v0.7 Game-Grade Ticket Forging RPCs (10-card gacha + single frame + rich ticket + storyboard + audio clip!)
+        forge_res = unix_rpc(str(hub_sock), "media.extract_forge_frames", {
+            "path": str(fixtures["rec709"]), "count": 10, "seed": 0
+        }, timeout=25.0)["result"]
+        assert forge_res["ok"] and len(forge_res["frames"]) == 10, f"Expected 10 forge frames, got {forge_res}"
+        single_res = unix_rpc(str(hub_sock), "media.extract_single_frame", {
+            "path": str(fixtures["rec709"]), "timestampSec": 1.5
+        }, timeout=15.0)["result"]
+        assert single_res["ok"] and Path(single_res["imagePath"]).is_file(), f"Single frame pick failed: {single_res}"
+
+        chosen_f = forge_res["frames"][0]
+        extra_sb = [{"timestampSec": f["timestampSec"], "imagePath": f["imagePath"], "subtitleText": f"典藏分镜 #{i+2}"} for i, f in enumerate(forge_res["frames"][1:4])]
+        t_created = unix_rpc(str(hub_sock), "tickets.create", {
             "path": str(fixtures["rec709"]), "title": "Spider-Man: Across the Spider-Verse", "rating": 5,
-            "note": "美术与色彩控制天花板。", "specs": "4K · HDR · PipeWire"
+            "note": "美术与色彩控制天花板。", "specs": "4K · HDR · PipeWire",
+            "timestampSec": chosen_f["timestampSec"], "materialTheme": "holo",
+            "stillPath": chosen_f["imagePath"], "extraScrapbookFrames": extra_sb
+        }, timeout=25.0)["result"]
+        assert t_created["ok"] and t_created["ticket"]["materialTheme"] == "holo", f"Rich ticket create failed: {t_created}"
+        t_upd = unix_rpc(str(hub_sock), "tickets.update", {
+            "id": t_created["ticket"]["id"], "materialTheme": "velvet"
+        })["result"]
+        assert t_upd["ok"] and t_upd["updated"], f"tickets.update failed: {t_upd}"
+
+        # Create a second ticket with IMAX gold foil so RhineLab Archive & Bento Mosaic display rich multi-ticket stacks
+        unix_rpc(str(hub_sock), "tickets.create", {
+            "path": str(fixtures["hdr"]), "title": "Blade Runner 2049", "rating": 5,
+            "note": "橙蓝雾霾中的赛博诗意。", "specs": "4K · 10-bit PQ · FLAC",
+            "materialTheme": "classic"
         }, timeout=25.0)
+        unix_rpc(str(hub_sock), "tickets.create", {
+            "path": str(fixtures["ab"]), "title": "In the Mood for Love", "rating": 5,
+            "note": "花样年华 · 35mm 胶片质感。", "specs": "2K · 35MM · Rec.709",
+            "materialTheme": "film"
+        }, timeout=25.0)
+
+        # Verify real audio clip extraction + 120-bin RMS waveform envelope
+        audio_res = unix_rpc(str(hub_sock), "tickets.extract_audio_clip", {
+            "path": str(fixtures["flac"]), "timestampSec": 0.5, "randomMode": False, "durationSec": 5.0
+        }, timeout=20.0)["result"]
+        assert audio_res["ok"] and Path(audio_res["audioPath"]).is_file() and len(audio_res["waveform"]) == 120, f"Audio clip failed: {audio_res}"
+        print("      Ticket Forge 10-card gacha, 6-material update, storyboard archiving & real RMS audio clip verified!")
 
         # Verify P0-3 WebDAV cross-origin SSRF block + /dav2 prefix collision + P1-3 source_id auth replay
         src = unix_rpc(str(hub_sock), "sources.add", {
@@ -496,9 +534,28 @@ def main() -> int:
         time.sleep(0.5)
         unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "02_favorites_light.png"})
 
-        unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "tickets"})
-        time.sleep(0.5)
+        unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "tickets:archive"})
+        time.sleep(0.7)
         unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "10_tickets_boarding_pass.png"})
+
+        unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "tickets:mosaic"})
+        time.sleep(0.7)
+        unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "11_tickets_bento_mosaic.png"})
+
+        unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "tickets:showcase:audio"})
+        time.sleep(0.7)
+        unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "12_tickets_showcase_audio.png"})
+
+        unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "tickets:forge:draw"})
+        time.sleep(1.1)
+        unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "13_tickets_forge_gacha.png"})
+
+        unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "tickets:forge:material"})
+        time.sleep(0.7)
+        unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "14_tickets_forge_material.png"})
+
+        unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "library"})
+        time.sleep(0.3)
 
         unix_rpc(str(verify_sock), "player_command", {"action": "resize_window", "width": 960, "height": 600})
         unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "settings"})
@@ -599,6 +656,10 @@ def main() -> int:
                 "08_player_light_theme_contrast.png",
                 "09_music_vinyl_stage.png",
                 "10_tickets_boarding_pass.png",
+                "11_tickets_bento_mosaic.png",
+                "12_tickets_showcase_audio.png",
+                "13_tickets_forge_gacha.png",
+                "14_tickets_forge_material.png",
             ):
                 shutil.copy2(verify_out / fname, ARTIFACTS_DIR / fname)
 

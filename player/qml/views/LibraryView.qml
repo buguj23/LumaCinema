@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Dialogs
+import QtQuick.Window
 import "../components"
 
 // LumaCinema v0.6 — Full-Bleed Cinema Stage + Contact Sheet + Ticket Strip + Archival Poster Wall + Darkroom Light Table
@@ -38,6 +39,74 @@ Item {
     function closeDetail() { selectedDetail = null }
     function closeShowcase() { homeTicketShowcase.dismiss() }
     function closePopovers() { sortMenuOpen = false; folderMenuOpen = false }
+
+    // Full-Viewport Hero (Image #4) -> Scroll Up Compact Hero + Tickets + Library (Image #5)
+    readonly property real heroFullHeight: Math.max(460, libView.height)
+    readonly property real heroCompactHeight: Math.max(336, Math.min(410, Math.round(libView.height * 0.44)))
+    readonly property real libraryRevealY: Theme.homeStyle === "welcome" ? 0 : Math.max(0, heroFullHeight - heroCompactHeight)
+    readonly property real currentScrollY: Math.max(0, posterGrid.contentY - posterGrid.originY)
+    readonly property real heroCollapseRatio: libraryRevealY > 1 ? Math.max(0, Math.min(1, currentScrollY / libraryRevealY)) : 1.0
+
+    function stepHero(delta) {
+        if (heroPool.length <= 1) return
+        heroIndex = (safeHeroIdx + delta + heroPool.length) % heroPool.length
+    }
+
+    function scrollToLibrary() {
+        if (Theme.homeStyle === "welcome") return
+        var maxScroll = Math.max(0, posterGrid.contentHeight - posterGrid.height)
+        var target = posterGrid.originY + Math.min(libraryRevealY, maxScroll)
+        if (Theme.reducedMotion) {
+            posterGrid.contentY = target
+        } else {
+            heroScrollAnim.stop()
+            heroScrollAnim.from = posterGrid.contentY
+            heroScrollAnim.to = target
+            heroScrollAnim.start()
+        }
+    }
+
+    function scrollToHeroTop() {
+        if (Theme.reducedMotion) {
+            posterGrid.contentY = posterGrid.originY
+        } else {
+            heroScrollAnim.stop()
+            heroScrollAnim.from = posterGrid.contentY
+            heroScrollAnim.to = posterGrid.originY
+            heroScrollAnim.start()
+        }
+    }
+
+    NumberAnimation {
+        id: heroScrollAnim
+        target: posterGrid
+        property: "contentY"
+        duration: 420
+        easing.type: Easing.OutCubic
+    }
+
+    // Keyboard navigation on the full-screen Hero showcase (yields to any focused TextInput)
+    Shortcut {
+        sequence: "Left"
+        enabled: libView.visible && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
+                 && libView.heroPool.length > 1 && libView.currentScrollY < libView.heroFullHeight * 0.72
+                 && (!Window.activeFocusItem || Window.activeFocusItem.cursorVisible === undefined)
+        onActivated: libView.stepHero(-1)
+    }
+    Shortcut {
+        sequence: "Right"
+        enabled: libView.visible && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
+                 && libView.heroPool.length > 1 && libView.currentScrollY < libView.heroFullHeight * 0.72
+                 && (!Window.activeFocusItem || Window.activeFocusItem.cursorVisible === undefined)
+        onActivated: libView.stepHero(1)
+    }
+    Shortcut {
+        sequence: "Down"
+        enabled: libView.visible && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
+                 && Theme.homeStyle !== "welcome" && libView.currentScrollY < 16
+                 && (!Window.activeFocusItem || Window.activeFocusItem.cursorVisible === undefined)
+        onActivated: libView.scrollToLibrary()
+    }
     property bool scanBarOpen: false
     property bool sortMenuOpen: false
     property bool folderMenuOpen: false
@@ -168,8 +237,18 @@ Item {
         hub.refreshLibrary(searchQuery, activeFilter, folderFilter)
     }
 
-    onFolderFilterChanged: reloadFiltered()
+    onFolderFilterChanged: {
+        reloadFiltered()
+        if (folderFilter && folderFilter.length > 0 && currentScrollY < libraryRevealY * 0.6) {
+            scrollToLibrary()
+        }
+    }
     onActiveFilterChanged: reloadFiltered()
+    onSearchQueryChanged: {
+        if (searchQuery && searchQuery.length > 0 && currentScrollY < libraryRevealY * 0.6) {
+            scrollToLibrary()
+        }
+    }
 
     readonly property var displayItems: {
         var _dep1 = hub.libraryItems
@@ -210,7 +289,7 @@ Item {
         if (curated.length === 0) curated = src.slice()
         if (curated.length > 0) {
             curated.sort(function(a, b) { return heroScore(b) - heroScore(a) })
-            return curated.slice(0, 5)
+            return curated.slice(0, 8)
         }
         return [{
             title: "LumaCinema",
@@ -281,6 +360,7 @@ Item {
         boundsBehavior: Flickable.StopAtBounds
         model: hub.libraryModel
 
+        onMovementStarted: heroScrollAnim.stop()
         onContentYChanged: {
             if (libView.sortMenuOpen || libView.folderMenuOpen) {
                 libView.closePopovers()
@@ -301,72 +381,322 @@ Item {
             spacing: 0
 
             // =================================================================
-            // 1. FULL-BLEED CINEMA STAGE HERO (Zero rounded box, edge-to-edge!)
+            // 1. FULL-VIEWPORT SWIPEABLE CINEMA STAGE HERO (Default Image #4 -> Scroll Up Image #5)
             // =================================================================
             Item {
                 id: cinemaStage
                 visible: Theme.homeStyle !== "welcome"
                 width: parent.width
-                height: Math.max(368, Math.min(448, Math.round(libView.height * 0.56)))
+                height: libView.heroFullHeight
                 clip: true
 
-                // Deep darkroom canvas base with ultra-restrained Oklch ambient undertone
-                Rectangle {
+                HoverHandler { id: heroStageHover }
+
+                Timer {
+                    id: heroWheelCooldown
+                    interval: 260
+                    repeat: false
+                }
+
+                // Horizontal trackpad/wheel (or Shift+Wheel) swipes between films;
+                // vertical wheel passes cleanly through to posterGrid (Image #4 -> Image #5)!
+                WheelHandler {
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: function(event) {
+                        var ax = Math.abs(event.angleDelta.x)
+                        var ay = Math.abs(event.angleDelta.y)
+                        var horizontalIntent = (ax > ay && ax > 10) || ((event.modifiers & Qt.ShiftModifier) && ay > 10)
+                        if (horizontalIntent && libView.heroPool.length > 1) {
+                            event.accepted = true
+                            if (!heroWheelCooldown.running) {
+                                var delta = ax > ay ? event.angleDelta.x : event.angleDelta.y
+                                libView.stepHero(delta < 0 ? 1 : -1)
+                                heroWheelCooldown.start()
+                            }
+                        } else {
+                            heroScrollAnim.stop()
+                            event.accepted = false
+                        }
+                    }
+                }
+
+                // Native 1:1 horizontal swipe carousel (vertical flicks pass naturally to posterGrid!)
+                ListView {
+                    id: heroCarousel
                     anchors.fill: parent
-                    gradient: Gradient {
-                        orientation: Gradient.Horizontal
-                        GradientStop { position: 0.0; color: Qt.darker(libView.heroAccent, 3.8) }
-                        GradientStop { position: 0.55; color: Qt.darker(libView.heroAccent, 2.5) }
-                        GradientStop { position: 1.0; color: "#0a0b0e" }
+                    orientation: ListView.Horizontal
+                    flickableDirection: Flickable.HorizontalFlick
+                    snapMode: ListView.SnapOneItem
+                    highlightRangeMode: ListView.StrictlyEnforceRange
+                    highlightMoveDuration: Theme.reducedMotion ? 0 : 420
+                    highlightMoveVelocity: -1
+                    boundsBehavior: Flickable.DragOverBounds
+                    interactive: libView.heroPool.length > 1
+                    clip: true
+                    cacheBuffer: width
+                    model: libView.heroPool
+
+                    Component.onCompleted: {
+                        if (libView.safeHeroIdx > 0 && libView.safeHeroIdx < count) {
+                            positionViewAtIndex(libView.safeHeroIdx, ListView.Beginning)
+                            currentIndex = libView.safeHeroIdx
+                        }
                     }
-                }
 
-                // Full-bleed film still with gentle Ken Burns breath
-                Image {
-                    id: heroBgImg
-                    anchors.centerIn: parent
-                    width: parent.width * (Theme.reducedMotion ? 1.0 : 1.04)
-                    height: parent.height * (Theme.reducedMotion ? 1.0 : 1.04)
-                    source: libView.heroArtUrl
-                    sourceSize.width: 1280
-                    fillMode: Image.PreserveAspectCrop
-                    asynchronous: true
-                    cache: true
-                    smooth: true
-                    opacity: status === Image.Ready ? 1.0 : 0.0
-                    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutQuint } }
-
-                    SequentialAnimation on scale {
-                        running: cinemaStage.visible && heroBgImg.status === Image.Ready && !Theme.reducedMotion
-                                 && (posterGrid.contentY - posterGrid.originY) < 420
-                        loops: Animation.Infinite
-                        NumberAnimation { from: 1.0; to: 1.032; duration: 16000; easing.type: Easing.InOutSine }
-                        NumberAnimation { from: 1.032; to: 1.0; duration: 16000; easing.type: Easing.InOutSine }
+                    onWidthChanged: {
+                        if (width > 0 && currentIndex >= 0 && !moving && !dragging) {
+                            contentX = originX + currentIndex * width
+                        }
                     }
-                }
 
-                // Optical left-to-right readability veil (keeps right half of photograph vivid!)
-                Rectangle {
-                    anchors.fill: parent
-                    gradient: Gradient {
-                        orientation: Gradient.Horizontal
-                        GradientStop { position: 0.0;  color: Qt.rgba(0.035, 0.039, 0.047, 0.90) }
-                        GradientStop { position: 0.44; color: Qt.rgba(0.035, 0.039, 0.047, 0.58) }
-                        GradientStop { position: 0.78; color: Qt.rgba(0.035, 0.039, 0.047, 0.14) }
-                        GradientStop { position: 1.0;  color: Qt.rgba(0.035, 0.039, 0.047, 0.24) }
+                    onCurrentIndexChanged: {
+                        if (currentIndex >= 0 && currentIndex !== libView.heroIndex) {
+                            libView.heroIndex = currentIndex
+                        }
                     }
-                }
 
-                // 5-stop optical bottom feathering seamlessly melting into Darkroom Canvas (or crisp cinema edge in Light Ivory!)
-                Rectangle {
-                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                    height: Math.round(parent.height * 0.64)
-                    gradient: Gradient {
-                        GradientStop { position: 0.0;  color: "#00090a0c" }
-                        GradientStop { position: 0.38; color: "#4d090a0c" }
-                        GradientStop { position: 0.72; color: "#be090a0c" }
-                        GradientStop { position: 0.92; color: Theme.darkMode ? "#f0090a0c" : "#e8090a0c" }
-                        GradientStop { position: 1.0;  color: Theme.darkMode ? "#ff090a0c" : "#f6090a0c" }
+                    onMovementEnded: {
+                        if (width > 0 && count > 0) {
+                            var snapped = Math.max(0, Math.min(count - 1, Math.round((contentX - originX) / width)))
+                            if (currentIndex !== snapped) currentIndex = snapped
+                        }
+                    }
+
+                    Connections {
+                        target: libView
+                        function onHeroIndexChanged() {
+                            if (heroCarousel.count > 0 && heroCarousel.currentIndex !== libView.safeHeroIdx) {
+                                heroCarousel.currentIndex = libView.safeHeroIdx
+                            }
+                        }
+                    }
+
+                    delegate: Item {
+                        id: heroSlide
+                        required property int index
+                        required property var modelData
+                        width: heroCarousel.width
+                        height: heroCarousel.height
+                        clip: true
+
+                        readonly property string slideArtUrl: {
+                            if (modelData.backdropPath && modelData.backdropPath.length > 0) return "file://" + modelData.backdropPath
+                            if (modelData.posterPath && modelData.posterPath.length > 0) return "file://" + modelData.posterPath
+                            return ""
+                        }
+                        readonly property string slideLogoUrl: (modelData.clearlogoPath && modelData.clearlogoPath.length > 0)
+                                                               ? ("file://" + modelData.clearlogoPath) : ""
+                        readonly property color slideAccent: (modelData.accentColor && /^#[0-9a-fA-F]{6}$/.test(modelData.accentColor))
+                                                             ? modelData.accentColor : "#2b3340"
+                        // Live normalized horizontal swipe offset (-1..0..+1) for Apple TV+ depth parallax!
+                        readonly property real swipeDelta: heroCarousel.width > 0
+                                                           ? Math.max(-1.2, Math.min(1.2, (heroSlide.x - heroCarousel.contentX) / heroCarousel.width))
+                                                           : 0.0
+
+                        // Deep darkroom canvas base with ultra-restrained Oklch ambient undertone
+                        Rectangle {
+                            anchors.fill: parent
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0.0; color: Qt.darker(heroSlide.slideAccent, 3.8) }
+                                GradientStop { position: 0.55; color: Qt.darker(heroSlide.slideAccent, 2.5) }
+                                GradientStop { position: 1.0; color: "#0a0b0e" }
+                            }
+                        }
+
+                        // Full-bleed film still with Ken Burns breath + vertical scroll parallax + horizontal swipe depth parallax
+                        Image {
+                            id: slideBgImg
+                            x: (parent.width - width) * 0.5 - (Theme.reducedMotion ? 0 : heroSlide.swipeDelta * parent.width * 0.22)
+                            y: (parent.height - height) * 0.5 + Math.min(cinemaStage.height * 0.32, libView.currentScrollY * 0.26)
+                            width: parent.width * (Theme.reducedMotion ? 1.0 : 1.06)
+                            height: parent.height * (Theme.reducedMotion ? 1.0 : 1.06)
+                            source: heroSlide.slideArtUrl
+                            sourceSize.width: 1600
+                            fillMode: Image.PreserveAspectCrop
+                            asynchronous: true
+                            cache: true
+                            smooth: true
+                            opacity: status === Image.Ready ? Math.max(0.35, 1.0 - Math.abs(heroSlide.swipeDelta) * 0.45) : 0.0
+                            Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutQuint } }
+
+                            SequentialAnimation on scale {
+                                running: cinemaStage.visible && slideBgImg.status === Image.Ready && !Theme.reducedMotion
+                                         && libView.safeHeroIdx === heroSlide.index
+                                         && libView.currentScrollY < cinemaStage.height * 0.85
+                                loops: Animation.Infinite
+                                NumberAnimation { from: 1.0; to: 1.032; duration: 16000; easing.type: Easing.InOutSine }
+                                NumberAnimation { from: 1.032; to: 1.0; duration: 16000; easing.type: Easing.InOutSine }
+                            }
+                        }
+
+                        // Optical left-to-right readability veil (keeps right half of photograph vivid!)
+                        Rectangle {
+                            anchors.fill: parent
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0.0;  color: Qt.rgba(0.035, 0.039, 0.047, 0.90) }
+                                GradientStop { position: 0.44; color: Qt.rgba(0.035, 0.039, 0.047, 0.58) }
+                                GradientStop { position: 0.78; color: Qt.rgba(0.035, 0.039, 0.047, 0.14) }
+                                GradientStop { position: 1.0;  color: Qt.rgba(0.035, 0.039, 0.047, 0.24) }
+                            }
+                        }
+
+                        // 5-stop optical bottom feathering seamlessly melting into Darkroom Canvas
+                        Rectangle {
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                            height: Math.round(parent.height * 0.54)
+                            gradient: Gradient {
+                                GradientStop { position: 0.0;  color: "#00090a0c" }
+                                GradientStop { position: 0.38; color: "#4d090a0c" }
+                                GradientStop { position: 0.72; color: "#be090a0c" }
+                                GradientStop { position: 0.92; color: Theme.darkMode ? "#f0090a0c" : "#e8090a0c" }
+                                GradientStop { position: 1.0;  color: Theme.darkMode ? "#ff090a0c" : "#f6090a0c" }
+                            }
+                        }
+
+                        // Bottom-Left Curated Editorial Hero Block (glides with heightened foreground parallax during swipe!)
+                        Column {
+                            anchors.left: parent.left
+                            anchors.bottom: parent.bottom
+                            anchors.leftMargin: 32
+                            anchors.bottomMargin: Math.round(52 - libView.heroCollapseRatio * 24)
+                            spacing: 10
+                            width: Math.min(540, Math.max(300, parent.width - (contactSheetWrap.visible ? (contactSheetWrap.width + 88) : 88)))
+                            opacity: Math.max(0.0, 1.0 - Math.abs(heroSlide.swipeDelta) * 1.4)
+                            transform: Translate { x: Theme.reducedMotion ? 0 : heroSlide.swipeDelta * 64 }
+
+                            Image {
+                                id: slideLogoImg
+                                visible: heroSlide.slideLogoUrl.length > 0 && status === Image.Ready
+                                source: heroSlide.slideLogoUrl
+                                fillMode: Image.PreserveAspectFit
+                                horizontalAlignment: Image.AlignLeft
+                                width: Math.min(340, parent.width)
+                                height: Math.min(72, implicitHeight > 0 ? implicitHeight : 60)
+                                asynchronous: true; smooth: true
+                            }
+
+                            Text {
+                                visible: !slideLogoImg.visible
+                                text: heroSlide.modelData.title || "LumaCinema"
+                                color: "#f7f6f2"
+                                font.family: Theme.fontSans
+                                font.pixelSize: Math.round(38 - libView.heroCollapseRatio * 4)
+                                font.weight: Font.Bold
+                                font.letterSpacing: -0.7
+                                elide: Text.ElideRight
+                                width: parent.width
+                            }
+
+                            // Single-line Optical Film Spec Ruler (tabular mono — zero noisy rainbow pills!)
+                            Row {
+                                spacing: 8
+                                Text {
+                                    visible: (heroSlide.modelData.rating || 0) > 0.05
+                                    text: "★ " + Number(heroSlide.modelData.rating || 0).toFixed(1)
+                                    color: "#f5c451"
+                                    font.family: Theme.fontMono; font.pixelSize: 12; font.weight: Font.Bold
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                                Text {
+                                    visible: (heroSlide.modelData.rating || 0) > 0.05
+                                    text: "·"
+                                    color: "#6e7482"
+                                    font.family: Theme.fontMono; font.pixelSize: 11
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                                Text {
+                                    text: {
+                                        var p = []
+                                        if (heroSlide.modelData.year) p.push(String(heroSlide.modelData.year))
+                                        if (heroSlide.modelData.seasonEpisode) p.push(heroSlide.modelData.seasonEpisode)
+                                        var prio = { "8K": 1, "4K": 1, "2160P": 1, "1080P": 2, "DV": 3, "HDR10+": 4, "HDR10": 5, "HDR": 6, "HLG": 7, "10-BIT": 8, "HEVC": 9, "AV1": 10 }
+                                        var badges = (heroSlide.modelData.badges || []).slice().sort(function(a, b) {
+                                            return (prio[String(a).toUpperCase()] || 50) - (prio[String(b).toUpperCase()] || 50)
+                                        })
+                                        for (var i = 0; i < Math.min(3, badges.length); ++i) p.push(String(badges[i]).toUpperCase())
+                                        if ((heroSlide.modelData.durationSec || 0) > 60) p.push(Theme.formatTime(heroSlide.modelData.durationSec))
+                                        return p.join(" · ") || "LOCAL ARCHIVE"
+                                    }
+                                    color: "#c9ced8"
+                                    font.family: Theme.fontMono; font.pixelSize: 11
+                                    elide: Text.ElideRight
+                                    width: Math.min(implicitWidth, parent.parent.width - ((heroSlide.modelData.rating || 0) > 0.05 ? 72 : 0))
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                            }
+
+                            Text {
+                                visible: !!(heroSlide.modelData.overview && heroSlide.modelData.overview.length > 0)
+                                width: Math.min(480, parent.width)
+                                text: heroSlide.modelData.overview || ""
+                                color: "#cfd4de"
+                                font.family: Theme.fontSans; font.pixelSize: 13; lineHeight: 1.55
+                                wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
+                            }
+
+                            // Strictly 1 Primary + 1 Secondary Action (unslop & Apple TV restraint)
+                            Row {
+                                spacing: 10
+                                topPadding: 4
+
+                                Rectangle {
+                                    height: 38
+                                    width: heroPlayRow.implicitWidth + 32
+                                    radius: 8
+                                    color: playHeroMa.containsMouse ? "#ffffff" : "#f2f1ed"
+                                    scale: (playHeroMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
+                                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                                    Row {
+                                        id: heroPlayRow
+                                        anchors.centerIn: parent; spacing: 8
+                                        VectorIcon { name: "play"; size: 12; color: "#090a0c"; anchors.verticalCenter: parent.verticalCenter }
+                                        Text {
+                                            text: (heroSlide.modelData.resumeSec || 0) > 5
+                                                  ? ("继续放映  " + Theme.formatTime(heroSlide.modelData.resumeSec))
+                                                  : "立即放映"
+                                            color: "#090a0c"
+                                            font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+                                    }
+                                    MouseArea {
+                                        id: playHeroMa
+                                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (heroSlide.modelData.path && heroSlide.modelData.path.length > 0) {
+                                                libView.playMedia(heroSlide.modelData.path, heroSlide.modelData.resumeSec || 0, false, heroSlide.modelData.title || "", heroSlide.modelData.sourceId || 0)
+                                            } else {
+                                                libView.openFileRequested()
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: !!(heroSlide.modelData.path && heroSlide.modelData.path.length > 0)
+                                    height: 38
+                                    width: 76
+                                    radius: 8
+                                    color: infoHeroMa.containsMouse ? "#30ffffff" : "#1cffffff"
+                                    border.width: 1; border.color: "#38ffffff"
+                                    scale: (infoHeroMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
+                                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "详情"
+                                        color: "#f5f4f0"
+                                        font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.Medium
+                                    }
+                                    MouseArea {
+                                        id: infoHeroMa
+                                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: libView.selectedDetail = heroSlide.modelData
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -377,155 +707,53 @@ Item {
                     height: 1; color: "#28090a0c"
                 }
 
-                // Bottom-Left Curated Editorial Hero Block
-                Column {
-                    anchors.left: parent.left
-                    anchors.bottom: parent.bottom
-                    anchors.leftMargin: 32
-                    anchors.bottomMargin: 28
-                    spacing: 10
-                    width: Math.min(540, Math.max(300, parent.width - (contactSheetWrap.visible ? (contactSheetWrap.width + 88) : 88)))
-
-                    Image {
-                        id: heroLogoImg
-                        visible: libView.heroLogoUrl.length > 0 && status === Image.Ready
-                        source: libView.heroLogoUrl
-                        fillMode: Image.PreserveAspectFit
-                        horizontalAlignment: Image.AlignLeft
-                        width: Math.min(340, parent.width)
-                        height: Math.min(72, implicitHeight > 0 ? implicitHeight : 60)
-                        asynchronous: true; smooth: true
-                    }
-
-                    Text {
-                        visible: !heroLogoImg.visible
-                        text: libView.heroItem.title || "LumaCinema"
-                        color: "#f7f6f2"
-                        font.family: Theme.fontSans
-                        font.pixelSize: 34
-                        font.weight: Font.Bold
-                        font.letterSpacing: -0.7
-                        elide: Text.ElideRight
-                        width: parent.width
-                    }
-
-                    // Single-line Optical Film Spec Ruler (tabular mono — zero noisy rainbow pills!)
-                    Row {
-                        spacing: 8
-                        Text {
-                            visible: (libView.heroItem.rating || 0) > 0.05
-                            text: "★ " + Number(libView.heroItem.rating || 0).toFixed(1)
-                            color: "#f5c451"
-                            font.family: Theme.fontMono; font.pixelSize: 12; font.weight: Font.Bold
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Text {
-                            visible: (libView.heroItem.rating || 0) > 0.05
-                            text: "·"
-                            color: "#6e7482"
-                            font.family: Theme.fontMono; font.pixelSize: 11
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Text {
-                            text: {
-                                var p = []
-                                if (libView.heroItem.year) p.push(String(libView.heroItem.year))
-                                if (libView.heroItem.seasonEpisode) p.push(libView.heroItem.seasonEpisode)
-                                var prio = { "8K": 1, "4K": 1, "2160P": 1, "1080P": 2, "DV": 3, "HDR10+": 4, "HDR10": 5, "HDR": 6, "HLG": 7, "10-BIT": 8, "HEVC": 9, "AV1": 10 }
-                                var badges = (libView.heroItem.badges || []).slice().sort(function(a, b) {
-                                    return (prio[String(a).toUpperCase()] || 50) - (prio[String(b).toUpperCase()] || 50)
-                                })
-                                for (var i = 0; i < Math.min(3, badges.length); ++i) p.push(String(badges[i]).toUpperCase())
-                                if ((libView.heroItem.durationSec || 0) > 60) p.push(Theme.formatTime(libView.heroItem.durationSec))
-                                return p.join(" · ") || "LOCAL ARCHIVE"
-                            }
-                            color: "#c9ced8"
-                            font.family: Theme.fontMono; font.pixelSize: 11
-                            elide: Text.ElideRight
-                            width: Math.min(implicitWidth, parent.parent.width - ((libView.heroItem.rating || 0) > 0.05 ? 72 : 0))
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                    }
-
-                    Text {
-                        visible: !!(libView.heroItem.overview && libView.heroItem.overview.length > 0)
-                        width: Math.min(480, parent.width)
-                        text: libView.heroItem.overview || ""
-                        color: "#cfd4de"
-                        font.family: Theme.fontSans; font.pixelSize: 13; lineHeight: 1.55
-                        wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
-                    }
-
-                    // Strictly 1 Primary + 1 Secondary Action (unslop & Apple TV restraint)
-                    Row {
-                        spacing: 10
-                        topPadding: 4
-
-                        Rectangle {
-                            height: 38
-                            width: heroPlayRow.implicitWidth + 32
-                            radius: 8
-                            color: playHeroMa.containsMouse ? "#ffffff" : "#f2f1ed"
-                            scale: (playHeroMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
-                            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
-                            Row {
-                                id: heroPlayRow
-                                anchors.centerIn: parent; spacing: 8
-                                VectorIcon { name: "play"; size: 12; color: "#090a0c"; anchors.verticalCenter: parent.verticalCenter }
-                                Text {
-                                    text: (libView.heroItem.resumeSec || 0) > 5
-                                          ? ("继续放映  " + Theme.formatTime(libView.heroItem.resumeSec))
-                                          : "立即放映"
-                                    color: "#090a0c"
-                                    font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
-                            }
-                            MouseArea {
-                                id: playHeroMa
-                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (libView.heroItem.path && libView.heroItem.path.length > 0) {
-                                        libView.playMedia(libView.heroItem.path, libView.heroItem.resumeSec || 0, false, libView.heroItem.title || "", libView.heroItem.sourceId || 0)
-                                    } else {
-                                        libView.openFileRequested()
-                                    }
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            visible: !!(libView.heroItem.path && libView.heroItem.path.length > 0)
-                            height: 38
-                            width: 76
-                            radius: 8
-                            color: infoHeroMa.containsMouse ? "#30ffffff" : "#1cffffff"
-                            border.width: 1; border.color: "#38ffffff"
-                            scale: (infoHeroMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
-                            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
-                            Text {
-                                anchors.centerIn: parent
-                                text: "详情"
-                                color: "#f5f4f0"
-                                font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.Medium
-                            }
-                            MouseArea {
-                                id: infoHeroMa
-                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: libView.selectedDetail = libView.heroItem
-                            }
-                        }
+                // Subtle Left / Right Swipe Arrows (appear smoothly on hover when >1 film)
+                Rectangle {
+                    visible: libView.heroPool.length > 1
+                    anchors.left: parent.left; anchors.leftMargin: 20
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 40; height: 40; radius: 20
+                    color: prevHeroMa.containsMouse ? "#90090a0c" : "#52090a0c"
+                    border.width: 1; border.color: prevHeroMa.containsMouse ? "#60ffffff" : "#26ffffff"
+                    opacity: (heroStageHover.hovered || prevHeroMa.containsMouse) ? (1.0 - libView.heroCollapseRatio * 0.65) : 0.0
+                    scale: (prevHeroMa.pressed && !Theme.reducedMotion) ? 0.92 : 1.0
+                    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
+                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                    VectorIcon { anchors.centerIn: parent; name: "chevron-left"; size: 18; color: "#f5f4f0" }
+                    MouseArea {
+                        id: prevHeroMa
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: libView.stepHero(-1)
                     }
                 }
 
-                // Bottom-Right 35mm Contact Sheet Filmstrip (Signature Detail!)
+                Rectangle {
+                    visible: libView.heroPool.length > 1
+                    anchors.right: parent.right; anchors.rightMargin: 20
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 40; height: 40; radius: 20
+                    color: nextHeroMa.containsMouse ? "#90090a0c" : "#52090a0c"
+                    border.width: 1; border.color: nextHeroMa.containsMouse ? "#60ffffff" : "#26ffffff"
+                    opacity: (heroStageHover.hovered || nextHeroMa.containsMouse) ? (1.0 - libView.heroCollapseRatio * 0.65) : 0.0
+                    scale: (nextHeroMa.pressed && !Theme.reducedMotion) ? 0.92 : 1.0
+                    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
+                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                    VectorIcon { anchors.centerIn: parent; name: "chevron-right"; size: 18; color: "#f5f4f0" }
+                    MouseArea {
+                        id: nextHeroMa
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: libView.stepHero(1)
+                    }
+                }
+
+                // Bottom-Right 35mm Contact Sheet Filmstrip (Signature Detail! Synced with swipe carousel)
                 Column {
                     id: contactSheetWrap
                     visible: libView.heroPool.length > 1
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
                     anchors.rightMargin: 32
-                    anchors.bottomMargin: 28
+                    anchors.bottomMargin: Math.round(52 - libView.heroCollapseRatio * 24)
                     spacing: 6
 
                     Text {
@@ -589,6 +817,44 @@ Item {
                                 }
                             }
                         }
+                    }
+                }
+
+                // Bottom-Center Scroll-Up Cue (fades out gracefully as user scrolls from Image #4 to Image #5)
+                Rectangle {
+                    id: scrollCuePill
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 14
+                    height: 28
+                    width: scrollCueRow.implicitWidth + 24
+                    radius: 14
+                    color: scrollCueMa.containsMouse ? "#38ffffff" : "#1cffffff"
+                    border.width: 1; border.color: scrollCueMa.containsMouse ? "#52ffffff" : "#26ffffff"
+                    opacity: Math.max(0.0, 1.0 - libView.currentScrollY / 96.0)
+                    visible: opacity > 0.02
+                    scale: (scrollCueMa.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
+                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+
+                    Row {
+                        id: scrollCueRow
+                        anchors.centerIn: parent
+                        spacing: 6
+                        VectorIcon { name: "chevron-down"; size: 12; color: "#d6dae2"; anchors.verticalCenter: parent.verticalCenter }
+                        Text {
+                            text: libView.heroPool.length > 1 ? "左右滑动切换 · 向上滑动探索片库" : "向上滑动 · 票根与片库"
+                            color: "#d6dae2"
+                            font.family: Theme.fontSans; font.pixelSize: 11; font.weight: Font.Medium
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+
+                    MouseArea {
+                        id: scrollCueMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: libView.scrollToLibrary()
                     }
                 }
             }
@@ -1515,9 +1781,11 @@ Item {
     TicketShowcaseModal {
         id: homeTicketShowcase
         z: 45
-        themeStyle: (hub.settings && hub.settings.ticketTheme) ? String(hub.settings.ticketTheme) : "classic"
-        onPlayRequested: function(path, title, sourceId) {
-            libView.playMedia(path, 0, false, title, sourceId || 0)
+        onPlayRequested: function(path, resumeSec, title, sourceId) {
+            libView.playMedia(path, resumeSec || 0, false, title, sourceId || 0)
+        }
+        onDeleteRequested: function(id, title) {
+            hub.deleteTicket(id)
         }
     }
 }

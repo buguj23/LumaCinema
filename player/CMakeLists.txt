@@ -10,6 +10,7 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS
     ShaderTools
     Network
     DBus
+    Multimedia
 )
 find_package(PkgConfig REQUIRED)
 find_package(Vulkan REQUIRED)
@@ -54,6 +55,8 @@ qt_add_executable(luma-cinema
     src/backend/MpvPlayerController.cpp
     src/audio/PipeWireController.hpp
     src/audio/PipeWireController.cpp
+    src/audio/TicketAudioPlayer.hpp
+    src/audio/TicketAudioPlayer.cpp
     src/ipc/MprisService.hpp
     src/ipc/MprisService.cpp
     src/verify/VerificationServer.hpp
@@ -85,6 +88,8 @@ qt_add_qml_module(luma-cinema
         qml/components/TicketCard.qml
         qml/components/TicketShowcaseModal.qml
         qml/components/TicketTearOverlay.qml
+        qml/components/TicketForgeOverlay.qml
+        qml/components/AtelierPageHeader.qml
         qml/player/PlayerView.qml
         qml/player/PlayerControlBar.qml
         qml/player/HdrEnhanceDrawer.qml
@@ -147,6 +152,7 @@ target_link_libraries(luma-cinema PRIVATE
     Qt6::OpenGL
     Qt6::Network
     Qt6::DBus
+    Qt6::Multimedia
     Vulkan::Vulkan
     PkgConfig::MPV
     PkgConfig::PIPEWIRE

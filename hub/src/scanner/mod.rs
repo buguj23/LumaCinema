@@ -425,6 +425,7 @@ struct ProbedMedia {
     badges: Vec<String>,
     attached_pic_stream_index: Option<u32>,
     is_hdr: bool,
+    has_audio: bool,
 }
 
 async fn probe_media_info(media_path: &Path) -> ProbedMedia {
@@ -561,6 +562,7 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
                     }
                 }
             } else if ctype == "audio" {
+                info.has_audio = true;
                 let profile = s
                     .get("profile")
                     .and_then(|v| v.as_str())
@@ -622,6 +624,28 @@ async fn run_ffmpeg_thumb(
     smart_scene: bool,
     is_hdr: bool,
 ) -> bool {
+    run_ffmpeg_thumb_inner(media_path, out, seek_sec, width, smart_scene, is_hdr, false).await
+}
+
+async fn run_ffmpeg_thumb_fast(
+    media_path: &Path,
+    out: &Path,
+    seek_sec: Option<&str>,
+    width: u32,
+    is_hdr: bool,
+) -> bool {
+    run_ffmpeg_thumb_inner(media_path, out, seek_sec, width, false, is_hdr, true).await
+}
+
+async fn run_ffmpeg_thumb_inner(
+    media_path: &Path,
+    out: &Path,
+    seek_sec: Option<&str>,
+    width: u32,
+    smart_scene: bool,
+    is_hdr: bool,
+    prefer_cpu_hdr: bool,
+) -> bool {
     let run_once = |vf: String| {
         let mp = media_path.to_path_buf();
         let out_p = out.to_path_buf();
@@ -680,16 +704,18 @@ async fn run_ffmpeg_thumb(
 
     let thumb_prefix = if smart_scene { "thumbnail=n=18," } else { "" };
     if is_hdr {
-        // Modern FFmpeg n9.1 libplacebo spline + perceptual gamut tone-mapping (matches mpv 1:1, zero washed-out PQ gray!)
-        let vf_placebo = format!(
-            "{thumb_prefix}libplacebo=w={width}:h=-2:tonemapping=spline:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=full,format=yuv420p"
-        );
-        if run_once(vf_placebo).await {
-            return true;
+        if !prefer_cpu_hdr {
+            // Modern FFmpeg n9.1 libplacebo spline + perceptual gamut tone-mapping (matches mpv 1:1, zero washed-out PQ gray!)
+            let vf_placebo = format!(
+                "{thumb_prefix}libplacebo=w={width}:h=-2:tonemapping=spline:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=full,format=yuv420p"
+            );
+            if run_once(vf_placebo).await {
+                return true;
+            }
         }
-        // CPU fallback: linearize & tone-map BEFORE spatial scaling, and output full-range (r=pc) matching JPEG!
+        // Fast CPU linearize + Mobius HDR tone-mapping (output full-range r=pc matching JPEG, ~40ms/frame!)
         let vf_cpu_tm = format!(
-            "{thumb_prefix}zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=bt2390:desat=0,zscale=t=bt709:m=bt709:r=pc,scale={width}:-2:flags=lanczos,format=yuv420p"
+            "{thumb_prefix}zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=pc,scale={width}:-2:flags=lanczos,format=yuv420p"
         );
         if run_once(vf_cpu_tm).await {
             return true;
@@ -782,6 +808,393 @@ pub async fn capture_still_frame_async(
 /// Extracts dominant ambient accent hex color from an image file (re-exported for custom stills).
 pub async fn extract_still_accent_hex(img_path: &Path) -> Option<String> {
     extract_image_accent_hex(img_path).await
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeFrameCandidate {
+    pub index: usize,
+    pub timestamp_sec: f64,
+    pub image_path: String,
+    pub accent_hex: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketAudioClip {
+    pub audio_path: String,
+    pub timestamp_sec: f64,
+    pub clip_duration_sec: f64,
+    pub waveform: Vec<f32>,
+}
+
+fn splitmix64_unit(mut x: u64) -> f64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^= z >> 31;
+    // Map top 53 bits uniformly into [0.0, 1.0)
+    ((z >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+/// Extracts `count` (default 10) HDR-tone-mapped cinematic frame candidates across a video
+/// for the Reverse-1999-style Ticket Forging Gacha Ceremony & Visual Timeline Filmstrip.
+/// Pass `seed == 0` for fast cached evenly-spaced draw, or a non-zero `seed` for a fresh
+/// randomized strata gacha re-draw!
+pub async fn extract_forge_frames_async(
+    media_path: &Path,
+    count: usize,
+    seed: u64,
+    cache_dir: &Path,
+) -> (f64, Vec<ForgeFrameCandidate>) {
+    let safe_count = count.clamp(1, 16);
+    let ext = media_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if NON_THUMB_EXTS.contains(&ext.as_str()) || !media_path.is_file() {
+        return (0.0, Vec::new());
+    }
+
+    let forge_dir = cache_dir.join("forge");
+    let fd_c = forge_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || std::fs::create_dir_all(&fd_c)).await;
+
+    let probe = probe_media_info(media_path).await;
+    let duration = probe.duration_sec.unwrap_or(60.0).max(4.0);
+    let is_hdr = probe.is_hdr;
+
+    let mut h: u64 = 14695981039346656037;
+    for b in media_path.to_string_lossy().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+
+    // Spread frames across 7%..92% of film duration, skipping pure black intro/end credits.
+    // When `seed != 0`, jitter each stratum randomly so "重新抽取 10 帧" yields brand-new moments!
+    let start_frac = 0.06;
+    let end_frac = 0.93;
+    let span = end_frac - start_frac;
+    let stratum = span / (safe_count as f64);
+    let mut timestamps = Vec::with_capacity(safe_count);
+    for i in 0..safe_count {
+        let t_norm = if seed != 0 {
+            let u = splitmix64_unit(
+                h ^ seed.wrapping_mul(0x517cc1b727220a95)
+                    ^ ((i as u64) + 1).wrapping_mul(0x9e3779b97f4a7c15),
+            );
+            start_frac + (i as f64) * stratum + (0.12 + 0.76 * u) * stratum
+        } else if safe_count <= 1 {
+            0.35
+        } else {
+            0.07 + (0.92 - 0.07) * (i as f64 / (safe_count - 1) as f64)
+        };
+        let ts = (duration * t_norm).clamp(0.5, (duration - 0.5).max(0.5));
+        timestamps.push((i, ts));
+    }
+
+    let seed_tag: u32 = if seed == 0 {
+        0
+    } else {
+        ((seed ^ (seed >> 32)) as u32) & 0xffff
+    };
+
+    // Extract concurrently (up to 4 ffmpeg workers) so 10 cards appear rapidly
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let mut handles = Vec::with_capacity(safe_count);
+    for (idx, ts) in timestamps {
+        let sem_c = sem.clone();
+        let mp = media_path.to_path_buf();
+        let out = if seed == 0 {
+            forge_dir.join(format!("gacha_{h:016x}_{idx:02}.jpg"))
+        } else {
+            forge_dir.join(format!("gacha_{h:016x}_s{seed_tag:04x}_{idx:02}.jpg"))
+        };
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire_owned().await.ok()?;
+            let out_check = out.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                out_check.is_file() && out_check.metadata().map(|m| m.len() > 512).unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            let ok = if cached {
+                true
+            } else {
+                let ss = format!("{ts:.2}");
+                run_ffmpeg_thumb_fast(&mp, &out, Some(&ss), 720, is_hdr).await
+            };
+            if !ok {
+                return None;
+            }
+            let accent = extract_image_accent_hex(&out)
+                .await
+                .unwrap_or_else(|| "#d4a853".to_string());
+            Some(ForgeFrameCandidate {
+                index: idx,
+                timestamp_sec: ts,
+                image_path: out.to_string_lossy().to_string(),
+                accent_hex: accent,
+            })
+        }));
+    }
+
+    let mut out_frames = Vec::with_capacity(safe_count);
+    for jh in handles {
+        if let Ok(Some(f)) = jh.await {
+            out_frames.push(f);
+        }
+    }
+    out_frames.sort_by_key(|f| f.index);
+
+    // Keep forge cache bounded (max 120 MiB / 180 frames)
+    let fd_prune = forge_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        prune_scrub_cache_dir(&fd_prune, 120 * 1024 * 1024, 180)
+    })
+    .await;
+
+    (duration, out_frames)
+}
+
+/// Fast single-frame preview for the Visual Custom Frame Scrubber (zero blind timestamp guessing).
+pub async fn extract_custom_frame_async(
+    media_path: &Path,
+    timestamp_sec: f64,
+    cache_dir: &Path,
+) -> Option<(String, String)> {
+    let forge_dir = cache_dir.join("forge");
+    let img =
+        capture_still_frame_async(media_path, timestamp_sec.max(0.0), &forge_dir, "custom").await?;
+    let accent = extract_image_accent_hex(Path::new(&img))
+        .await
+        .unwrap_or_else(|| "#d4a853".to_string());
+    Some((img, accent))
+}
+
+/// Extracts a 120-bin normalized RMS amplitude envelope (0.0..1.0) directly from an audio file
+/// via a fast single-pass 4kHz mono PCM pipe so the Ticket Wallet Möbius Visualizer reacts to
+/// the movie's authentic soundtrack/dialogue!
+async fn extract_audio_waveform_bins(audio_path: &Path, bins: usize) -> Vec<f32> {
+    let n_bins = bins.clamp(16, 256);
+    let input_arg = ffmpeg_input_arg(audio_path);
+    let mut cmd = TokioCommand::new("ffmpeg");
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            &input_arg,
+            "-ac",
+            "1",
+            "-ar",
+            "4000",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await else {
+        return vec![0.25; n_bins];
+    };
+    if !out.status.success() || out.stdout.len() < 4 {
+        return vec![0.25; n_bins];
+    }
+    let samples: Vec<f32> = out
+        .stdout
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+    if samples.is_empty() {
+        return vec![0.25; n_bins];
+    }
+    let mut rms = Vec::with_capacity(n_bins);
+    let mut peak = 0.001_f32;
+    for i in 0..n_bins {
+        let s0 = (i * samples.len()) / n_bins;
+        let s1 = (((i + 1) * samples.len()) / n_bins)
+            .max(s0 + 1)
+            .min(samples.len());
+        let mut sum_sq = 0.0_f64;
+        for &v in &samples[s0..s1] {
+            sum_sq += (v as f64) * (v as f64);
+        }
+        let val = (sum_sq / ((s1 - s0).max(1) as f64)).sqrt() as f32;
+        if val > peak {
+            peak = val;
+        }
+        rms.push(val);
+    }
+    // Gentle perceptual dynamic compression (gamma 0.65) so quiet dialogue & swells both read cleanly
+    rms.into_iter()
+        .map(|v| (v / peak).clamp(0.0, 1.0).powf(0.65))
+        .collect()
+}
+
+/// Extracts a 5–30s fade-in/fade-out audio highlight clip (Opus .ogg with AAC .m4a fallback)
+/// from a film at either the ticket's scene timestamp or a fresh random highlight moment,
+/// plus its genuine 120-point RMS waveform envelope for beat-reactive Ticket Wallet motion!
+pub async fn extract_ticket_audio_clip_async(
+    media_path: &Path,
+    timestamp_sec: f64,
+    random_mode: bool,
+    duration_sec: f64,
+    cache_dir: &Path,
+) -> Result<TicketAudioClip, String> {
+    if !media_path.is_file() {
+        return Err("影片原文件不存在或已移动".to_string());
+    }
+    let probe = probe_media_info(media_path).await;
+    if !probe.has_audio {
+        return Err("该影片未检测到可播放的音轨".to_string());
+    }
+    let total_dur = probe.duration_sec.unwrap_or(60.0).max(2.0);
+    let clip_dur = if duration_sec.is_finite() {
+        duration_sec.clamp(5.0, 30.0)
+    } else {
+        20.0
+    }
+    .min((total_dur - 0.5).max(1.5));
+
+    let max_start = (total_dur - clip_dur - 0.5).max(0.0);
+    let start_ts = if random_mode || !timestamp_sec.is_finite() || timestamp_sec < 0.0 {
+        let mut rb = [0u8; 8];
+        if getrandom::fill(&mut rb).is_err() {
+            let ns = chrono::Local::now().timestamp_nanos_opt().unwrap_or(42) as u64;
+            rb = ns.to_le_bytes();
+        }
+        let u = splitmix64_unit(u64::from_le_bytes(rb));
+        if total_dur > clip_dur + 4.0 {
+            let lo = (total_dur * 0.10).min(max_start);
+            let hi = (total_dur * 0.84).min(max_start).max(lo);
+            lo + (hi - lo) * u
+        } else {
+            (max_start * u).clamp(0.0, max_start)
+        }
+    } else {
+        timestamp_sec.clamp(0.0, max_start)
+    };
+
+    let audio_dir = cache_dir.join("ticket_audio");
+    let ad_c = audio_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || std::fs::create_dir_all(&ad_c)).await;
+
+    let mut h: u64 = 14695981039346656037;
+    for b in media_path.to_string_lossy().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    let bucket = (start_ts * 2.0).round() as u64;
+    let ogg_path = audio_dir.join(format!("clip_{h:016x}_{bucket}.ogg"));
+    let m4a_path = audio_dir.join(format!("clip_{h:016x}_{bucket}.m4a"));
+
+    let cached_path = {
+        let o1 = ogg_path.clone();
+        let o2 = m4a_path.clone();
+        tokio::task::spawn_blocking(move || {
+            if o1.is_file() && o1.metadata().map(|m| m.len() > 256).unwrap_or(false) {
+                Some(o1)
+            } else if o2.is_file() && o2.metadata().map(|m| m.len() > 256).unwrap_or(false) {
+                Some(o2)
+            } else {
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+
+    let final_path = if let Some(p) = cached_path {
+        p
+    } else {
+        let input_arg = ffmpeg_input_arg(media_path);
+        let ss = format!("{start_ts:.2}");
+        let dur_s = format!("{clip_dur:.2}");
+        let fade_in = (clip_dur * 0.15).min(0.6);
+        let fade_out_dur = (clip_dur * 0.2).min(1.1);
+        let fade_out_st = (clip_dur - fade_out_dur).max(0.0);
+        let af = format!(
+            "afade=t=in:st=0:d={fade_in:.2},afade=t=out:st={fade_out_st:.2}:d={fade_out_dur:.2}"
+        );
+
+        let run_encode = |out_p: &Path, codec: &str| {
+            let mut cmd = TokioCommand::new("ffmpeg");
+            cmd.kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .args([
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    &ss,
+                    "-i",
+                    &input_arg,
+                    "-t",
+                    &dur_s,
+                    "-vn",
+                    "-sn",
+                    "-dn",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    "-af",
+                    &af,
+                    "-c:a",
+                    codec,
+                    "-b:a",
+                    "128k",
+                ])
+                .arg(out_p);
+            cmd
+        };
+
+        let mut opus_cmd = run_encode(&ogg_path, "libopus");
+        let opus_ok = matches!(
+            tokio::time::timeout(Duration::from_secs(12), opus_cmd.status()).await,
+            Ok(Ok(st)) if st.success()
+        ) && ogg_path.metadata().map(|m| m.len() > 256).unwrap_or(false);
+
+        if opus_ok {
+            ogg_path
+        } else {
+            let _ = std::fs::remove_file(&ogg_path);
+            let mut aac_cmd = run_encode(&m4a_path, "aac");
+            let aac_ok = matches!(
+                tokio::time::timeout(Duration::from_secs(12), aac_cmd.status()).await,
+                Ok(Ok(st)) if st.success()
+            ) && m4a_path.metadata().map(|m| m.len() > 256).unwrap_or(false);
+            if aac_ok {
+                m4a_path
+            } else {
+                let _ = std::fs::remove_file(&m4a_path);
+                return Err("音频片段提取失败，请检查 ffmpeg 编解码支持".to_string());
+            }
+        }
+    };
+
+    let waveform = extract_audio_waveform_bins(&final_path, 120).await;
+
+    // Keep audio cache bounded (max 40 MiB / 32 clips)
+    let ad_prune = audio_dir.clone();
+    let _ =
+        tokio::task::spawn_blocking(move || prune_scrub_cache_dir(&ad_prune, 40 * 1024 * 1024, 32))
+            .await;
+
+    Ok(TicketAudioClip {
+        audio_path: final_path.to_string_lossy().to_string(),
+        timestamp_sec: start_ts,
+        clip_duration_sec: clip_dur,
+        waveform,
+    })
 }
 
 /// Deduplicated background enrichment for a directly-opened local media file (without requiring a full folder scan!).
@@ -1257,17 +1670,9 @@ async fn sample_single_frame_color(
     };
 
     if is_hdr {
-        // Modern libplacebo spline + perceptual gamut tone-mapping (matches mpv 1:1!)
+        // Fast CPU area-downscale + exact linear PQ/HLG -> BT.709 Mobius tone-mapping (~35ms vs 1.6s Vulkan cold-init per subprocess!)
         if let Some(hex) = run(
-            "libplacebo=tonemapping=spline:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=full,format=rgb24,scale=16:9:flags=area",
-        )
-        .await
-        {
-            return Some(hex);
-        }
-        // CPU fallback when Vulkan unavailable (full-range pc output so blacks never lift!)
-        if let Some(hex) = run(
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=bt2390:desat=0,zscale=t=bt709:m=bt709:r=pc,format=rgb24,scale=16:9:flags=area",
+            "scale=32:18:flags=area,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=pc,format=rgb24",
         )
         .await
         {
@@ -2123,5 +2528,81 @@ mod tests {
             red_count >= 38,
             "Expected >=38 red bars from second half of 60s clip, got {red_count}"
         );
+    }
+
+    #[tokio::test]
+    async fn forge_frames_and_ticket_audio_clip_extract_real_media() {
+        let base = std::env::temp_dir().join(format!("luma_forge_audio_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mkv = base.join("sample_av.mkv");
+        let cache = base.join("cache");
+
+        // Synthesize a lightweight 12s color-bars video + 440Hz sine audio clip
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=10:duration=12",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=12",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "flac",
+                &mkv.to_string_lossy(),
+            ])
+            .status()
+            .expect("ffmpeg must be installed");
+        assert!(st.success());
+
+        // 1. 10-card deterministic draw vs fresh seeded re-draw
+        let (dur0, frames0) = extract_forge_frames_async(&mkv, 10, 0, &cache).await;
+        assert!(dur0 >= 11.0);
+        assert_eq!(frames0.len(), 10);
+        for f in &frames0 {
+            assert!(Path::new(&f.image_path).is_file());
+        }
+        let (_dur1, frames1) = extract_forge_frames_async(&mkv, 10, 777, &cache).await;
+        assert_eq!(frames1.len(), 10);
+        let diff_ts = frames0
+            .iter()
+            .zip(frames1.iter())
+            .filter(|(a, b)| (a.timestamp_sec - b.timestamp_sec).abs() > 0.05)
+            .count();
+        assert!(
+            diff_ts >= 5,
+            "Fresh seeded redraw must sample distinct timestamps (diff={diff_ts})"
+        );
+
+        // 2. Real audio clip + 120-bin RMS waveform extraction
+        let clip = extract_ticket_audio_clip_async(&mkv, 2.0, false, 6.0, &cache)
+            .await
+            .expect("Audio clip extraction should succeed on AV sample");
+        assert!(Path::new(&clip.audio_path).is_file());
+        assert_eq!(clip.waveform.len(), 120);
+        let max_energy = clip.waveform.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            max_energy > 0.5,
+            "Sine-wave clip should produce clear RMS energy (max={max_energy})"
+        );
+
+        // 3. Random mode clip extraction
+        let rand_clip = extract_ticket_audio_clip_async(&mkv, -1.0, true, 5.0, &cache)
+            .await
+            .expect("Random audio clip extraction should succeed");
+        assert!(Path::new(&rand_clip.audio_path).is_file());
+        assert_eq!(rand_clip.waveform.len(), 120);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

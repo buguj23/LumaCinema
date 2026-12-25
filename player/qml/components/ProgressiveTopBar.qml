@@ -17,6 +17,24 @@ Item {
     property var targetWindow: null
     property bool searchDropOpen: false
     property var recentQueries: []
+    property real ticketTabPulse: 0.0
+
+    function walletTabCenterX() {
+        var tab = (navRepeater.count > 1) ? navRepeater.itemAt(1) : null
+        if (!tab) return 218
+        var pt = tab.mapToItem(bar, tab.width * 0.5, tab.height * 0.5)
+        return pt.x
+    }
+
+    function flashTicketTab() {
+        if (!Theme.reducedMotion) ticketPulseAnim.restart()
+    }
+
+    SequentialAnimation {
+        id: ticketPulseAnim
+        NumberAnimation { target: bar; property: "ticketTabPulse"; from: 0.0; to: 1.0; duration: 180; easing.type: Easing.OutCubic }
+        NumberAnimation { target: bar; property: "ticketTabPulse"; from: 1.0; to: 0.0; duration: 480; easing.type: Easing.OutQuint }
+    }
 
     readonly property bool lightInk: bar.overDarkHero || Theme.darkMode
     readonly property color navInk1: bar.overDarkHero ? "#f5f4f0" : Theme.ink1
@@ -155,79 +173,125 @@ Item {
             }
         }
 
-        // Primary 4 Routes: 放映厅 · 票夹 · 直播 · 媒体源
-        Row {
+        // Primary 4 Routes: 放映厅 · 票夹 · 直播 · 媒体源 (with fluid spring-gliding capsule & optical bar)
+        Item {
+            id: navTabRail
             anchors.verticalCenter: parent.verticalCenter
-            spacing: 4
+            width: navTabRow.implicitWidth
+            height: 32
 
-            Repeater {
-                model: [
-                    { id: "library", label: "放映厅" },
-                    { id: "tickets", label: "票夹" },
-                    { id: "iptv",    label: "直播" },
-                    { id: "servers", label: "媒体源" }
-                ]
+            readonly property int activeTabIdx: {
+                if (bar.currentRoute === "library") return 0
+                if (bar.currentRoute === "tickets") return 1
+                if (bar.currentRoute === "iptv") return 2
+                if (bar.currentRoute === "servers") return 3
+                return -1
+            }
+            readonly property Item activeTabItem: (activeTabIdx >= 0 && activeTabIdx < navRepeater.count)
+                                                  ? navRepeater.itemAt(activeTabIdx) : null
 
-                Item {
-                    id: navTab
-                    required property var modelData
-                    readonly property bool sel: bar.currentRoute === modelData.id
-                    width: tabLbl.implicitWidth + 20
-                    height: 32
-                    activeFocusOnTab: true
-                    Accessible.role: Accessible.PageTab
-                    Accessible.name: modelData.label
-                    Keys.onReturnPressed: bar.routeSelected(modelData.id)
-                    Keys.onSpacePressed: bar.routeSelected(modelData.id)
+            // Spring-gliding translucent pill behind active route
+            Rectangle {
+                id: navGlidePill
+                visible: navTabRail.activeTabItem !== null
+                x: navTabRail.activeTabItem ? navTabRail.activeTabItem.x : 0
+                y: 0
+                width: navTabRail.activeTabItem ? navTabRail.activeTabItem.width : 0
+                height: 32
+                radius: 7
+                color: bar.overDarkHero ? "#22ffffff" : Theme.bgControl
+                border.width: 1
+                border.color: bar.overDarkHero ? "#1effffff" : Theme.borderSubtle
+                Behavior on x { enabled: !Theme.reducedMotion; SpringAnimation { spring: 4.8; damping: 0.36; epsilon: 0.25 } }
+                Behavior on width { enabled: !Theme.reducedMotion; SpringAnimation { spring: 4.8; damping: 0.36; epsilon: 0.25 } }
+                Behavior on color { ColorAnimation { duration: Theme.durFast } }
 
-                    Rectangle {
-                        anchors.fill: parent
-                        radius: 6
-                        color: navTab.sel
-                               ? (bar.overDarkHero ? "#20ffffff" : Theme.bgControl)
-                               : (tabMa.containsMouse ? (bar.overDarkHero ? "#14ffffff" : Theme.bgControl) : "transparent")
-                        border.width: navTab.activeFocus ? 1.5 : 0
-                        border.color: Theme.borderFocus
-                        scale: (tabMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
-                        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
-                        Behavior on color { ColorAnimation { duration: Theme.durFast } }
-                    }
+                // Top 1px specular catch-light
+                Rectangle {
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                    anchors.leftMargin: 8; anchors.rightMargin: 8; anchors.topMargin: 1
+                    height: 1; radius: 0.5
+                    color: bar.overDarkHero ? "#2effffff" : "#18ffffff"
+                }
 
-                    Text {
-                        id: tabLbl
-                        anchors.centerIn: parent
-                        text: navTab.modelData.label
-                        color: navTab.sel ? bar.navInk1 : (tabMa.containsMouse ? bar.navInk1 : bar.navInk2)
-                        font.family: Theme.fontSans
-                        font.pixelSize: 13
-                        font.weight: navTab.sel ? Font.DemiBold : Font.Normal
-                        Behavior on color { ColorAnimation { duration: Theme.durFast } }
-                    }
+                // Continuous optical bottom hairline indicator
+                Rectangle {
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(16, parent.width - 18)
+                    height: 1.5
+                    radius: 1
+                    color: bar.overDarkHero ? "#ffffff" : Theme.accent
+                }
+            }
 
-                    // Quiet optical bottom indicator on active route
-                    Rectangle {
-                        visible: navTab.sel
-                        anchors.bottom: parent.bottom
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        width: tabLbl.implicitWidth * 0.72
-                        height: 1.5
-                        radius: 1
-                        color: bar.overDarkHero ? "#ffffff" : Theme.accent
-                    }
+            Row {
+                id: navTabRow
+                anchors.fill: parent
+                spacing: 4
 
-                    MouseArea {
-                        id: tabMa
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: bar.routeSelected(navTab.modelData.id)
+                Repeater {
+                    id: navRepeater
+                    model: [
+                        { id: "library", label: "放映厅" },
+                        { id: "tickets", label: "票夹" },
+                        { id: "iptv",    label: "直播" },
+                        { id: "servers", label: "媒体源" }
+                    ]
+
+                    Item {
+                        id: navTab
+                        required property var modelData
+                        readonly property bool sel: bar.currentRoute === modelData.id
+                        width: tabLbl.implicitWidth + 20
+                        height: 32
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.PageTab
+                        Accessible.name: modelData.label
+                        Keys.onReturnPressed: bar.routeSelected(modelData.id)
+                        Keys.onSpacePressed: bar.routeSelected(modelData.id)
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: 7
+                            color: (!navTab.sel && tabMa.containsMouse)
+                                   ? (bar.overDarkHero ? "#12ffffff" : Theme.bgControl) : "transparent"
+                            border.width: navTab.activeFocus ? 1.5 : (navTab.modelData.id === "tickets" && bar.ticketTabPulse > 0.02 ? 1.5 : 0)
+                            border.color: (navTab.modelData.id === "tickets" && bar.ticketTabPulse > 0.02)
+                                          ? Qt.rgba(0.95, 0.82, 0.52, bar.ticketTabPulse)
+                                          : Theme.borderFocus
+                            scale: (tabMa.pressed && !Theme.reducedMotion)
+                                   ? 0.96
+                                   : ((navTab.modelData.id === "tickets" && bar.ticketTabPulse > 0.02) ? (1.0 + bar.ticketTabPulse * 0.08) : 1.0)
+                            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                            Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                        }
+
+                        Text {
+                            id: tabLbl
+                            anchors.centerIn: parent
+                            text: navTab.modelData.label
+                            color: navTab.sel ? bar.navInk1 : (tabMa.containsMouse ? bar.navInk1 : bar.navInk2)
+                            font.family: Theme.fontSans
+                            font.pixelSize: 13
+                            font.weight: navTab.sel ? Font.DemiBold : Font.Normal
+                            Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                        }
+
+                        MouseArea {
+                            id: tabMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: bar.routeSelected(navTab.modelData.id)
+                        }
                     }
                 }
             }
         }
     }
 
-    // Right Cluster: Broadcast Projector Tally Lamp + Search + Quick Routes + Actions + Theme + Settings + Window Controls
+    // Right Cluster: Search + Quick Routes + Actions + Theme + Settings + Window Controls
     Row {
         id: rightCluster
         anchors.right: parent.right
@@ -235,110 +299,6 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 4
         z: 55
-
-        // Broadcast Projector Tally Lamp (physical optical LED + monospace hardware engraving)
-        Rectangle {
-            id: tallyLamp
-            visible: bar.width >= 1040
-            height: 26
-            width: tallyRow.implicitWidth + 16
-            radius: 6
-            anchors.verticalCenter: parent.verticalCenter
-            color: bar.overDarkHero ? "#2807080a" : (Theme.darkMode ? "#cc101216" : Theme.bgRaised)
-            border.width: 1
-            border.color: tallyMa.containsMouse
-                          ? (bar.overDarkHero ? "#55ffffff" : Theme.borderFocus)
-                          : (bar.overDarkHero ? "#24ffffff" : Theme.borderSubtle)
-
-            readonly property bool isScanning: !!(hub && hub.scanning)
-            readonly property bool isPlayingBg: !!(player && player.hasMedia && !player.paused)
-            readonly property bool isHdrSignal: !!(player && player.hasMedia && player.hdrFormatTag && player.hdrFormatTag !== "SDR" && player.hdrFormatTag.length > 0)
-            readonly property color ledColor: {
-                if (isScanning) return "#f5a524"
-                if (isPlayingBg && player.isAudioOnly) return "#34d399"
-                if (isPlayingBg) return isHdrSignal ? "#f59e0b" : "#ef4444"
-                if (displayColor && displayColor.detectedGamut === "display-p3") return "#34d399"
-                return "#6b7280"
-            }
-            readonly property string plaqueText: {
-                if (isScanning) return "SCANNING"
-                if (player && player.hasMedia) {
-                    if (player.isAudioOnly) return "LOSSLESS · PW"
-                    var parts = []
-                    var hdr = String(player.hdrFormatTag || "SDR")
-                    parts.push(hdr === "Dolby Vision" ? "DV" : hdr)
-                    var prim = (player.effectiveTargetPrimaries || "").toLowerCase()
-                    if (prim.indexOf("p3") >= 0) parts.push("DP3")
-                    else if (prim.indexOf("2020") >= 0) parts.push("BT2020")
-                    else if (prim.indexOf("adobe") >= 0) parts.push("ADOBE")
-                    else parts.push("709")
-                    var fpsVal = Number((player.mediaInfo && player.mediaInfo.fps) ? player.mediaInfo.fps : 0)
-                    if (fpsVal > 1.0) parts.push(fpsVal.toFixed(fpsVal % 1 > 0.05 ? 3 : 0))
-                    return parts.join(" · ")
-                }
-                if (displayColor && displayColor.summaryTag && displayColor.summaryTag.length > 0) {
-                    return displayColor.summaryTag
-                }
-                return "ATELIER"
-            }
-
-            // Recessed subtle top highlight
-            Rectangle {
-                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                anchors.leftMargin: 5; anchors.rightMargin: 5; anchors.topMargin: 1
-                height: 1; color: "#1cffffff"
-            }
-
-            Row {
-                id: tallyRow
-                anchors.centerIn: parent
-                spacing: 6
-
-                // Optical physical LED dot with subtle halo
-                Item {
-                    width: 8; height: 8
-                    anchors.verticalCenter: parent.verticalCenter
-                    Rectangle {
-                        anchors.centerIn: parent
-                        width: 10; height: 10; radius: 5
-                        color: tallyLamp.ledColor
-                        opacity: (tallyLamp.isScanning || tallyLamp.isPlayingBg) ? 0.34 : 0.16
-                        SequentialAnimation on opacity {
-                            running: (tallyLamp.isScanning || tallyLamp.isPlayingBg) && !Theme.reducedMotion
-                            loops: Animation.Infinite
-                            NumberAnimation { from: 0.18; to: 0.45; duration: 900; easing.type: Easing.InOutSine }
-                            NumberAnimation { from: 0.45; to: 0.18; duration: 900; easing.type: Easing.InOutSine }
-                        }
-                    }
-                    Rectangle {
-                        anchors.centerIn: parent
-                        width: 5; height: 5; radius: 2.5
-                        color: tallyLamp.ledColor
-                    }
-                }
-
-                Text {
-                    text: tallyLamp.plaqueText
-                    color: bar.overDarkHero ? "#e6e8ec" : Theme.ink2
-                    font.family: Theme.fontMono
-                    font.pixelSize: 10
-                    font.weight: Font.DemiBold
-                    font.letterSpacing: 0.6
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-            }
-
-            MouseArea {
-                id: tallyMa
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                    if (player && player.hasMedia) bar.routeSelected("player")
-                    else bar.routeSelected("settings")
-                }
-            }
-        }
 
         // Quiet Search Input Capsule + 0ms SearchDropdown
         Item {

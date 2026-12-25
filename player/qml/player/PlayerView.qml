@@ -60,6 +60,7 @@ Item {
     property real contextMenuX: 0
     property real contextMenuY: 0
     property string ticketCueShownForPath: ""
+    property string autoForgedForPath: ""
     property bool ticketCueVisible: false
     property string nextEpDismissedForPath: ""
     property real watchedSeconds: 0.0
@@ -227,6 +228,18 @@ Item {
                 playerRoot.ticketCueShownForPath = player.currentPath
                 playerRoot.ticketCueVisible = true
                 ticketCueHideTimer.restart()
+            }
+        }
+        function onPlaybackFinished(path, pos, dur, sourceId) {
+            // Auto-launch the vivid 3D Spiral Ticket Forging Ceremony when a movie finishes!
+            if (!player.isLiveStream && !player.isAudioOnly && !player.directHdrActive &&
+                !playerRoot.nextEpCountdownActive &&
+                path && path.length > 0 &&
+                path !== playerRoot.autoForgedForPath) {
+                playerRoot.autoForgedForPath = path
+                playerRoot.ticketCueVisible = false
+                var safeTs = (dur > 10.0) ? Math.max(2.0, dur * 0.45) : Math.max(0.0, pos)
+                playerRoot.openTicketModal(path, player.mediaTitle, playerRoot.buildTicketSpecs(), sourceId || player.currentSourceId, safeTs)
             }
         }
     }
@@ -1130,21 +1143,41 @@ Item {
             }
         }
 
-        // End-of-Playback Replay Pill
-        Rectangle {
+        // End-of-Playback Replay + Forge Ticket Pill
+        Row {
             z: 28
             visible: player.hasMedia && player.eofReached && !player.isLiveStream && !player.directHdrActive
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom; anchors.bottomMargin: playerRoot.bottomSafeMargin + 8
-            height: 38; width: repRow.implicitWidth + 28; radius: 19
-            color: "#ec14161c"; border.width: 1; border.color: "#55ffffff"
-            Row {
-                id: repRow
-                anchors.centerIn: parent; spacing: 8
-                VectorIcon { name: "refresh"; size: 14; color: "#ffffff"; anchors.verticalCenter: parent.verticalCenter }
-                Text { text: "播放完毕 · 按 Space 或点此重新播放"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
+            spacing: 10
+
+            Rectangle {
+                height: 38; width: repRow.implicitWidth + 28; radius: 19
+                color: "#ec14161c"; border.width: 1; border.color: "#55ffffff"
+                Row {
+                    id: repRow
+                    anchors.centerIn: parent; spacing: 8
+                    VectorIcon { name: "refresh"; size: 14; color: "#ffffff"; anchors.verticalCenter: parent.verticalCenter }
+                    Text { text: "播放完毕 · 按 Space 或点此重播"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
+                }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: player.replayFromStart() }
             }
-            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: player.replayFromStart() }
+
+            Rectangle {
+                visible: !player.isAudioOnly
+                height: 38; width: forgePillRow.implicitWidth + 26; radius: 19
+                color: "#ec19150c"; border.width: 1; border.color: "#aae6c27a"
+                Row {
+                    id: forgePillRow
+                    anchors.centerIn: parent; spacing: 7
+                    VectorIcon { name: "sparkles"; size: 13; color: "#f3d285"; anchors.verticalCenter: parent.verticalCenter }
+                    Text { text: "锻造纪念票根"; color: "#faf2dc"; font.pixelSize: 12; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
+                }
+                MouseArea {
+                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                    onClicked: playerRoot.openTicketModal(player.currentPath, player.mediaTitle, playerRoot.buildTicketSpecs(), player.currentSourceId, Math.max(0, player.duration * 0.45))
+                }
+            }
         }
 
         // Tactile Drag-to-Tear End-Credits Cinema Ticket Ritual (>=90% runtime, once per film!)

@@ -546,6 +546,96 @@ pub async fn dispatch_rpc(
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
+        "media.extract_forge_frames" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let count = params
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(10)
+                .clamp(1, 16) as usize;
+            let seed = params.get("seed").and_then(Value::as_u64).unwrap_or(0);
+            if path.is_empty() {
+                json!({ "ok": false, "error": "Missing path" })
+            } else {
+                let (dur, frames) =
+                    scanner::extract_forge_frames_async(Path::new(&path), count, seed, thumb_dir)
+                        .await;
+                json!({ "ok": true, "durationSec": dur, "frames": frames })
+            }
+        }
+        "tickets.extract_audio_clip" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let ts_sec = params
+                .get("timestampSec")
+                .and_then(Value::as_f64)
+                .unwrap_or(-1.0);
+            let random_mode = params
+                .get("randomMode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let duration_sec = params
+                .get("durationSec")
+                .and_then(Value::as_f64)
+                .unwrap_or(20.0);
+            if path.is_empty() {
+                json!({ "ok": false, "error": "缺少影片路径" })
+            } else {
+                match scanner::extract_ticket_audio_clip_async(
+                    Path::new(&path),
+                    ts_sec,
+                    random_mode,
+                    duration_sec,
+                    thumb_dir,
+                )
+                .await
+                {
+                    Ok(clip) => json!({
+                        "ok": true,
+                        "audioPath": clip.audio_path,
+                        "timestampSec": clip.timestamp_sec,
+                        "clipDurationSec": clip.clip_duration_sec,
+                        "waveform": clip.waveform,
+                    }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            }
+        }
+        "media.extract_single_frame" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let ts_sec = params
+                .get("timestampSec")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            if path.is_empty() {
+                json!({ "ok": false, "error": "Missing path" })
+            } else {
+                match scanner::extract_custom_frame_async(Path::new(&path), ts_sec, thumb_dir).await
+                {
+                    Some((img, accent)) => json!({
+                        "ok": true,
+                        "imagePath": img,
+                        "accentHex": accent,
+                        "timestampSec": ts_sec.max(0.0),
+                    }),
+                    None => json!({ "ok": false, "error": "Unable to extract video frame" }),
+                }
+            }
+        }
         "tickets.create" => {
             let path = params
                 .get("path")
@@ -577,13 +667,114 @@ pub async fn dispatch_rpc(
                 .get("timestampSec")
                 .and_then(Value::as_f64)
                 .unwrap_or(-1.0);
-            // Extract TRUE full-duration 12-point Movie Barcode + HD cinema still frame in parallel!
+            let material_theme = params
+                .get("materialTheme")
+                .and_then(Value::as_str)
+                .unwrap_or("classic")
+                .to_string();
+            let provided_still = params
+                .get("stillPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let extra_scrapbook: Vec<(f64, String, String)> = params
+                .get("extraScrapbookFrames")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| {
+                            let img = v.get("imagePath")?.as_str()?.trim().to_string();
+                            if img.is_empty() {
+                                return None;
+                            }
+                            let ts = v.get("timestampSec").and_then(Value::as_f64).unwrap_or(0.0);
+                            let sub = v
+                                .get("subtitleText")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            Some((ts, img, sub))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // Extract TRUE full-duration Movie Barcode + HD cinema still frame in parallel!
             let p_ref = std::path::Path::new(&path);
-            let (barcode, still_opt) = tokio::join!(
-                scanner::extract_real_movie_barcode_async(p_ref),
-                scanner::capture_still_frame_async(p_ref, ts_sec, thumb_dir, "ticket"),
-            );
-            let still_path = still_opt.unwrap_or_default();
+            let barcode = scanner::extract_real_movie_barcode_async(p_ref).await;
+            let still_path = if !provided_still.is_empty() && Path::new(&provided_still).is_file() {
+                // Persist a permanent copy inside thumb_dir so forge cache cleanup never deletes a forged ticket's still
+                let dst = thumb_dir.join(format!(
+                    "ticket_forged_{}.jpg",
+                    chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+                ));
+                let src_c = provided_still.clone();
+                let dst_c = dst.clone();
+                let copied = tokio::task::spawn_blocking(move || {
+                    if let Some(par) = dst_c.parent() {
+                        let _ = std::fs::create_dir_all(par);
+                    }
+                    std::fs::copy(&src_c, &dst_c).is_ok()
+                })
+                .await
+                .unwrap_or(false);
+                if copied {
+                    dst.to_string_lossy().to_string()
+                } else {
+                    provided_still
+                }
+            } else {
+                scanner::capture_still_frame_async(p_ref, ts_sec, thumb_dir, "ticket")
+                    .await
+                    .unwrap_or_default()
+            };
+
+            // Optionally archive remaining gacha draw cards into scrapbook_frames linked to this film!
+            if !extra_scrapbook.is_empty() && !path.is_empty() {
+                let scrap_dir = thumb_dir.join("scrapbook");
+                let sd_c = scrap_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || std::fs::create_dir_all(&sd_c)).await;
+                for (idx, (ts, src_img, sub_txt)) in extra_scrapbook.into_iter().enumerate() {
+                    if !Path::new(&src_img).is_file() {
+                        continue;
+                    }
+                    let dst = scrap_dir.join(format!(
+                        "gacha_scrap_{}_{idx}.jpg",
+                        chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+                    ));
+                    let s_c = src_img.clone();
+                    let d_c = dst.clone();
+                    let ok_copy =
+                        tokio::task::spawn_blocking(move || std::fs::copy(&s_c, &d_c).is_ok())
+                            .await
+                            .unwrap_or(false);
+                    let final_img = if ok_copy {
+                        dst.to_string_lossy().to_string()
+                    } else {
+                        src_img
+                    };
+                    let palette =
+                        scanner::subtitles::extract_frame_palette_5_async(Path::new(&final_img))
+                            .await;
+                    let db_sc = db.clone();
+                    let mp_c = path.clone();
+                    let title_c = title.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        db_sc.create_scrapbook_frame(crate::db::NewScrapbookFrame {
+                            media_path: &mp_c,
+                            title: &title_c,
+                            timestamp_sec: ts,
+                            subtitle_text: &sub_txt,
+                            image_path: &final_img,
+                            palette,
+                            note: "票根抽卡典藏分镜",
+                        })
+                    })
+                    .await;
+                }
+            }
+
             let db_c = db.clone();
             let res = tokio::task::spawn_blocking(move || {
                 db_c.create_ticket(crate::db::NewTicket {
@@ -595,6 +786,8 @@ pub async fn dispatch_rpc(
                     barcode,
                     source_id,
                     still_path: &still_path,
+                    material_theme: &material_theme,
+                    still_timestamp_sec: ts_sec,
                 })
             })
             .await;
@@ -603,6 +796,71 @@ pub async fn dispatch_rpc(
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
+        }
+        "tickets.update" => {
+            let tid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let title = params
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let note = params
+                .get("note")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let rating = params
+                .get("rating")
+                .and_then(Value::as_i64)
+                .map(|r| r as i32);
+            let material = params
+                .get("materialTheme")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let still_path = params
+                .get("stillPath")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let still_ts = params.get("stillTimestampSec").and_then(Value::as_f64);
+            let db_c = db.clone();
+            match tokio::task::spawn_blocking(move || {
+                db_c.update_ticket(
+                    tid,
+                    crate::db::TicketUpdatePatch {
+                        title: title.as_deref(),
+                        note: note.as_deref(),
+                        rating,
+                        material_theme: material.as_deref(),
+                        still_path: still_path.as_deref(),
+                        still_timestamp_sec: still_ts,
+                    },
+                )
+            })
+            .await
+            {
+                Ok(Ok(updated)) => json!({ "ok": true, "updated": updated }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
+        }
+        "dialogue.list_for_media" => {
+            let media_path = params
+                .get("mediaPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(600)
+                .clamp(1, 2000) as usize;
+            let db_c = db.clone();
+            let cues = tokio::task::spawn_blocking(move || {
+                db_c.list_subtitle_cues(&media_path, limit)
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            json!({ "ok": true, "cues": cues })
         }
         "tickets.delete" => {
             let tid = params.get("id").and_then(Value::as_i64).unwrap_or(0);

@@ -11,6 +11,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -494,6 +495,216 @@ void testSingleInstanceGuard() {
            "Primary SingleInstanceGuard receives normalized media path and directHdr=true flag");
 }
 
+void testHubClientForgeAndAudioRpcs() {
+    const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                             QStringLiteral("/luma-ctest-forge-%1.sock").arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "Mock Unix RPC server (forge/audio) listens cleanly");
+
+    qint64 seenZeroSeed = -1;
+    qint64 seenFreshSeed = -1;
+    QString capturedMaterialTheme;
+    QString capturedStillPath;
+    int capturedExtraCount = 0;
+    bool ticketsRefreshed = false;
+    bool scrapbookRefreshed = false;
+    QString updatedTheme;
+    int updatedId = 0;
+
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
+        while (QLocalSocket *c = srv.nextPendingConnection()) {
+            QObject::connect(c, &QLocalSocket::readyRead, c, [&, c]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+
+                    auto replyLater = [c, id](int delayMs, const QJsonObject &result) {
+                        QTimer::singleShot(delayMs, c, [c, id, result]() {
+                            QJsonObject env;
+                            env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                            env[QStringLiteral("id")] = id;
+                            env[QStringLiteral("result")] = result;
+                            QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                            out.append('\n');
+                            c->write(out);
+                            c->flush();
+                        });
+                    };
+
+                    if (method == QStringLiteral("media.extract_forge_frames")) {
+                        const qint64 seed = params.value(QStringLiteral("seed")).toInteger(0);
+                        if (seed == 0) {
+                            seenZeroSeed = seed;
+                            // Slow stale draw (280ms)
+                            replyLater(280, QJsonObject{
+                                                {QStringLiteral("ok"), true},
+                                                {QStringLiteral("durationSec"), 120.0},
+                                                {QStringLiteral("frames"), QJsonArray{QJsonObject{{QStringLiteral("tag"), QStringLiteral("old_seed0")}}}},
+                                            });
+                        } else {
+                            seenFreshSeed = seed;
+                            // Fast newer fresh draw (25ms)
+                            replyLater(25, QJsonObject{
+                                               {QStringLiteral("ok"), true},
+                                               {QStringLiteral("durationSec"), 240.0},
+                                               {QStringLiteral("frames"), QJsonArray{QJsonObject{{QStringLiteral("tag"), QStringLiteral("new_fresh")}}}},
+                                           });
+                        }
+                    } else if (method == QStringLiteral("media.extract_single_frame")) {
+                        const double ts = params.value(QStringLiteral("timestampSec")).toDouble();
+                        const int delayMs = (ts < 50.0) ? 260 : 25;
+                        replyLater(delayMs, QJsonObject{
+                                                {QStringLiteral("ok"), true},
+                                                {QStringLiteral("imagePath"), QStringLiteral("/tmp/frame_%1.jpg").arg(static_cast<int>(ts))},
+                                                {QStringLiteral("timestampSec"), ts},
+                                                {QStringLiteral("accentHex"), QStringLiteral("#d4a359")},
+                                            });
+                    } else if (method == QStringLiteral("tickets.create")) {
+                        capturedMaterialTheme = params.value(QStringLiteral("materialTheme")).toString();
+                        capturedStillPath = params.value(QStringLiteral("stillPath")).toString();
+                        capturedExtraCount = params.value(QStringLiteral("extraScrapbookFrames")).toArray().size();
+                        replyLater(15, QJsonObject{
+                                           {QStringLiteral("ok"), true},
+                                           {QStringLiteral("ticket"), QJsonObject{{QStringLiteral("id"), 77}, {QStringLiteral("materialTheme"), capturedMaterialTheme}}},
+                                       });
+                    } else if (method == QStringLiteral("tickets.list")) {
+                        ticketsRefreshed = true;
+                        replyLater(10, QJsonObject{{QStringLiteral("tickets"), QJsonArray{}}});
+                    } else if (method == QStringLiteral("scrapbook.list")) {
+                        scrapbookRefreshed = true;
+                        replyLater(10, QJsonObject{{QStringLiteral("frames"), QJsonArray{}}});
+                    } else if (method == QStringLiteral("tickets.update")) {
+                        updatedId = params.value(QStringLiteral("id")).toInt();
+                        updatedTheme = params.value(QStringLiteral("materialTheme")).toString();
+                        replyLater(15, QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("updated"), true}});
+                    } else if (method == QStringLiteral("tickets.extract_audio_clip")) {
+                        const double ts = params.value(QStringLiteral("timestampSec")).toDouble();
+                        const int delayMs = (ts < 50.0) ? 260 : 25;
+                        replyLater(delayMs, QJsonObject{
+                                                {QStringLiteral("ok"), true},
+                                                {QStringLiteral("audioPath"), QStringLiteral("/tmp/clip_%1.mp3").arg(static_cast<int>(ts))},
+                                                {QStringLiteral("timestampSec"), ts},
+                                                {QStringLiteral("clipDurationSec"), 20.0},
+                                                {QStringLiteral("waveform"), QJsonArray{0.1, 0.5, 0.9, 0.4}},
+                                            });
+                    } else if (method == QStringLiteral("dialogue.list_for_media")) {
+                        replyLater(15, QJsonObject{
+                                           {QStringLiteral("ok"), true},
+                                           {QStringLiteral("cues"), QJsonArray{
+                                                                        QJsonObject{{QStringLiteral("timeSec"), 12.5}, {QStringLiteral("text"), QStringLiteral("Moonlight over Kyoto")}},
+                                                                    }},
+                                       });
+                    }
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    HubClient client;
+    client.setSocketPath(sockPath);
+
+    // 1. Forge frames stale-order protection & freshDraw seed > 0
+    int forgeReadyCalls = 0;
+    client.connect(&client, &HubClient::forgeFramesReady, &client, [&](bool ok, const QVariantList &, double) {
+        if (ok) ++forgeReadyCalls;
+    });
+    client.extractForgeFrames(QStringLiteral("/movies/blade.mkv"), 10, false);
+    QTimer::singleShot(30, &client, [&client]() {
+        client.extractForgeFrames(QStringLiteral("/movies/blade.mkv"), 10, true);
+    });
+
+    // 2. Single-frame scrubbing stale-order protection
+    QList<double> singleFrameTimestamps;
+    client.connect(&client, &HubClient::singleFrameReady, &client, [&](bool ok, const QString &, double ts, const QString &) {
+        if (ok) singleFrameTimestamps.append(ts);
+    });
+    client.extractSingleFrame(QStringLiteral("/movies/blade.mkv"), 10.0);
+    QTimer::singleShot(30, &client, [&client]() {
+        client.extractSingleFrame(QStringLiteral("/movies/blade.mkv"), 95.0);
+    });
+
+    // 3. Rich ticket forging + scrapbook refresh
+    bool createdSig = false;
+    bool forgedSig = false;
+    int forgedTicketId = 0;
+    client.connect(&client, &HubClient::ticketCreated, &client, [&](bool ok) { createdSig = ok; });
+    client.connect(&client, &HubClient::ticketForged, &client, [&](bool ok, const QVariantMap &t) {
+        forgedSig = ok;
+        forgedTicketId = t.value(QStringLiteral("id")).toInt();
+    });
+    QVariantList extras;
+    extras.append(QVariantMap{{QStringLiteral("imagePath"), QStringLiteral("/tmp/ex1.jpg")}, {QStringLiteral("timestampSec"), 42.0}});
+    client.generateTicketRich(QStringLiteral("/movies/blade.mkv"), QStringLiteral("Blade Runner"), 5,
+                              QStringLiteral("Tears in rain"), QStringLiteral("4K HDR"), 0, 88.0,
+                              QStringLiteral("holo"), QStringLiteral("/tmp/still.jpg"), extras);
+
+    // 4. Ticket update
+    bool ticketUpdSig = false;
+    int ticketUpdSigId = 0;
+    client.connect(&client, &HubClient::ticketUpdated, &client, [&](bool ok, int tid) {
+        ticketUpdSig = ok;
+        ticketUpdSigId = tid;
+    });
+    client.updateTicket(77, QVariantMap{{QStringLiteral("materialTheme"), QStringLiteral("velvet")}, {QStringLiteral("rating"), 5}});
+
+    // 5. Ticket audio extraction stale-click protection
+    QList<int> audioTicketIds;
+    QString latestAudioPath;
+    int latestWaveformSize = 0;
+    client.connect(&client, &HubClient::ticketAudioClipReady, &client,
+                   [&](bool ok, int tid, const QString &, const QString &audioPath, double, double, const QVariantList &wf, const QString &) {
+                       if (ok) {
+                           audioTicketIds.append(tid);
+                           latestAudioPath = audioPath;
+                           latestWaveformSize = wf.size();
+                       }
+                   });
+    client.extractTicketAudioClip(1, QStringLiteral("/movies/blade.mkv"), QStringLiteral("Slow"), 12.0, false, 20.0);
+    QTimer::singleShot(30, &client, [&client]() {
+        client.extractTicketAudioClip(2, QStringLiteral("/movies/blade.mkv"), QStringLiteral("Fast"), 80.0, true, 20.0);
+    });
+
+    // 6. Dialogue cues fetch
+    client.fetchDialogueCues(QStringLiteral("/movies/blade.mkv"), 120);
+
+    QEventLoop loop;
+    QTimer::singleShot(600, &loop, &QEventLoop::quit);
+    loop.exec();
+
+    expect(seenZeroSeed == 0 && seenFreshSeed > 0,
+           "HubClient::extractForgeFrames sends seed=0 normally and seed>0 when freshDraw=true");
+    expect(forgeReadyCalls == 1 && !client.forgingFrames() &&
+               !client.forgeFrames().isEmpty() &&
+               client.forgeFrames().first().toMap().value(QStringLiteral("tag")).toString() == QStringLiteral("new_fresh") &&
+               qFuzzyCompare(client.forgeDurationSec(), 240.0),
+           "HubClient::extractForgeFrames drops stale out-of-order draw and keeps latest freshDraw");
+    expect(singleFrameTimestamps.size() == 1 && qFuzzyCompare(singleFrameTimestamps.first(), 95.0),
+           "HubClient::extractSingleFrame drops stale rapid-scrub response and emits latest timestamp");
+    expect(createdSig && forgedSig && forgedTicketId == 77 &&
+               capturedMaterialTheme == QStringLiteral("holo") &&
+               capturedStillPath == QStringLiteral("/tmp/still.jpg") &&
+               capturedExtraCount == 1 && ticketsRefreshed && scrapbookRefreshed,
+           "HubClient::generateTicketRich passes rich forge payload, refreshes tickets+scrapbook, and emits ticketForged");
+    expect(ticketUpdSig && ticketUpdSigId == 77 && updatedId == 77 && updatedTheme == QStringLiteral("velvet"),
+           "HubClient::updateTicket patches ticket metadata and emits ticketUpdated");
+    expect(audioTicketIds.size() == 1 && audioTicketIds.first() == 2 &&
+               latestAudioPath == QStringLiteral("/tmp/clip_80.mp3") &&
+               latestWaveformSize == 4 && !client.extractingTicketAudio(),
+           "HubClient::extractTicketAudioClip drops stale ticket click and emits latest clip with waveform");
+    expect(client.activeDialogueCues().size() == 1 &&
+               client.activeDialogueCues().first().toMap().value(QStringLiteral("text")).toString() == QStringLiteral("Moonlight over Kyoto"),
+           "HubClient::fetchDialogueCues populates activeDialogueCues");
+
+    srv.close();
+    QFile::remove(sockPath);
+}
+
 void testDisplayColorProbe() {
     // 1. Exact Display P3 EDID chromaticity byte encoding test
     QByteArray edid(128, '\0');
@@ -554,6 +765,7 @@ int main(int argc, char *argv[]) {
     testMediaLibraryModel();
     testSingleInstanceGuard();
     testHubClientDelayedResponseAndStaleOrder();
+    testHubClientForgeAndAudioRpcs();
     testDisplayColorProbe();
     return g_failures == 0 ? 0 : 1;
 }

@@ -54,34 +54,78 @@ Item {
     readonly property bool hasAnyMatch: showAppearanceTheme || showAppearanceAccent || showAppearanceMotion
                                      || showPlayback || showShortcuts || showAudio || showHardware || showAi || showAbout
 
-    Row {
+    Column {
         anchors.fill: parent
-        anchors.topMargin: 56
+        spacing: 0
 
-        // Left Category Nav
+        AtelierPageHeader {
+            id: settingsHeader
+            width: parent.width
+            eyebrow: "CALIBRATION · STUDIO PREFERENCES"
+            title: "影院设置"
+            subtitle: (displayColor ? (displayColor.summaryTag + "  ·  ") : "")
+                      + "COLOR PIPELINE  ·  LIBPLACEBO  ·  PIPEWIRE  ·  MCP 2025-06-18"
+            accentTint: "#3a4152"
+            sidePadding: 28
+
+            Rectangle {
+                width: Math.min(240, settingsView.width * 0.28); height: 32; radius: 16
+                color: "#22ffffff"; border.width: 1
+                border.color: setSearch.activeFocus ? "#90ffffff" : "#26ffffff"
+                Row {
+                    anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 10; spacing: 6
+                    VectorIcon { name: "search"; size: 13; color: "#cfd4de"; anchors.verticalCenter: parent.verticalCenter }
+                    TextInput {
+                        id: setSearch
+                        width: parent.width - 24; anchors.verticalCenter: parent.verticalCenter
+                        color: "#f5f4f0"; font.pixelSize: 12; clip: true
+                        onTextChanged: settingsView.filterText = text
+                        Text { visible: setSearch.text.length === 0; text: "搜索设置项…"; color: "#9ba3b2"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                    }
+                }
+            }
+        }
+
+    Row {
+        width: parent.width
+        height: Math.max(200, parent.height - settingsHeader.height)
+
+        // Left Category Nav with fluid Spring-Gliding Active Pill
         Item {
-            width: 186; height: parent.height
-            Column {
-                anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 10; anchors.topMargin: 12; spacing: 10
+            width: 204; height: parent.height
+            Item {
+                anchors.fill: parent; anchors.leftMargin: 20; anchors.rightMargin: 12; anchors.topMargin: 16
 
+                readonly property int activeCatIdx: {
+                    if (settingsView.searching) return -1
+                    var ids = ["appearance", "playback", "shortcuts", "audio", "library", "ai", "about"]
+                    return ids.indexOf(settingsView.activeSection)
+                }
+
+                // Spring-gliding category highlight capsule
                 Rectangle {
-                    width: parent.width; height: 32; radius: Theme.radiusPill
-                    color: Theme.bgRaised; border.width: 1; border.color: setSearch.activeFocus ? Theme.accent : Theme.borderSubtle
-                    Row {
-                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 8; spacing: 6
-                        VectorIcon { name: "search"; size: 13; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
-                        TextInput {
-                            id: setSearch
-                            width: parent.width - 24; anchors.verticalCenter: parent.verticalCenter
-                            color: Theme.ink1; font.pixelSize: 12; clip: true
-                            onTextChanged: settingsView.filterText = text
-                            Text { visible: setSearch.text.length === 0; text: "搜索设置"; color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
-                        }
+                    visible: parent.activeCatIdx >= 0
+                    x: 0
+                    y: Math.max(0, parent.activeCatIdx) * 40
+                    width: parent.width
+                    height: 36
+                    radius: 10
+                    color: Theme.darkMode ? "#1c202a" : Theme.bgRaised
+                    border.width: 1
+                    border.color: Theme.darkMode ? "#38ffffff" : Theme.borderSubtle
+                    Behavior on y { enabled: !Theme.reducedMotion; SpringAnimation { spring: 5.0; damping: 0.38; epsilon: 0.25 } }
+
+                    // Left warm gold optical accent bar
+                    Rectangle {
+                        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                        anchors.leftMargin: 3
+                        width: 2.5; height: 16; radius: 1.25
+                        color: Theme.darkMode ? "#e8b44c" : Theme.accent
                     }
                 }
 
                 Column {
-                    width: parent.width; spacing: 2
+                    width: parent.width; spacing: 4
                     Repeater {
                         model: [
                             { id: "appearance", icon: "palette",    label: "外观与首页" },
@@ -92,23 +136,34 @@ Item {
                             { id: "ai",         icon: "bot",        label: "AI MCP 控制台" },
                             { id: "about",      icon: "info",       label: "关于与重置" }
                         ]
-                        Rectangle {
+                        Item {
                             id: catBtn
                             required property var modelData
                             readonly property bool sel: !settingsView.searching && settingsView.activeSection === modelData.id
-                            width: parent.width; height: 36; radius: 10
-                            color: catBtn.sel ? Theme.bgRaised : (sMa.containsMouse ? Theme.bgControl : "transparent")
-                            border.width: catBtn.sel ? 1 : 0; border.color: Theme.borderSubtle
+                            width: parent.width; height: 36
+
+                            Rectangle {
+                                anchors.fill: parent; radius: 10
+                                color: (!catBtn.sel && sMa.containsMouse) ? Theme.bgControl : "transparent"
+                                scale: (sMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
+                                Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                            }
 
                             Row {
-                                anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 10
+                                anchors.left: parent.left; anchors.leftMargin: 14; anchors.verticalCenter: parent.verticalCenter; spacing: 10
                                 VectorIcon { name: modelData.icon; size: 15; color: catBtn.sel ? Theme.ink1 : Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
                                 Text { text: modelData.label; color: catBtn.sel ? Theme.ink1 : Theme.ink2; font.pixelSize: 13; font.weight: catBtn.sel ? Font.DemiBold : Font.Normal; anchors.verticalCenter: parent.verticalCenter }
                             }
                             MouseArea {
                                 id: sMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: { setSearch.text = ""; settingsView.activeSection = modelData.id; settingsView.sectionSelected(modelData.id) }
+                                onClicked: {
+                                    setSearch.text = ""
+                                    settingsView.activeSection = modelData.id
+                                    settingsView.sectionSelected(modelData.id)
+                                    if (!Theme.reducedMotion) settingsSwapAnim.restart()
+                                }
                             }
                         }
                     }
@@ -116,17 +171,24 @@ Item {
             }
         }
 
-        // Right Content (960x600 responsive — every text has bounded width & wrapMode!)
+        // Right Content with smooth section settle transition
         Flickable {
-            width: parent.width - 186; height: parent.height
+            width: parent.width - 204; height: parent.height
             contentWidth: width; contentHeight: rightCol.implicitHeight + 48
             boundsBehavior: Flickable.StopAtBounds
             clip: true
 
+            ParallelAnimation {
+                id: settingsSwapAnim
+                NumberAnimation { target: rightCol; property: "opacity"; from: 0.0; to: 1.0; duration: 220; easing.type: Easing.OutCubic }
+                NumberAnimation { target: settingsColTx; property: "y"; from: 10; to: 0; duration: 300; easing.type: Easing.OutExpo }
+            }
+
             Column {
                 id: rightCol
+                transform: Translate { id: settingsColTx; y: 0 }
                 anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                anchors.leftMargin: 10; anchors.rightMargin: 24; anchors.topMargin: 12
+                anchors.leftMargin: 12; anchors.rightMargin: 28; anchors.topMargin: 16
                 spacing: 16
 
                 // Empty search state
@@ -912,4 +974,5 @@ Item {
             }
         }
     }
+    } // end outer Settings Column
 }

@@ -37,6 +37,11 @@ class HubClient : public QObject {
     Q_PROPERTY(QVariantList favoriteItems READ favoriteItems NOTIFY favoritesChanged)
     Q_PROPERTY(QVariantList folderBookmarks READ folderBookmarks NOTIFY foldersChanged)
     Q_PROPERTY(QVariantList tickets READ tickets NOTIFY ticketsChanged)
+    Q_PROPERTY(QVariantList forgeFrames READ forgeFrames NOTIFY forgeFramesChanged)
+    Q_PROPERTY(double forgeDurationSec READ forgeDurationSec NOTIFY forgeFramesChanged)
+    Q_PROPERTY(bool forgingFrames READ forgingFrames NOTIFY forgeFramesChanged)
+    Q_PROPERTY(bool extractingTicketAudio READ extractingTicketAudio NOTIFY ticketAudioStateChanged)
+    Q_PROPERTY(QVariantList activeDialogueCues READ activeDialogueCues NOTIFY activeDialogueCuesChanged)
     Q_PROPERTY(QVariantList dialogueHits READ dialogueHits NOTIFY dialogueHitsChanged)
     Q_PROPERTY(bool dialogueSearching READ dialogueSearching NOTIFY dialogueHitsChanged)
     Q_PROPERTY(QVariantList scrapbookFrames READ scrapbookFrames NOTIFY scrapbookChanged)
@@ -81,6 +86,11 @@ public:
     QVariantList favoriteItems() const { return m_favoriteItems; }
     QVariantList folderBookmarks() const { return m_folderBookmarks; }
     QVariantList tickets() const { return m_tickets; }
+    QVariantList forgeFrames() const { return m_forgeFrames; }
+    double forgeDurationSec() const { return m_forgeDurationSec; }
+    bool forgingFrames() const { return m_forgingFrames; }
+    bool extractingTicketAudio() const { return m_extractingTicketAudio; }
+    QVariantList activeDialogueCues() const { return m_activeDialogueCues; }
     QVariantList dialogueHits() const { return m_dialogueHits; }
     bool dialogueSearching() const { return m_dialogueSearching; }
     QVariantList scrapbookFrames() const { return m_scrapbookFrames; }
@@ -133,6 +143,26 @@ public:
     Q_INVOKABLE void refreshFavorites();
 
     Q_INVOKABLE void generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs = QString(), int sourceId = 0, double timestampSec = -1.0);
+    Q_INVOKABLE void generateTicketRich(const QString &path,
+                                        const QString &title,
+                                        int rating,
+                                        const QString &note,
+                                        const QString &specs = QString(),
+                                        int sourceId = 0,
+                                        double timestampSec = -1.0,
+                                        const QString &materialTheme = QStringLiteral("classic"),
+                                        const QString &stillPath = QString(),
+                                        const QVariantList &extraScrapbookFrames = QVariantList());
+    Q_INVOKABLE void updateTicket(int id, const QVariantMap &patch);
+    Q_INVOKABLE void extractForgeFrames(const QString &path, int count = 10, bool freshDraw = false);
+    Q_INVOKABLE void extractSingleFrame(const QString &path, double timestampSec);
+    Q_INVOKABLE void extractTicketAudioClip(int ticketId,
+                                            const QString &path,
+                                            const QString &title,
+                                            double timestampSec = -1.0,
+                                            bool randomMode = false,
+                                            double durationSec = 20.0);
+    Q_INVOKABLE void fetchDialogueCues(const QString &mediaPath, int limit = 120);
     Q_INVOKABLE void captureStillAsCover(const QString &path, double timestampSec = -1.0);
     Q_INVOKABLE void deleteTicket(int id);
     Q_INVOKABLE void refreshTickets();
@@ -180,6 +210,21 @@ signals:
     void favoritesChanged();
     void foldersChanged();
     void ticketsChanged();
+    void forgeFramesChanged();
+    void forgeFramesReady(bool ok, const QVariantList &frames, double durationSec);
+    void singleFrameReady(bool ok, const QString &imagePath, double timestampSec, const QString &accentHex);
+    void ticketForged(bool ok, const QVariantMap &ticket);
+    void ticketUpdated(bool ok, int ticketId);
+    void ticketAudioStateChanged();
+    void ticketAudioClipReady(bool ok,
+                              int ticketId,
+                              const QString &title,
+                              const QString &audioPath,
+                              double timestampSec,
+                              double clipDurationSec,
+                              const QVariantList &waveform,
+                              const QString &errorMsg);
+    void activeDialogueCuesChanged();
     void dialogueHitsChanged();
     void scrapbookChanged();
     void scrapbookCaptured(bool ok, const QVariantMap &frame);
@@ -256,6 +301,11 @@ private:
     QVariantList m_favoriteItems;
     QVariantList m_folderBookmarks;
     QVariantList m_tickets;
+    QVariantList m_forgeFrames;
+    double m_forgeDurationSec = 0.0;
+    bool m_forgingFrames = false;
+    bool m_extractingTicketAudio = false;
+    QVariantList m_activeDialogueCues;
     QVariantList m_dialogueHits;
     bool m_dialogueSearching = false;
     QVariantList m_scrapbookFrames;
@@ -285,7 +335,11 @@ private:
     uint64_t m_localBrowseSeq = 0;
     uint64_t m_previewSeq = 0;
     uint64_t m_dialogueSeq = 0;
+    uint64_t m_dialogueCuesSeq = 0;
     uint64_t m_similarSeq = 0;
+    uint64_t m_forgeSeq = 0;
+    uint64_t m_singleFrameSeq = 0;
+    uint64_t m_ticketAudioSeq = 0;
     std::shared_ptr<SafeEmitter<HubClient>> m_emitter;
 };
 

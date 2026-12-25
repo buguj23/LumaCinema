@@ -1,4 +1,5 @@
 #include "audio/PipeWireController.hpp"
+#include "audio/TicketAudioPlayer.hpp"
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvVideoItem.hpp"
 #include "core/DesktopBridge.hpp"
@@ -192,6 +193,7 @@ int main(int argc, char *argv[]) {
     luma::DisplayColorProbe displayColor;
     luma::HubClient hub;
     luma::MpvPlayerController player(&vulkan, &pipewire, &displayColor);
+    luma::TicketAudioPlayer ticketAudio;
     luma::MprisService mpris(&player);
     luma::DesktopBridge desktop;
     luma::VerificationServer verifyServer(&player, verifyEnabled, parser.value(verifySockOpt));
@@ -207,7 +209,18 @@ int main(int argc, char *argv[]) {
                      &hub, [&hub, &player](const QString &path, double pos, double dur, int sourceId) {
                          hub.saveProgress(path, player.mediaTitle(), pos, dur, sourceId, true);
                      });
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub]() {
+    auto stopTicketAudioOnMoviePlay = [&player, &ticketAudio]() {
+        if (player.hasMedia() && !player.paused() && ticketAudio.playing()) {
+            ticketAudio.stop();
+        }
+    };
+    QObject::connect(&player, &luma::MpvPlayerController::mediaStateChanged,
+                     &ticketAudio, stopTicketAudioOnMoviePlay);
+    QObject::connect(&player, &luma::MpvPlayerController::playbackStateChanged,
+                     &ticketAudio, stopTicketAudioOnMoviePlay);
+
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio]() {
+        ticketAudio.stop();
         player.flushProgress();
         hub.flushPending(350);
     });
@@ -230,6 +243,7 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty(QStringLiteral("vulkan"), &vulkan);
     engine.rootContext()->setContextProperty(QStringLiteral("pipewire"), &pipewire);
     engine.rootContext()->setContextProperty(QStringLiteral("hub"), &hub);
+    engine.rootContext()->setContextProperty(QStringLiteral("ticketAudio"), &ticketAudio);
     engine.rootContext()->setContextProperty(QStringLiteral("desktop"), &desktop);
     engine.rootContext()->setContextProperty(QStringLiteral("verifyServer"), &verifyServer);
 

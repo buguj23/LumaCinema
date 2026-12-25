@@ -62,6 +62,8 @@ pub struct NewTicket<'a> {
     pub barcode: Vec<String>,
     pub source_id: i64,
     pub still_path: &'a str,
+    pub material_theme: &'a str,
+    pub still_timestamp_sec: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +80,10 @@ pub struct TicketItem {
     pub source_id: i64,
     #[serde(default)]
     pub still_path: String,
+    #[serde(default)]
+    pub material_theme: String,
+    #[serde(default)]
+    pub still_timestamp_sec: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,7 +196,7 @@ fn compute_spec_flags(badges: &[String]) -> i64 {
 }
 
 const READ_POOL_SIZE: usize = 4;
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 fn compute_is_uhd_hdr(spec_flags: i64) -> i64 {
     if (spec_flags & (SPEC_4K | SPEC_HDR | SPEC_DV)) != 0 {
@@ -231,6 +237,16 @@ pub struct LibraryDb {
     read_pool: Arc<Vec<Mutex<Connection>>>,
     read_rr: Arc<AtomicUsize>,
     has_trigram_fts: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct TicketUpdatePatch<'a> {
+    pub title: Option<&'a str>,
+    pub note: Option<&'a str>,
+    pub rating: Option<i32>,
+    pub material_theme: Option<&'a str>,
+    pub still_path: Option<&'a str>,
+    pub still_timestamp_sec: Option<f64>,
 }
 
 impl LibraryDb {
@@ -348,7 +364,9 @@ impl LibraryDb {
                 specs TEXT NOT NULL DEFAULT '',
                 barcode_json TEXT NOT NULL,
                 source_id INTEGER NOT NULL DEFAULT 0,
-                still_path TEXT NOT NULL DEFAULT ''
+                still_path TEXT NOT NULL DEFAULT '',
+                material_theme TEXT NOT NULL DEFAULT 'classic',
+                still_timestamp_sec REAL NOT NULL DEFAULT -1.0
             );
 
             CREATE TABLE IF NOT EXISTS remote_sources (
@@ -447,6 +465,8 @@ impl LibraryDb {
                 "ALTER TABLE iptv_channels ADD COLUMN logo_url TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE iptv_channels ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE iptv_channels ADD COLUMN referrer TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE tickets ADD COLUMN material_theme TEXT NOT NULL DEFAULT 'classic'",
+                "ALTER TABLE tickets ADD COLUMN still_timestamp_sec REAL NOT NULL DEFAULT -1.0",
             ] {
                 let _ = conn.execute(ddl, []);
             }
@@ -1185,7 +1205,8 @@ impl LibraryDb {
             let mut stmt = conn.prepare(
                 "SELECT poster_path FROM media_items WHERE poster_path != '' \
                  UNION SELECT backdrop_path FROM media_items WHERE backdrop_path != '' \
-                 UNION SELECT still_path FROM tickets WHERE still_path != ''",
+                 UNION SELECT still_path FROM tickets WHERE still_path != '' \
+                 UNION SELECT image_path FROM scrapbook_frames WHERE image_path != ''",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for p in rows.flatten() {
@@ -1220,6 +1241,13 @@ impl LibraryDb {
         }
         removed +=
             crate::scanner::prune_scrub_cache_dir(&thumb_dir.join("scrub"), 100 * 1024 * 1024, 300);
+        removed +=
+            crate::scanner::prune_scrub_cache_dir(&thumb_dir.join("forge"), 120 * 1024 * 1024, 180);
+        removed += crate::scanner::prune_scrub_cache_dir(
+            &thumb_dir.join("ticket_audio"),
+            40 * 1024 * 1024,
+            32,
+        );
         Ok(removed)
     }
 
@@ -1804,9 +1832,21 @@ impl LibraryDb {
             )
             .unwrap_or_default()
         };
+        let material_clean = match req.material_theme.trim() {
+            "swiss" | "film" | "hanken" | "holo" | "velvet" => {
+                req.material_theme.trim().to_string()
+            }
+            "obsidian" => "velvet".to_string(),
+            _ => "classic".to_string(),
+        };
+        let ts_clean = if req.still_timestamp_sec.is_finite() && req.still_timestamp_sec >= 0.0 {
+            req.still_timestamp_sec
+        } else {
+            -1.0
+        };
         conn.execute(
-            "INSERT INTO tickets (path, title, rating, note, watched_at, specs, barcode_json, source_id, still_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![&clean_path, req.title, req.rating.clamp(1, 5), req.note, watched_at, specs_final, barcode_json, resolved_sid, &resolved_still],
+            "INSERT INTO tickets (path, title, rating, note, watched_at, specs, barcode_json, source_id, still_path, material_theme, still_timestamp_sec) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![&clean_path, req.title, req.rating.clamp(1, 5), req.note, watched_at, specs_final, barcode_json, resolved_sid, &resolved_still, &material_clean, ts_clean],
         )?;
         let id = conn.last_insert_rowid();
         Ok(TicketItem {
@@ -1820,7 +1860,62 @@ impl LibraryDb {
             barcode: final_barcode,
             source_id: resolved_sid,
             still_path: resolved_still,
+            material_theme: material_clean,
+            still_timestamp_sec: ts_clean,
         })
+    }
+
+    pub fn update_ticket(&self, id: i64, patch: TicketUpdatePatch<'_>) -> rusqlite::Result<bool> {
+        let conn = self.lock_conn();
+        let mut updated = false;
+        if let Some(t) = patch.title.map(str::trim).filter(|s| !s.is_empty()) {
+            conn.execute(
+                "UPDATE tickets SET title = ?2 WHERE id = ?1",
+                params![id, t],
+            )?;
+            updated = true;
+        }
+        if let Some(n) = patch.note {
+            conn.execute("UPDATE tickets SET note = ?2 WHERE id = ?1", params![id, n])?;
+            updated = true;
+        }
+        if let Some(r) = patch.rating {
+            conn.execute(
+                "UPDATE tickets SET rating = ?2 WHERE id = ?1",
+                params![id, r.clamp(1, 5)],
+            )?;
+            updated = true;
+        }
+        if let Some(m) = patch.material_theme.map(str::trim) {
+            let valid = match m {
+                "classic" | "swiss" | "film" | "hanken" | "holo" | "velvet" => m,
+                "obsidian" => "velvet",
+                _ => "classic",
+            };
+            conn.execute(
+                "UPDATE tickets SET material_theme = ?2 WHERE id = ?1",
+                params![id, valid],
+            )?;
+            updated = true;
+        }
+        if let Some(sp) = patch.still_path.map(str::trim).filter(|s| !s.is_empty()) {
+            conn.execute(
+                "UPDATE tickets SET still_path = ?2 WHERE id = ?1",
+                params![id, sp],
+            )?;
+            updated = true;
+        }
+        if let Some(ts) = patch
+            .still_timestamp_sec
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            conn.execute(
+                "UPDATE tickets SET still_timestamp_sec = ?2 WHERE id = ?1",
+                params![id, ts],
+            )?;
+            updated = true;
+        }
+        Ok(updated)
     }
 
     pub fn delete_ticket(&self, id: i64) -> rusqlite::Result<()> {
@@ -1835,7 +1930,9 @@ impl LibraryDb {
             "SELECT t.id, t.path, t.title, t.rating, t.note, t.watched_at, t.specs, t.barcode_json, t.source_id, \
              CASE WHEN t.still_path != '' THEN t.still_path \
                   WHEN COALESCE(m.backdrop_path, '') != '' THEN m.backdrop_path \
-                  ELSE COALESCE(m.poster_path, '') END \
+                  ELSE COALESCE(m.poster_path, '') END, \
+             COALESCE(t.material_theme, 'classic'), \
+             COALESCE(t.still_timestamp_sec, -1.0) \
              FROM tickets t \
              LEFT JOIN media_items m ON m.path = t.path \
              ORDER BY t.id DESC LIMIT 100",
@@ -1853,6 +1950,33 @@ impl LibraryDb {
                 barcode: serde_json::from_str(&bc_str).unwrap_or_default(),
                 source_id: row.get(8)?,
                 still_path: row.get::<_, String>(9).unwrap_or_default(),
+                material_theme: row
+                    .get::<_, String>(10)
+                    .unwrap_or_else(|_| "classic".into()),
+                still_timestamp_sec: row.get::<_, f64>(11).unwrap_or(-1.0),
+            })
+        })?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn list_subtitle_cues(
+        &self,
+        media_path: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<SubtitleCue>> {
+        let clean = redact_url_credentials(media_path);
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_reader();
+        let mut stmt = conn.prepare(
+            "SELECT start_sec, end_sec, text FROM subtitle_cues WHERE media_path = ?1 ORDER BY start_sec ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![&clean, limit.clamp(1, 2000) as i64], |r| {
+            Ok(SubtitleCue {
+                start_sec: r.get(0)?,
+                end_sec: r.get(1)?,
+                text: r.get(2)?,
             })
         })?;
         Ok(rows.flatten().collect())
@@ -3224,6 +3348,76 @@ mod tests {
             1,
             "Migrated legacy 4K/HDR item must be backfilled into is_uhd_hdr index!"
         );
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn ticket_material_themes_and_update_persist_cleanly() {
+        let path =
+            std::env::temp_dir().join(format!("luma-ticket-mat-test-{}.db", std::process::id()));
+        cleanup_db(&path);
+        let db = LibraryDb::open(&path).unwrap();
+
+        let t1 = db
+            .create_ticket(NewTicket {
+                path: "/cinema/kaguya.mkv",
+                title: "Chou Kaguya-hime!",
+                rating: 5,
+                note: "竹林月光",
+                specs: "1080P · HEVC · 10-bit",
+                barcode: vec!["#121622".into(), "#e5b864".into()],
+                source_id: 0,
+                still_path: "/tmp/still_a.jpg",
+                material_theme: "holo",
+                still_timestamp_sec: 123.5,
+            })
+            .unwrap();
+        assert_eq!(t1.material_theme, "holo");
+        assert!((t1.still_timestamp_sec - 123.5).abs() < 0.01);
+
+        let t2 = db
+            .create_ticket(NewTicket {
+                path: "/cinema/legacy_obs.mkv",
+                title: "Obsidian Legacy",
+                rating: 4,
+                note: "",
+                specs: "",
+                barcode: vec![],
+                source_id: 0,
+                still_path: "",
+                material_theme: "obsidian",
+                still_timestamp_sec: -1.0,
+            })
+            .unwrap();
+        assert_eq!(
+            t2.material_theme, "velvet",
+            "Legacy 'obsidian' should normalize seamlessly to 'velvet'"
+        );
+
+        let updated = db
+            .update_ticket(
+                t1.id,
+                TicketUpdatePatch {
+                    title: Some("超时空辉夜姬！"),
+                    note: Some("终章满月"),
+                    rating: Some(5),
+                    material_theme: Some("velvet"),
+                    still_path: Some("/tmp/still_b.jpg"),
+                    still_timestamp_sec: Some(456.25),
+                },
+            )
+            .unwrap();
+        assert!(updated);
+
+        let list = db.list_tickets().unwrap();
+        let found = list.iter().find(|t| t.id == t1.id).unwrap();
+        assert_eq!(found.title, "超时空辉夜姬！");
+        assert_eq!(found.note, "终章满月");
+        assert_eq!(found.material_theme, "velvet");
+        assert_eq!(found.still_path, "/tmp/still_b.jpg");
+        assert!((found.still_timestamp_sec - 456.25).abs() < 0.01);
+
         drop(db);
         cleanup_db(&path);
     }

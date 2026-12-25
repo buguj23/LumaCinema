@@ -1,6 +1,7 @@
 import QtQuick
 
-// LumaCinema v0.6 — 4-Material Physical Cinema Ticket Card (QSB Material Shader + 96-Slice HD Movie Barcode)
+// LumaCinema v0.7 — 6-Material Physical Cinema Ticket Card
+// Materials: classic (IMAX 箔金) | swiss (棉纸压纹) | film (35mm 胶片) | hanken (映画半券) | holo (全息镭射) | velvet (暗银丝绒)
 Item {
     id: ticket
     width: 356
@@ -8,30 +9,97 @@ Item {
 
     property var ticketData: ({})
     property int serialIndex: 1
-    property string themeStyle: "classic" // classic (IMAX箔金) | swiss (Criterion棉纸) | film (35mm胶片) | hanken (映画半券)
+    property string themeStyle: "classic"      // fallback when ticketData.materialTheme is empty
+    property string overrideThemeStyle: ""     // non-empty forces preview material regardless of ticketData
     property bool exportingClean: false
+    property bool interactive: true
+    property real pressWipe: 0.0
+    property real photoFlash: 0.0
     property string pendingExportAction: ""
     property real hoverTiltX: 0.0
     property real hoverTiltY: 0.0
     signal deleteRequested(int id)
     signal inspectRequested(var data, int serialIndex)
 
+    readonly property string effectiveTheme: {
+        var raw = (overrideThemeStyle && overrideThemeStyle.length > 0)
+                  ? overrideThemeStyle
+                  : ((ticketData && ticketData.materialTheme && String(ticketData.materialTheme).length > 0)
+                     ? String(ticketData.materialTheme)
+                     : themeStyle)
+        if (raw === "obsidian") return "velvet"
+        return raw || "classic"
+    }
+
     readonly property var barcodeList: ticketData.barcode || []
     readonly property string stillUrl: (ticketData.stillPath && ticketData.stillPath.length > 0) ? ("file://" + ticketData.stillPath) : ""
     readonly property bool hasPlayablePath: !!(ticketData.path && ticketData.path.length > 0)
-    readonly property bool isSwiss: themeStyle === "swiss"
-    readonly property bool isFilm: themeStyle === "film"
-    readonly property bool isHanken: themeStyle === "hanken"
-    readonly property real shaderMaterialMode: isSwiss ? 1.0 : (isFilm ? 2.0 : (isHanken ? 3.0 : 0.0))
-    readonly property color cardBg: isSwiss ? "#f6f3eb" : (isFilm ? "#0b0f19" : (isHanken ? "#f4efe2" : "#11131a"))
-    readonly property color cardBorder: isSwiss ? "#d8d2c5" : (isFilm ? "#4ce59b25" : (isHanken ? "#c9bea6" : "#4ce6c27a"))
-    readonly property color titleColor: (isSwiss || isHanken) ? "#16171c" : "#f5f7fb"
-    readonly property color bodyColor: (isSwiss || isHanken) ? "#3b404b" : "#cfd5e2"
-    readonly property color mutedColor: (isSwiss || isHanken) ? "#707582" : "#8f98aa"
-    readonly property color badgeBg: isSwiss ? "#e6ffffff" : (isFilm ? "#cc1c1408" : (isHanken ? "#e6b91c1c" : "#cc141720"))
-    readonly property color badgeFg: isSwiss ? "#be123c" : (isFilm ? "#fbbf24" : (isHanken ? "#ffffff" : "#f3d285"))
-    readonly property color starColor: (isSwiss || isHanken) ? "#c87a12" : (isFilm ? "#f59e0b" : "#f3d285")
-    readonly property color perfColor: isSwiss ? "#c6c0b4" : (isFilm ? "#66f59e0b" : (isHanken ? "#b91c1c" : "#55e6c27a"))
+    readonly property bool isSwiss: effectiveTheme === "swiss"
+    readonly property bool isFilm: effectiveTheme === "film"
+    readonly property bool isHanken: effectiveTheme === "hanken"
+    readonly property bool isHolo: effectiveTheme === "holo"
+    readonly property bool isVelvet: effectiveTheme === "velvet"
+    readonly property bool isLightStock: isSwiss || isHanken
+    readonly property real shaderMaterialMode: {
+        if (isSwiss) return 1.0
+        if (isFilm) return 2.0
+        if (isHanken) return 3.0
+        if (isHolo) return 4.0
+        if (isVelvet) return 5.0
+        return 0.0
+    }
+    readonly property string materialBadgeText: {
+        if (isFilm) return "35MM · REEL"
+        if (isSwiss) return "CRITERION"
+        if (isHanken) return "映画鑑賞券"
+        if (isHolo) return "HOLO · PRISM"
+        if (isVelvet) return "VELVET · AG"
+        return "IMAX · PASS"
+    }
+    readonly property color cardBg: {
+        if (isSwiss) return "#f6f3eb"
+        if (isFilm) return "#0b0f19"
+        if (isHanken) return "#f4efe2"
+        if (isHolo) return "#0d101b"
+        if (isVelvet) return "#111217"
+        return "#11131a"
+    }
+    readonly property color cardBorder: {
+        if (isSwiss) return "#d8d2c5"
+        if (isFilm) return "#55e59b25"
+        if (isHanken) return "#c9bea6"
+        if (isHolo) return "#667dd3fc"
+        if (isVelvet) return "#52cbd5e1"
+        return "#4ce6c27a"
+    }
+    readonly property color titleColor: isLightStock ? "#16171c" : "#f5f7fb"
+    readonly property color bodyColor: isLightStock ? "#3b404b" : "#cfd5e2"
+    readonly property color mutedColor: isLightStock ? "#707582" : "#8f98aa"
+    readonly property color badgeBg: {
+        if (isSwiss) return "#e6ffffff"
+        if (isFilm) return "#cc1c1408"
+        if (isHanken) return "#e6b91c1c"
+        if (isHolo) return "#cc10192b"
+        if (isVelvet) return "#cc181a22"
+        return "#cc141720"
+    }
+    readonly property color badgeFg: {
+        if (isSwiss) return "#be123c"
+        if (isFilm) return "#fbbf24"
+        if (isHanken) return "#ffffff"
+        if (isHolo) return "#bae6fd"
+        if (isVelvet) return "#e2e8f0"
+        return "#f3d285"
+    }
+    readonly property color starColor: isLightStock ? "#c87a12" : (isFilm ? "#f59e0b" : (isHolo ? "#7dd3fc" : (isVelvet ? "#cbd5e1" : "#f3d285")))
+    readonly property color perfColor: {
+        if (isSwiss) return "#c6c0b4"
+        if (isFilm) return "#66f59e0b"
+        if (isHanken) return "#b91c1c"
+        if (isHolo) return "#667dd3fc"
+        if (isVelvet) return "#55cbd5e1"
+        return "#55e6c27a"
+    }
     readonly property color ticketAccent: (barcodeList.length > 0) ? String(barcodeList[Math.floor(barcodeList.length / 2)]) : "#d99a26"
 
     function triggerCleanCapture(action) {
@@ -78,15 +146,28 @@ Item {
         radius: 15
         color: ticket.cardBg
         border.width: 1
-        border.color: cardMa.containsMouse && !ticket.exportingClean ? ticket.badgeFg : ticket.cardBorder
+        border.color: (ticket.interactive && cardMa.containsMouse && !ticket.exportingClean) ? ticket.badgeFg : ticket.cardBorder
         clip: true
-        scale: (cardMa.pressed && !Theme.reducedMotion && !ticket.exportingClean) ? 0.985 : 1.0
+        scale: (ticket.interactive && cardMa.pressed && !Theme.reducedMotion && !ticket.exportingClean) ? 0.985 : 1.0
         transform: Translate {
-            y: (cardMa.containsMouse && !Theme.reducedMotion && !ticket.exportingClean) ? -3 : 0
+            y: (ticket.interactive && cardMa.containsMouse && !Theme.reducedMotion && !ticket.exportingClean) ? -3 : 0
             Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutQuint } }
         }
         Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
         Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+        Behavior on color { ColorAnimation { duration: Theme.durBase } }
+
+        // Velvet Silver inner double-hairline frame
+        Rectangle {
+            visible: ticket.isVelvet
+            anchors.fill: parent
+            anchors.margins: 5
+            radius: 11
+            color: "transparent"
+            border.width: 1
+            border.color: "#22e2e8f0"
+            z: 6
+        }
 
         // 35mm Cinema Sprocket Holes along top & bottom edges in "film" theme
         Row {
@@ -125,6 +206,7 @@ Item {
         MouseArea {
             id: cardMa
             anchors.fill: parent
+            enabled: ticket.interactive
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onPositionChanged: function(m) {
@@ -135,7 +217,7 @@ Item {
             onClicked: ticket.inspectRequested(ticket.ticketData, ticket.serialIndex)
         }
 
-        // Physical QSB Material Surface Layer (IMAX laser foil / Criterion cotton / 35mm backlight / Japanese washi)
+        // Physical QSB Material Surface Layer (6 tactile materials + ceremony pressWipe/photoFlash)
         ShaderEffect {
             anchors.fill: parent; anchors.margins: 1
             z: 8
@@ -143,7 +225,9 @@ Item {
             property real materialMode: ticket.shaderMaterialMode
             property real tiltX: ticket.exportingClean ? 0.25 : ticket.hoverTiltX
             property real tiltY: ticket.exportingClean ? -0.15 : ticket.hoverTiltY
-            property real hoverAmt: ticket.exportingClean ? 0.5 : (cardMa.containsMouse ? 1.0 : 0.35)
+            property real hoverAmt: ticket.exportingClean ? 0.55 : (cardMa.containsMouse ? 1.0 : 0.42)
+            property real pressWipe: ticket.pressWipe
+            property real photoFlash: ticket.photoFlash
             property vector2d cardSize: Qt.vector2d(width, height)
             property color accentColor: ticket.ticketAccent
             fragmentShader: "qrc:/luma/ticket_material.frag.qsb"
@@ -153,7 +237,7 @@ Item {
             anchors.fill: parent
             spacing: 0
 
-            // Top Cinema Movie Still Banner (104px widescreen crop!)
+            // Top Cinema Movie Still Banner (104px widescreen crop)
             Item {
                 width: parent.width
                 height: 104
@@ -162,7 +246,7 @@ Item {
                 Rectangle {
                     anchors.fill: parent
                     gradient: Gradient {
-                        GradientStop { position: 0.0; color: ticket.isSwiss ? "#283044" : "#182238" }
+                        GradientStop { position: 0.0; color: ticket.isSwiss ? "#283044" : (ticket.isHolo ? "#131c32" : "#182238") }
                         GradientStop { position: 1.0; color: ticket.isSwiss ? "#141822" : "#0c101a" }
                     }
                 }
@@ -176,7 +260,7 @@ Item {
                     cache: true
                     sourceSize.width: 640
                     smooth: true
-                    scale: (cardMa.containsMouse && !Theme.reducedMotion && !ticket.exportingClean) ? 1.04 : 1.0
+                    scale: (ticket.interactive && cardMa.containsMouse && !Theme.reducedMotion && !ticket.exportingClean) ? 1.04 : 1.0
                     Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutQuint } }
                 }
 
@@ -186,7 +270,6 @@ Item {
                     name: "ticket"; size: 24; color: "#38ffffff"
                 }
 
-                // Top & bottom cinema blend scrims
                 Rectangle {
                     anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
                     height: 44
@@ -204,7 +287,6 @@ Item {
                     }
                 }
 
-                // Header strip floating crisply over movie still
                 Item {
                     anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
                     anchors.topMargin: ticket.isFilm ? 12 : 10
@@ -218,7 +300,7 @@ Item {
                             color: ticket.badgeBg
                             Text {
                                 id: admitLbl; anchors.centerIn: parent
-                                text: ticket.isFilm ? "35MM · REEL" : (ticket.isSwiss ? "CRITERION" : (ticket.isHanken ? "映画鑑賞券" : "IMAX · PASS"))
+                                text: ticket.materialBadgeText
                                 color: ticket.badgeFg; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
                             }
                         }
@@ -234,7 +316,7 @@ Item {
                     }
 
                     Row {
-                        visible: !ticket.exportingClean
+                        visible: !ticket.exportingClean && ticket.interactive
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
                         z: 5
                         Rectangle {
@@ -268,7 +350,7 @@ Item {
                 }
             }
 
-            // Ticket Info + Perforation + 12-Point Barcode
+            // Ticket Info + Perforation + 96-Slice Barcode
             Column {
                 width: parent.width - 28
                 anchors.horizontalCenter: parent.horizontalCenter
@@ -316,7 +398,7 @@ Item {
                     }
                 }
 
-                // Dynamic Full-Duration 96-Slice HD Movie Barcode Strip (single-pass Canvas)
+                // Dynamic Full-Duration 96-Slice HD Movie Barcode Strip
                 Item {
                     width: parent.width
                     height: 24

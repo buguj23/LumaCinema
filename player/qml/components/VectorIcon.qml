@@ -90,6 +90,12 @@ Image {
         case "clock": return "<circle cx='12' cy='12' r='8.5'/><path d='M12 7.5V12l3 2'/>"
         case "filter": return "<path d='M4 6h16l-6 7v5l-4-2v-3z'/>"
         case "aperture": return "<circle cx='12' cy='12' r='8.5'/><path d='M14.3 8l5.7 9.9M9.7 8h11.5M7.4 12l5.7-9.9M9.7 16L4 6.1M14.3 16H2.8M16.6 12l-5.7 9.9'/>"
+        case "shuffle": return "<path d='M16 4h4v4M4 20L20 4M20 16v4h-4M15 15l5 5M4 4l5 5'/>"
+        case "film": return "<rect x='3' y='4.5' width='18' height='15' rx='2'/><path d='M7 4.5v15M17 4.5v15M3 9.5h4M3 14.5h4M17 9.5h4M17 14.5h4'/>"
+        case "layers": return "<path d='M12 3l9 4.5-9 4.5-9-4.5z'/><path d='M3 12.5l9 4.5 9-4.5'/><path d='M3 17l9 4.5 9-4.5'/>"
+        case "arrow-right": return "<path d='M5 12h14M13.5 6.5L19 12l-5.5 5.5'/>"
+        case "arrow-up-right": return "<path d='M7 17L17 7M8.5 7H17v8.5'/>"
+        case "edit": return "<path d='M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z'/>"
         case "more": return "<circle cx='6' cy='12' r='1.35' fill='" + col + "' stroke='none'/><circle cx='12' cy='12' r='1.35' fill='" + col + "' stroke='none'/><circle cx='18' cy='12' r='1.35' fill='" + col + "' stroke='none'/>"
         default: return "<circle cx='12' cy='12' r='5'/>"
         }

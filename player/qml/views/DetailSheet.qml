@@ -67,14 +67,50 @@ Item {
     Rectangle {
         id: sheetCard
         anchors.centerIn: parent
-        width: Math.min(680, parent.width - 56)
-        height: Math.min(parent.height - 64, outerCol.implicitHeight + 48)
+        width: Math.min(700, parent.width - 56)
+        height: Math.min(parent.height - 64, outerCol.implicitHeight + 52)
         radius: 18
-        color: Theme.bgRaised
+        clip: true
+        color: Theme.darkMode ? "#f011141a" : Theme.bgRaised
         border.width: 1
-        border.color: Theme.borderStrong
-        scale: modal.isOpen ? 1.0 : 0.96
-        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: modal.isOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
+        border.color: Theme.darkMode ? "#34ffffff" : Theme.borderStrong
+        scale: modal.isOpen ? 1.0 : 0.93
+        transform: Translate {
+            y: modal.isOpen ? 0 : (Theme.reducedMotion ? 0 : 22)
+            Behavior on y { enabled: !Theme.reducedMotion; SpringAnimation { spring: 4.8; damping: 0.38; epsilon: 0.25 } }
+        }
+        Behavior on scale { enabled: !Theme.reducedMotion; SpringAnimation { spring: 5.0; damping: 0.40; epsilon: 0.002 } }
+
+        // Atmospheric Cinema Backdrop Wash at top of DetailSheet (matches 放映厅 visual DNA!)
+        Image {
+            visible: modal.activeItem && ((modal.activeItem.backdropPath && modal.activeItem.backdropPath.length > 0) || modal.artUrl.length > 0)
+            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+            height: 210
+            source: modal.activeItem
+                    ? ((modal.activeItem.backdropPath && modal.activeItem.backdropPath.length > 0)
+                       ? ("file://" + modal.activeItem.backdropPath) : modal.artUrl)
+                    : ""
+            sourceSize.width: 720
+            fillMode: Image.PreserveAspectCrop
+            asynchronous: true; cache: true; smooth: true
+            opacity: status === Image.Ready ? (Theme.darkMode ? 0.28 : 0.14) : 0.0
+            Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 360; easing.type: Easing.OutQuint } }
+        }
+        Rectangle {
+            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+            height: 212
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "transparent" }
+                GradientStop { position: 0.65; color: Theme.darkMode ? "#d811141a" : "#d8faf9f5" }
+                GradientStop { position: 1.0; color: Theme.darkMode ? "#ff11141a" : Theme.bgRaised }
+            }
+        }
+        // Top optical catch-light hairline
+        Rectangle {
+            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+            anchors.leftMargin: 24; anchors.rightMargin: 24; anchors.topMargin: 1
+            height: 1; color: Theme.darkMode ? "#36ffffff" : "#60ffffff"
+        }
 
         MouseArea { anchors.fill: parent }
 

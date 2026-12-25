@@ -12,6 +12,8 @@ Item {
     signal confirmDeleteSource(int id, string name)
 
     property string selectedProto: "webdav" // webdav | jellyfin | emby | http
+    property bool addDrawerOpen: hub.sources.length === 0
+    readonly property real scrollY: serversFlick.contentY
 
     Connections {
         target: hub
@@ -21,6 +23,7 @@ Item {
                 urlInput.text = ""
                 userInput.text = ""
                 secretInput.text = ""
+                serversView.addDrawerOpen = false
             }
         }
     }
@@ -38,22 +41,61 @@ Item {
     }
 
     Flickable {
+        id: serversFlick
         anchors.fill: parent
         contentWidth: width
-        contentHeight: col.implicitHeight + 60
+        contentHeight: outerServerCol.implicitHeight + 48
         boundsBehavior: Flickable.StopAtBounds
         clip: true
 
         Column {
+            id: outerServerCol
+            width: parent.width
+            spacing: 0
+
+            AtelierPageHeader {
+                width: parent.width
+                eyebrow: "NETWORK · MEDIA VAULT"
+                title: "媒体源与文件库"
+                subtitle: hub.sources.length + " REMOTE NODES  ·  WEBDAV / OPENLIST / JELLYFIN / EMBY  ·  ZERO-DISK AUTH"
+                accentTint: "#2b3d63"
+                sidePadding: 28
+
+                IconButton {
+                    iconName: serversView.addDrawerOpen ? "close" : "plus"
+                    label: serversView.addDrawerOpen ? "收起表单" : "连接服务器"
+                    compact: true; onDarkSurface: true
+                    accentFilled: !serversView.addDrawerOpen
+                    outlined: serversView.addDrawerOpen
+                    onClicked: serversView.addDrawerOpen = !serversView.addDrawerOpen
+                }
+            }
+
+        Column {
             id: col
-            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-            anchors.topMargin: 64; anchors.leftMargin: 24; anchors.rightMargin: 24
+            anchors.left: parent.left; anchors.right: parent.right
+            anchors.leftMargin: 28; anchors.rightMargin: 28
+            topPadding: 18
             spacing: 18
 
-            // Section 1: Add Real Remote Source
+            // Section 1: Collapsible Spring-Animated Add Remote Source Drawer
+            Item {
+                width: parent.width
+                height: serversView.addDrawerOpen ? (addCol.implicitHeight + 32) : 0
+                clip: true
+                opacity: serversView.addDrawerOpen ? 1.0 : 0.0
+                Behavior on height { enabled: !Theme.reducedMotion; NumberAnimation { duration: 320; easing.type: Easing.OutExpo } }
+                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+
             Rectangle {
-                width: parent.width; height: addCol.implicitHeight + 32; radius: Theme.radiusCard
-                color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                anchors.fill: parent; radius: 14
+                color: Theme.darkMode ? "#cc13161c" : Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
+
+                Rectangle {
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                    anchors.leftMargin: 16; anchors.rightMargin: 16; anchors.topMargin: 1
+                    height: 1; color: Theme.darkMode ? "#24ffffff" : "#40ffffff"
+                }
 
                 Column {
                     id: addCol
@@ -150,19 +192,34 @@ Item {
                     }
                 }
             }
+            } // end addDrawer Item
 
             // Section 2: Saved Remote Sources
             Column {
-                width: parent.width; spacing: 8
+                width: parent.width; spacing: 10
                 visible: hub.sources.length > 0
-                Text { text: "已配置服务器 (" + hub.sources.length + ")"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
+                Text { text: "已配置服务器 · " + hub.sources.length; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
 
                 Repeater {
                     model: hub.sources
                     Rectangle {
+                        id: srvNodeCard
                         required property var modelData
-                        width: parent.width; height: 60; radius: 10
-                        color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                        width: parent.width; height: 68; radius: 12
+                        color: srvNodeHover.hovered
+                               ? (Theme.darkMode ? "#1c202a" : Theme.bgRaised)
+                               : (Theme.darkMode ? "#cc13161c" : Theme.bgRaised)
+                        border.width: 1
+                        border.color: srvNodeHover.hovered
+                                      ? (Theme.darkMode ? "#50ffffff" : Theme.accent)
+                                      : Theme.borderSubtle
+                        transform: Translate {
+                            y: (srvNodeHover.hovered && !Theme.reducedMotion) ? -2 : 0
+                            Behavior on y { enabled: !Theme.reducedMotion; SpringAnimation { spring: 5.5; damping: 0.42; epsilon: 0.2 } }
+                        }
+                        Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                        Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+                        HoverHandler { id: srvNodeHover }
 
                         Row {
                             anchors.left: parent.left; anchors.leftMargin: 14; anchors.verticalCenter: parent.verticalCenter
@@ -436,5 +493,6 @@ Item {
                 }
             }
         }
+        } // end outerServerCol
     }
 }

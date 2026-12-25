@@ -2,7 +2,9 @@ import QtQuick
 import QtQuick.Layouts
 import "../components"
 
-// Time-Grouped Virtualized History View with Filter Pills (全部 / 未看完 / 已看完) & Quick Search
+// LumaCinema v0.6 — Cinema Atelier Playback Chronicle (HistoryView)
+// Full-bleed darkroom header, spring-gliding status segmented control,
+// widescreen film stills matching 放映厅, and smooth hover lift choreography.
 Item {
     id: histView
     property string statusFilter: "all" // all | watching | finished
@@ -65,224 +67,260 @@ Item {
         return out
     }
 
+    readonly property string latestHistBackdrop: {
+        var src = hub.historyItems || []
+        for (var i = 0; i < src.length; ++i) {
+            if (src[i].backdropPath && src[i].backdropPath.length > 0) return "file://" + src[i].backdropPath
+            if (src[i].posterPath && src[i].posterPath.length > 0) return "file://" + src[i].posterPath
+        }
+        return ""
+    }
+
     ColumnLayout {
         anchors.fill: parent
-        anchors.topMargin: 64
-        anchors.leftMargin: 24
-        anchors.rightMargin: 24
-        anchors.bottomMargin: 16
-        spacing: 14
+        spacing: 0
 
-        Item {
-            Layout.fillWidth: true; Layout.preferredHeight: 34
+        AtelierPageHeader {
+            Layout.fillWidth: true
+            eyebrow: "CHRONICLE · SCREENING LOG"
+            title: "播放记录"
+            subtitle: hub.historyItems.length > 0
+                      ? (histView.filteredItems.length + " ENTRIES  ·  AUTO-RESUME TIMECODE ARCHIVE")
+                      : "AUTOMATIC RESUME & WATCHED CHRONICLE"
+            accentTint: "#3f4c63"
+            backdropUrl: histView.latestHistBackdrop
+            sidePadding: 28
 
-            Row {
-                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                spacing: 12
-
-                Text {
-                    text: "播放记录 · " + histView.filteredItems.length
-                    color: Theme.ink1; font.pixelSize: 16; font.weight: Font.DemiBold
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-
-                Rectangle {
-                    height: 28; width: hfRow.implicitWidth + 6; radius: Theme.radiusPill
-                    color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
-                    anchors.verticalCenter: parent.verticalCenter
-                    Row {
-                        id: hfRow; anchors.centerIn: parent; spacing: 2
-                        Repeater {
-                            model: [
-                                { id: "all",      label: "全部" },
-                                { id: "watching", label: "未看完" },
-                                { id: "finished", label: "已看完" }
-                            ]
-                            Rectangle {
-                                required property var modelData
-                                readonly property bool sel: histView.statusFilter === modelData.id
-                                height: 22; width: hfl.implicitWidth + 14; radius: Theme.radiusPill
-                                color: sel ? Theme.bgRaised : (hfma.containsMouse ? Theme.bgControl : "transparent")
-                                border.width: sel ? 1 : 0; border.color: Theme.borderSubtle
-                                Text { id: hfl; anchors.centerIn: parent; text: modelData.label; color: sel ? Theme.ink1 : Theme.ink2; font.pixelSize: 11; font.weight: sel ? Font.DemiBold : Font.Normal }
-                                MouseArea { id: hfma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: histView.statusFilter = modelData.id }
-                            }
-                        }
-                    }
-                }
+            IconButton {
+                visible: hub.historyItems.length > 0
+                iconName: "trash"; label: "清空记录"; compact: true; onDarkSurface: true; outlined: true
+                onClicked: histView.confirmClearHistory()
             }
 
-            Row {
-                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                spacing: 8
-
+            bottomContent: [
+                SegmentedControl {
+                    width: 244
+                    height: 30
+                    onDarkSurface: true
+                    currentValue: histView.statusFilter
+                    options: [
+                        { value: "all",      label: "全部" },
+                        { value: "watching", label: "未看完" },
+                        { value: "finished", label: "已看完" }
+                    ]
+                    onSelected: function(v) { histView.statusFilter = v }
+                },
                 Rectangle {
                     visible: hub.historyItems.length > 0
-                    width: 180; height: 28; radius: Theme.radiusPill
-                    color: Theme.bgRaised; border.width: 1
-                    border.color: histSearch.activeFocus ? Theme.accent : Theme.borderSubtle
-                    anchors.verticalCenter: parent.verticalCenter
+                    width: 200; height: 30; radius: 15
+                    color: "#22ffffff"; border.width: 1
+                    border.color: histSearch.activeFocus ? "#90ffffff" : "#26ffffff"
                     Row {
-                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 8; spacing: 6
-                        VectorIcon { name: "search"; size: 12; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
+                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 6
+                        VectorIcon { name: "search"; size: 12; color: "#cfd4de"; anchors.verticalCenter: parent.verticalCenter }
                         TextInput {
                             id: histSearch
                             width: parent.width - 22; anchors.verticalCenter: parent.verticalCenter
-                            color: Theme.ink1; font.pixelSize: 11; clip: true
+                            color: "#f5f4f0"; font.pixelSize: 12; clip: true
                             onTextChanged: histView.searchFilter = text
-                            Text { visible: histSearch.text.length === 0; text: "筛选记录"; color: Theme.ink3; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
+                            Text { visible: histSearch.text.length === 0; text: "筛选记录…"; color: "#9ba3b2"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                         }
                     }
                 }
-
-                IconButton {
-                    visible: hub.historyItems.length > 0
-                    iconName: "trash"; label: "清空记录"; compact: true; buttonHeight: 28; outlined: true
-                    onClicked: histView.confirmClearHistory()
-                }
-            }
+            ]
         }
 
-        Rectangle {
-            visible: histView.filteredItems.length === 0
-            Layout.fillWidth: true; Layout.preferredHeight: 150; radius: Theme.radiusCard
-            color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
-            Text {
-                anchors.centerIn: parent
-                text: hub.historyItems.length === 0
-                      ? "暂无播放记录 · 播放任意影片后自动记录断点进度"
-                      : "当前筛选条件下没有匹配的观看记录"
-                color: Theme.ink3; font.pixelSize: 13
-            }
-        }
-
-        ListView {
-            visible: histView.filteredItems.length > 0
+        Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: 8
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            model: histView.flatModel
+            Layout.leftMargin: 28
+            Layout.rightMargin: 28
+            Layout.topMargin: 16
+            Layout.bottomMargin: 18
 
-            delegate: Item {
-                required property var modelData
-                width: ListView.view.width
-                height: modelData.isHeader ? 26 : 74
-
-                Text {
-                    visible: !!modelData.isHeader
-                    anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.bottomMargin: 2
-                    text: modelData.headerTitle || ""
-                    color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.DemiBold
+            Rectangle {
+                visible: histView.filteredItems.length === 0
+                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                height: 172; radius: 14
+                color: Theme.darkMode ? "#8812151b" : Theme.bgRaised
+                border.width: 1; border.color: Theme.borderSubtle
+                Column {
+                    anchors.centerIn: parent; spacing: 8
+                    VectorIcon { anchors.horizontalCenter: parent.horizontalCenter; name: "clock"; size: 28; color: Theme.ink3 }
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: hub.historyItems.length === 0 ? "暂无播放记录" : "当前筛选下无匹配记录"
+                        color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
+                    }
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: "播放任意本地或远程影片后，将自动记录精准断点时间码"
+                        color: Theme.ink3; font.pixelSize: 12
+                    }
                 }
+            }
 
-                Rectangle {
-                    id: histCard
-                    visible: !modelData.isHeader
-                    anchors.fill: parent; radius: 12
-                    color: Theme.bgRaised
-                    border.width: 1; border.color: rowMa.containsMouse ? Theme.accent : Theme.borderSubtle
-                    scale: (rowMa.pressed && !Theme.reducedMotion) ? 0.994 : 1.0
-                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+            ListView {
+                visible: histView.filteredItems.length > 0
+                anchors.fill: parent
+                spacing: 10
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                model: histView.flatModel
 
-                    readonly property var it: modelData.item || ({})
-                    readonly property bool finished: histView.isItemFinished(it)
-                    readonly property bool isRemote: !!(it.path && (it.path.indexOf("http://") === 0 || it.path.indexOf("https://") === 0))
-                    readonly property int pct: finished ? 100 : Math.min(99, Math.max(0, Math.round((it.progress || 0) * 100)))
-                    readonly property string thumbUrl: (it.backdropPath && it.backdropPath.length > 0)
-                                                       ? ("file://" + it.backdropPath)
-                                                       : ((it.posterPath && it.posterPath.length > 0) ? ("file://" + it.posterPath) : "")
+                delegate: Item {
+                    required property var modelData
+                    width: ListView.view.width
+                    height: modelData.isHeader ? 28 : 88
 
-                    MouseArea {
-                        id: rowMa
-                        z: 0; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: histView.playMedia(histCard.it.path, histCard.finished ? 0 : (histCard.it.resumeSec || 0), false, histCard.it.title || "", histCard.it.sourceId || 0)
+                    // Monospace Time Bucket Marker
+                    Row {
+                        visible: !!modelData.isHeader
+                        anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.bottomMargin: 4
+                        spacing: 10
+                        Text {
+                            text: modelData.headerTitle || ""
+                            color: "#c8a96e"; font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 1.0
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Rectangle {
+                            width: 48; height: 1; color: Theme.borderSubtle
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
                     }
 
                     Rectangle {
-                        id: histThumbBox
-                        anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter
-                        width: 96; height: 54; radius: 8
-                        color: Theme.bgSunken
-                        border.width: 1; border.color: Theme.borderSubtle
+                        id: histCard
+                        visible: !modelData.isHeader
+                        anchors.fill: parent; radius: 12
+                        color: rowMa.containsMouse
+                               ? (Theme.darkMode ? "#1b1f29" : Theme.bgRaised)
+                               : (Theme.darkMode ? "#cc13161c" : Theme.bgRaised)
+                        border.width: 1
+                        border.color: rowMa.containsMouse
+                                      ? (Theme.darkMode ? "#52ffffff" : Theme.accent)
+                                      : Theme.borderSubtle
+                        scale: (rowMa.pressed && !Theme.reducedMotion) ? 0.992 : 1.0
+                        transform: Translate {
+                            y: (rowMa.containsMouse && !rowMa.pressed && !Theme.reducedMotion) ? -2 : 0
+                            Behavior on y { enabled: !Theme.reducedMotion; SpringAnimation { spring: 5.5; damping: 0.42; epsilon: 0.2 } }
+                        }
+                        Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                        Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+                        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
-                        RoundedImage {
-                            id: histThumbImg
-                            anchors.fill: parent; anchors.margins: 1; radius: 7
-                            source: histCard.thumbUrl; maxDecodeWidth: 200
-                        }
-                        Text {
-                            visible: !histThumbImg.ready
-                            anchors.centerIn: parent
-                            text: (histCard.it.title || "L").substring(0, 1).toUpperCase()
-                            color: Theme.ink4; font.pixelSize: 18; font.weight: Font.Bold
-                        }
-                    }
+                        readonly property var it: modelData.item || ({})
+                        readonly property bool finished: histView.isItemFinished(it)
+                        readonly property bool isRemote: !!(it.path && (it.path.indexOf("http://") === 0 || it.path.indexOf("https://") === 0))
+                        readonly property int pct: finished ? 100 : Math.min(99, Math.max(0, Math.round((it.progress || 0) * 100)))
+                        readonly property string thumbUrl: (it.backdropPath && it.backdropPath.length > 0)
+                                                           ? ("file://" + it.backdropPath)
+                                                           : ((it.posterPath && it.posterPath.length > 0) ? ("file://" + it.posterPath) : "")
 
-                    Column {
-                        anchors.left: histThumbBox.right; anchors.leftMargin: 14; anchors.verticalCenter: parent.verticalCenter
-                        width: parent.width - 340
-                        spacing: 4
-                        Row {
-                            width: parent.width; spacing: 8
-                            Text {
-                                text: histCard.it.title + (histCard.it.seasonEpisode ? (" · " + histCard.it.seasonEpisode) : "")
-                                color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium
-                                elide: Text.ElideRight; width: Math.min(implicitWidth, parent.width - 120)
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                            Rectangle {
-                                height: 18; width: srcLbl.implicitWidth + 10; radius: 4
-                                color: histCard.isRemote ? "#240ea5e9" : Theme.bgSunken
-                                anchors.verticalCenter: parent.verticalCenter
-                                Text {
-                                    id: srcLbl; anchors.centerIn: parent
-                                    text: histCard.isRemote ? "远程流" : "本机"
-                                    color: histCard.isRemote ? "#0284c7" : Theme.ink3
-                                    font.pixelSize: 10
-                                }
-                            }
-                            Rectangle {
-                                visible: histCard.finished
-                                height: 18; width: finLbl.implicitWidth + 10; radius: 4
-                                color: "#2216a34a"
-                                anchors.verticalCenter: parent.verticalCenter
-                                Text { id: finLbl; anchors.centerIn: parent; text: "已看完"; color: "#22c55e"; font.pixelSize: 10; font.weight: Font.Medium }
-                            }
-                        }
-                        Row {
-                            spacing: 12
-                            Text {
-                                text: histCard.finished
-                                      ? ("总长 " + Theme.formatTime(histCard.it.durationSec))
-                                      : ("看到 " + Theme.formatTime(histCard.it.resumeSec) + " / " + Theme.formatTime(histCard.it.durationSec))
-                                color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
-                            }
-                            Text { text: histCard.it.lastPlayedAt || ""; color: Theme.ink4; font.family: Theme.fontMono; font.pixelSize: 11 }
-                        }
-                        Rectangle {
-                            width: Math.min(280, parent.width); height: 3; radius: 1.5; color: Theme.bgSunken
-                            Rectangle { height: parent.height; radius: 1.5; width: parent.width * (histCard.finished ? 1.0 : Math.min(1.0, histCard.it.progress || 0)); color: histCard.finished ? Theme.badgeOk : Theme.accent }
-                        }
-                    }
-
-                    Row {
-                        z: 5
-                        anchors.right: parent.right; anchors.rightMargin: 14; anchors.verticalCenter: parent.verticalCenter; spacing: 10
-                        Text {
-                            text: histCard.pct + "%"
-                            color: histCard.finished ? Theme.badgeOk : Theme.ink3
-                            font.family: Theme.fontMono; font.pixelSize: 12; font.weight: Font.Medium
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        IconButton {
-                            iconName: histCard.finished ? "refresh" : "play"
-                            label: histCard.finished ? "重播" : "继续"
-                            compact: true; accentFilled: !histCard.finished; outlined: histCard.finished
+                        MouseArea {
+                            id: rowMa
+                            z: 0; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                             onClicked: histView.playMedia(histCard.it.path, histCard.finished ? 0 : (histCard.it.resumeSec || 0), false, histCard.it.title || "", histCard.it.sourceId || 0)
                         }
-                        IconButton { iconName: "trash"; compact: true; tooltip: "删除记录（可撤销）"; onClicked: histView.deleteHistoryRequested(histCard.it) }
+
+                        // 16:9 Cinema Still Frame with Hover Play Emblem
+                        Rectangle {
+                            id: histThumbBox
+                            anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter
+                            width: 118; height: 66; radius: 8
+                            color: Theme.bgSunken
+                            border.width: 1; border.color: Theme.borderSubtle
+                            clip: true
+
+                            RoundedImage {
+                                id: histThumbImg
+                                anchors.fill: parent; anchors.margins: 1; radius: 7
+                                source: histCard.thumbUrl; maxDecodeWidth: 260
+                            }
+                            Text {
+                                visible: !histThumbImg.ready
+                                anchors.centerIn: parent
+                                text: (histCard.it.title || "L").substring(0, 1).toUpperCase()
+                                color: Theme.ink4; font.pixelSize: 20; font.weight: Font.Bold
+                            }
+                            Rectangle {
+                                anchors.centerIn: parent; width: 30; height: 30; radius: 15
+                                color: "#dc090a0c"; border.width: 1; border.color: "#52ffffff"
+                                opacity: rowMa.containsMouse ? 1.0 : 0.0
+                                scale: rowMa.containsMouse ? 1.0 : 0.85
+                                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
+                                Behavior on scale { enabled: !Theme.reducedMotion; SpringAnimation { spring: 6.0; damping: 0.45 } }
+                                VectorIcon { anchors.centerIn: parent; name: "play"; size: 11; color: "#ffffff" }
+                            }
+                            // 2px optical hairline progress at bottom of still
+                            Rectangle {
+                                anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 2
+                                color: "#55000000"
+                                Rectangle {
+                                    height: parent.height
+                                    width: parent.width * (histCard.finished ? 1.0 : Math.min(1.0, histCard.it.progress || 0))
+                                    color: histCard.finished ? "#34d399" : "#f5f4f0"
+                                }
+                            }
+                        }
+
+                        Column {
+                            anchors.left: histThumbBox.right; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(140, parent.width - 340)
+                            spacing: 5
+                            Row {
+                                width: parent.width; spacing: 8
+                                Text {
+                                    text: histCard.it.title + (histCard.it.seasonEpisode ? (" · " + histCard.it.seasonEpisode) : "")
+                                    color: Theme.ink1; font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
+                                    elide: Text.ElideRight; width: Math.min(implicitWidth, parent.width - 130)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                                Rectangle {
+                                    height: 18; width: srcLbl.implicitWidth + 10; radius: 4
+                                    color: histCard.isRemote ? "#240ea5e9" : Theme.bgSunken
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    Text { id: srcLbl; anchors.centerIn: parent; text: histCard.isRemote ? "REMOTE" : "LOCAL"; color: histCard.isRemote ? "#38bdf8" : Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold }
+                                }
+                                Rectangle {
+                                    visible: histCard.finished
+                                    height: 18; width: finLbl.implicitWidth + 10; radius: 4
+                                    color: "#2216a34a"
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    Text { id: finLbl; anchors.centerIn: parent; text: "已看完"; color: "#34d399"; font.pixelSize: 10; font.weight: Font.Medium }
+                                }
+                            }
+                            Row {
+                                spacing: 12
+                                Text {
+                                    readonly property string endClock: !histCard.finished ? Theme.formatEndsAt(histCard.it.durationSec || 0, histCard.it.resumeSec || 0) : ""
+                                    text: histCard.finished
+                                          ? ("总长 " + Theme.formatTime(histCard.it.durationSec))
+                                          : ("看到 " + Theme.formatTime(histCard.it.resumeSec) + " / " + Theme.formatTime(histCard.it.durationSec)
+                                             + (endClock.length > 0 ? (" · " + endClock + " 播完") : ""))
+                                    color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11
+                                }
+                                Text { text: histCard.it.lastPlayedAt || ""; color: Theme.ink4; font.family: Theme.fontMono; font.pixelSize: 11 }
+                            }
+                        }
+
+                        Row {
+                            z: 5
+                            anchors.right: parent.right; anchors.rightMargin: 14; anchors.verticalCenter: parent.verticalCenter; spacing: 10
+                            Text {
+                                text: histCard.pct + "%"
+                                color: histCard.finished ? "#34d399" : Theme.ink3
+                                font.family: Theme.fontMono; font.pixelSize: 12; font.weight: Font.DemiBold
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                            IconButton {
+                                iconName: histCard.finished ? "refresh" : "play"
+                                label: histCard.finished ? "重播" : "继续"
+                                compact: true; accentFilled: !histCard.finished; outlined: histCard.finished
+                                onClicked: histView.playMedia(histCard.it.path, histCard.finished ? 0 : (histCard.it.resumeSec || 0), false, histCard.it.title || "", histCard.it.sourceId || 0)
+                            }
+                            IconButton { iconName: "trash"; compact: true; tooltip: "删除记录（可撤销）"; onClicked: histView.deleteHistoryRequested(histCard.it) }
+                        }
                     }
                 }
             }
