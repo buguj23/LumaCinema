@@ -219,6 +219,19 @@ Item {
         }
     }
 
+    // Non-pingpong directional scroll step: scrolling down NEVER reverses backwards to ticket 0!
+    function stepSelectionClamped(delta) {
+        var n = filteredTickets.length
+        if (n === 0) return
+        rhineArchive.cancelExtraction()
+        rhineArchive.cancelMomentum()
+        rollDir = delta >= 0 ? 1 : -1
+        var nextIdx = Math.max(0, Math.min(n - 1, focusedIndex + delta))
+        if (nextIdx !== focusedIndex) {
+            focusedIndex = nextIdx
+        }
+    }
+
     function stepColumnGroup(delta) {
         rhineArchive.cancelExtraction()
         rhineArchive.cancelMomentum()
@@ -469,10 +482,10 @@ Item {
                     if (Math.abs(walletView.wheelRowAccum) >= 0.72) {
                         var step = walletView.wheelRowAccum > 0 ? 1 : -1
                         walletView.wheelRowAccum = 0.0
-                        walletView.stepSelection(step)
+                        walletView.stepSelectionClamped(step)
                     }
                 } else {
-                    walletView.stepSelection(dir)
+                    walletView.stepSelectionClamped(dir)
                 }
                 ev.accepted = true
             } else {

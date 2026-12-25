@@ -158,6 +158,7 @@ private:
         double startTime = 0.0;
         double dir = 1.0;
         double strength = 1.0;
+        bool laneKicked[8] = {false, false, false, false, false, false, false, false};
     };
     struct Vec3 {
         double x = 0.0, y = 0.0, z = 0.0;
@@ -243,12 +244,12 @@ private:
     Spring m_pointerY{0.0, 0.0};
     double m_targetPointerX = 0.0;
     double m_targetPointerY = 0.0;
-    // Exact single-lane polygon-picked hover state (zero seam bleed to adjacent lanes!)
+    // Per-lane independent smooth hover gain & row spring (ZERO 1-frame snap when crossing between lanes!)
     bool m_hasHoverSlab = false;
     int m_hoverLane = 0;
     int m_hoverAbsRow = 0;
-    Spring m_hoverRowSpring{0.0, 0.0};
-    double m_hoverWaveGain = 0.0;
+    std::array<double, 8> m_laneHoverGain{};
+    std::array<Spring, 8> m_laneHoverRow{};
     bool m_pointerInside = false;
     double m_lastPointerScreenX = -1.0;
     double m_lastPointerScreenY = -1.0;
@@ -276,6 +277,7 @@ private:
     std::vector<DragSample> m_dragSamples;
     int m_lastDragRowIdx = -1;
     int m_lastDragColIdx = -1;
+    int m_dragOriginLane = 0;
 
     struct AxisMomentum {
         double value = 0.0;
