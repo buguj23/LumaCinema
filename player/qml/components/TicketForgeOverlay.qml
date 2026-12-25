@@ -81,6 +81,7 @@ Item {
     property real walletTargetX: 218
     property real walletTargetY: 26
 
+    signal flightStarted()
     signal forgingCompleted(var createdTicket)
     signal dismissed()
 
@@ -373,6 +374,7 @@ Item {
         )
 
         stage = "fly_out"
+        flightStarted()
         if (Theme.reducedMotion) {
             sealStamped = true
             finishFlightAndClose()
@@ -553,22 +555,24 @@ Item {
         }
     }
 
-    // Phase 5: Archival Seal Pause + Parabolic Arc Flight into Top-Nav "票夹" Tab
+    // Phase 5: Archival Seal Pause + 3D Parabolic Flight straight into the live RhineLab 3D Slot!
     SequentialAnimation {
         id: flyOutAnim
-        PauseAnimation { duration: 220 }
-        NumberAnimation { target: forge; property: "flyProgress"; from: 0.0; to: 1.0; duration: 580; easing.type: Easing.InOutCubic }
+        PauseAnimation { duration: 160 }
+        NumberAnimation { target: forge; property: "flyProgress"; from: 0.0; to: 1.0; duration: 640; easing.type: Easing.InOutCubic }
         ScriptAction { script: forge.finishFlightAndClose() }
     }
 
     // =========================================================================
-    // LAYER 0: CINEMATIC DARKROOM BACKDROP + REVERSE-1999 BRASS ASTROLABE
+    // LAYER 0: CINEMATIC DARKROOM BACKDROP (fades smoothly during fly_out so live RhineLab appears!)
     // =========================================================================
     Rectangle {
         anchors.fill: parent
         color: "#ff07080a"
+        opacity: forge.stage === "fly_out" ? Math.max(0.0, 1.0 - forge.flyProgress * 1.65) : 1.0
         MouseArea {
             anchors.fill: parent
+            enabled: forge.stage !== "fly_out"
             // Only click outside dismisses if in pick_film or title editing closed
             onClicked: {
                 if (forge.stage === "pick_film") forge.dismiss()
@@ -582,7 +586,7 @@ Item {
         anchors.centerIn: parent
         width: Math.min(parent.width, parent.height) * 0.92
         height: width
-        opacity: forge.stage === "pick_film" ? 0.16 : 0.34
+        opacity: forge.stage === "fly_out" ? Math.max(0.0, 0.34 * (1.0 - forge.flyProgress * 2.2)) : (forge.stage === "pick_film" ? 0.16 : 0.34)
         layer.enabled: true
         layer.smooth: true
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 360 } }
@@ -971,17 +975,17 @@ Item {
             readonly property real flyStartY: ceremonyStage.smoothRestY
             readonly property real flyEndX: forge.walletTargetX - width * 0.5
             readonly property real flyEndY: (forge.walletTargetY - 54) - height * 0.5
-            // Quadratic parabolic lift arc (-110px peak) as it swoops into the Ticket Wallet tab
+            // Graceful 3D dive directly INTO the live RhineLab cassette slot!
             readonly property real flyX: flyStartX + (flyEndX - flyStartX) * fp
-            readonly property real flyY: flyStartY + (flyEndY - flyStartY) * fp - Math.sin(fp * Math.PI) * 115
+            readonly property real flyY: flyStartY + (flyEndY - flyStartY) * fp - Math.sin(fp * Math.PI) * 78
 
             x: forge.stage === "fly_out" ? flyX : (ceremonyStage.targetRestX + spiralDx)
             y: forge.stage === "fly_out" ? flyY : (ceremonyStage.smoothRestY + spiralDy + forge.ticketRecoilY)
             scale: forge.stage === "fly_out"
-                   ? (1.0 - fp * 0.86)
+                   ? (1.0 - fp * 0.44)
                    : ((0.64 + 0.36 * forge.spiralProgress) * forge.ticketRecoilScale)
             opacity: forge.stage === "fly_out"
-                     ? Math.max(0.0, 1.0 - Math.max(0.0, (fp - 0.62) / 0.38))
+                     ? Math.max(0.0, 1.0 - Math.max(0.0, (fp - 0.72) / 0.28))
                      : Math.min(1.0, forge.spiralProgress * 2.4)
 
             transform: [
@@ -989,19 +993,19 @@ Item {
                     origin.x: ticketCarrier.width * 0.5
                     origin.y: ticketCarrier.height * 0.5
                     axis { x: 0; y: 1; z: 0 }
-                    angle: (1.0 - forge.spiralProgress) * -215.0 + (forge.stage === "fly_out" ? (forge.flyProgress * 28.0) : 0.0)
+                    angle: (1.0 - forge.spiralProgress) * -215.0 + (forge.stage === "fly_out" ? (forge.flyProgress * -36.0) : 0.0)
                 },
                 Rotation {
                     origin.x: ticketCarrier.width * 0.5
                     origin.y: ticketCarrier.height * 0.5
                     axis { x: 1; y: 0; z: 0 }
-                    angle: (1.0 - forge.spiralProgress) * 26.0
+                    angle: (1.0 - forge.spiralProgress) * 26.0 + (forge.stage === "fly_out" ? (forge.flyProgress * 12.0) : 0.0)
                 },
                 Rotation {
                     origin.x: ticketCarrier.width * 0.5
                     origin.y: ticketCarrier.height * 0.5
                     axis { x: 0; y: 0; z: 1 }
-                    angle: (1.0 - forge.spiralProgress) * -14.0 + (forge.stage === "fly_out" ? (-forge.flyProgress * 22.0) : 0.0)
+                    angle: (1.0 - forge.spiralProgress) * -14.0 + (forge.stage === "fly_out" ? (-forge.flyProgress * 18.0) : 0.0)
                 }
             ]
 

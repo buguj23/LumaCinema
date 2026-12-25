@@ -134,6 +134,18 @@ Item {
         hub.setSetting("ticketWalletMode", nextIdx === 1 ? "folia" : "archive")
     }
 
+    function activeSlotScreenPos() {
+        return rhineArchive.activeSlotScreenPos()
+    }
+
+    function receiveIncomingTicket() {
+        columnGroupIdx = 0
+        focusedIndex = 0
+        pageIndex = 0
+        swipeOffsetX = 0
+        rhineArchive.receiveIncomingTicket()
+    }
+
     function openActiveTicketShowcase() {
         if (!activeTicket) return
         if (Theme.reducedMotion) {
@@ -409,35 +421,63 @@ Item {
         }
     }
 
+    // Unified Wheel & Two-Finger Touchpad Scroll Handler
+    //   - Vertical (mouse wheel / middle wheel / 2-finger Y): bold front-to-back traveling wave (1 -> 2 -> 3!)
+    //   - Horizontal (2-finger X): 1:1 peel straight into Folia Storyboard Wall!
+    property real wheelRowAccum: 0.0
+
     WheelHandler {
-        id: horizontalSwipeWheel
+        id: unifiedWheelHandler
         enabled: !walletView.showcaseOpen
-        acceptedDevices: PointerDevice.TouchPad
+        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
         onWheel: function(ev) {
-            var px = (ev.pixelDelta && Math.abs(ev.pixelDelta.x) > 0) ? ev.pixelDelta.x : 0
-            var py = (ev.pixelDelta && Math.abs(ev.pixelDelta.y) > 0) ? ev.pixelDelta.y : 0
-            if (Math.abs(px) <= Math.abs(py) * 1.6 || Math.abs(px) < 1) {
-                ev.accepted = false
+            var hasPixel = ev.pixelDelta && (Math.abs(ev.pixelDelta.x) > 0 || Math.abs(ev.pixelDelta.y) > 0)
+            var dx = hasPixel ? ev.pixelDelta.x : ((ev.angleDelta && ev.angleDelta.x) ? ev.angleDelta.x : 0)
+            var dy = hasPixel ? ev.pixelDelta.y : ((ev.angleDelta && ev.angleDelta.y) ? ev.angleDelta.y : 0)
+
+            // Horizontal 2-finger touchpad peel between RhineLab <-> Folia
+            if (Math.abs(dx) > Math.abs(dy) * 1.5 && Math.abs(dx) >= 1 && ev.device.type === PointerDevice.TouchPad) {
+                if (walletView.pageIndex === 1 && foliaWall.camX > 4 && dx > 0) {
+                    ev.accepted = false
+                    return
+                }
+                walletView.swipeDragging = true
+                walletView.wheelSwipeAccumX += dx * 1.45
+                var w = Math.max(1, walletView.width)
+                if (walletView.pageIndex === 0) {
+                    walletView.swipeOffsetX = (walletView.wheelSwipeAccumX <= 0)
+                                              ? Math.max(-w, walletView.wheelSwipeAccumX)
+                                              : (walletView.wheelSwipeAccumX * 0.10)
+                } else {
+                    walletView.swipeOffsetX = (walletView.wheelSwipeAccumX >= 0)
+                                              ? Math.min(0, -w + walletView.wheelSwipeAccumX)
+                                              : (-w + walletView.wheelSwipeAccumX * 0.10)
+                }
+                wheelSwipeSettleTimer.restart()
+                ev.accepted = true
                 return
             }
-            if (walletView.pageIndex === 1 && foliaWall.camX > 4 && px > 0) {
-                ev.accepted = false
-                return
-            }
-            walletView.swipeDragging = true
-            walletView.wheelSwipeAccumX += px * 1.45
-            var w = Math.max(1, walletView.width)
-            if (walletView.pageIndex === 0) {
-                walletView.swipeOffsetX = (walletView.wheelSwipeAccumX <= 0)
-                                          ? Math.max(-w, walletView.wheelSwipeAccumX)
-                                          : (walletView.wheelSwipeAccumX * 0.10)
+
+            // Vertical mouse wheel / middle-button / 2-finger touchpad scroll in RhineLab Archive!
+            if (walletView.pageIndex === 0 && Math.abs(dy) > 0) {
+                var norm = hasPixel ? (-dy / 48.0) : (-dy / 120.0)
+                var dir = norm >= 0 ? 1 : -1
+                rhineArchive.impulseScrollWave(norm, dir)
+
+                if (hasPixel) {
+                    walletView.wheelRowAccum += norm
+                    if (Math.abs(walletView.wheelRowAccum) >= 0.72) {
+                        var step = walletView.wheelRowAccum > 0 ? 1 : -1
+                        walletView.wheelRowAccum = 0.0
+                        walletView.stepSelection(step)
+                    }
+                } else {
+                    walletView.stepSelection(dir)
+                }
+                ev.accepted = true
             } else {
-                walletView.swipeOffsetX = (walletView.wheelSwipeAccumX >= 0)
-                                          ? Math.min(0, -w + walletView.wheelSwipeAccumX)
-                                          : (-w + walletView.wheelSwipeAccumX * 0.10)
+                ev.accepted = false
             }
-            wheelSwipeSettleTimer.restart()
-            ev.accepted = true
         }
     }
 
@@ -733,17 +773,7 @@ Item {
 
                 onExited: {
                     if (walletView.pointerMode === "none") {
-                        rhineArchive.setPointerNormalized(0, 0)
-                    }
-                }
-
-                onWheel: function(w) {
-                    if (Math.abs(w.angleDelta.y) >= Math.abs(w.angleDelta.x)) {
-                        if (w.angleDelta.y > 0) walletView.stepSelection(-1)
-                        else if (w.angleDelta.y < 0) walletView.stepSelection(1)
-                        w.accepted = true
-                    } else {
-                        w.accepted = false
+                        rhineArchive.setPointerNormalized(-99, -99)
                     }
                 }
             }
@@ -795,550 +825,9 @@ Item {
                 }
             }
 
-            // -----------------------------------------------------------------
-            // TOP-RIGHT .system-nav (pure borderless text links — ZERO pills, ZERO mode toggle!)
-            // -----------------------------------------------------------------
-            Row {
-                z: 10
-                anchors.top: parent.top; anchors.right: parent.right
-                anchors.topMargin: Math.round(70 + 12 * walletView.hudScale)
-                anchors.rightMargin: Math.round(44 * walletView.hudScale)
-                spacing: Math.round(32 * walletView.hudScale)
+            // Pure sculptural RhineLab 3D cassette matrix: 5 HUD overlay blocks removed per user request.
+            // Controls: hover wave, wheel/2-finger scroll wave, click slab to inspect, N to forge, left-swipe for Folia.
 
-                Item {
-                    width: forgeNavRow.implicitWidth; height: 28
-                    Accessible.role: Accessible.Button
-                    Accessible.name: "锻造新票根"
-                    activeFocusOnTab: true
-                    Keys.onReturnPressed: walletView.openNewTicketModal()
-                    Keys.onSpacePressed: walletView.openNewTicketModal()
-
-                    Row {
-                        id: forgeNavRow; anchors.verticalCenter: parent.verticalCenter; spacing: 9
-                        VectorIcon {
-                            name: "sparkles"; size: 14
-                            color: forgeNavMa.containsMouse ? walletView.rlAccent : walletView.rlInk
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Text {
-                            text: "锻造票根"
-                            color: forgeNavMa.containsMouse ? walletView.rlAccent : walletView.rlInk
-                            font.family: Theme.fontSans; font.pixelSize: 13; font.letterSpacing: 0.7
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Rectangle {
-                            width: 19; height: 20; radius: 0
-                            color: "transparent"
-                            border.width: 1; border.color: walletView.rlTickMuted
-                            opacity: 0.72
-                            anchors.verticalCenter: parent.verticalCenter
-                            Text {
-                                anchors.centerIn: parent; text: "N"
-                                color: walletView.rlInk; font.family: Theme.fontMono; font.pixelSize: 10
-                            }
-                        }
-                    }
-                    MouseArea {
-                        id: forgeNavMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: walletView.openNewTicketModal()
-                    }
-                }
-
-                Item {
-                    width: specNavRow.implicitWidth; height: 28
-                    Accessible.role: Accessible.Button
-                    Accessible.name: "查看年度观影光谱"
-                    activeFocusOnTab: true
-                    Keys.onReturnPressed: walletView.annualPosterOpen = true
-                    Keys.onSpacePressed: walletView.annualPosterOpen = true
-
-                    Row {
-                        id: specNavRow; anchors.verticalCenter: parent.verticalCenter; spacing: 8
-                        Text {
-                            text: "+"
-                            color: specNavMa.containsMouse ? walletView.rlAccent : walletView.rlInk
-                            font.family: Theme.fontMono; font.pixelSize: 14
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Text {
-                            text: "年度光谱"
-                            color: specNavMa.containsMouse ? walletView.rlAccent : walletView.rlInk
-                            font.family: Theme.fontSans; font.pixelSize: 13; font.letterSpacing: 0.7
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        RhineRollingText {
-                            width: 24
-                            text: ("0" + (hub.tickets ? hub.tickets.length : 0)).slice(-2)
-                            color: walletView.rlMuted
-                            fontFamily: Theme.fontMono; fontPixelSize: 12
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                    }
-                    MouseArea {
-                        id: specNavMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: walletView.annualPosterOpen = true
-                    }
-                }
-            }
-
-            // -----------------------------------------------------------------
-            // RIGHT .archive-callout (1:1 RhineLabUI: ZERO box, ZERO rounded pills, choreographed draw!)
-            // -----------------------------------------------------------------
-            Item {
-                id: archiveCallout
-                visible: walletView.activeTicket !== null
-                z: 12
-                x: Math.round(rhineArchiveStage.width * 0.505)
-                y: Math.round(rhineArchiveStage.height * 0.43)
-                width: Math.max(260, rhineArchiveStage.width - x)
-                height: 240
-
-                // .eyebrow: INTERNAL DATABASE / 影院档案
-                Row {
-                    id: eyebrowRow
-                    x: 0; y: 0; spacing: 14
-                    opacity: Math.min(1.0, walletView.calloutReveal * 1.9)
-                    Text {
-                        text: "INTERNAL DATABASE"
-                        color: walletView.rlMuted
-                        font.family: Theme.fontMono; font.pixelSize: 11; font.letterSpacing: 1.3
-                    }
-                    Text {
-                        text: "/"
-                        color: walletView.rlMuted
-                        font.family: Theme.fontMono; font.pixelSize: 11
-                    }
-                    RhineRollingText {
-                        width: 90
-                        text: walletView.columnGroups[walletView.columnGroupIdx].label
-                        color: walletView.rlMuted
-                        fontFamily: Theme.fontSans; fontPixelSize: 11; letterSpacing: 1.0
-                        rollDirection: walletView.rollDir
-                    }
-                }
-
-                // .file-title: FILE NUMBER: L-001 (rolling digits, clickable, borderless)
-                Item {
-                    id: fileTitleItem
-                    x: 0; y: 28
-                    width: Math.min(parent.width - 28, fileTitleRow.implicitWidth + 32)
-                    height: 38
-                    opacity: Math.min(1.0, walletView.calloutReveal * 1.6)
-
-                    Row {
-                        id: fileTitleRow; anchors.verticalCenter: parent.verticalCenter; spacing: 0
-                        Text {
-                            text: "FILE NUMBER: L-"
-                            color: titleHoverMa.containsMouse ? walletView.rlAccent : walletView.rlInk
-                            font.family: Theme.fontSans
-                            font.pixelSize: Math.round(25 * walletView.hudScale)
-                            font.weight: Font.Black
-                            font.letterSpacing: 0.2
-                            anchors.verticalCenter: parent.verticalCenter
-                            Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: 150 } }
-                        }
-                        RhineRollingText {
-                            width: Math.round(58 * walletView.hudScale)
-                            text: ("000" + walletView.activeSerialNumber).slice(-3)
-                            color: titleHoverMa.containsMouse ? walletView.rlAccent : walletView.rlInk
-                            fontFamily: Theme.fontSans
-                            fontPixelSize: Math.round(25 * walletView.hudScale)
-                            fontWeight: Font.Black
-                            letterSpacing: 0.2
-                            rollDirection: walletView.rollDir
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Item { width: 10; height: 1 }
-                        Text {
-                            text: "↗"
-                            color: walletView.rlInk
-                            font.pixelSize: 20
-                            opacity: titleHoverMa.containsMouse ? 1.0 : 0.0
-                            anchors.verticalCenter: parent.verticalCenter
-                            transform: Translate {
-                                x: titleHoverMa.containsMouse ? 3 : 0
-                                y: titleHoverMa.containsMouse ? -3 : 0
-                                Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180 } }
-                                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180 } }
-                            }
-                            Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180 } }
-                        }
-                    }
-
-                    MouseArea {
-                        id: titleHoverMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: walletView.openActiveTicketShowcase()
-                    }
-                }
-
-                // .callout-rule: 6x6 solid square anchor + sweeping right-to-left 1px razor hairline draw
-                Item {
-                    id: calloutRule
-                    x: 0; y: 92
-                    width: parent.width
-                    height: 8
-
-                    Rectangle {
-                        x: 0; y: 1
-                        width: 6; height: 6
-                        radius: 0
-                        color: walletView.rlInk
-                        opacity: Math.max(0.0, Math.min(1.0, (walletView.calloutReveal - 0.15) * 3.0))
-                    }
-                    Rectangle {
-                        x: Math.round(52 * walletView.hudScale)
-                        y: 3
-                        width: Math.max(80, parent.width - x)
-                        height: 1
-                        color: walletView.rlRule
-                        transform: Scale {
-                            origin.x: Math.max(80, calloutRule.width - Math.round(52 * walletView.hudScale))
-                            xScale: walletView.calloutReveal
-                        }
-                    }
-                }
-
-                // .file-summary: rolling film title on left + REFERENCE AREA on right
-                Item {
-                    id: fileSummary
-                    x: Math.round(52 * walletView.hudScale)
-                    y: 112
-                    width: Math.min(Math.round(540 * walletView.hudScale), parent.width - x - Math.round(40 * walletView.hudScale))
-                    height: 26
-                    opacity: Math.max(0.0, Math.min(1.0, (walletView.calloutReveal - 0.25) * 2.1))
-                    transform: Translate { y: (1.0 - Math.min(1.0, Math.max(0.0, (walletView.calloutReveal - 0.25) * 2.1))) * 8 }
-
-                    RhineRollingText {
-                        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                        width: Math.max(100, parent.width - 122)
-                        text: walletView.activeTicket ? (walletView.activeTicket.title || "未命名影片") : ""
-                        color: walletView.rlInk
-                        fontFamily: Theme.fontSans; fontPixelSize: 15; fontWeight: Font.Normal
-                        rollDirection: walletView.rollDir
-                    }
-                    Text {
-                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                        text: "REFERENCE AREA"
-                        color: walletView.rlMuted
-                        font.family: Theme.fontMono; font.pixelSize: 10; font.letterSpacing: 1.0
-                    }
-                }
-
-                // .read-file: 100% BORDERLESS "ACCESS FILE        →" (exact RhineLabUI!)
-                Item {
-                    id: accessFileTrigger
-                    x: Math.round(52 * walletView.hudScale)
-                    y: 164
-                    width: accessFileRow.implicitWidth + 16
-                    height: 32
-                    opacity: Math.max(0.0, Math.min(1.0, (walletView.calloutReveal - 0.34) * 2.2))
-                    Accessible.role: Accessible.Button
-                    Accessible.name: "打开当前票根档案"
-                    activeFocusOnTab: true
-                    Keys.onReturnPressed: walletView.openActiveTicketShowcase()
-                    Keys.onSpacePressed: walletView.openActiveTicketShowcase()
-
-                    Row {
-                        id: accessFileRow
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: Math.round(54 * walletView.hudScale)
-                        Text {
-                            text: rhineArchive.extracting ? "DECRYPTING" : "ACCESS FILE"
-                            color: (accessFileMa.containsMouse || rhineArchive.extracting) ? walletView.rlAccent : walletView.rlInk
-                            font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.Medium; font.letterSpacing: 1.0
-                            anchors.verticalCenter: parent.verticalCenter
-                            Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: 150 } }
-                        }
-                        Text {
-                            text: "→"
-                            color: (accessFileMa.containsMouse || rhineArchive.extracting) ? walletView.rlAccent : walletView.rlInk
-                            font.pixelSize: 21; font.weight: Font.Light
-                            anchors.verticalCenter: parent.verticalCenter
-                            transform: Translate {
-                                x: accessFileMa.containsMouse ? 9 : 0
-                                Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
-                            }
-                            Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: 150 } }
-                        }
-                    }
-
-                    MouseArea {
-                        id: accessFileMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: walletView.openActiveTicketShowcase()
-                    }
-                }
-            }
-
-            // Hover Slab Micro-Label (.hover-label from RhineLabUI style.css — rolling code + title)
-            Row {
-                visible: walletView.hoveredSlabIdx >= 0 && walletView.hoveredSlabIdx < walletView.filteredTickets.length
-                z: 12
-                anchors.left: parent.left; anchors.bottom: parent.bottom
-                anchors.leftMargin: Math.round(44 * walletView.hudScale)
-                anchors.bottomMargin: Math.round(218 * walletView.hudScale)
-                spacing: 8
-                opacity: visible ? 1.0 : 0.0
-                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 140 } }
-
-                Text {
-                    text: "L-"
-                    color: walletView.rlAccent
-                    font.family: Theme.fontMono; font.pixelSize: 12; font.letterSpacing: 0.9
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-                RhineRollingText {
-                    width: 30
-                    text: (walletView.hoveredSlabIdx >= 0 && walletView.hoveredSlabIdx < walletView.filteredTickets.length)
-                          ? ("000" + Math.max(1, walletView.filteredTickets.length - walletView.hoveredSlabIdx)).slice(-3) : "000"
-                    color: walletView.rlAccent
-                    fontFamily: Theme.fontMono; fontPixelSize: 12; letterSpacing: 0.9
-                    durationMs: 320
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-                Text {
-                    text: "·"
-                    color: walletView.rlMuted; font.pixelSize: 12
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-                RhineRollingText {
-                    width: Math.min(340, rhineArchiveStage.width * 0.32)
-                    text: (walletView.hoveredSlabIdx >= 0 && walletView.hoveredSlabIdx < walletView.filteredTickets.length)
-                          ? String(walletView.filteredTickets[walletView.hoveredSlabIdx].title || "") : ""
-                    color: walletView.rlMuted
-                    fontFamily: Theme.fontSans; fontPixelSize: 12
-                    durationMs: 320
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-            }
-
-            // Minimal Sharp Empty Archive Prompt (only when 0 tickets in group)
-            Column {
-                visible: walletView.filteredTickets.length === 0
-                z: 14
-                x: Math.round(rhineArchiveStage.width * 0.505)
-                y: Math.round(rhineArchiveStage.height * 0.43)
-                width: Math.min(420, rhineArchiveStage.width - x - 40)
-                spacing: 12
-
-                Text {
-                    text: "INTERNAL DATABASE   /   影院档案"
-                    color: walletView.rlMuted; font.family: Theme.fontMono; font.pixelSize: 11; font.letterSpacing: 1.3
-                }
-                Text {
-                    text: hub.tickets.length === 0 ? "尚无观影票根档案" : "当前分组暂无档案"
-                    color: walletView.rlInk; font.family: Theme.fontSans; font.pixelSize: 22; font.weight: Font.Bold
-                }
-                Rectangle { width: parent.width; height: 1; color: walletView.rlRule }
-                Text {
-                    width: parent.width; wrapMode: Text.Wrap
-                    text: "影片播毕将自动开启票根锻造，也可随时按 N 或点击右上角「锻造票根」制作。"
-                    color: walletView.rlMuted; font.pixelSize: 13; lineHeight: 1.5
-                }
-                Item {
-                    width: emptyForgeTxt.implicitWidth + 42; height: 32
-                    Row {
-                        anchors.verticalCenter: parent.verticalCenter; spacing: 24
-                        Text {
-                            id: emptyForgeTxt; text: "CREATE RECORD"
-                            color: emptyForgeMa.containsMouse ? walletView.rlAccent : walletView.rlInk
-                            font.family: Theme.fontMono; font.pixelSize: 12; font.weight: Font.Bold; font.letterSpacing: 1.1
-                        }
-                        Text {
-                            text: "→"
-                            color: emptyForgeMa.containsMouse ? walletView.rlAccent : walletView.rlInk
-                            font.pixelSize: 18
-                        }
-                    }
-                    MouseArea {
-                        id: emptyForgeMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: walletView.openNewTicketModal()
-                    }
-                }
-            }
-
-            // -----------------------------------------------------------------
-            // BOTTOM HUD (exact LBEILC/RhineLabUI src/style.css lines 450-615)
-            // -----------------------------------------------------------------
-
-            // Bottom-Left: .archive-counter (ARCHIVE / SELECT + rolling 01 / 08)
-            Column {
-                z: 12
-                anchors.left: parent.left; anchors.bottom: parent.bottom
-                anchors.leftMargin: Math.round(44 * walletView.hudScale)
-                anchors.bottomMargin: Math.round(72 * walletView.hudScale)
-                spacing: Math.round(14 * walletView.hudScale)
-
-                Text {
-                    text: "ARCHIVE / SELECT"
-                    color: walletView.rlInk
-                    font.family: Theme.fontMono; font.pixelSize: 10; font.letterSpacing: 1.7
-                }
-                Row {
-                    spacing: 14
-                    RhineRollingText {
-                        id: selNumTxt
-                        width: Math.round(62 * walletView.hudScale)
-                        text: walletView.filteredTickets.length > 0
-                              ? ("0" + (walletView.focusedIndex + 1)).slice(-2) : "00"
-                        color: walletView.rlInk
-                        fontFamily: Theme.fontSans
-                        fontPixelSize: Math.round(48 * walletView.hudScale)
-                        fontWeight: Font.Light
-                        rollDirection: walletView.rollDir
-                    }
-                    Text {
-                        text: "/"
-                        color: walletView.rlMuted
-                        font.family: Theme.fontSans
-                        font.pixelSize: Math.round(26 * walletView.hudScale)
-                        font.weight: Font.ExtraLight
-                        anchors.verticalCenter: selNumTxt.verticalCenter
-                    }
-                    RhineRollingText {
-                        width: Math.round(30 * walletView.hudScale)
-                        text: ("0" + walletView.filteredTickets.length).slice(-2)
-                        color: walletView.rlMuted
-                        fontFamily: Theme.fontSans
-                        fontPixelSize: Math.round(19 * walletView.hudScale)
-                        rollDirection: walletView.rollDir
-                        anchors.verticalCenter: selNumTxt.verticalCenter
-                    }
-                }
-            }
-
-            // Bottom-Center: .archive-navigation (↑ | vertical 2px hairline ticks | ↓)
-            Row {
-                id: archiveNavBar
-                z: 12
-                x: Math.round(rhineArchiveStage.width * 0.262)
-                anchors.bottom: parent.bottom
-                anchors.bottomMargin: Math.round(86 * walletView.hudScale)
-                spacing: Math.round(22 * walletView.hudScale)
-
-                Rectangle {
-                    width: 40; height: 40; radius: 0
-                    color: upBtnMa.containsMouse ? walletView.rlBtnHover : "transparent"
-                    Accessible.role: Accessible.Button; Accessible.name: "上一份票根档案"
-                    activeFocusOnTab: true
-                    Keys.onReturnPressed: walletView.stepSelection(-1)
-                    Keys.onSpacePressed: walletView.stepSelection(-1)
-                    Text { anchors.centerIn: parent; text: "↑"; color: walletView.rlInk; font.pixelSize: 22; font.weight: Font.Light }
-                    MouseArea { id: upBtnMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: walletView.stepSelection(-1) }
-                }
-
-                Row {
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 10
-                    Repeater {
-                        model: Math.max(1, Math.min(12, walletView.filteredTickets.length))
-                        Item {
-                            required property int index
-                            readonly property int mappedIdx: walletView.filteredTickets.length <= 12
-                                ? index
-                                : Math.round(index * (walletView.filteredTickets.length - 1) / 11)
-                            readonly property bool isSel: walletView.filteredTickets.length > 0 && walletView.focusedIndex === mappedIdx
-                            width: 14; height: 40
-                            Accessible.role: Accessible.Button
-                            Accessible.name: "选择第 " + (mappedIdx + 1) + " 份票根"
-
-                            Rectangle {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: 2
-                                height: isSel ? 33 : (tickMa.containsMouse ? 24 : 12)
-                                color: isSel ? walletView.rlTickActive : (tickMa.containsMouse ? walletView.rlAccent : walletView.rlTickMuted)
-                                Behavior on height { enabled: !Theme.reducedMotion; NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
-                                Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: 220 } }
-                            }
-                            MouseArea {
-                                id: tickMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (walletView.filteredTickets.length > 0) {
-                                        walletView.rollDir = parent.mappedIdx >= walletView.focusedIndex ? 1 : -1
-                                        walletView.focusedIndex = parent.mappedIdx
-                                        rhineArchive.emitSelectionRipple(parent.mappedIdx, walletView.columnGroupIdx)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    width: 40; height: 40; radius: 0
-                    color: dnBtnMa.containsMouse ? walletView.rlBtnHover : "transparent"
-                    Accessible.role: Accessible.Button; Accessible.name: "下一份票根档案"
-                    activeFocusOnTab: true
-                    Keys.onReturnPressed: walletView.stepSelection(1)
-                    Keys.onSpacePressed: walletView.stepSelection(1)
-                    Text { anchors.centerIn: parent; text: "↓"; color: walletView.rlInk; font.pixelSize: 22; font.weight: Font.Light }
-                    MouseArea { id: dnBtnMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: walletView.stepSelection(1) }
-                }
-            }
-
-            // Bottom Right-Center: .column-navigation (← COLUMN 01 / 04 · 全部典藏 →)
-            Row {
-                z: 12
-                x: Math.round(rhineArchiveStage.width * 0.54)
-                anchors.bottom: parent.bottom
-                anchors.bottomMargin: Math.round(86 * walletView.hudScale)
-                spacing: 16
-
-                Rectangle {
-                    width: 40; height: 40; radius: 0
-                    color: prevColMa.containsMouse ? walletView.rlBtnHover : "transparent"
-                    Accessible.role: Accessible.Button; Accessible.name: "上一档案分组"
-                    activeFocusOnTab: true
-                    Keys.onReturnPressed: walletView.stepColumnGroup(-1)
-                    Text { anchors.centerIn: parent; text: "←"; color: walletView.rlInk; font.pixelSize: 20; font.weight: Font.Light }
-                    MouseArea { id: prevColMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: walletView.stepColumnGroup(-1) }
-                }
-
-                Column {
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: 112; spacing: 4
-                    Row {
-                        spacing: 3
-                        Text {
-                            text: "COLUMN "
-                            color: walletView.rlMuted
-                            font.family: Theme.fontMono; font.pixelSize: 9; font.letterSpacing: 1.2
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        RhineRollingText {
-                            width: 16
-                            text: "0" + (walletView.columnGroupIdx + 1)
-                            color: walletView.rlMuted
-                            fontFamily: Theme.fontMono; fontPixelSize: 9; letterSpacing: 1.2
-                            rollDirection: walletView.rollDir
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Text {
-                            text: " / 0" + walletView.columnGroups.length
-                            color: walletView.rlMuted
-                            font.family: Theme.fontMono; font.pixelSize: 9; font.letterSpacing: 1.2
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                    }
-                    RhineRollingText {
-                        width: 108
-                        text: walletView.columnGroups[walletView.columnGroupIdx].label
-                        color: walletView.rlInk
-                        fontFamily: Theme.fontSans; fontPixelSize: 14; fontWeight: Font.Normal
-                        rollDirection: walletView.rollDir
-                    }
-                }
-
-                Rectangle {
-                    width: 40; height: 40; radius: 0
-                    color: nextColMa.containsMouse ? walletView.rlBtnHover : "transparent"
-                    Accessible.role: Accessible.Button; Accessible.name: "下一档案分组"
-                    activeFocusOnTab: true
-                    Keys.onReturnPressed: walletView.stepColumnGroup(1)
-                    Text { anchors.centerIn: parent; text: "→"; color: walletView.rlInk; font.pixelSize: 20; font.weight: Font.Light }
-                    MouseArea { id: nextColMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: walletView.stepColumnGroup(1) }
-                }
-            }
 
             // Bottom-Right: .powered (POWERED BY LUMACINEMA ▬)
             Row {
@@ -1367,49 +856,21 @@ Item {
                 }
             }
 
-            // Quiet .archive-hint & .system-footer hairline bar with live rolling clock
-            Item {
+            // Minimal clean footer: live clock only (all 5 requested HUD blocks removed!)
+            Row {
                 z: 12
-                anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                anchors.leftMargin: Math.round(44 * walletView.hudScale)
+                anchors.right: parent.right; anchors.bottom: parent.bottom
                 anchors.rightMargin: Math.round(44 * walletView.hudScale)
                 anchors.bottomMargin: 24
-                height: 16
-
-                Row {
-                    anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 8
-                    Rectangle { width: 5; height: 5; radius: 0; color: walletView.rlStatusDot; anchors.verticalCenter: parent.verticalCenter }
-                    Text {
-                        text: "SESSION AUTHORIZED"
-                        color: walletView.rlSubtle; font.family: Theme.fontMono; font.pixelSize: 9; font.letterSpacing: 1.0
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
-                }
-
-                Text {
-                    visible: rhineArchiveStage.width >= 960
-                    x: Math.round(rhineArchiveStage.width * 0.262 - Math.round(44 * walletView.hudScale))
+                spacing: 10
+                RhineRollingText {
+                    width: 68
+                    text: walletView.clockStr
+                    color: walletView.rlSubtle
+                    fontFamily: Theme.fontMono; fontPixelSize: 9; letterSpacing: 0.9
+                    elideMode: Text.ElideNone
+                    durationMs: 360
                     anchors.verticalCenter: parent.verticalCenter
-                    text: "← → 切列  ·  ↑ ↓ 选档  ·  拖拽漫游  ·  左滑分镜  ·  ENTER 读取"
-                    color: walletView.rlSubtle; font.family: Theme.fontMono; font.pixelSize: 9; font.letterSpacing: 0.9
-                }
-
-                Row {
-                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 10
-                    Text {
-                        text: (hub.tickets ? hub.tickets.length : 0) + " RECORDS  /"
-                        color: walletView.rlSubtle; font.family: Theme.fontMono; font.pixelSize: 9; font.letterSpacing: 0.9
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
-                    RhineRollingText {
-                        width: 68
-                        text: walletView.clockStr
-                        color: walletView.rlSubtle
-                        fontFamily: Theme.fontMono; fontPixelSize: 9; letterSpacing: 0.9
-                        elideMode: Text.ElideNone
-                        durationMs: 360
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
                 }
             }
         }

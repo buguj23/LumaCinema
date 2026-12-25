@@ -90,7 +90,10 @@ public:
     qreal overlayHeight() const { return 222.0; }
 
     Q_INVOKABLE void triggerEntranceWave();
+    Q_INVOKABLE void receiveIncomingTicket();
     Q_INVOKABLE void emitSelectionRipple(int targetRow, int targetLane);
+    Q_INVOKABLE void impulseScrollWave(qreal deltaRows, int directionHint);
+    Q_INVOKABLE QVariantMap activeSlotScreenPos() const;
     Q_INVOKABLE void forceSnap(int idx, int col);
     Q_INVOKABLE void setPointerNormalized(qreal nx, qreal ny);
     Q_INVOKABLE int hitTestTicket(qreal x, qreal y) const;
@@ -130,9 +133,11 @@ private:
         double velocity = 0.0;
     };
     struct WavePulse {
-        int row = 0;
-        int lane = 0;
+        double row = 0.0;
+        double lane = 0.0;
         double startTime = 0.0;
+        double strength = 0.78;
+        double dir = 0.0;   // 0 = radial ripple, +1 = front->back scroll crest, -1 = back->front
     };
     struct DragSample {
         double lane = 0.0;
@@ -217,10 +222,20 @@ private:
     Spring m_lift{0.0, 0.0};
     Spring m_pointerX{0.0, 0.0};
     Spring m_pointerY{0.0, 0.0};
+    Spring m_hoverWorldX{0.0, 0.0};
+    Spring m_hoverWorldZ{0.0, 0.0};
     double m_targetPointerX = 0.0;
     double m_targetPointerY = 0.0;
+    double m_targetHoverWorldX = 0.0;
+    double m_targetHoverWorldZ = 0.0;
+    double m_hoverWaveGain = 0.0;
+    bool m_pointerInside = false;
     double m_lastPointerScreenX = -1.0;
     double m_lastPointerScreenY = -1.0;
+    double m_scrollWaveRowOffset = 0.0;
+    QPointF m_activeSlotCenter{0.0, 0.0};
+    double m_activeSlotW = 240.0;
+    double m_activeSlotH = 180.0;
 
     QHash<int, double> m_hoverLifts;
     std::vector<WavePulse> m_waves;

@@ -977,11 +977,23 @@ Window {
         z: 86
         active: false
         sourceComponent: TicketForgeOverlay {
+            onFlightStarted: {
+                // Switch to RhineLab IMMEDIATELY underneath the fading backdrop so the forged ticket dives straight INTO the 3D array!
+                win.currentRoute = "tickets"
+                Qt.callLater(function() {
+                    if (ticketsLoader.item && forgeLoader.item) {
+                        var pos = ticketsLoader.item.activeSlotScreenPos()
+                        forgeLoader.item.walletTargetX = pos.x
+                        forgeLoader.item.walletTargetY = pos.y
+                    }
+                })
+            }
             onForgingCompleted: function() {
-                topBarShell.flashTicketTab()
                 hub.refreshTickets()
                 hub.refreshScrapbook()
-                win.currentRoute = "tickets"
+                if (ticketsLoader.item) {
+                    ticketsLoader.item.receiveIncomingTicket()
+                }
                 Qt.callLater(function() { forgeLoader.active = false })
             }
             onDismissed: {
