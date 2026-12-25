@@ -158,6 +158,7 @@ private:
         double startTime = 0.0;
         double dir = 1.0;
         double strength = 1.0;
+        double glideRows = 5.0;
         bool laneKicked[8] = {false, false, false, false, false, false, false, false};
     };
     struct Vec3 {
@@ -240,6 +241,10 @@ private:
     std::array<double, 8> m_laneRailTarget{};
     std::array<double, 8> m_laneRailPendingTarget{};
     std::array<double, 8> m_laneRailActivateAt{};
+    std::array<double, 8> m_laneWaveStart{};     // Timestamp when this lane's ~1.25s multi-segment wave started
+    std::array<double, 8> m_laneWaveAmp{};       // Peak amplitude for this lane's active wave
+    std::array<double, 8> m_laneWavePhase{};     // Continuous traveling phase along the lane
+    std::array<double, 8> m_laneWaveDir{};       // +1 or -1 alternating counter-flow direction
     Spring m_pointerX{0.0, 0.0};
     Spring m_pointerY{0.0, 0.0};
     double m_targetPointerX = 0.0;

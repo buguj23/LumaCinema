@@ -19,11 +19,12 @@ constexpr double kSlabH = 3.7;
 constexpr double kHalfT = 0.155;
 constexpr double kRestLift = 0.0;
 constexpr double kPreviewLift = 0.40;
-constexpr double kInspectionLift = 2.95; // Hero extraction above resting 1.95 showcase height
-constexpr double kSelectedRestLift = 1.95;
-constexpr double kSavedTicketProudLift = 0.92; // Saved tickets stand gracefully proud ("鹤立鸡群") without blocking hero
-constexpr int kTicketSlotStride = 5;     // Spacious unique non-repeating slot spacing per saved ticket
-constexpr double kLaneStaggerSec = 0.055; // Crisp musical 55ms per-lane staggered phase delay outward from pointer's lane
+constexpr double kInspectionLift = 3.15; // Hero extraction above resting 2.15 showcase height
+constexpr double kSelectedRestLift = 2.15;
+constexpr double kSavedTicketProudLift = 0.64; // Proud ("鹤立鸡群") above 0.0 empty racks WITHOUT blocking hero ticket text/barcode
+constexpr int kTicketSlotStride = 4;     // Spacious unique non-repeating slot spacing per saved ticket (clear of ARCHIVE OS)
+constexpr double kLaneStaggerSec = 0.130; // Unmistakable 130ms sequential cascade per lane outward from pointer's lane
+constexpr double kLaneWaveDurSec = 1.35; // Full ~1.0s sustained multi-segment wave + 0.35s silky settle
 constexpr double kHoverTarget = 0.28;
 constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
 
@@ -287,6 +288,11 @@ RhineArchiveItem::RhineArchiveItem(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
     m_lift.value = kSelectedRestLift;
     snapAllLaneRails(0.0);
+    m_laneWaveStart.fill(-10.0);
+    m_laneWaveAmp.fill(0.0);
+    m_laneWavePhase.fill(0.0);
+    m_laneWaveDir.fill(1.0);
+    m_laneHoverGain.fill(0.0);
     m_lastTickNs = monoNowNs();
 }
 
@@ -326,9 +332,21 @@ void RhineArchiveItem::setDarkTheme(bool dark) {
 void RhineArchiveItem::setTicketCount(int count) {
     count = std::max(0, count);
     if (m_ticketCount == count) return;
+    const int prev = m_ticketCount;
     m_ticketCount = count;
     if (m_selectedIndex >= count && count > 0) m_selectedIndex = count - 1;
+    if (prev == 0 && count > 0) {
+        m_lift.value = kSelectedRestLift;
+        m_lift.velocity = 0.0;
+        const double slotR = static_cast<double>(ticketSlotRow(m_selectedIndex));
+        m_rail = {slotR, 0.0};
+        m_shoulder = {slotR, 0.0};
+        m_laneRails[3] = {slotR, 0.0};
+        m_laneRailTarget[3] = slotR;
+        m_laneRailPendingTarget[3] = slotR;
+    }
     emit ticketCountChanged();
+    startLoopIfNeeded();
     rebuildSceneGeometry();
     update();
 }
@@ -381,9 +399,23 @@ void RhineArchiveItem::setSelectedIndex(int idx) {
         m_lift.value = (m_ticketCount > 0) ? kSelectedRestLift : kRestLift;
         m_lift.velocity = 0.0;
     } else {
-        const int originLane = m_hasHoverSlab ? m_hoverLane : 0;
-        scheduleStaggeredLaneRails(targetRow, originLane);
-        m_lift.value = std::min(m_lift.value, kSavedTicketProudLift);
+        // Only lane 0 (the unique ticket archive lane) glides to the new ticket slot!
+        // Rise smoothly out of proud resting height as the newly selected ticket glides into center stage
+        // so it NEVER pops onto top-left ARCHIVE OS before gliding forward.
+        const int originLane = m_hasHoverSlab ? std::clamp(m_hoverLane, -3, 4) : 0;
+        const double delay0 = std::abs(0 - originLane) * kLaneStaggerSec;
+        m_laneRailPendingTarget[3] = targetRow;
+        m_laneRailActivateAt[3] = m_clock + delay0;
+        if (delay0 <= 0.001) m_laneRailTarget[3] = targetRow;
+        const double curAge0 = m_clock - m_laneWaveStart[3];
+        if (curAge0 <= 0.0 || curAge0 >= kLaneWaveDurSec) {
+            m_laneWaveStart[3] = m_clock + delay0;
+        } else if (curAge0 >= 0.16) {
+            m_laneWaveStart[3] = m_clock - 0.16;
+        }
+        m_laneWaveAmp[3] = std::max(m_laneWaveAmp[3], 0.92);
+        m_lift.value = std::min(m_lift.value, kSavedTicketProudLift + 0.38);
+        m_lift.velocity = std::max(m_lift.velocity, 2.2);
         startLoopIfNeeded();
     }
     emit selectedIndexChanged();
@@ -441,6 +473,8 @@ void RhineArchiveItem::setReducedMotion(bool rm) {
         m_columnTrack = {static_cast<double>(m_columnGroup), 0.0};
         m_lift = {m_ticketCount > 0 ? kSelectedRestLift : 0.0, 0.0};
         m_laneScrollWaves.clear();
+        m_laneWaveStart.fill(-10.0);
+        m_laneWaveAmp.fill(0.0);
         m_laneHoverGain.fill(0.0);
         m_themeBlend = m_darkTarget ? 1.0 : 0.0;
         m_themeStart = m_clock - 10.0;
@@ -504,18 +538,19 @@ void RhineArchiveItem::impulseScrollWave(qreal deltaRows, int directionHint) {
     if (m_reducedMotion) return;
     const double dir = (directionHint != 0) ? (directionHint > 0 ? 1.0 : -1.0)
                                             : (deltaRows >= 0.0 ? 1.0 : -1.0);
-    // Musical staggered per-lane wave starting at the EXACT lane under the mouse cursor (0ms),
-    // with neighbor lanes cascading at 55ms intervals — smooth, fluid, zero ping-pong!
+    // Pointer's lane glides FIRST (~1.0s smooth 5-row travel + pointer undulation),
+    // then sibling lanes cascade sequentially (115ms stagger) in ALTERNATING DIRECTIONS with full-lane multi-segment waves!
     const int originLane = m_hasHoverSlab ? std::clamp(m_hoverLane, -3, 4) : 0;
     const double originRow = m_hasHoverSlab ? static_cast<double>(m_hoverAbsRow)
                                             : static_cast<double>(ticketSlotRow(m_selectedIndex));
-    if (m_laneScrollWaves.size() >= 6) m_laneScrollWaves.erase(m_laneScrollWaves.begin());
+    if (m_laneScrollWaves.size() >= 8) m_laneScrollWaves.erase(m_laneScrollWaves.begin());
     LaneScrollWave sw;
     sw.originLane = originLane;
     sw.originRow = originRow;
     sw.startTime = m_clock;
     sw.dir = dir;
-    sw.strength = std::clamp(0.78 + std::abs(deltaRows) * 0.28, 0.78, 1.15);
+    sw.strength = std::clamp(0.88 + std::abs(deltaRows) * 0.24, 0.88, 1.25);
+    sw.glideRows = std::clamp(4.8 + std::abs(deltaRows) * 1.4, 4.8, 7.5);
     m_laneScrollWaves.push_back(sw);
     startLoopIfNeeded();
 }
@@ -948,11 +983,21 @@ bool RhineArchiveItem::hasPendingMotion() const {
     const double targetLift = m_ticketCount > 0 ? kSelectedRestLift : kRestLift;
     if (std::abs(m_lift.value - targetLift) > 0.003 || std::abs(m_lift.velocity) > 0.005) return true;
     if (std::abs(m_pointerX.value - m_targetPointerX) > 0.002 || std::abs(m_pointerY.value - m_targetPointerY) > 0.002) return true;
-    if (m_hasHoverSlab) return true;
+    const bool allowHover = m_hasHoverSlab && m_pointerInside && !m_extracting && !m_dragging;
+    const int activeHoverLi = std::clamp(m_hoverLane, -3, 4) + 3;
     for (int li = 0; li < 8; ++li) {
-        if (m_laneHoverGain[static_cast<size_t>(li)] > 0.006) return true;
+        const size_t idx = static_cast<size_t>(li);
+        const bool isTargetLane = allowHover && (li == activeHoverLi);
+        const double gTarget = isTargetLane ? 1.0 : 0.0;
+        if (std::abs(m_laneHoverGain[idx] - gTarget) > 0.006) return true;
+        if (isTargetLane && (std::abs(m_laneHoverRow[idx].value - m_hoverAbsRow) > 0.006 ||
+                             std::abs(m_laneHoverRow[idx].velocity) > 0.01)) return true;
+        if (m_laneWaveAmp[idx] > 0.006 && (m_clock - m_laneWaveStart[idx]) < kLaneWaveDurSec + 0.1) return true;
     }
-    if (!m_hoverLifts.isEmpty()) return true;
+    for (auto it = m_hoverLifts.constBegin(); it != m_hoverLifts.constEnd(); ++it) {
+        const double tgt = (it.key() == m_hoveredIndex && !m_extracting) ? kHoverTarget : 0.0;
+        if (std::abs(it.value() - tgt) > 0.004) return true;
+    }
     return false;
 }
 
@@ -1020,37 +1065,63 @@ void RhineArchiveItem::stepSimulation(double dt) {
         }
     }
 
-    // 3. Critically damped springs + staggered per-lane rail springs (critically damped, ZERO bounce-back jitter!)
+    // 3. Critically damped springs + staggered 1-second counter-flowing per-lane glides & multi-segment waves!
     const double targetSlotRow = static_cast<double>(ticketSlotRow(m_selectedIndex));
     if (!m_dragging && !m_momentumActive) {
-        damp(m_shoulder, targetSlotRow, 5.2, dt);
+        damp(m_shoulder, targetSlotRow, 4.2, dt);
         damp(m_laneFocus, static_cast<double>(m_columnGroup), 4.2, dt);
-        damp(m_rail, targetSlotRow, 4.6, dt);
+        damp(m_rail, targetSlotRow, 3.2, dt);
         damp(m_columnTrack, static_cast<double>(m_columnGroup), 3.8, dt);
 
-        // Apply staggered one-shot velocity impulses to each lane right as the wave arrives at that lane!
+        // Cascade each scroll wave outward from pointer's lane (130ms stagger), alternating glide directions (+ / -)!
         for (auto &sw : m_laneScrollWaves) {
             for (int li = 0; li < 8; ++li) {
                 if (sw.laneKicked[li]) continue;
                 const int laneRel = li - 3;
-                const double laneDelay = std::abs(laneRel - sw.originLane) * kLaneStaggerSec;
+                const int distLanes = std::abs(laneRel - sw.originLane);
+                const double laneDelay = distLanes * kLaneStaggerSec;
                 if (m_clock >= sw.startTime + laneDelay) {
                     sw.laneKicked[li] = true;
-                    const double laneFalloff = std::exp(-std::abs(laneRel - sw.originLane) * 0.22);
-                    // Smooth monotone glide kick along scroll direction -> damped smoothly back by the lane spring
-                    m_laneRails[static_cast<size_t>(li)].velocity += (-sw.dir) * 2.6 * sw.strength * laneFalloff;
+                    const size_t idx = static_cast<size_t>(li);
+                    const double laneDir = (distLanes % 2 == 0) ? sw.dir : -sw.dir;
+                    m_laneWaveDir[idx] = laneDir;
+                    // Gentle distance falloff so ALL 8 lanes show bold, clearly sculpted alternating multi-segment waves!
+                    const double laneAtten = std::max(0.68, std::exp(-distLanes * 0.085));
+                    // Seamless plateau extension if wave is already in-flight (NEVER snap attack back to 0 on rapid wheel/touchpad!)
+                    const double curAge = m_clock - m_laneWaveStart[idx];
+                    if (curAge <= 0.0 || curAge >= kLaneWaveDurSec) {
+                        m_laneWaveStart[idx] = m_clock;
+                    } else if (curAge >= 0.16) {
+                        m_laneWaveStart[idx] = m_clock - 0.16;
+                    }
+                    m_laneWaveAmp[idx] = std::clamp(std::max(m_laneWaveAmp[idx], sw.strength * laneAtten), 0.72, 1.30);
+
+                    // Architectural lanes glide continuously ~5.5 rows over ~1.05s in alternating counter-directions!
+                    if (laneRel != 0) {
+                        const double deltaTarget = (-laneDir) * sw.glideRows * laneAtten;
+                        m_laneRailPendingTarget[idx] += deltaTarget;
+                        m_laneRailTarget[idx] = m_laneRailPendingTarget[idx];
+                        m_laneRailActivateAt[idx] = m_clock;
+                    } else if (m_ticketCount == 0) {
+                        const double deltaTarget = (-laneDir) * sw.glideRows;
+                        m_laneRailPendingTarget[idx] += deltaTarget;
+                        m_laneRailTarget[idx] = m_laneRailPendingTarget[idx];
+                        m_laneRailActivateAt[idx] = m_clock;
+                    } else if (std::abs(m_laneRailPendingTarget[idx] - m_laneRails[idx].value) < 0.25) {
+                        // Clamped at first/last ticket boundary: give lane 0 a subtle elastic hydraulic surge & smooth return
+                        m_laneRails[idx].velocity += (-laneDir) * 3.8;
+                    }
                 }
             }
         }
 
-        // Even while dragging, non-lead lanes continue catching up with staggered damped physics!
+        // Advance per-lane continuous glide springs (~1.05s silky glide at rate = 3.0)
         for (int li = 0; li < 8; ++li) {
             const size_t idx = static_cast<size_t>(li);
-            if (m_dragging && static_cast<int>(li) == (std::clamp(m_dragOriginLane, -3, 4) + 3)) continue;
             if (m_clock >= m_laneRailActivateAt[idx]) {
                 m_laneRailTarget[idx] = m_laneRailPendingTarget[idx];
             }
-            damp(m_laneRails[idx], m_laneRailTarget[idx], 5.4, dt);
+            damp(m_laneRails[idx], m_laneRailTarget[idx], 3.0, dt);
         }
     } else if (m_dragging) {
         for (int li = 0; li < 8; ++li) {
@@ -1059,7 +1130,18 @@ void RhineArchiveItem::stepSimulation(double dt) {
             if (m_clock >= m_laneRailActivateAt[idx]) {
                 m_laneRailTarget[idx] = m_laneRailPendingTarget[idx];
             }
-            damp(m_laneRails[idx], m_laneRailTarget[idx], 5.4, dt);
+            damp(m_laneRails[idx], m_laneRailTarget[idx], 4.8, dt);
+        }
+    }
+
+    // Advance per-lane multi-segment rolling wave continuous phase (smoothly driven for full ~1.35s envelope)
+    for (int li = 0; li < 8; ++li) {
+        const size_t idx = static_cast<size_t>(li);
+        const double age = m_clock - m_laneWaveStart[idx];
+        if (m_laneWaveAmp[idx] > 0.002 && age >= 0.0 && age < kLaneWaveDurSec) {
+            m_laneWavePhase[idx] += m_laneWaveDir[idx] * dt * 6.8;
+        } else if (age >= kLaneWaveDurSec) {
+            m_laneWaveAmp[idx] = 0.0;
         }
     }
 
@@ -1140,6 +1222,10 @@ void RhineArchiveItem::timerEvent(QTimerEvent *ev) {
 
     stepSimulation(dt);
     rebuildSceneGeometry();
+    // Keep hover peak locked strictly under stationary cursor even while lanes glide beneath it!
+    if (m_pointerInside && !m_dragging && !m_momentumActive && !m_extracting && hasPendingMotion()) {
+        syncHoverFromPointer();
+    }
     startLoopIfNeeded();
     update();
 }
@@ -1202,8 +1288,6 @@ void RhineArchiveItem::rebuildSceneGeometry() {
         bool isSel, isHov;
     };
 
-    const double shoulderRow = m_shoulder.value;
-
     std::vector<SlabDraw> slabs;
     slabs.reserve(8 * 39);
 
@@ -1223,57 +1307,70 @@ void RhineArchiveItem::rebuildSceneGeometry() {
             const bool isActiveLane = (laneRel == 0);
             const int tIdx = isActiveLane ? rowToTicketIdx(absRow, m_ticketCount) : -1;
             const bool hasTicket = (tIdx >= 0);
-            const bool isSel = isActiveLane && ((m_ticketCount > 0 && tIdx == m_selectedIndex) || (m_ticketCount == 0 && absRow == 0));
+            // NEVER freeze an empty slab as a pale-grey fake selected card when m_ticketCount == 0!
+            const bool isSel = isActiveLane && (m_ticketCount > 0) && (tIdx == m_selectedIndex);
             const bool isHov = hasTicket && tIdx == m_hoveredIndex && !isSel;
 
             // Quiet architectural baseline: empty racks stay flush low; ALL saved tickets stand gracefully proud ("鹤立鸡群")!
-            const double dr = absRow - shoulderRow;
-            const double laneAttn = isActiveLane ? 0.24 : 0.05;
-            double baseLift = 0.28 * laneAttn * std::exp(-(dr * dr) / 10.0);
+            double baseLift = 0.0;
             if (hasTicket && !isSel) {
                 baseLift = kSavedTicketProudLift;
             } else if (isSel) {
                 baseLift = m_lift.value;
             }
-            double lift = baseLift;
+            double waveLift = 0.0;
 
             // Entrance sweeping wave
             if (m_scanBlend > 0.001) {
-                lift += archiveWave(absRow, laneRel, m_scanTime) * m_scanBlend * 0.72;
+                waveLift += archiveWave(absRow, laneRel, m_scanTime) * m_scanBlend * 0.72;
             }
 
             // Quiet sculptural idle breathing (exact src/motion.ts idleWave)
             if (m_idleGain > 0.001) {
-                lift += idleWave(absRow, laneRel, m_clock) * m_idleGain;
+                waveLift += idleWave(absRow, laneRel, m_clock) * m_idleGain;
             }
 
-            // SILKY PER-LANE INDEPENDENT CONTINUOUS HOVER ARCH!
-            // Crossing lanes never teleports: the old lane exhales softly down while the entered lane blooms up under the pointer!
+            // INTERCONNECTED FLUID HOVER WAVE:
+            // Primary lane peaks cleanly at cursor (+0.90) with soft same-lane connected ripple;
+            // immediate adjacent lanes (±1) feel a gentle 24% coupled sympathy swell so the whole matrix feels linked!
             const double lhg = m_laneHoverGain[li];
             if (lhg > 0.003) {
                 const double rowDist = absRow - m_laneHoverRow[li].value;
-                const double arch = std::exp(-(rowDist * rowDist) / 5.4);
-                const double hoverAmp = isSel ? 0.18 : (hasTicket ? 0.48 : 0.68);
-                lift += hoverAmp * lhg * arch;
+                const double arch = std::exp(-(rowDist * rowDist) / 4.8);
+                const double harmonic = 0.14 * std::cos(rowDist * 0.62) * std::exp(-(rowDist * rowDist) / 24.0);
+                const double hoverAmp = isSel ? 0.42 : (hasTicket ? 0.56 : 0.90);
+                waveLift += hoverAmp * lhg * (arch + harmonic);
+            }
+            // Gentle 24% coupled sympathy wave from immediate neighbor lanes (ALWAYS strictly lower than hovered lane!)
+            if (li > 0 && m_laneHoverGain[li - 1] > 0.005) {
+                const double nRel = (absRow - laneRailF) - (m_laneHoverRow[li - 1].value - m_laneRails[li - 1].value);
+                waveLift += 0.24 * m_laneHoverGain[li - 1] * std::exp(-(nRel * nRel) / 7.5);
+            }
+            if (li < 7 && m_laneHoverGain[li + 1] > 0.005) {
+                const double nRel = (absRow - laneRailF) - (m_laneHoverRow[li + 1].value - m_laneRails[li + 1].value);
+                waveLift += 0.24 * m_laneHoverGain[li + 1] * std::exp(-(nRel * nRel) / 7.5);
             }
 
-            // Silky staggered per-lane scroll wave crest (originLane starts at 0ms; neighbors cascade at +55ms/lane!)
-            if (m_pulseGain > 0.001 && !m_laneScrollWaves.empty()) {
-                double scrollCrest = 0.0;
-                for (const auto &sw : m_laneScrollWaves) {
-                    const double laneDelay = std::abs(laneRel - sw.originLane) * kLaneStaggerSec;
-                    const double localAge = m_clock - sw.startTime - laneDelay;
-                    if (localAge > 0.0 && localAge < 2.0) {
-                        const double crestRow = sw.originRow - sw.dir * localAge * 12.0;
-                        const double band = (absRow - crestRow) * (-sw.dir);
-                        const double laneFade = std::exp(-std::abs(laneRel - sw.originLane) * 0.22);
-                        const double env = smooth5(localAge / 0.14) * std::exp(-localAge * 1.45) * laneFade;
-                        // Wide velvety 7-slab continuous wave arch (RhineLabUI signature fluid surface!)
-                        const double packet = 0.84 * bell(band, 3.1) - 0.16 * bell(band - 5.2, 3.2);
-                        scrollCrest += packet * sw.strength * env;
-                    }
+            // MULTI-SEGMENT FULL-LANE ROLLING SWELLS ("整行多段起伏") synced to each lane's alternating ~1.0s glide!
+            // Sustained plateau envelope: rises in 0.16s, stays sculpted & unmistakably alive through 0.90s, settles 0.90..1.35s!
+            const double wAge = m_clock - m_laneWaveStart[li];
+            if (m_laneWaveAmp[li] > 0.004 && wAge > 0.0 && wAge < kLaneWaveDurSec && m_pulseGain > 0.001) {
+                const double attack = smooth5(wAge / 0.16);
+                const double release = 1.0 - smooth5((wAge - 0.82) / (kLaneWaveDurSec - 0.82));
+                const double env = attack * release * m_laneWaveAmp[li];
+                const double relZ = absRow - laneRailF;
+                // 3-4 lush connected rolling hills & valleys sweeping continuously along the ENTIRE lane!
+                const double w1 = 0.5 + 0.5 * std::sin(relZ * 0.50 + m_laneWavePhase[li] + laneRel * 0.95);
+                const double w2 = 0.5 + 0.5 * std::sin(relZ * 0.92 + m_laneWavePhase[li] * 1.32 - laneRel * 0.70);
+                // Smooth sculpted crest height (0.04 in valleys -> +1.18 on peaks).
+                // On lane 0 strictly in front of the selected hero ticket, soften foreground crests so
+                // foreground saved/empty slabs still ripple gracefully without blocking the hero ticket's title!
+                const double multiCrest = (w1 * 0.72 + w2 * 0.28);
+                double crestScale = 1.18;
+                if (laneRel == 0 && m_ticketCount > 0 && absRow > ticketSlotRow(m_selectedIndex)) {
+                    crestScale = hasTicket ? 0.24 : 0.44;
                 }
-                lift += std::clamp(scrollCrest, -0.35, 0.92) * m_pulseGain;
+                waveLift += env * (multiCrest * multiCrest * crestScale) * m_pulseGain;
             }
 
             // Concentric selection / incoming ticket landing ripples
@@ -1284,13 +1381,19 @@ void RhineArchiveItem::rebuildSceneGeometry() {
                     const double dist = std::hypot(absRow - wv.row, laneRel * 2.2);
                     ripple += baselineSelectionWave(dist, age) * wv.strength;
                 }
-                lift += std::clamp(ripple, -0.45, 0.95) * m_pulseGain;
+                waveLift += std::clamp(ripple, -0.42, 0.95) * m_pulseGain;
             }
 
-            if (isSel) {
-                lift = std::max(lift, m_lift.value);
-            } else if (hasTicket && m_hoverLifts.contains(tIdx)) {
-                lift += m_hoverLifts.value(tIdx) * 0.65;
+            // Soft-knee saturation on empty-slab waves so pointer+wave stays STRICTLY highest among waves (~1.37)
+            // yet respectfully below the elevated hero ticket (2.15) with sculpted architectural proportions!
+            if (!hasTicket && waveLift > 0.0) {
+                waveLift = 1.58 * std::tanh(waveLift / 1.58);
+            }
+
+            // Selected hero & saved tickets ALSO ride the connected waves smoothly (NEVER frozen dead like a rock!)
+            double lift = baseLift + (isSel ? (waveLift * 0.48) : waveLift);
+            if (!isSel && hasTicket && m_hoverLifts.contains(tIdx)) {
+                lift += m_hoverLifts.value(tIdx) * 0.45;
             }
 
             const double depth = (wx - cam.pos.x) * cam.fwd.x + (lift - cam.pos.y) * cam.fwd.y + (wz - cam.pos.z) * cam.fwd.z;
@@ -1351,8 +1454,8 @@ void RhineArchiveItem::rebuildSceneGeometry() {
                  pAoR.x,   pAoR.y,   aoCol, aoBaseAlpha,
                  pAoL.x,   pAoL.y,   aoCol, aoBaseAlpha);
 
-        // 2. Front broad frosted polymer face (+Z) — physical studio key-light illumination as slabs rise!
-        const double elevLight = std::clamp(sl.wy * 0.30 + (sl.ticketIdx >= 0 ? 0.28 : 0.0), 0.0, 0.78);
+        // 2. Front broad frosted polymer face (+Z) — physical studio key-light illumination catching every rising wave crest!
+        const double elevLight = std::clamp(sl.wy * 0.38 + (sl.ticketIdx >= 0 ? 0.26 : 0.0), 0.0, 0.85);
         const Rgb baseFT = lerpRgb(frontTopL, frontTopD, dk);
         const Rgb baseFM = lerpRgb(frontMidL, frontMidD, dk);
         const Rgb baseFB = lerpRgb(frontBotL, frontBotD, dk);

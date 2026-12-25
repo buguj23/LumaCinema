@@ -435,9 +435,12 @@ Item {
     }
 
     // Unified Wheel & Two-Finger Touchpad Scroll Handler
-    //   - Vertical (mouse wheel / middle wheel / 2-finger Y): bold front-to-back traveling wave (1 -> 2 -> 3!)
+    //   - Vertical (mouse wheel / middle wheel / 2-finger Y): staggered alternating ~1s glides + multi-segment waves
     //   - Horizontal (2-finger X): 1:1 peel straight into Folia Storyboard Wall!
     property real wheelRowAccum: 0.0
+    property real wheelWaveAccum: 0.0
+    property int wheelLastDir: 0
+    property double wheelLastWaveMs: 0
 
     WheelHandler {
         id: unifiedWheelHandler
@@ -475,9 +478,23 @@ Item {
             if (walletView.pageIndex === 0 && Math.abs(dy) > 0) {
                 var norm = hasPixel ? (-dy / 48.0) : (-dy / 120.0)
                 var dir = norm >= 0 ? 1 : -1
-                rhineArchive.impulseScrollWave(norm, dir)
 
                 if (hasPixel) {
+                    var nowMs = Date.now()
+                    if (dir !== walletView.wheelLastDir || (nowMs - walletView.wheelLastWaveMs) > 220) {
+                        // Instant 0ms response on first pixel of a 2-finger touchpad swipe (or direction reversal)
+                        walletView.wheelWaveAccum = 0.0
+                        walletView.wheelLastDir = dir
+                        walletView.wheelLastWaveMs = nowMs
+                        rhineArchive.impulseScrollWave(dir * 1.0, dir)
+                    } else {
+                        walletView.wheelWaveAccum += norm
+                        if (Math.abs(walletView.wheelWaveAccum) >= 0.60) {
+                            walletView.wheelWaveAccum = 0.0
+                            walletView.wheelLastWaveMs = nowMs
+                            rhineArchive.impulseScrollWave(dir * 0.9, dir)
+                        }
+                    }
                     walletView.wheelRowAccum += norm
                     if (Math.abs(walletView.wheelRowAccum) >= 0.72) {
                         var step = walletView.wheelRowAccum > 0 ? 1 : -1
@@ -485,6 +502,7 @@ Item {
                         walletView.stepSelectionClamped(step)
                     }
                 } else {
+                    rhineArchive.impulseScrollWave(norm, dir)
                     walletView.stepSelectionClamped(dir)
                 }
                 ev.accepted = true

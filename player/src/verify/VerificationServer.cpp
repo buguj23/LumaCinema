@@ -2,12 +2,15 @@
 #include "backend/MpvPlayerController.hpp"
 #include "core/UrlSanitizer.hpp"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QMouseEvent>
+#include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 #include <memory>
@@ -292,6 +295,22 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
         } else if (action == QStringLiteral("resize_window") && m_window) {
             m_window->resize(params.value(QStringLiteral("width")).toInt(1280),
                              params.value(QStringLiteral("height")).toInt(780));
+        } else if (action == QStringLiteral("inject_mouse_move") && m_window) {
+            const QPointF pos(params.value(QStringLiteral("x")).toDouble(),
+                              params.value(QStringLiteral("y")).toDouble());
+            QMouseEvent ev(QEvent::MouseMove, pos, m_window->mapToGlobal(pos),
+                           Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(m_window, &ev);
+        } else if (action == QStringLiteral("inject_wheel") && m_window) {
+            const QPointF pos(params.value(QStringLiteral("x")).toDouble(m_window->width() * 0.5),
+                              params.value(QStringLiteral("y")).toDouble(m_window->height() * 0.5));
+            const QPoint pixelDelta(params.value(QStringLiteral("pixelX")).toInt(0),
+                                    params.value(QStringLiteral("pixelY")).toInt(0));
+            const QPoint angleDelta(params.value(QStringLiteral("angleX")).toInt(0),
+                                    params.value(QStringLiteral("angleY")).toInt(-120));
+            QWheelEvent ev(pos, m_window->mapToGlobal(pos), pixelDelta, angleDelta,
+                           Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+            QCoreApplication::sendEvent(m_window, &ev);
         } else {
             recognized = false;
         }
