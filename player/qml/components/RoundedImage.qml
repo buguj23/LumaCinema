@@ -43,7 +43,7 @@ Item {
         var s = root.source ? String(root.source) : ""
         if (s.length === 0 || root.width < 2 || root.height < 2) return ""
         if (s.indexOf("file://") === 0) {
-            var localPath = s.slice(7)
+            let localPath = s.slice(7)
             return "image://rounded/" + root.bucketRadius
                  + "/" + root.bucketW + "x" + root.bucketH
                  + "/" + encodeURIComponent(localPath)

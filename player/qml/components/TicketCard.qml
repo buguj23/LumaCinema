@@ -108,8 +108,8 @@ Item {
         if (len === 0) return []
         var target = Math.min(32, len)
         var out = []
-        for (var i = 0; i < target; ++i) {
-            var idx = (target === 1) ? 0 : Math.floor(i * (len - 1) / (target - 1))
+        for (let i = 0; i < target; ++i) {
+            let idx = (target === 1) ? 0 : Math.floor(i * (len - 1) / (target - 1))
             out.push(String(raw[idx]))
         }
         return out
@@ -118,14 +118,14 @@ Item {
         var list = barcodeSamples
         var best = ""
         var bestScore = -1.0
-        for (var i = 0; i < list.length; ++i) {
-            var s = list[i]
+        for (let i = 0; i < list.length; ++i) {
+            let s = list[i]
             if (s.length < 7 || s[0] !== "#") continue
-            var c = Qt.color(s)
-            var mx = Math.max(c.r, c.g, c.b), mn = Math.min(c.r, c.g, c.b)
-            var l = (mx + mn) * 0.5
-            var sat = (mx - mn < 0.001) ? 0.0 : ((mx - mn) / (1.0 - Math.abs(2.0 * l - 1.0)))
-            var score = sat * Math.max(0.05, 1.0 - Math.abs(l - 0.46) * 1.9)
+            let c = Qt.color(s)
+            let mx = Math.max(c.r, c.g, c.b), mn = Math.min(c.r, c.g, c.b)
+            let l = (mx + mn) * 0.5
+            let sat = (mx - mn < 0.001) ? 0.0 : ((mx - mn) / (1.0 - Math.abs(2.0 * l - 1.0)))
+            let score = sat * Math.max(0.05, 1.0 - Math.abs(l - 0.46) * 1.9)
             if (score > bestScore) { bestScore = score; best = s }
         }
         return best.length > 0 ? best : "#c8a566"
@@ -458,7 +458,7 @@ Item {
                         ctx.clearRect(0, 0, width, height)
                         ctx.fillStyle = strokeCol
                         ctx.globalAlpha = 0.72
-                        for (var x = 0; x < width; x += 10) {
+                        for (let x = 0; x < width; x += 10) {
                             ctx.fillRect(x, 0, 5, 1)
                         }
                     }

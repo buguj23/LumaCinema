@@ -23,8 +23,8 @@ Item {
         var n = actions.length
         if (n <= 0) { selectedIndex = -1; return }
         var start = selectedIndex < 0 ? (delta > 0 ? -1 : n) : selectedIndex
-        for (var step = 1; step <= n; ++step) {
-            var idx = (start + delta * step + n * 4) % n
+        for (let step = 1; step <= n; ++step) {
+            let idx = (start + delta * step + n * 4) % n
             if (actions[idx] && !actions[idx].separator) {
                 selectedIndex = idx
                 return
@@ -91,6 +91,7 @@ Item {
             Repeater {
                 model: menuRoot.actions
                 Item {
+                    id: itemObj101
                     required property int index
                     required property var modelData
                     readonly property bool highlighted: actMa.containsMouse || menuRoot.selectedIndex === index
@@ -98,7 +99,7 @@ Item {
                     height: modelData.separator ? 9 : 30
 
                     Rectangle {
-                        visible: !!modelData.separator
+                        visible: !!itemObj101.modelData.separator
                         anchors.verticalCenter: parent.verticalCenter
                         width: parent.width - 12
                         anchors.horizontalCenter: parent.horizontalCenter
@@ -107,10 +108,10 @@ Item {
                     }
 
                     Rectangle {
-                        visible: !modelData.separator
+                        visible: !itemObj101.modelData.separator
                         anchors.fill: parent
                         radius: 7
-                        color: parent.highlighted ? (modelData.danger ? "#26ef4444" : Theme.bgControl) : "transparent"
+                        color: parent.highlighted ? (itemObj101.modelData.danger ? "#26ef4444" : Theme.bgControl) : "transparent"
 
                         Row {
                             anchors.left: parent.left; anchors.leftMargin: 10
@@ -119,15 +120,15 @@ Item {
                             spacing: 9
 
                             VectorIcon {
-                                visible: !!(modelData.icon && modelData.icon.length > 0)
-                                name: modelData.icon || ""
+                                visible: !!(itemObj101.modelData.icon && itemObj101.modelData.icon.length > 0)
+                                name: itemObj101.modelData.icon || ""
                                 size: 14
-                                color: modelData.danger ? "#ef4444" : Theme.ink2
+                                color: itemObj101.modelData.danger ? "#ef4444" : Theme.ink2
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                             Text {
-                                text: modelData.label || ""
-                                color: modelData.danger ? "#ef4444" : Theme.ink1
+                                text: itemObj101.modelData.label || ""
+                                color: itemObj101.modelData.danger ? "#ef4444" : Theme.ink1
                                 font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
                                 elide: Text.ElideRight
                                 width: parent.width - 24
@@ -140,9 +141,9 @@ Item {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onEntered: menuRoot.selectedIndex = index
+                            onEntered: menuRoot.selectedIndex = itemObj101.index
                             onClicked: {
-                                var fn = modelData.callback
+                                var fn = itemObj101.modelData.callback
                                 menuRoot.dismiss()
                                 if (fn) fn()
                             }

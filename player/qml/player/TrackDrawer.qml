@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 // Tabbed Subtitle / Dual-Sub / Audio / Picture / Chapters Drawer
 // Tactile pill steppers, honest SDR/ASS hints, and keyboard-accessible style pickers.
@@ -20,12 +19,12 @@ GlassIsland {
         var parts = []
         if (m.title && String(m.title).trim().length > 0) parts.push(String(m.title).trim())
         if (m.lang && String(m.lang).trim().length > 0) {
-            var langStr = String(m.lang).trim().toUpperCase()
+            let langStr = String(m.lang).trim().toUpperCase()
             if (parts.length === 0 || parts[0].toUpperCase().indexOf(langStr) < 0) parts.push(langStr)
         }
         if (m.codec && String(m.codec).trim().length > 0) parts.push(String(m.codec).trim().toUpperCase())
         if (m["demux-channel-count"] && Number(m["demux-channel-count"]) > 0) {
-            var ch = Number(m["demux-channel-count"])
+            let ch = Number(m["demux-channel-count"])
             parts.push(ch === 2 ? "2.0" : (ch === 6 ? "5.1" : (ch === 8 ? "7.1" : (ch + "ch"))))
         }
         if (m.forced) parts.push("强制")
@@ -281,9 +280,9 @@ GlassIsland {
                                     Keys.onSpacePressed: activate()
                                     Text {
                                         id: sfLbl; anchors.centerIn: parent
-                                        text: modelData.label
-                                        color: sel ? "#090a0c" : "#cfd5e0"
-                                        font.pixelSize: 11; font.weight: sel ? Font.DemiBold : Font.Normal
+                                        text: sfBtn.modelData.label
+                                        color: sfBtn.sel ? "#090a0c" : "#cfd5e0"
+                                        font.pixelSize: 11; font.weight: sfBtn.sel ? Font.DemiBold : Font.Normal
                                     }
                                     MouseArea {
                                         id: sfMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor

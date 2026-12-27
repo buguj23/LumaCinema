@@ -197,7 +197,8 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     m_ipcPath = runtimeDir + QStringLiteral("/lumacinema-direct-%1-%2.sock").arg(pid).arg(gen);
     QFile::remove(m_ipcPath);
 
-    const bool useVsInterp = (p.interpolationMode == QStringLiteral("mvtools") || p.interpolationMode == QStringLiteral("rife"))
+    const bool useVsInterp = (p.interpolationMode == QStringLiteral("mvtools") || p.interpolationMode == QStringLiteral("rife")
+                              || p.interpolationMode == QStringLiteral("nvof"))
                              && !p.interpScriptFile.isEmpty()
                              && QFileInfo::exists(p.interpScriptFile);
     const QString effectiveHwdec = !p.hwdecEnabled
@@ -390,8 +391,9 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
              << QStringLiteral("--interpolation=yes")
              << QStringLiteral("--tscale=oversample");
     } else if (useVsInterp) {
-        const bool isRife = (p.interpolationMode == QStringLiteral("rife"));
-        const QString vsFilter = isRife
+        const bool singleThreadedVs = (p.interpolationMode == QStringLiteral("rife")
+                                       || p.interpolationMode == QStringLiteral("nvof"));
+        const QString vsFilter = singleThreadedVs
             ? QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=1").arg(p.interpScriptFile)
             : QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=2").arg(p.interpScriptFile);
         QString fullVs = vsFilter;

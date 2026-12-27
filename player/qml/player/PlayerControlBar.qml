@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 // LumaCinema v0.4 — IINA-Grade Floating Cinema Control Pill
 // - Single-layer darkroom obsidian surface (ZERO 4-pass GPU MultiEffect blur -> silky 4K60 P99!)
@@ -32,24 +31,24 @@ Item {
         var cur = Player.currentPath || ""
         if (cur.length > 0 && Hub) {
             // 1. Check tickets first (contains full 96-slice Oklab Movie Barcode!)
-            var tks = Hub.tickets || []
-            for (var i = 0; i < tks.length; ++i) {
+            let tks = Hub.tickets || []
+            for (let i = 0; i < tks.length; ++i) {
                 if (tks[i] && tks[i].path === cur && tks[i].barcode && tks[i].barcode.length >= 4) {
                     return tks[i].barcode
                 }
             }
             // 2. Check Frame Scrapbook stills for this film (5-color Oklab palettes!)
-            var scraps = Hub.scrapbookFrames || []
-            for (var s = 0; s < scraps.length; ++s) {
+            let scraps = Hub.scrapbookFrames || []
+            for (let s = 0; s < scraps.length; ++s) {
                 if (scraps[s] && scraps[s].mediaPath === cur && scraps[s].palette && scraps[s].palette.length >= 2) {
                     return scraps[s].palette
                 }
             }
             // 3. Fall back to library item ambient accentColor (synthesizes a rich darkroom tonal ramp)
-            var lib = Hub.allLibraryItems || Hub.libraryItems || []
-            for (var j = 0; j < lib.length; ++j) {
+            let lib = Hub.allLibraryItems || Hub.libraryItems || []
+            for (let j = 0; j < lib.length; ++j) {
                 if (lib[j] && lib[j].path === cur && lib[j].accentColor && /^#[0-9a-fA-F]{6}$/.test(lib[j].accentColor)) {
-                    var c = Qt.color(lib[j].accentColor)
+                    let c = Qt.color(lib[j].accentColor)
                     return [
                         Qt.darker(c, 1.55).toString(),
                         c.toString(),
@@ -146,8 +145,8 @@ Item {
     function chapterNameAt(sec) {
         if (!Player.chapters || Player.chapters.length === 0) return ""
         var title = ""
-        for (var i = 0; i < Player.chapters.length; ++i) {
-            var ch = Player.chapters[i]
+        for (let i = 0; i < Player.chapters.length; ++i) {
+            let ch = Player.chapters[i]
             if ((ch.time || 0) <= sec) title = ch.title || ("章节 " + (i + 1))
             else break
         }
@@ -191,8 +190,8 @@ Item {
         border.color: Theme.blurDisabled ? "#40ffffff" : "#2cffffff"
         transformOrigin: Item.BottomRight
         scale: isOpen ? 1.0 : 0.95
-        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
-        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: morePopover.isOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: morePopover.isOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
 
         HoverHandler {
             id: moreHover
@@ -221,19 +220,20 @@ Item {
                     Repeater {
                         model: [0.75, 1.0, 1.25, 1.5, 2.0]
                         Rectangle {
+                            id: speedChip
                             required property real modelData
-                            readonly property bool sel: Math.round(Player.speed * 100) === Math.round(modelData * 100)
+                            readonly property bool sel: Math.round(Player.speed * 100) === Math.round(speedChip.modelData * 100)
                             width: Math.floor((parent.width - 16) / 5); height: 26; radius: 6
                             color: sel ? "#f5f4f0" : (spMa.containsMouse ? "#24ffffff" : "#14ffffff")
                             Text {
                                 anchors.centerIn: parent
-                                text: Theme.formatSpeed(modelData)
-                                color: sel ? "#090a0c" : "#d8dce4"
-                                font.family: Theme.fontMono; font.pixelSize: 10; font.weight: sel ? Font.Bold : Font.Normal
+                                text: Theme.formatSpeed(speedChip.modelData)
+                                color: speedChip.sel ? "#090a0c" : "#d8dce4"
+                                font.family: Theme.fontMono; font.pixelSize: 10; font.weight: speedChip.sel ? Font.Bold : Font.Normal
                             }
                             MouseArea {
                                 id: spMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: Player.setSpeed(modelData)
+                                onClicked: Player.setSpeed(speedChip.modelData)
                             }
                         }
                     }
@@ -392,6 +392,7 @@ Item {
 
                     // Hover Frame Thumbnail + Time + Chapter Preview Bubble
                     Rectangle {
+                        id: previewBubble
                         visible: (scrubMa.containsMouse || bar.scrubbing) && Player.duration > 0
                         z: 40
                         readonly property real hoverSec: bar.hoverRatio * Player.duration
@@ -421,7 +422,7 @@ Item {
                             anchors.centerIn: parent
                             spacing: 4
                             RoundedImage {
-                                visible: parent.parent.hasThumb
+                                visible: previewBubble.hasThumb
                                 width: 156; height: 88; radius: 5
                                 source: bar.previewThumbPath.length > 0 ? ("file://" + bar.previewThumbPath) : ""
                                 maxDecodeWidth: 240
@@ -483,8 +484,8 @@ Item {
                                     if (!dna || dna.length === 0 || width <= 0) return
                                     var grad = ctx.createLinearGradient(0, 0, width, 0)
                                     var n = dna.length
-                                    for (var i = 0; i < n; ++i) {
-                                        var stop = n === 1 ? 0.0 : (i / (n - 1))
+                                    for (let i = 0; i < n; ++i) {
+                                        let stop = n === 1 ? 0.0 : (i / (n - 1))
                                         grad.addColorStop(stop, String(dna[i]))
                                     }
                                     ctx.fillStyle = grad
@@ -572,7 +573,7 @@ Item {
                         onExited: previewDebounce.stop()
                         onReleased: function(mouse) {
                             if (bar.scrubbing && Player.duration > 0) {
-                                var r = Math.min(1.0, Math.max(0.0, mouse.x / Math.max(1, width)))
+                                let r = Math.min(1.0, Math.max(0.0, mouse.x / Math.max(1, width)))
                                 bar.scrubRatio = r
                                 seekThrottle.stop()
                                 bar.pendingSeekSec = -1
@@ -750,7 +751,7 @@ Item {
                             return Player.chapterTitle
                         }
                         if (Player.isAudioOnly) {
-                            var aParts = []
+                            let aParts = []
                             if (Player.mediaInfo.audioCodec) aParts.push(Player.mediaInfo.audioCodec.toUpperCase())
                             if ((Player.mediaInfo.audioSampleRate || 0) > 0) aParts.push(((Player.mediaInfo.audioSampleRate || 0) / 1000.0).toFixed(1) + " kHz")
                             if ((Player.mediaInfo.audioBitDepth || 0) > 0) aParts.push(Player.mediaInfo.audioBitDepth + "-bit")
@@ -758,17 +759,17 @@ Item {
                             return aParts.length > 0 ? aParts.join(" · ") : "Hi-Res Audio"
                         }
                         if ((Player.mediaInfo.width || 0) > 0) {
-                            var parts = [Player.mediaInfo.width + "×" + Player.mediaInfo.height, Player.hwdecActive || "software"]
+                            let parts = [Player.mediaInfo.width + "×" + Player.mediaInfo.height, Player.hwdecActive || "software"]
                             if (Player.chapters.length > 0 && Player.chapterIndex >= 0) {
                                 parts.unshift("第 " + (Player.chapterIndex + 1) + "/" + Player.chapters.length + " 章")
                             } else if (Player.videoBitrateKbps > 0.1) {
-                                var est = !!(Player.liveStats.bitrateEstimated || Player.mediaInfo.bitrateEstimated)
-                                var brStr = Player.videoBitrateKbps >= 1000.0
+                                let est = !!(Player.liveStats.bitrateEstimated || Player.mediaInfo.bitrateEstimated)
+                                let brStr = Player.videoBitrateKbps >= 1000.0
                                             ? ((Player.videoBitrateKbps / 1000.0).toFixed(1) + " Mbps")
                                             : (Math.round(Player.videoBitrateKbps) + " kbps")
                                 parts.push((est ? "~" : "") + brStr)
                             } else if ((Player.mediaInfo.avgVideoBitrateKbps || 0) > 0.1) {
-                                var avgK = Player.mediaInfo.avgVideoBitrateKbps
+                                let avgK = Player.mediaInfo.avgVideoBitrateKbps
                                 parts.push("~" + (avgK >= 1000.0 ? ((avgK / 1000.0).toFixed(1) + " Mbps") : (Math.round(avgK) + " kbps")))
                             }
                             return parts.join(" · ")

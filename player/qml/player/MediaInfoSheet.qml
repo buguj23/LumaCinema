@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 GlassIsland {
     id: sheet
@@ -33,12 +32,13 @@ GlassIsland {
     }
 
     component InfoRow: Row {
+        id: rowObj39
         property string k: ""
         property string v: ""
         width: infoCol.width
         spacing: 8
-        Text { text: k; color: "#a5adbd"; font.family: Theme.fontSans; font.pixelSize: 12; width: 66 }
-        Text { text: v; color: "#f3f5f8"; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.Wrap; width: infoCol.width - 74 }
+        Text { text: rowObj39.k; color: "#a5adbd"; font.family: Theme.fontSans; font.pixelSize: 12; width: 66 }
+        Text { text: rowObj39.v; color: "#f3f5f8"; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.Wrap; width: infoCol.width - 74 }
     }
 
     Flickable {

@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 // LumaCinema v0.6 — Shift+I Live Playback Telemetry HUD & ARRI/Sony Venice Cinema Viewfinder
 Rectangle {
@@ -71,12 +70,13 @@ Rectangle {
     }
 
     component StatRow: Row {
+        id: statRow
         property string k: ""
         property string v: ""
         width: col.width
         spacing: 8
-        Text { text: k; color: "#8e96a6"; font.family: Theme.fontSans; font.pixelSize: 11; width: 66 }
-        Text { text: v; color: "#f1f4f9"; font.family: Theme.fontMono; font.pixelSize: 10; width: col.width - 74; elide: Text.ElideRight }
+        Text { text: statRow.k; color: "#8e96a6"; font.family: Theme.fontSans; font.pixelSize: 11; width: 66 }
+        Text { text: statRow.v; color: "#f1f4f9"; font.family: Theme.fontMono; font.pixelSize: 10; width: col.width - 74; elide: Text.ElideRight }
     }
 
     Column {
@@ -152,7 +152,7 @@ Rectangle {
                         var samples = Player.bitrateHistory || []
                         if (samples.length < 2) return
                         var maxV = 100.0
-                        for (var i = 0; i < samples.length; ++i) {
+                        for (let i = 0; i < samples.length; ++i) {
                             if (samples[i] > maxV) maxV = samples[i]
                         }
                         var topPad = 16
@@ -166,9 +166,9 @@ Rectangle {
                         ctx.stroke()
 
                         ctx.beginPath()
-                        for (var j = 0; j < samples.length; ++j) {
-                            var px = (j / Math.max(1, samples.length - 1)) * width
-                            var py = topPad + plotH - (Math.min(samples[j], maxV) / maxV) * plotH
+                        for (let j = 0; j < samples.length; ++j) {
+                            let px = (j / Math.max(1, samples.length - 1)) * width
+                            let py = topPad + plotH - (Math.min(samples[j], maxV) / maxV) * plotH
                             if (j === 0) ctx.moveTo(px, py)
                             else ctx.lineTo(px, py)
                         }
@@ -187,7 +187,7 @@ Rectangle {
                         anchors.centerIn: parent
                         text: {
                             if (Player.isAudioOnly) {
-                                var aK = Player.liveStats.audioBitrateKbps || Player.mediaInfo.audioBitrateKbps || 0
+                                let aK = Player.liveStats.audioBitrateKbps || Player.mediaInfo.audioBitrateKbps || 0
                                 if (aK >= 1000.0) return (aK / 1000.0).toFixed(2) + " Mbps (音频)"
                                 if (aK > 0.1) return Math.round(aK) + " kbps (音频)"
                                 return "采样中…"
@@ -324,6 +324,7 @@ Rectangle {
                                 { idx: 5, lbl: "Rs" }
                             ]
                             Item {
+                                id: chBar
                                 required property var modelData
                                 width: (parent.width - 40) / 6
                                 height: 56
@@ -337,15 +338,15 @@ Rectangle {
                                         clip: true
                                         Rectangle {
                                             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                                            height: Math.max(2, parent.height * parent.parent.parent.lvl)
+                                            height: Math.max(2, parent.height * chBar.lvl)
                                             radius: 2
-                                            color: parent.parent.parent.lvl > 0.88 ? "#ef4444"
-                                                 : (parent.parent.parent.lvl > 0.68 ? "#f59e0b" : "#34d399")
+                                            color: chBar.lvl > 0.88 ? "#ef4444"
+                                                 : (chBar.lvl > 0.68 ? "#f59e0b" : "#34d399")
                                         }
                                     }
                                     Text {
                                         width: parent.width; horizontalAlignment: Text.AlignHCenter
-                                        text: modelData.lbl
+                                        text: chBar.modelData.lbl
                                         color: "#8e96a6"; font.family: Theme.fontMono; font.pixelSize: 8
                                     }
                                 }
@@ -384,6 +385,7 @@ Rectangle {
                             { id: "4:3",  label: "4:3" }
                         ]
                         Rectangle {
+                            id: agChip
                             required property var modelData
                             readonly property bool active: hud.aspectGuide === modelData.id
                             height: 22; width: agTxt.implicitWidth + 12; radius: 5
@@ -391,15 +393,15 @@ Rectangle {
                             border.width: 1; border.color: active ? "#99e8b44c" : "#22ffffff"
                             Text {
                                 id: agTxt; anchors.centerIn: parent
-                                text: modelData.label
-                                color: active ? "#fde68a" : "#cbd5e1"
-                                font.family: Theme.fontMono; font.pixelSize: 9; font.weight: active ? Font.Bold : Font.Normal
+                                text: agChip.modelData.label
+                                color: agChip.active ? "#fde68a" : "#cbd5e1"
+                                font.family: Theme.fontMono; font.pixelSize: 9; font.weight: agChip.active ? Font.Bold : Font.Normal
                             }
                             MouseArea {
                                 id: agMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    hud.aspectGuide = modelData.id
-                                    hud.aspectGuidePicked(modelData.id)
+                                    hud.aspectGuide = agChip.modelData.id
+                                    hud.aspectGuidePicked(agChip.modelData.id)
                                 }
                             }
                         }

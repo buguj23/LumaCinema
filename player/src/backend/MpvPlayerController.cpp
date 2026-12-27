@@ -393,6 +393,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     }
     m_mvtoolsAvailable = probeMvtoolsAvailable();
     m_rifeAvailable = probeRifeAvailable();
+    m_nvofAvailable = probeNvofAvailable();
     refreshCustomShaders();
 }
 
@@ -626,9 +627,19 @@ void MpvPlayerController::applyHwDecRouting(const QString &codec) {
     }
     const bool isNvidia = m_vulkan && m_vulkan->primaryGpuName().contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
     const bool vkVideo = m_vulkan && (codec.isEmpty() ? m_vulkan->supportsVulkanVideo() : m_vulkan->supportsVulkanVideoCodec(codec));
-    const auto decision = HwDecRouter::decide(
+    auto decision = HwDecRouter::decide(
         m_directHdrActive ? RenderBackendMode::CinemaDirectWaylandVk : RenderBackendMode::EmbeddedQtGL,
         codec, isNvidia, vkVideo);
+    const bool glRhiFallback = (qgetenv("QSG_RHI_BACKEND").trimmed().toLower() == "opengl");
+    if (glRhiFallback && !m_directHdrActive) {
+        // Qt's OpenGL QRhi context cannot safely share CUDA/EGL hardware-decoder surfaces
+        // with libmpv's raw GL renderer here: nvdec/nvdec-copy frames visibly corrupt after
+        // the first presents while software-decoded frames render pixel-perfect. The default
+        // Vulkan zero-copy path keeps NVDEC/VA-API enabled; only this compatibility fallback
+        // disables hardware decode.
+        decision.hwdecOption = QStringLiteral("no");
+        decision.reason = QStringLiteral("OpenGL RHI compatibility fallback: software decode (Vulkan path keeps hardware decoding)");
+    }
     m_hwdecReason = decision.reason;
     mpv_set_property_string(m_mpv, "hwdec", decision.hwdecOption.toUtf8().constData());
 }
@@ -1874,6 +1885,9 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     if (m_interpolationMode == QStringLiteral("rife") && m_rifeAvailable) {
         p.interpScriptFile = shaderPath(QStringLiteral("luma_rife_interp.vpy"));
         p.interpColorUserData = buildH273ColorUserData();
+    } else if (m_interpolationMode == QStringLiteral("nvof") && m_nvofAvailable) {
+        p.interpScriptFile = shaderPath(QStringLiteral("luma_nvof_interp.vpy"));
+        p.interpColorUserData = buildH273ColorUserData();
     } else {
         p.interpScriptFile = shaderPath(QStringLiteral("luma_mvtools_interp.vpy"));
         p.interpColorUserData = buildH273ColorUserData();
@@ -2065,6 +2079,28 @@ bool MpvPlayerController::probeRifeAvailable() {
     return false;
 }
 
+bool MpvPlayerController::probeNvofAvailable() const {
+    if (QStandardPaths::findExecutable(QStringLiteral("vspipe")).isEmpty()) return false;
+    if (!QFileInfo::exists(shaderPath(QStringLiteral("luma_nvof_interp.vpy")))) return false;
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QStringList pluginPaths;
+    const QString envPlugin = qEnvironmentVariable("LUMA_NVOF_PLUGIN").trimmed();
+    if (!envPlugin.isEmpty()) pluginPaths << envPlugin;
+    pluginPaths << appDir + QStringLiteral("/libluma_nvof.so")
+                << appDir + QStringLiteral("/../lib/lumacinema/libluma_nvof.so")
+                << appDir + QStringLiteral("/../lib64/lumacinema/libluma_nvof.so")
+                << QStringLiteral("/usr/local/lib/lumacinema/libluma_nvof.so")
+                << QStringLiteral("/usr/lib/lumacinema/libluma_nvof.so")
+                << QStringLiteral("/usr/lib64/lumacinema/libluma_nvof.so")
+                << QStringLiteral("/usr/local/lib/vapoursynth/libluma_nvof.so")
+                << QStringLiteral("/usr/lib/vapoursynth/libluma_nvof.so")
+                << QStringLiteral("/usr/lib64/vapoursynth/libluma_nvof.so");
+    for (const QString &p : pluginPaths) {
+        if (!p.isEmpty() && QFileInfo::exists(p)) return true;
+    }
+    return false;
+}
+
 QString MpvPlayerController::buildH273ColorUserData() const {
     const QString cm = m_mediaInfo.value(QStringLiteral("colormatrix")).toString().toLower();
     const QString pr = m_mediaInfo.value(QStringLiteral("primaries")).toString().toLower();
@@ -2186,6 +2222,18 @@ void MpvPlayerController::applyInterpolationMode() {
                                            .arg(script, buildH273ColorUserData());
                 m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(vfSpec)});
             }
+        } else if (m_interpolationMode == QStringLiteral("nvof") && m_nvofAvailable) {
+            const QString script = shaderPath(QStringLiteral("luma_nvof_interp.vpy"));
+            if (QFileInfo::exists(script)) {
+                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("interpolation"), false});
+                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-sync"), QStringLiteral("audio")});
+                if (m_hwdecEnabled) {
+                    m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hwdec"), QStringLiteral("nvdec-copy,vaapi-copy,auto-copy")});
+                }
+                const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=1:user-data=%2")
+                                           .arg(script, buildH273ColorUserData());
+                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(vfSpec)});
+            }
         } else if (m_interpolationMode == QStringLiteral("mvtools") && m_mvtoolsAvailable) {
             const QString script = shaderPath(QStringLiteral("luma_mvtools_interp.vpy"));
             if (QFileInfo::exists(script)) {
@@ -2248,6 +2296,20 @@ void MpvPlayerController::applyInterpolationMode() {
         mpv_set_property_string(m_mpv, "tscale", "oversample");
         showOsd(QStringLiteral("RIFE 需在「HDR 直出」独立进程下运行 · 已平滑回退防抖动"));
         return;
+    } else if (m_interpolationMode == QStringLiteral("nvof") && m_nvofAvailable) {
+        const QString script = shaderPath(QStringLiteral("luma_nvof_interp.vpy"));
+        if (QFileInfo::exists(script)) {
+            mpv_set_property_string(m_mpv, "interpolation", "no");
+            mpv_set_property_string(m_mpv, "video-sync", "audio");
+            mpv_set_property_string(m_mpv, "display-fps-override", "0");
+            if (m_hwdecEnabled) {
+                mpv_set_property_string(m_mpv, "hwdec", "nvdec-copy,vaapi-copy,auto-copy");
+            }
+            const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=1:user-data=%2")
+                                       .arg(script, buildH273ColorUserData());
+            mpv_set_property_string(m_mpv, "vf", composeVf(vfSpec).toUtf8().constData());
+            return;
+        }
     } else if (m_interpolationMode == QStringLiteral("mvtools") && m_mvtoolsAvailable) {
         const QString script = shaderPath(QStringLiteral("luma_mvtools_interp.vpy"));
         if (QFileInfo::exists(script)) {
@@ -2550,11 +2612,17 @@ void MpvPlayerController::setShaderPreset(const QString &preset) {
 void MpvPlayerController::setInterpolationMode(const QString &mode) {
     QString norm = mode;
     if (norm != QStringLiteral("off") && norm != QStringLiteral("oversample")
-        && norm != QStringLiteral("mvtools") && norm != QStringLiteral("rife")) {
+        && norm != QStringLiteral("mvtools") && norm != QStringLiteral("rife")
+        && norm != QStringLiteral("nvof")) {
         norm = QStringLiteral("off");
     }
     if (norm == QStringLiteral("rife") && !m_rifeAvailable) {
         showOsd(QStringLiteral("未检测到 RIFE 运行时，已回退原生防抖动"));
+        norm = QStringLiteral("oversample");
+    }
+    if (norm == QStringLiteral("nvof") && (!m_nvofAvailable
+        || (m_vulkan && m_vulkan->initialized() && !m_vulkan->supportsNvOpticalFlow()))) {
+        showOsd(QStringLiteral("未检测到 NVIDIA VK_NV_optical_flow 硬件/插件，已回退原生防抖动"));
         norm = QStringLiteral("oversample");
     }
     if (norm == QStringLiteral("mvtools") && !m_mvtoolsAvailable) {
@@ -2570,6 +2638,7 @@ void MpvPlayerController::setInterpolationMode(const QString &mode) {
         {QStringLiteral("oversample"), QStringLiteral("原生防抖动 (tscale=oversample)")},
         {QStringLiteral("mvtools"), QStringLiteral("MVTools 16-bit 光流 60fps 补帧")},
         {QStringLiteral("rife"), QStringLiteral("RIFE 4.26/4.25 光流补帧（SDR）")},
+        {QStringLiteral("nvof"), QStringLiteral("NVOF 硬件光流补帧 (VK_NV_optical_flow)")},
     };
     if (norm == QStringLiteral("rife") && m_shaderPreset == QStringLiteral("artcnn")
         && m_vulkan && m_vulkan->initialized() && !m_vulkan->heavyAiAllowed()) {
@@ -2990,7 +3059,8 @@ void MpvPlayerController::drainMpvEvents() {
             autoDiscoverExternalSubtitles();
             refreshVideoRect();
             applySubtitleStyle();
-            if (m_interpolationMode == QStringLiteral("rife") || m_interpolationMode == QStringLiteral("mvtools")) {
+            if (m_interpolationMode == QStringLiteral("rife") || m_interpolationMode == QStringLiteral("mvtools")
+                || m_interpolationMode == QStringLiteral("nvof")) {
                 applyInterpolationMode();
             }
             syncTimers();
@@ -3006,7 +3076,8 @@ void MpvPlayerController::drainMpvEvents() {
             refreshMediaInfo();
             refreshTracksAndChapters();
             refreshVideoRect();
-            if ((m_interpolationMode == QStringLiteral("rife") || m_interpolationMode == QStringLiteral("mvtools"))
+            if ((m_interpolationMode == QStringLiteral("rife") || m_interpolationMode == QStringLiteral("mvtools")
+                 || m_interpolationMode == QStringLiteral("nvof"))
                 && buildH273ColorUserData() != prevH273) {
                 applyInterpolationMode();
             }

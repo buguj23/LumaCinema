@@ -3,10 +3,6 @@ import QtQuick
 import LumaCinema
 import QtQuick.Window
 import QtQuick.Dialogs
-import "theme"
-import "components"
-import "player"
-import "views"
 
 Window {
     id: win
@@ -75,18 +71,22 @@ Window {
         return f.hasOwnProperty("cursorPosition") || f.hasOwnProperty("selectionStart")
     }
 
-    readonly property bool forgeOpen: forgeLoader.item ? forgeLoader.item.open : false
+    readonly property var forgeItem: forgeLoader.item
+    readonly property var libItem: libLoader.item
+    readonly property var favItem: favLoader.item
+    readonly property var ticketsItem: ticketsLoader.item
+    readonly property bool forgeOpen: forgeItem ? forgeItem.open : false
 
     function openTicketForge(path, title, specs, sourceId, ts, quote) {
         forgeLoader.active = true
-        if (forgeLoader.item) {
-            forgeLoader.item.walletTargetX = topBarShell.walletTabCenterX()
-            forgeLoader.item.openFor(path, title, specs, sourceId, ts, quote)
+        if (forgeItem) {
+            forgeItem.walletTargetX = topBarShell.walletTabCenterX()
+            forgeItem.openFor(path, title, specs, sourceId, ts, quote)
         }
     }
 
     function dismissTicketForge() {
-        if (forgeLoader.item) forgeLoader.item.dismiss()
+        if (forgeItem) forgeItem.dismiss()
         Qt.callLater(function() { forgeLoader.active = false })
     }
 
@@ -94,9 +94,9 @@ Window {
                                       || win.forgeOpen
                                       || openUrlModal.open
                                       || ctxMenu.open
-                                      || (libLoader.item ? (libLoader.item.detailOpen || libLoader.item.showcaseOpen) : false)
-                                      || (favLoader.item ? favLoader.item.detailOpen : false)
-                                      || (ticketsLoader.item ? ticketsLoader.item.showcaseOpen : false)
+                                      || (libItem ? (libItem.detailOpen || libItem.showcaseOpen) : false)
+                                      || (favItem ? favItem.detailOpen : false)
+                                      || (ticketsItem ? ticketsItem.showcaseOpen : false)
 
     readonly property bool playerShortcutsReady: win.currentRoute === "player"
                                               && !win.isEditingText
@@ -131,7 +131,7 @@ Window {
         if (!items || items.length === 0) return
         var paths = [], titles = [], sids = [], validItems = []
         var mappedStart = -1
-        for (var i = 0; i < items.length; ++i) {
+        for (let i = 0; i < items.length; ++i) {
             if (items[i] && items[i].path) {
                 if (i === startIdx) mappedStart = validItems.length
                 paths.push(items[i].path)
@@ -141,9 +141,9 @@ Window {
             }
         }
         if (validItems.length > 0) {
-            var idx = mappedStart >= 0 ? mappedStart : Math.max(0, Math.min(startIdx, validItems.length - 1))
+            let idx = mappedStart >= 0 ? mappedStart : Math.max(0, Math.min(startIdx, validItems.length - 1))
             Player.setQueue(paths, titles, idx, sids, [])
-            var chosen = validItems[idx]
+            let chosen = validItems[idx]
             win.playMediaSmart(chosen.path, chosen.resumeSec || 0, false, chosen.title || "", chosen.sourceId || 0)
         }
     }
@@ -153,7 +153,7 @@ Window {
         var isGrouped = !!(item.episodes && item.episodes.length > 1)
         var epPaths = []
         if (isGrouped) {
-            for (var i = 0; i < item.episodes.length; ++i) {
+            for (let i = 0; i < item.episodes.length; ++i) {
                 if (item.episodes[i] && item.episodes[i].path) epPaths.push(item.episodes[i].path)
             }
         }
@@ -215,7 +215,7 @@ Window {
         if (tp.length > 0) {
             Theme.applyThemePreference(tp, Desktop.systemDark)
         } else {
-            var dm = Hub.getSetting("darkMode", "")
+            let dm = Hub.getSetting("darkMode", "")
             if (dm === "0") Theme.applyThemePreference("light", Desktop.systemDark)
             else if (dm === "1") Theme.applyThemePreference("dark", Desktop.systemDark)
             else Theme.applyThemePreference("dark", Desktop.systemDark)
@@ -376,14 +376,14 @@ Window {
             if (route === "tickets:archive" || route === "tickets:folia" || route === "tickets:folia_film" || route === "tickets:mosaic") {
                 win.dismissTicketForge()
                 win.currentRoute = "tickets"
-                var mode = route.split(":")[1]
+                let mode = route.split(":")[1]
                 Qt.callLater(function() {
-                    if (!ticketsLoader.item) return
+                    if (!ticketsItem) return
                     if (mode === "folia_film") {
-                        var tk = ticketsLoader.item.activeTicket
-                        ticketsLoader.item.enterFilmStoryboards(tk ? String(tk.path || "") : "", tk ? String(tk.title || "") : "")
+                        let tk = ticketsItem.activeTicket
+                        ticketsItem.enterFilmStoryboards(tk ? String(tk.path || "") : "", tk ? String(tk.title || "") : "")
                     } else {
-                        ticketsLoader.item.setWalletMode(mode)
+                        ticketsItem.setWalletMode(mode)
                     }
                 })
                 return
@@ -392,21 +392,21 @@ Window {
                 win.dismissTicketForge()
                 win.currentRoute = "tickets"
                 Qt.callLater(function() {
-                    if (ticketsLoader.item) {
-                        ticketsLoader.item.setWalletMode("archive")
-                        ticketsLoader.item.openActiveTicketShowcase()
+                    if (ticketsItem) {
+                        ticketsItem.setWalletMode("archive")
+                        ticketsItem.openActiveTicketShowcase()
                     }
                 })
                 return
             }
             if (route.indexOf("tickets:forge") === 0) {
-                var sub = route.split(":")[2] || ""
-                var lib = Hub.allLibraryItems.length > 0 ? Hub.allLibraryItems : Hub.libraryItems
-                var first = (lib && lib.length > 0) ? lib[0] : null
-                var fp = first ? (first.path || "") : (Player.currentPath || "")
-                var ft = first ? (first.title || "未命名影片") : (Player.mediaTitle || "未命名影片")
+                let sub = route.split(":")[2] || ""
+                let lib = Hub.allLibraryItems.length > 0 ? Hub.allLibraryItems : Hub.libraryItems
+                let first = (lib && lib.length > 0) ? lib[0] : null
+                let fp = first ? (first.path || "") : (Player.currentPath || "")
+                let ft = first ? (first.title || "未命名影片") : (Player.mediaTitle || "未命名影片")
                 win.openTicketForge(fp, ft, "1080P · HEVC 10-bit · FLAC 24-bit", 0, 120.0, "")
-                var tf = forgeLoader.item
+                let tf = forgeItem
                 if (!tf) return
                 if (sub === "title") {
                     tf.spiralProgress = 1.0
@@ -441,8 +441,8 @@ Window {
             }
             if (route.length > 0) {
                 win.dismissTicketForge()
-                var validRoutes = ["library", "servers", "history", "favorites", "tickets", "iptv", "settings", "player"]
-                var safeRoute = validRoutes.indexOf(route) >= 0 ? route : "library"
+                let validRoutes = ["library", "servers", "history", "favorites", "tickets", "iptv", "settings", "player"]
+                let safeRoute = validRoutes.indexOf(route) >= 0 ? route : "library"
                 if (win.currentRoute === safeRoute) win.syncRouteData(safeRoute)
                 else win.currentRoute = safeRoute
             }
@@ -535,11 +535,11 @@ Window {
             if (win.forgeOpen) { win.dismissTicketForge(); return }
             if (openUrlModal.open) { openUrlModal.open = false; return }
             if (ctxMenu.open) { ctxMenu.dismiss(); return }
-            if (libLoader.item && libLoader.item.showcaseOpen) { libLoader.item.closeShowcase(); return }
-            if (libLoader.item && libLoader.item.detailOpen) { libLoader.item.closeDetail(); return }
-            if (libLoader.item && libLoader.item.popoversOpen) { libLoader.item.closePopovers(); return }
-            if (favLoader.item && favLoader.item.detailOpen) { favLoader.item.closeDetail(); return }
-            if (ticketsLoader.item && ticketsLoader.item.showcaseOpen) { ticketsLoader.item.closeShowcase(); return }
+            if (libItem && libItem.showcaseOpen) { libItem.closeShowcase(); return }
+            if (libItem && libItem.detailOpen) { libItem.closeDetail(); return }
+            if (libItem && libItem.popoversOpen) { libItem.closePopovers(); return }
+            if (favItem && favItem.detailOpen) { favItem.closeDetail(); return }
+            if (ticketsItem && ticketsItem.showcaseOpen) { ticketsItem.closeShowcase(); return }
             if (win.currentRoute === "player") {
                 if (playerView.activeDrawer !== "" || playerView.contextMenuOpen || playerView.showStatsOverlay || playerView.moreMenuOpen) {
                     playerView.closeAllOverlays()
@@ -807,8 +807,8 @@ Window {
                     onPlayChannel: function(url, name, userAgent, referrer) {
                         var chPaths = [], chTitles = [], startIdx = 0
                         var ua = userAgent || "", ref = referrer || ""
-                        for (var i = 0; i < Hub.iptvChannels.length; ++i) {
-                            var ch = Hub.iptvChannels[i]
+                        for (let i = 0; i < Hub.iptvChannels.length; ++i) {
+                            let ch = Hub.iptvChannels[i]
                             chPaths.push(ch.url)
                             chTitles.push(ch.name)
                             if (ch.url === url) {
@@ -853,7 +853,7 @@ Window {
                 currentRoute: win.currentRoute
                 activeFilter: win.activeLibFilter
                 overDarkHero: (win.currentRoute === "library" && Theme.homeStyle !== "welcome" && win.libraryScrollY < Math.max(240, Math.round(win.height * 0.84) - 72))
-                              || (win.currentRoute === "tickets" && (!ticketsLoader.item || !ticketsLoader.item.isLightCanvas))
+                              || (win.currentRoute === "tickets" && (!ticketsItem || !ticketsItem.isLightCanvas))
                               || (Theme.darkMode && (win.currentRoute === "iptv" || win.currentRoute === "servers" || win.currentRoute === "history" || win.currentRoute === "favorites" || win.currentRoute === "settings"))
                 targetWindow: win
                 onRouteSelected: function(r) {
@@ -884,8 +884,8 @@ Window {
                 onQuickPlayChannel: function(ch) {
                     if (!ch || !ch.url) return
                     var chPaths = [], chTitles = [], startIdx = 0
-                    for (var i = 0; i < Hub.iptvChannels.length; ++i) {
-                        var c = Hub.iptvChannels[i]
+                    for (let i = 0; i < Hub.iptvChannels.length; ++i) {
+                        let c = Hub.iptvChannels[i]
                         chPaths.push(c.url)
                         chTitles.push(c.name)
                         if (c.url === ch.url) startIdx = i
@@ -1006,18 +1006,18 @@ Window {
                 // Switch to RhineLab IMMEDIATELY underneath the fading backdrop so the forged ticket dives straight INTO the 3D array!
                 win.currentRoute = "tickets"
                 Qt.callLater(function() {
-                    if (ticketsLoader.item && forgeLoader.item) {
-                        var pos = ticketsLoader.item.activeSlotScreenPos()
-                        forgeLoader.item.walletTargetX = pos.x
-                        forgeLoader.item.walletTargetY = pos.y
+                    if (ticketsItem && forgeItem) {
+                        let pos = ticketsItem.activeSlotScreenPos()
+                        forgeItem.walletTargetX = pos.x
+                        forgeItem.walletTargetY = pos.y
                     }
                 })
             }
             onForgingCompleted: function() {
                 Hub.refreshTickets()
                 Hub.refreshScrapbook()
-                if (ticketsLoader.item) {
-                    ticketsLoader.item.receiveIncomingTicket()
+                if (ticketsItem) {
+                    ticketsItem.receiveIncomingTicket()
                 }
                 Qt.callLater(function() { forgeLoader.active = false })
             }

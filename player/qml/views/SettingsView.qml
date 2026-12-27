@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 import QtQuick.Dialogs
-import "../components"
 
 // LumaCinema v0.7 Settings View — Responsive Layout + Live Search + Display Color Management + On-Demand Hardware Telemetry
 Item {
@@ -190,8 +189,8 @@ Item {
 
                                 Row {
                                     anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 10
-                                    VectorIcon { name: modelData.icon; size: 15; color: catBtn.sel ? Theme.ink1 : Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
-                                    Text { text: modelData.label; color: catBtn.sel ? Theme.ink1 : Theme.ink2; font.pixelSize: 13; font.weight: catBtn.sel ? Font.DemiBold : Font.Normal; anchors.verticalCenter: parent.verticalCenter }
+                                    VectorIcon { name: catBtn.modelData.icon; size: 15; color: catBtn.sel ? Theme.ink1 : Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
+                                    Text { text: catBtn.modelData.label; color: catBtn.sel ? Theme.ink1 : Theme.ink2; font.pixelSize: 13; font.weight: catBtn.sel ? Font.DemiBold : Font.Normal; anchors.verticalCenter: parent.verticalCenter }
                                 }
                                 MouseArea {
                                     id: sMa
@@ -314,12 +313,13 @@ Item {
                                 Repeater {
                                     model: Theme.accentSwatches
                                     Rectangle {
+                                        id: rectangleObj334
                                         required property var modelData
                                         readonly property bool sel: Theme.accentName === modelData.id
-                                        readonly property color swatchCol: Theme.darkMode ? modelData.darkHex : modelData.hex
-                                        readonly property bool isLightSwatch: (0.2126 * swatchCol.r + 0.7152 * swatchCol.g + 0.0722 * swatchCol.b) > 0.56
+                                        readonly property color swatchColor: Theme.darkMode ? modelData.darkHex : modelData.hex
+                                        readonly property bool isLightSwatch: (0.2126 * swatchColor.r + 0.7152 * swatchColor.g + 0.0722 * swatchColor.b) > 0.56
                                         width: 34; height: 34; radius: 17
-                                        color: swatchCol
+                                        color: swatchColor
                                         border.width: sel ? 2 : 1; border.color: sel ? Theme.ink1 : Theme.borderSubtle
                                         scale: (swMa.pressed && !Theme.reducedMotion) ? 0.92 : 1.0
                                         Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
@@ -332,7 +332,7 @@ Item {
                                         MouseArea {
                                             id: swMa
                                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                            onClicked: { Theme.accentName = modelData.id; Hub.setSetting("accentName", modelData.id) }
+                                            onClicked: { Theme.accentName = rectangleObj334.modelData.id; Hub.setSetting("accentName", rectangleObj334.modelData.id) }
                                         }
                                     }
                                 }
@@ -801,15 +801,16 @@ Item {
                                 id: pbIntCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                                 width: Math.max(120, parent.width - 270)
                                 Text { text: "默认运动补帧模式"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
-                                Text { text: "防抖动消除 24p 3:2 顿挫；RIFE 光流补帧需切 Vulkan HDR 直出"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                Text { text: "防抖动消除 24p 3:2 顿挫；NVOF 走 RTX 硬件光流引擎，RIFE 需切 Vulkan HDR 直出"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             }
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                width: 256; onDarkSurface: false
+                                width: 320; onDarkSurface: false
                                 currentValue: Player.interpolationMode
                                 options: [
                                     { value: "off", label: "关" },
                                     { value: "oversample", label: "防抖动" },
+                                    { value: "nvof", label: "NVOF" },
                                     { value: "mvtools", label: "MVTools" },
                                     { value: "rife", label: "RIFE" }
                                 ]
@@ -939,14 +940,15 @@ Item {
                                 { key: "Ctrl+K / O / U",  desc: "全局搜索 & 台词瞬移 / 打开本地文件 / 打开网络流 URL" }
                             ]
                             Item {
+                                id: itemObj944
                                 required property var modelData
                                 width: scCol.width; height: 28
-                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: modelData.desc; color: Theme.ink2; font.pixelSize: 12; width: parent.width - 134; elide: Text.ElideRight }
+                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: itemObj944.modelData.desc; color: Theme.ink2; font.pixelSize: 12; width: parent.width - 134; elide: Text.ElideRight }
                                 Rectangle {
                                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                     height: 22; width: kLbl.implicitWidth + 14; radius: 5
                                     color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
-                                    Text { id: kLbl; anchors.centerIn: parent; text: modelData.key; color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.DemiBold }
+                                    Text { id: kLbl; anchors.centerIn: parent; text: itemObj944.modelData.key; color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.DemiBold }
                                 }
                             }
                         }
@@ -1095,7 +1097,7 @@ Item {
                         Text { text: "主显卡: " + (Vulkan.primaryGpuName || "检测中") + (Vulkan.driverInfo.length > 0 ? (" (" + Vulkan.driverInfo + ")") : ""); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                         Text { text: "显存占用: " + (Vulkan.vramTotalMB > 0 ? (Math.round(Vulkan.vramUsedMB) + " / " + Math.round(Vulkan.vramTotalMB) + " MB · 可用 " + Math.round(Vulkan.vramAvailableMB) + " MB · 档位 " + Vulkan.budgetTier) : "未检测到独立显存 / 共享内存"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                         Text { text: "硬解分流: " + (Vulkan.supportsVulkanVideo ? ("Direct HDR 下 HEVC/AV1" + (Vulkan.supportsVkVp9 ? "/VP9" : "") + " 走 Vulkan Video，H.264 走 NVDEC") : "NVDEC / VA-API"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "计算特性: DP4a " + (Vulkan.dp4aSupported ? "就绪" : "不可用") + " · Optical Flow " + (Vulkan.supportsNvOpticalFlow ? "就绪" : "无") + " · PresentTiming " + (Vulkan.supportsPresentTiming ? "就绪" : "无") + " · RIFE " + (Player.rifeAvailable ? "就绪" : "未装") + " · MVTools " + (Player.mvtoolsAvailable ? "就绪" : "未装"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "计算特性: DP4a " + (Vulkan.dp4aSupported ? "就绪" : "不可用") + " · Optical Flow " + (Vulkan.supportsNvOpticalFlow ? "就绪" : "无") + " · PresentTiming " + (Vulkan.supportsPresentTiming ? "就绪" : "无") + " · RIFE " + (Player.rifeAvailable ? "就绪" : "未装") + " · MVTools " + (Player.mvtoolsAvailable ? "就绪" : "未装") + " · NVOF " + (Player.nvofAvailable ? "就绪" : "未装"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                         Text {
                             visible: !!WaylandBridge
                             text: "Wayland 协议: 休眠抑制 " + (WaylandBridge && WaylandBridge.idleInhibitAvailable ? "就绪" : "回退 DBus")
@@ -1165,18 +1167,19 @@ Item {
                             Repeater {
                                 model: Hub.folderBookmarks
                                 Item {
+                                    id: itemObj1173
                                     required property var modelData
                                     width: parent.width; height: 32
                                     Text {
                                         anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                                         width: Math.max(120, parent.width - 146)
-                                        text: modelData.path || modelData.name || ""
+                                        text: itemObj1173.modelData.path || itemObj1173.modelData.name || ""
                                         color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11; elide: Text.ElideMiddle
                                     }
                                     Row {
                                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                                        IconButton { iconName: "refresh"; label: "重扫"; compact: true; buttonHeight: 26; outlined: true; onClicked: Hub.scanFolder(modelData.path) }
-                                        IconButton { iconName: "trash"; compact: true; buttonHeight: 26; outlined: true; tooltip: "从片库移除该目录"; onClicked: Hub.removeFolderBookmark(modelData.path, true) }
+                                        IconButton { iconName: "refresh"; label: "重扫"; compact: true; buttonHeight: 26; outlined: true; onClicked: Hub.scanFolder(itemObj1173.modelData.path) }
+                                        IconButton { iconName: "trash"; compact: true; buttonHeight: 26; outlined: true; tooltip: "从片库移除该目录"; onClicked: Hub.removeFolderBookmark(itemObj1173.modelData.path, true) }
                                     }
                                 }
                             }

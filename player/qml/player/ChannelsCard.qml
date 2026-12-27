@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 // In-Player Live TV Channel Switcher Glass Drawer with inline search & group filter
 GlassIsland {
@@ -17,12 +16,12 @@ GlassIsland {
         var q = searchQuery.trim().toLowerCase()
         var g = selectedGroup
         var out = []
-        for (var i = 0; i < Hub.iptvChannels.length; ++i) {
-            var ch = Hub.iptvChannels[i]
+        for (let i = 0; i < Hub.iptvChannels.length; ++i) {
+            let ch = Hub.iptvChannels[i]
             if (g !== "全部" && g !== "" && (ch.groupName || "") !== g) continue
             if (q.length > 0) {
-                var n = (ch.name || "").toLowerCase()
-                var gn = (ch.groupName || "").toLowerCase()
+                let n = (ch.name || "").toLowerCase()
+                let gn = (ch.groupName || "").toLowerCase()
                 if (n.indexOf(q) < 0 && gn.indexOf(q) < 0) continue
             }
             out.push(ch)
@@ -87,13 +86,14 @@ GlassIsland {
                 Repeater {
                     model: Hub.iptvGroups
                     Rectangle {
+                        id: rectangleObj94
                         required property string modelData
                         readonly property bool sel: drawer.selectedGroup === modelData
                         height: 24; width: gLbl.implicitWidth + 16; radius: 8
                         color: sel ? "#403b82f6" : "#18ffffff"
                         border.width: 1; border.color: sel ? "#60a5fa" : "#22ffffff"
-                        Text { id: gLbl; anchors.centerIn: parent; text: modelData; color: sel ? "#ffffff" : "#cfd5e0"; font.pixelSize: 11 }
-                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: drawer.selectedGroup = modelData }
+                        Text { id: gLbl; anchors.centerIn: parent; text: rectangleObj94.modelData; color: rectangleObj94.sel ? "#ffffff" : "#cfd5e0"; font.pixelSize: 11 }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: drawer.selectedGroup = rectangleObj94.modelData }
                     }
                 }
             }
@@ -121,6 +121,7 @@ GlassIsland {
             model: drawer.filteredChannels
 
             delegate: Rectangle {
+                id: rectangleObj137
                 required property var modelData
                 readonly property bool isCurrent: modelData.url === Player.currentPath
                 width: ListView.view.width
@@ -135,14 +136,14 @@ GlassIsland {
                     anchors.right: parent.right; anchors.rightMargin: 10
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 8
-                    VectorIcon { name: isCurrent ? "play" : "tv"; size: 13; color: isCurrent ? "#93c5fd" : "#b4bac6"; anchors.verticalCenter: parent.verticalCenter }
+                    VectorIcon { name: rectangleObj137.isCurrent ? "play" : "tv"; size: 13; color: rectangleObj137.isCurrent ? "#93c5fd" : "#b4bac6"; anchors.verticalCenter: parent.verticalCenter }
                     Text {
-                        text: modelData.name
-                        color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: isCurrent ? Font.DemiBold : Font.Normal
+                        text: rectangleObj137.modelData.name
+                        color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: rectangleObj137.isCurrent ? Font.DemiBold : Font.Normal
                         elide: Text.ElideRight; width: parent.width - 82; anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
-                        text: modelData.groupName || ""
+                        text: rectangleObj137.modelData.groupName || ""
                         color: "#9aa2b1"; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; elide: Text.ElideRight
                         width: 56; anchors.verticalCenter: parent.verticalCenter
                     }
@@ -151,7 +152,7 @@ GlassIsland {
                 MouseArea {
                     id: chMa
                     anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                    onClicked: drawer.channelPicked(modelData.url, modelData.name, modelData.userAgent || "", modelData.referrer || "")
+                    onClicked: drawer.channelPicked(rectangleObj137.modelData.url, rectangleObj137.modelData.name, rectangleObj137.modelData.userAgent || "", rectangleObj137.modelData.referrer || "")
                 }
             }
         }

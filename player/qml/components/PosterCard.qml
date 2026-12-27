@@ -36,7 +36,7 @@ Item {
 
     onHoveredChanged: {
         if (hovered && itemData) {
-            var hex = itemData.accentColor || itemData.dominantColor || itemData.colorHex || ""
+            let hex = itemData.accentColor || itemData.dominantColor || itemData.colorHex || ""
             if (!hex && itemData.colorPalette && itemData.colorPalette.length > 0) hex = String(itemData.colorPalette[0])
             if (hex && hex.length >= 7) Theme.setAmbientFromHex(hex)
         }
@@ -66,9 +66,9 @@ Item {
         var raw = itemData.badges || []
         var best = ""
         var bestRank = 999
-        for (var i = 0; i < raw.length; ++i) {
-            var u = String(raw[i] || "").toUpperCase()
-            var r = 999
+        for (let i = 0; i < raw.length; ++i) {
+            let u = String(raw[i] || "").toUpperCase()
+            let r = 999
             if (isAudioItem) {
                 if (u === "HI-RES") r = 1
                 else if (u === "FLAC" || u === "DSD" || u === "ALAC") r = 2
@@ -106,7 +106,7 @@ Item {
         ]
         var h = 0
         var s = seed || "Luma"
-        for (var i = 0; i < s.length; ++i) h = ((h << 5) - h + s.charCodeAt(i)) | 0
+        for (let i = 0; i < s.length; ++i) h = ((h << 5) - h + s.charCodeAt(i)) | 0
         return palettes[Math.abs(h) % palettes.length]
     }
 
@@ -186,7 +186,7 @@ Item {
                 }
                 onClicked: function(m) {
                     if (m.button === Qt.RightButton) {
-                        var pt = cardMa.mapToItem(null, m.x, m.y)
+                        let pt = cardMa.mapToItem(null, m.x, m.y)
                         card.contextMenuRequested(pt.x, pt.y, card.itemData)
                     } else {
                         card.clicked(card.itemData)

@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 import QtQuick.Dialogs
-import "../components"
 
 Item {
     id: playerRoot
@@ -26,9 +25,9 @@ Item {
 
     // Live backdrop for real in-app frosted glass (video frame or post-processed output).
     // Null when no video frame is on screen so GlassIsland falls back to acrylic cleanly.
-    readonly property Item glassBackdrop: (Player.hasVideoFrame && !Player.isAudioOnly && !Player.directHdrActive)
-                                          ? (postEffect.visible ? postEffect : videoLoader.item)
-                                          : null
+    readonly property var glassBackdrop: (Player.hasVideoFrame && !Player.isAudioOnly && !Player.directHdrActive)
+                                         ? (postEffect.visible ? postEffect : videoLoader.item)
+                                         : null
 
     // Root pointer-leave detector: when cursor slides outside the player window during playback,
     // immediately dismiss top/bottom HUD bars instead of lingering for 3s or getting stuck hovered!
@@ -56,12 +55,10 @@ Item {
         }
     }
 
-    Connections {
-        target: Qt.application
-        function onStateChanged() {
-            if (Qt.application.state !== Qt.ApplicationActive && !windowHover.hovered && !playerRoot.chromePinned) {
-                playerRoot.chromeVisible = false
-            }
+    readonly property bool windowActive: Window.active
+    onWindowActiveChanged: {
+        if (!windowActive && !windowHover.hovered && !playerRoot.chromePinned) {
+            playerRoot.chromeVisible = false
         }
     }
     property bool contextMenuOpen: false
@@ -127,13 +124,13 @@ Item {
     function buildTicketSpecs() {
         var parts = []
         if (Player.mediaInfo.videoCodec) {
-            var vc = Player.mediaInfo.videoCodec.toUpperCase()
+            let vc = Player.mediaInfo.videoCodec.toUpperCase()
             if ((Player.mediaInfo.bitDepth || 0) >= 10) vc += " " + Player.mediaInfo.bitDepth + "-bit"
             parts.push(vc)
         }
         if ((Player.mediaInfo.width || 0) > 0 && (Player.mediaInfo.height || 0) > 0) {
-            var res = Player.mediaInfo.width + "×" + Player.mediaInfo.height
-            var fpsVal = Number(Player.mediaInfo.fps || 0)
+            let res = Player.mediaInfo.width + "×" + Player.mediaInfo.height
+            let fpsVal = Number(Player.mediaInfo.fps || 0)
             if (fpsVal > 1.0) res += "@" + fpsVal.toFixed(fpsVal % 1 > 0.05 ? 3 : 0)
             parts.push(res)
         }
@@ -145,7 +142,7 @@ Item {
         else parts.push("Rec.709")
         parts.push(Player.directHdrActive ? "Vulkan gpu-next" : "libmpv")
         if (Player.mediaInfo.audioCodec) {
-            var ac = Player.mediaInfo.audioCodec.toUpperCase()
+            let ac = Player.mediaInfo.audioCodec.toUpperCase()
             if ((Player.mediaInfo.audioBitDepth || 0) >= 24) ac += " " + Player.mediaInfo.audioBitDepth + "-bit"
             parts.push("PW " + ac)
         }
@@ -261,7 +258,7 @@ Item {
                 path !== playerRoot.autoForgedForPath) {
                 playerRoot.autoForgedForPath = path
                 playerRoot.ticketCueVisible = false
-                var safeTs = (dur > 10.0) ? Math.max(2.0, dur * 0.45) : Math.max(0.0, pos)
+                let safeTs = (dur > 10.0) ? Math.max(2.0, dur * 0.45) : Math.max(0.0, pos)
                 playerRoot.openTicketModal(path, Player.mediaTitle, playerRoot.buildTicketSpecs(), sourceId || Player.currentSourceId, safeTs)
             }
         }
@@ -810,15 +807,16 @@ Item {
                         { c: "#f52461", t: "≥88% 裁切" }
                     ]
                     Row {
+                        id: rowObj814
                         required property var modelData
                         spacing: 4; anchors.verticalCenter: parent.verticalCenter
                         Rectangle {
                             width: 8; height: 8; radius: 4
-                            color: modelData.c
+                            color: rowObj814.modelData.c
                             border.width: 1; border.color: "#44ffffff"
                             anchors.verticalCenter: parent.verticalCenter
                         }
-                        Text { text: modelData.t; color: "#e2e6ef"; font.family: Theme.fontMono; font.pixelSize: 10; anchors.verticalCenter: parent.verticalCenter }
+                        Text { text: rowObj814.modelData.t; color: "#e2e6ef"; font.family: Theme.fontMono; font.pixelSize: 10; anchors.verticalCenter: parent.verticalCenter }
                     }
                 }
             }
@@ -1069,8 +1067,8 @@ Item {
                                 var pos = Math.max(0, Player.position)
                                 Player.clearError()
                                 if (live) {
-                                    var ua = "", ref = ""
-                                    for (var i = 0; i < Hub.iptvChannels.length; ++i) {
+                                    let ua = "", ref = ""
+                                    for (let i = 0; i < Hub.iptvChannels.length; ++i) {
                                         if (Hub.iptvChannels[i].url === p) {
                                             ua = Hub.iptvChannels[i].userAgent || ""
                                             ref = Hub.iptvChannels[i].referrer || ""
@@ -1498,8 +1496,8 @@ Item {
         backdropItem: playerRoot.glassBackdrop
         transformOrigin: Item.TopLeft
         scale: isOpen ? 1.0 : 0.96
-        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
-        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: ctxMenuCard.isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: ctxMenuCard.isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
 
         Column {
             id: ctxCol
@@ -1532,7 +1530,7 @@ Item {
                 onClicked: {
                     playerRoot.contextMenuOpen = false
                     var next = !PipeWire.nightModeEnabled
-                    PipeWire.setNightModeEnabled(next)
+                    PipeWire.nightModeEnabled = next
                     Hub.setSetting("nightMode", next ? "1" : "0")
                     Player.showOsd(next ? "深夜独映模式已开启 · 动态压限 + 暗房微光" : "已退出深夜独映模式")
                 }

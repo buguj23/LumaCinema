@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 // Floating Frosted-Glass Playback Queue / Episode Switcher Drawer (Shortcut: P)
 GlassIsland {
@@ -90,6 +89,7 @@ GlassIsland {
             model: Player.queueTitles
 
             delegate: Rectangle {
+                id: qRow
                 required property int index
                 required property string modelData
                 readonly property bool isCurrent: index === Player.queueIndex
@@ -108,7 +108,7 @@ GlassIsland {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: Player.playQueueIndex(index)
+                    onClicked: Player.playQueueIndex(qRow.index)
                 }
 
                 Row {
@@ -118,25 +118,25 @@ GlassIsland {
                     spacing: 6
 
                     Text {
-                        visible: !parent.parent.isCurrent
-                        text: (index + 1) >= 100 ? String(index + 1) : ("00" + (index + 1)).slice(-2)
+                        visible: !qRow.isCurrent
+                        text: (qRow.index + 1) >= 100 ? String(qRow.index + 1) : ("00" + (qRow.index + 1)).slice(-2)
                         color: "#7c8596"
                         font.family: Theme.fontMono; font.pixelSize: 11
                         width: 22
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     VectorIcon {
-                        visible: parent.parent.isCurrent
+                        visible: qRow.isCurrent
                         name: Player.paused ? "pause" : "play"
                         size: 11; color: "#60a5fa"
                         width: 22
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
-                        text: modelData || ("项目 " + (index + 1))
-                        color: parent.parent.isCurrent ? "#ffffff" : "#d8dee9"
+                        text: qRow.modelData || ("项目 " + (qRow.index + 1))
+                        color: qRow.isCurrent ? "#ffffff" : "#d8dee9"
                         font.family: Theme.fontSans; font.pixelSize: 12
-                        font.weight: parent.parent.isCurrent ? Font.DemiBold : Font.Normal
+                        font.weight: qRow.isCurrent ? Font.DemiBold : Font.Normal
                         elide: Text.ElideRight
                         width: Math.max(40, parent.width - 82)
                         anchors.verticalCenter: parent.verticalCenter
@@ -144,17 +144,17 @@ GlassIsland {
                     Row {
                         spacing: 2
                         anchors.verticalCenter: parent.verticalCenter
-                        visible: qMa.containsMouse || parent.parent.isCurrent
+                        visible: qMa.containsMouse || qRow.isCurrent
                         IconButton {
                             label: "↑"; compact: true; buttonHeight: 20; onDarkSurface: true
-                            enabled: index > 0
+                            enabled: qRow.index > 0
                             tooltip: "上移"
-                            onClicked: Player.moveQueueItem(index, index - 1)
+                            onClicked: Player.moveQueueItem(qRow.index, qRow.index - 1)
                         }
                         IconButton {
                             iconName: "close"; compact: true; buttonHeight: 20; onDarkSurface: true
                             tooltip: "从队列移除"
-                            onClicked: Player.removeQueueIndex(index)
+                            onClicked: Player.removeQueueIndex(qRow.index)
                         }
                     }
                 }

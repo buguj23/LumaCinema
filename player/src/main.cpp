@@ -24,6 +24,7 @@
 #include <QQmlApplicationEngine>
 #include <qqml.h>
 #include <QQmlContext>
+#include <QQuickGraphicsConfiguration>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QStandardPaths>
@@ -97,18 +98,30 @@ int main(int argc, char *argv[]) {
         }
     }
 #endif
-    // Embedded libmpv QQuickFramebufferObject requires OpenGL QRhi backend.
-    // Force Desktop OpenGL (not OpenGL ES 3.2!) so libmpv unlocks compute shaders
-    // (ArtCNN / CuNNy / hdr-compute-peak) and full desktop GLSL for user shaders.
-    qputenv("QSG_RHI_BACKEND", "opengl");
-    QSurfaceFormat glFmt = QSurfaceFormat::defaultFormat();
-    glFmt.setRenderableType(QSurfaceFormat::OpenGL);
-    glFmt.setVersion(4, 5);
-    glFmt.setProfile(QSurfaceFormat::CompatibilityProfile);
-    QSurfaceFormat::setDefaultFormat(glFmt);
+    // Embedded video uses QQuickRhiItem with a real Vulkan QRhi backend by default:
+    // libmpv's OpenGL FBO is imported into Qt's VkDevice through exportable opaque-fd
+    // external memory (zero-copy GL<->Vulkan handoff, RGBA16F end-to-end).
+    // Set LUMA_RHI_BACKEND=opengl (or QSG_RHI_BACKEND=opengl) for the Desktop OpenGL
+    // fallback, e.g. on GPU/driver stacks without Vulkan external-memory support.
+    const QString rhiRequested = qEnvironmentVariable("LUMA_RHI_BACKEND").trimmed().toLower();
+    const QByteArray qsgRequested = qgetenv("QSG_RHI_BACKEND").trimmed().toLower();
+    const bool useVulkan = rhiRequested != QStringLiteral("opengl")
+                           && rhiRequested != QStringLiteral("gl")
+                           && qsgRequested != "opengl"
+                           && qsgRequested != "gl";
+    if (!useVulkan) {
+        // Desktop OpenGL (not OpenGL ES 3.2) so libmpv unlocks compute shaders and full GLSL.
+        qputenv("QSG_RHI_BACKEND", "opengl");
+        QSurfaceFormat glFmt = QSurfaceFormat::defaultFormat();
+        glFmt.setRenderableType(QSurfaceFormat::OpenGL);
+        glFmt.setVersion(4, 5);
+        glFmt.setProfile(QSurfaceFormat::CompatibilityProfile);
+        QSurfaceFormat::setDefaultFormat(glFmt);
+    }
 
     QGuiApplication app(argc, argv);
-    QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+    QQuickWindow::setGraphicsApi(useVulkan ? QSGRendererInterface::Vulkan
+                                           : QSGRendererInterface::OpenGL);
     // Use crisp FreeType native glyph rendering (same as KDE Plasma 6): sharper CJK UI text
     // AND eliminates Qt Quick's massive 40-120 MB CJK DistanceField SDF glyph atlas bloat!
     QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
@@ -288,6 +301,24 @@ int main(int argc, char *argv[]) {
     if (!engine.rootObjects().isEmpty()) {
         if (auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first())) {
             mainWindow = win;
+            if (useVulkan) {
+                // Enable opaque-fd export on Qt's Vulkan device for the libmpv GL<->Vulkan image.
+                QQuickGraphicsConfiguration gfxCfg = win->graphicsConfiguration();
+                QByteArrayList exts = gfxCfg.deviceExtensions();
+                for (const char *ext : {"VK_KHR_external_memory_fd",
+                                        "VK_EXT_external_memory_dma_buf",
+                                        "VK_EXT_image_drm_format_modifier"}) {
+                    if (!exts.contains(QByteArray(ext))) {
+                        exts.append(ext);
+                    }
+                }
+                gfxCfg.setDeviceExtensions(exts);
+                win->setGraphicsConfiguration(gfxCfg);
+                qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: Vulkan; device extensions:"
+                                  << exts.join(", ");
+            } else {
+                qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: OpenGL (LUMA_RHI_BACKEND fallback)";
+            }
             displayColor.attachWindow(win);
             waylandBridge.attachWindow(win);
             verifyServer.setWindow(win);

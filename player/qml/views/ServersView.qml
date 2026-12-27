@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 // Remote VFS (WebDAV/OpenList, Jellyfin, Emby, HTTP) & Local File Browser
 // - Passes ephemeral HTTP auth headers in-memory (NEVER in playUrl!)
@@ -35,7 +34,7 @@ Item {
         var parts = raw.split("/").filter(function(s) { return s.length > 0 })
         var out = [{ label: "/", fullPath: "/" }]
         var acc = ""
-        for (var i = 0; i < parts.length; ++i) {
+        for (let i = 0; i < parts.length; ++i) {
             acc += "/" + parts[i]
             out.push({ label: parts[i], fullPath: acc })
         }
@@ -239,19 +238,19 @@ Item {
                             spacing: 10
                             Rectangle {
                                 width: 8; height: 8; radius: 4
-                                color: !!modelData.online ? "#22c55e" : "#ef4444"
+                                color: !!srvNodeCard.modelData.online ? "#22c55e" : "#ef4444"
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                             Column {
                                 width: parent.width - 20; spacing: 2
                                 Text {
-                                    text: modelData.name + "  [" + (modelData.protocol || "").toUpperCase() + "]"
-                                          + (modelData.hasSecret ? " · 已认证" : "")
+                                    text: srvNodeCard.modelData.name + "  [" + (srvNodeCard.modelData.protocol || "").toUpperCase() + "]"
+                                          + (srvNodeCard.modelData.hasSecret ? " · 已认证" : "")
                                     color: Theme.ink1; font.pixelSize: 13; font.weight: Font.Medium; elide: Text.ElideRight; width: parent.width
                                 }
                                 Text {
-                                    text: modelData.lastError && modelData.lastError.length > 0 ? ("错误: " + modelData.lastError) : modelData.url
-                                    color: modelData.lastError && modelData.lastError.length > 0 ? "#ef4444" : Theme.ink3
+                                    text: srvNodeCard.modelData.lastError && srvNodeCard.modelData.lastError.length > 0 ? ("错误: " + srvNodeCard.modelData.lastError) : srvNodeCard.modelData.url
+                                    color: srvNodeCard.modelData.lastError && srvNodeCard.modelData.lastError.length > 0 ? "#ef4444" : Theme.ink3
                                     font.family: Theme.fontMono; font.pixelSize: 11; elide: Text.ElideMiddle; width: parent.width
                                 }
                             }
@@ -259,20 +258,20 @@ Item {
 
                         Row {
                             anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                            IconButton { iconName: "refresh"; label: "测试"; compact: true; onClicked: Hub.testRemoteSource(modelData.id) }
+                            IconButton { iconName: "refresh"; label: "测试"; compact: true; onClicked: Hub.testRemoteSource(srvNodeCard.modelData.id) }
                             IconButton {
-                                iconName: modelData.protocol === "http" ? "play" : "folder"
-                                label: modelData.protocol === "http" ? "播放" : "浏览"
+                                iconName: srvNodeCard.modelData.protocol === "http" ? "play" : "folder"
+                                label: srvNodeCard.modelData.protocol === "http" ? "播放" : "浏览"
                                 compact: true; accentFilled: true
                                 onClicked: {
-                                    if (modelData.protocol === "http") {
-                                        serversView.playMedia(modelData.url, 0, false, modelData.name, [], modelData.id || 0)
+                                    if (srvNodeCard.modelData.protocol === "http") {
+                                        serversView.playMedia(srvNodeCard.modelData.url, 0, false, srvNodeCard.modelData.name, [], srvNodeCard.modelData.id || 0)
                                     } else {
-                                        Hub.browseRemoteSource(modelData.id, "")
+                                        Hub.browseRemoteSource(srvNodeCard.modelData.id, "")
                                     }
                                 }
                             }
-                            IconButton { iconName: "trash"; compact: true; tooltip: "删除服务器"; onClicked: serversView.confirmDeleteSource(modelData.id, modelData.name) }
+                            IconButton { iconName: "trash"; compact: true; tooltip: "删除服务器"; onClicked: serversView.confirmDeleteSource(srvNodeCard.modelData.id, srvNodeCard.modelData.name) }
                         }
                     }
                 }
@@ -344,8 +343,9 @@ Item {
                         interactive: contentHeight > height
                         model: Hub.remoteBrowseEntries
                         delegate: Rectangle {
+                            id: browseRow
                             required property var modelData
-                            readonly property bool hasPoster: !!(modelData.posterUrl && (String(modelData.posterUrl).indexOf("http://") === 0 || String(modelData.posterUrl).indexOf("https://") === 0))
+                            readonly property bool hasPoster: !!(modelData.posterUrl && (String(browseRow.modelData.posterUrl).indexOf("http://") === 0 || String(browseRow.modelData.posterUrl).indexOf("https://") === 0))
                             width: Math.max(0, ListView.view.width); height: hasPoster ? 48 : 38; radius: 8
                             color: rMa.containsMouse ? Theme.bgControl : "transparent"
 
@@ -353,27 +353,27 @@ Item {
                                 anchors.left: parent.left; anchors.leftMargin: 10; anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width - 138; spacing: 10
                                 Item {
-                                    width: parent.parent.hasPoster ? 28 : 18
-                                    height: parent.parent.hasPoster ? 38 : 18
+                                    width: browseRow.hasPoster ? 28 : 18
+                                    height: browseRow.hasPoster ? 38 : 18
                                     anchors.verticalCenter: parent.verticalCenter
                                     RoundedImage {
                                         id: remThumb
-                                        visible: parent.parent.parent.hasPoster && ready
+                                        visible: browseRow.hasPoster && ready
                                         anchors.fill: parent; radius: 4
-                                        source: parent.parent.parent.hasPoster ? String(modelData.posterUrl) : ""
+                                        source: browseRow.hasPoster ? String(browseRow.modelData.posterUrl) : ""
                                         maxDecodeWidth: 96
                                     }
-                                    VectorIcon { visible: !remThumb.visible; anchors.centerIn: parent; name: modelData.isDir ? "folder" : "play"; size: 14; color: modelData.isDir ? Theme.badgeHdr : Theme.accent }
+                                    VectorIcon { visible: !remThumb.visible; anchors.centerIn: parent; name: browseRow.modelData.isDir ? "folder" : "play"; size: 14; color: browseRow.modelData.isDir ? Theme.badgeHdr : Theme.accent }
                                 }
-                                Text { text: modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 38; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: browseRow.modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 38; anchors.verticalCenter: parent.verticalCenter }
                             }
                             Text {
-                                visible: !modelData.isDir && ((modelData.durationSec || 0) > 1 || (modelData.sizeBytes || 0) > 0)
+                                visible: !browseRow.modelData.isDir && ((browseRow.modelData.durationSec || 0) > 1 || (browseRow.modelData.sizeBytes || 0) > 0)
                                 anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
                                 text: {
                                     var p = []
-                                    if ((modelData.durationSec || 0) > 1) p.push(Theme.formatTime(modelData.durationSec))
-                                    if ((modelData.sizeBytes || 0) > 0) p.push(Theme.formatSize(modelData.sizeBytes))
+                                    if ((browseRow.modelData.durationSec || 0) > 1) p.push(Theme.formatTime(browseRow.modelData.durationSec))
+                                    if ((browseRow.modelData.sizeBytes || 0) > 0) p.push(Theme.formatSize(browseRow.modelData.sizeBytes))
                                     return p.join(" · ")
                                 }
                                 color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
@@ -382,10 +382,10 @@ Item {
                                 id: rMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    if (modelData.isDir) {
-                                        Hub.browseRemoteSource(Hub.remoteBrowseSourceId, modelData.path)
-                                    } else if (modelData.playUrl && modelData.playUrl.length > 0) {
-                                        serversView.playMedia(modelData.playUrl, 0, false, modelData.name, modelData.httpHeaders || [], modelData.sourceId || Hub.remoteBrowseSourceId || 0)
+                                    if (browseRow.modelData.isDir) {
+                                        Hub.browseRemoteSource(Hub.remoteBrowseSourceId, browseRow.modelData.path)
+                                    } else if (browseRow.modelData.playUrl && browseRow.modelData.playUrl.length > 0) {
+                                        serversView.playMedia(browseRow.modelData.playUrl, 0, false, browseRow.modelData.name, browseRow.modelData.httpHeaders || [], browseRow.modelData.sourceId || Hub.remoteBrowseSourceId || 0)
                                     }
                                 }
                             }
@@ -423,12 +423,13 @@ Item {
                                     Repeater {
                                         model: serversView.buildBreadcrumbs(Hub.browsePath)
                                         Row {
+                                            id: crumbItem
                                             required property int index
                                             required property var modelData
                                             readonly property bool isLast: index === serversView.buildBreadcrumbs(Hub.browsePath).length - 1
                                             spacing: 2; anchors.verticalCenter: parent.verticalCenter
                                             Text {
-                                                visible: index > 0
+                                                visible: crumbItem.index > 0
                                                 text: "›"; color: Theme.ink4; font.pixelSize: 12
                                                 anchors.verticalCenter: parent.verticalCenter
                                             }
@@ -437,14 +438,14 @@ Item {
                                                 color: cMa.containsMouse ? Theme.bgControl : "transparent"
                                                 Text {
                                                     id: cLbl; anchors.centerIn: parent
-                                                    text: modelData.label
-                                                    color: parent.parent.isLast ? Theme.ink1 : Theme.ink2
+                                                    text: crumbItem.modelData.label
+                                                    color: crumbItem.isLast ? Theme.ink1 : Theme.ink2
                                                     font.family: Theme.fontMono; font.pixelSize: 11
-                                                    font.weight: parent.parent.isLast ? Font.DemiBold : Font.Normal
+                                                    font.weight: crumbItem.isLast ? Font.DemiBold : Font.Normal
                                                 }
                                                 MouseArea {
                                                     id: cMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                                    onClicked: Hub.browseFolder(modelData.fullPath)
+                                                    onClicked: Hub.browseFolder(crumbItem.modelData.fullPath)
                                                 }
                                             }
                                         }
@@ -484,6 +485,7 @@ Item {
                         interactive: contentHeight > height
                         model: Hub.browseEntries
                         delegate: Rectangle {
+                            id: rectangleObj495
                             required property var modelData
                             width: Math.max(0, ListView.view.width); height: 38; radius: 8
                             color: rowMa.containsMouse ? Theme.bgControl : "transparent"
@@ -491,20 +493,20 @@ Item {
                             Row {
                                 anchors.left: parent.left; anchors.leftMargin: 10; anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width - 104; spacing: 10
-                                VectorIcon { name: modelData.isDir ? "folder" : "play"; size: 14; color: modelData.isDir ? Theme.badgeHdr : Theme.accent; anchors.verticalCenter: parent.verticalCenter }
-                                Text { text: modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 26; anchors.verticalCenter: parent.verticalCenter }
+                                VectorIcon { name: rectangleObj495.modelData.isDir ? "folder" : "play"; size: 14; color: rectangleObj495.modelData.isDir ? Theme.badgeHdr : Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: rectangleObj495.modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 26; anchors.verticalCenter: parent.verticalCenter }
                             }
                             Text {
-                                visible: !modelData.isDir
+                                visible: !rectangleObj495.modelData.isDir
                                 anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
-                                text: Theme.formatSize(modelData.sizeBytes); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                                text: Theme.formatSize(rectangleObj495.modelData.sizeBytes); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
                             }
                             MouseArea {
                                 id: rowMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    if (modelData.isDir) Hub.browseFolder(modelData.path)
-                                    else serversView.playMedia(modelData.path, 0, false, "", [], 0)
+                                    if (rectangleObj495.modelData.isDir) Hub.browseFolder(rectangleObj495.modelData.path)
+                                    else serversView.playMedia(rectangleObj495.modelData.path, 0, false, "", [], 0)
                                 }
                             }
                         }

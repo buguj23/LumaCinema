@@ -134,6 +134,7 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(QString interpolationMode READ interpolationMode WRITE setInterpolationMode NOTIFY enhanceChanged)
     Q_PROPERTY(bool mvtoolsAvailable READ mvtoolsAvailable CONSTANT)
     Q_PROPERTY(bool rifeAvailable READ rifeAvailable CONSTANT)
+    Q_PROPERTY(bool nvofAvailable READ nvofAvailable CONSTANT)
     Q_PROPERTY(double toneLiftFactor READ toneLiftFactor NOTIFY enhanceChanged)
     Q_PROPERTY(int hdrAnalysisMode READ hdrAnalysisMode WRITE setHdrAnalysisMode NOTIFY enhanceChanged)
     Q_PROPERTY(bool abSplitEnabled READ abSplitEnabled WRITE setAbSplitEnabled NOTIFY enhanceChanged)
@@ -270,6 +271,7 @@ public:
     QString interpolationMode() const { return m_interpolationMode; }
     bool mvtoolsAvailable() const { return m_mvtoolsAvailable; }
     bool rifeAvailable() const { return m_rifeAvailable; }
+    bool nvofAvailable() const { return m_nvofAvailable; }
     double toneLiftFactor() const;
     int hdrAnalysisMode() const { return m_hdrAnalysisMode; }
     bool abSplitEnabled() const { return m_abSplitEnabled; }
@@ -525,6 +527,7 @@ private:
     QStringList resolvePresetShaderPaths(bool vulkanDp4aCapable) const;
     static bool probeMvtoolsAvailable();
     static bool probeRifeAvailable();
+    bool probeNvofAvailable() const;
     void autoDiscoverExternalSubtitles();
     void loadSyncedLyrics(const QString &mediaPath);
     void updateCurrentLyricIndex();
@@ -616,6 +619,7 @@ private:
     QString m_interpolationMode = QStringLiteral("off");
     bool m_mvtoolsAvailable = false;
     bool m_rifeAvailable = false;
+    bool m_nvofAvailable = false;
     int m_hdrAnalysisMode = 0;
     bool m_abSplitEnabled = false;
     double m_abSplitPos = 0.5;

@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 // Tabbed Cinema HDR Look + Shaders + PipeWire Audio Drawer
 // Split into two clean tabs (画质与 HDR | 着色器与音频) so every control fits without clipping.
@@ -198,16 +197,16 @@ GlassIsland {
                                 // Authentic physical HDR EETF tone-mapping response curves (ITU-R BT.2390 Hermite, BT.2446a, Spline, ST2094-40)
                                 var peakNits = Player.mediaInfo.isHdr ? Math.max(250, Number(Player.mediaInfo.maxCll || 1000)) : 203.0
                                 var srcRatio = Math.max(1.0, peakNits / 203.0)
-                                for (var i = 0; i <= 64; ++i) {
-                                    var x = i / 64.0
-                                    var tm = x
+                                for (let i = 0; i <= 64; ++i) {
+                                    let x = i / 64.0
+                                    let tm = x
                                     if (algo === "bt.2390") {
                                         // Genuine ITU-R BT.2390 EETF Hermite spline roll-off from knee point ks -> 1.0
-                                        var ks = Math.max(0.32, 1.5 / srcRatio - 0.5)
+                                        let ks = Math.max(0.32, 1.5 / srcRatio - 0.5)
                                         ks = Math.min(0.70, Math.max(0.38, ks))
                                         if (x > ks) {
-                                            var b = (x - ks) / Math.max(0.01, 1.0 - ks)
-                                            var b2 = b * b, b3 = b2 * b
+                                            let b = (x - ks) / Math.max(0.01, 1.0 - ks)
+                                            let b2 = b * b, b3 = b2 * b
                                             tm = (2 * b3 - 3 * b2 + 1) * ks
                                                  + (b3 - 2 * b2 + b) * (1.0 - ks)
                                                  + (-2 * b3 + 3 * b2) * 1.0
@@ -217,32 +216,32 @@ GlassIsland {
                                         tm = Math.log(1.0 + (2.0 + srcRatio * 0.5) * x) / Math.log(3.0 + srcRatio * 0.5)
                                     } else if (algo === "spline") {
                                         // libplacebo adaptive Hermite spline: linear shadow toe + smooth highlight roll-off
-                                        var knee = 0.52
+                                        let knee = 0.52
                                         if (x <= knee) {
                                             tm = x * 1.08
                                         } else {
-                                            var u = (x - knee) / (1.0 - knee)
-                                            var y0 = knee * 1.08
+                                            let u = (x - knee) / (1.0 - knee)
+                                            let y0 = knee * 1.08
                                             tm = y0 + (1.0 - y0) * (1.0 - Math.pow(1.0 - u, 2.35))
                                         }
                                     } else if (algo === "st2094-40") {
                                         // SMPTE ST 2094-40 (HDR10+): Bezier highlight preservation with sharp upper knee
-                                        var k40 = 0.62
+                                        let k40 = 0.62
                                         if (x <= k40) {
                                             tm = x * 1.06
                                         } else {
-                                            var u40 = (x - k40) / (1.0 - k40)
-                                            var y40 = k40 * 1.06
+                                            let u40 = (x - k40) / (1.0 - k40)
+                                            let y40 = k40 * 1.06
                                             tm = y40 + (1.0 - y40) * (1.0 - Math.pow(1.0 - u40, 2.8))
                                         }
                                     }
-                                    var y = (g * tm) / (1.0 + (g - 1.0) * tm)
+                                    let y = (g * tm) / (1.0 + (g - 1.0) * tm)
                                     if (Player.toneMode === "detail") {
                                         y = y + 0.04 * Math.sin(x * Math.PI * 2.0) * (1.0 - x)
                                     }
                                     y = Math.min(1.0, Math.max(0.0, y))
-                                    var px = x * width
-                                    var py = (1.0 - y) * height
+                                    let px = x * width
+                                    let py = (1.0 - y) * height
                                     if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py)
                                 }
                                 ctx.stroke()
@@ -526,6 +525,7 @@ GlassIsland {
                         options: [
                             { value: "off",        label: "关" },
                             { value: "oversample", label: "防抖动" },
+                            { value: "nvof",       label: "NVOF" },
                             { value: "mvtools",    label: "MVTools" },
                             { value: "rife",       label: "RIFE" }
                         ]
@@ -538,6 +538,7 @@ GlassIsland {
                         width: parent.width; wrapMode: Text.Wrap
                         text: Player.interpolationMode === "off"        ? "保持 24fps 原始帧率节奏"
                             : Player.interpolationMode === "oversample" ? "mpv tscale=oversample 消除 3:2 顿挫，不改变原始动作观感"
+                            : Player.interpolationMode === "nvof"       ? (Player.nvofAvailable ? "NVIDIA VK_NV_optical_flow 硬件 OFA 光流补帧（8-16bit 保真、低显存、含转场保护）" : "未检测到 NVOF 插件（需 NVIDIA RTX 光流引擎与 libluma_nvof.so）")
                             : Player.interpolationMode === "mvtools"    ? (Player.mvtoolsAvailable ? "VapourSynth 16-bit MVTools 60fps 光流补帧（含转场保护与源片色彩标记传递）" : "未检测到 VapourSynth MVTools 插件")
                             : (Player.rifeAvailable
                                ? (Player.directHdrActive || Player.rifeEmbeddedSupported
@@ -614,6 +615,7 @@ GlassIsland {
                             Repeater {
                                 model: Player.availableCustomShaders
                                 Rectangle {
+                                    id: rectangleObj630
                                     required property string modelData
                                     readonly property int activeIdx: Player.activeCustomShaders.indexOf(modelData)
                                     readonly property bool isOn: activeIdx >= 0
@@ -626,14 +628,14 @@ GlassIsland {
                                         id: shTxt; anchors.centerIn: parent
                                         width: Math.min(implicitWidth, parent.width - 14)
                                         elide: Text.ElideRight
-                                        text: (parent.isOn ? ("#" + (parent.activeIdx + 1) + " ") : "") + modelData
+                                        text: (parent.isOn ? ("#" + (parent.activeIdx + 1) + " ") : "") + rectangleObj630.modelData
                                         color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 10
                                     }
                                     MouseArea {
                                         id: shMa
                                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                         onClicked: {
-                                            Player.toggleCustomShader(modelData)
+                                            Player.toggleCustomShader(rectangleObj630.modelData)
                                             Hub.setSetting("activeCustomShaders", Player.activeCustomShaders.join(","))
                                         }
                                     }
@@ -649,6 +651,7 @@ GlassIsland {
                             Repeater {
                                 model: Player.activeCustomShaders
                                 Rectangle {
+                                    id: rectangleObj660
                                     required property int index
                                     required property string modelData
                                     width: parent.width; height: 28; radius: 8
@@ -656,35 +659,35 @@ GlassIsland {
                                     Text {
                                         anchors.left: parent.left; anchors.leftMargin: 8; anchors.verticalCenter: parent.verticalCenter
                                         width: parent.width - 66; elide: Text.ElideRight
-                                        text: "#" + (index + 1) + "  " + modelData
+                                        text: "#" + (rectangleObj660.index + 1) + "  " + rectangleObj660.modelData
                                         color: "#eef2f8"; font.family: Theme.fontMono; font.pixelSize: 10
                                     }
                                     Row {
                                         anchors.right: parent.right; anchors.rightMargin: 4; anchors.verticalCenter: parent.verticalCenter; spacing: 4
                                         Rectangle {
                                             width: 22; height: 20; radius: 5
-                                            color: upMa.containsMouse && index > 0 ? "#44ffffff" : "#22ffffff"
-                                            opacity: index > 0 ? 1.0 : 0.35
+                                            color: upMa.containsMouse && rectangleObj660.index > 0 ? "#44ffffff" : "#22ffffff"
+                                            opacity: rectangleObj660.index > 0 ? 1.0 : 0.35
                                             Text { anchors.centerIn: parent; text: "↑"; color: "#ffffff"; font.pixelSize: 10; font.weight: Font.Bold }
                                             MouseArea {
                                                 id: upMa; anchors.fill: parent; hoverEnabled: true
-                                                enabled: index > 0; cursorShape: Qt.PointingHandCursor
+                                                enabled: rectangleObj660.index > 0; cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
-                                                    Player.moveCustomShader(modelData, -1)
+                                                    Player.moveCustomShader(rectangleObj660.modelData, -1)
                                                     Hub.setSetting("activeCustomShaders", Player.activeCustomShaders.join(","))
                                                 }
                                             }
                                         }
                                         Rectangle {
                                             width: 22; height: 20; radius: 5
-                                            color: dnMa.containsMouse && index + 1 < Player.activeCustomShaders.length ? "#44ffffff" : "#22ffffff"
-                                            opacity: index + 1 < Player.activeCustomShaders.length ? 1.0 : 0.35
+                                            color: dnMa.containsMouse && rectangleObj660.index + 1 < Player.activeCustomShaders.length ? "#44ffffff" : "#22ffffff"
+                                            opacity: rectangleObj660.index + 1 < Player.activeCustomShaders.length ? 1.0 : 0.35
                                             Text { anchors.centerIn: parent; text: "↓"; color: "#ffffff"; font.pixelSize: 10; font.weight: Font.Bold }
                                             MouseArea {
                                                 id: dnMa; anchors.fill: parent; hoverEnabled: true
-                                                enabled: index + 1 < Player.activeCustomShaders.length; cursorShape: Qt.PointingHandCursor
+                                                enabled: rectangleObj660.index + 1 < Player.activeCustomShaders.length; cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
-                                                    Player.moveCustomShader(modelData, 1)
+                                                    Player.moveCustomShader(rectangleObj660.modelData, 1)
                                                     Hub.setSetting("activeCustomShaders", Player.activeCustomShaders.join(","))
                                                 }
                                             }

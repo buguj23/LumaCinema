@@ -3,7 +3,6 @@ import QtQuick
 import LumaCinema
 import QtQuick.Dialogs
 import QtQuick.Window
-import "../components"
 
 // LumaCinema v0.6 — Full-Bleed Cinema Stage + Contact Sheet + Ticket Strip + Archival Poster Wall + Darkroom Light Table
 Item {
@@ -36,16 +35,17 @@ Item {
     property int heroIndex: 0
     property var selectedDetail: null
     readonly property bool detailOpen: selectedDetail !== null
-    readonly property bool showcaseOpen: homeTicketShowcaseLoader.item ? homeTicketShowcaseLoader.item.open : false
+    readonly property var showcaseOverlayItem: homeTicketShowcaseLoader.item
+    readonly property bool showcaseOpen: showcaseOverlayItem ? showcaseOverlayItem.open : false
     readonly property bool popoversOpen: sortMenuOpen || folderMenuOpen
     function closeDetail() { selectedDetail = null }
-    function closeShowcase() { if (homeTicketShowcaseLoader.item) homeTicketShowcaseLoader.item.dismiss() }
+    function closeShowcase() { if (showcaseOverlayItem) showcaseOverlayItem.dismiss() }
     function closePopovers() { sortMenuOpen = false; folderMenuOpen = false }
     function openHomeTicketShowcase(ticketData, serialIdx) {
         homeTicketShowcaseLoader.pendingTicket = ticketData
         homeTicketShowcaseLoader.pendingSerial = serialIdx
-        if (homeTicketShowcaseLoader.item) {
-            homeTicketShowcaseLoader.item.present(ticketData, serialIdx)
+        if (showcaseOverlayItem) {
+            showcaseOverlayItem.present(ticketData, serialIdx)
         } else {
             homeTicketShowcaseLoader.active = true
         }
@@ -114,8 +114,8 @@ Item {
             wheelTargetY = posterGrid.contentY
         } else if (Math.abs(angleDy) > 0) {
             // Fast, crisp mouse wheel glide (240px/notch, zero syrup)
-            var base = wheelAnimating ? wheelTargetY : posterGrid.contentY
-            var step = -(angleDy / 120.0) * 240.0
+            let base = wheelAnimating ? wheelTargetY : posterGrid.contentY
+            let step = -(angleDy / 120.0) * 240.0
             wheelTargetY = clampScrollY(base + step)
             if (Theme.reducedMotion) {
                 posterGrid.contentY = wheelTargetY
@@ -149,7 +149,7 @@ Item {
     readonly property bool textInputFocused: {
         var w = libView.Window.window
         var f = w ? w.activeFocusItem : null
-        return f !== null && f.cursorVisible !== undefined
+        return f !== null && f.hasOwnProperty("cursorVisible")
     }
 
     // Keyboard navigation on the full-screen Hero showcase (yields to any focused TextInput)
@@ -252,8 +252,8 @@ Item {
         if (it.overview && it.overview.length > 0) s += 30
         if ((it.rating || 0) >= 7.5) s += 20
         var badges = it.badges || []
-        for (var i = 0; i < badges.length; ++i) {
-            var b = String(badges[i] || "").toUpperCase()
+        for (let i = 0; i < badges.length; ++i) {
+            let b = String(badges[i] || "").toUpperCase()
             if (b === "DV" || b === "HDR10+" || b === "HDR" || b === "HDR10") s += 22
             else if (b === "4K" || b === "8K") s += 18
         }
@@ -271,7 +271,7 @@ Item {
     ]
 
     readonly property string activeSortLabel: {
-        for (var i = 0; i < sortOptions.length; ++i) {
+        for (let i = 0; i < sortOptions.length; ++i) {
             if (sortOptions[i].id === Hub.libraryModel.sortBy) return sortOptions[i].label
         }
         return "最近添加"
@@ -331,12 +331,12 @@ Item {
     readonly property var continueWatchingItems: {
         var src = Hub.historyItems || []
         var out = []
-        for (var i = 0; i < src.length && out.length < 12; ++i) {
-            var it = src[i]
-            var dur = it.durationSec || 0
-            var pos = it.resumeSec || 0
-            var prog = it.progress || (dur > 0 ? pos / dur : 0)
-            var rem = Math.max(0, dur - pos)
+        for (let i = 0; i < src.length && out.length < 12; ++i) {
+            let it = src[i]
+            let dur = it.durationSec || 0
+            let pos = it.resumeSec || 0
+            let prog = it.progress || (dur > 0 ? pos / dur : 0)
+            let rem = Math.max(0, dur - pos)
             if (!it.isWatched && pos > 2 && prog < 0.95 && (dur <= 0 || rem > 3)) {
                 out.push(it)
             }
@@ -349,8 +349,8 @@ Item {
     readonly property var heroPool: {
         var src = displayItems || []
         var curated = []
-        for (var i = 0; i < src.length; ++i) {
-            var it = src[i]
+        for (let i = 0; i < src.length; ++i) {
+            let it = src[i]
             if (!it.isExtra && !isAudioContainer(it.container)) {
                 curated.push(it)
             }
@@ -424,7 +424,7 @@ Item {
         var maxN = Math.min(total, maxContactThumbs)
         var start = Math.max(0, Math.min(safeHeroIdx - Math.floor(maxN / 2), total - maxN))
         var out = []
-        for (var i = 0; i < maxN; ++i) {
+        for (let i = 0; i < maxN; ++i) {
             out.push({ origIdx: start + i, item: heroPool[start + i] })
         }
         return out
@@ -478,7 +478,7 @@ Item {
                 if (horizontalIntent && libView.heroPool.length > 1 && libView.currentScrollY < libView.heroFullHeight * 0.78) {
                     event.accepted = true
                     if (!heroWheelCooldown.running) {
-                        var delta = absX > absY ? (Math.abs(px) > 0 ? px : ax) : (Math.abs(py) > 0 ? py : ay)
+                        let delta = absX > absY ? (Math.abs(px) > 0 ? px : ax) : (Math.abs(py) > 0 ? py : ay)
                         libView.stepHero(delta < 0 ? 1 : -1)
                         heroWheelCooldown.start()
                     }
@@ -526,9 +526,9 @@ Item {
                     }
                 } else if (lockAxis === "y") {
                     if (!firedAction) {
-                        var now = Date.now()
-                        var dt = Math.max(4, now - lastMs)
-                        var stepY = lastY - py
+                        let now = Date.now()
+                        let dt = Math.max(4, now - lastMs)
+                        let stepY = lastY - py
                         velY = ((py - lastY) / dt) * 1000.0
                         lastY = py
                         lastMs = now
@@ -539,7 +539,7 @@ Item {
 
             function finish() {
                 if (lockAxis === "y" && !firedAction && Math.abs(velY) > 180) {
-                    var coast = -velY * 0.22
+                    let coast = -velY * 0.22
                     libView.wheelTargetY = libView.clampScrollY(posterGrid.contentY + coast)
                     if (!Theme.reducedMotion) {
                         wheelGlideAnim.stop()
@@ -645,7 +645,7 @@ Item {
 
                     onMovementEnded: {
                         if (width > 0 && count > 0) {
-                            var snapped = Math.max(0, Math.min(count - 1, Math.round((contentX - originX) / width)))
+                            let snapped = Math.max(0, Math.min(count - 1, Math.round((contentX - originX) / width)))
                             if (currentIndex !== snapped) currentIndex = snapped
                         }
                     }
@@ -791,7 +791,7 @@ Item {
                                         var badges = (heroSlide.modelData.badges || []).slice().sort(function(a, b) {
                                             return (prio[String(a).toUpperCase()] || 50) - (prio[String(b).toUpperCase()] || 50)
                                         })
-                                        for (var i = 0; i < Math.min(3, badges.length); ++i) p.push(String(badges[i]).toUpperCase())
+                                        for (let i = 0; i < Math.min(3, badges.length); ++i) p.push(String(badges[i]).toUpperCase())
                                         if ((heroSlide.modelData.durationSec || 0) > 60) p.push(Theme.formatTime(heroSlide.modelData.durationSec))
                                         return p.join(" · ") || "本地媒体"
                                     }
@@ -944,6 +944,7 @@ Item {
                         Repeater {
                             model: libView.contactSheetEntries
                             Item {
+                                id: itemObj962
                                 required property var modelData
                                 readonly property int origIdx: modelData.origIdx
                                 readonly property var entry: modelData.item || ({})
@@ -957,16 +958,16 @@ Item {
                                     anchors.fill: parent
                                     radius: 4
                                     color: "#151820"
-                                    border.width: activeFrame ? 1.5 : 1
-                                    border.color: activeFrame ? "#ffffff" : (csMa.containsMouse ? "#78ffffff" : "#2effffff")
-                                    opacity: activeFrame ? 1.0 : (csMa.containsMouse ? 0.90 : 0.62)
+                                    border.width: itemObj962.activeFrame ? 1.5 : 1
+                                    border.color: itemObj962.activeFrame ? "#ffffff" : (csMa.containsMouse ? "#78ffffff" : "#2effffff")
+                                    opacity: itemObj962.activeFrame ? 1.0 : (csMa.containsMouse ? 0.90 : 0.62)
                                     scale: (csMa.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
                                     Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
                                     Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
                                     RoundedImage {
                                         anchors.fill: parent; anchors.margins: 1; radius: 3
-                                        source: thumbPath
+                                        source: itemObj962.thumbPath
                                         maxDecodeWidth: 320
                                     }
 
@@ -978,8 +979,8 @@ Item {
                                         color: "#b8090a0c"
                                         Text {
                                             anchors.centerIn: parent
-                                            text: "0" + (origIdx + 1)
-                                            color: activeFrame ? "#ffffff" : "#b8bcc4"
+                                            text: "0" + (itemObj962.origIdx + 1)
+                                            color: itemObj962.activeFrame ? "#ffffff" : "#b8bcc4"
                                             font.family: Theme.fontMono; font.pixelSize: 8; font.weight: Font.Bold
                                         }
                                     }
@@ -990,7 +991,7 @@ Item {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: libView.heroIndex = origIdx
+                                    onClicked: libView.heroIndex = itemObj962.origIdx
                                 }
                             }
                         }
@@ -1126,6 +1127,7 @@ Item {
                         spacing: 16; clip: true
                         model: libView.continueWatchingItems
                         delegate: Item {
+                            id: itemObj1148
                             required property var modelData
                             width: 288; height: 162
 
@@ -1145,7 +1147,7 @@ Item {
 
                                 RoundedImage {
                                     anchors.fill: parent; anchors.margins: 1; radius: 5
-                                    source: (modelData.backdropPath || modelData.posterPath) ? ("file://" + (modelData.backdropPath || modelData.posterPath)) : ""
+                                    source: (itemObj1148.modelData.backdropPath || itemObj1148.modelData.posterPath) ? ("file://" + (itemObj1148.modelData.backdropPath || itemObj1148.modelData.posterPath)) : ""
                                     maxDecodeWidth: 480
                                 }
 
@@ -1172,13 +1174,13 @@ Item {
                                     spacing: 2
                                     Text {
                                         width: parent.width
-                                        text: modelData.title || "未命名"
+                                        text: itemObj1148.modelData.title || "未命名"
                                         color: "#f5f4f0"; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight
                                     }
                                     Text {
                                         width: parent.width
-                                        readonly property string endClock: Theme.formatEndsAt(modelData.durationSec || 0, modelData.resumeSec || 0)
-                                        text: Theme.formatRemainingMinutes(modelData.resumeSec || 0, modelData.durationSec || 0)
+                                        readonly property string endClock: Theme.formatEndsAt(itemObj1148.modelData.durationSec || 0, itemObj1148.modelData.resumeSec || 0)
+                                        text: Theme.formatRemainingMinutes(itemObj1148.modelData.resumeSec || 0, itemObj1148.modelData.durationSec || 0)
                                               + (endClock.length > 0 ? (" · " + endClock + " 播完") : "")
                                         color: "#b8bec9"; font.family: Theme.fontMono; font.pixelSize: 10; elide: Text.ElideRight
                                     }
@@ -1189,13 +1191,13 @@ Item {
                                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                                     anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.bottomMargin: 6
                                     height: 2; radius: 1; color: "#3dffffff"
-                                    Rectangle { height: parent.height; radius: 1; width: parent.width * Math.max(0.03, Math.min(1.0, modelData.progress || 0)); color: "#ffffff" }
+                                    Rectangle { height: parent.height; radius: 1; width: parent.width * Math.max(0.03, Math.min(1.0, itemObj1148.modelData.progress || 0)); color: "#ffffff" }
                                 }
 
                                 MouseArea {
                                     id: cwMa
                                     anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                    onClicked: libView.playMedia(modelData.path, modelData.resumeSec || 0, false, modelData.title || "", modelData.sourceId || 0)
+                                    onClicked: libView.playMedia(itemObj1148.modelData.path, itemObj1148.modelData.resumeSec || 0, false, itemObj1148.modelData.title || "", itemObj1148.modelData.sourceId || 0)
                                 }
                             }
                         }
@@ -1229,6 +1231,7 @@ Item {
                         spacing: 14; clip: true
                         model: libView.recentTickets
                         delegate: Item {
+                            id: itemObj1271
                             required property int index
                             required property var modelData
                             readonly property var bc: modelData.barcode || []
@@ -1268,7 +1271,7 @@ Item {
                                         anchors.verticalCenter: parent.verticalCenter
                                         RoundedImage {
                                             id: miniStill; anchors.fill: parent; anchors.margins: 1; radius: 3
-                                            source: stillPath; maxDecodeWidth: 280
+                                            source: itemObj1271.stillPath; maxDecodeWidth: 280
                                         }
                                         VectorIcon { visible: !miniStill.ready; anchors.centerIn: parent; name: "ticket"; size: 16; color: "#48ffffff" }
                                     }
@@ -1279,23 +1282,23 @@ Item {
                                         spacing: 3
                                         Text {
                                             width: parent.width
-                                            text: modelData.title || "Cinema Pass"
+                                            text: itemObj1271.modelData.title || "Cinema Pass"
                                             color: Theme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight
                                         }
                                         Row {
                                             spacing: 8
                                             Text {
-                                                text: "★".repeat(Math.max(1, Math.min(5, modelData.rating || 5)))
+                                                text: "★".repeat(Math.max(1, Math.min(5, itemObj1271.modelData.rating || 5)))
                                                 color: Theme.badgeHdr; font.pixelSize: 10
                                             }
                                             Text {
-                                                text: modelData.watchedAt || ""
+                                                text: itemObj1271.modelData.watchedAt || ""
                                                 color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10
                                             }
                                         }
                                         Text {
                                             width: parent.width
-                                            text: modelData.specs || modelData.note || "LumaCinema 观影留念"
+                                            text: itemObj1271.modelData.specs || itemObj1271.modelData.note || "LumaCinema 观影留念"
                                             color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10; elide: Text.ElideRight
                                         }
                                     }
@@ -1308,7 +1311,7 @@ Item {
                                     height: 10
                                     Canvas {
                                         anchors.fill: parent
-                                        property var colors: bc
+                                        property var colors: itemObj1271.bc
                                         onColorsChanged: requestPaint()
                                         onWidthChanged: requestPaint()
                                         onPaint: {
@@ -1317,7 +1320,7 @@ Item {
                                             if (!colors || colors.length === 0 || width <= 0) return
                                             var n = colors.length
                                             var step = width / n
-                                            for (var i = 0; i < n; ++i) {
+                                            for (let i = 0; i < n; ++i) {
                                                 ctx.fillStyle = String(colors[i])
                                                 ctx.fillRect(Math.floor(i * step), 0, Math.ceil(step) + 1, height)
                                             }
@@ -1329,7 +1332,7 @@ Item {
                                 MouseArea {
                                     id: tkMa
                                     anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                    onClicked: libView.openHomeTicketShowcase(modelData, Math.max(1, Hub.tickets.length - index))
+                                    onClicked: libView.openHomeTicketShowcase(itemObj1271.modelData, Math.max(1, Hub.tickets.length - itemObj1271.index))
                                 }
                             }
                         }
@@ -1377,6 +1380,7 @@ Item {
                                             { id: "extras",    label: "特典" }
                                         ]
                                         Rectangle {
+                                            id: rectangleObj1387
                                             required property var modelData
                                             readonly property bool sel: libView.activeFilter === modelData.id
                                             height: 22; width: fltLbl.implicitWidth + 14; radius: 6
@@ -1384,13 +1388,13 @@ Item {
                                             border.width: sel ? 1 : 0; border.color: Theme.borderSubtle
                                             Text {
                                                 id: fltLbl; anchors.centerIn: parent
-                                                text: modelData.label
-                                                color: sel ? Theme.ink1 : Theme.ink2
-                                                font.pixelSize: 11; font.weight: sel ? Font.DemiBold : Font.Normal
+                                                text: rectangleObj1387.modelData.label
+                                                color: rectangleObj1387.sel ? Theme.ink1 : Theme.ink2
+                                                font.pixelSize: 11; font.weight: rectangleObj1387.sel ? Font.DemiBold : Font.Normal
                                             }
                                             MouseArea {
                                                 id: fltMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                                onClicked: libView.filterChanged(modelData.id)
+                                                onClicked: libView.filterChanged(rectangleObj1387.modelData.id)
                                             }
                                         }
                                     }
@@ -1537,7 +1541,7 @@ Item {
                                         target: Hub
                                         function onSettingsChanged() {
                                             if (!scanInput.userEdited && !scanInput.activeFocus) {
-                                                var saved = (Hub.settings && Hub.settings.lastScanDir) ? String(Hub.settings.lastScanDir) : ""
+                                                let saved = (Hub.settings && Hub.settings.lastScanDir) ? String(Hub.settings.lastScanDir) : ""
                                                 scanInput.text = saved.length > 0 ? saved : (Desktop.defaultVideosDir || Hub.defaultVideosDir)
                                             }
                                         }
@@ -1612,8 +1616,8 @@ Item {
                 }
                 onFavoriteToggled: function(item) {
                     if (item.episodes && item.episodes.length > 1) {
-                        var paths = []
-                        for (var i = 0; i < item.episodes.length; ++i) {
+                        let paths = []
+                        for (let i = 0; i < item.episodes.length; ++i) {
                             if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
                         }
                         Hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
@@ -1700,7 +1704,7 @@ Item {
                     onEntered: if (lightSlide.it.accentColor) Theme.setAmbientFromHex(lightSlide.it.accentColor)
                     onClicked: function(m) {
                         if (m.button === Qt.RightButton) {
-                            var pt = ltMa.mapToItem(null, m.x, m.y)
+                            let pt = ltMa.mapToItem(null, m.x, m.y)
                             libView.posterContextMenuRequested(pt.x, pt.y, ltCell.itemData)
                         } else {
                             libView.selectedDetail = ltCell.itemData
@@ -1760,7 +1764,7 @@ Item {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: function(m) {
                         if (m.button === Qt.RightButton) {
-                            var pt = listMa.mapToItem(null, m.x, m.y)
+                            let pt = listMa.mapToItem(null, m.x, m.y)
                             libView.posterContextMenuRequested(pt.x, pt.y, listCell.itemData)
                         } else {
                             libView.selectedDetail = listCell.itemData
@@ -1777,7 +1781,7 @@ Item {
                         id: lImg; anchors.fill: parent; anchors.margins: 1; radius: 4
                         source: listRow.thumbUrl; maxDecodeWidth: 180
                     }
-                    VectorIcon { visible: !lImg.ready; anchors.centerIn: parent; name: libView.isAudioContainer(parent.parent.it.container) ? "music" : "play"; size: 16; color: Theme.ink4 }
+                    VectorIcon { visible: !lImg.ready; anchors.centerIn: parent; name: libView.isAudioContainer(listRow.it.container) ? "music" : "play"; size: 16; color: Theme.ink4 }
                 }
 
                 Column {
@@ -1794,11 +1798,12 @@ Item {
                         Repeater {
                             model: listRow.sortedBadges
                             Rectangle {
+                                id: rectangleObj1801
                                 required property string modelData
                                 height: 17; width: lbTxt.implicitWidth + 8; radius: 4
                                 color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
                                 anchors.verticalCenter: parent.verticalCenter
-                                Text { id: lbTxt; anchors.centerIn: parent; text: modelData; color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Medium }
+                                Text { id: lbTxt; anchors.centerIn: parent; text: rectangleObj1801.modelData; color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Medium }
                             }
                         }
                     }
@@ -1823,8 +1828,8 @@ Item {
                         onClicked: {
                             var item = listCell.itemData
                             if (item.episodes && item.episodes.length > 1) {
-                                var paths = []
-                                for (var i = 0; i < item.episodes.length; ++i) {
+                                let paths = []
+                                for (let i = 0; i < item.episodes.length; ++i) {
                                     if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
                                 }
                                 Hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
@@ -1873,8 +1878,8 @@ Item {
         border.color: Theme.borderStrong
         transformOrigin: Item.TopLeft
         scale: isOpen ? 1.0 : 0.96
-        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
-        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: folderPopover.isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: folderPopover.isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
 
         Flickable {
             anchors.fill: parent; anchors.margins: 6
@@ -1899,17 +1904,18 @@ Item {
                 Repeater {
                     model: Hub.folderBookmarks
                     Item {
+                        id: itemObj1908
                         required property var modelData
                         width: folderCol.width; height: 28
                         Row {
                             anchors.fill: parent; spacing: 4
                             IconButton {
                                 width: parent.width - 30; fullWidth: true; compact: true; buttonHeight: 28
-                                active: libView.folderFilter === modelData.path
-                                label: modelData.name || modelData.path
+                                active: libView.folderFilter === itemObj1908.modelData.path
+                                label: itemObj1908.modelData.name || itemObj1908.modelData.path
                                 onClicked: {
                                     libView.folderMenuOpen = false
-                                    libView.folderFilterSelected(modelData.path)
+                                    libView.folderFilterSelected(itemObj1908.modelData.path)
                                 }
                             }
                             IconButton {
@@ -1918,7 +1924,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 onClicked: {
                                     libView.folderMenuOpen = false
-                                    libView.removeFolderBookmarkRequested(modelData.path, modelData.name || modelData.path)
+                                    libView.removeFolderBookmarkRequested(itemObj1908.modelData.path, itemObj1908.modelData.name || itemObj1908.modelData.path)
                                 }
                             }
                         }
@@ -1946,8 +1952,8 @@ Item {
         border.color: Theme.borderStrong
         transformOrigin: Item.TopRight
         scale: isOpen ? 1.0 : 0.96
-        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
-        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: sortPopover.isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
+        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: sortPopover.isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
 
         Column {
             id: sortCol
@@ -2008,8 +2014,8 @@ Item {
         property var pendingTicket: null
         property int pendingSerial: 1
         onLoaded: {
-            if (item && pendingTicket) {
-                item.present(pendingTicket, pendingSerial)
+            if (libView.showcaseOverlayItem && pendingTicket) {
+                libView.showcaseOverlayItem.present(pendingTicket, pendingSerial)
                 pendingTicket = null
             }
         }

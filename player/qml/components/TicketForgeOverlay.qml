@@ -101,7 +101,7 @@ Item {
 
     function materialMeta(matId) {
         var id = (matId === "obsidian") ? "velvet" : (matId || "classic")
-        for (var i = 0; i < materialCatalog.length; ++i) {
+        for (let i = 0; i < materialCatalog.length; ++i) {
             if (materialCatalog[i].id === id) return materialCatalog[i]
         }
         return materialCatalog[0]
@@ -237,7 +237,7 @@ Item {
         var glyphs = []
         var arr = Array.from(clean)
         var maxG = Math.min(arr.length, 30)
-        for (var i = 0; i < maxG; ++i) glyphs.push(arr[i])
+        for (let i = 0; i < maxG; ++i) glyphs.push(arr[i])
         if (arr.length > 30) glyphs.push("…")
         titleChars = glyphs
         stampedCharCount = 0
@@ -279,12 +279,12 @@ Item {
         customPickerMode = true
         if (customStillPath.length === 0) {
             if (gachaCards.length > 0 && selectedCardIdx >= 0 && selectedCardIdx < gachaCards.length) {
-                var c = gachaCards[selectedCardIdx]
+                let c = gachaCards[selectedCardIdx]
                 customTimestampSec = Number(c.timestampSec || 0)
                 customStillPath = c.imagePath || ""
                 customAccentHex = c.accentHex || "#d4a853"
             } else if (hasLocalFilm) {
-                var fallbackTs = customTimestampSec > 1.0 ? customTimestampSec : (filmDurationSec > 2 ? filmDurationSec * 0.35 : 30.0)
+                let fallbackTs = customTimestampSec > 1.0 ? customTimestampSec : (filmDurationSec > 2 ? filmDurationSec * 0.35 : 30.0)
                 requestCustomFrameAt(fallbackTs)
             }
         }
@@ -304,8 +304,8 @@ Item {
             finalTimestampSec = customTimestampSec
             finalAccentColor = customAccentHex || "#d99a26"
         } else if (gachaCards.length > 0) {
-            var idx = Math.max(0, Math.min(selectedCardIdx, gachaCards.length - 1))
-            var chosen = gachaCards[idx]
+            let idx = Math.max(0, Math.min(selectedCardIdx, gachaCards.length - 1))
+            let chosen = gachaCards[idx]
             finalStillPath = chosen.imagePath || ""
             finalTimestampSec = Number(chosen.timestampSec || 0)
             finalAccentColor = chosen.accentHex || "#d99a26"
@@ -348,8 +348,8 @@ Item {
         // Collect remaining gacha cards for integrated Storyboard archiving
         var extras = []
         if (saveRestToStoryboard && gachaCards.length > 0) {
-            for (var i = 0; i < gachaCards.length; ++i) {
-                var c = gachaCards[i]
+            for (let i = 0; i < gachaCards.length; ++i) {
+                let c = gachaCards[i]
                 if (!c || !c.imagePath) continue
                 if (!customPickerMode && i === selectedCardIdx) continue
                 if (c.imagePath === finalStillPath) continue
@@ -433,7 +433,7 @@ Item {
                 forge.filmDurationSec = durationSec > 0 ? durationSec : 60.0
                 if (forge.selectedCardIdx >= frames.length) forge.selectedCardIdx = 0
                 if (forge.customPickerMode && forge.customStillPath.length === 0) {
-                    var c0 = frames[forge.selectedCardIdx] || frames[0]
+                    let c0 = frames[forge.selectedCardIdx] || frames[0]
                     forge.customStillPath = c0.imagePath || ""
                     forge.customTimestampSec = Number(c0.timestampSec || 0)
                     forge.customAccentHex = c0.accentHex || "#d4a853"
@@ -642,9 +642,9 @@ Item {
             ctx.beginPath(); ctx.arc(cx, cy, rInner, 0, Math.PI * 2); ctx.stroke()
 
             // 24 brass vernier ticks around the outer optical ring
-            for (var i = 0; i < 24; ++i) {
-                var a = (i / 24.0) * Math.PI * 2
-                var len = (i % 6 === 0) ? 14 : 6
+            for (let i = 0; i < 24; ++i) {
+                let a = (i / 24.0) * Math.PI * 2
+                let len = (i % 6 === 0) ? 14 : 6
                 ctx.strokeStyle = (i % 6 === 0) ? "rgba(232, 198, 122, 0.42)" : "rgba(214, 177, 102, 0.20)"
                 ctx.beginPath()
                 ctx.moveTo(cx + Math.cos(a) * (rOuter - len), cy + Math.sin(a) * (rOuter - len))
@@ -693,6 +693,7 @@ Item {
                     { idx: 4, key: "fly_out",  label: "04 封缄入册" }
                 ]
                 Row {
+                    id: rowObj709
                     required property var modelData
                     readonly property int curNum: {
                         if (forge.stage === "arrive" || forge.stage === "title" || forge.stage === "stamping") return 1
@@ -706,12 +707,12 @@ Item {
                     Rectangle {
                         width: 6; height: 6; radius: 3
                         anchors.verticalCenter: parent.verticalCenter
-                        color: isCur ? "#f3d285" : (isDone ? "#4ade80" : "#3a3f4a")
+                        color: rowObj709.isCur ? "#f3d285" : (rowObj709.isDone ? "#4ade80" : "#3a3f4a")
                     }
                     Text {
-                        text: modelData.label
-                        color: isCur ? "#f5f4f0" : (isDone ? "#9aa2b1" : "#5a606e")
-                        font.family: Theme.fontMono; font.pixelSize: 10; font.weight: isCur ? Font.Bold : Font.Normal
+                        text: rowObj709.modelData.label
+                        color: rowObj709.isCur ? "#f5f4f0" : (rowObj709.isDone ? "#9aa2b1" : "#5a606e")
+                        font.family: Theme.fontMono; font.pixelSize: 10; font.weight: rowObj709.isCur ? Font.Bold : Font.Normal
                         anchors.verticalCenter: parent.verticalCenter
                     }
                 }
@@ -1448,6 +1449,7 @@ Item {
                     Repeater {
                         model: 5
                         Text {
+                            id: textObj1459
                             required property int index
                             text: "★"
                             font.pixelSize: 18
@@ -1456,7 +1458,7 @@ Item {
                             Accessible.name: (index + 1) + " 星"
                             MouseArea {
                                 anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                onClicked: forge.rating = index + 1
+                                onClicked: forge.rating = textObj1459.index + 1
                             }
                         }
                     }

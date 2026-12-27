@@ -73,7 +73,7 @@ QtObject {
 
     readonly property color accent: {
         if (accentName === "custom") return customAccentHex
-        for (var i = 0; i < accentSwatches.length; ++i) {
+        for (let i = 0; i < accentSwatches.length; ++i) {
             if (accentSwatches[i].id === accentName) {
                 return darkMode ? accentSwatches[i].darkHex : accentSwatches[i].hex
             }
@@ -83,7 +83,7 @@ QtObject {
 
     readonly property string activeAccentHex: {
         if (accentName === "custom") return customAccentHex
-        for (var i = 0; i < accentSwatches.length; ++i) {
+        for (let i = 0; i < accentSwatches.length; ++i) {
             if (accentSwatches[i].id === accentName) {
                 return darkMode ? accentSwatches[i].darkHex : accentSwatches[i].hex
             }
@@ -102,7 +102,7 @@ QtObject {
 
     readonly property string accentLabel: {
         if (accentName === "custom") return "自定义"
-        for (var i = 0; i < accentSwatches.length; ++i) {
+        for (let i = 0; i < accentSwatches.length; ++i) {
             if (accentSwatches[i].id === accentName) {
                 return (darkMode && accentSwatches[i].darkLabel) ? accentSwatches[i].darkLabel : accentSwatches[i].label
             }

@@ -1,5 +1,6 @@
 #include "core/AppFonts.hpp"
 
+#include <QFileInfo>
 #include <QJSEngine>
 #include <QQmlEngine>
 #include <QUrl>
@@ -24,7 +25,14 @@ public slots:
                                  "LumaCinema", 1, 0, "Theme");
         qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/GlassIsland.qml")),
                         "LumaCinema", 1, 0, "GlassIsland");
-        qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/VectorIcon.qml")),
+        QString vectorIconPath = root + QStringLiteral("/components/VectorIcon.qml");
+#ifdef LUMA_GENERATED_QML_DIR
+        const QString generatedIconPath = QStringLiteral(LUMA_GENERATED_QML_DIR) + QStringLiteral("/components/VectorIcon.qml");
+        if (QFileInfo::exists(generatedIconPath)) {
+            vectorIconPath = generatedIconPath;
+        }
+#endif
+        qmlRegisterType(QUrl::fromLocalFile(vectorIconPath),
                         "LumaCinema", 1, 0, "VectorIcon");
     }
 };

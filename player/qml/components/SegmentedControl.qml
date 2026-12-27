@@ -13,7 +13,7 @@ Rectangle {
     signal selected(var value)
 
     readonly property int currentIndex: {
-        for (var i = 0; i < options.length; ++i) {
+        for (let i = 0; i < options.length; ++i) {
             if (options[i].value === currentValue) return i
         }
         return -1
@@ -91,7 +91,7 @@ Rectangle {
                     width: Math.max(8, parent.width - 8)
                     horizontalAlignment: Text.AlignHCenter
                     elide: Text.ElideRight
-                    text: modelData.label
+                    text: segOpt.modelData.label
                     scale: (ma.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
                     Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                     color: {
@@ -108,7 +108,7 @@ Rectangle {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: seg.selected(modelData.value)
+                    onClicked: seg.selected(segOpt.modelData.value)
                 }
             }
         }

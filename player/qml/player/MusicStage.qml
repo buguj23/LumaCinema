@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 // LumaCinema v0.6 — Physical Vinyl Turntable + Sliding Cardboard Sleeve + Real PipeWire 16-Band RT Spectrum
 Item {
@@ -30,7 +29,7 @@ Item {
         var cur = Player.currentPath || ""
         var catalog = (Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems : Hub.libraryItems
         if (cur.length === 0 || !catalog) return null
-        for (var i = 0; i < catalog.length; ++i) {
+        for (let i = 0; i < catalog.length; ++i) {
             if (catalog[i].path === cur) return catalog[i]
         }
         return null
@@ -362,6 +361,7 @@ Item {
                     Repeater {
                         model: 16
                         Item {
+                            id: itemObj376
                             required property int index
                             readonly property real bandVal: (PipeWire && PipeWire.spectrumBands && PipeWire.spectrumBands.length > index)
                                     ? Math.max(0.06, Math.min(1.0, Number(PipeWire.spectrumBands[index]) || 0.06))
@@ -370,14 +370,15 @@ Item {
                             height: parent.height
 
                             Rectangle {
+                                id: spectrumBar
                                 anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                                 height: parent.height
                                 radius: 2
                                 color: stage.isHiRes ? "#f5b841" : (stage.isLossless ? "#74b0ff" : "#e5e6e8")
-                                opacity: 0.35 + bandVal * 0.65
+                                opacity: 0.35 + itemObj376.bandVal * 0.65
                                 transform: Scale {
-                                    origin.y: parent.height
-                                    yScale: bandVal
+                                    origin.y: spectrumBar.height
+                                    yScale: itemObj376.bandVal
                                 }
                             }
                         }
@@ -447,6 +448,7 @@ Item {
                     model: Player.lyricsLines
 
                     delegate: Item {
+                        id: itemObj459
                         required property int index
                         required property var modelData
                         readonly property bool isCurrent: index === Player.currentLyricIndex
@@ -457,7 +459,7 @@ Item {
                             id: lyrTxt
                             anchors.left: parent.left; anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.text || ""
+                            text: itemObj459.modelData.text || ""
                             color: parent.isCurrent ? "#ffffff" : "#80cfd5e0"
                             font.family: Theme.fontSans
                             font.pixelSize: parent.isCurrent ? 14 : 12
@@ -469,7 +471,7 @@ Item {
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: Player.seekAbsolute(modelData.timeSec || 0)
+                            onClicked: Player.seekAbsolute(itemObj459.modelData.timeSec || 0)
                         }
                     }
                 }

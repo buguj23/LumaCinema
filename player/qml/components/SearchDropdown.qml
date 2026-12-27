@@ -51,11 +51,11 @@ Item {
         var catalog = (Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems : Hub.libraryItems
         if (q.length === 0) return catalog.slice(0, 4)
         var out = []
-        for (var i = 0; i < catalog.length && out.length < 6; ++i) {
-            var it = catalog[i]
-            var title = (it.title || "").toLowerCase()
-            var se = (it.seasonEpisode || "").toLowerCase()
-            var badges = it.badges ? it.badges.join(" ").toLowerCase() : ""
+        for (let i = 0; i < catalog.length && out.length < 6; ++i) {
+            let it = catalog[i]
+            let title = (it.title || "").toLowerCase()
+            let se = (it.seasonEpisode || "").toLowerCase()
+            let badges = it.badges ? it.badges.join(" ").toLowerCase() : ""
             if (title.indexOf(q) >= 0 || se.indexOf(q) >= 0 || badges.indexOf(q) >= 0) {
                 out.push(it)
             }
@@ -67,8 +67,8 @@ Item {
         var q = query.trim().toLowerCase()
         if (q.length === 0) return []
         var out = []
-        for (var i = 0; i < Hub.iptvChannels.length && out.length < 4; ++i) {
-            var ch = Hub.iptvChannels[i]
+        for (let i = 0; i < Hub.iptvChannels.length && out.length < 4; ++i) {
+            let ch = Hub.iptvChannels[i]
             if ((ch.name || "").toLowerCase().indexOf(q) >= 0 || (ch.groupName || "").toLowerCase().indexOf(q) >= 0) {
                 out.push(ch)
             }
@@ -90,7 +90,7 @@ Item {
         var q = query.trim().toLowerCase()
         if (q.length === 0) return all.slice(0, 3)
         var out = []
-        for (var i = 0; i < all.length; ++i) {
+        for (let i = 0; i < all.length; ++i) {
             if (all[i].label.toLowerCase().indexOf(q) >= 0 || all[i].keys.indexOf(q) >= 0) {
                 out.push(all[i])
             }
@@ -212,6 +212,7 @@ Item {
                     Repeater {
                         model: drop.recentQueries
                         Rectangle {
+                            id: rectangleObj225
                             required property string modelData
                             height: 24
                             width: Math.min(parent.width, rqTxt.implicitWidth + 16)
@@ -222,9 +223,9 @@ Item {
                                 anchors.centerIn: parent
                                 width: Math.min(implicitWidth, parent.width - 16)
                                 elide: Text.ElideRight
-                                text: modelData; color: Theme.ink2; font.pixelSize: 11
+                                text: rectangleObj225.modelData; color: Theme.ink2; font.pixelSize: 11
                             }
-                            MouseArea { id: rqMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: drop.queryPicked(modelData) }
+                            MouseArea { id: rqMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: drop.queryPicked(rectangleObj225.modelData) }
                         }
                     }
                 }
@@ -237,6 +238,7 @@ Item {
                     Repeater {
                         model: drop.matchedMedia
                         Rectangle {
+                            id: rectangleObj250
                             required property var modelData
                             required property int index
                             readonly property bool kbSel: drop.selectedIndex === index
@@ -247,12 +249,12 @@ Item {
                                 anchors.left: parent.left; anchors.leftMargin: 8; anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 10
                                 VectorIcon { name: "play"; size: 12; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
                                 Text {
-                                    text: modelData.title + (modelData.seasonEpisode ? (" · " + modelData.seasonEpisode) : "")
+                                    text: rectangleObj250.modelData.title + (rectangleObj250.modelData.seasonEpisode ? (" · " + rectangleObj250.modelData.seasonEpisode) : "")
                                     color: Theme.ink1; font.pixelSize: 13; font.weight: Font.Medium
                                     elide: Text.ElideRight; width: Math.max(80, parent.width - 128); anchors.verticalCenter: parent.verticalCenter
                                 }
                                 Text {
-                                    text: (modelData.year ? String(modelData.year) : "") + (modelData.badges && modelData.badges.length > 0 ? (" " + modelData.badges[0]) : "")
+                                    text: (rectangleObj250.modelData.year ? String(rectangleObj250.modelData.year) : "") + (rectangleObj250.modelData.badges && rectangleObj250.modelData.badges.length > 0 ? (" " + rectangleObj250.modelData.badges[0]) : "")
                                     color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10
                                     horizontalAlignment: Text.AlignRight; elide: Text.ElideRight
                                     width: 96; anchors.verticalCenter: parent.verticalCenter
@@ -261,8 +263,8 @@ Item {
                             MouseArea {
                                 id: mmMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onEntered: drop.selectedIndex = index
-                                onClicked: { drop.closed(); drop.playMedia(modelData) }
+                                onEntered: drop.selectedIndex = rectangleObj250.index
+                                onClicked: { drop.closed(); drop.playMedia(rectangleObj250.modelData) }
                             }
                         }
                     }
@@ -282,6 +284,7 @@ Item {
                     Repeater {
                         model: drop.matchedDialogue
                         Rectangle {
+                            id: rectangleObj299
                             required property var modelData
                             required property int index
                             readonly property int flatIdx: drop.matchedMedia.length + index
@@ -296,19 +299,19 @@ Item {
                                 spacing: 2
                                 Text {
                                     width: parent.width
-                                    text: "「" + (modelData.text || "") + "」"
+                                    text: "「" + (rectangleObj299.modelData.text || "") + "」"
                                     color: Theme.ink1; font.pixelSize: 12; font.weight: Font.Medium
                                     elide: Text.ElideRight
                                 }
                                 Row {
                                     width: parent.width; spacing: 8
                                     Text {
-                                        text: modelData.title || "未命名影片"
+                                        text: rectangleObj299.modelData.title || "未命名影片"
                                         color: Theme.ink3; font.pixelSize: 10
                                         elide: Text.ElideRight; width: Math.max(60, parent.width - 76)
                                     }
                                     Text {
-                                        text: "↦ " + Theme.formatTime(modelData.startSec || 0)
+                                        text: "↦ " + Theme.formatTime(rectangleObj299.modelData.startSec || 0)
                                         color: Theme.badgeHdr; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.DemiBold
                                         width: 68; horizontalAlignment: Text.AlignRight
                                     }
@@ -317,8 +320,8 @@ Item {
                             MouseArea {
                                 id: dlgMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onEntered: drop.selectedIndex = flatIdx
-                                onClicked: { drop.closed(); drop.jumpDialogue(modelData) }
+                                onEntered: drop.selectedIndex = rectangleObj299.flatIdx
+                                onClicked: { drop.closed(); drop.jumpDialogue(rectangleObj299.modelData) }
                             }
                         }
                     }
@@ -332,6 +335,7 @@ Item {
                     Repeater {
                         model: drop.matchedIptv
                         Rectangle {
+                            id: rectangleObj345
                             required property var modelData
                             required property int index
                             readonly property int flatIdx: drop.matchedMedia.length + drop.matchedDialogue.length + index
@@ -342,14 +346,14 @@ Item {
                             Row {
                                 anchors.left: parent.left; anchors.leftMargin: 8; anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 10
                                 VectorIcon { name: "tv"; size: 13; color: Theme.badgeOk; anchors.verticalCenter: parent.verticalCenter }
-                                Text { text: modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 96; anchors.verticalCenter: parent.verticalCenter }
-                                Text { text: modelData.groupName || "直播"; color: Theme.ink3; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; width: 68; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: rectangleObj345.modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 96; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: rectangleObj345.modelData.groupName || "直播"; color: Theme.ink3; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; width: 68; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
                             }
                             MouseArea {
                                 id: chMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onEntered: drop.selectedIndex = flatIdx
-                                onClicked: { drop.closed(); drop.playChannel(modelData) }
+                                onEntered: drop.selectedIndex = rectangleObj345.flatIdx
+                                onClicked: { drop.closed(); drop.playChannel(rectangleObj345.modelData) }
                             }
                         }
                     }
@@ -363,6 +367,7 @@ Item {
                     Repeater {
                         model: drop.matchedCommands
                         Rectangle {
+                            id: rectangleObj375
                             required property var modelData
                             required property int index
                             readonly property int flatIdx: drop.matchedMedia.length + drop.matchedDialogue.length + drop.matchedIptv.length + index
@@ -372,14 +377,14 @@ Item {
                             border.width: kbSel ? 1 : 0; border.color: Theme.accent
                             Row {
                                 anchors.left: parent.left; anchors.leftMargin: 8; anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 10
-                                VectorIcon { name: modelData.icon; size: 13; color: Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
-                                Text { text: modelData.label; color: Theme.ink1; font.pixelSize: 12; width: Math.max(60, parent.width - 28); elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
+                                VectorIcon { name: rectangleObj375.modelData.icon; size: 13; color: Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: rectangleObj375.modelData.label; color: Theme.ink1; font.pixelSize: 12; width: Math.max(60, parent.width - 28); elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
                             }
                             MouseArea {
                                 id: cmdMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onEntered: drop.selectedIndex = flatIdx
-                                onClicked: { drop.closed(); drop.commandTriggered(modelData.id) }
+                                onEntered: drop.selectedIndex = rectangleObj375.flatIdx
+                                onClicked: { drop.closed(); drop.commandTriggered(rectangleObj375.modelData.id) }
                             }
                         }
                     }

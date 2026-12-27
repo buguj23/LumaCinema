@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 // LumaCinema v0.6 — Cinema Atelier Curated Favorites Wall
 // Matches 放映厅's exact symmetric full-bleed responsive poster wall & optical header.
@@ -26,7 +25,7 @@ Item {
 
     readonly property string latestFavBackdrop: {
         var list = Hub.favoriteItems || []
-        for (var i = 0; i < list.length; ++i) {
+        for (let i = 0; i < list.length; ++i) {
             if (list[i].backdropPath && list[i].backdropPath.length > 0) return "file://" + list[i].backdropPath
             if (list[i].posterPath && list[i].posterPath.length > 0) return "file://" + list[i].posterPath
         }
@@ -86,16 +85,17 @@ Item {
         }
 
         delegate: Item {
+            id: itemObj94
             required property int index
             required property var modelData
             width: favGrid.cellWidth
             height: favGrid.cellHeight
 
             PosterCard {
-                x: favView.symmetricSidePad - Math.floor((index % favView.gridCols) * 0)
+                x: favView.symmetricSidePad - Math.floor((itemObj94.index % favView.gridCols) * 0)
                 width: favView.cardWidth
                 height: favView.cardHeight
-                itemData: modelData
+                itemData: itemObj94.modelData
                 onClicked: function(item) { favView.selectedDetail = item }
                 onPlayClicked: function(item) {
                     if (item.episodes && item.episodes.length > 1) favView.playQueue(item.episodes, 0)
@@ -103,8 +103,8 @@ Item {
                 }
                 onFavoriteToggled: function(item) {
                     if (item.episodes && item.episodes.length > 1) {
-                        var paths = []
-                        for (var i = 0; i < item.episodes.length; ++i) {
+                        let paths = []
+                        for (let i = 0; i < item.episodes.length; ++i) {
                             if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
                         }
                         Hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)

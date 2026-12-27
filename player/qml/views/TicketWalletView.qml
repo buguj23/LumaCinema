@@ -1,8 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import QtQuick.Layouts
-import "../components"
 
 // LumaCinema v0.7 — 1:1 Animated & Interactive Dual-Stage Collector Ticket Vault
 //   Stage 0 ("archive"): 1:1 faithful port of LBEILC/RhineLabUI
@@ -73,15 +71,16 @@ Item {
     property bool pokerMounted: false
     property var pendingPokerTicket: null
     property int pendingPokerSerial: 1
-    readonly property bool pokerOpen: pokerLoader.item ? pokerLoader.item.open === true : false
+    readonly property var pokerItem: pokerLoader.item
+    readonly property bool pokerOpen: pokerItem ? pokerItem.open === true : false
     readonly property bool showcaseOpen: pokerOpen || foliaWall.hasFocus
 
     function openPoker(ticket, serial) {
         if (!ticket) return
         var ser = serial || 1
-        if (pokerLoader.item) {
+        if (pokerItem) {
             pokerMounted = true
-            pokerLoader.item.present(ticket, ser)
+            pokerItem.present(ticket, ser)
             return
         }
         pendingPokerTicket = ticket
@@ -90,7 +89,7 @@ Item {
     }
 
     function dismissPoker() {
-        if (pokerLoader.item) pokerLoader.item.dismiss()
+        if (pokerItem) pokerItem.dismiss()
     }
     readonly property int hoveredSlabIdx: rhineArchive.hoveredIndex
 
@@ -179,7 +178,7 @@ Item {
         if (!mp || mp.length === 0) return 0
         var list = Hub.scrapbookFrames || []
         var c = 0
-        for (var i = 0; i < list.length; ++i) {
+        for (let i = 0; i < list.length; ++i) {
             if (list[i] && String(list[i].mediaPath || "") === mp) c++
         }
         return c
@@ -189,13 +188,13 @@ Item {
         var all = Hub.tickets || []
         if (columnGroupIdx === 0) return all
         var out = []
-        for (var i = 0; i < all.length; ++i) {
-            var t = all[i]
+        for (let i = 0; i < all.length; ++i) {
+            let t = all[i]
             if (!t) continue
             if (columnGroupIdx === 1 && (t.rating || 5) >= 5) out.push(t)
             else if (columnGroupIdx === 2 && storyboardCountForPath(String(t.path || "")) > 0) out.push(t)
             else if (columnGroupIdx === 3) {
-                var m = String(t.materialTheme || "classic")
+                let m = String(t.materialTheme || "classic")
                 if (m === "classic" || m === "holo" || m === "velvet" || m === "obsidian") out.push(t)
             }
         }
@@ -215,17 +214,17 @@ Item {
         var bc = tk.barcode || []
         var bestHex = ""
         var bestScore = -1.0
-        for (var i = 0; i < bc.length; ++i) {
-            var s = String(bc[i] || "")
+        for (let i = 0; i < bc.length; ++i) {
+            let s = String(bc[i] || "")
             if (s.length < 7 || s[0] !== "#") continue
-            var c = Qt.color(s)
-            var r = c.r, g = c.g, b = c.b
-            var mx = Math.max(r, g, b), mn = Math.min(r, g, b)
-            var d = mx - mn
-            var l = (mx + mn) * 0.5
-            var sat = (d < 0.001) ? 0.0 : (d / (1.0 - Math.abs(2.0 * l - 1.0)))
-            var lWeight = Math.max(0.05, 1.0 - Math.abs(l - 0.46) * 1.9)
-            var score = sat * lWeight
+            let c = Qt.color(s)
+            let r = c.r, g = c.g, b = c.b
+            let mx = Math.max(r, g, b), mn = Math.min(r, g, b)
+            let d = mx - mn
+            let l = (mx + mn) * 0.5
+            let sat = (d < 0.001) ? 0.0 : (d / (1.0 - Math.abs(2.0 * l - 1.0)))
+            let lWeight = Math.max(0.05, 1.0 - Math.abs(l - 0.46) * 1.9)
+            let score = sat * lWeight
             if (score > bestScore) {
                 bestScore = score
                 bestHex = s
@@ -237,7 +236,7 @@ Item {
     readonly property var ticketSignatureColors: {
         var list = filteredTickets
         var out = []
-        for (var i = 0; i < list.length; ++i) {
+        for (let i = 0; i < list.length; ++i) {
             out.push(extractSignatureColor(list[i]))
         }
         return out
@@ -252,7 +251,7 @@ Item {
     readonly property real avgRating: {
         if (!Hub.tickets || Hub.tickets.length === 0) return 0.0
         var sum = 0
-        for (var i = 0; i < Hub.tickets.length; ++i) sum += (Hub.tickets[i].rating || 5)
+        for (let i = 0; i < Hub.tickets.length; ++i) sum += (Hub.tickets[i].rating || 5)
         return sum / Hub.tickets.length
     }
 
@@ -311,8 +310,8 @@ Item {
         }
         pendingExtractIdx = idx
         if (Theme.reducedMotion) {
-            var target = filteredTickets[idx]
-            var ser = Math.max(1, filteredTickets.length - idx)
+            let target = filteredTickets[idx]
+            let ser = Math.max(1, filteredTickets.length - idx)
             if (target) openPoker(target, ser)
         } else {
             rhineArchive.startExtraction(idx)
@@ -489,7 +488,7 @@ Item {
         repeat: false
         onTriggered: {
             if (walletView.swipeDragging && walletView.pointerMode !== "folia_swipe" && !foliaBackSwipeDrag.active) {
-                var dx = walletView.wheelSwipeAccumX
+                let dx = walletView.wheelSwipeAccumX
                 walletView.wheelSwipeAccumX = 0
                 walletView.commitSwipeRelease(dx, 0)
             }
@@ -521,7 +520,7 @@ Item {
                 }
                 walletView.swipeDragging = true
                 walletView.wheelSwipeAccumX += dx * 1.45
-                var w = Math.max(1, walletView.width)
+                let w = Math.max(1, walletView.width)
                 if (walletView.pageIndex === 0) {
                     walletView.swipeOffsetX = (walletView.wheelSwipeAccumX <= 0)
                                               ? Math.max(-w, walletView.wheelSwipeAccumX)
@@ -539,13 +538,13 @@ Item {
             // Vertical mouse wheel / middle-button / 2-finger touchpad scroll in RhineLab Archive!
             // ALL 8 lanes — including lane 0 with stored colored tickets — glide and loop cyclically together!
             if (walletView.pageIndex === 0 && Math.abs(dy) > 0) {
-                var norm = hasPixel ? (-dy / 48.0) : (-dy / 120.0)
-                var dir = norm >= 0 ? 1 : -1
+                let norm = hasPixel ? (-dy / 48.0) : (-dy / 120.0)
+                let dir = norm >= 0 ? 1 : -1
                 rhineArchive.cancelExtraction()
                 rhineArchive.cancelMomentum()
 
                 if (hasPixel) {
-                    var nowMs = Date.now()
+                    let nowMs = Date.now()
                     if (dir !== walletView.wheelLastDir || (nowMs - walletView.wheelLastWaveMs) > 220) {
                         // Instant 0ms response on first pixel of a 2-finger touchpad swipe (or direction reversal)
                         walletView.wheelWaveAccum = 0.0
@@ -634,7 +633,7 @@ Item {
                     var list = walletView.filteredTickets
                     var useIdx = Math.max(0, Math.min(tIdx, list.length - 1))
                     if (useIdx >= 0 && useIdx < list.length && list[useIdx]) {
-                        var ser = Math.max(1, list.length - useIdx)
+                        let ser = Math.max(1, list.length - useIdx)
                         walletView.openPoker(list[useIdx], ser)
                     }
                 }
@@ -823,11 +822,11 @@ Item {
                     }
 
                     if (walletView.pointerMode === "folia_swipe") {
-                        var dt = Math.max(4, now - walletView.pLastMs)
+                        let dt = Math.max(4, now - walletView.pLastMs)
                         walletView.pVelX = ((mouse.x - walletView.pLastX) / dt) * 1000.0
                         walletView.pLastX = mouse.x
                         walletView.pLastMs = now
-                        var w = Math.max(1, walletView.width)
+                        let w = Math.max(1, walletView.width)
                         walletView.swipeOffsetX = (dx <= 0) ? Math.max(-w, dx) : (dx * 0.12)
                     } else if (walletView.pointerMode === "plane") {
                         rhineArchive.updatePlaneDrag(mouse.x, mouse.y, now)
@@ -844,7 +843,7 @@ Item {
                     } else if (mode === "plane") {
                         rhineArchive.endPlaneDrag(now, true)
                     } else if (!walletView.pMoved) {
-                        var idx = rhineArchive.hitTestTicket(mouse.x, mouse.y)
+                        let idx = rhineArchive.hitTestTicket(mouse.x, mouse.y)
                         if (idx >= 0) {
                             walletView.selectSlabIndex(idx)
                         }
@@ -992,9 +991,9 @@ Item {
             onSetCoverRequested: function(fr) {
                 if (!fr || !fr.imagePath) return
                 var list = Hub.tickets || []
-                for (var i = 0; i < list.length; ++i) {
+                for (let i = 0; i < list.length; ++i) {
                     if (String(list[i].path || "") === String(fr.mediaPath || "")) {
-                        var t = list[i]
+                        let t = list[i]
                         Hub.updateTicket(Number(t.id), {
                             title: String(t.title || ""),
                             rating: Number(t.rating || 5),
@@ -1051,10 +1050,10 @@ Item {
         sourceComponent: pokerComp
         onLoaded: {
             if (walletView.pendingPokerTicket) {
-                var t = walletView.pendingPokerTicket
-                var s = walletView.pendingPokerSerial
+                let t = walletView.pendingPokerTicket
+                let s = walletView.pendingPokerSerial
                 walletView.pendingPokerTicket = null
-                item.present(t, s)
+                if (walletView.pokerItem) walletView.pokerItem.present(t, s)
             }
         }
     }
@@ -1075,7 +1074,7 @@ Item {
                 rhineArchive.cancelExtraction()
                 walletView.pendingPokerTicket = null
                 Qt.callLater(function() {
-                    if (pokerLoader.item && pokerLoader.item.open) return
+                    if (walletView.pokerItem && walletView.pokerItem.open) return
                     walletView.pokerMounted = false
                 })
             }

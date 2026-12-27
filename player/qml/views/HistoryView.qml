@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 import QtQuick.Layouts
-import "../components"
 
 // LumaCinema v0.6 — Cinema Atelier Playback Chronicle (HistoryView)
 // Full-bleed darkroom header, spring-gliding status segmented control,
@@ -43,9 +42,9 @@ Item {
         var src = Hub.historyItems || []
         var q = searchFilter.trim().toLowerCase()
         var out = []
-        for (var i = 0; i < src.length; ++i) {
-            var it = src[i]
-            var fin = isItemFinished(it)
+        for (let i = 0; i < src.length; ++i) {
+            let it = src[i]
+            let fin = isItemFinished(it)
             if (statusFilter === "watching" && fin) continue
             if (statusFilter === "finished" && !fin) continue
             if (q.length > 0 && String(it.title || "").toLowerCase().indexOf(q) < 0) continue
@@ -57,9 +56,9 @@ Item {
     readonly property var flatModel: {
         var out = []
         var lastBucket = ""
-        for (var i = 0; i < filteredItems.length; ++i) {
-            var it = filteredItems[i]
-            var b = bucketFor(it.lastPlayedAt)
+        for (let i = 0; i < filteredItems.length; ++i) {
+            let it = filteredItems[i]
+            let b = bucketFor(it.lastPlayedAt)
             if (b !== lastBucket) {
                 out.push({ isHeader: true, headerTitle: b })
                 lastBucket = b
@@ -71,7 +70,7 @@ Item {
 
     readonly property string latestHistBackdrop: {
         var src = Hub.historyItems || []
-        for (var i = 0; i < src.length; ++i) {
+        for (let i = 0; i < src.length; ++i) {
             if (src[i].backdropPath && src[i].backdropPath.length > 0) return "file://" + src[i].backdropPath
             if (src[i].posterPath && src[i].posterPath.length > 0) return "file://" + src[i].posterPath
         }
@@ -179,17 +178,18 @@ Item {
                 model: histView.flatModel
 
                 delegate: Item {
+                    id: itemObj187
                     required property var modelData
                     width: ListView.view.width
                     height: modelData.isHeader ? 28 : 84
 
                     // Time Bucket Marker
                     Row {
-                        visible: !!modelData.isHeader
+                        visible: !!itemObj187.modelData.isHeader
                         anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.bottomMargin: 4
                         spacing: 8
                         Text {
-                            text: modelData.headerTitle || ""
+                            text: itemObj187.modelData.headerTitle || ""
                             color: Theme.ink2; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.DemiBold
                             anchors.verticalCenter: parent.verticalCenter
                         }
@@ -201,7 +201,7 @@ Item {
 
                     Rectangle {
                         id: histCard
-                        visible: !modelData.isHeader
+                        visible: !itemObj187.modelData.isHeader
                         anchors.fill: parent; radius: 12
                         color: rowMa.containsMouse
                                ? (Theme.darkMode ? "#1b1f29" : Theme.bgRaised)
@@ -219,7 +219,7 @@ Item {
                         Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
                         Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
-                        readonly property var it: modelData.item || ({})
+                        readonly property var it: itemObj187.modelData.item || ({})
                         readonly property bool finished: histView.isItemFinished(it)
                         readonly property bool isRemote: !!(it.path && (it.path.indexOf("http://") === 0 || it.path.indexOf("https://") === 0))
                         readonly property int pct: finished ? 100 : Math.min(99, Math.max(0, Math.round((it.progress || 0) * 100)))

@@ -90,8 +90,8 @@ Item {
         if (len === 0) return []
         var target = Math.min(32, len)
         var out = []
-        for (var i = 0; i < target; ++i) {
-            var idx = (target === 1) ? 0 : Math.floor(i * (len - 1) / (target - 1))
+        for (let i = 0; i < target; ++i) {
+            let idx = (target === 1) ? 0 : Math.floor(i * (len - 1) / (target - 1))
             out.push(String(raw[idx]))
         }
         return out
@@ -134,7 +134,7 @@ Item {
     ]
 
     function materialName(id) {
-        for (var i = 0; i < materialCatalog.length; ++i) {
+        for (let i = 0; i < materialCatalog.length; ++i) {
             if (materialCatalog[i].id === id) return materialCatalog[i].name
         }
         return "棉纸压纹"
@@ -311,14 +311,14 @@ Item {
                 fanOverlay.swipeVelX = 0
                 fanOverlay.leftSwipeDx = 0
             } else if (fanOverlay.leftSwiping) {
-                var dx = centroid.position.x - fanOverlay.swipeStartX
-                var commitDist = Math.max(96, Math.min(168, Math.round(fanOverlay.width * 0.16)))
-                var shouldOpenFilmStoryboards = (-dx >= commitDist || (-dx >= 60 && fanOverlay.swipeVelX < -420))
+                let dx = centroid.position.x - fanOverlay.swipeStartX
+                let commitDist = Math.max(96, Math.min(168, Math.round(fanOverlay.width * 0.16)))
+                let shouldOpenFilmStoryboards = (-dx >= commitDist || (-dx >= 60 && fanOverlay.swipeVelX < -420))
                 fanOverlay.leftSwiping = false
                 fanOverlay.leftSwipeDx = 0
                 if (shouldOpenFilmStoryboards) {
-                    var mp = String(fanOverlay.activeData.path || "")
-                    var tt = fanOverlay.editTitle || String(fanOverlay.activeData.title || "")
+                    let mp = String(fanOverlay.activeData.path || "")
+                    let tt = fanOverlay.editTitle || String(fanOverlay.activeData.title || "")
                     fanOverlay.dismiss()
                     fanOverlay.swipeToFilmStoryboards(mp, tt)
                 }
@@ -839,6 +839,7 @@ Item {
                                 Repeater {
                                     model: 5
                                     Text {
+                                        id: textObj850
                                         required property int index
                                         text: "★"
                                         font.pixelSize: 16
@@ -847,7 +848,7 @@ Item {
                                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                             onClicked: {
                                                 fanOverlay.activeCardIdx = 1
-                                                fanOverlay.editRating = index + 1
+                                                fanOverlay.editRating = textObj850.index + 1
                                                 fanOverlay.persistEdits()
                                             }
                                         }
@@ -1078,13 +1079,13 @@ Item {
                                         // Realistic dual opposite studio light specular reflection cones across vinyl!
                                         ctx.save()
                                         ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.clip()
-                                        for (var k = 0; k < 2; ++k) {
-                                            var a0 = (k === 0 ? -0.95 : 2.19)
+                                        for (let k = 0; k < 2; ++k) {
+                                            let a0 = (k === 0 ? -0.95 : 2.19)
                                             ctx.beginPath()
                                             ctx.moveTo(cx, cy)
                                             ctx.arc(cx, cy, r, a0 - 0.34, a0 + 0.34)
                                             ctx.closePath()
-                                            var cg = ctx.createRadialGradient(cx, cy, r * 0.25, cx, cy, r)
+                                            let cg = ctx.createRadialGradient(cx, cy, r * 0.25, cx, cy, r)
                                             cg.addColorStop(0.0, "rgba(255,248,232,0.02)")
                                             cg.addColorStop(0.55, "rgba(255,248,232,0.14)")
                                             cg.addColorStop(1.0, "rgba(255,248,232,0.04)")
@@ -1093,7 +1094,7 @@ Item {
                                         ctx.restore()
 
                                         // Fine micro-grooves + lead-out band
-                                        for (var gr = r * 0.43; gr < r * 0.95; gr += 3.6) {
+                                        for (let gr = r * 0.43; gr < r * 0.95; gr += 3.6) {
                                             ctx.beginPath(); ctx.arc(cx, cy, gr, 0, Math.PI * 2)
                                             ctx.strokeStyle = (Math.abs(gr - r * 0.68) < 2.2) ? "rgba(255,255,255,0.13)" : "rgba(255,255,255,0.065)"
                                             ctx.lineWidth = 0.65; ctx.stroke()
@@ -1297,8 +1298,8 @@ Item {
                                     // Precision dB horizontal calibration grid (-6 / 0 / -6)
                                     ctx.strokeStyle = dark ? "rgba(242,237,228,0.08)" : "rgba(24,23,20,0.08)"
                                     ctx.lineWidth = 0.8
-                                    for (var gy = 1; gy <= 3; ++gy) {
-                                        var yy = Math.round((height * gy) / 4) + 0.5
+                                    for (let gy = 1; gy <= 3; ++gy) {
+                                        let yy = Math.round((height * gy) / 4) + 0.5
                                         ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(width, yy); ctx.stroke()
                                     }
                                     ctx.strokeStyle = dark ? "rgba(200,165,102,0.28)" : "rgba(150,109,50,0.28)"
@@ -1309,13 +1310,13 @@ Item {
                                                 ? TicketAudio.spectrumBands : []
                                     var n = 16
                                     var step = width / n
-                                    for (var i = 0; i < n; ++i) {
-                                        var idle = 0.16 + 0.22 * Math.abs(Math.sin(i * 0.58 + 0.5)) * (1.0 - Math.abs(i - 7.5) / 10.5)
-                                        var v = bands.length > i ? Number(bands[i]) : idle
-                                        var barH = Math.max(6, v * (height * 0.82))
-                                        var bx = Math.round(i * step + step * 0.30)
-                                        var bw = Math.max(2, Math.round(step * 0.38))
-                                        var isBrass = (i % 3 === 1) || (v > 0.65)
+                                    for (let i = 0; i < n; ++i) {
+                                        let idle = 0.16 + 0.22 * Math.abs(Math.sin(i * 0.58 + 0.5)) * (1.0 - Math.abs(i - 7.5) / 10.5)
+                                        let v = bands.length > i ? Number(bands[i]) : idle
+                                        let barH = Math.max(6, v * (height * 0.82))
+                                        let bx = Math.round(i * step + step * 0.30)
+                                        let bw = Math.max(2, Math.round(step * 0.38))
+                                        let isBrass = (i % 3 === 1) || (v > 0.65)
                                         ctx.fillStyle = fanOverlay.randomPlaying
                                                         ? (isBrass ? "#c8a566" : (dark ? "#e8e2d6" : "#262420"))
                                                         : (isBrass

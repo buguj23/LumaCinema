@@ -80,23 +80,28 @@ Item {
             compare(glass.hasLiveBackdrop, true)
         }
 
-        function test_vector_icon_svg_bank() {
+        function test_vector_icon_svgtoqml_bank() {
             const icon = createTemporaryObject(iconComp, host)
             verify(icon !== null)
             compare(icon.name, "home")
             compare(icon.size, 18)
             compare(icon.width, 18)
             compare(icon.height, 18)
-            verify(icon.svgSource.indexOf("M3 10.5L12 3l9 7.5") >= 0)
-            verify(icon.svgSource.indexOf("stroke='%23ffffff'") >= 0)
+            compare(icon.vectorCount, 68)
+            verify(icon.componentFor("home") !== null)
+            verify(icon.componentFor("heart") !== null)
+            wait(20)
+            verify(icon.artReady)
 
             icon.size = 24
             compare(icon.width, 24)
             icon.name = "heart"
             icon.filled = true
-            verify(icon.svgSource.indexOf("fill='%23ffffff'") >= 0)
+            wait(20)
+            verify(icon.artReady)
             icon.name = ""
-            compare(icon.svgSource, "")
+            wait(0)
+            compare(icon.artReady, false)
         }
     }
 }

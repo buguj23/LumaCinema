@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 // Rich Media & Grouped-Series Detail Sheet with "Ends At HH:MM", Watched Toggle, Episode Picker & File Actions
 Item {
@@ -204,10 +203,11 @@ Item {
                             Repeater {
                                 model: modal.activeItem ? (modal.activeItem.badges || []) : []
                                 Rectangle {
+                                    id: badgeChip
                                     required property string modelData
                                     height: 22; width: bt.implicitWidth + 14; radius: 6
                                     color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
-                                    Text { id: bt; anchors.centerIn: parent; text: modelData; color: Theme.ink1; font.pixelSize: 11; font.family: Theme.fontMono }
+                                    Text { id: bt; anchors.centerIn: parent; text: badgeChip.modelData; color: Theme.ink1; font.pixelSize: 11; font.family: Theme.fontMono }
                                 }
                             }
                         }
@@ -266,12 +266,12 @@ Item {
                                 active: modal.localFav
                                 onClicked: {
                                     if (modal.episodeList.length > 1) {
-                                        var targetFav = !modal.localFav
+                                        let targetFav = !modal.localFav
                                         modal.localFav = targetFav
-                                        var favPaths = []
-                                        var sid = modal.activeItem ? (modal.activeItem.sourceId || 0) : 0
-                                        for (var i = 0; i < modal.episodeList.length; ++i) {
-                                            var ep = modal.episodeList[i]
+                                        let favPaths = []
+                                        let sid = modal.activeItem ? (modal.activeItem.sourceId || 0) : 0
+                                        for (let i = 0; i < modal.episodeList.length; ++i) {
+                                            let ep = modal.episodeList[i]
                                             if (ep && ep.path) {
                                                 favPaths.push(ep.path)
                                                 if (!sid && ep.sourceId) sid = ep.sourceId
@@ -290,12 +290,12 @@ Item {
                                 active: modal.localWatched
                                 onClicked: {
                                     if (modal.episodeList.length > 1) {
-                                        var targetW = !modal.localWatched
+                                        let targetW = !modal.localWatched
                                         modal.localWatched = targetW
                                         modal.batchWatchedOverride = targetW ? 1 : 0
-                                        var wPaths = []
-                                        for (var j = 0; j < modal.episodeList.length; ++j) {
-                                            var ep2 = modal.episodeList[j]
+                                        let wPaths = []
+                                        for (let j = 0; j < modal.episodeList.length; ++j) {
+                                            let ep2 = modal.episodeList[j]
                                             if (ep2 && ep2.path) wPaths.push(ep2.path)
                                         }
                                         if (wPaths.length > 0) Hub.setWatchedBatch(wPaths, targetW)
@@ -349,6 +349,7 @@ Item {
                         Repeater {
                             model: modal.episodeList
                             Rectangle {
+                                id: epRow
                                 required property int index
                                 required property var modelData
                                 width: parent.width; height: 38; radius: 8
@@ -360,14 +361,14 @@ Item {
                                     anchors.right: parent.right; anchors.rightMargin: 12
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: 10
-                                    VectorIcon { name: parent.parent.epWatched ? "check" : "play"; size: 12; color: parent.parent.epWatched ? Theme.badgeOk : Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                                    VectorIcon { name: epRow.epWatched ? "check" : "play"; size: 12; color: epRow.epWatched ? Theme.badgeOk : Theme.accent; anchors.verticalCenter: parent.verticalCenter }
                                     Text {
-                                        text: (modelData.seasonEpisode || ("E" + (index + 1))) + "  ·  " + modelData.title
+                                        text: (epRow.modelData.seasonEpisode || ("E" + (epRow.index + 1))) + "  ·  " + epRow.modelData.title
                                         color: Theme.ink1; font.pixelSize: 12; font.weight: Font.Medium
                                         elide: Text.ElideRight; width: parent.width - 110; anchors.verticalCenter: parent.verticalCenter
                                     }
                                     Text {
-                                        text: (modelData.resumeSec || 0) > 5 ? ("看到 " + Theme.formatTime(modelData.resumeSec)) : Theme.formatSize(modelData.sizeBytes)
+                                        text: (epRow.modelData.resumeSec || 0) > 5 ? ("看到 " + Theme.formatTime(epRow.modelData.resumeSec)) : Theme.formatSize(epRow.modelData.sizeBytes)
                                         color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10
                                         width: 82; horizontalAlignment: Text.AlignRight; anchors.verticalCenter: parent.verticalCenter
                                     }
@@ -378,7 +379,7 @@ Item {
                                     onClicked: {
                                         var eps = modal.episodeList
                                         modal.closed()
-                                        modal.playEpisodeQueue(eps, index)
+                                        modal.playEpisodeQueue(eps, epRow.index)
                                     }
                                 }
                             }
@@ -411,6 +412,7 @@ Item {
                         Repeater {
                             model: Hub.similarColorItems
                             Rectangle {
+                                id: simCard
                                 required property var modelData
                                 width: Math.floor((parent.width - 40) / 5)
                                 height: 118
@@ -426,21 +428,21 @@ Item {
                                         width: parent.width; height: 84
                                         RoundedImage {
                                             anchors.fill: parent; radius: 0
-                                            source: (modelData.posterPath && modelData.posterPath.length > 0)
-                                                    ? ("file://" + modelData.posterPath)
-                                                    : ((modelData.backdropPath && modelData.backdropPath.length > 0) ? ("file://" + modelData.backdropPath) : "")
+                                            source: (simCard.modelData.posterPath && simCard.modelData.posterPath.length > 0)
+                                                    ? ("file://" + simCard.modelData.posterPath)
+                                                    : ((simCard.modelData.backdropPath && simCard.modelData.backdropPath.length > 0) ? ("file://" + simCard.modelData.backdropPath) : "")
                                             maxDecodeWidth: 160
                                         }
                                         Rectangle {
                                             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                                             height: 4
-                                            color: (modelData.accentColor && modelData.accentColor.length >= 7) ? modelData.accentColor : "#334155"
+                                            color: (simCard.modelData.accentColor && simCard.modelData.accentColor.length >= 7) ? simCard.modelData.accentColor : "#334155"
                                         }
                                     }
                                     Text {
                                         width: parent.width - 10; anchors.horizontalCenter: parent.horizontalCenter
                                         height: 32; verticalAlignment: Text.AlignVCenter
-                                        text: modelData.title || "Untitled"
+                                        text: simCard.modelData.title || "Untitled"
                                         color: Theme.ink1; font.pixelSize: 10; font.weight: Font.Medium
                                         elide: Text.ElideRight; maximumLineCount: 2; wrapMode: Text.Wrap
                                     }
@@ -449,7 +451,7 @@ Item {
                                 MouseArea {
                                     id: simMa
                                     anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                    onClicked: modal.itemData = modelData
+                                    onClicked: modal.itemData = simCard.modelData
                                 }
                             }
                         }

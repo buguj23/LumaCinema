@@ -3,7 +3,6 @@ import QtQuick
 import LumaCinema
 import QtQuick.Layouts
 import QtQuick.Dialogs
-import "../components"
 
 // LumaCinema v0.6 — Cinema Atelier Broadcast Live Tuner (IPTV)
 // Edge-to-edge darkroom stage header, spring-expanding M3U subscription drawer,

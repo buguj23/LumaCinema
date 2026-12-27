@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import QtQuick.Layouts
 
 // LumaCinema v0.7 — 1:1 Port of chthollyphile/folia-major (wall.css + Lattice.css + blockTemplates.ts)
 // Dedicated strictly to Storyboard Frame Exhibition (分镜展示墙):
@@ -53,7 +52,7 @@ Item {
         var all = Hub.scrapbookFrames || []
         if (!filterMediaPath || filterMediaPath.length === 0) return all
         var out = []
-        for (var i = 0; i < all.length; ++i) {
+        for (let i = 0; i < all.length; ++i) {
             if (all[i] && String(all[i].mediaPath || "") === filterMediaPath) out.push(all[i])
         }
         return out
@@ -75,8 +74,8 @@ Item {
             var title = foliaWall.filterTitle || "未命名影片"
             foliaWall.generatingFilmFrames = false
             if (ok && mp.length > 0 && list && list.length > 0) {
-                for (var i = 0; i < list.length; ++i) {
-                    var f = list[i]
+                for (let i = 0; i < list.length; ++i) {
+                    let f = list[i]
                     if (f && f.timestampSec !== undefined) {
                         Hub.captureScrapbookFrame(mp, title, Number(f.timestampSec || 0), "", "分镜 #" + (i + 1))
                     }
@@ -178,10 +177,10 @@ Item {
         var refl = mixBlockCoords(pc, pr) % 4
         var base = rawTemplates[tIdx]
         var out = []
-        for (var i = 0; i < base.length; ++i) {
-            var s = base[i]
-            var rx = (refl === 1 || refl === 3) ? (12 - s.x - s.cols) : s.x
-            var ry = (refl === 2 || refl === 3) ? (8 - s.y - s.rows) : s.y
+        for (let i = 0; i < base.length; ++i) {
+            let s = base[i]
+            let rx = (refl === 1 || refl === 3) ? (12 - s.x - s.cols) : s.x
+            let ry = (refl === 2 || refl === 3) ? (8 - s.y - s.rows) : s.y
             out.push({ x: rx, y: ry, cols: s.cols, rows: s.rows })
         }
         return out
@@ -194,16 +193,16 @@ Item {
         var list = frames
         var n = list.length
         var tiles = []
-        for (var br = 0; br < gridBlocksY; ++br) {
-            for (var bc = 0; bc < gridBlocksX; ++bc) {
-                var pc = bc % 2
-                var pr = br % 2
-                var blockSlotOffset = (pr * 2 + pc) * 12
-                var slots = orientedSlots(bc, br)
-                for (var si = 0; si < slots.length; ++si) {
-                    var sl = slots[si]
-                    var periodicSeq = blockSlotOffset + si
-                    var frameIdx = n > 0 ? (periodicSeq % n) : -1
+        for (let br = 0; br < gridBlocksY; ++br) {
+            for (let bc = 0; bc < gridBlocksX; ++bc) {
+                let pc = bc % 2
+                let pr = br % 2
+                let blockSlotOffset = (pr * 2 + pc) * 12
+                let slots = orientedSlots(bc, br)
+                for (let si = 0; si < slots.length; ++si) {
+                    let sl = slots[si]
+                    let periodicSeq = blockSlotOffset + si
+                    let frameIdx = n > 0 ? (periodicSeq % n) : -1
                     tiles.push({
                         seq: br * 1000 + bc * 24 + si,
                         frameIdx: frameIdx,
@@ -274,8 +273,8 @@ Item {
 
     function stitchSelected() {
         var picked = []
-        for (var i = 0; i < selectedStitchIds.length; ++i) {
-            for (var j = 0; j < frames.length; ++j) {
+        for (let i = 0; i < selectedStitchIds.length; ++i) {
+            for (let j = 0; j < frames.length; ++j) {
                 if (frames[j].id === selectedStitchIds[i]) {
                     picked.push(frames[j])
                     break
@@ -328,17 +327,17 @@ Item {
             var hasPixel = ev.pixelDelta && (Math.abs(ev.pixelDelta.x) > 0 || Math.abs(ev.pixelDelta.y) > 0)
             if (hasPixel) {
                 // Direct 1:1 sub-pixel horizontal glide + soft release momentum (use dominant axis)
-                var pDelta = (Math.abs(ev.pixelDelta.x) >= Math.abs(ev.pixelDelta.y))
+                let pDelta = (Math.abs(ev.pixelDelta.x) >= Math.abs(ev.pixelDelta.y))
                              ? -ev.pixelDelta.x
                              : -ev.pixelDelta.y
                 foliaWall.camX = foliaWall.wrapMod(foliaWall.camX + pDelta * 1.15, foliaWall.periodW)
                 foliaWall.wheelVelX = Math.max(-1400, Math.min(1400, foliaWall.wheelVelX * 0.45 + pDelta * 14.0))
             } else {
                 // Discrete mouse wheel notch -> smooth physical velocity impulse integrated at native 240Hz vsync!
-                var aDelta = (ev.angleDelta && Math.abs(ev.angleDelta.y) > 0)
+                let aDelta = (ev.angleDelta && Math.abs(ev.angleDelta.y) > 0)
                              ? -ev.angleDelta.y
                              : -(ev.angleDelta ? ev.angleDelta.x : 0)
-                var impulse = (aDelta / 120.0) * 520.0
+                let impulse = (aDelta / 120.0) * 520.0
                 foliaWall.wheelVelX = Math.max(-1600, Math.min(1600, foliaWall.wheelVelX + impulse))
             }
             ev.accepted = true

@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
-import "../components"
 
 // Smart Chapter-Aware Skip Intro / Skip Outro / Next Episode Pill with Undo
 Item {
@@ -30,13 +29,13 @@ Item {
     readonly property var skipAction: {
         if (!Player.hasMedia || Player.isLiveStream || Player.isAudioOnly || Player.duration < 30) return null
         if (Player.chapters && Player.chapters.length > 1 && Player.chapterIndex >= 0 && Player.chapterIndex < Player.chapters.length) {
-            var title = (Player.chapterTitle || "").trim().toLowerCase()
-            var isIntro = /(^|[\s\-_:\[\(])(op|op\d+|opening|intro|recap)($|[\s\-_:\]\)])/.test(title)
+            let title = (Player.chapterTitle || "").trim().toLowerCase()
+            let isIntro = /(^|[\s\-_:\[\(])(op|op\d+|opening|intro|recap)($|[\s\-_:\]\)])/.test(title)
                        || /(片头曲?|片頭曲?|前情提要|前情回顾|前情回顧|オープニング)/.test(title)
-            var isOutro = /(^|[\s\-_:\[\(])(ed|ed\d+|ending|outro|credits|preview)($|[\s\-_:\]\)])/.test(title)
+            let isOutro = /(^|[\s\-_:\[\(])(ed|ed\d+|ending|outro|credits|preview)($|[\s\-_:\]\)])/.test(title)
                        || /(片尾曲?|片尾|下集预告|下集預告|エンディング)/.test(title)
             if (isIntro && Player.chapterIndex + 1 < Player.chapters.length) {
-                var nextStart = Player.chapters[Player.chapterIndex + 1].time || 0
+                let nextStart = Player.chapters[Player.chapterIndex + 1].time || 0
                 if (nextStart > Player.position + 2) {
                     return { label: "跳过片头", targetSec: nextStart, nextEp: false }
                 }
