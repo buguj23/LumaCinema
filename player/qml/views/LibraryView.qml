@@ -92,44 +92,17 @@ Item {
 
     property real wheelTargetY: 0
     property bool wheelAnimating: false
-    property double lastSnapMs: 0
 
     function clampScrollY(yVal) {
         var maxScroll = Math.max(0, posterGrid.contentHeight - posterGrid.height)
         return Math.max(posterGrid.originY, Math.min(posterGrid.originY + maxScroll, yVal))
     }
 
-    function triggerBallisticVertical(goingDown) {
-        var now = Date.now()
-        if (now - lastSnapMs < 240) return true
-        var relY = currentScrollY
-        if (Theme.homeStyle !== "welcome" && libraryRevealY > 40) {
-            if (goingDown && relY < libraryRevealY * 0.48) {
-                lastSnapMs = now
-                scrollToLibrary()
-                return true
-            }
-            if (!goingDown && relY > 4 && relY <= libraryRevealY + 36) {
-                lastSnapMs = now
-                scrollToHeroTop()
-                return true
-            }
-        }
-        return false
-    }
-
     function applySilkyWheel(pixelDy, angleDy) {
         var maxScroll = Math.max(0, posterGrid.contentHeight - posterGrid.height)
         if (maxScroll <= 1) return
 
-        // Instant Hero <-> Library ballistic snap on first vertical nudge (always interruptible!)
-        var dyVal = Math.abs(pixelDy) > 0 ? pixelDy : angleDy
-        if (Math.abs(dyVal) >= 8) {
-            var goingDown = dyVal < 0
-            if (triggerBallisticVertical(goingDown)) return
-        }
-
-        // Interrupt any active Hero snap immediately if the user continues scrolling
+        // Native, uninterrupted free scrolling — no wheel hijack / forced snap.
         if (heroScrollAnim.running) heroScrollAnim.stop()
         if (Math.abs(pixelDy) > 0) {
             // Fast 1:1 zero-damping native trackpad / two-finger touch tracking
@@ -550,12 +523,6 @@ Item {
                         libView.stepHero(dx < 0 ? 1 : -1)
                     }
                 } else if (lockAxis === "y") {
-                    if (!firedAction && Math.abs(dy) >= 18) {
-                        if (libView.triggerBallisticVertical(dy < 0)) {
-                            firedAction = true
-                            return
-                        }
-                    }
                     if (!firedAction) {
                         var now = Date.now()
                         var dt = Math.max(4, now - lastMs)
@@ -1025,6 +992,53 @@ Item {
                                 }
                             }
                         }
+                    }
+                }
+
+                // Explicit one-click "browse library" affordance (replaces forced wheel snap)
+                Rectangle {
+                    id: diveLibraryBtn
+                    visible: libView.libraryRevealY > 40 && libView.currentScrollY < libView.libraryRevealY * 0.5
+                    z: 12
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 22
+                    height: 34
+                    width: diveRow.implicitWidth + 30
+                    radius: 17
+                    color: diveMa.containsMouse ? "#e60c0d10" : "#9c0c0d10"
+                    border.width: 1
+                    border.color: diveMa.containsMouse ? "#70ffffff" : "#30ffffff"
+                    scale: (diveMa.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
+                    Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "浏览片库"
+                    Row {
+                        id: diveRow
+                        anchors.centerIn: parent
+                        spacing: 6
+                        Text {
+                            text: "浏览片库"
+                            color: "#f5f4f0"
+                            font.family: Theme.fontSans
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        VectorIcon {
+                            name: "chevron-down"
+                            size: 12
+                            color: "#f5f4f0"
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                    MouseArea {
+                        id: diveMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: libView.scrollToLibrary()
                     }
                 }
             }

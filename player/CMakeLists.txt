@@ -161,6 +161,7 @@ qt_add_shaders(luma-cinema "luma_shaders"
         shaders/ui_grain.frag
         shaders/poster_sheen.frag
         shaders/ticket_material.frag
+        shaders/icon_tint.frag
 )
 
 # Copy Direct HDR libplacebo shader, 2026 neural GLSL presets & VapourSynth scripts alongside the binary

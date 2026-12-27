@@ -24,19 +24,18 @@ Item {
     property string filterTitle: ""
     property bool generatingFilmFrames: false
 
-    // Strictly Forward-Only Horizontal Infinite Drift + Inertial Wheel Glide (240Hz vsync FrameAnimation, ZERO stutter!)
+    // Strictly Forward-Only Horizontal Drift + Inertial Wheel Glide.
+    // Drift is INTERACTION-DRIVEN only (pointer hover or wheel momentum) so the wall sleeps at 0% CPU/GPU at rest!
     property bool wallActive: false
     property bool autoDrift: true
     readonly property real forwardCruiseSpeed: 36.0
-    property real driftVx: 36.0
+    property real driftVx: 0.0
     property real wheelVelX: 0.0
 
     function pickRandomDrift(immediate) {
-        // Keep API compatibility with TicketWalletView while strictly enforcing smooth forward-only motion
+        // Keep API compatibility with TicketWalletView while keeping the wall stationary until hovered/scrolled
         wheelVelX = 0.0
-        if (immediate) {
-            driftVx = forwardCruiseSpeed
-        }
+        driftVx = 0.0
     }
 
     Component.onCompleted: pickRandomDrift(true)
@@ -225,18 +224,25 @@ Item {
 
     HoverHandler { id: wallHover }
 
-    // Vsync-Locked Native-Refresh FrameAnimation (60/120/240Hz liquid-smooth forward scroll + inertial wheel coast!)
-    // Strictly stops (0% CPU) when hidden, unfocused, expanded, reduced-motion, or paused with zero momentum.
+    // Vsync-Locked Native-Refresh FrameAnimation — ONLY while pointer hovers the wall, wheel momentum coasts,
+    // or the user explicitly holds the drift button. Completely stops at rest (0% CPU/GPU idle!).
     FrameAnimation {
         id: foliaDriftAnim
         running: foliaWall.wallActive && !foliaWall.hasFocus
                  && foliaWall.frames.length > 0 && !Theme.reducedMotion
                  && (foliaWall.Window.window ? foliaWall.Window.window.active : true)
-                 && (foliaWall.autoDrift || Math.abs(foliaWall.wheelVelX) > 0.25)
+                 && ((foliaWall.autoDrift && wallHover.hovered) || Math.abs(foliaWall.wheelVelX) > 0.25)
+        onRunningChanged: {
+            // Park instantly when the user stops interacting so re-entry never causes a velocity jump.
+            if (!running) {
+                foliaWall.driftVx = 0.0
+                foliaWall.wheelVelX = 0.0
+            }
+        }
         onTriggered: {
             var dt = Math.min(0.05, Math.max(0.001, frameTime))
-            var targetCruise = foliaWall.autoDrift
-                               ? (wallHover.hovered ? (foliaWall.forwardCruiseSpeed * 0.26) : foliaWall.forwardCruiseSpeed)
+            var targetCruise = (foliaWall.autoDrift && wallHover.hovered)
+                               ? (foliaWall.forwardCruiseSpeed * 0.55)
                                : 0.0
             var blend = 1.0 - Math.exp(-5.0 * dt)
             foliaWall.driftVx += (targetCruise - foliaWall.driftVx) * blend

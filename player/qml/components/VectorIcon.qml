@@ -1,8 +1,10 @@
 import QtQuick
 
-// 100x faster GPU-cached inline SVG vector icons (zero Canvas 2D context allocation!)
-Image {
-    id: ico
+// GPU-Tinted Vector Icon: monochrome SVG is rasterized ONCE per name/size (Qt image cache),
+// then tinted by a single precompiled shader uniform. Hover/theme color changes cost ZERO
+// XML re-parse, ZERO CPU SVG rasterization and ZERO texture re-upload!
+Item {
+    id: root
     property string name: ""
     property color color: Theme.ink1
     property real size: 16
@@ -10,21 +12,8 @@ Image {
 
     width: size
     height: size
-    sourceSize: Qt.size(Math.ceil(size * 2), Math.ceil(size * 2))
-    fillMode: Image.PreserveAspectFit
-    smooth: true
-    mipmap: true
-    cache: true
-
-    function hexColor(c) {
-        var r = Math.round(c.r * 255).toString(16)
-        var g = Math.round(c.g * 255).toString(16)
-        var b = Math.round(c.b * 255).toString(16)
-        if (r.length < 2) r = "0" + r
-        if (g.length < 2) g = "0" + g
-        if (b.length < 2) b = "0" + b
-        return "%23" + r + g + b
-    }
+    implicitWidth: size
+    implicitHeight: size
 
     function bodyFor(n, col, isFilled) {
         var fillAttr = isFilled ? col : "none"
@@ -101,9 +90,39 @@ Image {
         }
     }
 
-    source: {
+    readonly property string svgSource: {
         if (!name || name.length === 0) return ""
-        var col = hexColor(color)
+        var col = "%23ffffff"
         return "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='" + col + "' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'>" + bodyFor(name, col, filled) + "</svg>"
+    }
+
+    onSvgSourceChanged: Qt.callLater(function() { glyphSrc.scheduleUpdate() })
+
+    Image {
+        id: glyphImg
+        anchors.fill: parent
+        source: root.svgSource
+        sourceSize: Qt.size(Math.ceil(root.size * 2), Math.ceil(root.size * 2))
+        fillMode: Image.PreserveAspectFit
+        smooth: true
+        mipmap: true
+        cache: true
+        onStatusChanged: if (status === Image.Ready) glyphSrc.scheduleUpdate()
+    }
+
+    ShaderEffectSource {
+        id: glyphSrc
+        anchors.fill: parent
+        sourceItem: glyphImg
+        hideSource: true
+        live: false
+        smooth: true
+    }
+
+    ShaderEffect {
+        anchors.fill: parent
+        property variant source: glyphSrc
+        property color tint: root.color
+        fragmentShader: "qrc:/luma/icon_tint.frag.qsb"
     }
 }

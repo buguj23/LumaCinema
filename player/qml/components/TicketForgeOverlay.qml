@@ -93,7 +93,7 @@ Item {
         { id: "classic", name: "黑卡哑金",   tag: "BLACK · FOIL",  swatch: "#141312", rim: "#c9a66b", desc: "400g 黑棉纸哑金" },
         { id: "hanken",  name: "越前和纸",   tag: "越前和紙",      swatch: "#f0e9da", rim: "#9b2c2c", desc: "桑皮手工长纤维" },
         { id: "holo",    name: "云母珠光",   tag: "PEARL · MICA",  swatch: "#eeece6", rim: "#8c8a82", desc: "矿物贝母丝光纸" },
-        { id: "film",    name: "银盐暗房",   tag: "SILVER · 35MM", swatch: "#171614", rim: "#b5aea0", desc: "暗房巴里塔印相" },
+        { id: "film",    name: "银盐暗房",   tag: "银盐 · 35mm", swatch: "#171614", rim: "#b5aea0", desc: "暗房巴里塔印相" },
         { id: "velvet",  name: "精装亚麻",   tag: "LINEN · CLOTH", swatch: "#1d1e20", rim: "#9fa4ad", desc: "典藏书布经纬纹" }
     ]
 

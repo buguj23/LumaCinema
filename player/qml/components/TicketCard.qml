@@ -49,12 +49,12 @@ Item {
         return 0.0
     }
     readonly property string materialBadgeText: {
-        if (isFilm) return "SILVER · 35MM"
-        if (isSwiss) return "COTTON · 350G"
+        if (isFilm) return "银盐 · 35mm"
+        if (isSwiss) return "棉纸 · 350g"
         if (isHanken) return "越前和紙"
-        if (isHolo) return "PEARL · MICA"
-        if (isVelvet) return "LINEN · CLOTH"
-        return "BLACK · FOIL"
+        if (isHolo) return "珠光 · 云母"
+        if (isVelvet) return "亚麻 · 布纹"
+        return "黑卡 · 烫金"
     }
     readonly property color cardBg: {
         if (isSwiss) return "#f6f2e8"   // 350gsm Museum Cotton Rag

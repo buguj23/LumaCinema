@@ -35,7 +35,6 @@ Item {
     readonly property string viewMode: pageIndex === 1 ? "folia" : "archive"
     property int columnGroupIdx: 0
     property int focusedIndex: 0
-    property bool annualPosterOpen: false
     property int rollDir: 1   // +1 stepping down/next, -1 stepping up/prev
 
     // Choreographed entrance reveal state (callout-rule draw + staggered summary/CTA)
@@ -69,7 +68,29 @@ Item {
     property int pendingExtractIdx: -1
 
     readonly property bool isLightCanvas: !Theme.darkMode
-    readonly property bool showcaseOpen: pokerOverlay.open || annualPosterOpen || foliaWall.hasFocus
+    // Lazy on-demand poker fan overlay (created only when a ticket is actually opened, destroyed after dismiss)
+    property bool pokerMounted: false
+    property var pendingPokerTicket: null
+    property int pendingPokerSerial: 1
+    readonly property bool pokerOpen: pokerLoader.item ? pokerLoader.item.open === true : false
+    readonly property bool showcaseOpen: pokerOpen || foliaWall.hasFocus
+
+    function openPoker(ticket, serial) {
+        if (!ticket) return
+        var ser = serial || 1
+        if (pokerLoader.item) {
+            pokerMounted = true
+            pokerLoader.item.present(ticket, ser)
+            return
+        }
+        pendingPokerTicket = ticket
+        pendingPokerSerial = ser
+        pokerMounted = true
+    }
+
+    function dismissPoker() {
+        if (pokerLoader.item) pokerLoader.item.dismiss()
+    }
     readonly property int hoveredSlabIdx: rhineArchive.hoveredIndex
 
     // Synced ThemeWave background interpolation helper (0.0 = Light, 1.0 = Dark)
@@ -107,18 +128,16 @@ Item {
     ]
 
     function closeShowcase() {
-        pokerOverlay.dismiss()
+        dismissPoker()
         rhineArchive.cancelExtraction()
         foliaWall.closeExpanded()
-        annualPosterOpen = false
     }
 
     // Programmatic helper for verifyServer inspection (never exposed as a UI button)
     function setWalletMode(m) {
-        pokerOverlay.dismiss()
+        dismissPoker()
         rhineArchive.cancelExtraction()
         foliaWall.closeExpanded()
-        annualPosterOpen = false
         var nextIdx = (m === "folia" || m === "mosaic") ? 1 : 0
         if (nextIdx === 1) {
             foliaWall.filterMediaPath = ""
@@ -148,7 +167,7 @@ Item {
     function openActiveTicketShowcase() {
         if (!activeTicket) return
         if (Theme.reducedMotion) {
-            pokerOverlay.present(activeTicket, activeSerialNumber)
+            openPoker(activeTicket, activeSerialNumber)
         } else {
             pendingExtractIdx = focusedIndex
             rhineArchive.startExtraction(focusedIndex)
@@ -186,17 +205,12 @@ Item {
                                         ? filteredTickets[Math.max(0, Math.min(focusedIndex, filteredTickets.length - 1))]
                                         : null
 
-    // Per-ticket signature color: prefers DB-precomputed accentColor (ZERO GUI-thread JPEG decode!),
-    // falling back to cached C++ still extraction & barcode analysis only for legacy tickets.
+    // Per-ticket signature color: DB-precomputed accentColor (ZERO GUI-thread JPEG decode!),
+    // falling back to barcode palette analysis only for legacy tickets (Rust backfills accent on list).
     function extractSignatureColor(tk) {
         if (!tk) return "#c8a566"
         var pre = String(tk.accentColor || "").trim()
         if (pre.length >= 7 && pre[0] === "#") return pre
-        var sp = String(tk.stillPath || "")
-        if (sp.length > 0) {
-            var fromStill = rhineArchive.sampleStillColor(sp)
-            if (fromStill && fromStill.length >= 7) return fromStill
-        }
         var bc = tk.barcode || []
         var bestHex = ""
         var bestScore = -1.0
@@ -298,17 +312,16 @@ Item {
         if (Theme.reducedMotion) {
             var target = filteredTickets[idx]
             var ser = Math.max(1, filteredTickets.length - idx)
-            if (target) pokerOverlay.present(target, ser)
+            if (target) openPoker(target, ser)
         } else {
             rhineArchive.startExtraction(idx)
         }
     }
 
     function enterFilmStoryboards(mediaPath, title) {
-        pokerOverlay.dismiss()
+        dismissPoker()
         rhineArchive.cancelExtraction()
         foliaWall.closeExpanded()
-        annualPosterOpen = false
         foliaWall.filterMediaPath = mediaPath || ""
         foliaWall.filterTitle = title || ""
         foliaWall.pickRandomDrift(true)
@@ -616,12 +629,12 @@ Item {
                 }
 
                 onExtractionCompleted: function(tIdx) {
-                    if (!walletView.visible || walletView.pageIndex !== 0 || pokerOverlay.open) return
+                    if (!walletView.visible || walletView.pageIndex !== 0 || walletView.pokerOpen) return
                     var list = walletView.filteredTickets
                     var useIdx = Math.max(0, Math.min(tIdx, list.length - 1))
                     if (useIdx >= 0 && useIdx < list.length && list[useIdx]) {
                         var ser = Math.max(1, list.length - useIdx)
-                        pokerOverlay.present(list[useIdx], ser)
+                        walletView.openPoker(list[useIdx], ser)
                     }
                 }
             }
@@ -650,7 +663,7 @@ Item {
                     Row {
                         spacing: 7
                         Text {
-                            text: "ADMIT ONE  //  LUMA ARCHIVE"
+                            text: "观影存根  ·  典藏档案"
                             color: slabFaceOverlay.dark ? "#b8e0e3dc" : "#b0262622"
                             font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold; font.letterSpacing: 0.7
                         }
@@ -1027,21 +1040,44 @@ Item {
     }
 
     // =========================================================================
-    // POP-UP TICKET + 4 UNIFORM-SIZE MUSEUM COTTON-RAG POKER FAN OVERLAY
+    // POP-UP TICKET + 4 UNIFORM-SIZE MUSEUM COTTON-RAG POKER FAN OVERLAY (LAZY LOADER)
     // =========================================================================
-    TicketPokerFanOverlay {
-        id: pokerOverlay
-        onPlayRequested: function(path, resumeSec, title, sourceId) {
-            walletView.playMedia(path, resumeSec, false, title, sourceId)
+    Loader {
+        id: pokerLoader
+        anchors.fill: parent
+        z: 80
+        active: walletView.pokerMounted
+        sourceComponent: pokerComp
+        onLoaded: {
+            if (walletView.pendingPokerTicket) {
+                var t = walletView.pendingPokerTicket
+                var s = walletView.pendingPokerSerial
+                walletView.pendingPokerTicket = null
+                item.present(t, s)
+            }
         }
-        onDeleteRequested: function(id, title) {
-            walletView.confirmDeleteTicket(id, title)
-        }
-        onSwipeToFilmStoryboards: function(mediaPath, title) {
-            walletView.enterFilmStoryboards(mediaPath, title)
-        }
-        onDismissed: {
-            rhineArchive.cancelExtraction()
+    }
+
+    Component {
+        id: pokerComp
+        TicketPokerFanOverlay {
+            onPlayRequested: function(path, resumeSec, title, sourceId) {
+                walletView.playMedia(path, resumeSec, false, title, sourceId)
+            }
+            onDeleteRequested: function(id, title) {
+                walletView.confirmDeleteTicket(id, title)
+            }
+            onSwipeToFilmStoryboards: function(mediaPath, title) {
+                walletView.enterFilmStoryboards(mediaPath, title)
+            }
+            onDismissed: {
+                rhineArchive.cancelExtraction()
+                walletView.pendingPokerTicket = null
+                Qt.callLater(function() {
+                    if (pokerLoader.item && pokerLoader.item.open) return
+                    walletView.pokerMounted = false
+                })
+            }
         }
     }
 }
