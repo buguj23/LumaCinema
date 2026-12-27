@@ -92,11 +92,9 @@ fn area_downsample_rgb24(
                 }
             }
             let d_off = (dy * dst_w + dx) * 3;
-            if cnt > 0 {
-                out[d_off] = (sr / cnt) as u8;
-                out[d_off + 1] = (sg / cnt) as u8;
-                out[d_off + 2] = (sb / cnt) as u8;
-            }
+            out[d_off] = (sr / cnt.max(1)) as u8;
+            out[d_off + 1] = (sg / cnt.max(1)) as u8;
+            out[d_off + 2] = (sb / cnt.max(1)) as u8;
         }
     }
     out
@@ -178,9 +176,10 @@ fn load_turbojpeg() -> Option<&'static TurboJpegApi> {
             return None;
         }
         Some(TurboJpegApi {
-            init_decompress: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> *mut c_void>(
-                s_init,
-            ),
+            init_decompress: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn() -> *mut c_void,
+            >(s_init),
             destroy: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> c_int>(
                 s_dest,
             ),
@@ -278,10 +277,8 @@ fn decode_jpeg_rgb(data: &[u8], min_w: usize, min_h: usize) -> Option<DecodedRgb
             if sf.num <= 0 || sf.denom <= 0 || sf.num > sf.denom {
                 continue;
             }
-            let sw = ((w as usize) * (sf.num as usize) + (sf.denom as usize) - 1)
-                / (sf.denom as usize);
-            let sh = ((h as usize) * (sf.num as usize) + (sf.denom as usize) - 1)
-                / (sf.denom as usize);
+            let sw = ((w as usize) * (sf.num as usize)).div_ceil(sf.denom as usize);
+            let sh = ((h as usize) * (sf.num as usize)).div_ceil(sf.denom as usize);
             if sw >= min_w && sh >= min_h {
                 let area = sw.saturating_mul(sh);
                 if area < best_area {
@@ -482,8 +479,7 @@ fn decode_png_rgb(_data: &[u8]) -> Option<DecodedRgb> {
 // =========================================================================
 #[cfg(unix)]
 struct LibWebpApi {
-    decode_rgb:
-        unsafe extern "C" fn(*const u8, usize, *mut c_int, *mut c_int) -> *mut u8,
+    decode_rgb: unsafe extern "C" fn(*const u8, usize, *mut c_int, *mut c_int) -> *mut u8,
     free_buf: unsafe extern "C" fn(*mut c_void),
     get_info: unsafe extern "C" fn(*const u8, usize, *mut c_int, *mut c_int) -> c_int,
 }
@@ -512,9 +508,7 @@ fn load_libwebp() -> Option<&'static LibWebpApi> {
                 *mut c_void,
                 unsafe extern "C" fn(*const u8, usize, *mut c_int, *mut c_int) -> *mut u8,
             >(s_dec),
-            free_buf: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(
-                s_free,
-            ),
+            free_buf: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(s_free),
             get_info: std::mem::transmute::<
                 *mut c_void,
                 unsafe extern "C" fn(*const u8, usize, *mut c_int, *mut c_int) -> c_int,

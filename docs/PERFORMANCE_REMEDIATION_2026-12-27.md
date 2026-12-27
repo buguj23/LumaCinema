@@ -1,0 +1,45 @@
+# 性能与稳定性审查修复记录（2026-12-27）
+
+对应报告：`docs/PERFORMANCE_TEST_2026-12-27.md`（基线 `2c01b9c`）。本记录区分已修复并验证的条目，以及如实保留的架构级债务。
+
+## 已修复并验证
+
+| 报告条目 | 修复内容 | 回归/验证 |
+| --- | --- | --- |
+| P1 不完整扫描清理记录与收藏 | `scan_directory` 返回 `Result<ScanReport, ScanError>`；WalkDir 与 metadata 错误计入 `traversal_complete=false`；不完整遍历走 `batch_sync_folder_with_prune(..., false)`，禁止删除未覆盖记录，子目录权限恢复后记录与收藏仍在 | Rust 单测 `scanner_incomplete_walk_does_not_prune_unreadable_subtree` |
+| P1 扫描失败返回成功 | 不存在/无权限/根目录不可读/数据库提交失败均返回结构化错误；`library.scan` 与 MCP `scan_folder` 返回 `ok=false` 或 `incomplete=true`、错误列表和部分计数；仅在提交成功后安排缩略图/enrich | Rust 单测 `scanner_reports_missing_forbidden_and_db_commit_failures_as_errors` |
+| P1 RPC 业务失败当成功 | `HubClient` 将 `result.ok=false` 转成回调 `ok=false`，同时保留结果 map；扫描失败显示错误原因并在部分入库时刷新；设置保存失败回滚乐观值并提示；重置设置失败提示 | C++ 单测 `HubClient treats result.ok=false as business failure`、`HubClient rolls back optimistic setting after settings.set business failure` |
+| P1 慢读 Unix 客户端阻塞健康检查 | 全局 RPC 执行信号量在序列化/写响应前释放；每连接最多 8 个在途请求；写响应加 5 秒超时 | 32 个不读取连接持有时 `hub.ping` 实测 1 ms 返回 |
+| P1 前端 20,000 条装载上限 | 如实保留，见下方架构债务；未用简单提高常量伪装解决 | — |
+| P2 游标尾页错误 `hasMore` | `build_media_query` 使用 `limit+1` 探测并截断，offset 与 `after_id` 路径均精确 | Rust 单测 `keyset_cursor_tail_reports_has_more_false_on_exact_page` |
+| P2 设置保存失败不回滚 | 见上；仅当当前值仍等于失败写入值时回滚，并发出 `settingUpdated` | C++ 测试通过 |
+| P2 迁移忽略 DDL 错误并推进版本 | 每个版本迁移包在 SQLite 事务中；仅忽略 `duplicate column name`，其他 DDL 错误回滚且不推进 `user_version` | Rust 单测 `failed_migration_aborts_without_advancing_user_version` |
+| P2 强调色前景对比不足 | `Theme.accentFg` 使用 sRGB 线性化后的 WCAG 相对亮度，在深/浅两种候选前景间选择对比度更高者 | QML 单测 `test_theme_accent_contrast_uses_linearized_wcag` |
+| P2 工坊会话关联 | `HubClient` 增加 `beginForgeSession`/`invalidateForgeSession`；抽帧、单帧、建票回调携带会话并丢弃旧会话结果；工坊关闭/重开失效旧回调；`stopAllAnimations` 纳入 `recoilAnim` 与保存保护计时器 | C++ 测试 `HubClient ignores late frame results from a previous Forge session` |
+| P2 片库推荐全量排序 | `heroPool` 改为有界 top-8 插入，不再对完整片库建数组并全量排序 | QML 编译/qmllint 与 E2E 通过 |
+| P2 CI 依赖声明落后 | 工作流显式安装 Qt 6.12.1（含 GuiPrivate、Multimedia、ShaderTools 与 svgtoqml），补齐 Wayland/EGL/字体/XKB 依赖，并固定拉取 VapourSynth4 公共头文件供 NVOF 插件编译 | 本地等效配置验证；未在 GitHub runner 上实际运行 |
+| P2 遥测后端名称 | `backendMode()` 报告渲染器实际上报的 `embedded-qquickrhi-vulkan-dmabuf16f` / `embedded-qquickrhi-opengl-fbo16f` 等；`FrameTimingBuffer` 注释说明其为 CPU 渲染间隔而非 GPU/呈现时间 | Vulkan、OpenGL、NVOF 视频测试通过 |
+| P3 质量门禁 | `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`ctest` 全部通过 | 见下 |
+| P3 文档与动效遗留 | 修正 `PlayerControlBar`、`GlassIsland`、`ARCHITECTURE.md`、`README.md` 的旧后端/单 pass/“零代价”/MCP 版本表述；票夹首次进入才播放 1.15 s 展陈（后续 220 ms），键盘选择改用 `forceSnap` 不触发装饰波；Ctrl+K 搜索瞬时打开；`PosterCard` 移除指针倾斜与阴影高度动画；`PokerFan` 随机可视化遵循 reducedMotion 且窗口失活暂停；`MusicStage` 黑胶/频谱遵循窗口激活；工坊标题悬浮改为单次 1.6 s | qmllint（仅剩 Theme 单例已知误报）与 E2E 零 QML 警告 |
+
+## 验证记录
+
+- `cargo fmt --manifest-path hub/Cargo.toml --check`：通过
+- `cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings`：通过
+- `cargo test --manifest-path hub/Cargo.toml`：53 passed
+- `ctest --test-dir build --output-on-failure`：2/2 passed
+- `python3 tests/verify_e2e.py`：全部通过
+- `/tmp/test_video_rhi.py`（Vulkan QQuickRhiItem）、`/tmp/test_video_rhi.py opengl`、`/tmp/test_nvof_player.py`：通过
+- 慢读复现（32 个不读取响应连接）：`hub.ping` 1 ms 返回
+- `qmllint`：仅 Theme 独立单例声明误报
+
+## 如实保留的架构级债务
+
+1. **大片库完整分页与轻量 DTO**：前端 `HubClient::fetchLibraryPage` 仍以 2000/页加载并累计至 20,000 条后停止；尚需服务端排序/稳定游标分页、`MediaSummary`/`MediaDetails` 分离、增量模型更新与显式“已加载/总数/继续加载”UI。这需要贯通 Rust 查询、IPC 协议、模型与 QML 视图，未以调大常量冒充完成。
+2. **片库路由组合延迟**：本轮仅消除 `heroPool` 全量排序；路由 Loader 重建、JSON→`QVariantMap`、`MediaLibraryModel::setRawItems` 全量重置和重复刷新仍需按 route/theme/resize/首帧分别计时后增量改造。
+3. **60 轮切片后 RSS 保留**：尚未确认泄漏或设定缓存预算；需分解匿名内存、解码器、渲染目标与分配器保留，不能用反复销毁 mpv 或 `malloc_trim` 作为默认修复。
+4. **长列表异步刷新旧响应覆盖**：历史、收藏、票夹、设置、分镜列表共用请求版本边界，以及远程片源 `pendingDirectHdr` 与 `onResolvedStreamReady` 的请求对象绑定，仍待统一请求版本/会话模型。
+5. **PlaybackSession 状态机与 God-File 拆分**：`MpvPlayerController.cpp`、`hub/src/db/mod.rs`、`scanner/mod.rs`、`api/mod.rs`、`TicketForgeOverlay.qml`、`HubClient.cpp` 等职责边界仍需逐步重构；本轮未进行风险较高的整体重写。
+6. **图片缓存键与预算**：`RoundedImage` 同路径替换的 revision/mtime 与显示 P3 目标未纳入缓存键；CPU/GPU/抽帧缓存预算待独立海报集验证后实施。
+7. **UI/动效后续项**：工坊快速保存路径与完整仪式分离、票夹紧凑列表/搜索、HDR 抽屉默认不透明度与对比检查、统一按钮/焦点组件、玻璃 blur A/B 预算，以及 reducedMotion 中途切换和动画中隐藏窗口的实机测试仍待完成。
+8. **CI 云端执行**：工作流已更新但本次未在 GitHub Actions runner 上实际运行，不能宣称云端 CI 已通过。

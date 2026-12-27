@@ -2,8 +2,8 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 
-// LumaCinema v0.4 — IINA-Grade Floating Cinema Control Pill
-// - Single-layer darkroom obsidian surface (ZERO 4-pass GPU MultiEffect blur -> silky 4K60 P99!)
+// LumaCinema — Floating Cinema Control Pill
+// - Single-layer darkroom obsidian surface with no live backdrop blur in the control bar itself
 // - Centered floating pill (max 860px wide, 20px above bottom edge)
 // - Upper optical Frame Ruler scrubber with chapter notches + live frame thumbnail preview
 // - Lower 3-zone hierarchy: Transport + Volume | Chapter/Telemetry | 5 disciplined controls + More Popover
@@ -463,7 +463,7 @@ Item {
                             color: "#2cffffff"
                             clip: true
 
-                            // Continuous Movie Color DNA spectrum strip (fixed 11px Canvas — ZERO 240Hz hover repaint storm!)
+                            // Continuous Movie Color DNA spectrum strip (fixed-height 11px Canvas; repaints only on data/theme changes)
                             Canvas {
                                 id: dnaCanvas
                                 width: parent.width

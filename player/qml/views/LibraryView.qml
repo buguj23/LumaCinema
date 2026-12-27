@@ -348,18 +348,32 @@ Item {
 
     readonly property var heroPool: {
         var src = displayItems || []
-        var curated = []
+        var top = []
+        var scores = []
+        var hasCurated = false
+        function consider(it) {
+            var sc = heroScore(it)
+            if (top.length >= 8 && !(sc > scores[7])) return
+            var pos = top.length
+            while (pos > 0 && scores[pos - 1] < sc) --pos
+            top.splice(pos, 0, it)
+            scores.splice(pos, 0, sc)
+            if (top.length > 8) {
+                top.pop()
+                scores.pop()
+            }
+        }
         for (let i = 0; i < src.length; ++i) {
             let it = src[i]
             if (!it.isExtra && !isAudioContainer(it.container)) {
-                curated.push(it)
+                hasCurated = true
+                consider(it)
             }
         }
-        if (curated.length === 0) curated = src.slice()
-        if (curated.length > 0) {
-            curated.sort(function(a, b) { return heroScore(b) - heroScore(a) })
-            return curated.slice(0, 8)
+        if (!hasCurated) {
+            for (let j = 0; j < src.length; ++j) consider(src[j])
         }
+        if (top.length > 0) return top
         return [{
             title: "LumaCinema",
             year: 2026,

@@ -47,6 +47,25 @@ Item {
             compare(Theme.hexToSpectrumKey("#808080") >= 400.0, true)
         }
 
+        function test_theme_accent_contrast_uses_linearized_wcag() {
+            const oldName = Theme.accentName
+            const oldCustom = Theme.customAccentHex
+            Theme.accentName = "custom"
+            Theme.customAccentHex = "#3b82f6"
+            compare(Theme.contrastRatio("#ffffff", "#3b82f6") < 4.5, true)
+            compare(Theme.contrastRatio("#090a0c", "#3b82f6") > 4.5, true)
+            compare(Theme.accentFg, "#090a0c")
+            Theme.customAccentHex = "#888888"
+            compare(Theme.contrastRatio("#ffffff", "#888888") < 4.5, true)
+            compare(Theme.accentFg, "#090a0c")
+            Theme.customAccentHex = "#18191c"
+            compare(Theme.accentFg, "#ffffff")
+            Theme.customAccentHex = "#f0eee9"
+            compare(Theme.accentFg, "#090a0c")
+            Theme.accentName = oldName
+            Theme.customAccentHex = oldCustom
+        }
+
         function test_glass_island_live_backdrop_gating() {
             const backdrop = createTemporaryObject(backdropComp, host)
             verify(backdrop !== null)

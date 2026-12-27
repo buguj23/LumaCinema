@@ -68,6 +68,7 @@ public:
 
     std::shared_ptr<MpvRenderBridge> bridge() const { return m_bridge; }
     void notifyRenderReady();
+    void notifyRenderBackendKind(int kind);
 
 signals:
     void controllerChanged();

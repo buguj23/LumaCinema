@@ -7,8 +7,9 @@ Item {
     id: stage
     anchors.fill: parent
 
-    readonly property bool spinning: visible && Player.hasMedia && !Player.paused && !Player.eofReached && !Theme.reducedMotion
-    readonly property bool wantSpectrum: visible && Player.hasMedia && !Player.paused && !Player.eofReached
+    readonly property bool windowActive: stage.Window.active
+    readonly property bool spinning: visible && windowActive && Player.hasMedia && !Player.paused && !Player.eofReached && !Theme.reducedMotion
+    readonly property bool wantSpectrum: visible && windowActive && Player.hasMedia && !Player.paused && !Player.eofReached
 
     onWantSpectrumChanged: {
         if (PipeWire) PipeWire.setSpectrumActive(wantSpectrum)
@@ -160,7 +161,7 @@ Item {
                         to: 360
                         duration: 12000
                         loops: Animation.Infinite
-                        running: stage.visible && !Theme.reducedMotion
+                        running: stage.visible && stage.windowActive && !Theme.reducedMotion
                         paused: discSpinAnim.running && !stage.spinning
                     }
 

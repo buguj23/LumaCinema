@@ -262,9 +262,10 @@ Item {
 
     // Smooth vinyl rotation + live acoustic oscilloscope repaint ONLY while playing (0% idle CPU!)
     FrameAnimation {
-        running: fanOverlay.open && (fanOverlay.vinylPlaying || fanOverlay.randomPlaying)
+        running: fanOverlay.open && fanOverlay.Window.active && !Theme.reducedMotion
+                 && (fanOverlay.vinylPlaying || fanOverlay.randomPlaying)
         onTriggered: {
-            if (fanOverlay.vinylPlaying && !Theme.reducedMotion) {
+            if (fanOverlay.vinylPlaying) {
                 fanOverlay.vinylSpinDeg = (fanOverlay.vinylSpinDeg + frameTime * 42.0) % 360.0
                 vinylRingCanvas.requestPaint()
             }
@@ -1288,6 +1289,12 @@ Item {
                                 Connections {
                                     target: fanOverlay
                                     function onLiveMaterialChanged() { randomEchoCanvas.requestPaint(); vinylRingCanvas.requestPaint() }
+                                    function onRandomPlayingChanged() { randomEchoCanvas.requestPaint() }
+                                    function onOpenChanged() { randomEchoCanvas.requestPaint() }
+                                }
+                                Connections {
+                                    target: Theme
+                                    function onReducedMotionChanged() { randomEchoCanvas.requestPaint() }
                                 }
                                 onPaint: {
                                     var ctx = getContext("2d")

@@ -208,7 +208,15 @@ fn compute_spec_flags(badges: &[String]) -> i64 {
 fn is_res_badge(s: &str) -> bool {
     matches!(
         s.to_ascii_uppercase().as_str(),
-        "8K" | "8K60" | "4K" | "4K60" | "2160P" | "2160P60" | "1080P" | "1080P60" | "720P" | "720P60"
+        "8K" | "8K60"
+            | "4K"
+            | "4K60"
+            | "2160P"
+            | "2160P60"
+            | "1080P"
+            | "1080P60"
+            | "720P"
+            | "720P60"
     )
 }
 
@@ -222,7 +230,16 @@ fn is_video_codec_badge(s: &str) -> bool {
 fn is_audio_codec_badge(s: &str) -> bool {
     matches!(
         s.to_ascii_uppercase().as_str(),
-        "ATMOS" | "TRUEHD" | "FLAC" | "OPUS" | "DTS-HD" | "DTS" | "AAC" | "LOSSLESS" | "AC3" | "EAC3"
+        "ATMOS"
+            | "TRUEHD"
+            | "FLAC"
+            | "OPUS"
+            | "DTS-HD"
+            | "DTS"
+            | "AAC"
+            | "LOSSLESS"
+            | "AC3"
+            | "EAC3"
     )
 }
 
@@ -292,6 +309,15 @@ pub struct TicketUpdatePatch<'a> {
     pub accent_color: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
+struct MediaQueryOpts<'a> {
+    query: Option<&'a str>,
+    filter: Option<&'a str>,
+    folder: Option<&'a str>,
+    after_id: Option<i64>,
+    force_like_fallback: bool,
+}
+
 impl LibraryDb {
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
@@ -347,7 +373,7 @@ impl LibraryDb {
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
-        let conn = Connection::open(db_path)?;
+        let mut conn = Connection::open(db_path)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "journal_size_limit", 67108864i64)?; // 64 MiB WAL cap
@@ -493,6 +519,7 @@ impl LibraryDb {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap_or(0);
         if cur_ver < SCHEMA_VERSION {
+            let tx = conn.transaction()?;
             for ddl in [
                 "ALTER TABLE media_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE media_items ADD COLUMN is_watched INTEGER NOT NULL DEFAULT 0",
@@ -533,12 +560,20 @@ impl LibraryDb {
                 "ALTER TABLE tickets ADD COLUMN still_timestamp_sec REAL NOT NULL DEFAULT -1.0",
                 "ALTER TABLE tickets ADD COLUMN accent_color TEXT NOT NULL DEFAULT ''",
             ] {
-                let _ = conn.execute(ddl, []);
+                if let Err(e) = tx.execute(ddl, []) {
+                    // Re-running migrations on a partially upgraded DB can legitimately hit
+                    // "duplicate column name"; every other SQLite error (I/O, busy, corruption,
+                    // disk full) must abort before user_version advances.
+                    let msg = e.to_string().to_ascii_lowercase();
+                    if !msg.contains("duplicate column name") {
+                        return Err(e);
+                    }
+                }
             }
 
             // Backfill indexed spec_flags & is_uhd_hdr bitmask for migrated databases
             let mut missing_flags: Vec<(i64, i64, i64)> = Vec::new();
-            if let Ok(mut stmt) = conn.prepare(
+            if let Ok(mut stmt) = tx.prepare(
                 "SELECT id, badges_json FROM media_items WHERE (spec_flags = 0 AND badges_json != '[]') OR (is_uhd_hdr = 0 AND (spec_flags & 7) != 0)",
             ) && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             {
@@ -552,19 +587,19 @@ impl LibraryDb {
                 }
             }
             if !missing_flags.is_empty()
-                && let Ok(mut upd) = conn.prepare(
+                && let Ok(mut upd) = tx.prepare(
                     "UPDATE media_items SET spec_flags = ?2, is_uhd_hdr = ?3 WHERE id = ?1",
                 )
             {
                 for (id, fl, uhd) in missing_flags {
-                    let _ = upd.execute(params![id, fl, uhd]);
+                    upd.execute(params![id, fl, uhd])?;
                 }
             }
 
             // Backfill file_name for migrated rows
             let mut missing_fn: Vec<(i64, String)> = Vec::new();
             if let Ok(mut stmt) =
-                conn.prepare("SELECT id, path FROM media_items WHERE file_name = ''")
+                tx.prepare("SELECT id, path FROM media_items WHERE file_name = ''")
                 && let Ok(rows) =
                     stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             {
@@ -574,7 +609,7 @@ impl LibraryDb {
             }
             if !missing_fn.is_empty()
                 && let Ok(mut upd) =
-                    conn.prepare("UPDATE media_items SET file_name = ?2 WHERE id = ?1")
+                    tx.prepare("UPDATE media_items SET file_name = ?2 WHERE id = ?1")
             {
                 for (id, p) in missing_fn {
                     let fname = Path::new(&p)
@@ -582,10 +617,11 @@ impl LibraryDb {
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_string();
-                    let _ = upd.execute(params![id, fname]);
+                    upd.execute(params![id, fname])?;
                 }
             }
-            let _ = conn.pragma_update(None, "user_version", SCHEMA_VERSION);
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
         }
 
         // Create all media_items indexes AFTER versioned ALTER TABLE migrations so legacy v0.1..v0.4 DBs upgrade cleanly!
@@ -745,7 +781,11 @@ impl LibraryDb {
                 "DROP TRIGGER IF EXISTS iptv_fts_ai; DROP TRIGGER IF EXISTS iptv_fts_au; DROP TRIGGER IF EXISTS iptv_fts_ad; DROP TABLE IF EXISTS iptv_channels_fts;",
             );
         }
-        let iptv_fts_tok = if has_trigram_fts { "trigram" } else { "unicode61" };
+        let iptv_fts_tok = if has_trigram_fts {
+            "trigram"
+        } else {
+            "unicode61"
+        };
         let iptv_fts_sql = format!(
             r#"
             CREATE VIRTUAL TABLE IF NOT EXISTS iptv_channels_fts USING fts5(
@@ -855,6 +895,17 @@ impl LibraryDb {
         &self,
         folder_root: &str,
         items: &[MediaItem],
+    ) -> rusqlite::Result<(usize, usize)> {
+        self.batch_sync_folder_with_prune(folder_root, items, true)
+    }
+
+    /// Like `batch_sync_folder`, but callers can disable ghost pruning when directory traversal
+    /// was incomplete (permission/IO errors) so unseen-but-existing media is never deleted.
+    pub fn batch_sync_folder_with_prune(
+        &self,
+        folder_root: &str,
+        items: &[MediaItem],
+        allow_prune_ghosts: bool,
     ) -> rusqlite::Result<(usize, usize)> {
         let norm_root = folder_root.trim().trim_end_matches('/');
         if is_forbidden_scan_root(norm_root) {
@@ -1008,60 +1059,62 @@ impl LibraryDb {
             }
         }
 
-        // Prune deleted / moved ghost files under this folder_root AND any previously scanned subdirectories
-        // using index-backed binary range `path >= "{norm}/" AND path < "{norm}0"`.
-        let (prefix_lo, prefix_hi) = path_prefix_range(norm_root);
-        let mut candidates: Vec<(i64, String)> = Vec::new();
-        {
-            let mut q = tx.prepare(
-                "SELECT id, path FROM media_items WHERE folder_root = ?1 OR (path >= ?2 AND path < ?3)",
-            )?;
-            let rows = q.query_map(params![norm_root, prefix_lo, prefix_hi], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                candidates.push(row?);
+        let mut stale_ids: Vec<i64> = Vec::new();
+        if allow_prune_ghosts {
+            // Prune deleted / moved ghost files under this folder_root AND any previously scanned
+            // subdirectories using index-backed binary range `path >= "{norm}/" AND path < "{norm}0"`.
+            let (prefix_lo, prefix_hi) = path_prefix_range(norm_root);
+            let mut candidates: Vec<(i64, String)> = Vec::new();
+            {
+                let mut q = tx.prepare(
+                    "SELECT id, path FROM media_items WHERE folder_root = ?1 OR (path >= ?2 AND path < ?3)",
+                )?;
+                let rows = q.query_map(params![norm_root, prefix_lo, prefix_hi], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    candidates.push(row?);
+                }
             }
-        }
 
-        // Anti-wipe guard (BE-01): refuse to wipe a previously populated library when an external/NAS mountpoint
-        // is disconnected or completely empty!
-        let allow_prune = if items.is_empty() && !candidates.is_empty() {
-            let root_path = Path::new(norm_root);
-            if !root_path.is_dir() {
-                eprintln!(
-                    "[luma-hub] Refusing to prune {} items: root {} is not accessible (possible unmounted drive)",
-                    candidates.len(),
-                    norm_root
-                );
-                false
-            } else {
-                let dir_is_completely_empty = std::fs::read_dir(root_path)
-                    .map(|mut rd| rd.next().is_none())
-                    .unwrap_or(true);
-                let is_mount_path = norm_root.starts_with("/mnt/")
-                    || norm_root.starts_with("/media/")
-                    || norm_root.starts_with("/run/media/");
-                if dir_is_completely_empty && (is_mount_path || candidates.len() >= 3) {
+            // Anti-wipe guard (BE-01): refuse to wipe a previously populated library when an external/NAS mountpoint
+            // is disconnected or completely empty!
+            let allow_prune = if items.is_empty() && !candidates.is_empty() {
+                let root_path = Path::new(norm_root);
+                if !root_path.is_dir() {
                     eprintln!(
-                        "[luma-hub] Refusing to prune {} items from completely empty folder {} (possible unmounted NAS/drive)",
+                        "[luma-hub] Refusing to prune {} items: root {} is not accessible (possible unmounted drive)",
                         candidates.len(),
                         norm_root
                     );
                     false
                 } else {
-                    true
+                    let dir_is_completely_empty = std::fs::read_dir(root_path)
+                        .map(|mut rd| rd.next().is_none())
+                        .unwrap_or(true);
+                    let is_mount_path = norm_root.starts_with("/mnt/")
+                        || norm_root.starts_with("/media/")
+                        || norm_root.starts_with("/run/media/");
+                    if dir_is_completely_empty && (is_mount_path || candidates.len() >= 3) {
+                        eprintln!(
+                            "[luma-hub] Refusing to prune {} items from completely empty folder {} (possible unmounted NAS/drive)",
+                            candidates.len(),
+                            norm_root
+                        );
+                        false
+                    } else {
+                        true
+                    }
                 }
-            }
-        } else {
-            true
-        };
+            } else {
+                true
+            };
 
-        let mut stale_ids: Vec<i64> = Vec::new();
-        if allow_prune {
-            for (id, path) in candidates {
-                if !seen.contains(&path) && !Path::new(&path).exists() {
-                    stale_ids.push(id);
+            if allow_prune {
+                for (id, path) in candidates {
+                    if !seen.contains(&path) && !Path::new(&path).exists() {
+                        stale_ids.push(id);
+                    }
                 }
             }
         }
@@ -1391,12 +1444,15 @@ impl LibraryDb {
 
     fn build_media_query_parts(
         &self,
-        query: Option<&str>,
-        filter: Option<&str>,
-        folder: Option<&str>,
-        after_id: Option<i64>,
-        force_like_fallback: bool,
+        opts: MediaQueryOpts<'_>,
     ) -> (String, String, Vec<String>, bool) {
+        let MediaQueryOpts {
+            query,
+            filter,
+            folder,
+            after_id,
+            force_like_fallback,
+        } = opts;
         let mut from_join = String::from("FROM media_items m");
         let mut where_clauses: Vec<String> = Vec::new();
         let mut bind_vals: Vec<String> = Vec::new();
@@ -1496,22 +1552,28 @@ impl LibraryDb {
 
     fn build_media_query(
         &self,
-        query: Option<&str>,
-        filter: Option<&str>,
-        folder: Option<&str>,
+        opts: MediaQueryOpts<'_>,
         limit: usize,
         offset: usize,
-        after_id: Option<i64>,
-        force_like_fallback: bool,
     ) -> (String, String, Vec<String>, bool) {
-        let (from_join, where_sql, bind_vals, used_fts) =
-            self.build_media_query_parts(query, filter, folder, after_id, force_like_fallback);
-        let eff_limit = if limit == 0 { 10_000 } else { limit.min(10_000) };
+        let MediaQueryOpts {
+            after_id,
+            force_like_fallback,
+            ..
+        } = opts;
+        let (from_join, where_sql, bind_vals, used_fts) = self.build_media_query_parts(opts);
+        let eff_limit = if limit == 0 {
+            10_000
+        } else {
+            limit.min(10_000)
+        };
+        // Fetch one extra row as a cheap exact "has more" probe (fixes false hasMore on exact-tail pages).
+        let probe_limit = eff_limit + 1;
         let order_clause = if after_id.is_some_and(|v| v > 0) {
-            format!(" ORDER BY m.id ASC LIMIT {eff_limit}")
+            format!(" ORDER BY m.id ASC LIMIT {probe_limit}")
         } else {
             format!(
-                " ORDER BY m.is_extra ASC, m.updated_at DESC, m.size_bytes DESC, m.id ASC LIMIT {eff_limit} OFFSET {offset}"
+                " ORDER BY m.is_extra ASC, m.updated_at DESC, m.size_bytes DESC, m.id ASC LIMIT {probe_limit} OFFSET {offset}"
             )
         };
         let select_sql = format!(
@@ -1519,8 +1581,13 @@ impl LibraryDb {
         );
         // Count total across the full filtered set (excluding keyset `after_id` cursor)
         let count_sql = if after_id.is_some_and(|v| v > 0) {
-            let (cf, cw, _, _) =
-                self.build_media_query_parts(query, filter, folder, None, force_like_fallback);
+            let (cf, cw, _, _) = self.build_media_query_parts(MediaQueryOpts {
+                query: opts.query,
+                filter: opts.filter,
+                folder: opts.folder,
+                after_id: None,
+                force_like_fallback,
+            });
             format!("SELECT COUNT(*) {cf}{cw}")
         } else {
             format!("SELECT COUNT(*) {from_join}{where_sql}")
@@ -1538,14 +1605,25 @@ impl LibraryDb {
         after_id: Option<i64>,
     ) -> rusqlite::Result<(Vec<MediaItem>, i64, bool)> {
         let conn = self.lock_reader();
-        let (sql, count_sql, bind_vals, used_fts) =
-            self.build_media_query(query, filter, folder, limit, offset, after_id, false);
+        let eff_limit = if limit == 0 {
+            10_000
+        } else {
+            limit.min(10_000)
+        };
+        let opts = MediaQueryOpts {
+            query,
+            filter,
+            folder,
+            after_id,
+            force_like_fallback: false,
+        };
+        let (sql, count_sql, bind_vals, used_fts) = self.build_media_query(opts, limit, offset);
         let params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals
             .iter()
             .map(|s| s as &dyn rusqlite::ToSql)
             .collect();
         let mut stmt = conn.prepare(&sql)?;
-        let items: Vec<MediaItem> = stmt
+        let mut items: Vec<MediaItem> = stmt
             .query_map(params_refs.as_slice(), Self::map_media_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
@@ -1558,31 +1636,29 @@ impl LibraryDb {
                         .any(|c| !c.is_alphanumeric() && !c.is_whitespace())
             })
         {
-            let (fb_sql, fb_count_sql, fb_vals, _) =
-                self.build_media_query(query, filter, folder, limit, offset, after_id, true);
+            let (fb_sql, fb_count_sql, fb_vals, _) = self.build_media_query(
+                MediaQueryOpts {
+                    force_like_fallback: true,
+                    ..opts
+                },
+                limit,
+                offset,
+            );
             let fb_refs: Vec<&dyn rusqlite::ToSql> =
                 fb_vals.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
             let mut fb_stmt = conn.prepare(&fb_sql)?;
-            let fb_items = fb_stmt
+            let mut fb_items = fb_stmt
                 .query_map(fb_refs.as_slice(), Self::map_media_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let total: i64 = conn.query_row(&fb_count_sql, fb_refs.as_slice(), |r| r.get(0))?;
-            let has_more = if after_id.is_some_and(|v| v > 0) {
-                let eff_limit = if limit == 0 { 10_000 } else { limit.min(10_000) };
-                fb_items.len() >= eff_limit && (fb_items.len() as i64) < total
-            } else {
-                (offset + fb_items.len()) < (total.max(0) as usize)
-            };
+            let has_more = fb_items.len() > eff_limit;
+            fb_items.truncate(eff_limit);
             return Ok((fb_items, total, has_more));
         }
 
         let total: i64 = conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?;
-        let has_more = if after_id.is_some_and(|v| v > 0) {
-            let eff_limit = if limit == 0 { 10_000 } else { limit.min(10_000) };
-            items.len() >= eff_limit && (items.len() as i64) < total
-        } else {
-            (offset + items.len()) < (total.max(0) as usize)
-        };
+        let has_more = items.len() > eff_limit;
+        items.truncate(eff_limit);
         Ok((items, total, has_more))
     }
 
@@ -1627,7 +1703,10 @@ impl LibraryDb {
         .filter(|s| s.starts_with('#') && s.len() >= 7)
     }
 
-    pub fn clear_deleted_thumb_refs(&self, deleted_paths: &HashSet<String>) -> rusqlite::Result<()> {
+    pub fn clear_deleted_thumb_refs(
+        &self,
+        deleted_paths: &HashSet<String>,
+    ) -> rusqlite::Result<()> {
         if deleted_paths.is_empty() {
             return Ok(());
         }
@@ -1652,8 +1731,17 @@ impl LibraryDb {
     #[cfg(test)]
     pub fn explain_search_plan(&self, query: &str) -> rusqlite::Result<Vec<String>> {
         let conn = self.lock_reader();
-        let (sql, _, bind_vals, _) =
-            self.build_media_query(Some(query), None, None, 50, 0, None, false);
+        let (sql, _, bind_vals, _) = self.build_media_query(
+            MediaQueryOpts {
+                query: Some(query),
+                filter: None,
+                folder: None,
+                after_id: None,
+                force_like_fallback: false,
+            },
+            50,
+            0,
+        );
         let explain = format!("EXPLAIN QUERY PLAN {sql}");
         let mut stmt = conn.prepare(&explain)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals
@@ -1676,7 +1764,11 @@ impl LibraryDb {
         self.list_history_paged(500, 0)
     }
 
-    pub fn list_history_paged(&self, limit: usize, offset: usize) -> rusqlite::Result<Vec<MediaItem>> {
+    pub fn list_history_paged(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> rusqlite::Result<Vec<MediaItem>> {
         let eff_limit = if limit == 0 { 5000 } else { limit.min(5000) } as i64;
         let conn = self.lock_reader();
         let mut stmt = conn.prepare(
@@ -1968,8 +2060,16 @@ impl LibraryDb {
         self.list_favorites_paged(2000, 0)
     }
 
-    pub fn list_favorites_paged(&self, limit: usize, offset: usize) -> rusqlite::Result<Vec<MediaItem>> {
-        let eff = if limit == 0 { 10_000 } else { limit.min(10_000) };
+    pub fn list_favorites_paged(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> rusqlite::Result<Vec<MediaItem>> {
+        let eff = if limit == 0 {
+            10_000
+        } else {
+            limit.min(10_000)
+        };
         self.list_media(None, Some("favorites"), None, eff, offset)
     }
 
@@ -1985,9 +2085,8 @@ impl LibraryDb {
 
     pub fn library_stats(&self) -> serde_json::Value {
         let conn = self.lock_reader();
-        let q_cnt = |sql: &str| -> i64 {
-            conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0)
-        };
+        let q_cnt =
+            |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0) };
         serde_json::json!({
             "itemCount": q_cnt("SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__'"),
             "uhdHdrCount": q_cnt("SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__' AND is_uhd_hdr = 1"),
@@ -2768,7 +2867,8 @@ impl LibraryDb {
     }
 
     pub fn list_sources(&self) -> rusqlite::Result<Vec<RemoteSource>> {
-        let raw_rows: Vec<(i64, String, String, String, String, String, bool, String)> = {
+        type RawSourceRow = (i64, String, String, String, String, String, bool, String);
+        let raw_rows: Vec<RawSourceRow> = {
             let conn = self.lock_reader();
             let mut stmt = conn.prepare(
                 "SELECT id, name, protocol, url, username, secret, online, last_error FROM remote_sources ORDER BY id DESC",
@@ -2840,8 +2940,8 @@ impl LibraryDb {
                     continue;
                 }
                 if line.starts_with("#EXTM3U") {
-                    if let Some(epg) = extract_attr(line, "x-tvg-url")
-                        .or_else(|| extract_attr(line, "url-tvg"))
+                    if let Some(epg) =
+                        extract_attr(line, "x-tvg-url").or_else(|| extract_attr(line, "url-tvg"))
                         && (epg.starts_with("http://") || epg.starts_with("https://"))
                     {
                         playlist_epg_url = epg;
@@ -3010,7 +3110,11 @@ impl LibraryDb {
         } else {
             format!(" WHERE {}", wheres.join(" AND "))
         };
-        let eff_limit = if limit == 0 { 10_000 } else { limit.min(10_000) };
+        let eff_limit = if limit == 0 {
+            10_000
+        } else {
+            limit.min(10_000)
+        };
         let count_sql = format!("SELECT COUNT(*) {from_join}{where_sql}");
         let select_sql = format!(
             "SELECT c.id, c.name, c.group_name, c.url, c.is_favorite, c.logo_url, c.user_agent, c.referrer, c.tvg_id, c.epg_url, c.catchup \
@@ -3901,6 +4005,102 @@ mod tests {
     }
 
     #[test]
+    fn keyset_cursor_tail_reports_has_more_false_on_exact_page() {
+        let (db, path) = temp_db("keyset_tail");
+        let items: Vec<MediaItem> = (1..=7)
+            .map(|i| MediaItem {
+                path: format!("/movies/Tail_{i:02}.mkv"),
+                title: format!("Tail {i}"),
+                container: "mkv".into(),
+                folder_root: "/movies".into(),
+                ..Default::default()
+            })
+            .collect();
+        db.batch_sync_folder("/movies", &items).unwrap();
+        let ids: Vec<i64> = db
+            .list_media(None, None, None, 20, 0)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids.len(), 7);
+
+        // Page after cursor 3 with limit=4 returns exactly 4 remaining rows -> NO next page.
+        let (page, total, has_more) = db
+            .list_media_page(None, None, None, 4, 0, Some(ids[2]))
+            .unwrap();
+        assert_eq!(page.len(), 4);
+        assert_eq!(total, 7);
+        assert!(
+            !has_more,
+            "exact-tail keyset page must report hasMore=false"
+        );
+
+        // Same cursor with limit=3 has 4 rows available -> next page exists.
+        let (page, _, has_more) = db
+            .list_media_page(None, None, None, 3, 0, Some(ids[2]))
+            .unwrap();
+        assert_eq!(page.len(), 3);
+        assert!(has_more, "non-tail keyset page must report hasMore=true");
+
+        // Exact-tail offset paging also reports hasMore=false.
+        let (page, _, has_more) = db.list_media_page(None, None, None, 4, 3, None).unwrap();
+        assert_eq!(page.len(), 4);
+        assert!(
+            !has_more,
+            "exact-tail offset page must report hasMore=false"
+        );
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn failed_migration_aborts_without_advancing_user_version() {
+        let path =
+            std::env::temp_dir().join(format!("luma-migration-fail-{}.db", std::process::id()));
+        cleanup_db(&path);
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(
+                r#"
+                CREATE TABLE media_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    year INTEGER,
+                    season_episode TEXT,
+                    container TEXT NOT NULL,
+                    badges_json TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    resume_sec REAL NOT NULL DEFAULT 0.0,
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE VIEW remote_sources AS SELECT 1 AS id;
+                PRAGMA user_version = 0;
+                "#,
+            )
+            .unwrap();
+        }
+        let err = match LibraryDb::open(&path) {
+            Ok(_) => panic!("ALTER on view must fail migration"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("view") || err.to_string().contains("column"),
+            "unexpected migration error: {err}"
+        );
+        let raw = Connection::open(&path).unwrap();
+        let ver: i64 = raw
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 0, "failed migration must not advance user_version");
+        drop(raw);
+        cleanup_db(&path);
+    }
+
+    #[test]
     fn ticket_material_themes_and_update_persist_cleanly() {
         let path =
             std::env::temp_dir().join(format!("luma-ticket-mat-test-{}.db", std::process::id()));
@@ -4110,7 +4310,11 @@ mod tests {
         // list_media_with_accent MUST return all 1200 rows including index 5!
         let accented = db.list_media_with_accent().unwrap();
         assert_eq!(accented.len(), 1200);
-        assert!(accented.iter().any(|m| m.path == "/movies/film_0005.mkv" && m.accent_color == "#d4a853"));
+        assert!(
+            accented
+                .iter()
+                .any(|m| m.path == "/movies/film_0005.mkv" && m.accent_color == "#d4a853")
+        );
 
         // Verify ffprobe conflict resolution: filename guessed 1080P + HEVC + FLAC,
         // real ffprobe reports 720P + AVC + Opus -> NO conflicting HEVC+AVC or 1080P+720P!
@@ -4122,21 +4326,41 @@ mod tests {
             None,
         )
         .unwrap();
-        let after = db
-            .list_media(Some("Film 0005"), None, None, 10, 0)
-            .unwrap();
+        let after = db.list_media(Some("Film 0005"), None, None, 10, 0).unwrap();
         assert_eq!(after.len(), 1);
         let b = &after[0].badges;
-        assert!(b.contains(&"720P".to_string()) && !b.contains(&"1080P".to_string()), "Got {b:?}");
-        assert!(b.contains(&"AVC".to_string()) && !b.contains(&"HEVC".to_string()), "Got {b:?}");
-        assert!(b.contains(&"Opus".to_string()) && !b.contains(&"FLAC".to_string()), "Got {b:?}");
+        assert!(
+            b.contains(&"720P".to_string()) && !b.contains(&"1080P".to_string()),
+            "Got {b:?}"
+        );
+        assert!(
+            b.contains(&"AVC".to_string()) && !b.contains(&"HEVC".to_string()),
+            "Got {b:?}"
+        );
+        assert!(
+            b.contains(&"Opus".to_string()) && !b.contains(&"FLAC".to_string()),
+            "Got {b:?}"
+        );
 
         // Forbidden top-level bare roots rejected while subdirs allowed
-        for bad in ["/", "/home", "/tmp", "/mnt", "/media", "/run", "/root", "/etc"] {
-            assert!(is_forbidden_scan_root(bad), "Expected forbidden root: {bad}");
+        for bad in [
+            "/", "/home", "/tmp", "/mnt", "/media", "/run", "/root", "/etc",
+        ] {
+            assert!(
+                is_forbidden_scan_root(bad),
+                "Expected forbidden root: {bad}"
+            );
         }
-        for ok in ["/tmp/luma_sandbox", "/home/user/Videos", "/mnt/nas/movies", "/media/usb/films"] {
-            assert!(!is_forbidden_scan_root(ok), "Subdirectory should be allowed: {ok}");
+        for ok in [
+            "/tmp/luma_sandbox",
+            "/home/user/Videos",
+            "/mnt/nas/movies",
+            "/media/usb/films",
+        ] {
+            assert!(
+                !is_forbidden_scan_root(ok),
+                "Subdirectory should be allowed: {ok}"
+            );
         }
 
         drop(db);

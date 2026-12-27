@@ -58,6 +58,7 @@ Item {
     }
 
     function focusSearchInput() {
+        searchDropdown.instantOpen = true
         searchInput.forceActiveFocus()
         searchDropOpen = true
     }
@@ -355,12 +356,18 @@ Item {
                         }
                         Keys.onDownPressed: function(ev) {
                             ev.accepted = true
-                            if (!bar.searchDropOpen) bar.searchDropOpen = true
+                            if (!bar.searchDropOpen) {
+                                searchDropdown.instantOpen = true
+                                bar.searchDropOpen = true
+                            }
                             searchDropdown.moveSelection(1)
                         }
                         Keys.onUpPressed: function(ev) {
                             ev.accepted = true
-                            if (!bar.searchDropOpen) bar.searchDropOpen = true
+                            if (!bar.searchDropOpen) {
+                                searchDropdown.instantOpen = true
+                                bar.searchDropOpen = true
+                            }
                             searchDropdown.moveSelection(-1)
                         }
                         Keys.onEscapePressed: {

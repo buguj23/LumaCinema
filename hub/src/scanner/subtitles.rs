@@ -17,8 +17,7 @@ fn has_ass_drawing_tag(raw: &str) -> bool {
             let d = bytes[i + 2];
             if (b'1'..=b'9').contains(&d) {
                 // Ensure it is not a longer tag name (e.g. only digits/tag terminator after \pN)
-                let next_ok = i + 3 >= bytes.len()
-                    || !bytes[i + 3].is_ascii_alphabetic();
+                let next_ok = i + 3 >= bytes.len() || !bytes[i + 3].is_ascii_alphabetic();
                 if next_ok {
                     return true;
                 }
@@ -292,7 +291,12 @@ fn parse_ass_file_streaming(path: &Path) -> Option<Vec<SubtitleCue>> {
             break;
         }
         // Fast raw-byte reject of huge vector-drawing lines before UTF-8 validation/allocation!
-        if in_events && buf.len() > 256 && buf.windows(3).any(|w| w[0] == b'\\' && (w[1] == b'p' || w[1] == b'P') && (b'1'..=b'9').contains(&w[2])) {
+        if in_events
+            && buf.len() > 256
+            && buf.windows(3).any(|w| {
+                w[0] == b'\\' && (w[1] == b'p' || w[1] == b'P') && (b'1'..=b'9').contains(&w[2])
+            })
+        {
             continue;
         }
         let line_cow = String::from_utf8_lossy(&buf);
@@ -559,9 +563,10 @@ pub async fn extract_frame_palette_5_async(img_path: &Path) -> Vec<String> {
         return Vec::new();
     }
     let ip_c = img_path.to_path_buf();
-    if let Ok(Some(rgb)) =
-        tokio::task::spawn_blocking(move || super::imgdecode::decode_image_to_small_rgb24(&ip_c, 32, 18))
-            .await
+    if let Ok(Some(rgb)) = tokio::task::spawn_blocking(move || {
+        super::imgdecode::decode_image_to_small_rgb24(&ip_c, 32, 18)
+    })
+    .await
         && rgb.len() >= 15
     {
         return extract_palette_5_from_rgb(&rgb);
@@ -715,7 +720,11 @@ mod tests {
             let f = std::fs::File::create(&path).unwrap();
             let mut w = std::io::BufWriter::new(f);
             writeln!(w, "[Script Info]\nTitle: Heavy FX\n[Events]").unwrap();
-            writeln!(w, "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text").unwrap();
+            writeln!(
+                w,
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+            )
+            .unwrap();
             writeln!(w, "Dialogue: 0,0:00:10.00,0:00:14.00,Default,,0,0,0,,{{\\pos(960,980)}}芙莉莲的千年之旅开始了").unwrap();
             // Write ~9.6 MiB of \p1 vector drawing curves (exceeding old 8 MiB hard cap!)
             let draw_payload = "m 0 0 b 10 20 30 40 50 60 ".repeat(40);
@@ -729,14 +738,25 @@ mod tests {
                 )
                 .unwrap();
             }
-            writeln!(w, "Dialogue: 0,0:21:30.50,0:21:34.00,Default,,0,0,0,,葬送的芙莉莲终章台词").unwrap();
+            writeln!(
+                w,
+                "Dialogue: 0,0:21:30.50,0:21:34.00,Default,,0,0,0,,葬送的芙莉莲终章台词"
+            )
+            .unwrap();
         }
         let sz = std::fs::metadata(&path).unwrap().len();
-        assert!(sz > 9 * 1024 * 1024, "Expected >9 MiB ASS test fixture, got {sz}");
+        assert!(
+            sz > 9 * 1024 * 1024,
+            "Expected >9 MiB ASS test fixture, got {sz}"
+        );
 
         let cues = parse_subtitle_file(&path);
         let _ = std::fs::remove_file(&path);
-        assert_eq!(cues.len(), 2, "Expected 2 dialogue cues skipping all \\p1 drawings");
+        assert_eq!(
+            cues.len(),
+            2,
+            "Expected 2 dialogue cues skipping all \\p1 drawings"
+        );
         assert_eq!(cues[0].text, "芙莉莲的千年之旅开始了");
         assert_eq!(cues[1].text, "葬送的芙莉莲终章台词");
     }

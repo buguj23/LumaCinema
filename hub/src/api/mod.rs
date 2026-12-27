@@ -13,6 +13,8 @@ use tokio::sync::Semaphore;
 
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024; // 1 MiB cap per JSON-RPC request
 const MAX_CONCURRENT_RPC_TASKS: usize = 32;
+const MAX_INFLIGHT_PER_CONNECTION: usize = 8;
+const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LOCAL_M3U_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB local M3U cap
 
 #[derive(Clone)]
@@ -127,6 +129,7 @@ async fn handle_client(
 ) -> std::io::Result<()> {
     let (read_half, write_half) = stream.into_split();
     let writer = Arc::new(tokio::sync::Mutex::new(write_half));
+    let conn_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_PER_CONNECTION));
     let mut reader = BufReader::new(read_half);
 
     // Concurrent multiplexed JSON-RPC over a single persistent Unix socket (bounded by semaphore):
@@ -157,18 +160,27 @@ async fn handle_client(
         let Ok(permit) = rpc_sem.clone().acquire_owned().await else {
             break;
         };
+        let Ok(conn_permit) = conn_sem.clone().acquire_owned().await else {
+            break;
+        };
         let db_c = db.clone();
         let td_c = thumb_dir.clone();
         let mcp_c = mcp_info.clone();
         let w_c = writer.clone();
         tokio::spawn(async move {
-            let _permit = permit;
+            // Bound only query execution with the global permit; release it BEFORE serializing
+            // and writing the response so a slow/non-reading client never starves health checks.
             let resp = dispatch_rpc(&trimmed, &db_c, &td_c, &mcp_c).await;
+            drop(permit);
             let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
             out.push('\n');
-            let mut guard = w_c.lock().await;
-            let _ = guard.write_all(out.as_bytes()).await;
-            let _ = guard.flush().await;
+            let write_fut = async {
+                let mut guard = w_c.lock().await;
+                guard.write_all(out.as_bytes()).await?;
+                guard.flush().await
+            };
+            let _ = tokio::time::timeout(RPC_WRITE_TIMEOUT, write_fut).await;
+            drop(conn_permit);
         });
     }
     Ok(())
@@ -351,8 +363,12 @@ pub async fn dispatch_rpc(
                     "limit": eff_limit,
                     "offset": offset
                 }),
-                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false }),
-                Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false }),
+                Ok(Err(e)) => {
+                    json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false })
+                }
+                Err(e) => {
+                    json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false })
+                }
             }
         }
         "library.scan" => {
@@ -364,24 +380,43 @@ pub async fn dispatch_rpc(
             let db_c = db.clone();
             let td = thumb_dir.to_path_buf();
             match tokio::task::spawn_blocking(move || {
-                let (idx, pr, pend) = scanner::scan_directory(&db_c, &PathBuf::from(&folder), &td);
-                (idx, pr, pend, db_c.item_count())
+                let report = scanner::scan_directory(&db_c, &PathBuf::from(&folder), &td);
+                let total = db_c.item_count();
+                (report, total)
             })
             .await
             {
-                Ok((indexed, pruned, pending, total)) => {
-                    let pending_count = pending.len();
+                Ok((Ok(report), total)) => {
+                    let pending_count = report.pending_jobs.len();
+                    let complete = report.is_complete();
                     if pending_count > 0 {
                         scanner::spawn_background_thumbnails(
                             db.clone(),
-                            pending,
+                            report.pending_jobs,
                             thumb_dir.to_path_buf(),
                         );
                     }
-                    json!({ "ok": true, "indexed": indexed, "pruned": pruned, "pendingThumbs": pending_count, "total": total })
+                    let error = if complete {
+                        String::new()
+                    } else {
+                        report.errors.join("; ")
+                    };
+                    json!({
+                        "ok": complete,
+                        "error": error,
+                        "incomplete": !complete,
+                        "errors": report.errors,
+                        "indexed": report.indexed,
+                        "pruned": report.pruned,
+                        "pendingThumbs": pending_count,
+                        "total": total
+                    })
+                }
+                Ok((Err(e), _)) => {
+                    json!({ "ok": false, "error": e.to_string(), "incomplete": true, "indexed": 0, "pruned": 0, "pendingThumbs": 0, "total": 0 })
                 }
                 Err(e) => {
-                    json!({ "ok": false, "error": e.to_string(), "indexed": 0, "pruned": 0, "pendingThumbs": 0, "total": 0 })
+                    json!({ "ok": false, "error": e.to_string(), "incomplete": true, "indexed": 0, "pruned": 0, "pendingThumbs": 0, "total": 0 })
                 }
             }
         }
@@ -418,7 +453,8 @@ pub async fn dispatch_rpc(
             let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let db_c = db.clone();
-            match tokio::task::spawn_blocking(move || db_c.list_history_paged(limit, offset)).await {
+            match tokio::task::spawn_blocking(move || db_c.list_history_paged(limit, offset)).await
+            {
                 Ok(Ok(items)) => json!({ "ok": true, "items": items }),
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
                 Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
@@ -501,7 +537,9 @@ pub async fn dispatch_rpc(
             let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let db_c = db.clone();
-            match tokio::task::spawn_blocking(move || db_c.list_favorites_paged(limit, offset)).await {
+            match tokio::task::spawn_blocking(move || db_c.list_favorites_paged(limit, offset))
+                .await
+            {
                 Ok(Ok(items)) => json!({ "ok": true, "items": items }),
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
                 Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
@@ -783,10 +821,8 @@ pub async fn dispatch_rpc(
                         .unwrap_or_default()
                 }
             };
-            let (barcode, still_path) = tokio::join!(
-                scanner::extract_real_movie_barcode_async(p_ref),
-                still_fut
-            );
+            let (barcode, still_path) =
+                tokio::join!(scanner::extract_real_movie_barcode_async(p_ref), still_fut);
 
             // Precompute ticket accent color in-process (<1 ms, zero ffmpeg subprocess!) so Qt UI never decodes JPEG on GUI thread!
             let ticket_accent = if !still_path.is_empty() && Path::new(&still_path).is_file() {
@@ -896,7 +932,11 @@ pub async fn dispatch_rpc(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let still_ts = params.get("stillTimestampSec").and_then(Value::as_f64);
-            let computed_accent = match still_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let computed_accent = match still_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(sp) if Path::new(sp).is_file() => {
                     scanner::extract_still_accent_hex(Path::new(sp)).await
                 }
@@ -956,10 +996,7 @@ pub async fn dispatch_rpc(
                 let (deleted, orphan_still) = db_c.delete_ticket_returning_orphan_still(tid)?;
                 if let Some(sp) = orphan_still {
                     let sp_path = PathBuf::from(&sp);
-                    let fname = sp_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
+                    let fname = sp_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
                     if fname.starts_with("ticket_forged_") && sp_path.starts_with(&td_c) {
                         let _ = std::fs::remove_file(&sp_path);
                     }
@@ -2179,7 +2216,10 @@ mod tests {
         .await;
         assert_eq!(created["result"]["ok"], true);
         let tid = created["result"]["ticket"]["id"].as_i64().unwrap();
-        let forged_still = created["result"]["ticket"]["stillPath"].as_str().unwrap().to_string();
+        let forged_still = created["result"]["ticket"]["stillPath"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(forged_still.contains("ticket_forged_"));
         assert!(Path::new(&forged_still).is_file());
 
@@ -2203,7 +2243,8 @@ mod tests {
         assert!(cstats["result"]["thumbsBytes"].as_u64().unwrap() >= 2048);
 
         let clr_scrub = dispatch_rpc(
-            &json!({"jsonrpc":"2.0","id":4,"method":"cache.clear","params":{"scope":"scrub"}}).to_string(),
+            &json!({"jsonrpc":"2.0","id":4,"method":"cache.clear","params":{"scope":"scrub"}})
+                .to_string(),
             &db,
             &td,
             &mcp,
@@ -2213,7 +2254,8 @@ mod tests {
         assert_eq!(clr_scrub["result"]["freedBytes"], 4096);
 
         let clr_all = dispatch_rpc(
-            &json!({"jsonrpc":"2.0","id":5,"method":"cache.clear","params":{"scope":"all"}}).to_string(),
+            &json!({"jsonrpc":"2.0","id":5,"method":"cache.clear","params":{"scope":"all"}})
+                .to_string(),
             &db,
             &td,
             &mcp,
@@ -2226,7 +2268,8 @@ mod tests {
 
         // Now delete ticket -> orphan ticket_forged_*.jpg MUST be removed!
         let del = dispatch_rpc(
-            &json!({"jsonrpc":"2.0","id":6,"method":"tickets.delete","params":{"id":tid}}).to_string(),
+            &json!({"jsonrpc":"2.0","id":6,"method":"tickets.delete","params":{"id":tid}})
+                .to_string(),
             &db,
             &td,
             &mcp,
@@ -2247,7 +2290,11 @@ mod tests {
                 container: "mkv".into(),
                 size_bytes: 1000,
                 folder_root: "/biglib".into(),
-                accent_color: if i == 3 { "#d4a853".into() } else { "#102030".into() },
+                accent_color: if i == 3 {
+                    "#d4a853".into()
+                } else {
+                    "#102030".into()
+                },
                 ..Default::default()
             });
         }

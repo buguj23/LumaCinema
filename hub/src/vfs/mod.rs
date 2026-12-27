@@ -122,17 +122,18 @@ impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("Blocked SSRF local hostname: {host}"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             if let Ok(ip) = host.parse::<IpAddr>() {
                 if is_restricted_ip(ip) {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!("Blocked SSRF restricted IP: {ip}"),
-                    )) as Box<dyn std::error::Error + Send + Sync>);
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
                 }
-                let iter: reqwest::dns::Addrs =
-                    Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                let iter: reqwest::dns::Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
                 return Ok(iter);
             }
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
@@ -635,11 +636,7 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
 pub async fn fetch_text_url(url: &str) -> Result<String, String> {
     let parsed = validate_public_fetch_url(url)?;
     let client = public_fetch_client();
-    let resp = client
-        .get(parsed)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let resp = client.get(parsed).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -1110,7 +1107,10 @@ mod tests {
         let err = fetch_text_url(&trap_url)
             .await
             .expect_err("Loopback SSRF MUST be blocked before connecting!");
-        assert!(err.contains("SSRF") || err.contains("拦截"), "Unexpected err: {err}");
+        assert!(
+            err.contains("SSRF") || err.contains("拦截"),
+            "Unexpected err: {err}"
+        );
         assert_eq!(
             hits.load(Ordering::SeqCst),
             0,

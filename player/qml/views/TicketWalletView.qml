@@ -38,6 +38,7 @@ Item {
 
     // Choreographed entrance reveal state (callout-rule draw + staggered summary/CTA)
     property real calloutReveal: 0.0
+    property bool walletEntrancePlayed: false
 
     // Quiet footer clock string (minute-precision HH:MM so stationary archive stays at 0.0% CPU/GPU!)
     property string clockStr: formatClockNow()
@@ -144,8 +145,7 @@ Item {
             foliaWall.filterTitle = ""
             foliaWall.pickRandomDrift(true)
         } else {
-            rhineArchive.triggerEntranceWave()
-            runCalloutEntrance()
+            playWalletEntrance(true)
         }
         pageIndex = nextIdx
         swipeOffsetX = (nextIdx === 1) ? -walletView.width : 0
@@ -259,10 +259,20 @@ Item {
         calloutEntranceAnim.stop()
         if (Theme.reducedMotion) {
             calloutReveal = 1.0
-        } else {
-            calloutReveal = 0.0
-            calloutEntranceAnim.restart()
+            walletEntrancePlayed = true
+            return
         }
+        calloutEntranceAnim.duration = walletEntrancePlayed ? 220 : 1150
+        walletEntrancePlayed = true
+        calloutReveal = 0.0
+        calloutEntranceAnim.restart()
+    }
+
+    function playWalletEntrance(withWave) {
+        if (withWave && !walletEntrancePlayed && !Theme.reducedMotion) {
+            rhineArchive.triggerEntranceWave()
+        }
+        runCalloutEntrance()
     }
 
     function stepSelection(delta) {
@@ -274,7 +284,7 @@ Item {
         var nextIdx = (focusedIndex + delta + n) % n
         if (nextIdx !== focusedIndex) {
             focusedIndex = nextIdx
-            rhineArchive.emitSelectionRipple(nextIdx, columnGroupIdx)
+            rhineArchive.forceSnap(nextIdx, columnGroupIdx)
         }
     }
 
@@ -298,7 +308,7 @@ Item {
         var n = columnGroups.length
         columnGroupIdx = (columnGroupIdx + delta + n) % n
         focusedIndex = 0
-        rhineArchive.emitSelectionRipple(0, columnGroupIdx)
+        rhineArchive.forceSnap(0, columnGroupIdx)
     }
 
     function selectSlabIndex(idx) {
@@ -340,8 +350,7 @@ Item {
     onVisibleChanged: {
         if (visible && pageIndex === 0) {
             clockStr = formatClockNow()
-            runCalloutEntrance()
-            rhineArchive.triggerEntranceWave()
+            playWalletEntrance(true)
         } else if (!visible) {
             rhineArchive.cancelExtraction()
         }
@@ -353,8 +362,7 @@ Item {
         rhineArchive.forceSnap(focusedIndex, columnGroupIdx)
         swipeOffsetX = (pageIndex === 1) ? -width : 0
         if (pageIndex === 0) {
-            runCalloutEntrance()
-            rhineArchive.triggerEntranceWave()
+            playWalletEntrance(true)
         }
     }
 
@@ -437,8 +445,7 @@ Item {
             if (dx >= commitDist || (dx >= flickDist && velX > 420)) {
                 walletView.pageIndex = 0
                 Hub.setSetting("ticketWalletMode", "archive")
-                walletView.runCalloutEntrance()
-                rhineArchive.triggerEntranceWave()
+                walletView.playWalletEntrance(false)
             }
         }
         walletView.swipeDragging = false

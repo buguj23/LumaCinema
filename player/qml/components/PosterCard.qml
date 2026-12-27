@@ -29,10 +29,8 @@ Item {
     readonly property bool hovered: cardMa.containsMouse || heartMa.containsMouse || playMa.containsMouse
     readonly property bool hasProgress: (itemData && (itemData.progress || 0) > 0.01 && !itemData.isWatched)
     readonly property bool isSeriesStack: !landscapeMode && !!itemData && ((itemData.episodeCount || 0) > 1)
-    property real ptrX: 0.5
-    property real ptrY: 0.35
     property real hoverAmount: hovered ? 1.0 : 0.0
-    Behavior on hoverAmount { enabled: !Theme.reducedMotion; NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+    Behavior on hoverAmount { enabled: !Theme.reducedMotion; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
 
     onHoveredChanged: {
         if (hovered && itemData) {
@@ -158,13 +156,12 @@ Item {
                 z: 0
                 anchors.left: parent.left; anchors.right: parent.right
                 anchors.leftMargin: 6; anchors.rightMargin: 6
-                y: parent.height - 6
-                height: card.hovered ? 13 : 9
+                y: parent.height - 7
+                height: 11
                 radius: 7
                 color: Theme.darkMode ? "#66000000" : "#24000000"
                 opacity: card.hovered ? 0.95 : 0.65
-                Behavior on height { enabled: !Theme.reducedMotion; NumberAnimation { duration: 200 } }
-                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 200 } }
+                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 160 } }
             }
 
             MouseArea {
@@ -174,16 +171,6 @@ Item {
                 hoverEnabled: true
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                 cursorShape: Qt.PointingHandCursor
-                onPositionChanged: function(m) {
-                    if (width > 0 && height > 0) {
-                        card.ptrX = Math.max(0.0, Math.min(1.0, m.x / width))
-                        card.ptrY = Math.max(0.0, Math.min(1.0, m.y / height))
-                    }
-                }
-                onExited: {
-                    card.ptrX = 0.5
-                    card.ptrY = 0.35
-                }
                 onClicked: function(m) {
                     if (m.button === Qt.RightButton) {
                         let pt = cardMa.mapToItem(null, m.x, m.y)
@@ -207,24 +194,6 @@ Item {
                 scale: (cardMa.pressed && !Theme.reducedMotion) ? 0.982 : (card.hovered && !Theme.reducedMotion ? 1.012 : 1.0)
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                 Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
-
-                // GPU-only ±2.2° optical tilt tracking pointer position
-                transform: [
-                    Rotation {
-                        origin.x: posterBox.width * 0.5
-                        origin.y: posterBox.height * 0.5
-                        axis { x: 0; y: 1; z: 0 }
-                        angle: (!Theme.reducedMotion && card.hovered) ? (card.ptrX - 0.5) * 4.4 : 0.0
-                        Behavior on angle { enabled: !Theme.reducedMotion; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
-                    },
-                    Rotation {
-                        origin.x: posterBox.width * 0.5
-                        origin.y: posterBox.height * 0.5
-                        axis { x: 1; y: 0; z: 0 }
-                        angle: (!Theme.reducedMotion && card.hovered) ? (0.5 - card.ptrY) * 4.0 : 0.0
-                        Behavior on angle { enabled: !Theme.reducedMotion; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
-                    }
-                ]
 
                 gradient: Gradient {
                     GradientStop { position: 0.0; color: card.grad[0] }

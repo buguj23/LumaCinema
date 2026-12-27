@@ -170,7 +170,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !stdio_mcp {
         let abi = sandbox::landlock_abi_version();
         if abi >= 1 {
-            eprintln!("[luma-hub] Landlock LSM ABI v{abi} enabled for FFmpeg/ffprobe child sandboxing");
+            eprintln!(
+                "[luma-hub] Landlock LSM ABI v{abi} enabled for FFmpeg/ffprobe child sandboxing"
+            );
         }
     }
 

@@ -54,15 +54,29 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install Qt6, libmpv, PipeWire & Vulkan dev deps
+      # Ubuntu 24.04 ships Qt 6.4, below the project's Qt >= 6.8 minimum. Install the
+      # supported Qt 6.12 toolchain explicitly (including private Gui headers and svgtoqml).
+      - name: Install Qt 6.12 (with GuiPrivate, QtMultimedia, ShaderTools)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.12.1'
+          cache: true
+          modules: 'qtmultimedia qtshadertools'
+      - name: Install C++ build, mpv, PipeWire, Wayland, Vulkan & VapourSynth deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config g++ \
-            qt6-base-dev qt6-declarative-dev qt6-shadertools-dev qt6-multimedia-dev \
-            qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-dialogs \
-            qml6-module-qtquick-shapes qml6-module-qtquick-effects \
-            libmpv-dev libpipewire-0.3-dev libvulkan-dev libgl-dev
+            libmpv-dev libpipewire-0.3-dev libvulkan-dev libgl-dev libegl-dev \
+            libwayland-dev wayland-protocols \
+            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6
+      - name: Provide VapourSynth4 API header (NVOF plugin compile dependency)
+        # Ubuntu noble has no VapourSynth dev package; pin the public VapourSynth4 API header.
+        run: |
+          sudo mkdir -p /usr/local/include/vapoursynth
+          curl -fsSL https://raw.githubusercontent.com/vapoursynth/vapoursynth/R70/include/VapourSynth4.h \
+            -o /tmp/VapourSynth4.h
+          sudo install -m 0644 /tmp/VapourSynth4.h /usr/local/include/vapoursynth/VapourSynth4.h
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON
       - name: Build

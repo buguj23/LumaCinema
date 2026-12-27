@@ -47,12 +47,10 @@ impl SystemSecretStore {
         {
             return false;
         }
-        let has_dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-            .is_ok_and(|v| !v.trim().is_empty())
+        std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok_and(|v| !v.trim().is_empty())
             || std::env::var("XDG_RUNTIME_DIR")
                 .ok()
-                .is_some_and(|r| std::path::Path::new(&r).join("bus").exists());
-        has_dbus
+                .is_some_and(|r| std::path::Path::new(&r).join("bus").exists())
     }
 
     fn wait_child_bounded(

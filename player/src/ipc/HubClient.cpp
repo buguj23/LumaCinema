@@ -189,8 +189,17 @@ void HubClient::onSocketReadyRead() {
             entry.timer->stop();
             entry.timer->deleteLater();
         }
-        const bool ok = !obj.contains(QStringLiteral("error"));
-        const QVariantMap result = ok ? obj.value(QStringLiteral("result")).toObject().toVariantMap() : QVariantMap{};
+        const bool transportOk = !obj.contains(QStringLiteral("error"));
+        const QVariantMap result = transportOk
+                                       ? obj.value(QStringLiteral("result")).toObject().toVariantMap()
+                                       : QVariantMap{};
+        // JSON-RPC transport success is not business success: many hub methods return
+        // {"ok":false,"error":...} in `result`. Treat that as a failed operation so no
+        // caller shows a success toast or mutates local state on a rejected request.
+        bool ok = transportOk;
+        if (ok && result.contains(QStringLiteral("ok")) && !result.value(QStringLiteral("ok")).toBool()) {
+            ok = false;
+        }
         if (entry.cb) {
             entry.cb(ok, result);
         }
@@ -456,7 +465,16 @@ void HubClient::scanFolder(const QString &folderPath) {
                              startThumbPolling(pendingThumbs);
                          }
                      } else {
-                         emit toastMessage(QStringLiteral("扫描失败：请检查 luma-hub 连接与目录权限"), true);
+                         const int idx = res.value(QStringLiteral("indexed")).toInt();
+                         const QString err = res.value(QStringLiteral("error")).toString().trimmed();
+                         if (idx > 0) {
+                             refreshCurrentLibrary();
+                             refreshFolders();
+                         }
+                         emit toastMessage(err.isEmpty()
+                                               ? QStringLiteral("扫描失败：请检查 luma-hub 连接与目录权限")
+                                               : QStringLiteral("扫描失败：%1").arg(err),
+                                           true);
                      }
                  });
 }
@@ -809,30 +827,37 @@ void HubClient::generateTicketRich(const QString &path,
         params[QStringLiteral("extraScrapbookFrames")] = extraScrapbookFrames;
     }
 
-    callRpcAsync(QStringLiteral("tickets.create"), params, 30000, [this, hasExtraScrapbook](bool ok, const QVariantMap &res) {
-        m_generatingTicket = false;
-        emit ticketGenerationChanged();
-        const bool created = ok && res.value(QStringLiteral("ok")).toBool();
-        const QVariantMap ticketMap = created ? res.value(QStringLiteral("ticket")).toMap() : QVariantMap{};
-        if (created) {
-            refreshTickets();
-            if (hasExtraScrapbook) {
-                refreshScrapbook();
-            }
-            emit toastMessage(hasExtraScrapbook
-                                  ? QStringLiteral("纪念票根铸造完成，其余抽卡剧照已收入分镜本")
-                                  : QStringLiteral("纪念票根已铸造典藏"),
-                              false);
-        } else {
-            const QString err = res.value(QStringLiteral("error")).toString().trimmed();
-            emit toastMessage(err.isEmpty()
-                                  ? QStringLiteral("铸造票根失败：luma-hub 未连接或抽帧超时")
-                                  : (QStringLiteral("铸造票根失败：") + err),
-                              true);
-        }
-        emit ticketCreated(created);
-        emit ticketForged(created, ticketMap);
-    });
+    const uint64_t sessionId = m_forgeSession;
+    callRpcAsync(QStringLiteral("tickets.create"), params, 30000,
+                 [this, hasExtraScrapbook, sessionId](bool ok, const QVariantMap &res) {
+                     const bool currentSession = (sessionId == m_forgeSession);
+                     if (currentSession) {
+                         m_generatingTicket = false;
+                         emit ticketGenerationChanged();
+                     }
+                     const bool created = ok && res.value(QStringLiteral("ok")).toBool();
+                     const QVariantMap ticketMap = created ? res.value(QStringLiteral("ticket")).toMap() : QVariantMap{};
+                     if (created) {
+                         refreshTickets();
+                         if (hasExtraScrapbook) {
+                             refreshScrapbook();
+                         }
+                         if (currentSession) {
+                             emit toastMessage(hasExtraScrapbook
+                                                   ? QStringLiteral("纪念票根铸造完成，其余抽卡剧照已收入分镜本")
+                                                   : QStringLiteral("纪念票根已铸造典藏"),
+                                               false);
+                         }
+                     } else if (currentSession) {
+                         const QString err = res.value(QStringLiteral("error")).toString().trimmed();
+                         emit toastMessage(err.isEmpty()
+                                               ? QStringLiteral("铸造票根失败：luma-hub 未连接或抽帧超时")
+                                               : (QStringLiteral("铸造票根失败：") + err),
+                                           true);
+                     }
+                     emit ticketCreated(created);
+                     emit ticketForged(created, ticketMap, sessionId);
+                 });
 }
 
 void HubClient::updateTicket(int id, const QVariantMap &patch) {
@@ -859,15 +884,35 @@ void HubClient::updateTicket(int id, const QVariantMap &patch) {
     });
 }
 
+quint64 HubClient::beginForgeSession() {
+    ++m_forgeSession;
+    if (m_generatingTicket) {
+        m_generatingTicket = false;
+        emit ticketGenerationChanged();
+    }
+    if (m_forgingFrames || !m_forgeFrames.isEmpty() || m_forgeDurationSec != 0.0) {
+        m_forgingFrames = false;
+        m_forgeFrames.clear();
+        m_forgeDurationSec = 0.0;
+        emit forgeFramesChanged();
+    }
+    return static_cast<quint64>(m_forgeSession);
+}
+
+void HubClient::invalidateForgeSession() {
+    (void)beginForgeSession();
+}
+
 void HubClient::extractForgeFrames(const QString &path, int count, bool freshDraw) {
     const QString cleanPath = UrlSanitizer::redact(path.trimmed());
     const uint64_t seq = ++m_forgeSeq;
+    const uint64_t sessionId = m_forgeSession;
     if (cleanPath.isEmpty()) {
         m_forgingFrames = false;
         m_forgeFrames.clear();
         m_forgeDurationSec = 0.0;
         emit forgeFramesChanged();
-        emit forgeFramesReady(false, m_forgeFrames, 0.0);
+        emit forgeFramesReady(false, m_forgeFrames, 0.0, sessionId);
         return;
     }
 
@@ -886,8 +931,8 @@ void HubClient::extractForgeFrames(const QString &path, int count, bool freshDra
     params[QStringLiteral("seed")] = seed;
 
     callRpcAsync(QStringLiteral("media.extract_forge_frames"), params, 30000,
-                 [this, seq, freshDraw](bool ok, const QVariantMap &res) {
-                     if (seq != m_forgeSeq) return;
+                 [this, seq, sessionId, freshDraw](bool ok, const QVariantMap &res) {
+                     if (seq != m_forgeSeq || sessionId != m_forgeSession) return;
                      m_forgingFrames = false;
                      const bool succeeded = ok && res.value(QStringLiteral("ok")).toBool();
                      if (succeeded) {
@@ -898,15 +943,16 @@ void HubClient::extractForgeFrames(const QString &path, int count, bool freshDra
                          m_forgeDurationSec = 0.0;
                      }
                      emit forgeFramesChanged();
-                     emit forgeFramesReady(succeeded, m_forgeFrames, m_forgeDurationSec);
+                     emit forgeFramesReady(succeeded, m_forgeFrames, m_forgeDurationSec, sessionId);
                  });
 }
 
 void HubClient::extractSingleFrame(const QString &path, double timestampSec) {
     const QString cleanPath = UrlSanitizer::redact(path.trimmed());
     const double clampedTs = std::max(0.0, timestampSec);
+    const uint64_t sessionId = m_forgeSession;
     if (cleanPath.isEmpty()) {
-        emit singleFrameReady(false, QString(), clampedTs, QString());
+        emit singleFrameReady(false, QString(), clampedTs, QString(), sessionId);
         return;
     }
 
@@ -916,15 +962,15 @@ void HubClient::extractSingleFrame(const QString &path, double timestampSec) {
     params[QStringLiteral("timestampSec")] = clampedTs;
 
     callRpcAsync(QStringLiteral("media.extract_single_frame"), params, 15000,
-                 [this, seq, clampedTs](bool ok, const QVariantMap &res) {
-                     if (seq != m_singleFrameSeq) return;
+                 [this, seq, sessionId, clampedTs](bool ok, const QVariantMap &res) {
+                     if (seq != m_singleFrameSeq || sessionId != m_forgeSession) return;
                      const bool succeeded = ok && res.value(QStringLiteral("ok")).toBool();
                      const QString imgPath = succeeded ? res.value(QStringLiteral("imagePath")).toString() : QString();
                      const double ts = res.contains(QStringLiteral("timestampSec"))
                                            ? res.value(QStringLiteral("timestampSec")).toDouble()
                                            : clampedTs;
                      const QString accentHex = succeeded ? res.value(QStringLiteral("accentHex")).toString() : QString();
-                     emit singleFrameReady(succeeded, imgPath, ts, accentHex);
+                     emit singleFrameReady(succeeded, imgPath, ts, accentHex, sessionId);
                  });
 }
 
@@ -1280,25 +1326,49 @@ void HubClient::refreshSettings() {
 void HubClient::setSetting(const QString &key, const QString &value) {
     if (key.isEmpty()) return;
     if (m_settings.value(key).toString() == value) return;
+    const bool hadPrevious = m_settings.contains(key);
+    const QString previous = m_settings.value(key).toString();
     m_settings[key] = value;
     // Emit targeted settingUpdated (NOT full settingsLoaded!) so changing 1 toggle NEVER replays 20+ settings!
     emit settingUpdated(key, value);
     callRpcAsync(QStringLiteral("settings.set"), {{QStringLiteral("key"), key}, {QStringLiteral("value"), value}}, 5000,
-                 [this, key](bool ok, const QVariantMap &) {
-                     if (ok && key == QStringLiteral("mcp_read_only")) {
-                         refreshMcpInfo();
+                 [this, key, value, hadPrevious, previous](bool ok, const QVariantMap &res) {
+                     if (ok) {
+                         if (key == QStringLiteral("mcp_read_only")) {
+                             refreshMcpInfo();
+                         }
+                         return;
                      }
+                     // Only roll back if this failed write is still the current optimistic value.
+                     if (m_settings.value(key).toString() != value) return;
+                     if (hadPrevious) {
+                         m_settings[key] = previous;
+                     } else {
+                         m_settings.remove(key);
+                     }
+                     emit settingUpdated(key, hadPrevious ? previous : QString());
+                     const QString err = res.value(QStringLiteral("error")).toString().trimmed();
+                     emit toastMessage(err.isEmpty()
+                                           ? QStringLiteral("设置保存失败：%1").arg(key)
+                                           : QStringLiteral("设置保存失败：%1").arg(err),
+                                       true);
                  });
 }
 
 void HubClient::resetSettings() {
-    callRpcAsync(QStringLiteral("settings.reset"), {}, 5000, [this](bool ok, const QVariantMap &) {
+    callRpcAsync(QStringLiteral("settings.reset"), {}, 5000, [this](bool ok, const QVariantMap &res) {
         if (ok) {
             m_settings.clear();
             emit settingsChanged();
             emit settingsLoaded();
             refreshMcpInfo();
             emit toastMessage(QStringLiteral("所有设置已恢复默认值"), false);
+        } else {
+            const QString err = res.value(QStringLiteral("error")).toString().trimmed();
+            emit toastMessage(err.isEmpty()
+                                  ? QStringLiteral("恢复默认设置失败")
+                                  : QStringLiteral("恢复默认设置失败：%1").arg(err),
+                              true);
         }
     });
 }

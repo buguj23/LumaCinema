@@ -808,7 +808,10 @@ async fn handle_mcp_jsonrpc(
                         .await
                         .unwrap_or_else(|_| json!({}));
                     if let Some(obj) = stats.as_object_mut() {
-                        obj.insert("pendingThumbs".into(), json!(scanner::pending_thumb_count()));
+                        obj.insert(
+                            "pendingThumbs".into(),
+                            json!(scanner::pending_thumb_count()),
+                        );
                         obj.insert("hubVersion".into(), json!(env!("CARGO_PKG_VERSION")));
                         obj.insert("mcpReadOnly".into(), json!(ro_now));
                     }
@@ -885,7 +888,10 @@ async fn handle_mcp_jsonrpc(
         }),
         "prompts/get" => {
             let prompt_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let p_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let p_args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             if prompt_name == "curate_tonight_by_palette" {
                 let mood = p_args
                     .get("mood")
@@ -899,7 +905,11 @@ async fn handle_mcp_jsonrpc(
                     .unwrap_or("#d4a853");
                 let limit = p_args
                     .get("limit")
-                    .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+                    .and_then(|v| {
+                        v.as_str()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .or_else(|| v.as_u64())
+                    })
                     .unwrap_or(5)
                     .clamp(1, 12);
                 json!({
@@ -1247,24 +1257,40 @@ async fn handle_mcp_jsonrpc(
                         let db_c = db.clone();
                         let td = thumb_dir.to_path_buf();
                         match tokio::task::spawn_blocking(move || {
-                            let (i, pr, pend) = scanner::scan_directory(&db_c, &p, &td);
-                            (i, pr, pend, db_c.item_count())
+                            let report = scanner::scan_directory(&db_c, &p, &td);
+                            let total = db_c.item_count();
+                            (report, total)
                         })
                         .await
                         {
-                            Ok((indexed, pruned, pending, total)) => {
-                                let pending_count = pending.len();
+                            Ok((Ok(report), total)) => {
+                                let pending_count = report.pending_jobs.len();
+                                let complete = report.is_complete();
                                 if pending_count > 0 {
                                     scanner::spawn_background_thumbnails(
                                         db.clone(),
-                                        pending,
+                                        report.pending_jobs,
                                         thumb_dir.to_path_buf(),
                                     );
                                 }
+                                let err_msg = report.errors.join("; ");
+                                let is_err = !complete;
                                 (
-                                    json!({ "indexed": indexed, "pruned": pruned, "pendingThumbs": pending_count, "total": total }),
-                                    false,
+                                    json!({
+                                        "ok": complete,
+                                        "error": if complete { String::new() } else { err_msg },
+                                        "incomplete": !complete,
+                                        "errors": report.errors,
+                                        "indexed": report.indexed,
+                                        "pruned": report.pruned,
+                                        "pendingThumbs": pending_count,
+                                        "total": total
+                                    }),
+                                    is_err,
                                 )
+                            }
+                            Ok((Err(e), _)) => {
+                                (json!({ "ok": false, "error": e.to_string() }), true)
                             }
                             Err(e) => (json!({ "ok": false, "error": e.to_string() }), true),
                         }
@@ -1557,8 +1583,7 @@ mod tests {
                 "method": "tools/call",
                 "params": { "name": tool, "arguments": args }
             });
-            let resp =
-                handle_mcp_jsonrpc(&req, &db, Path::new(""), Path::new(""), &ro).await;
+            let resp = handle_mcp_jsonrpc(&req, &db, Path::new(""), Path::new(""), &ro).await;
             assert_eq!(
                 resp["result"]["isError"], true,
                 "MCP tool {tool} must set isError:true on DB failure, got: {resp}"
@@ -1705,7 +1730,10 @@ mod tests {
             &ro,
         )
         .await;
-        assert_eq!(plist["result"]["prompts"][0]["name"], "curate_tonight_by_palette");
+        assert_eq!(
+            plist["result"]["prompts"][0]["name"],
+            "curate_tonight_by_palette"
+        );
 
         let pget = handle_mcp_jsonrpc(
             &json!({
@@ -1718,7 +1746,9 @@ mod tests {
             &ro,
         )
         .await;
-        let msg_txt = pget["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+        let msg_txt = pget["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
         assert!(msg_txt.contains("#1b3a5c") && msg_txt.contains("neon rain"));
 
         drop(db);

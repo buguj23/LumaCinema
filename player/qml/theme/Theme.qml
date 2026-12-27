@@ -3,9 +3,9 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 
-// LumaCinema v0.6 — Cinema Atelier Optical Design System
+// LumaCinema Cinema Atelier Design System (v0.7)
 // Darkroom anodized glass & warm charcoal (#090A0C) / Curated museum ivory cotton paper (#F4F2ED).
-// Directional top specular rims, subtle Oklab ambient poster spill, and zero flat SaaS chrome.
+// Directional top specular rims, subtle Oklab ambient poster spill, and WCAG-checked ink/accent roles.
 QtObject {
     id: theme
 
@@ -91,11 +91,31 @@ QtObject {
         return darkMode ? "#f0eee9" : "#18191c"
     }
 
-    // Automatic WCAG relative-luminance contrast foreground
+    // WCAG 2.x relative luminance / contrast (sRGB channels linearized before weighting)
+    function srgbToLinear(v) {
+        var c = Math.max(0, Math.min(1, v))
+        return c <= 0.04045 ? (c / 12.92) : Math.pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    function relativeLuminance(colorValue) {
+        var c = Qt.color(colorValue)
+        return 0.2126 * srgbToLinear(c.r)
+             + 0.7152 * srgbToLinear(c.g)
+             + 0.0722 * srgbToLinear(c.b)
+    }
+
+    function contrastRatio(fgColor, bgColor) {
+        var l1 = relativeLuminance(fgColor)
+        var l2 = relativeLuminance(bgColor)
+        var hi = Math.max(l1, l2)
+        var lo = Math.min(l1, l2)
+        return (hi + 0.05) / (lo + 0.05)
+    }
+
+    // Pick whichever of dark/light ink has the higher actual WCAG contrast on the accent.
     readonly property color accentFg: {
-        var c = Qt.color(activeAccentHex)
-        var lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
-        return lum > 0.54 ? "#090a0c" : "#ffffff"
+        return contrastRatio("#090a0c", activeAccentHex) >= contrastRatio("#ffffff", activeAccentHex)
+               ? "#090a0c" : "#ffffff"
     }
 
     readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, darkMode ? 0.18 : 0.10)

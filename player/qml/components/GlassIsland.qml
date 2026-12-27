@@ -5,8 +5,10 @@ import QtQuick.Effects
 
 // Directional Optical Darkroom Frosted Glass Surface (v0.7 Real Backdrop Blur)
 // - Real in-app frosted glass: captures the supplied backdrop item (live video/player
-//   frame) through ShaderEffectSource and blurs it with MultiEffect, gated strictly to
-//   visible overlays so the 4K60 video path stays untouched when no glass is shown.
+//   frame) through ShaderEffectSource and blurs it with MultiEffect while hasLiveBackdrop
+//   is true (visible, opacity > 0.01, backdrop supplied, blur not disabled). Both the
+//   offscreen source and MultiEffect are gated off when the panel is hidden or no backdrop
+//   is attached; blur cost when live still depends on panel size/DPR and should be A/B tested.
 // - Falls back to the acrylic darkroom surface when no backdrop or blurDisabled is set.
 Item {
     id: root

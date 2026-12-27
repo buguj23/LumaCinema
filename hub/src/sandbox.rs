@@ -35,7 +35,8 @@ fn send_notify_to_socket(addr_str: &str, payload: &str) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
         {
             use std::os::linux::net::SocketAddrExt;
-            let addr = std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes())?;
+            let addr =
+                std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes())?;
             let _ = sock.send_to_addr(payload.as_bytes(), &addr)?;
         }
         #[cfg(not(target_os = "linux"))]
@@ -170,10 +171,7 @@ mod landlock_linux {
     fn add_rule_raw(ruleset_fd: i32, path_cstr: &CString, allowed_access: u64) {
         // SAFETY: async-signal-safe raw syscalls only (no heap allocations).
         unsafe {
-            let fd = libc::open(
-                path_cstr.as_ptr(),
-                libc::O_PATH | libc::O_CLOEXEC,
-            );
+            let fd = libc::open(path_cstr.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
             if fd < 0 {
                 return;
             }
@@ -411,10 +409,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sd_notify_sends_ready_to_unix_datagram_socket() {
-        let sock_path = std::env::temp_dir().join(format!(
-            "luma_sd_notify_test_{}.sock",
-            std::process::id()
-        ));
+        let sock_path =
+            std::env::temp_dir().join(format!("luma_sd_notify_test_{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock_path);
         let srv = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
         srv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
@@ -430,7 +426,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn landlock_restricts_child_from_reading_forbidden_secrets_while_allowing_media_and_out() {
+    async fn landlock_restricts_child_from_reading_forbidden_secrets_while_allowing_media_and_out()
+    {
         let abi = landlock_abi_version();
         if abi < 1 {
             // Kernel in this environment does not support Landlock; skip enforcement check gracefully.
@@ -462,7 +459,9 @@ mod tests {
 
         // 2. Writing into allowed out_dir MUST succeed
         let mut cmd_wr = tokio::process::Command::new("/bin/sh");
-        cmd_wr.args(["-c", "printf 'OK' > \"$1\"", "sh"]).arg(&out_file);
+        cmd_wr
+            .args(["-c", "printf 'OK' > \"$1\"", "sh"])
+            .arg(&out_file);
         configure_ffmpeg_landlock(&mut cmd_wr, &[&allowed_file], &[&out_dir]);
         let res_wr = cmd_wr.output().await.unwrap();
         assert!(res_wr.status.success());

@@ -132,6 +132,18 @@ void testHubClientDelayedResponseAndStaleOrder() {
                             c->write(resp);
                             c->flush();
                         });
+                    } else if (method == QStringLiteral("business.fail")) {
+                        const QByteArray resp = QStringLiteral("{\"jsonrpc\":\"2.0\",\"id\":%1,\"result\":{\"ok\":false,\"error\":\"review injected database error\"}}\n")
+                                                     .arg(id)
+                                                     .toUtf8();
+                        c->write(resp);
+                        c->flush();
+                    } else if (method == QStringLiteral("settings.set")) {
+                        const QByteArray resp = QStringLiteral("{\"jsonrpc\":\"2.0\",\"id\":%1,\"result\":{\"ok\":false,\"error\":\"db locked\"}}\n")
+                                                     .arg(id)
+                                                     .toUtf8();
+                        c->write(resp);
+                        c->flush();
                     } else if (method == QStringLiteral("library.list")) {
                         const QString q = params.value(QStringLiteral("query")).toString();
                         // First query "slow_old" takes 500ms; second query "fast_new" responds in 30ms.
@@ -185,6 +197,43 @@ void testHubClientDelayedResponseAndStaleOrder() {
     const QString winner = items.isEmpty() ? QString() : items.first().toMap().value(QStringLiteral("title")).toString();
     expect(winner == QStringLiteral("fast_new"),
            "HubClient sequence counter drops stale out-of-order library.list response");
+
+    // Test 3: JSON-RPC success with result.ok=false MUST invoke callback with ok=false.
+    bool businessOk = true;
+    QVariantMap businessRes;
+    QEventLoop loop3;
+    QTimer guard3;
+    guard3.setSingleShot(true);
+    QObject::connect(&guard3, &QTimer::timeout, &loop3, &QEventLoop::quit);
+    guard3.start(2500);
+    client.callRpcRawForTest(QStringLiteral("business.fail"), {}, 2000, [&](bool ok, const QVariantMap &res) {
+        businessOk = ok;
+        businessRes = res;
+        loop3.quit();
+    });
+    loop3.exec();
+    expect(!businessOk && businessRes.value(QStringLiteral("error")).toString() == QStringLiteral("review injected database error"),
+           "HubClient treats result.ok=false as business failure instead of success");
+
+    // Test 4: Failed settings.set rolls back optimistic local value and surfaces an error toast.
+    bool rollbackToastErr = false;
+    QString rollbackToast;
+    QEventLoop loop4;
+    QTimer guard4;
+    guard4.setSingleShot(true);
+    QObject::connect(&guard4, &QTimer::timeout, &loop4, &QEventLoop::quit);
+    QObject::connect(&client, &HubClient::toastMessage, &client, [&](const QString &msg, bool isErr) {
+        rollbackToast = msg;
+        rollbackToastErr = isErr;
+        loop4.quit();
+    });
+    guard4.start(2500);
+    client.setSetting(QStringLiteral("business_fail_setting"), QStringLiteral("optimistic"));
+    loop4.exec();
+    expect(client.getSetting(QStringLiteral("business_fail_setting"), QStringLiteral("fallback")) == QStringLiteral("fallback"),
+           "HubClient rolls back optimistic setting after settings.set business failure");
+    expect(rollbackToastErr && rollbackToast.contains(QStringLiteral("db locked")),
+           "HubClient reports settings.set failure detail to the user");
 
     srv.close();
     QFile::remove(sockPath);
@@ -725,6 +774,35 @@ void testHubClientForgeAndAudioRpcs() {
     expect(client.activeDialogueCues().size() == 1 &&
                client.activeDialogueCues().first().toMap().value(QStringLiteral("text")).toString() == QStringLiteral("Moonlight over Kyoto"),
            "HubClient::fetchDialogueCues populates activeDialogueCues");
+
+    // 7. Forge session correlation: closing/reopening invalidates in-flight frame requests
+    int sessionSignals = 0;
+    quint64 observedSession = 0;
+    QObject::connect(&client, &HubClient::forgeFramesReady, &client,
+                     [&](bool ok, const QVariantList &, double, quint64 sid) {
+                         if (ok) {
+                             ++sessionSignals;
+                             observedSession = sid;
+                         }
+                     });
+    const quint64 staleSession = client.beginForgeSession();
+    client.extractForgeFrames(QStringLiteral("/movies/blade.mkv"), 10, false);
+    expect(client.forgingFrames(), "beginForgeSession starts frame extraction in forgingFrames state");
+    const quint64 freshSession = client.beginForgeSession();
+    expect(!client.forgingFrames() && client.forgeFrames().isEmpty(),
+           "beginForgeSession resets stale forge state for the new overlay session");
+    QEventLoop staleLoop;
+    QTimer::singleShot(330, &staleLoop, &QEventLoop::quit);
+    staleLoop.exec();
+    expect(sessionSignals == 0 && freshSession != staleSession,
+           "HubClient ignores late frame results from a previous Forge session");
+
+    client.extractForgeFrames(QStringLiteral("/movies/blade.mkv"), 10, true);
+    QEventLoop freshLoop;
+    QTimer::singleShot(100, &freshLoop, &QEventLoop::quit);
+    freshLoop.exec();
+    expect(sessionSignals == 1 && observedSession == freshSession && !client.forgeFrames().isEmpty(),
+           "HubClient delivers frame results tagged with the active Forge session");
 
     srv.close();
     QFile::remove(sockPath);

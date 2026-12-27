@@ -167,6 +167,8 @@ public:
     Q_INVOKABLE void updateTicket(int id, const QVariantMap &patch);
     Q_INVOKABLE void extractForgeFrames(const QString &path, int count = 10, bool freshDraw = false);
     Q_INVOKABLE void extractSingleFrame(const QString &path, double timestampSec);
+    Q_INVOKABLE quint64 beginForgeSession();
+    Q_INVOKABLE void invalidateForgeSession();
     Q_INVOKABLE void extractTicketAudioClip(int ticketId,
                                             const QString &path,
                                             const QString &title,
@@ -232,9 +234,9 @@ signals:
     void foldersChanged();
     void ticketsChanged();
     void forgeFramesChanged();
-    void forgeFramesReady(bool ok, const QVariantList &frames, double durationSec);
-    void singleFrameReady(bool ok, const QString &imagePath, double timestampSec, const QString &accentHex);
-    void ticketForged(bool ok, const QVariantMap &ticket);
+    void forgeFramesReady(bool ok, const QVariantList &frames, double durationSec, quint64 sessionId);
+    void singleFrameReady(bool ok, const QString &imagePath, double timestampSec, const QString &accentHex, quint64 sessionId);
+    void ticketForged(bool ok, const QVariantMap &ticket, quint64 sessionId);
     void ticketUpdated(bool ok, int ticketId);
     void ticketAudioStateChanged();
     void ticketAudioClipReady(bool ok,
@@ -368,6 +370,7 @@ private:
     uint64_t m_similarSeq = 0;
     uint64_t m_forgeSeq = 0;
     uint64_t m_singleFrameSeq = 0;
+    uint64_t m_forgeSession = 0;
     uint64_t m_ticketAudioSeq = 0;
     std::shared_ptr<SafeEmitter<HubClient>> m_emitter;
 };

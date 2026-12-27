@@ -133,6 +133,12 @@ protected:
             return;
         }
         m_isVulkan = (m_rhi->backend() == QRhi::Vulkan);
+        const int backendKind = m_isVulkan ? 1 : ((m_rhi->backend() == QRhi::OpenGLES2) ? 2 : 3);
+        if (m_bridge && m_bridge->emitter) {
+            m_bridge->emitter->post([backendKind](MpvVideoItem *item) {
+                item->notifyRenderBackendKind(backendKind);
+            });
+        }
         if (!m_shadersLoaded) {
             m_vertShader = loadQsb(QStringLiteral(":/luma/mpv_present.vert.qsb"));
             m_fragShader = loadQsb(QStringLiteral(":/luma/mpv_present.frag.qsb"));
@@ -685,6 +691,12 @@ void MpvVideoItem::setController(QObject *ctrl) {
     }
     emit controllerChanged();
     update();
+}
+
+void MpvVideoItem::notifyRenderBackendKind(int kind) {
+    if (m_controller) {
+        m_controller->setEmbeddedBackendKind(kind);
+    }
 }
 
 void MpvVideoItem::notifyRenderReady() {

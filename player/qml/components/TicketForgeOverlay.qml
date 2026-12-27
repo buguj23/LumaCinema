@@ -78,6 +78,7 @@ Item {
     property bool sealStamped: false
     property real flyProgress: 0.0          // 0..1 parabolic flight to Ticket Wallet nav tab
     property bool savingTicket: false
+    property var forgeSessionId: 0
 
     // Target coordinates for parabolic flight (top-nav "票夹" tab)
     property real walletTargetX: 218
@@ -109,6 +110,7 @@ Item {
 
     function openFor(path, title, specs, sid, tsSec, defaultNote) {
         stopAllAnimations()
+        forgeSessionId = Hub.beginForgeSession()
         mediaPath = (path || "").trim()
         customTitle = (title || "").trim()
         specsLine = (specs || "").trim()
@@ -165,6 +167,8 @@ Item {
 
     function openManualFromLibraryItem(item) {
         if (!item) return
+        stopAllAnimations()
+        forgeSessionId = Hub.beginForgeSession()
         mediaPath = item.path || ""
         customTitle = item.title || "未命名影片"
         var badges = item.badges || []
@@ -176,6 +180,8 @@ Item {
     }
 
     function openBlankManualTicket() {
+        stopAllAnimations()
+        forgeSessionId = Hub.beginForgeSession()
         mediaPath = ""
         customTitle = "私人放映留念"
         specsLine = "LUMACINEMA · ATELIER"
@@ -192,11 +198,15 @@ Item {
         framePressAnim.stop()
         materialRollAnim.stop()
         flyOutAnim.stop()
+        recoilAnim.stop()
+        forgeSaveGuardTimer.stop()
         customScrubDebounce.stop()
     }
 
     function dismiss() {
         stopAllAnimations()
+        Hub.invalidateForgeSession()
+        forgeSessionId = 0
         open = false
         savingTicket = false
         dismissed()
@@ -417,7 +427,8 @@ Item {
     // =========================================================================
     Connections {
         target: Hub
-        function onTicketForged(ok, ticket) {
+        function onTicketForged(ok, ticket, sessionId) {
+            if (sessionId !== forge.forgeSessionId) return
             if (!forge.open || !forge.savingTicket) return
             forgeSaveGuardTimer.stop()
             if (ok) {
@@ -426,7 +437,8 @@ Item {
                 forge.savingTicket = false
             }
         }
-        function onForgeFramesReady(ok, frames, durationSec) {
+        function onForgeFramesReady(ok, frames, durationSec, sessionId) {
+            if (sessionId !== forge.forgeSessionId) return
             if (!forge.open) return
             if (ok && frames && frames.length > 0) {
                 forge.gachaCards = frames
@@ -444,7 +456,8 @@ Item {
                 }
             }
         }
-        function onSingleFrameReady(ok, imagePath, timestampSec, accentHex) {
+        function onSingleFrameReady(ok, imagePath, timestampSec, accentHex, sessionId) {
+            if (sessionId !== forge.forgeSessionId) return
             if (!forge.open) return
             forge.loadingCustomFrame = false
             if (ok && imagePath && imagePath.length > 0) {
@@ -888,7 +901,7 @@ Item {
             property real bobPhase: 0.0
             NumberAnimation on bobPhase {
                 running: forge.open && forge.stage === "title" && !forge.titleEditing && !Theme.reducedMotion
-                from: 0.0; to: Math.PI * 2; duration: 2800; loops: Animation.Infinite
+                from: 0.0; to: Math.PI * 2; duration: 1600; loops: 1
             }
 
             // Delicate vertical brass leader thread connecting floating title down to ticket

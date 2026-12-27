@@ -5,7 +5,7 @@
 1. **Cinema Atelier Visual System, Accessibility & Lean UI Pipeline**:
    - Full-bleed **Cinema Stage** shell (`#090A0C` darkroom charcoal / `#F4F2ED` ivory gallery paper) with a floating 52px adaptive top navigation bar, compact secondary page headers (`AtelierPageHeader`), physical ticket stubs and 3D ticket deck, 2:3 archival poster wall, dialogue search, frame scrapbook, and floating cinema control bar.
    - **Discrete-Bucket `RoundedImage`** (`320×448`, `480×270`/`960×540`, `260×260`): stabilizes `QPixmapCache` reuse during window resizing to avoid unnecessary CPU re-decoding.
-   - **Single-Pass `GlassIsland` & `PlayerControlBar`**: avoids multi-pass live GPU offscreen blur (`MultiEffect`/`ShaderEffectSource`), reducing composition overhead during 4K60 HDR playback.
+   - **Bounded Glass Blur & `PlayerControlBar`**: `GlassIsland` captures its supplied backdrop via `ShaderEffectSource` into an offscreen texture and blurs it with `MultiEffect` only while `hasLiveBackdrop` is true (visible, opacity > 0.01, backdrop attached, blur enabled); the source goes non-live and the effect is hidden otherwise. `PlayerControlBar` itself uses a single translucent surface without live backdrop blur. Live-blur cost still scales with panel size/DPR and is not a blanket zero-cost guarantee.
    - Keyboard navigation and Qt `Accessible` metadata across modals, player drawers, and secondary views, plus background Hi-Res audio playback across route switches with a compact floating mini-bar.
 
 2. **Color Management, Shaders & Motion Interpolation Pipeline**:
@@ -18,7 +18,7 @@
 3. **Persistent Multiplexed IPC, PipeWire Hot-Plug & Hardened Rust Hub (`luma-hub v0.7.0`)**:
    - **`HubClient` ↔ `luma-hub`**: Single persistent async multiplexed `QLocalSocket` with per-ID callback routing and concurrent Tokio line dispatch.
    - **`PipeWireController`**: Persistent background `pw_thread_loop` registry listener for live audio sink hot-plug, FFmpeg `dynaudnorm` Night Mode, and Bauer `bs2b=profile=jmeier` headphone crossfeed.
-   - **SQLite & Media Intelligence**: Indexed `spec_flags` and `is_uhd_hdr` columns, dual `FTS5` (`unicode61` + `trigram` for CJK substring search), FFmpeg `libplacebo` spline HDR-to-SDR cover/96-slice Movie Barcode pipeline, 24-hue-bucket Oklch perceptual ambient accent extraction, Jellyfin 10.9+/10.10+ API + `MediaBrowser` auth, extended NFO metadata, IPTV `tvg-logo` / `#EXTVLCOPT`, and **MCP 2025-06-18** Streamable HTTP (`POST`/`GET`/`DELETE`).
+   - **SQLite & Media Intelligence**: Indexed `spec_flags` and `is_uhd_hdr` columns, dual `FTS5` (`unicode61` + `trigram` for CJK substring search), FFmpeg `libplacebo` spline HDR-to-SDR cover/96-slice Movie Barcode pipeline, 24-hue-bucket Oklch perceptual ambient accent extraction, Jellyfin 10.9+/10.10+ API + `MediaBrowser` auth, extended NFO metadata, IPTV `tvg-logo` / `#EXTVLCOPT`, and **MCP 2025-11-25** Streamable HTTP (`POST`/`GET`/`DELETE`), negotiating compatible `2025-06-18` and `2025-03-26` clients.
 
 4. **Security & Automated Verification**:
    - No plaintext credentials in playback URLs, history DB, tickets, MPRIS metadata, or `/proc/<pid>/cmdline`; atomic `0600` `--include` header files, OS CSPRNG (`getrandom`) MCP Bearer tokens, constant-time token comparison, RFC 9112 §6.3 smuggling rejection, SSRF redirect guards, and unmounted-drive anti-wipe protection.

@@ -17,6 +17,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -27,7 +28,9 @@ class QTimer;
 
 namespace luma {
 
-// Lock-guarded render-thread frame timing ring buffer (shared directly with MpvFboRenderer)
+// Lock-guarded render-thread frame-interval ring buffer shared with MpvRhiRenderer.
+// Records CPU clocks near the end of render(), keeps the last 300 intervals, and ignores
+// intervals outside 0.2..500 ms; it is not GPU execution or display-present timing.
 class FrameTimingBuffer {
 public:
     static constexpr size_t kWindow = 300;
@@ -234,7 +237,24 @@ public:
     QString currentPath() const { return m_currentPath; }
     int currentSourceId() const { return m_currentSourceId; }
     QString mediaTitle() const { return m_mediaTitle; }
-    QString backendMode() const { return m_directHdrActive ? QStringLiteral("cinema-direct-waylandvk") : QStringLiteral("embedded-qt-gl-16f"); }
+    QString backendMode() const {
+        if (m_directHdrActive) return QStringLiteral("cinema-direct-waylandvk");
+        switch (m_embeddedBackendKind.load(std::memory_order_acquire)) {
+        case 1:
+            return QStringLiteral("embedded-qquickrhi-vulkan-dmabuf16f");
+        case 2:
+            return QStringLiteral("embedded-qquickrhi-opengl-fbo16f");
+        case 3:
+            return QStringLiteral("embedded-qquickrhi-other");
+        default: {
+            const QByteArray qsg = qgetenv("QSG_RHI_BACKEND").trimmed().toLower();
+            return (qsg == "opengl" || qsg == "gl")
+                       ? QStringLiteral("embedded-qquickrhi-opengl-fbo16f (pending)")
+                       : QStringLiteral("embedded-qquickrhi-vulkan-dmabuf16f (pending)");
+        }
+        }
+    }
+    void setEmbeddedBackendKind(int kind) { m_embeddedBackendKind.store(kind, std::memory_order_release); }
     bool directHdrActive() const { return m_directHdrActive; }
     bool hwdecEnabled() const { return m_hwdecEnabled; }
     QString endAction() const { return m_endAction; }
@@ -548,6 +568,7 @@ private:
     DirectHdrLauncher *m_directLauncher = nullptr;
     std::shared_ptr<SafeEmitter<MpvPlayerController>> m_emitter;
     std::shared_ptr<FrameTimingBuffer> m_timingBuf;
+    std::atomic<int> m_embeddedBackendKind{0}; // 0 pending, 1 Vulkan dma-buf, 2 OpenGL FBO, 3 other
 
     bool m_engineActive = false;
     bool m_renderContextReady = false;

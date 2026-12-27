@@ -6,6 +6,7 @@ import LumaCinema
 Item {
     id: drop
     property bool open: false
+    property bool instantOpen: false
     property string query: ""
     property var recentQueries: []
     property int selectedIndex: -1
@@ -148,6 +149,7 @@ Item {
             if (query.trim().length >= 1) dialogueDebounce.restart()
         } else {
             dialogueDebounce.stop()
+            instantOpen = false
             Hub.clearSearchResults()
             Hub.clearDialogueHits()
         }
@@ -158,8 +160,8 @@ Item {
     enabled: open
     transformOrigin: Item.Top
     scale: open ? 1.0 : 0.97
-    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: drop.open ? 140 : 100; easing.type: Easing.OutQuint } }
-    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: drop.open ? 140 : 100; easing.type: Easing.OutQuint } }
+    Behavior on opacity { enabled: !Theme.reducedMotion && !(drop.open && drop.instantOpen); NumberAnimation { duration: drop.open ? 140 : 100; easing.type: Easing.OutQuint } }
+    Behavior on scale { enabled: !Theme.reducedMotion && !(drop.open && drop.instantOpen); NumberAnimation { duration: drop.open ? 140 : 100; easing.type: Easing.OutQuint } }
 
     Rectangle {
         anchors.fill: parent

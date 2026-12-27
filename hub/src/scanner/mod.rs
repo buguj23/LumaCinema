@@ -149,7 +149,11 @@ pub fn browse_local_dir(dir: &Path) -> Vec<BrowseEntry> {
     let batch_stats = uring::statx_batch(&paths);
     for (idx, (name, p)) in raw.into_iter().enumerate() {
         // Follow symlinks when browsing local directories so symlinked media drives appear cleanly
-        let (is_dir, size_bytes) = match batch_stats.as_ref().and_then(|v| v.get(idx)).and_then(|s| s.as_ref()) {
+        let (is_dir, size_bytes) = match batch_stats
+            .as_ref()
+            .and_then(|v| v.get(idx))
+            .and_then(|s| s.as_ref())
+        {
             Some(st) => (st.is_dir(), st.size),
             None => {
                 let meta = std::fs::metadata(&p).ok();
@@ -213,6 +217,45 @@ pub struct PendingEnrichJob {
     pub existing_art_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ScanReport {
+    pub indexed: usize,
+    pub pruned: usize,
+    pub pending_jobs: Vec<PendingEnrichJob>,
+    /// False when any subtree/file could not be traversed or stat'ed (e.g. EACCES/IO error).
+    pub traversal_complete: bool,
+    pub errors: Vec<String>,
+}
+
+impl ScanReport {
+    pub fn is_complete(&self) -> bool {
+        self.traversal_complete && self.errors.is_empty()
+    }
+}
+
+#[derive(Debug)]
+pub enum ScanError {
+    NotFound(PathBuf),
+    Forbidden(PathBuf),
+    UnreadableRoot(PathBuf, std::io::Error),
+    Db(rusqlite::Error),
+}
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScanError::NotFound(p) => write!(f, "扫描目录不存在：{}", p.display()),
+            ScanError::Forbidden(p) => write!(f, "拒绝扫描受保护目录：{}", p.display()),
+            ScanError::UnreadableRoot(p, e) => {
+                write!(f, "无法读取扫描目录 {}：{e}", p.display())
+            }
+            ScanError::Db(e) => write!(f, "数据库写入失败：{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ScanError {}
+
 /// Instant pure-metadata batch scan (NO synchronous ffmpeg fork inside the scan loop!).
 /// Returns `(indexed, pruned, pending_enrichment_jobs)` so both ffprobe stream probing (even for
 /// files with local `poster.jpg` or audio-only tracks) and thumbnail generation run asynchronously
@@ -221,17 +264,21 @@ pub fn scan_directory(
     db: &LibraryDb,
     root: &Path,
     thumb_cache_dir: &Path,
-) -> (usize, usize, Vec<PendingEnrichJob>) {
+) -> Result<ScanReport, ScanError> {
     if !root.exists() {
-        return (0, 0, Vec::new());
+        return Err(ScanError::NotFound(root.to_path_buf()));
     }
     let root_str = root.to_string_lossy().trim_end_matches('/').to_string();
     if crate::db::is_forbidden_scan_root(&root_str) {
         eprintln!("[luma-hub] Refusing to scan forbidden root directory: '{root_str}'");
-        return (0, 0, Vec::new());
+        return Err(ScanError::Forbidden(root.to_path_buf()));
+    }
+    if let Err(e) = std::fs::read_dir(root) {
+        return Err(ScanError::UnreadableRoot(root.to_path_buf(), e));
     }
     let _ = std::fs::create_dir_all(thumb_cache_dir);
-    let _ = db.add_folder_bookmark("", &root_str);
+    db.add_folder_bookmark("", &root_str)
+        .map_err(ScanError::Db)?;
 
     // Follow symlinks by default (`scanFollowSymlinks` default "1") with inode/path cycle protection
     // so symlinked NAS/PT media trees scan cleanly without infinite recursion!
@@ -256,37 +303,52 @@ pub fn scan_directory(
             if !follow_symlinks && entry.depth() > 0 && entry.path_is_symlink() {
                 return false;
             }
-            if entry.file_type().is_dir() || (follow_symlinks && entry.path_is_symlink()) {
-                if let Ok(meta) = std::fs::metadata(entry.path())
-                    && meta.is_dir()
+            if (entry.file_type().is_dir() || (follow_symlinks && entry.path_is_symlink()))
+                && let Ok(meta) = std::fs::metadata(entry.path())
+                && meta.is_dir()
+            {
+                #[cfg(unix)]
                 {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        if !visited_dirs.insert((meta.dev(), meta.ino())) {
-                            return false;
-                        }
+                    use std::os::unix::fs::MetadataExt;
+                    if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                        return false;
                     }
-                    #[cfg(not(unix))]
+                }
+                #[cfg(not(unix))]
+                {
+                    if let Ok(canon) = std::fs::canonicalize(entry.path())
+                        && !visited_dirs.insert(canon)
                     {
-                        if let Ok(canon) = std::fs::canonicalize(entry.path())
-                            && !visited_dirs.insert(canon)
-                        {
-                            return false;
-                        }
+                        return false;
                     }
                 }
             }
             true
         });
 
-    for entry in walker.filter_map(|e| e.ok()) {
+    let mut traversal_errors: Vec<String> = Vec::new();
+    for entry_res in walker {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                let where_path = err
+                    .path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| root_str.clone());
+                traversal_errors.push(format!("{where_path}: {err}"));
+                continue;
+            }
+        };
         if !follow_symlinks && entry.path_is_symlink() {
             continue;
         }
         let path = entry.path();
-        let Ok(fmeta) = std::fs::metadata(path) else {
-            continue;
+        let fmeta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                traversal_errors.push(format!("{}: {e}", path.display()));
+                continue;
+            }
         };
         if !fmeta.is_file() {
             continue;
@@ -403,7 +465,16 @@ pub fn scan_directory(
         });
     }
 
-    let (indexed, pruned) = db.batch_sync_folder(&root_str, &batch).unwrap_or((0, 0));
+    // Only prune ghost records when the whole subtree walk was complete; permission/IO errors
+    // in an unreadable subdirectory must never be interpreted as deletion of existing media.
+    let traversal_complete = traversal_errors.is_empty();
+    let (indexed, pruned) = if traversal_complete {
+        db.batch_sync_folder(&root_str, &batch)
+            .map_err(ScanError::Db)?
+    } else {
+        db.batch_sync_folder_with_prune(&root_str, &batch, false)
+            .map_err(ScanError::Db)?
+    };
     let _ = db.prune_orphan_thumbnails(thumb_cache_dir);
 
     // Fast zero-fork sidecar subtitle indexing (.srt/.ass/.ssa/.vtt) for instant Dialogue Jump search
@@ -446,7 +517,13 @@ pub fn scan_directory(
             });
         }
     }
-    (indexed, pruned, pending_jobs)
+    Ok(ScanReport {
+        indexed,
+        pruned,
+        pending_jobs,
+        traversal_complete,
+        errors: traversal_errors,
+    })
 }
 
 async fn drain_bounded_thumb_jobs_tracked<F, Fut>(
@@ -904,9 +981,8 @@ async fn run_ffmpeg_thumb_inner(
     } else {
         "lanczos"
     };
-    let vf_sdr = format!(
-        "{thumb_prefix}scale={width}:-2:flags={scale_flags}:out_range=pc,format=yuv420p"
-    );
+    let vf_sdr =
+        format!("{thumb_prefix}scale={width}:-2:flags={scale_flags}:out_range=pc,format=yuv420p");
     run_once(vf_sdr).await
 }
 
@@ -1326,100 +1402,92 @@ pub async fn extract_ticket_audio_clip_async(
             "[0:a:0]afade=t=in:st=0:d={fade_in:.2},afade=t=out:st={fade_out_st:.2}:d={fade_out_dur:.2},asplit=2[aenc][apcm]"
         );
 
-        let run_single_pass = |final_p: PathBuf, codec: &'static str, muxer: &'static str, ext: &'static str| {
-            let mp = media_path.to_path_buf();
-            let ad = audio_dir.clone();
-            let input_arg_c = input_arg.clone();
-            let ss_c = ss.clone();
-            let dur_c = dur_s.clone();
-            let fc_c = fc.clone();
-            async move {
-                let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-                let tmp_p = final_p.with_extension(format!("{ext}.tmp.{}.{seq}", std::process::id()));
-                let mut cmd = TokioCommand::new("ffmpeg");
-                cmd.kill_on_drop(true)
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .args([
-                        "-y",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-ss",
-                        &ss_c,
-                        "-i",
-                        &input_arg_c,
-                        "-t",
-                        &dur_c,
-                        "-filter_complex",
-                        &fc_c,
-                        "-map",
-                        "[aenc]",
-                        "-vn",
-                        "-sn",
-                        "-dn",
-                        "-ac",
-                        "2",
-                        "-ar",
-                        "48000",
-                        "-c:a",
-                        codec,
-                        "-b:a",
-                        "128k",
-                        "-f",
-                        muxer,
-                    ])
-                    .arg(&tmp_p)
-                    .args([
-                        "-map",
-                        "[apcm]",
-                        "-vn",
-                        "-sn",
-                        "-dn",
-                        "-ac",
-                        "1",
-                        "-ar",
-                        "4000",
-                        "-f",
-                        "s16le",
-                        "pipe:1",
-                    ]);
-                crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[mp.as_path()], &[ad.as_path()]);
-                let out_res = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await;
-                let Ok(Ok(out)) = out_res else {
-                    let _ = std::fs::remove_file(&tmp_p);
-                    return None;
-                };
-                let ok_bytes = out.status.success()
-                    && tmp_p.metadata().map(|m| m.len() > 256).unwrap_or(false);
-                if !ok_bytes {
-                    let _ = std::fs::remove_file(&tmp_p);
-                    return None;
-                }
-                let wf = compute_waveform_bins_from_s16le(&out.stdout, 120);
-                let final_c = final_p.clone();
-                let wf_c = wf.clone();
-                let renamed = tokio::task::spawn_blocking(move || {
-                    if std::fs::rename(&tmp_p, &final_c).is_ok() {
-                        let wf_path = final_c.with_extension("wf.json");
-                        if let Ok(js) = serde_json::to_string(&wf_c) {
-                            let _ = std::fs::write(&wf_path, js);
-                        }
-                        true
-                    } else {
+        let run_single_pass =
+            |final_p: PathBuf, codec: &'static str, muxer: &'static str, ext: &'static str| {
+                let mp = media_path.to_path_buf();
+                let ad = audio_dir.clone();
+                let input_arg_c = input_arg.clone();
+                let ss_c = ss.clone();
+                let dur_c = dur_s.clone();
+                let fc_c = fc.clone();
+                async move {
+                    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp_p =
+                        final_p.with_extension(format!("{ext}.tmp.{}.{seq}", std::process::id()));
+                    let mut cmd = TokioCommand::new("ffmpeg");
+                    cmd.kill_on_drop(true)
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .args([
+                            "-y",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-ss",
+                            &ss_c,
+                            "-i",
+                            &input_arg_c,
+                            "-t",
+                            &dur_c,
+                            "-filter_complex",
+                            &fc_c,
+                            "-map",
+                            "[aenc]",
+                            "-vn",
+                            "-sn",
+                            "-dn",
+                            "-ac",
+                            "2",
+                            "-ar",
+                            "48000",
+                            "-c:a",
+                            codec,
+                            "-b:a",
+                            "128k",
+                            "-f",
+                            muxer,
+                        ])
+                        .arg(&tmp_p)
+                        .args([
+                            "-map", "[apcm]", "-vn", "-sn", "-dn", "-ac", "1", "-ar", "4000", "-f",
+                            "s16le", "pipe:1",
+                        ]);
+                    crate::sandbox::configure_ffmpeg_landlock(
+                        &mut cmd,
+                        &[mp.as_path()],
+                        &[ad.as_path()],
+                    );
+                    let out_res = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await;
+                    let Ok(Ok(out)) = out_res else {
                         let _ = std::fs::remove_file(&tmp_p);
-                        false
+                        return None;
+                    };
+                    let ok_bytes = out.status.success()
+                        && tmp_p.metadata().map(|m| m.len() > 256).unwrap_or(false);
+                    if !ok_bytes {
+                        let _ = std::fs::remove_file(&tmp_p);
+                        return None;
                     }
-                })
-                .await
-                .unwrap_or(false);
-                if renamed {
-                    Some((final_p, wf))
-                } else {
-                    None
+                    let wf = compute_waveform_bins_from_s16le(&out.stdout, 120);
+                    let final_c = final_p.clone();
+                    let wf_c = wf.clone();
+                    let renamed = tokio::task::spawn_blocking(move || {
+                        if std::fs::rename(&tmp_p, &final_c).is_ok() {
+                            let wf_path = final_c.with_extension("wf.json");
+                            if let Ok(js) = serde_json::to_string(&wf_c) {
+                                let _ = std::fs::write(&wf_path, js);
+                            }
+                            true
+                        } else {
+                            let _ = std::fs::remove_file(&tmp_p);
+                            false
+                        }
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if renamed { Some((final_p, wf)) } else { None }
                 }
-            }
-        };
+            };
 
         if let Some(pair) = run_single_pass(ogg_path, "libopus", "ogg", "ogg").await {
             pair
@@ -1677,18 +1745,14 @@ pub async fn generate_scrubber_frame_async(
 
 async fn probe_duration_and_hdr_cached(media_path: &Path) -> (f64, bool) {
     {
-        let guard = probe_hdr_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = probe_hdr_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&pair) = guard.get(media_path) {
             return pair;
         }
     }
     let res = probe_duration_and_hdr(media_path).await;
     {
-        let mut guard = probe_hdr_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = probe_hdr_cache().lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= 64 {
             guard.clear();
         }
@@ -1958,7 +2022,11 @@ async fn barcode_single_pass_fps(
     is_hdr: bool,
     use_hwaccel: bool,
 ) -> Option<Vec<String>> {
-    let (w, h) = if is_hdr { (32usize, 18usize) } else { (16usize, 9usize) };
+    let (w, h) = if is_hdr {
+        (32usize, 18usize)
+    } else {
+        (16usize, 9usize)
+    };
     let frame_bytes = w * h * 3;
     let safe_dur = dur.max(0.5);
     let rate = (slices as f64) / safe_dur;
@@ -2020,7 +2088,11 @@ async fn barcode_batch_seeks(
     if timestamps.is_empty() {
         return None;
     }
-    let (w, h) = if is_hdr { (32usize, 18usize) } else { (16usize, 9usize) };
+    let (w, h) = if is_hdr {
+        (32usize, 18usize)
+    } else {
+        (16usize, 9usize)
+    };
     let frame_bytes = w * h * 3;
     let input_arg = ffmpeg_input_arg(media_path);
     let mut cmd = TokioCommand::new("ffmpeg");
@@ -2432,8 +2504,7 @@ fn normalize_dotted_codecs(stem: &str) -> String {
         let boundary_before = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         if boundary_before && i + 5 <= bytes.len() {
             let slice5 = &bytes[i..i + 5];
-            let boundary_after =
-                i + 5 == bytes.len() || !bytes[i + 5].is_ascii_alphanumeric();
+            let boundary_after = i + 5 == bytes.len() || !bytes[i + 5].is_ascii_alphanumeric();
             if boundary_after && slice5.eq_ignore_ascii_case(b"h.264") {
                 out.push_str("H264");
                 i += 5;
@@ -2470,7 +2541,11 @@ fn parse_anime_ep_number(tok: &str) -> Option<u32> {
         return None;
     }
     let n: u32 = base.parse().ok()?;
-    if (1..=999).contains(&n) { Some(n) } else { None }
+    if (1..=999).contains(&n) {
+        Some(n)
+    } else {
+        None
+    }
 }
 
 fn parse_bracket_episode(inner: &str) -> Option<String> {
@@ -2524,10 +2599,7 @@ fn parse_ep_or_ova_token(u: &str) -> Option<String> {
 
 fn parse_cjk_episode_token(s: &str) -> Option<String> {
     let rest = s.strip_prefix('第')?;
-    let digits_end = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let digits_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits_end == 0 || digits_end > 3 {
         return None;
     }
@@ -2635,16 +2707,14 @@ fn find_inline_anime_episode(body: &str) -> Option<(usize, String)> {
         let digits_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
         if (1..=3).contains(&digits_end) {
             let after_digits = &rest[digits_end..];
-            if after_digits.starts_with('集')
+            if (after_digits.starts_with('集')
                 || after_digits.starts_with('话')
-                || after_digits.starts_with('話')
+                || after_digits.starts_with('話'))
+                && let Ok(n) = rest[..digits_end].parse::<u32>()
+                && (1..=999).contains(&n)
             {
-                if let Ok(n) = rest[..digits_end].parse::<u32>()
-                    && (1..=999).contains(&n)
-                {
-                    consider(pos, format!("S01E{n:02}"));
-                    break;
-                }
+                consider(pos, format!("S01E{n:02}"));
+                break;
             }
         }
         cscan = pos + '第'.len_utf8();
@@ -2850,7 +2920,8 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
     let mut season_episode: Option<String> = None;
     let body_slice = if let Some((ep_pos, ep_str)) = find_inline_anime_episode(stripped) {
         season_episode = Some(ep_str);
-        stripped[..ep_pos].trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '_' || c == '.')
+        stripped[..ep_pos]
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '_' || c == '.')
     } else {
         stripped
     };
@@ -3237,6 +3308,93 @@ mod tests {
         assert_eq!(kaguya.title, "Chou Kaguya-hime!");
     }
 
+    #[test]
+    fn scanner_reports_missing_forbidden_and_db_commit_failures_as_errors() {
+        let base = std::env::temp_dir().join(format!("luma_scan_errors_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let td = base.join("thumbs");
+        let db = LibraryDb::open(&base.join("test.db")).unwrap();
+
+        let missing = scan_directory(&db, &base.join("does_not_exist"), &td);
+        assert!(
+            matches!(missing, Err(ScanError::NotFound(_))),
+            "missing scan root must return an error, got {missing:?}"
+        );
+
+        let root = base.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("InsertBlocked.2024.mkv"), b"nonempty").unwrap();
+        {
+            let raw = rusqlite::Connection::open(base.join("test.db")).unwrap();
+            raw.execute_batch(
+                "CREATE TRIGGER block_media_insert BEFORE INSERT ON media_items \
+                 BEGIN SELECT RAISE(ABORT, 'injected scan failure'); END;",
+            )
+            .unwrap();
+        }
+        let failed = scan_directory(&db, &root, &td);
+        assert!(
+            matches!(failed, Err(ScanError::Db(_))),
+            "database commit failure must be reported as Err(Db), got {failed:?}"
+        );
+        assert_eq!(db.item_count(), 0);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanner_incomplete_walk_does_not_prune_unreadable_subtree() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("luma_scan_partial_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("library");
+        let hidden = root.join("hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        let visible = root.join("Visible.2024.mkv");
+        let hidden_file = hidden.join("Hidden.2024.mkv");
+        std::fs::write(&visible, b"visible_bytes").unwrap();
+        std::fs::write(&hidden_file, b"hidden_bytes").unwrap();
+        let td = base.join("thumbs");
+        let db = LibraryDb::open(&base.join("test.db")).unwrap();
+
+        let first = scan_directory(&db, &root, &td).expect("initial scan");
+        assert!(first.is_complete());
+        assert_eq!(first.indexed, 2);
+        let hidden_path = hidden_file.to_string_lossy().to_string();
+        assert!(db.toggle_favorite(&hidden_path, 0).unwrap());
+
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let partial = scan_directory(&db, &root, &td);
+        // Restore permissions BEFORE assertions so cleanup always succeeds.
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let report = partial.expect("partial traversal should return a report with errors");
+        assert!(
+            !report.is_complete(),
+            "unreadable subtree must be marked incomplete"
+        );
+        assert!(!report.errors.is_empty());
+        assert_eq!(report.pruned, 0, "incomplete scan must never prune records");
+        assert_eq!(report.indexed, 1);
+
+        let items = db.list_media(None, None, None, 50, 0).unwrap();
+        let kept = items
+            .iter()
+            .find(|m| m.path == hidden_path)
+            .expect("unreadable-but-existing media record must be preserved");
+        assert!(
+            kept.is_favorite,
+            "favorite flag must not be lost on partial scan"
+        );
+        assert!(hidden_file.exists());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[cfg(unix)]
     #[test]
     fn scanner_skips_zero_byte_files_and_scans_symlink_dirs_safely_with_cycle_guard() {
@@ -3254,7 +3412,11 @@ mod tests {
         // 2. Real non-empty MKV directly in root
         std::fs::write(root.join("Valid.Movie.2024.1080p.mkv"), b"nonempty_bytes").unwrap();
         // 3. Symlinked NAS folder with real media + intentional self-loop symlink!
-        std::fs::write(nas_target.join("Symlinked.Film.2025.4K.mkv"), b"nas_media_bytes").unwrap();
+        std::fs::write(
+            nas_target.join("Symlinked.Film.2025.4K.mkv"),
+            b"nas_media_bytes",
+        )
+        .unwrap();
         symlink(&nas_target, root.join("nas_link")).unwrap();
         symlink(&root, nas_target.join("cycle_back_to_root")).unwrap();
 
@@ -3262,7 +3424,8 @@ mod tests {
         let td = base.join("thumbs");
         let db = LibraryDb::open(&db_path).unwrap();
 
-        let (indexed, _, _) = scan_directory(&db, &root, &td);
+        let report = scan_directory(&db, &root, &td).expect("scan succeeds");
+        let indexed = report.indexed;
         assert_eq!(
             indexed, 2,
             "Expected 2 valid items (direct + symlinked NAS), skipping 0-byte file and symlink cycle!"
@@ -3274,8 +3437,8 @@ mod tests {
 
         // Verify disabling scanFollowSymlinks skips symlinked NAS dir
         db.set_setting("scanFollowSymlinks", "0").unwrap();
-        let (indexed_nosym, _, _) = scan_directory(&db, &root, &td);
-        assert_eq!(indexed_nosym, 1);
+        let report_nosym = scan_directory(&db, &root, &td).expect("scan succeeds");
+        assert_eq!(report_nosym.indexed, 1);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&base);

@@ -68,10 +68,20 @@ mod ffi {
         }
         let ptrs: Vec<*const std::ffi::c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
         let mut out: Vec<StatxResult> = (0..paths.len())
-            .map(|_| StatxResult { size: 0, mode: 0, mtime_sec: 0, mtime_nsec: 0, ok: 0 })
+            .map(|_| StatxResult {
+                size: 0,
+                mode: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                ok: 0,
+            })
             .collect();
         let rc = unsafe {
-            luma_uring_statx_batch(ptrs.as_ptr(), paths.len() as std::ffi::c_int, out.as_mut_ptr())
+            luma_uring_statx_batch(
+                ptrs.as_ptr(),
+                paths.len() as std::ffi::c_int,
+                out.as_mut_ptr(),
+            )
         };
         if rc != 0 {
             return None;
