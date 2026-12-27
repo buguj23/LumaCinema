@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import QtQuick.Layouts
 import "../components"
 
@@ -38,7 +40,7 @@ Item {
     }
 
     readonly property var filteredItems: {
-        var src = hub.historyItems || []
+        var src = Hub.historyItems || []
         var q = searchFilter.trim().toLowerCase()
         var out = []
         for (var i = 0; i < src.length; ++i) {
@@ -68,7 +70,7 @@ Item {
     }
 
     readonly property string latestHistBackdrop: {
-        var src = hub.historyItems || []
+        var src = Hub.historyItems || []
         for (var i = 0; i < src.length; ++i) {
             if (src[i].backdropPath && src[i].backdropPath.length > 0) return "file://" + src[i].backdropPath
             if (src[i].posterPath && src[i].posterPath.length > 0) return "file://" + src[i].posterPath
@@ -84,7 +86,7 @@ Item {
             Layout.fillWidth: true
             eyebrow: ""
             title: "播放记录"
-            subtitle: hub.historyItems.length > 0
+            subtitle: Hub.historyItems.length > 0
                       ? ("共 " + histView.filteredItems.length + " 条记录，自动保存断点时间码")
                       : "播放本地或远程影片后自动记录断点时间码"
             accentTint: "#3f4c63"
@@ -92,7 +94,7 @@ Item {
             sidePadding: 28
 
             IconButton {
-                visible: hub.historyItems.length > 0
+                visible: Hub.historyItems.length > 0
                 iconName: "trash"; label: "清空记录"; compact: true; onDarkSurface: Theme.darkMode; outlined: true
                 onClicked: histView.confirmClearHistory()
             }
@@ -111,7 +113,7 @@ Item {
                     onSelected: function(v) { histView.statusFilter = v }
                 },
                 Rectangle {
-                    visible: hub.historyItems.length > 0
+                    visible: Hub.historyItems.length > 0
                     width: 200; height: 32; radius: 16
                     color: Theme.darkMode ? "#22ffffff" : "#ffffff"; border.width: 1
                     border.color: histSearch.activeFocus
@@ -154,7 +156,7 @@ Item {
                     VectorIcon { anchors.horizontalCenter: parent.horizontalCenter; name: "clock"; size: 28; color: Theme.ink3 }
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: hub.historyItems.length === 0 ? "暂无播放记录" : "当前筛选下无匹配记录"
+                        text: Hub.historyItems.length === 0 ? "暂无播放记录" : "当前筛选下无匹配记录"
                         color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
                     }
                     Text {

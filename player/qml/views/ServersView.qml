@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import "../components"
 
 // Remote VFS (WebDAV/OpenList, Jellyfin, Emby, HTTP) & Local File Browser
@@ -12,11 +14,11 @@ Item {
     signal confirmDeleteSource(int id, string name)
 
     property string selectedProto: "webdav" // webdav | jellyfin | emby | http
-    property bool addDrawerOpen: hub.sources.length === 0
+    property bool addDrawerOpen: Hub.sources.length === 0
     readonly property real scrollY: serversFlick.contentY
 
     Connections {
-        target: hub
+        target: Hub
         function onSourceAdded(ok) {
             if (ok) {
                 nameInput.text = ""
@@ -57,8 +59,8 @@ Item {
                 width: parent.width
                 eyebrow: ""
                 title: "媒体源与文件库"
-                subtitle: hub.sources.length > 0
-                          ? ("已连接 " + hub.sources.length + " 个远程节点 · 支持 WebDAV、OpenList、Jellyfin 与 Emby")
+                subtitle: Hub.sources.length > 0
+                          ? ("已连接 " + Hub.sources.length + " 个远程节点 · 支持 WebDAV、OpenList、Jellyfin 与 Emby")
                           : "支持 WebDAV / OpenList、Jellyfin、Emby 与本地目录浏览"
                 accentTint: "#2b3d63"
                 sidePadding: 28
@@ -194,7 +196,7 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             onClicked: {
                                 if (urlInput.text.trim().length > 0) {
-                                    hub.addRemoteSource(nameInput.text, serversView.selectedProto, urlInput.text, userInput.text, secretInput.text)
+                                    Hub.addRemoteSource(nameInput.text, serversView.selectedProto, urlInput.text, userInput.text, secretInput.text)
                                 }
                             }
                         }
@@ -211,11 +213,11 @@ Item {
             // Section 2: Saved Remote Sources
             Column {
                 width: parent.width; spacing: 8
-                visible: hub.sources.length > 0
-                Text { text: "已配置服务器 · " + hub.sources.length; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
+                visible: Hub.sources.length > 0
+                Text { text: "已配置服务器 · " + Hub.sources.length; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
 
                 Repeater {
-                    model: hub.sources
+                    model: Hub.sources
                     Rectangle {
                         id: srvNodeCard
                         required property var modelData
@@ -257,7 +259,7 @@ Item {
 
                         Row {
                             anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                            IconButton { iconName: "refresh"; label: "测试"; compact: true; onClicked: hub.testRemoteSource(modelData.id) }
+                            IconButton { iconName: "refresh"; label: "测试"; compact: true; onClicked: Hub.testRemoteSource(modelData.id) }
                             IconButton {
                                 iconName: modelData.protocol === "http" ? "play" : "folder"
                                 label: modelData.protocol === "http" ? "播放" : "浏览"
@@ -266,7 +268,7 @@ Item {
                                     if (modelData.protocol === "http") {
                                         serversView.playMedia(modelData.url, 0, false, modelData.name, [], modelData.id || 0)
                                     } else {
-                                        hub.browseRemoteSource(modelData.id, "")
+                                        Hub.browseRemoteSource(modelData.id, "")
                                     }
                                 }
                             }
@@ -278,8 +280,8 @@ Item {
 
             // Section 3: Virtualized Live Remote VFS Directory Browser
             Rectangle {
-                visible: hub.remoteBrowseSourceId > 0
-                width: parent.width; height: Math.min(390, 96 + Math.max(44, hub.remoteBrowseEntries.length * 42)); radius: Theme.radiusCard
+                visible: Hub.remoteBrowseSourceId > 0
+                width: parent.width; height: Math.min(390, 96 + Math.max(44, Hub.remoteBrowseEntries.length * 42)); radius: Theme.radiusCard
                 color: Theme.bgRaised; border.width: 1; border.color: Theme.accent
 
                 Column {
@@ -294,7 +296,7 @@ Item {
                             spacing: 8
                             VectorIcon { name: "server"; size: 15; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
                             Text {
-                                text: "远程浏览 · " + hub.remoteBrowseTitle + (hub.remoteBrowseSubpath.length > 0 ? (" / " + hub.remoteBrowseSubpath) : "")
+                                text: "远程浏览 · " + Hub.remoteBrowseTitle + (Hub.remoteBrowseSubpath.length > 0 ? (" / " + Hub.remoteBrowseSubpath) : "")
                                 color: Theme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold
                                 width: Math.max(80, parent.width - 26); elide: Text.ElideMiddle
                                 anchors.verticalCenter: parent.verticalCenter
@@ -304,34 +306,34 @@ Item {
                             id: remRightRow
                             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
                             IconButton {
-                                visible: hub.remoteBrowseSubpath.length > 0
+                                visible: Hub.remoteBrowseSubpath.length > 0
                                 iconName: "back"; label: "返回上级"; compact: true
-                                onClicked: hub.browseRemoteParent()
+                                onClicked: Hub.browseRemoteParent()
                             }
-                            IconButton { iconName: "close"; label: "关闭"; compact: true; onClicked: hub.closeRemoteBrowser() }
+                            IconButton { iconName: "close"; label: "关闭"; compact: true; onClicked: Hub.closeRemoteBrowser() }
                         }
                     }
 
                     Text {
-                        visible: hub.remoteBrowseError.length > 0
-                        text: "读取失败：" + hub.remoteBrowseError
+                        visible: Hub.remoteBrowseError.length > 0
+                        text: "读取失败：" + Hub.remoteBrowseError
                         color: "#ef4444"; font.pixelSize: 12; wrapMode: Text.Wrap; width: parent.width
                     }
 
                     Text {
-                        visible: hub.remoteBrowseLoading && hub.remoteBrowseError.length === 0
+                        visible: Hub.remoteBrowseLoading && Hub.remoteBrowseError.length === 0
                         text: "正在读取远程目录…"
                         color: Theme.ink3; font.pixelSize: 12
                     }
 
                     Text {
-                        visible: !hub.remoteBrowseLoading && hub.remoteBrowseError.length === 0 && hub.remoteBrowseEntries.length === 0
+                        visible: !Hub.remoteBrowseLoading && Hub.remoteBrowseError.length === 0 && Hub.remoteBrowseEntries.length === 0
                         text: "当前目录暂无可播放媒体"
                         color: Theme.ink3; font.pixelSize: 12
                     }
 
                     ListView {
-                        visible: hub.remoteBrowseEntries.length > 0
+                        visible: Hub.remoteBrowseEntries.length > 0
                         width: Math.max(0, parent.width)
                         height: Math.max(44, parent.height - 52)
                         spacing: 4; clip: true
@@ -340,7 +342,7 @@ Item {
                         highlightMoveDuration: 0
                         boundsBehavior: Flickable.StopAtBounds
                         interactive: contentHeight > height
-                        model: hub.remoteBrowseEntries
+                        model: Hub.remoteBrowseEntries
                         delegate: Rectangle {
                             required property var modelData
                             readonly property bool hasPoster: !!(modelData.posterUrl && (String(modelData.posterUrl).indexOf("http://") === 0 || String(modelData.posterUrl).indexOf("https://") === 0))
@@ -381,9 +383,9 @@ Item {
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     if (modelData.isDir) {
-                                        hub.browseRemoteSource(hub.remoteBrowseSourceId, modelData.path)
+                                        Hub.browseRemoteSource(Hub.remoteBrowseSourceId, modelData.path)
                                     } else if (modelData.playUrl && modelData.playUrl.length > 0) {
-                                        serversView.playMedia(modelData.playUrl, 0, false, modelData.name, modelData.httpHeaders || [], modelData.sourceId || hub.remoteBrowseSourceId || 0)
+                                        serversView.playMedia(modelData.playUrl, 0, false, modelData.name, modelData.httpHeaders || [], modelData.sourceId || Hub.remoteBrowseSourceId || 0)
                                     }
                                 }
                             }
@@ -406,7 +408,7 @@ Item {
                             anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                             width: Math.max(120, parent.width - locBtns.implicitWidth - 12)
                             spacing: 6
-                            IconButton { iconName: "back"; compact: true; outlined: true; tooltip: "上一级目录"; onClicked: if (hub.browseParent.length > 0) hub.browseFolder(hub.browseParent) }
+                            IconButton { iconName: "back"; compact: true; outlined: true; tooltip: "上一级目录"; onClicked: if (Hub.browseParent.length > 0) Hub.browseFolder(Hub.browseParent) }
 
                             // Interactive Clickable Path Breadcrumbs
                             Flickable {
@@ -419,11 +421,11 @@ Item {
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: 2
                                     Repeater {
-                                        model: serversView.buildBreadcrumbs(hub.browsePath)
+                                        model: serversView.buildBreadcrumbs(Hub.browsePath)
                                         Row {
                                             required property int index
                                             required property var modelData
-                                            readonly property bool isLast: index === serversView.buildBreadcrumbs(hub.browsePath).length - 1
+                                            readonly property bool isLast: index === serversView.buildBreadcrumbs(Hub.browsePath).length - 1
                                             spacing: 2; anchors.verticalCenter: parent.verticalCenter
                                             Text {
                                                 visible: index > 0
@@ -442,7 +444,7 @@ Item {
                                                 }
                                                 MouseArea {
                                                     id: cMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                                    onClicked: hub.browseFolder(modelData.fullPath)
+                                                    onClicked: Hub.browseFolder(modelData.fullPath)
                                                 }
                                             }
                                         }
@@ -453,16 +455,16 @@ Item {
                         Row {
                             id: locBtns
                             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                            IconButton { iconName: "home"; label: "视频"; compact: true; outlined: true; tooltip: "跳转至默认视频目录"; onClicked: hub.browseFolder(desktop.defaultVideosDir || hub.defaultVideosDir) }
-                            IconButton { iconName: "folder"; label: "收藏此目录"; compact: true; outlined: true; onClicked: hub.addFolderBookmark("", hub.browsePath) }
-                            IconButton { iconName: "refresh"; label: "扫描入库"; compact: true; accentFilled: true; onClicked: hub.scanFolder(hub.browsePath) }
+                            IconButton { iconName: "home"; label: "视频"; compact: true; outlined: true; tooltip: "跳转至默认视频目录"; onClicked: Hub.browseFolder(Desktop.defaultVideosDir || Hub.defaultVideosDir) }
+                            IconButton { iconName: "folder"; label: "收藏此目录"; compact: true; outlined: true; onClicked: Hub.addFolderBookmark("", Hub.browsePath) }
+                            IconButton { iconName: "refresh"; label: "扫描入库"; compact: true; accentFilled: true; onClicked: Hub.scanFolder(Hub.browsePath) }
                         }
                     }
 
                     Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
 
                     Text {
-                        visible: hub.browseEntries.length === 0
+                        visible: Hub.browseEntries.length === 0
                         width: parent.width
                         topPadding: 16
                         horizontalAlignment: Text.AlignHCenter
@@ -471,7 +473,7 @@ Item {
                     }
 
                     ListView {
-                        visible: hub.browseEntries.length > 0
+                        visible: Hub.browseEntries.length > 0
                         width: Math.max(0, parent.width)
                         height: Math.max(44, parent.height - 54)
                         spacing: 4; clip: true
@@ -480,7 +482,7 @@ Item {
                         highlightMoveDuration: 0
                         boundsBehavior: Flickable.StopAtBounds
                         interactive: contentHeight > height
-                        model: hub.browseEntries
+                        model: Hub.browseEntries
                         delegate: Rectangle {
                             required property var modelData
                             width: Math.max(0, ListView.view.width); height: 38; radius: 8
@@ -501,7 +503,7 @@ Item {
                                 id: rowMa
                                 anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    if (modelData.isDir) hub.browseFolder(modelData.path)
+                                    if (modelData.isDir) Hub.browseFolder(modelData.path)
                                     else serversView.playMedia(modelData.path, 0, false, "", [], 0)
                                 }
                             }

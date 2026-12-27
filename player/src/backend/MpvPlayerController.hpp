@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/QmlSingletonSupport.hpp"
+
 #include "audio/PipeWireController.hpp"
 #include "backend/DirectHdrLauncher.hpp"
 #include "core/DisplayColorProbe.hpp"
@@ -73,6 +75,8 @@ private:
 
 class MpvPlayerController : public QObject {
     Q_OBJECT
+    QML_SINGLETON
+    QML_NAMED_ELEMENT(Player)
     Q_PROPERTY(bool engineActive READ engineActive NOTIFY engineStateChanged)
     Q_PROPERTY(bool hasMedia READ hasMedia NOTIFY mediaStateChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY playbackStateChanged)
@@ -200,6 +204,7 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(QString lastError READ lastError NOTIFY errorOccurred)
 
 public:
+    LUMA_QML_SINGLETON_INSTANCE(MpvPlayerController)
     explicit MpvPlayerController(VulkanTelemetry *vulkan,
                                  PipeWireController *pipewire,
                                  DisplayColorProbe *displayColor = nullptr,

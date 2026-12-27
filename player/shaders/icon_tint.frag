@@ -13,6 +13,8 @@ layout(binding = 1) uniform sampler2D source;
 
 // Uses the cached monochrome SVG alpha mask; only the tint uniform changes on hover/theme switch.
 void main() {
-    float a = texture(source, qt_TexCoord0).a;
-    fragColor = vec4(tint.rgb, a * tint.a) * qt_Opacity;
+    // Qt Quick ShaderEffect blending expects premultiplied alpha; outputting RGB
+    // unmultiplied makes transparent pixels add a bright tint-colored quad.
+    float a = texture(source, qt_TexCoord0).a * tint.a * qt_Opacity;
+    fragColor = vec4(tint.rgb * a, a);
 }

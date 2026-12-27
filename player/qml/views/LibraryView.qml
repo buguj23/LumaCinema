@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import QtQuick.Dialogs
 import QtQuick.Window
 import "../components"
@@ -15,20 +17,20 @@ Item {
     property string prevSortBeforeLightTable: "recent"
     property bool prevSortAscBeforeLightTable: false
     property string viewMode: {
-        var m = hub.settings ? String(hub.settings.libraryViewMode || "poster") : "poster"
+        var m = Hub.settings ? String(Hub.settings.libraryViewMode || "poster") : "poster"
         return (m === "gallery" || m === "list" || m === "lighttable") ? m : "poster"
     }
     onViewModeChanged: {
         if (viewMode === "lighttable") {
-            if (hub.libraryModel.sortBy !== "spectrum") {
-                prevSortBeforeLightTable = hub.libraryModel.sortBy
-                prevSortAscBeforeLightTable = hub.libraryModel.sortAsc
-                hub.libraryModel.sortBy = "spectrum"
-                hub.libraryModel.sortAsc = true
+            if (Hub.libraryModel.sortBy !== "spectrum") {
+                prevSortBeforeLightTable = Hub.libraryModel.sortBy
+                prevSortAscBeforeLightTable = Hub.libraryModel.sortAsc
+                Hub.libraryModel.sortBy = "spectrum"
+                Hub.libraryModel.sortAsc = true
             }
-        } else if (hub.libraryModel.sortBy === "spectrum") {
-            hub.libraryModel.sortBy = prevSortBeforeLightTable || "recent"
-            hub.libraryModel.sortAsc = prevSortAscBeforeLightTable
+        } else if (Hub.libraryModel.sortBy === "spectrum") {
+            Hub.libraryModel.sortBy = prevSortBeforeLightTable || "recent"
+            Hub.libraryModel.sortAsc = prevSortAscBeforeLightTable
         }
     }
     property int heroIndex: 0
@@ -203,17 +205,17 @@ Item {
     }
 
     Connections {
-        target: hub
+        target: Hub
         function onSettingsChanged() {
-            var m = (hub.settings && hub.settings.libraryViewMode) ? String(hub.settings.libraryViewMode) : "poster"
+            var m = (Hub.settings && Hub.settings.libraryViewMode) ? String(Hub.settings.libraryViewMode) : "poster"
             libView.viewMode = (m === "gallery" || m === "list" || m === "lighttable") ? m : "poster"
             if (libView.viewMode === "lighttable") {
-                hub.libraryModel.sortBy = "spectrum"
-                hub.libraryModel.sortAsc = true
+                Hub.libraryModel.sortBy = "spectrum"
+                Hub.libraryModel.sortAsc = true
             } else {
-                hub.libraryModel.sortBy = (hub.settings && hub.settings.librarySortBy) ? String(hub.settings.librarySortBy) : "recent"
-                hub.libraryModel.sortAsc = (hub.settings && hub.settings.librarySortAsc !== undefined)
-                                           ? (String(hub.settings.librarySortAsc) === "1") : false
+                Hub.libraryModel.sortBy = (Hub.settings && Hub.settings.librarySortBy) ? String(Hub.settings.librarySortBy) : "recent"
+                Hub.libraryModel.sortAsc = (Hub.settings && Hub.settings.librarySortAsc !== undefined)
+                                           ? (String(Hub.settings.librarySortAsc) === "1") : false
             }
         }
     }
@@ -224,7 +226,7 @@ Item {
         onAccepted: {
             var p = selectedFolder.toString().replace(/^file:\/\//, "")
             if (p.length > 0) {
-                hub.setSetting("lastScanDir", p)
+                Hub.setSetting("lastScanDir", p)
                 libView.scanRequested(p)
                 libView.scanBarOpen = false
             }
@@ -270,7 +272,7 @@ Item {
 
     readonly property string activeSortLabel: {
         for (var i = 0; i < sortOptions.length; ++i) {
-            if (sortOptions[i].id === hub.libraryModel.sortBy) return sortOptions[i].label
+            if (sortOptions[i].id === Hub.libraryModel.sortBy) return sortOptions[i].label
         }
         return "最近添加"
     }
@@ -301,7 +303,7 @@ Item {
     signal heroIndexUpdated(int idx)
 
     function reloadFiltered() {
-        hub.refreshLibrary(searchQuery, activeFilter, folderFilter)
+        Hub.refreshLibrary(searchQuery, activeFilter, folderFilter)
     }
 
     onFolderFilterChanged: {
@@ -318,16 +320,16 @@ Item {
     }
 
     readonly property var displayItems: {
-        var _dep1 = hub.libraryItems
-        var _dep2 = hub.libraryModel.groupSeries
-        var _dep3 = hub.libraryModel.sortBy
-        var _dep4 = hub.libraryModel.sortAsc
-        return hub.libraryModel.allDisplayItems()
+        var _dep1 = Hub.libraryItems
+        var _dep2 = Hub.libraryModel.groupSeries
+        var _dep3 = Hub.libraryModel.sortBy
+        var _dep4 = Hub.libraryModel.sortAsc
+        return Hub.libraryModel.allDisplayItems()
     }
 
     // Strictly genuinely in-progress items for Continue Watching (excludes finished items)
     readonly property var continueWatchingItems: {
-        var src = hub.historyItems || []
+        var src = Hub.historyItems || []
         var out = []
         for (var i = 0; i < src.length && out.length < 12; ++i) {
             var it = src[i]
@@ -342,7 +344,7 @@ Item {
         return out
     }
 
-    readonly property var recentTickets: (hub.tickets || []).slice(0, 6)
+    readonly property var recentTickets: (Hub.tickets || []).slice(0, 6)
 
     readonly property var heroPool: {
         var src = displayItems || []
@@ -442,7 +444,7 @@ Item {
         boundsBehavior: Flickable.StopAtBounds
         flickDeceleration: 1800
         maximumFlickVelocity: 7500
-        model: hub.libraryModel
+        model: Hub.libraryModel
         delegate: libView.listMode ? listDelegateComp : (libView.lightTableMode ? lightTableDelegateComp : posterDelegateComp)
         footer: Item { width: 1; height: Math.max(120, Math.round(libView.height * 0.34)) }
 
@@ -1065,7 +1067,7 @@ Item {
                         width: Math.max(180, parent.width - welcomeActions.implicitWidth - 64)
                         spacing: 4
                         Text { width: parent.width; text: "我的影院"; color: Theme.ink1; font.pixelSize: 20; font.weight: Font.Bold; elide: Text.ElideRight }
-                        Text { width: parent.width; text: "已索引 " + hub.libraryItems.length + " 部媒体 · " + hub.sources.length + " 个媒体源 · " + hub.tickets.length + " 张观影票根"; color: Theme.ink3; font.pixelSize: 12; elide: Text.ElideRight }
+                        Text { width: parent.width; text: "已索引 " + Hub.libraryItems.length + " 部媒体 · " + Hub.sources.length + " 个媒体源 · " + Hub.tickets.length + " 张观影票根"; color: Theme.ink3; font.pixelSize: 12; elide: Text.ElideRight }
                     }
                     Row {
                         id: welcomeActions
@@ -1089,7 +1091,7 @@ Item {
                         Column {
                             width: Math.max(120, parent.width - 30)
                             spacing: 2
-                            Text { width: parent.width; text: "媒体中心 · " + hub.sources.length + " 个远程服务器与 " + hub.folderBookmarks.length + " 个本地目录"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight }
+                            Text { width: parent.width; text: "媒体中心 · " + Hub.sources.length + " 个远程服务器与 " + Hub.folderBookmarks.length + " 个本地目录"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight }
                             Text { width: parent.width; text: "支持 WebDAV / OpenList / Jellyfin / Emby 与本地多目录断点续播"; color: Theme.ink3; font.pixelSize: 12; elide: Text.ElideRight }
                         }
                     }
@@ -1210,7 +1212,7 @@ Item {
                         Row {
                             anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; spacing: 8
                             Text { text: "近期观影票根"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
-                            Text { text: hub.tickets.length + " 张典藏"; color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
+                            Text { text: Hub.tickets.length + " 张典藏"; color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
                         }
                         Text {
                             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "进入票夹 ›"; color: Theme.ink3; font.pixelSize: 12
@@ -1327,7 +1329,7 @@ Item {
                                 MouseArea {
                                     id: tkMa
                                     anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                    onClicked: libView.openHomeTicketShowcase(modelData, Math.max(1, hub.tickets.length - index))
+                                    onClicked: libView.openHomeTicketShowcase(modelData, Math.max(1, Hub.tickets.length - index))
                                 }
                             }
                         }
@@ -1352,7 +1354,7 @@ Item {
                             spacing: 10
 
                             Text {
-                                text: (libView.folderFilter.length > 0 ? libView.activeFolderName : "典藏片库") + " · " + hub.libraryModel.count
+                                text: (libView.folderFilter.length > 0 ? libView.activeFolderName : "典藏片库") + " · " + Hub.libraryModel.count
                                 color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
                                 width: Math.min(implicitWidth, 210); elide: Text.ElideRight
                                 anchors.verticalCenter: parent.verticalCenter
@@ -1398,10 +1400,10 @@ Item {
                             // Folder Bookmarks Filter Trigger (menu hoisted to libView root z:45 so delegates NEVER cover it!)
                             IconButton {
                                 id: fBtn
-                                visible: hub.folderBookmarks.length > 0
+                                visible: Hub.folderBookmarks.length > 0
                                 iconName: "folder"
                                 label: {
-                                    if (libView.folderFilter.length === 0) return "目录 (" + hub.folderBookmarks.length + ")"
+                                    if (libView.folderFilter.length === 0) return "目录 (" + Hub.folderBookmarks.length + ")"
                                     var n = libView.activeFolderName
                                     return n.length > 14 ? (n.slice(0, 13) + "…") : n
                                 }
@@ -1429,7 +1431,7 @@ Item {
                             IconButton {
                                 id: sortBtn
                                 iconName: "sort"
-                                label: libView.activeSortLabel + (hub.libraryModel.sortAsc ? " ↑" : " ↓")
+                                label: libView.activeSortLabel + (Hub.libraryModel.sortAsc ? " ↑" : " ↓")
                                 compact: true; buttonHeight: 28; outlined: true
                                 active: libView.sortMenuOpen
                                 tooltip: "切换片库排序方式"
@@ -1467,7 +1469,7 @@ Item {
                                             tooltipBelow: true
                                             onClicked: {
                                                 libView.viewMode = modelData.id
-                                                hub.setSetting("libraryViewMode", modelData.id)
+                                                Hub.setSetting("libraryViewMode", modelData.id)
                                             }
                                         }
                                     }
@@ -1476,7 +1478,7 @@ Item {
 
                             // Visible Dialogue Subtitle FTS5 Indexer Trigger (makes 台词瞬移 directly discoverable!)
                             IconButton {
-                                visible: hub.libraryItems.length > 0
+                                visible: Hub.libraryItems.length > 0
                                 iconName: "subtitles"
                                 label: "台词索引"
                                 compact: true; buttonHeight: 28; outlined: true
@@ -1488,11 +1490,11 @@ Item {
 
                             // On-demand Scan Folder trigger
                             IconButton {
-                                iconName: hub.scanning ? "refresh" : "folder-open"
-                                label: hub.scanning ? "扫描中…" : "扫描目录"
+                                iconName: Hub.scanning ? "refresh" : "folder-open"
+                                label: Hub.scanning ? "扫描中…" : "扫描目录"
                                 compact: true; buttonHeight: 28
-                                accentFilled: libView.scanBarOpen || hub.libraryItems.length === 0
-                                outlined: !(libView.scanBarOpen || hub.libraryItems.length === 0)
+                                accentFilled: libView.scanBarOpen || Hub.libraryItems.length === 0
+                                outlined: !(libView.scanBarOpen || Hub.libraryItems.length === 0)
                                 anchors.verticalCenter: parent.verticalCenter
                                 onClicked: libView.scanBarOpen = !libView.scanBarOpen
                             }
@@ -1520,23 +1522,23 @@ Item {
                                     anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10
                                     verticalAlignment: TextInput.AlignVCenter
                                     color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11; clip: true
-                                    text: (hub.settings && hub.settings.lastScanDir && String(hub.settings.lastScanDir).length > 0)
-                                          ? String(hub.settings.lastScanDir)
-                                          : (desktop.defaultVideosDir || hub.defaultVideosDir)
+                                    text: (Hub.settings && Hub.settings.lastScanDir && String(Hub.settings.lastScanDir).length > 0)
+                                          ? String(Hub.settings.lastScanDir)
+                                          : (Desktop.defaultVideosDir || Hub.defaultVideosDir)
                                     onTextEdited: userEdited = true
                                     onAccepted: {
                                         if (text.trim().length > 0) {
-                                            hub.setSetting("lastScanDir", text.trim())
+                                            Hub.setSetting("lastScanDir", text.trim())
                                             libView.scanRequested(text.trim())
                                             libView.scanBarOpen = false
                                         }
                                     }
                                     Connections {
-                                        target: hub
+                                        target: Hub
                                         function onSettingsChanged() {
                                             if (!scanInput.userEdited && !scanInput.activeFocus) {
-                                                var saved = (hub.settings && hub.settings.lastScanDir) ? String(hub.settings.lastScanDir) : ""
-                                                scanInput.text = saved.length > 0 ? saved : (desktop.defaultVideosDir || hub.defaultVideosDir)
+                                                var saved = (Hub.settings && Hub.settings.lastScanDir) ? String(Hub.settings.lastScanDir) : ""
+                                                scanInput.text = saved.length > 0 ? saved : (Desktop.defaultVideosDir || Hub.defaultVideosDir)
                                             }
                                         }
                                     }
@@ -1552,7 +1554,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 onClicked: {
                                     if (scanInput.text.trim().length > 0) {
-                                        hub.setSetting("lastScanDir", scanInput.text.trim())
+                                        Hub.setSetting("lastScanDir", scanInput.text.trim())
                                         libView.scanRequested(scanInput.text.trim())
                                         libView.scanBarOpen = false
                                     }
@@ -1569,7 +1571,7 @@ Item {
 
                 // Empty library state
                 Rectangle {
-                    visible: hub.libraryItems.length === 0
+                    visible: Hub.libraryItems.length === 0
                     width: parent.width; height: 148; radius: Theme.radiusCard
                     color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
                     Column {
@@ -1614,9 +1616,9 @@ Item {
                         for (var i = 0; i < item.episodes.length; ++i) {
                             if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
                         }
-                        hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
+                        Hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
                     } else {
-                        hub.toggleFavorite(item.path, item.sourceId || 0)
+                        Hub.toggleFavorite(item.path, item.sourceId || 0)
                     }
                 }
                 onContextMenuRequested: function(gx, gy, item) { libView.posterContextMenuRequested(gx, gy, item) }
@@ -1825,9 +1827,9 @@ Item {
                                 for (var i = 0; i < item.episodes.length; ++i) {
                                     if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
                                 }
-                                hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
+                                Hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
                             } else {
-                                hub.toggleFavorite(item.path, item.sourceId || 0)
+                                Hub.toggleFavorite(item.path, item.sourceId || 0)
                             }
                         }
                     }
@@ -1895,7 +1897,7 @@ Item {
                 }
 
                 Repeater {
-                    model: hub.folderBookmarks
+                    model: Hub.folderBookmarks
                     Item {
                         required property var modelData
                         width: folderCol.width; height: 28
@@ -1955,17 +1957,17 @@ Item {
                 IconButton {
                     required property var modelData
                     width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
-                    active: hub.libraryModel.sortBy === modelData.id
-                    label: modelData.label + (hub.libraryModel.sortBy === modelData.id ? (hub.libraryModel.sortAsc ? "  ↑" : "  ↓") : "")
+                    active: Hub.libraryModel.sortBy === modelData.id
+                    label: modelData.label + (Hub.libraryModel.sortBy === modelData.id ? (Hub.libraryModel.sortAsc ? "  ↑" : "  ↓") : "")
                     onClicked: {
-                        if (hub.libraryModel.sortBy === modelData.id) {
-                            hub.libraryModel.sortAsc = !hub.libraryModel.sortAsc
+                        if (Hub.libraryModel.sortBy === modelData.id) {
+                            Hub.libraryModel.sortAsc = !Hub.libraryModel.sortAsc
                         } else {
-                            hub.libraryModel.sortBy = modelData.id
-                            hub.libraryModel.sortAsc = (modelData.id === "title")
+                            Hub.libraryModel.sortBy = modelData.id
+                            Hub.libraryModel.sortAsc = (modelData.id === "title")
                         }
-                        hub.setSetting("librarySortBy", hub.libraryModel.sortBy)
-                        hub.setSetting("librarySortAsc", hub.libraryModel.sortAsc ? "1" : "0")
+                        Hub.setSetting("librarySortBy", Hub.libraryModel.sortBy)
+                        Hub.setSetting("librarySortAsc", Hub.libraryModel.sortAsc ? "1" : "0")
                         libView.sortMenuOpen = false
                     }
                 }
@@ -1973,10 +1975,10 @@ Item {
             Rectangle { width: parent.width - 10; height: 1; anchors.horizontalCenter: parent.horizontalCenter; color: Theme.borderSubtle }
             IconButton {
                 width: parent.width; fullWidth: true; compact: true; buttonHeight: 28
-                active: hub.libraryModel.groupSeries
-                label: hub.libraryModel.groupSeries ? "✓ 剧集自动聚拢" : "   剧集自动聚拢"
+                active: Hub.libraryModel.groupSeries
+                label: Hub.libraryModel.groupSeries ? "✓ 剧集自动聚拢" : "   剧集自动聚拢"
                 onClicked: {
-                    hub.libraryModel.groupSeries = !hub.libraryModel.groupSeries
+                    Hub.libraryModel.groupSeries = !Hub.libraryModel.groupSeries
                     libView.sortMenuOpen = false
                 }
             }

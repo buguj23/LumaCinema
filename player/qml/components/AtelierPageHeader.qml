@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // LumaCinema v0.7 — Compact Full-Bleed Secondary Page Header
 // Quiet darkroom surface that stays compact at 960x600 without decorative orbs

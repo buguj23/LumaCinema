@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // LumaCinema v0.7 — 6-Material Physical Cinema Ticket Card
 // Materials: classic (IMAX 箔金) | swiss (棉纸压纹) | film (35mm 胶片) | hanken (映画半券) | holo (全息镭射) | velvet (暗银丝绒)
@@ -142,9 +144,9 @@ Item {
         repeat: false
         onTriggered: {
             if (ticket.pendingExportAction === "copy") {
-                desktop.copyItemImage(ticketSurface)
+                Desktop.copyItemImage(ticketSurface)
             } else if (ticket.pendingExportAction === "png") {
-                desktop.exportItemToPng(ticketSurface, ticket.ticketData.title || "ticket", false)
+                Desktop.exportItemToPng(ticketSurface, ticket.ticketData.title || "ticket", false)
             }
             ticket.pendingExportAction = ""
         }
@@ -158,7 +160,7 @@ Item {
     }
 
     Connections {
-        target: desktop
+        target: Desktop
         function onItemGrabFinished() {
             if (ticket.exportingClean) {
                 captureSafetyTimer.stop()

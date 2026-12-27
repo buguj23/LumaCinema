@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import "../components"
 
 // Smart Chapter-Aware Skip Intro / Skip Outro / Next Episode Pill with Undo
@@ -13,10 +15,10 @@ Item {
     property string lastMediaPath: ""
 
     Connections {
-        target: player
+        target: Player
         function onMediaStateChanged() {
-            if (player.currentPath !== skipRoot.lastMediaPath) {
-                skipRoot.lastMediaPath = player.currentPath
+            if (Player.currentPath !== skipRoot.lastMediaPath) {
+                skipRoot.lastMediaPath = Player.currentPath
                 skipRoot.showingUndo = false
                 skipRoot.undoPos = -1
                 undoTimer.stop()
@@ -26,25 +28,25 @@ Item {
 
     // Detect if current chapter matches OP/Intro or ED/Outro/Credits, OR if near end with a queued next episode
     readonly property var skipAction: {
-        if (!player.hasMedia || player.isLiveStream || player.isAudioOnly || player.duration < 30) return null
-        if (player.chapters && player.chapters.length > 1 && player.chapterIndex >= 0 && player.chapterIndex < player.chapters.length) {
-            var title = (player.chapterTitle || "").trim().toLowerCase()
+        if (!Player.hasMedia || Player.isLiveStream || Player.isAudioOnly || Player.duration < 30) return null
+        if (Player.chapters && Player.chapters.length > 1 && Player.chapterIndex >= 0 && Player.chapterIndex < Player.chapters.length) {
+            var title = (Player.chapterTitle || "").trim().toLowerCase()
             var isIntro = /(^|[\s\-_:\[\(])(op|op\d+|opening|intro|recap)($|[\s\-_:\]\)])/.test(title)
                        || /(片头曲?|片頭曲?|前情提要|前情回顾|前情回顧|オープニング)/.test(title)
             var isOutro = /(^|[\s\-_:\[\(])(ed|ed\d+|ending|outro|credits|preview)($|[\s\-_:\]\)])/.test(title)
                        || /(片尾曲?|片尾|下集预告|下集預告|エンディング)/.test(title)
-            if (isIntro && player.chapterIndex + 1 < player.chapters.length) {
-                var nextStart = player.chapters[player.chapterIndex + 1].time || 0
-                if (nextStart > player.position + 2) {
+            if (isIntro && Player.chapterIndex + 1 < Player.chapters.length) {
+                var nextStart = Player.chapters[Player.chapterIndex + 1].time || 0
+                if (nextStart > Player.position + 2) {
                     return { label: "跳过片头", targetSec: nextStart, nextEp: false }
                 }
             }
-            if (isOutro && player.queueIndex >= 0 && player.queueIndex + 1 < player.queueCount) {
+            if (isOutro && Player.queueIndex >= 0 && Player.queueIndex + 1 < Player.queueCount) {
                 return { label: "跳过片尾 · 下一集", targetSec: -1, nextEp: true }
             }
         }
-        if (player.queueIndex >= 0 && player.queueIndex + 1 < player.queueCount &&
-            player.duration > 60 && (player.duration - player.position) <= 20 && (player.duration - player.position) > 1) {
+        if (Player.queueIndex >= 0 && Player.queueIndex + 1 < Player.queueCount &&
+            Player.duration > 60 && (Player.duration - Player.position) <= 20 && (Player.duration - Player.position) > 1) {
             return { label: "即将播完 · 下一集", targetSec: -1, nextEp: true }
         }
         return null
@@ -92,7 +94,7 @@ Item {
             cursorShape: Qt.PointingHandCursor
             onClicked: {
                 if (skipRoot.showingUndo && skipRoot.undoPos >= 0) {
-                    player.seekAbsolute(skipRoot.undoPos)
+                    Player.seekAbsolute(skipRoot.undoPos)
                     skipRoot.showingUndo = false
                     skipRoot.undoPos = -1
                     return
@@ -100,10 +102,10 @@ Item {
                 var act = skipRoot.skipAction
                 if (!act) return
                 if (act.nextEp) {
-                    player.playNextInQueue()
+                    Player.playNextInQueue()
                 } else if (act.targetSec > 0) {
-                    skipRoot.undoPos = player.position
-                    player.seekAbsolute(act.targetSec)
+                    skipRoot.undoPos = Player.position
+                    Player.seekAbsolute(act.targetSec)
                     skipRoot.showingUndo = true
                     undoTimer.restart()
                 }

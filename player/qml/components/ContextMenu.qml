@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // Reusable Desktop Right-Click Context Menu (Posters, History, Folders, IPTV)
 Item {

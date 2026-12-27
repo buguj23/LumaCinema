@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/QmlSingletonSupport.hpp"
+
 #include "core/SafeDispatch.hpp"
 
 #include <QObject>
@@ -21,6 +23,8 @@ namespace luma {
 // - Automatically reconnects if the PipeWire daemon restarts.
 class PipeWireController : public QObject {
     Q_OBJECT
+    QML_SINGLETON
+    QML_NAMED_ELEMENT(PipeWire)
     Q_PROPERTY(bool available READ available NOTIFY stateChanged)
     Q_PROPERTY(QString runtimeVersion READ runtimeVersion NOTIFY stateChanged)
     Q_PROPERTY(QVariantList audioSinks READ audioSinks NOTIFY stateChanged)
@@ -41,10 +45,11 @@ class PipeWireController : public QObject {
     Q_PROPERTY(double peakDbfs READ peakDbfs NOTIFY meterUpdated)
 
 public:
+    LUMA_QML_SINGLETON_INSTANCE(PipeWireController)
     static constexpr int kSpectrumBands = 16;
     static constexpr int kMaxMeterChannels = 6;
 
-    explicit PipeWireController(QObject *parent = nullptr);
+    explicit PipeWireController(QObject *parent);
     ~PipeWireController() override;
 
     bool available() const { return m_available; }

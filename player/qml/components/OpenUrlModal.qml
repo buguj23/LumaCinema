@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // Open Network Stream URL Modal (Ctrl+U)
 Item {

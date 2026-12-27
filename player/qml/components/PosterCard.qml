@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // LumaCinema v0.6 — Cinema Atelier Archival Poster Card
 // - Physical series slipcase stack spines (fan outward on hover)

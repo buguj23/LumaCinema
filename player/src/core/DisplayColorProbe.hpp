@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/QmlSingletonSupport.hpp"
+
 #include <QObject>
 #include <QString>
 #include <QVariantMap>
@@ -48,6 +50,8 @@ struct DisplayColorReport {
 // Adobe RGB, and BT.2020 panels on any Linux desktop without external CLI or LCMS dependencies.
 class DisplayColorProbe : public QObject {
     Q_OBJECT
+    QML_SINGLETON
+    QML_NAMED_ELEMENT(DisplayColor)
     Q_PROPERTY(QString connectorName READ connectorName NOTIFY profileChanged)
     Q_PROPERTY(QString sourceKind READ sourceKind NOTIFY profileChanged)
     Q_PROPERTY(QString iccPath READ iccPath NOTIFY profileChanged)
@@ -67,7 +71,8 @@ class DisplayColorProbe : public QObject {
     Q_PROPERTY(QVariantMap telemetry READ telemetry NOTIFY profileChanged)
 
 public:
-    explicit DisplayColorProbe(QObject *parent = nullptr);
+    LUMA_QML_SINGLETON_INSTANCE(DisplayColorProbe)
+    explicit DisplayColorProbe(QObject *parent);
 
     // Pure testable static parsers & gamut geometry math
     static ParsedIccProfile parseIccFile(const QString &filePath);

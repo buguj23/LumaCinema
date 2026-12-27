@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // Broadcast-grade HDR Opening Badge (Dolby Vision / HDR10+ / HDR10 / HLG)
 Item {
@@ -66,7 +68,7 @@ Item {
                     font.letterSpacing: 0.6
                 }
                 Text {
-                    text: (player.mediaInfo.primaries || "bt.2020").toUpperCase() + " · " + (player.mediaInfo.gamma || "pq").toUpperCase()
+                    text: (Player.mediaInfo.primaries || "bt.2020").toUpperCase() + " · " + (Player.mediaInfo.gamma || "pq").toUpperCase()
                     color: "#9aa2b1"
                     font.family: Theme.fontMono; font.pixelSize: 9
                 }

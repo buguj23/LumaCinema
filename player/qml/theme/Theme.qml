@@ -1,5 +1,7 @@
 pragma Singleton
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // LumaCinema v0.6 — Cinema Atelier Optical Design System
 // Darkroom anodized glass & warm charcoal (#090A0C) / Curated museum ivory cotton paper (#F4F2ED).
@@ -171,8 +173,8 @@ QtObject {
     readonly property int durSlow:   reducedMotion ? 0 : 280
 
     // Dynamically resolved sans-serif & monospace fonts
-    readonly property string fontSans: (typeof appFonts !== "undefined" && appFonts && appFonts.sans) ? appFonts.sans : "Noto Sans CJK SC"
-    readonly property string fontMono: (typeof appFonts !== "undefined" && appFonts && appFonts.mono) ? appFonts.mono : "DejaVu Sans Mono"
+    readonly property string fontSans: (typeof AppFonts !== "undefined" && AppFonts && AppFonts.sans) ? AppFonts.sans : "Noto Sans CJK SC"
+    readonly property string fontMono: (typeof AppFonts !== "undefined" && AppFonts && AppFonts.mono) ? AppFonts.mono : "DejaVu Sans Mono"
 
     readonly property int textXs:  11
     readonly property int textSm:  13

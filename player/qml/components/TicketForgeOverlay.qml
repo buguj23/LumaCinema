@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import QtQuick.Layouts
 
 // LumaCinema v0.7 — Game-Grade Cinema Ticket Forging Ceremony (Reverse: 1999 / Leica Darkroom Brass Craft)
@@ -135,7 +137,7 @@ Item {
         finalTimestampSec = initialTimestampSec
         finalAccentColor = "#d99a26"
 
-        selectedMaterial = (hub.settings && hub.settings.ticketTheme) ? String(hub.settings.ticketTheme) : "swiss"
+        selectedMaterial = (Hub.settings && Hub.settings.ticketTheme) ? String(Hub.settings.ticketTheme) : "swiss"
         if (selectedMaterial === "obsidian") selectedMaterial = "velvet"
         renderedMaterial = "swiss"
         materialApplied = false
@@ -211,7 +213,7 @@ Item {
 
         // Parallel pre-warm: immediately extract 10 gacha candidates in Rust while blank ticket spirals in!
         if (hasLocalFilm) {
-            hub.extractForgeFrames(mediaPath, 10, false)
+            Hub.extractForgeFrames(mediaPath, 10, false)
         }
 
         if (Theme.reducedMotion) {
@@ -255,8 +257,8 @@ Item {
             stage = "draw"
             if (gachaCards.length > 0 && !gachaFlipped) {
                 gachaFlipTimer.restart()
-            } else if (gachaCards.length === 0 && !hub.forgingFrames) {
-                hub.extractForgeFrames(mediaPath, 10, false)
+            } else if (gachaCards.length === 0 && !Hub.forgingFrames) {
+                Hub.extractForgeFrames(mediaPath, 10, false)
             }
         } else {
             // Pure manual ticket without a video file skips frame gacha straight to 6-material embossing
@@ -266,11 +268,11 @@ Item {
     }
 
     function redrawGacha10() {
-        if (!hasLocalFilm || hub.forgingFrames) return
+        if (!hasLocalFilm || Hub.forgingFrames) return
         gachaFlipped = false
         selectedCardIdx = 0
         customPickerMode = false
-        hub.extractForgeFrames(mediaPath, 10, true)
+        Hub.extractForgeFrames(mediaPath, 10, true)
     }
 
     function enterCustomVisualPicker() {
@@ -359,9 +361,9 @@ Item {
             }
         }
 
-        hub.setSetting("ticketTheme", selectedMaterial)
+        Hub.setSetting("ticketTheme", selectedMaterial)
         forgeSaveGuardTimer.restart()
-        hub.generateTicketRich(
+        Hub.generateTicketRich(
             mediaPath,
             customTitle.trim() || "LumaCinema 观影留念",
             rating,
@@ -414,7 +416,7 @@ Item {
     // HUB ASYNC SIGNAL CONNECTIONS
     // =========================================================================
     Connections {
-        target: hub
+        target: Hub
         function onTicketForged(ok, ticket) {
             if (!forge.open || !forge.savingTicket) return
             forgeSaveGuardTimer.stop()
@@ -525,7 +527,7 @@ Item {
         onTriggered: {
             if (forge.hasLocalFilm) {
                 forge.loadingCustomFrame = true
-                hub.extractSingleFrame(forge.mediaPath, forge.customTimestampSec)
+                Hub.extractSingleFrame(forge.mediaPath, forge.customTimestampSec)
             }
         }
     }
@@ -766,7 +768,7 @@ Item {
                 cellWidth: 196
                 cellHeight: 146
                 boundsBehavior: Flickable.StopAtBounds
-                model: hub.allLibraryItems.length > 0 ? hub.allLibraryItems : hub.libraryItems
+                model: Hub.allLibraryItems.length > 0 ? Hub.allLibraryItems : Hub.libraryItems
 
                 delegate: Item {
                     id: pickCell
@@ -1534,9 +1536,9 @@ Item {
 
                         IconButton {
                             visible: !forge.customPickerMode
-                            iconName: "shuffle"; label: hub.forgingFrames ? "抽取中…" : "重抽 10 帧"
+                            iconName: "shuffle"; label: Hub.forgingFrames ? "抽取中…" : "重抽 10 帧"
                             compact: true; onDarkSurface: true; outlined: true
-                            enabled: !hub.forgingFrames
+                            enabled: !Hub.forgingFrames
                             onClicked: forge.redrawGacha10()
                         }
 
@@ -1590,7 +1592,7 @@ Item {
 
                     // Loading state while ffmpeg extracts 10 HDR stills in parallel
                     Column {
-                        visible: hub.forgingFrames && forge.gachaCards.length === 0
+                        visible: Hub.forgingFrames && forge.gachaCards.length === 0
                         anchors.centerIn: parent; spacing: 10
                         VectorIcon { anchors.horizontalCenter: parent.horizontalCenter; name: "aperture"; size: 28; color: "#e6c27a" }
                         Text {

@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import "../components"
 
 // Tabbed Cinema HDR Look + Shaders + PipeWire Audio Drawer
@@ -10,7 +12,7 @@ GlassIsland {
     radius: 16
 
     onVisibleChanged: {
-        if (visible) vulkan.ensureInitialized()
+        if (visible) Vulkan.ensureInitialized()
     }
 
     property string activeTab: "picture" // "picture" | "shaders"
@@ -91,15 +93,15 @@ GlassIsland {
                     width: parent.width - 106
                 }
                 Rectangle {
-                    visible: player.hasMedia && !player.isAudioOnly
+                    visible: Player.hasMedia && !Player.isAudioOnly
                     height: 20; width: srcTagTxt.implicitWidth + 12; radius: 10
-                    color: player.mediaInfo.isHdr ? "#2ef59e0b" : "#1cffffff"
-                    border.width: 1; border.color: player.mediaInfo.isHdr ? "#66fbbf24" : "#2affffff"
+                    color: Player.mediaInfo.isHdr ? "#2ef59e0b" : "#1cffffff"
+                    border.width: 1; border.color: Player.mediaInfo.isHdr ? "#66fbbf24" : "#2affffff"
                     anchors.verticalCenter: parent.verticalCenter
                     Text {
                         id: srcTagTxt; anchors.centerIn: parent
-                        text: player.mediaInfo.isHdr ? (player.hdrFormatTag || "HDR") : "SDR 100 nit"
-                        color: player.mediaInfo.isHdr ? "#fde68a" : "#cfd5e0"
+                        text: Player.mediaInfo.isHdr ? (Player.hdrFormatTag || "HDR") : "SDR 100 nit"
+                        color: Player.mediaInfo.isHdr ? "#fde68a" : "#cfd5e0"
                         font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
                     }
                 }
@@ -125,7 +127,7 @@ GlassIsland {
 
                 // Concise 1-line honest SDR note (replaces giant 3-line warning block)
                 Rectangle {
-                    visible: player.hasMedia && !player.mediaInfo.isHdr && !player.isAudioOnly
+                    visible: Player.hasMedia && !Player.mediaInfo.isHdr && !Player.isAudioOnly
                     width: parent.width; height: 28; radius: 8
                     color: "#1cf59e0b"; border.width: 1; border.color: "#44fbbf24"
                     Row {
@@ -148,18 +150,18 @@ GlassIsland {
                     Row {
                         width: parent.width
                         Text { text: "观感提亮模式"; color: "#cfd5e0"; font.pixelSize: 11; width: parent.width - 80 }
-                        Text { text: "Lift " + player.toneLiftFactor.toFixed(2) + "×"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; width: 80 }
+                        Text { text: "Lift " + Player.toneLiftFactor.toFixed(2) + "×"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; width: 80 }
                     }
                     SegmentedControl {
                         width: parent.width; onDarkSurface: true
-                        currentValue: player.toneMode
+                        currentValue: Player.toneMode
                         options: [
                             { value: "standard", label: "标准" },
                             { value: "detail",   label: "层次" },
                             { value: "bright",   label: "明亮" },
                             { value: "dynamic",  label: "动态" }
                         ]
-                        onSelected: function(v) { player.setToneMode(v); hub.setSetting("toneMode", v) }
+                        onSelected: function(v) { Player.setToneMode(v); Hub.setSetting("toneMode", v) }
                     }
 
                     // Interactive Algorithm-Aware Tone-Mapping Curve
@@ -169,9 +171,9 @@ GlassIsland {
                         Canvas {
                             id: toneCurveCanvas
                             anchors.fill: parent; anchors.margins: 8
-                            readonly property real lift: player.toneLiftFactor
-                            readonly property string mode: player.toneMode
-                            readonly property string algo: player.toneMapping
+                            readonly property real lift: Player.toneLiftFactor
+                            readonly property string mode: Player.toneMode
+                            readonly property string algo: Player.toneMapping
                             onLiftChanged: requestPaint()
                             onModeChanged: requestPaint()
                             onAlgoChanged: requestPaint()
@@ -184,17 +186,17 @@ GlassIsland {
                                 ctx.beginPath(); ctx.moveTo(0, height); ctx.lineTo(width, 0); ctx.stroke()
                                 ctx.setLineDash([])
 
-                                var g = Math.max(1.0, player.toneLiftFactor)
-                                var algo = player.toneMapping
+                                var g = Math.max(1.0, Player.toneLiftFactor)
+                                var algo = Player.toneMapping
                                 ctx.strokeStyle = g > 1.01 ? "#60a5fa"
-                                                : (player.toneMode === "detail" ? "#f59e0b"
+                                                : (Player.toneMode === "detail" ? "#f59e0b"
                                                 : (algo === "bt.2446a" ? "#34d399"
                                                 : (algo === "spline" ? "#c084fc"
                                                 : (algo === "st2094-40" ? "#fb923c" : "#e2e6ef"))))
                                 ctx.lineWidth = 2
                                 ctx.beginPath()
                                 // Authentic physical HDR EETF tone-mapping response curves (ITU-R BT.2390 Hermite, BT.2446a, Spline, ST2094-40)
-                                var peakNits = player.mediaInfo.isHdr ? Math.max(250, Number(player.mediaInfo.maxCll || 1000)) : 203.0
+                                var peakNits = Player.mediaInfo.isHdr ? Math.max(250, Number(Player.mediaInfo.maxCll || 1000)) : 203.0
                                 var srcRatio = Math.max(1.0, peakNits / 203.0)
                                 for (var i = 0; i <= 64; ++i) {
                                     var x = i / 64.0
@@ -235,7 +237,7 @@ GlassIsland {
                                         }
                                     }
                                     var y = (g * tm) / (1.0 + (g - 1.0) * tm)
-                                    if (player.toneMode === "detail") {
+                                    if (Player.toneMode === "detail") {
                                         y = y + 0.04 * Math.sin(x * Math.PI * 2.0) * (1.0 - x)
                                     }
                                     y = Math.min(1.0, Math.max(0.0, y))
@@ -248,12 +250,12 @@ GlassIsland {
                         }
                         Text {
                             anchors.left: parent.left; anchors.top: parent.top; anchors.margins: 6
-                            text: "响应曲线 · " + player.toneMapping.toUpperCase()
+                            text: "响应曲线 · " + Player.toneMapping.toUpperCase()
                             color: "#8e96a6"; font.family: Theme.fontMono; font.pixelSize: 9
                         }
                         Text {
                             anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 6
-                            text: player.mediaInfo.isHdr ? ("Peak " + Math.round(player.mediaInfo.maxCll || 1000) + " nit") : "100 nit"
+                            text: Player.mediaInfo.isHdr ? ("Peak " + Math.round(Player.mediaInfo.maxCll || 1000) + " nit") : "100 nit"
                             color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 9
                         }
                     }
@@ -262,29 +264,29 @@ GlassIsland {
                 // 2. Tone Mapping & Gamut (quietly dimmed on SDR)
                 Column {
                     width: parent.width; spacing: 6
-                    opacity: player.mediaInfo.isHdr ? 1.0 : 0.62
+                    opacity: Player.mediaInfo.isHdr ? 1.0 : 0.62
                     Text { text: "HDR 色调与色域映射"; color: "#cfd5e0"; font.pixelSize: 11 }
                     SegmentedControl {
                         width: parent.width; onDarkSurface: true
-                        currentValue: player.toneMapping
+                        currentValue: Player.toneMapping
                         options: [
                             { value: "bt.2390",   label: "BT.2390" },
                             { value: "bt.2446a",  label: "BT.2446a" },
                             { value: "spline",    label: "Spline" },
                             { value: "st2094-40", label: "ST2094" }
                         ]
-                        onSelected: function(v) { player.setToneMapping(v); hub.setSetting("toneMapping", v) }
+                        onSelected: function(v) { Player.setToneMapping(v); Hub.setSetting("toneMapping", v) }
                     }
                     SegmentedControl {
                         width: parent.width; onDarkSurface: true
-                        currentValue: player.gamutMode
+                        currentValue: Player.gamutMode
                         options: [
                             { value: "perceptual", label: "感知色域" },
                             { value: "relative",   label: "相对色域" },
                             { value: "saturation", label: "饱和优先" },
                             { value: "clip",       label: "直接裁切" }
                         ]
-                        onSelected: function(v) { player.setGamutMode(v); hub.setSetting("gamutMode", v) }
+                        onSelected: function(v) { Player.setGamutMode(v); Hub.setSetting("gamutMode", v) }
                     }
                 }
 
@@ -301,40 +303,40 @@ GlassIsland {
                             Text { text: "影片显示色域"; color: "#cfd5e0"; font.pixelSize: 11 }
                             Text {
                                 width: parent.width
-                                text: player.colorPipelineSummary
+                                text: Player.colorPipelineSummary
                                 color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10
                                 elide: Text.ElideRight
                             }
                         }
                         SegmentedControl {
                             width: parent.width; onDarkSurface: true
-                            currentValue: player.filmGamutMode
+                            currentValue: Player.filmGamutMode
                             options: [
                                 { value: "reference", label: "标准参考" },
                                 { value: "cinema_p3", label: "影院 DP3" },
                                 { value: "native",    label: "原生直通" }
                             ]
-                            onSelected: function(v) { player.setFilmGamutMode(v); hub.setSetting("filmGamutMode", v) }
+                            onSelected: function(v) { Player.setFilmGamutMode(v); Hub.setSetting("filmGamutMode", v) }
                         }
                         Row {
                             width: parent.width
                             Text { text: "片源色域标记覆写"; color: "#9ea6b5"; font.pixelSize: 10; width: parent.width - 112 }
                             Text {
-                                text: displayColor.summaryTag
+                                text: DisplayColor.summaryTag
                                 color: "#a5b4fc"; font.family: Theme.fontMono; font.pixelSize: 9
                                 horizontalAlignment: Text.AlignRight; width: 112
                             }
                         }
                         SegmentedControl {
                             width: parent.width; onDarkSurface: true
-                            currentValue: player.sourcePrimariesOverride
+                            currentValue: Player.sourcePrimariesOverride
                             options: [
                                 { value: "auto",       label: "自动" },
                                 { value: "bt.709",     label: "Rec.709" },
                                 { value: "display-p3", label: "DP3" },
                                 { value: "bt.2020",    label: "BT.2020" }
                             ]
-                            onSelected: function(v) { player.setSourcePrimariesOverride(v); hub.setSetting("sourcePrimariesOverride", v) }
+                            onSelected: function(v) { Player.setSourcePrimariesOverride(v); Hub.setSetting("sourcePrimariesOverride", v) }
                         }
                     }
                 }
@@ -354,21 +356,21 @@ GlassIsland {
                                 width: parent.width; height: 24
                                 Text {
                                     anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                                    text: "CAS 自适应锐化 (" + Math.round(player.enhanceStrength * 100) + "%"
-                                          + (player.shaderPreset !== "none" ? " · 神经柔化" : "") + ")"
+                                    text: "CAS 自适应锐化 (" + Math.round(Player.enhanceStrength * 100) + "%"
+                                          + (Player.shaderPreset !== "none" ? " · 神经柔化" : "") + ")"
                                     color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium
                                 }
                                 ToggleSwitch {
                                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
-                                    checked: player.enhanceEnabled
-                                    onToggled: function(v) { player.setEnhanceEnabled(v); hub.setSetting("enhanceEnabled", v ? "1" : "0") }
+                                    checked: Player.enhanceEnabled
+                                    onToggled: function(v) { Player.setEnhanceEnabled(v); Hub.setSetting("enhanceEnabled", v ? "1" : "0") }
                                 }
                             }
                             MiniSlider {
-                                visible: player.enhanceEnabled
-                                width: parent.width; minVal: 0.0; maxVal: 1.0; value: player.enhanceStrength
-                                onMoved: function(v) { player.setEnhanceStrength(v) }
-                                onCommitted: function(v) { hub.setSetting("enhanceStrength", v.toFixed(2)) }
+                                visible: Player.enhanceEnabled
+                                width: parent.width; minVal: 0.0; maxVal: 1.0; value: Player.enhanceStrength
+                                onMoved: function(v) { Player.setEnhanceStrength(v) }
+                                onCommitted: function(v) { Hub.setSetting("enhanceStrength", v.toFixed(2)) }
                             }
                         }
 
@@ -376,18 +378,18 @@ GlassIsland {
                             width: parent.width; spacing: 4
                             Item {
                                 width: parent.width; height: 24
-                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "SDR→HDR 高光扩展 (" + player.sdrToHdrPeak + " nits)"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
+                                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "SDR→HDR 高光扩展 (" + Player.sdrToHdrPeak + " nits)"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
                                 ToggleSwitch {
                                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
-                                    checked: player.sdrToHdrEnabled
-                                    onToggled: function(v) { player.setSdrToHdrEnabled(v); hub.setSetting("sdrToHdrEnabled", v ? "1" : "0") }
+                                    checked: Player.sdrToHdrEnabled
+                                    onToggled: function(v) { Player.setSdrToHdrEnabled(v); Hub.setSetting("sdrToHdrEnabled", v ? "1" : "0") }
                                 }
                             }
                             MiniSlider {
-                                visible: player.sdrToHdrEnabled
-                                width: parent.width; minVal: 200; maxVal: 1000; value: player.sdrToHdrPeak
-                                onMoved: function(v) { player.setSdrToHdrPeak(Math.round(v / 50) * 50) }
-                                onCommitted: function(v) { hub.setSetting("sdrToHdrPeak", String(Math.round(v / 50) * 50)) }
+                                visible: Player.sdrToHdrEnabled
+                                width: parent.width; minVal: 200; maxVal: 1000; value: Player.sdrToHdrPeak
+                                onMoved: function(v) { Player.setSdrToHdrPeak(Math.round(v / 50) * 50) }
+                                onCommitted: function(v) { Hub.setSetting("sdrToHdrPeak", String(Math.round(v / 50) * 50)) }
                             }
                         }
 
@@ -396,12 +398,12 @@ GlassIsland {
                             Item {
                                 width: parent.width; height: 20
                                 Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "Oklab 感知色度增强"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
-                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "+" + player.hdrSaturation + "%"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 11 }
+                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "+" + Player.hdrSaturation + "%"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 11 }
                             }
                             MiniSlider {
-                                width: parent.width; minVal: 0; maxVal: 30; value: player.hdrSaturation
-                                onMoved: function(v) { player.setHdrSaturation(Math.round(v)) }
-                                onCommitted: function(v) { hub.setSetting("hdrSaturation", String(Math.round(v))) }
+                                width: parent.width; minVal: 0; maxVal: 30; value: Player.hdrSaturation
+                                onMoved: function(v) { Player.setHdrSaturation(Math.round(v)) }
+                                onCommitted: function(v) { Hub.setSetting("hdrSaturation", String(Math.round(v))) }
                             }
                         }
 
@@ -410,7 +412,7 @@ GlassIsland {
                         Item {
                             width: parent.width; height: 24
                             Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "A/B 前后实时分屏对比"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
-                            ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true; checked: player.abSplitEnabled; onToggled: function(v) { player.setAbSplitEnabled(v) } }
+                            ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true; checked: Player.abSplitEnabled; onToggled: function(v) { Player.setAbSplitEnabled(v) } }
                         }
 
                         Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
@@ -422,8 +424,8 @@ GlassIsland {
                             IconButton {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 label: "复位"; compact: true; buttonHeight: 20; onDarkSurface: true; outlined: true
-                                visible: player.brightness !== 0 || player.contrast !== 0 || player.saturation !== 0 || player.gammaAdjust !== 0
-                                onClicked: player.resetPictureAdjustments()
+                                visible: Player.brightness !== 0 || Player.contrast !== 0 || Player.saturation !== 0 || Player.gammaAdjust !== 0
+                                onClicked: Player.resetPictureAdjustments()
                             }
                         }
                         Column {
@@ -431,27 +433,27 @@ GlassIsland {
                             Item {
                                 width: parent.width; height: 18
                                 Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "亮度"; color: "#b6bfce"; font.pixelSize: 11 }
-                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: (player.brightness > 0 ? "+" : "") + player.brightness; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10 }
+                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: (Player.brightness > 0 ? "+" : "") + Player.brightness; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10 }
                             }
-                            MiniSlider { width: parent.width; minVal: -50; maxVal: 50; value: player.brightness; onMoved: function(v) { player.setBrightness(Math.round(v)) } }
+                            MiniSlider { width: parent.width; minVal: -50; maxVal: 50; value: Player.brightness; onMoved: function(v) { Player.setBrightness(Math.round(v)) } }
                         }
                         Column {
                             width: parent.width; spacing: 3
                             Item {
                                 width: parent.width; height: 18
                                 Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "对比度"; color: "#b6bfce"; font.pixelSize: 11 }
-                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: (player.contrast > 0 ? "+" : "") + player.contrast; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10 }
+                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: (Player.contrast > 0 ? "+" : "") + Player.contrast; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10 }
                             }
-                            MiniSlider { width: parent.width; minVal: -50; maxVal: 50; value: player.contrast; onMoved: function(v) { player.setContrast(Math.round(v)) } }
+                            MiniSlider { width: parent.width; minVal: -50; maxVal: 50; value: Player.contrast; onMoved: function(v) { Player.setContrast(Math.round(v)) } }
                         }
                         Column {
                             width: parent.width; spacing: 3
                             Item {
                                 width: parent.width; height: 18
                                 Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "饱和度"; color: "#b6bfce"; font.pixelSize: 11 }
-                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: (player.saturation > 0 ? "+" : "") + player.saturation; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10 }
+                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: (Player.saturation > 0 ? "+" : "") + Player.saturation; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10 }
                             }
-                            MiniSlider { width: parent.width; minVal: -50; maxVal: 50; value: player.saturation; onMoved: function(v) { player.setSaturation(Math.round(v)) } }
+                            MiniSlider { width: parent.width; minVal: -50; maxVal: 50; value: Player.saturation; onMoved: function(v) { Player.setSaturation(Math.round(v)) } }
                         }
                     }
                 }
@@ -462,14 +464,14 @@ GlassIsland {
                     Text { text: "画面亮度参考叠加 (G)"; color: "#cfd5e0"; font.pixelSize: 11 }
                     SegmentedControl {
                         width: parent.width; onDarkSurface: true
-                        currentValue: player.hdrAnalysisMode
+                        currentValue: Player.hdrAnalysisMode
                         options: [
                             { value: 0, label: "关" },
                             { value: 1, label: "伪色图" },
                             { value: 2, label: "亮度波形" },
                             { value: 3, label: "高光斑马" }
                         ]
-                        onSelected: function(v) { player.setHdrAnalysisMode(v) }
+                        onSelected: function(v) { Player.setHdrAnalysisMode(v) }
                     }
                     Text {
                         width: parent.width; wrapMode: Text.Wrap
@@ -493,7 +495,7 @@ GlassIsland {
                     Text { text: "神经超分与色度着色器"; color: "#cfd5e0"; font.pixelSize: 11 }
                     SegmentedControl {
                         width: parent.width; onDarkSurface: true
-                        currentValue: player.shaderPreset
+                        currentValue: Player.shaderPreset
                         options: [
                             { value: "none",    label: "原画" },
                             { value: "artcnn",  label: "ArtCNN" },
@@ -501,14 +503,14 @@ GlassIsland {
                             { value: "fsrcnnx", label: "FSRCNNX" },
                             { value: "chroma",  label: "CfL色度" }
                         ]
-                        onSelected: function(v) { player.setShaderPreset(v); hub.setSetting("shaderPreset", v) }
+                        onSelected: function(v) { Player.setShaderPreset(v); Hub.setSetting("shaderPreset", v) }
                     }
                     Text {
                         width: parent.width; wrapMode: Text.Wrap
-                        text: player.shaderPreset === "none"    ? "原生 Spline36 + Mitchell 下采样，无神经网络负载"
-                            : player.shaderPreset === "artcnn"  ? "ArtCNN_C4F32 + CfL_Prediction + SSimDownscaler + 去色带（通用动画与实拍）"
-                            : player.shaderPreset === "cunny"   ? "CuNNy 4x32 DS（直出支持 Vulkan DP4a 加速）+ CfL + SSim（适合线条锐利的动画片源）"
-                            : player.shaderPreset === "fsrcnnx" ? "FSRCNNX 16-0-4-1 + CfL_Prediction + SSimDownscaler（保留实拍胶片颗粒）"
+                        text: Player.shaderPreset === "none"    ? "原生 Spline36 + Mitchell 下采样，无神经网络负载"
+                            : Player.shaderPreset === "artcnn"  ? "ArtCNN_C4F32 + CfL_Prediction + SSimDownscaler + 去色带（通用动画与实拍）"
+                            : Player.shaderPreset === "cunny"   ? "CuNNy 4x32 DS（直出支持 Vulkan DP4a 加速）+ CfL + SSim（适合线条锐利的动画片源）"
+                            : Player.shaderPreset === "fsrcnnx" ? "FSRCNNX 16-0-4-1 + CfL_Prediction + SSimDownscaler（保留实拍胶片颗粒）"
                             : "CfL_Prediction 色度超分 + SSimDownscaler + 去色带（适合原生 4K 低开销播放）"
                         color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.4
                     }
@@ -520,7 +522,7 @@ GlassIsland {
                     Text { text: "运动补帧"; color: "#cfd5e0"; font.pixelSize: 11 }
                     SegmentedControl {
                         width: parent.width; onDarkSurface: true
-                        currentValue: player.interpolationMode
+                        currentValue: Player.interpolationMode
                         options: [
                             { value: "off",        label: "关" },
                             { value: "oversample", label: "防抖动" },
@@ -528,17 +530,17 @@ GlassIsland {
                             { value: "rife",       label: "RIFE" }
                         ]
                         onSelected: function(v) {
-                            player.setInterpolationMode(v)
-                            hub.setSetting("interpolationMode", player.interpolationMode)
+                            Player.setInterpolationMode(v)
+                            Hub.setSetting("interpolationMode", Player.interpolationMode)
                         }
                     }
                     Text {
                         width: parent.width; wrapMode: Text.Wrap
-                        text: player.interpolationMode === "off"        ? "保持 24fps 原始帧率节奏"
-                            : player.interpolationMode === "oversample" ? "mpv tscale=oversample 消除 3:2 顿挫，不改变原始动作观感"
-                            : player.interpolationMode === "mvtools"    ? (player.mvtoolsAvailable ? "VapourSynth 16-bit MVTools 60fps 光流补帧（含转场保护与源片色彩标记传递）" : "未检测到 VapourSynth MVTools 插件")
-                            : (player.rifeAvailable
-                               ? (player.directHdrActive || player.rifeEmbeddedSupported
+                        text: Player.interpolationMode === "off"        ? "保持 24fps 原始帧率节奏"
+                            : Player.interpolationMode === "oversample" ? "mpv tscale=oversample 消除 3:2 顿挫，不改变原始动作观感"
+                            : Player.interpolationMode === "mvtools"    ? (Player.mvtoolsAvailable ? "VapourSynth 16-bit MVTools 60fps 光流补帧（含转场保护与源片色彩标记传递）" : "未检测到 VapourSynth MVTools 插件")
+                            : (Player.rifeAvailable
+                               ? (Player.directHdrActive || Player.rifeEmbeddedSupported
                                   ? "Practical-RIFE 4.26/4.25 光流补帧已就绪（≤1080p SDR；HDR 片源自动直通保护）"
                                   : "RIFE 需先点击顶部「HDR 直出」在独立进程中运行（当前内嵌模式会自动回退防抖动以防爆显存）")
                                : "未检测到 RIFE 运行时（需安装 vs-mlrt 或 librife 及对应模型）")
@@ -565,13 +567,13 @@ GlassIsland {
                                     anchors.verticalCenter: parent.verticalCenter
                                 }
                                 Rectangle {
-                                    visible: player.activeCustomShaders.length > 0
+                                    visible: Player.activeCustomShaders.length > 0
                                     height: 16; width: csBadge.implicitWidth + 10; radius: 8
                                     color: "#2563eb"
                                     anchors.verticalCenter: parent.verticalCenter
                                     Text {
                                         id: csBadge; anchors.centerIn: parent
-                                        text: player.activeCustomShaders.length + " 已启用"
+                                        text: Player.activeCustomShaders.length + " 已启用"
                                         color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
                                     }
                                 }
@@ -581,39 +583,39 @@ GlassIsland {
                                 IconButton {
                                     iconName: "refresh"; compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
                                     tooltip: "重新扫描着色器目录"
-                                    onClicked: player.refreshCustomShaders()
+                                    onClicked: Player.refreshCustomShaders()
                                 }
                                 IconButton {
-                                    visible: player.activeCustomShaders.length > 0
+                                    visible: Player.activeCustomShaders.length > 0
                                     label: "清空"; compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
                                     onClicked: {
-                                        player.clearCustomShaders()
-                                        hub.setSetting("activeCustomShaders", "")
+                                        Player.clearCustomShaders()
+                                        Hub.setSetting("activeCustomShaders", "")
                                     }
                                 }
                                 IconButton {
                                     iconName: "folder-open"; label: "目录"; compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
                                     tooltip: "打开着色器文件夹"
-                                    onClicked: player.openCustomShadersFolder()
+                                    onClicked: Player.openCustomShadersFolder()
                                 }
                             }
                         }
 
                         Text {
-                            visible: player.availableCustomShaders.length === 0
+                            visible: Player.availableCustomShaders.length === 0
                             width: parent.width; wrapMode: Text.Wrap
                             text: "将 Anime4K / FSRCNNX / KrigBilateral 等 .glsl 或 .hook 放入着色器目录，点击刷新即可按顺序挂载。"
                             color: "#9aa2b1"; font.pixelSize: 11; lineHeight: 1.45
                         }
 
                         Flow {
-                            visible: player.availableCustomShaders.length > 0
+                            visible: Player.availableCustomShaders.length > 0
                             width: parent.width; spacing: 6
                             Repeater {
-                                model: player.availableCustomShaders
+                                model: Player.availableCustomShaders
                                 Rectangle {
                                     required property string modelData
-                                    readonly property int activeIdx: player.activeCustomShaders.indexOf(modelData)
+                                    readonly property int activeIdx: Player.activeCustomShaders.indexOf(modelData)
                                     readonly property bool isOn: activeIdx >= 0
                                     height: 26; width: Math.min(parent.width, shTxt.implicitWidth + 18); radius: 13
                                     color: isOn ? "#2563eb" : "#22ffffff"
@@ -631,8 +633,8 @@ GlassIsland {
                                         id: shMa
                                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                         onClicked: {
-                                            player.toggleCustomShader(modelData)
-                                            hub.setSetting("activeCustomShaders", player.activeCustomShaders.join(","))
+                                            Player.toggleCustomShader(modelData)
+                                            Hub.setSetting("activeCustomShaders", Player.activeCustomShaders.join(","))
                                         }
                                     }
                                 }
@@ -640,12 +642,12 @@ GlassIsland {
                         }
 
                         Column {
-                            visible: player.activeCustomShaders.length > 1
+                            visible: Player.activeCustomShaders.length > 1
                             width: parent.width; spacing: 4
                             Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
                             Text { text: "执行顺序（自上而下挂载）"; color: "#9aa2b1"; font.pixelSize: 10 }
                             Repeater {
-                                model: player.activeCustomShaders
+                                model: Player.activeCustomShaders
                                 Rectangle {
                                     required property int index
                                     required property string modelData
@@ -668,22 +670,22 @@ GlassIsland {
                                                 id: upMa; anchors.fill: parent; hoverEnabled: true
                                                 enabled: index > 0; cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
-                                                    player.moveCustomShader(modelData, -1)
-                                                    hub.setSetting("activeCustomShaders", player.activeCustomShaders.join(","))
+                                                    Player.moveCustomShader(modelData, -1)
+                                                    Hub.setSetting("activeCustomShaders", Player.activeCustomShaders.join(","))
                                                 }
                                             }
                                         }
                                         Rectangle {
                                             width: 22; height: 20; radius: 5
-                                            color: dnMa.containsMouse && index + 1 < player.activeCustomShaders.length ? "#44ffffff" : "#22ffffff"
-                                            opacity: index + 1 < player.activeCustomShaders.length ? 1.0 : 0.35
+                                            color: dnMa.containsMouse && index + 1 < Player.activeCustomShaders.length ? "#44ffffff" : "#22ffffff"
+                                            opacity: index + 1 < Player.activeCustomShaders.length ? 1.0 : 0.35
                                             Text { anchors.centerIn: parent; text: "↓"; color: "#ffffff"; font.pixelSize: 10; font.weight: Font.Bold }
                                             MouseArea {
                                                 id: dnMa; anchors.fill: parent; hoverEnabled: true
-                                                enabled: index + 1 < player.activeCustomShaders.length; cursorShape: Qt.PointingHandCursor
+                                                enabled: index + 1 < Player.activeCustomShaders.length; cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
-                                                    player.moveCustomShader(modelData, 1)
-                                                    hub.setSetting("activeCustomShaders", player.activeCustomShaders.join(","))
+                                                    Player.moveCustomShader(modelData, 1)
+                                                    Hub.setSetting("activeCustomShaders", Player.activeCustomShaders.join(","))
                                                 }
                                             }
                                         }
@@ -708,10 +710,10 @@ GlassIsland {
                             Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "PipeWire 深夜动态压限"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
                             ToggleSwitch {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
-                                checked: pipewire.nightModeEnabled
+                                checked: PipeWire.nightModeEnabled
                                 onToggled: function(v) {
-                                    pipewire.nightModeEnabled = v
-                                    hub.setSetting("nightMode", v ? "1" : "0")
+                                    PipeWire.nightModeEnabled = v
+                                    Hub.setSetting("nightMode", v ? "1" : "0")
                                 }
                             }
                         }
@@ -721,10 +723,10 @@ GlassIsland {
                             Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "EBU R128 响度均衡 (loudnorm)"; color: "#d5dbe5"; font.pixelSize: 12 }
                             ToggleSwitch {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
-                                checked: pipewire.loudnormEnabled
+                                checked: PipeWire.loudnormEnabled
                                 onToggled: function(v) {
-                                    pipewire.loudnormEnabled = v
-                                    hub.setSetting("loudnorm", v ? "1" : "0")
+                                    PipeWire.loudnormEnabled = v
+                                    Hub.setSetting("loudnorm", v ? "1" : "0")
                                 }
                             }
                         }
@@ -734,38 +736,38 @@ GlassIsland {
                             Item {
                                 width: parent.width; height: 20
                                 Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "人声对白清晰度 (1–4 kHz)"; color: "#d5dbe5"; font.pixelSize: 11 }
-                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "+" + pipewire.dialogueBoostDb.toFixed(1) + " dB"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 11 }
+                                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: "+" + PipeWire.dialogueBoostDb.toFixed(1) + " dB"; color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 11 }
                             }
                             MiniSlider {
-                                width: parent.width; minVal: 0.0; maxVal: 12.0; value: pipewire.dialogueBoostDb
-                                onMoved: function(v) { pipewire.dialogueBoostDb = Math.round(v * 2) / 2 }
-                                onCommitted: function(v) { hub.setSetting("dialogueBoostDb", (Math.round(v * 2) / 2).toFixed(1)) }
+                                width: parent.width; minVal: 0.0; maxVal: 12.0; value: PipeWire.dialogueBoostDb
+                                onMoved: function(v) { PipeWire.dialogueBoostDb = Math.round(v * 2) / 2 }
+                                onCommitted: function(v) { Hub.setSetting("dialogueBoostDb", (Math.round(v * 2) / 2).toFixed(1)) }
                             }
                         }
 
                         // PipeWire Output Device Switcher (exposes live hot-plugged sinks!)
                         Column {
-                            visible: pipewire.audioSinks && pipewire.audioSinks.length > 0
+                            visible: PipeWire.audioSinks && PipeWire.audioSinks.length > 0
                             width: parent.width; spacing: 4
                             Text { text: "PipeWire 音频输出设备"; color: "#cfd5e0"; font.pixelSize: 11 }
                             Flow {
                                 width: parent.width; spacing: 4
                                 IconButton {
                                     label: "系统默认"; compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
-                                    active: pipewire.selectedSink === "auto" || pipewire.selectedSink === ""
-                                    onClicked: { pipewire.selectedSink = "auto"; hub.setSetting("audioDevice", "auto") }
+                                    active: PipeWire.selectedSink === "auto" || PipeWire.selectedSink === ""
+                                    onClicked: { PipeWire.selectedSink = "auto"; Hub.setSetting("audioDevice", "auto") }
                                 }
                                 Repeater {
-                                    model: pipewire.audioSinks
+                                    model: PipeWire.audioSinks
                                     IconButton {
                                         required property var modelData
                                         label: String(modelData.description || modelData.name || "输出设备").slice(0, 22)
                                         compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
-                                        active: pipewire.selectedSink === String(modelData.name || "")
+                                        active: PipeWire.selectedSink === String(modelData.name || "")
                                         onClicked: {
                                             var nm = String(modelData.name || "auto")
-                                            pipewire.selectedSink = nm
-                                            hub.setSetting("audioDevice", nm)
+                                            PipeWire.selectedSink = nm
+                                            Hub.setSetting("audioDevice", nm)
                                         }
                                     }
                                 }
@@ -776,14 +778,14 @@ GlassIsland {
 
                         Text {
                             width: parent.width; wrapMode: Text.Wrap
-                            text: (vulkan.primaryGpuName || "GPU 检测中")
-                                + (vulkan.vramTotalMB > 0
-                                   ? ("\nVRAM 已用 " + Math.round(vulkan.vramUsedMB) + " / 总 " + Math.round(vulkan.vramTotalMB)
-                                      + " MB · 可用 " + Math.round(vulkan.vramAvailableMB) + " MB · " + vulkan.budgetTier
-                                      + (vulkan.dp4aSupported ? " · DP4a" : "")
-                                      + (vulkan.supportsVkVp9 ? " · VK-VP9" : "")
-                                      + (vulkan.supportsNvOpticalFlow ? " · OFA" : ""))
-                                   : (vulkan.dp4aSupported ? " · DP4a" : ""))
+                            text: (Vulkan.primaryGpuName || "GPU 检测中")
+                                + (Vulkan.vramTotalMB > 0
+                                   ? ("\nVRAM 已用 " + Math.round(Vulkan.vramUsedMB) + " / 总 " + Math.round(Vulkan.vramTotalMB)
+                                      + " MB · 可用 " + Math.round(Vulkan.vramAvailableMB) + " MB · " + Vulkan.budgetTier
+                                      + (Vulkan.dp4aSupported ? " · DP4a" : "")
+                                      + (Vulkan.supportsVkVp9 ? " · VK-VP9" : "")
+                                      + (Vulkan.supportsNvOpticalFlow ? " · OFA" : ""))
+                                   : (Vulkan.dp4aSupported ? " · DP4a" : ""))
                             color: "#a8b2c4"; font.family: Theme.fontMono; font.pixelSize: 10; lineHeight: 1.4
                         }
                     }

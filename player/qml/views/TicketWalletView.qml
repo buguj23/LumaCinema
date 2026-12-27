@@ -1,6 +1,7 @@
+pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Layouts
 import LumaCinema
+import QtQuick.Layouts
 import "../components"
 
 // LumaCinema v0.7 — 1:1 Animated & Interactive Dual-Stage Collector Ticket Vault
@@ -31,7 +32,7 @@ Item {
     signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
 
     // 0 = RhineLab 3D Ticket Archive, 1 = Folia Storyboard Wall
-    property int pageIndex: (hub.settings && hub.settings.ticketWalletMode === "folia") ? 1 : 0
+    property int pageIndex: (Hub.settings && Hub.settings.ticketWalletMode === "folia") ? 1 : 0
     readonly property string viewMode: pageIndex === 1 ? "folia" : "archive"
     property int columnGroupIdx: 0
     property int focusedIndex: 0
@@ -149,7 +150,7 @@ Item {
         }
         pageIndex = nextIdx
         swipeOffsetX = (nextIdx === 1) ? -walletView.width : 0
-        hub.setSetting("ticketWalletMode", nextIdx === 1 ? "folia" : "archive")
+        Hub.setSetting("ticketWalletMode", nextIdx === 1 ? "folia" : "archive")
     }
 
     function activeSlotScreenPos() {
@@ -176,7 +177,7 @@ Item {
 
     function storyboardCountForPath(mp) {
         if (!mp || mp.length === 0) return 0
-        var list = hub.scrapbookFrames || []
+        var list = Hub.scrapbookFrames || []
         var c = 0
         for (var i = 0; i < list.length; ++i) {
             if (list[i] && String(list[i].mediaPath || "") === mp) c++
@@ -185,7 +186,7 @@ Item {
     }
 
     readonly property var filteredTickets: {
-        var all = hub.tickets || []
+        var all = Hub.tickets || []
         if (columnGroupIdx === 0) return all
         var out = []
         for (var i = 0; i < all.length; ++i) {
@@ -249,10 +250,10 @@ Item {
                                               ? Math.max(1, filteredTickets.length - Math.max(0, Math.min(focusedIndex, filteredTickets.length - 1)))
                                               : 0
     readonly property real avgRating: {
-        if (!hub.tickets || hub.tickets.length === 0) return 0.0
+        if (!Hub.tickets || Hub.tickets.length === 0) return 0.0
         var sum = 0
-        for (var i = 0; i < hub.tickets.length; ++i) sum += (hub.tickets[i].rating || 5)
-        return sum / hub.tickets.length
+        for (var i = 0; i < Hub.tickets.length; ++i) sum += (Hub.tickets[i].rating || 5)
+        return sum / Hub.tickets.length
     }
 
     function runCalloutEntrance() {
@@ -328,7 +329,7 @@ Item {
         pageIndex = 1
         swipeDragging = false
         swipeOffsetX = -walletView.width
-        hub.setSetting("ticketWalletMode", "folia")
+        Hub.setSetting("ticketWalletMode", "folia")
     }
 
     onWidthChanged: {
@@ -348,8 +349,8 @@ Item {
     }
 
     Component.onCompleted: {
-        hub.refreshTickets()
-        hub.refreshScrapbook()
+        Hub.refreshTickets()
+        Hub.refreshScrapbook()
         rhineArchive.forceSnap(focusedIndex, columnGroupIdx)
         swipeOffsetX = (pageIndex === 1) ? -width : 0
         if (pageIndex === 0) {
@@ -359,7 +360,7 @@ Item {
     }
 
     Connections {
-        target: hub
+        target: Hub
         function onTicketsChanged() {
             if (walletView.focusedIndex >= walletView.filteredTickets.length) {
                 walletView.focusedIndex = Math.max(0, walletView.filteredTickets.length - 1)
@@ -431,12 +432,12 @@ Item {
                 foliaWall.filterTitle = ""
                 foliaWall.pickRandomDrift(true)
                 walletView.pageIndex = 1
-                hub.setSetting("ticketWalletMode", "folia")
+                Hub.setSetting("ticketWalletMode", "folia")
             }
         } else {
             if (dx >= commitDist || (dx >= flickDist && velX > 420)) {
                 walletView.pageIndex = 0
-                hub.setSetting("ticketWalletMode", "archive")
+                Hub.setSetting("ticketWalletMode", "archive")
                 walletView.runCalloutEntrance()
                 rhineArchive.triggerEntranceWave()
             }
@@ -990,11 +991,11 @@ Item {
             }
             onSetCoverRequested: function(fr) {
                 if (!fr || !fr.imagePath) return
-                var list = hub.tickets || []
+                var list = Hub.tickets || []
                 for (var i = 0; i < list.length; ++i) {
                     if (String(list[i].path || "") === String(fr.mediaPath || "")) {
                         var t = list[i]
-                        hub.updateTicket(Number(t.id), {
+                        Hub.updateTicket(Number(t.id), {
                             title: String(t.title || ""),
                             rating: Number(t.rating || 5),
                             note: String(t.note || ""),
@@ -1002,7 +1003,7 @@ Item {
                             stillPath: String(fr.imagePath),
                             timestampSec: Number(fr.timestampSec || -1)
                         })
-                        hub.refreshTickets()
+                        Hub.refreshTickets()
                         return
                     }
                 }

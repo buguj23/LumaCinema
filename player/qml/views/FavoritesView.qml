@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import "../components"
 
 // LumaCinema v0.6 — Cinema Atelier Curated Favorites Wall
@@ -23,7 +25,7 @@ Item {
     readonly property real symmetricSidePad: Math.max(pagePad, Math.floor((favGrid.width - (gridCols * cardWidth + (gridCols - 1) * gridGap)) / 2))
 
     readonly property string latestFavBackdrop: {
-        var list = hub.favoriteItems || []
+        var list = Hub.favoriteItems || []
         for (var i = 0; i < list.length; ++i) {
             if (list[i].backdropPath && list[i].backdropPath.length > 0) return "file://" + list[i].backdropPath
             if (list[i].posterPath && list[i].posterPath.length > 0) return "file://" + list[i].posterPath
@@ -38,7 +40,7 @@ Item {
         clip: true
         highlightFollowsCurrentItem: false
         highlightMoveDuration: 0
-        model: hub.favoriteItems
+        model: Hub.favoriteItems
         cellWidth: favView.cardWidth + favView.gridGap
         cellHeight: favView.cardHeight + 20
         cacheBuffer: 600
@@ -52,8 +54,8 @@ Item {
                 width: parent.width
                 eyebrow: ""
                 title: "我的收藏"
-                subtitle: hub.favoriteItems.length > 0
-                          ? ("已收藏 " + hub.favoriteItems.length + " 部影片")
+                subtitle: Hub.favoriteItems.length > 0
+                          ? ("已收藏 " + Hub.favoriteItems.length + " 部影片")
                           : "在片库点击海报爱心即可加入收藏"
                 accentTint: "#6e2938"
                 backdropUrl: favView.latestFavBackdrop
@@ -61,7 +63,7 @@ Item {
             }
 
             Item {
-                visible: hub.favoriteItems.length === 0
+                visible: Hub.favoriteItems.length === 0
                 width: parent.width
                 height: 240
                 Rectangle {
@@ -80,7 +82,7 @@ Item {
                 }
             }
 
-            Item { visible: hub.favoriteItems.length > 0; width: 1; height: 20 }
+            Item { visible: Hub.favoriteItems.length > 0; width: 1; height: 20 }
         }
 
         delegate: Item {
@@ -105,9 +107,9 @@ Item {
                         for (var i = 0; i < item.episodes.length; ++i) {
                             if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
                         }
-                        hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
+                        Hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
                     } else {
-                        hub.toggleFavorite(item.path, item.sourceId || 0)
+                        Hub.toggleFavorite(item.path, item.sourceId || 0)
                     }
                 }
                 onContextMenuRequested: function(gx, gy, item) { favView.posterContextMenuRequested(gx, gy, item) }

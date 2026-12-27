@@ -3,6 +3,7 @@
 #include "core/SafeDispatch.hpp"
 
 #include <QQuickFramebufferObject>
+#include <qqmlregistration.h>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -41,6 +42,7 @@ private:
 
 class MpvVideoItem : public QQuickFramebufferObject {
     Q_OBJECT
+    QML_NAMED_ELEMENT(MpvVideoItem)
     Q_PROPERTY(QObject *controller READ controller WRITE setController NOTIFY controllerChanged)
     Q_PROPERTY(bool renderReady READ renderReady NOTIFY renderReadyChanged)
 

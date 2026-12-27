@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import "../components"
 
 // LumaCinema v0.6 — Shift+I Live Playback Telemetry HUD & ARRI/Sony Venice Cinema Viewfinder
@@ -18,17 +20,17 @@ Rectangle {
     signal closeRequested()
     signal aspectGuidePicked(string guide)
 
-    readonly property bool wantAudioMeter: visible && viewfinderMode && player.hasMedia && !player.paused
+    readonly property bool wantAudioMeter: visible && viewfinderMode && Player.hasMedia && !Player.paused
 
     function syncAudioMeter() {
-        if (!pipewire) return
-        if (wantAudioMeter) pipewire.setSpectrumActive(true)
-        else if (!player.isAudioOnly) pipewire.setSpectrumActive(false)
+        if (!PipeWire) return
+        if (wantAudioMeter) PipeWire.setSpectrumActive(true)
+        else if (!Player.isAudioOnly) PipeWire.setSpectrumActive(false)
     }
 
     onWantAudioMeterChanged: syncAudioMeter()
     Component.onDestruction: {
-        if (pipewire && !player.isAudioOnly) pipewire.setSpectrumActive(false)
+        if (PipeWire && !Player.isAudioOnly) PipeWire.setSpectrumActive(false)
     }
 
     function formatSmpte(sec, fpsVal) {
@@ -46,7 +48,7 @@ Rectangle {
 
     // Repaint bitrate sparkline ONLY while visible and when new 1 Hz sample arrives!
     Connections {
-        target: player
+        target: Player
         enabled: hud.visible && !hud.viewfinderMode
         function onBitrateChanged() {
             sparkCanvas.requestPaint()
@@ -55,7 +57,7 @@ Rectangle {
 
     onVisibleChanged: {
         if (visible) {
-            vulkan.ensureInitialized()
+            Vulkan.ensureInitialized()
             if (!viewfinderMode) sparkCanvas.requestPaint()
         }
         syncAudioMeter()
@@ -65,7 +67,7 @@ Rectangle {
     Rectangle {
         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
         anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.topMargin: 1
-        height: 1; color: viewfinderMode ? "#40e8b44c" : "#22ffffff"
+        height: 1; color: hud.viewfinderMode ? "#40e8b44c" : "#22ffffff"
     }
 
     component StatRow: Row {
@@ -90,7 +92,7 @@ Rectangle {
                 Rectangle {
                     visible: hud.viewfinderMode
                     width: 6; height: 6; radius: 3; anchors.verticalCenter: parent.verticalCenter
-                    color: player.paused ? "#eab308" : "#ef4444"
+                    color: Player.paused ? "#eab308" : "#ef4444"
                 }
                 VectorIcon {
                     visible: !hud.viewfinderMode
@@ -147,7 +149,7 @@ Rectangle {
                     onPaint: {
                         var ctx = getContext("2d")
                         ctx.clearRect(0, 0, width, height)
-                        var samples = player.bitrateHistory || []
+                        var samples = Player.bitrateHistory || []
                         if (samples.length < 2) return
                         var maxV = 100.0
                         for (var i = 0; i < samples.length; ++i) {
@@ -184,18 +186,18 @@ Rectangle {
                         id: brValTxt
                         anchors.centerIn: parent
                         text: {
-                            if (player.isAudioOnly) {
-                                var aK = player.liveStats.audioBitrateKbps || player.mediaInfo.audioBitrateKbps || 0
+                            if (Player.isAudioOnly) {
+                                var aK = Player.liveStats.audioBitrateKbps || Player.mediaInfo.audioBitrateKbps || 0
                                 if (aK >= 1000.0) return (aK / 1000.0).toFixed(2) + " Mbps (音频)"
                                 if (aK > 0.1) return Math.round(aK) + " kbps (音频)"
                                 return "采样中…"
                             }
-                            var liveK = player.liveStats.videoBitrateKbps !== undefined ? player.liveStats.videoBitrateKbps : (player.mediaInfo.videoBitrateKbps || 0)
-                            var estFlag = (player.liveStats.bitrateEstimated !== undefined) ? !!player.liveStats.bitrateEstimated : !!player.mediaInfo.bitrateEstimated
+                            var liveK = Player.liveStats.videoBitrateKbps !== undefined ? Player.liveStats.videoBitrateKbps : (Player.mediaInfo.videoBitrateKbps || 0)
+                            var estFlag = (Player.liveStats.bitrateEstimated !== undefined) ? !!Player.liveStats.bitrateEstimated : !!Player.mediaInfo.bitrateEstimated
                             if (!estFlag && liveK > 0.1) {
                                 return liveK >= 1000.0 ? ((liveK / 1000.0).toFixed(2) + " Mbps") : (Math.round(liveK) + " kbps")
                             }
-                            var avg = player.liveStats.avgVideoBitrateKbps || player.mediaInfo.avgVideoBitrateKbps || player.videoBitrateKbps || 0
+                            var avg = Player.liveStats.avgVideoBitrateKbps || Player.mediaInfo.avgVideoBitrateKbps || Player.videoBitrateKbps || 0
                             if (avg >= 1000.0) return "平均 ~" + (avg / 1000.0).toFixed(2) + " Mbps"
                             if (avg > 0.1) return "平均 ~" + Math.round(avg) + " kbps"
                             return "采样中…"
@@ -207,41 +209,41 @@ Rectangle {
 
             StatRow {
                 k: "视频解码"
-                v: player.isAudioOnly
+                v: Player.isAudioOnly
                    ? "纯音频模式"
-                   : (((player.mediaInfo.videoCodec || "-").toUpperCase())
-                      + ((player.mediaInfo.bitDepth || 0) >= 10 ? (" " + player.mediaInfo.bitDepth + "-bit") : "")
-                      + " · " + (player.mediaInfo.width || 0) + "×" + (player.mediaInfo.height || 0)
-                      + " · " + (player.hwdecActive || "sw")
-                      + (player.mediaInfo.pixelFormat ? (" (" + player.mediaInfo.pixelFormat + ")") : ""))
+                   : (((Player.mediaInfo.videoCodec || "-").toUpperCase())
+                      + ((Player.mediaInfo.bitDepth || 0) >= 10 ? (" " + Player.mediaInfo.bitDepth + "-bit") : "")
+                      + " · " + (Player.mediaInfo.width || 0) + "×" + (Player.mediaInfo.height || 0)
+                      + " · " + (Player.hwdecActive || "sw")
+                      + (Player.mediaInfo.pixelFormat ? (" (" + Player.mediaInfo.pixelFormat + ")") : ""))
             }
             StatRow {
                 k: "帧率 / 丢帧"
-                v: ((player.liveStats.estimatedFps || player.mediaInfo.fps || 0).toFixed(2))
-                   + " fps · 丢帧 " + (player.liveStats.droppedFrames || 0)
-                   + " / VO " + (player.liveStats.voDroppedFrames || 0)
+                v: ((Player.liveStats.estimatedFps || Player.mediaInfo.fps || 0).toFixed(2))
+                   + " fps · 丢帧 " + (Player.liveStats.droppedFrames || 0)
+                   + " / VO " + (Player.liveStats.voDroppedFrames || 0)
             }
             StatRow {
                 k: "音画同步"
-                v: ((player.liveStats.avSyncMs || 0).toFixed(2))
-                   + " ms · 缓存 " + ((player.liveStats.cacheDurationSec || 0).toFixed(1))
-                   + "s (" + Math.round(player.liveStats.cacheSpeedKBps || 0) + " KB/s)"
+                v: ((Player.liveStats.avSyncMs || 0).toFixed(2))
+                   + " ms · 缓存 " + ((Player.liveStats.cacheDurationSec || 0).toFixed(1))
+                   + "s (" + Math.round(Player.liveStats.cacheSpeedKBps || 0) + " KB/s)"
             }
             StatRow {
                 k: "色彩管线"
-                v: player.colorPipelineSummary + (player.hdrFormatTag ? (" · " + player.hdrFormatTag) : " · SDR")
+                v: Player.colorPipelineSummary + (Player.hdrFormatTag ? (" · " + Player.hdrFormatTag) : " · SDR")
             }
             StatRow {
                 k: "色调 / 增强"
-                v: player.toneMode + " (" + player.toneLiftFactor.toFixed(2) + "×) · " + player.shaderPreset
-                   + (player.enhanceEnabled ? (" + CAS " + Math.round(player.effectiveEnhanceStrength * 100) + "%") : "")
+                v: Player.toneMode + " (" + Player.toneLiftFactor.toFixed(2) + "×) · " + Player.shaderPreset
+                   + (Player.enhanceEnabled ? (" + CAS " + Math.round(Player.effectiveEnhanceStrength * 100) + "%") : "")
             }
             StatRow {
                 k: "音频 / 显存"
-                v: ((player.mediaInfo.audioCodec || "-").toUpperCase())
-                   + ((player.mediaInfo.audioBitDepth || 0) >= 24 ? (" " + player.mediaInfo.audioBitDepth + "b") : "")
-                   + " " + (player.mediaInfo.audioChannels || "")
-                   + (vulkan.vramTotalMB > 0 ? (" · VRAM " + Math.round(vulkan.vramUsedMB) + "/" + Math.round(vulkan.vramTotalMB) + " MB") : "")
+                v: ((Player.mediaInfo.audioCodec || "-").toUpperCase())
+                   + ((Player.mediaInfo.audioBitDepth || 0) >= 24 ? (" " + Player.mediaInfo.audioBitDepth + "b") : "")
+                   + " " + (Player.mediaInfo.audioChannels || "")
+                   + (Vulkan.vramTotalMB > 0 ? (" · VRAM " + Math.round(Vulkan.vramUsedMB) + "/" + Math.round(Vulkan.vramTotalMB) + " MB") : "")
             }
         }
 
@@ -265,7 +267,7 @@ Rectangle {
                         spacing: 1
                         Text { text: "时间码 · SMPTE"; color: "#8c93a2"; font.family: Theme.fontSans; font.pixelSize: 9 }
                         Text {
-                            text: hud.formatSmpte(player.position, player.liveStats.estimatedFps || player.mediaInfo.fps || 24.0)
+                            text: hud.formatSmpte(Player.position, Player.liveStats.estimatedFps || Player.mediaInfo.fps || 24.0)
                             color: "#f8f4e8"; font.family: Theme.fontMono; font.pixelSize: 15; font.weight: Font.Bold
                         }
                     }
@@ -274,13 +276,13 @@ Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 1
                         Text {
-                            text: ((player.liveStats.estimatedFps || player.mediaInfo.fps || 0).toFixed(3)) + " FPS"
+                            text: ((Player.liveStats.estimatedFps || Player.mediaInfo.fps || 0).toFixed(3)) + " FPS"
                             color: "#f5d07a"; font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.Bold
                             horizontalAlignment: Text.AlignRight; width: 108
                         }
                         Text {
-                            text: (player.mediaInfo.width || 0) + "×" + (player.mediaInfo.height || 0)
-                                  + ((player.mediaInfo.bitDepth || 0) >= 10 ? (" " + player.mediaInfo.bitDepth + "b") : "")
+                            text: (Player.mediaInfo.width || 0) + "×" + (Player.mediaInfo.height || 0)
+                                  + ((Player.mediaInfo.bitDepth || 0) >= 10 ? (" " + Player.mediaInfo.bitDepth + "b") : "")
                             color: "#9aa2b2"; font.family: Theme.fontMono; font.pixelSize: 9
                             horizontalAlignment: Text.AlignRight; width: 108
                         }
@@ -302,9 +304,9 @@ Rectangle {
                             width: parent.width - 182
                         }
                         Text {
-                            text: "LUFS " + ((pipewire && pipewire.momentaryLufs > -68.0) ? Number(pipewire.momentaryLufs).toFixed(1) : "-∞")
-                                  + " · PK " + ((pipewire && pipewire.peakDbfs > -68.0) ? (Number(pipewire.peakDbfs).toFixed(1) + " dB") : "-∞")
-                            color: (pipewire && pipewire.peakDbfs > -1.5) ? "#f87171" : "#6ee7b7"
+                            text: "LUFS " + ((PipeWire && PipeWire.momentaryLufs > -68.0) ? Number(PipeWire.momentaryLufs).toFixed(1) : "-∞")
+                                  + " · PK " + ((PipeWire && PipeWire.peakDbfs > -68.0) ? (Number(PipeWire.peakDbfs).toFixed(1) + " dB") : "-∞")
+                            color: (PipeWire && PipeWire.peakDbfs > -1.5) ? "#f87171" : "#6ee7b7"
                             font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.Bold
                             horizontalAlignment: Text.AlignRight; width: 182
                         }
@@ -325,8 +327,8 @@ Rectangle {
                                 required property var modelData
                                 width: (parent.width - 40) / 6
                                 height: 56
-                                readonly property real lvl: (pipewire && pipewire.channelLevels && pipewire.channelLevels.length > modelData.idx)
-                                                            ? Math.max(0.0, Math.min(1.0, Number(pipewire.channelLevels[modelData.idx] || 0))) : 0.0
+                                readonly property real lvl: (PipeWire && PipeWire.channelLevels && PipeWire.channelLevels.length > modelData.idx)
+                                                            ? Math.max(0.0, Math.min(1.0, Number(PipeWire.channelLevels[modelData.idx] || 0))) : 0.0
                                 Column {
                                     anchors.fill: parent; spacing: 3
                                     Rectangle {
@@ -356,12 +358,12 @@ Rectangle {
             // Optical Color Space & Hardware Bus Readout
             StatRow {
                 k: "屏幕 / 链路"
-                v: (displayColor ? displayColor.summaryTag : "Display") + " · " + player.colorPipelineSummary
+                v: (DisplayColor ? DisplayColor.summaryTag : "Display") + " · " + Player.colorPipelineSummary
             }
             StatRow {
                 k: "渲染 / 显存"
-                v: (player.directHdrActive ? "Vulkan Direct HDR" : ("libmpv " + (player.hwdecActive || "sw")))
-                   + (vulkan.vramTotalMB > 0 ? (" · " + Math.round(vulkan.vramUsedMB) + " MB") : "")
+                v: (Player.directHdrActive ? "Vulkan Direct HDR" : ("libmpv " + (Player.hwdecActive || "sw")))
+                   + (Vulkan.vramTotalMB > 0 ? (" · " + Math.round(Vulkan.vramUsedMB) + " MB") : "")
             }
 
             // Cinema Aspect Safe-Frame Guide Selector

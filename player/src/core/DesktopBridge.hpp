@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/QmlSingletonSupport.hpp"
+
 #include "core/UrlSanitizer.hpp"
 
 #include <QClipboard>
@@ -30,13 +32,16 @@ namespace luma {
 // - Live system light/dark colorScheme tracking (for `theme: system`)
 class DesktopBridge : public QObject {
     Q_OBJECT
+    QML_SINGLETON
+    QML_NAMED_ELEMENT(Desktop)
     Q_PROPERTY(bool systemDark READ systemDark NOTIFY systemDarkChanged)
     Q_PROPERTY(bool isWayland READ isWayland CONSTANT)
     Q_PROPERTY(QString displayServer READ displayServer CONSTANT)
     Q_PROPERTY(QString defaultVideosDir READ defaultVideosDir CONSTANT)
 
 public:
-    explicit DesktopBridge(QObject *parent = nullptr) : QObject(parent) {
+    LUMA_QML_SINGLETON_INSTANCE(DesktopBridge)
+    explicit DesktopBridge(QObject *parent) : QObject(parent) {
         if (auto *hints = QGuiApplication::styleHints()) {
             m_systemDark = (hints->colorScheme() == Qt::ColorScheme::Dark);
             connect(hints, &QStyleHints::colorSchemeChanged, this, [this](Qt::ColorScheme scheme) {

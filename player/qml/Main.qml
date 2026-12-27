@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import QtQuick.Window
 import QtQuick.Dialogs
 import "theme"
@@ -15,9 +17,9 @@ Window {
     visible: true
     color: Theme.bgWindow
     flags: Qt.Window | Qt.FramelessWindowHint | (alwaysOnTop ? Qt.WindowStaysOnTopHint : 0)
-    title: player.hasMedia ? (player.mediaTitle + " — LumaCinema") : "LumaCinema"
+    title: Player.hasMedia ? (Player.mediaTitle + " — LumaCinema") : "LumaCinema"
 
-    property string currentRoute: player.hasMedia ? "player" : "library"
+    property string currentRoute: Player.hasMedia ? "player" : "library"
     property string activeFolderFilter: ""
     property string activeLibFilter: "all"
     property string activeSearchQuery: ""
@@ -38,31 +40,31 @@ Window {
     property var toastUndoAction: null
 
     function syncRouteData(route) {
-        if (!hub.connected) return
+        if (!Hub.connected) return
         if (route === "library") {
-            hub.refreshLibrary(activeSearchQuery, activeLibFilter, activeFolderFilter)
-            hub.refreshFolders()
-            hub.refreshHistory()
-            hub.refreshTickets()
+            Hub.refreshLibrary(activeSearchQuery, activeLibFilter, activeFolderFilter)
+            Hub.refreshFolders()
+            Hub.refreshHistory()
+            Hub.refreshTickets()
         } else if (route === "favorites") {
-            hub.refreshFavorites()
+            Hub.refreshFavorites()
         } else if (route === "tickets") {
-            hub.refreshTickets()
+            Hub.refreshTickets()
         } else if (route === "history") {
-            hub.refreshHistory()
+            Hub.refreshHistory()
         } else if (route === "servers") {
-            hub.refreshSources()
+            Hub.refreshSources()
         } else if (route === "iptv") {
-            hub.refreshIptv("", "")
+            Hub.refreshIptv("", "")
         } else if (route === "settings") {
-            hub.refreshMcpInfo()
+            Hub.refreshMcpInfo()
         }
     }
 
     // Pause background video when leaving "player" — NEVER pause background Hi-Res audio playback!
     onCurrentRouteChanged: {
-        if (currentRoute !== "player" && player.hasMedia && !player.paused && !player.directHdrActive && !player.isAudioOnly) {
-            player.setPaused(true)
+        if (currentRoute !== "player" && Player.hasMedia && !Player.paused && !Player.directHdrActive && !Player.isAudioOnly) {
+            Player.setPaused(true)
         }
         syncRouteData(currentRoute)
     }
@@ -140,7 +142,7 @@ Window {
         }
         if (validItems.length > 0) {
             var idx = mappedStart >= 0 ? mappedStart : Math.max(0, Math.min(startIdx, validItems.length - 1))
-            player.setQueue(paths, titles, idx, sids, [])
+            Player.setQueue(paths, titles, idx, sids, [])
             var chosen = validItems[idx]
             win.playMediaSmart(chosen.path, chosen.resumeSec || 0, false, chosen.title || "", chosen.sourceId || 0)
         }
@@ -157,21 +159,21 @@ Window {
         }
         ctxMenu.popup(gx, gy, [
             { icon: "play",     label: "立即播放", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0) } },
-            { icon: "sparkles", label: desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, true, item.title || "", item.sourceId || 0) } },
+            { icon: "sparkles", label: Desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出", callback: function() { win.playMediaSmart(item.path, item.resumeSec || 0, true, item.title || "", item.sourceId || 0) } },
             { separator: true },
             { icon: "heart",    label: item.isFavorite ? (isGrouped ? "取消整剧收藏" : "取消收藏") : (isGrouped ? "收藏整部剧集" : "加入收藏"), callback: function() {
-                if (isGrouped && epPaths.length > 0) hub.setFavoriteBatch(epPaths, !item.isFavorite, item.sourceId || 0)
-                else hub.toggleFavorite(item.path, item.sourceId || 0)
+                if (isGrouped && epPaths.length > 0) Hub.setFavoriteBatch(epPaths, !item.isFavorite, item.sourceId || 0)
+                else Hub.toggleFavorite(item.path, item.sourceId || 0)
             } },
             { icon: "check",    label: item.isWatched ? (isGrouped ? "整剧标为未看" : "标为未看") : (isGrouped ? "整剧标为已看" : "标为已看"), callback: function() {
-                if (isGrouped && epPaths.length > 0) hub.setWatchedBatch(epPaths, !item.isWatched)
-                else hub.toggleWatched(item.path)
+                if (isGrouped && epPaths.length > 0) Hub.setWatchedBatch(epPaths, !item.isWatched)
+                else Hub.toggleWatched(item.path)
             } },
-            { icon: "external", label: "在文件管理器中显示", callback: function() { desktop.revealInFileManager(item.path) } },
-            { icon: "copy",     label: "复制文件路径", callback: function() { desktop.copyText(item.path); win.showToast("路径已复制到剪贴板", false) } },
+            { icon: "external", label: "在文件管理器中显示", callback: function() { Desktop.revealInFileManager(item.path) } },
+            { icon: "copy",     label: "复制文件路径", callback: function() { Desktop.copyText(item.path); win.showToast("路径已复制到剪贴板", false) } },
             { separator: true },
             { icon: "trash",    label: "移出片库", danger: true, callback: function() {
-                confirmDlg.ask("移出片库", "确定将「" + (item.title || "未命名") + "」从片库中移除？", "移出", function() { hub.deleteMediaItem(item.path) })
+                confirmDlg.ask("移出片库", "确定将「" + (item.title || "未命名") + "」从片库中移除？", "移出", function() { Hub.deleteMediaItem(item.path) })
             } }
         ])
     }
@@ -184,9 +186,9 @@ Window {
     function openAndPlay(path, resumeSec, directHdr, displayTitle, httpHeaders, sourceId, liveStream) {
         currentRoute = "player"
         if (directHdr) {
-            player.loadMediaDirectHdr(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream)
+            Player.loadMediaDirectHdr(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream)
         } else {
-            player.loadMedia(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream)
+            Player.loadMedia(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream)
         }
     }
 
@@ -194,7 +196,7 @@ Window {
         if (!path || path.length === 0) return
         if (path.indexOf("http://") === 0 || path.indexOf("https://") === 0) {
             pendingDirectHdr = !!directHdr
-            hub.resolveAndPlay(path, resumeSec || 0, displayTitle || "", sourceId || 0)
+            Hub.resolveAndPlay(path, resumeSec || 0, displayTitle || "", sourceId || 0)
         } else {
             openAndPlay(path, resumeSec || 0, !!directHdr, displayTitle || "", [], sourceId || 0, false)
         }
@@ -207,110 +209,110 @@ Window {
 
     // Restores persisted settings once on Hub startup or after reset (zero OSD spam)
     function applyPersistedSettings() {
-        player.beginSettingsRestore()
+        Player.beginSettingsRestore()
 
-        var tp = hub.getSetting("themePreference", "")
+        var tp = Hub.getSetting("themePreference", "")
         if (tp.length > 0) {
-            Theme.applyThemePreference(tp, desktop.systemDark)
+            Theme.applyThemePreference(tp, Desktop.systemDark)
         } else {
-            var dm = hub.getSetting("darkMode", "")
-            if (dm === "0") Theme.applyThemePreference("light", desktop.systemDark)
-            else if (dm === "1") Theme.applyThemePreference("dark", desktop.systemDark)
-            else Theme.applyThemePreference("dark", desktop.systemDark)
+            var dm = Hub.getSetting("darkMode", "")
+            if (dm === "0") Theme.applyThemePreference("light", Desktop.systemDark)
+            else if (dm === "1") Theme.applyThemePreference("dark", Desktop.systemDark)
+            else Theme.applyThemePreference("dark", Desktop.systemDark)
         }
 
-        Theme.accentName = hub.getSetting("accentName", "graphite") || "graphite"
-        Theme.customAccentHex = hub.getSetting("customAccentHex", "#3b82f6") || "#3b82f6"
-        Theme.homeStyle = hub.getSetting("homeStyle", "library") || "library"
+        Theme.accentName = Hub.getSetting("accentName", "graphite") || "graphite"
+        Theme.customAccentHex = Hub.getSetting("customAccentHex", "#3b82f6") || "#3b82f6"
+        Theme.homeStyle = Hub.getSetting("homeStyle", "library") || "library"
 
-        var hudMs = parseInt(hub.getSetting("hudHideDelayMs", "3000"))
+        var hudMs = parseInt(Hub.getSetting("hudHideDelayMs", "3000"))
         Theme.hudHideDelayMs = isNaN(hudMs) ? 3000 : hudMs
 
-        var bd = hub.getSetting("blurDisabled", "0")
+        var bd = Hub.getSetting("blurDisabled", "0")
         Theme.blurDisabled = (bd === "1")
 
-        var rm = hub.getSetting("reducedMotion", "0")
+        var rm = Hub.getSetting("reducedMotion", "0")
         Theme.reducedMotion = (rm === "1")
 
-        player.setToneMode(hub.getSetting("toneMode", "standard") || "standard")
-        player.setToneMapping(hub.getSetting("toneMapping", "spline") || "spline")
-        player.setGamutMode(hub.getSetting("gamutMode", "perceptual") || "perceptual")
-        player.setDisplayColorMode(hub.getSetting("displayColorMode", "auto") || "auto")
-        player.setDisplayPrimaries(hub.getSetting("displayPrimaries", "auto") || "auto")
-        player.setDisplayTrc(hub.getSetting("displayTrc", "auto") || "auto")
-        player.setCustomIccPath(hub.getSetting("customIccPath", "") || "")
-        player.setFilmGamutMode(hub.getSetting("filmGamutMode", "reference") || "reference")
-        player.setSourcePrimariesOverride(hub.getSetting("sourcePrimariesOverride", "auto") || "auto")
-        player.setShaderPreset(hub.getSetting("shaderPreset", "none") || "none")
-        player.setInterpolationMode(hub.getSetting("interpolationMode", "off") || "off")
+        Player.setToneMode(Hub.getSetting("toneMode", "standard") || "standard")
+        Player.setToneMapping(Hub.getSetting("toneMapping", "spline") || "spline")
+        Player.setGamutMode(Hub.getSetting("gamutMode", "perceptual") || "perceptual")
+        Player.setDisplayColorMode(Hub.getSetting("displayColorMode", "auto") || "auto")
+        Player.setDisplayPrimaries(Hub.getSetting("displayPrimaries", "auto") || "auto")
+        Player.setDisplayTrc(Hub.getSetting("displayTrc", "auto") || "auto")
+        Player.setCustomIccPath(Hub.getSetting("customIccPath", "") || "")
+        Player.setFilmGamutMode(Hub.getSetting("filmGamutMode", "reference") || "reference")
+        Player.setSourcePrimariesOverride(Hub.getSetting("sourcePrimariesOverride", "auto") || "auto")
+        Player.setShaderPreset(Hub.getSetting("shaderPreset", "none") || "none")
+        Player.setInterpolationMode(Hub.getSetting("interpolationMode", "off") || "off")
 
-        var enh = hub.getSetting("enhanceEnabled", "0")
-        player.setEnhanceEnabled(enh === "1")
-        var enhStr = parseFloat(hub.getSetting("enhanceStrength", "0.50"))
-        player.setEnhanceStrength(isNaN(enhStr) ? 0.50 : enhStr)
+        var enh = Hub.getSetting("enhanceEnabled", "0")
+        Player.setEnhanceEnabled(enh === "1")
+        var enhStr = parseFloat(Hub.getSetting("enhanceStrength", "0.50"))
+        Player.setEnhanceStrength(isNaN(enhStr) ? 0.50 : enhStr)
 
-        var sdr = hub.getSetting("sdrToHdrEnabled", "0")
-        player.setSdrToHdrEnabled(sdr === "1")
-        var sdrPeak = parseInt(hub.getSetting("sdrToHdrPeak", "500"))
-        player.setSdrToHdrPeak(isNaN(sdrPeak) ? 500 : sdrPeak)
+        var sdr = Hub.getSetting("sdrToHdrEnabled", "0")
+        Player.setSdrToHdrEnabled(sdr === "1")
+        var sdrPeak = parseInt(Hub.getSetting("sdrToHdrPeak", "500"))
+        Player.setSdrToHdrPeak(isNaN(sdrPeak) ? 500 : sdrPeak)
 
-        var sat = parseInt(hub.getSetting("hdrSaturation", "0"))
-        player.setHdrSaturation(isNaN(sat) ? 0 : sat)
+        var sat = parseInt(Hub.getSetting("hdrSaturation", "0"))
+        Player.setHdrSaturation(isNaN(sat) ? 0 : sat)
 
-        var step = parseInt(hub.getSetting("seekStepSec", "10"))
-        player.setSeekStepSec((!isNaN(step) && step >= 2) ? step : 10)
+        var step = parseInt(Hub.getSetting("seekStepSec", "10"))
+        Player.setSeekStepSec((!isNaN(step) && step >= 2) ? step : 10)
 
-        player.setEndAction(hub.getSetting("endAction", "pause") || "pause")
-        player.setScreenshotMode(hub.getSetting("screenshotMode", "save") || "save")
-        player.setScreenshotFormat(hub.getSetting("screenshotFormat", "png") || "png")
-        player.setScreenshotDir(hub.getSetting("screenshotDir", "") || "")
-        player.setSubCodepage(hub.getSetting("subCodepage", "auto") || "auto")
-        player.setPreferredAudioLang(hub.getSetting("preferredAudioLang", "ja,jpn,zh,chi,en,eng") || "ja,jpn,zh,chi,en,eng")
-        player.setPreferredSubLang(hub.getSetting("preferredSubLang", "zh,chi,chs,cht,zho,en,eng") || "zh,chi,chs,cht,zho,en,eng")
-        var locMb = parseInt(hub.getSetting("localCacheMB", "64"))
-        player.setLocalCacheMB(!isNaN(locMb) ? locMb : 64)
-        var remMb = parseInt(hub.getSetting("remoteCacheMB", "192"))
-        player.setRemoteCacheMB(!isNaN(remMb) ? remMb : 192)
+        Player.setEndAction(Hub.getSetting("endAction", "pause") || "pause")
+        Player.setScreenshotMode(Hub.getSetting("screenshotMode", "save") || "save")
+        Player.setScreenshotFormat(Hub.getSetting("screenshotFormat", "png") || "png")
+        Player.setScreenshotDir(Hub.getSetting("screenshotDir", "") || "")
+        Player.setSubCodepage(Hub.getSetting("subCodepage", "auto") || "auto")
+        Player.setPreferredAudioLang(Hub.getSetting("preferredAudioLang", "ja,jpn,zh,chi,en,eng") || "ja,jpn,zh,chi,en,eng")
+        Player.setPreferredSubLang(Hub.getSetting("preferredSubLang", "zh,chi,chs,cht,zho,en,eng") || "zh,chi,chs,cht,zho,en,eng")
+        var locMb = parseInt(Hub.getSetting("localCacheMB", "64"))
+        Player.setLocalCacheMB(!isNaN(locMb) ? locMb : 64)
+        var remMb = parseInt(Hub.getSetting("remoteCacheMB", "192"))
+        Player.setRemoteCacheMB(!isNaN(remMb) ? remMb : 192)
 
-        player.setHdrSubtitleDim(hub.getSetting("hdrSubtitleDim", "1") !== "0")
-        player.setSubAssPreserve(hub.getSetting("subAssPreserve", "1") !== "0")
+        Player.setHdrSubtitleDim(Hub.getSetting("hdrSubtitleDim", "1") !== "0")
+        Player.setSubAssPreserve(Hub.getSetting("subAssPreserve", "1") !== "0")
 
-        var sc = parseFloat(hub.getSetting("subScale", "1.0"))
-        player.setSubScale((!isNaN(sc) && sc >= 0.4) ? sc : 1.0)
-        var spPos = parseInt(hub.getSetting("subPos", "96"))
-        player.setSubPos((!isNaN(spPos) && spPos >= 10) ? spPos : 96)
-        player.setSubFont(hub.getSetting("subFont", "Noto Sans CJK SC") || "Noto Sans CJK SC")
-        player.setSubColor(hub.getSetting("subColor", "#FFFFFF") || "#FFFFFF")
-        var sBorder = parseFloat(hub.getSetting("subBorderSize", "2.5"))
-        player.setSubBorderSize(isNaN(sBorder) ? 2.5 : sBorder)
-        var sBg = parseFloat(hub.getSetting("subBgOpacity", "0.0"))
-        player.setSubBgOpacity(isNaN(sBg) ? 0.0 : sBg)
-        player.setSecondarySubPos(hub.getSetting("secondarySubPos", "top") || "top")
+        var sc = parseFloat(Hub.getSetting("subScale", "1.0"))
+        Player.setSubScale((!isNaN(sc) && sc >= 0.4) ? sc : 1.0)
+        var spPos = parseInt(Hub.getSetting("subPos", "96"))
+        Player.setSubPos((!isNaN(spPos) && spPos >= 10) ? spPos : 96)
+        Player.setSubFont(Hub.getSetting("subFont", "Noto Sans CJK SC") || "Noto Sans CJK SC")
+        Player.setSubColor(Hub.getSetting("subColor", "#FFFFFF") || "#FFFFFF")
+        var sBorder = parseFloat(Hub.getSetting("subBorderSize", "2.5"))
+        Player.setSubBorderSize(isNaN(sBorder) ? 2.5 : sBorder)
+        var sBg = parseFloat(Hub.getSetting("subBgOpacity", "0.0"))
+        Player.setSubBgOpacity(isNaN(sBg) ? 0.0 : sBg)
+        Player.setSecondarySubPos(Hub.getSetting("secondarySubPos", "top") || "top")
 
-        player.setHwdecEnabled(hub.getSetting("hwdecEnabled", "1") !== "0")
-        player.setAutoPlayNext(hub.getSetting("autoPlayNext", "1") !== "0")
-        player.setReplayGainMode(hub.getSetting("replayGainMode", "no") || "no")
+        Player.setHwdecEnabled(Hub.getSetting("hwdecEnabled", "1") !== "0")
+        Player.setAutoPlayNext(Hub.getSetting("autoPlayNext", "1") !== "0")
+        Player.setReplayGainMode(Hub.getSetting("replayGainMode", "no") || "no")
 
-        var savedShaders = hub.getSetting("activeCustomShaders", "")
+        var savedShaders = Hub.getSetting("activeCustomShaders", "")
         if (savedShaders.length > 0) {
-            player.setActiveCustomShaders(savedShaders.split(",").filter(function(s) { return s.length > 0 }))
+            Player.setActiveCustomShaders(savedShaders.split(",").filter(function(s) { return s.length > 0 }))
         } else {
-            player.setActiveCustomShaders([])
+            Player.setActiveCustomShaders([])
         }
 
-        var savedAudioDev = hub.getSetting("audioDevice", "auto") || "auto"
-        player.selectAudioDevice(savedAudioDev)
-        pipewire.selectedSink = savedAudioDev
+        var savedAudioDev = Hub.getSetting("audioDevice", "auto") || "auto"
+        Player.selectAudioDevice(savedAudioDev)
+        PipeWire.selectedSink = savedAudioDev
 
-        pipewire.spatialProfile = hub.getSetting("spatialProfile", "stereo") || "stereo"
-        pipewire.passthroughEnabled = (hub.getSetting("passthrough", "0") === "1")
-        pipewire.nightModeEnabled = (hub.getSetting("nightMode", "0") === "1")
-        pipewire.loudnormEnabled = (hub.getSetting("loudnorm", "0") === "1")
-        pipewire.soxrEnabled = (hub.getSetting("soxr", "0") === "1")
-        var db = parseFloat(hub.getSetting("dialogueBoostDb", "0.0"))
-        pipewire.dialogueBoostDb = isNaN(db) ? 0.0 : db
+        PipeWire.spatialProfile = Hub.getSetting("spatialProfile", "stereo") || "stereo"
+        PipeWire.passthroughEnabled = (Hub.getSetting("passthrough", "0") === "1")
+        PipeWire.nightModeEnabled = (Hub.getSetting("nightMode", "0") === "1")
+        PipeWire.loudnormEnabled = (Hub.getSetting("loudnorm", "0") === "1")
+        PipeWire.soxrEnabled = (Hub.getSetting("soxr", "0") === "1")
+        var db = parseFloat(Hub.getSetting("dialogueBoostDb", "0.0"))
+        PipeWire.dialogueBoostDb = isNaN(db) ? 0.0 : db
 
-        player.endSettingsRestore()
+        Player.endSettingsRestore()
     }
 
     Timer {
@@ -324,17 +326,17 @@ Window {
     }
 
     Connections {
-        target: desktop
+        target: Desktop
         function onSystemDarkChanged() {
             if (Theme.themePreference === "system") {
-                Theme.darkMode = desktop.systemDark
+                Theme.darkMode = Desktop.systemDark
             }
         }
         function onActionMessage(msg, isError) { win.showToast(msg, isError) }
     }
 
     Connections {
-        target: hub
+        target: Hub
         function onSettingsLoaded() { win.applyPersistedSettings() }
         function onToastMessage(msg, isError) { win.showToast(msg, isError) }
         function onResolvedStreamReady(path, resumeSec, title, httpHeaders, sourceId) {
@@ -345,19 +347,19 @@ Window {
     }
 
     Connections {
-        target: player
+        target: Player
         function onMediaStateChanged() {
-            if (!player.hasMedia) {
+            if (!Player.hasMedia) {
                 win.lastLoadedMediaPath = ""
                 return
             }
-            if (player.currentPath !== win.lastLoadedMediaPath) {
-                win.lastLoadedMediaPath = player.currentPath
+            if (Player.currentPath !== win.lastLoadedMediaPath) {
+                win.lastLoadedMediaPath = Player.currentPath
                 win.currentRoute = "player"
             }
         }
         function onClosePlayerRequested() {
-            player.stop()
+            Player.stop()
             win.currentRoute = "library"
         }
         function onQueueRemoteItemRequested(path, title, sourceId) {
@@ -366,11 +368,11 @@ Window {
     }
 
     Connections {
-        target: verifyServer
+        target: VerifyServer
         function onUiRouteRequested(route) {
-            if (route === "theme:light") { Theme.applyThemePreference("light", desktop.systemDark); return }
-            if (route === "theme:dark") { Theme.applyThemePreference("dark", desktop.systemDark); return }
-            if (route === "theme:system") { Theme.applyThemePreference("system", desktop.systemDark); return }
+            if (route === "theme:light") { Theme.applyThemePreference("light", Desktop.systemDark); return }
+            if (route === "theme:dark") { Theme.applyThemePreference("dark", Desktop.systemDark); return }
+            if (route === "theme:system") { Theme.applyThemePreference("system", Desktop.systemDark); return }
             if (route === "tickets:archive" || route === "tickets:folia" || route === "tickets:folia_film" || route === "tickets:mosaic") {
                 win.dismissTicketForge()
                 win.currentRoute = "tickets"
@@ -399,10 +401,10 @@ Window {
             }
             if (route.indexOf("tickets:forge") === 0) {
                 var sub = route.split(":")[2] || ""
-                var lib = hub.allLibraryItems.length > 0 ? hub.allLibraryItems : hub.libraryItems
+                var lib = Hub.allLibraryItems.length > 0 ? Hub.allLibraryItems : Hub.libraryItems
                 var first = (lib && lib.length > 0) ? lib[0] : null
-                var fp = first ? (first.path || "") : (player.currentPath || "")
-                var ft = first ? (first.title || "未命名影片") : (player.mediaTitle || "未命名影片")
+                var fp = first ? (first.path || "") : (Player.currentPath || "")
+                var ft = first ? (first.title || "未命名影片") : (Player.mediaTitle || "未命名影片")
                 win.openTicketForge(fp, ft, "1080P · HEVC 10-bit · FLAC 24-bit", 0, 120.0, "")
                 var tf = forgeLoader.item
                 if (!tf) return
@@ -446,7 +448,7 @@ Window {
             }
         }
         function onUiThemeRequested(mode) {
-            Theme.applyThemePreference(mode, desktop.systemDark)
+            Theme.applyThemePreference(mode, Desktop.systemDark)
         }
         function onUiOverlayRequested(overlay, visible) {
             if (overlay === "chrome") playerView.chromeVisible = visible
@@ -474,58 +476,58 @@ Window {
         onActivated: openUrlModal.showModal()
     }
     Shortcut { sequence: "Shift+I";     enabled: win.playerShortcutsReady; onActivated: playerView.showStatsOverlay = !playerView.showStatsOverlay }
-    Shortcut { sequence: "PgUp";        enabled: win.playerShortcutsReady; onActivated: { if (player.isLiveStream) player.playPrevInQueue(); else player.prevChapter() } }
-    Shortcut { sequence: "PgDown";      enabled: win.playerShortcutsReady; onActivated: { if (player.isLiveStream) player.playNextInQueue(); else player.nextChapter() } }
-    Shortcut { sequence: "Space";       enabled: win.playerShortcutsReady; onActivated: { player.togglePause(); playerView.pokeChrome() } }
-    Shortcut { sequence: "K";           enabled: win.playerShortcutsReady; onActivated: { player.togglePause(); playerView.pokeChrome() } }
-    Shortcut { sequence: "J";           enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec); playerView.triggerSeekFlash(-player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "L";           enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec); playerView.triggerSeekFlash(player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "Left";        enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec); playerView.triggerSeekFlash(-player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "Right";       enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec); playerView.triggerSeekFlash(player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "Shift+Left";  enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(-player.seekStepSec * 3); playerView.triggerSeekFlash(-player.seekStepSec * 3); playerView.pokeChrome() } }
-    Shortcut { sequence: "Shift+Right"; enabled: win.playerShortcutsReady; onActivated: { player.seekRelative(player.seekStepSec * 3); playerView.triggerSeekFlash(player.seekStepSec * 3); playerView.pokeChrome() } }
-    Shortcut { sequence: "Home";        enabled: win.playerShortcutsReady; onActivated: { player.seekAbsolute(0); player.clearResumeHint(); playerView.pokeChrome() } }
-    Shortcut { sequence: "End";         enabled: win.playerShortcutsReady; onActivated: { if (player.duration > 10) player.seekAbsolute(player.duration - 5); playerView.pokeChrome() } }
-    Shortcut { sequence: "Up";          enabled: win.playerShortcutsReady; onActivated: { player.setVolume(player.volume + 5); playerView.pokeChrome() } }
-    Shortcut { sequence: "Down";        enabled: win.playerShortcutsReady; onActivated: { player.setVolume(player.volume - 5); playerView.pokeChrome() } }
-    Shortcut { sequence: "[";           enabled: win.playerShortcutsReady; onActivated: { player.setSpeed(Math.round((player.speed - 0.1) * 10) / 10); playerView.pokeChrome() } }
-    Shortcut { sequence: "]";           enabled: win.playerShortcutsReady; onActivated: { player.setSpeed(Math.round((player.speed + 0.1) * 10) / 10); playerView.pokeChrome() } }
-    Shortcut { sequence: "Backspace";   enabled: win.playerShortcutsReady; onActivated: { player.setSpeed(1.0); playerView.pokeChrome() } }
+    Shortcut { sequence: "PgUp";        enabled: win.playerShortcutsReady; onActivated: { if (Player.isLiveStream) Player.playPrevInQueue(); else Player.prevChapter() } }
+    Shortcut { sequence: "PgDown";      enabled: win.playerShortcutsReady; onActivated: { if (Player.isLiveStream) Player.playNextInQueue(); else Player.nextChapter() } }
+    Shortcut { sequence: "Space";       enabled: win.playerShortcutsReady; onActivated: { Player.togglePause(); playerView.pokeChrome() } }
+    Shortcut { sequence: "K";           enabled: win.playerShortcutsReady; onActivated: { Player.togglePause(); playerView.pokeChrome() } }
+    Shortcut { sequence: "J";           enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec); playerView.triggerSeekFlash(-Player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "L";           enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(Player.seekStepSec); playerView.triggerSeekFlash(Player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "Left";        enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec); playerView.triggerSeekFlash(-Player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "Right";       enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(Player.seekStepSec); playerView.triggerSeekFlash(Player.seekStepSec); playerView.pokeChrome() } }
+    Shortcut { sequence: "Shift+Left";  enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec * 3); playerView.triggerSeekFlash(-Player.seekStepSec * 3); playerView.pokeChrome() } }
+    Shortcut { sequence: "Shift+Right"; enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(Player.seekStepSec * 3); playerView.triggerSeekFlash(Player.seekStepSec * 3); playerView.pokeChrome() } }
+    Shortcut { sequence: "Home";        enabled: win.playerShortcutsReady; onActivated: { Player.seekAbsolute(0); Player.clearResumeHint(); playerView.pokeChrome() } }
+    Shortcut { sequence: "End";         enabled: win.playerShortcutsReady; onActivated: { if (Player.duration > 10) Player.seekAbsolute(Player.duration - 5); playerView.pokeChrome() } }
+    Shortcut { sequence: "Up";          enabled: win.playerShortcutsReady; onActivated: { Player.setVolume(Player.volume + 5); playerView.pokeChrome() } }
+    Shortcut { sequence: "Down";        enabled: win.playerShortcutsReady; onActivated: { Player.setVolume(Player.volume - 5); playerView.pokeChrome() } }
+    Shortcut { sequence: "[";           enabled: win.playerShortcutsReady; onActivated: { Player.setSpeed(Math.round((Player.speed - 0.1) * 10) / 10); playerView.pokeChrome() } }
+    Shortcut { sequence: "]";           enabled: win.playerShortcutsReady; onActivated: { Player.setSpeed(Math.round((Player.speed + 0.1) * 10) / 10); playerView.pokeChrome() } }
+    Shortcut { sequence: "Backspace";   enabled: win.playerShortcutsReady; onActivated: { Player.setSpeed(1.0); playerView.pokeChrome() } }
     Shortcut { sequence: "F";           enabled: win.playerShortcutsReady; onActivated: win.toggleFullscreenMode() }
-    Shortcut { sequence: "M";           enabled: win.playerShortcutsReady; onActivated: { player.setMuted(!player.muted); playerView.pokeChrome() } }
+    Shortcut { sequence: "M";           enabled: win.playerShortcutsReady; onActivated: { Player.setMuted(!Player.muted); playerView.pokeChrome() } }
     Shortcut { sequence: "I";           enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("info") }
     Shortcut { sequence: "H";           enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("hdr") }
     Shortcut { sequence: "P";           enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("queue") }
-    Shortcut { sequence: "B";           enabled: win.playerShortcutsReady; onActivated: { player.setAbSplitEnabled(!player.abSplitEnabled); playerView.pokeChrome() } }
-    Shortcut { sequence: "Shift+L";     enabled: win.playerShortcutsReady; onActivated: { player.cycleAbLoop(); playerView.pokeChrome() } }
-    Shortcut { sequence: "Alt+L";       enabled: win.playerShortcutsReady; onActivated: { player.clearAbLoop(); playerView.pokeChrome() } }
-    Shortcut { sequence: "Alt+T";       enabled: win.playerShortcutsReady; onActivated: { win.alwaysOnTop = !win.alwaysOnTop; player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶") } }
-    Shortcut { sequence: "G";           enabled: win.playerShortcutsReady; onActivated: { player.setHdrAnalysisMode((player.hdrAnalysisMode + 1) % 4); playerView.pokeChrome() } }
+    Shortcut { sequence: "B";           enabled: win.playerShortcutsReady; onActivated: { Player.setAbSplitEnabled(!Player.abSplitEnabled); playerView.pokeChrome() } }
+    Shortcut { sequence: "Shift+L";     enabled: win.playerShortcutsReady; onActivated: { Player.cycleAbLoop(); playerView.pokeChrome() } }
+    Shortcut { sequence: "Alt+L";       enabled: win.playerShortcutsReady; onActivated: { Player.clearAbLoop(); playerView.pokeChrome() } }
+    Shortcut { sequence: "Alt+T";       enabled: win.playerShortcutsReady; onActivated: { win.alwaysOnTop = !win.alwaysOnTop; Player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶") } }
+    Shortcut { sequence: "G";           enabled: win.playerShortcutsReady; onActivated: { Player.setHdrAnalysisMode((Player.hdrAnalysisMode + 1) % 4); playerView.pokeChrome() } }
     Shortcut { sequence: "Shift+G";     enabled: win.playerShortcutsReady; onActivated: playerView.captureScrapbookMoment() }
     Shortcut { sequence: "Shift+N";     enabled: win.playerShortcutsReady; onActivated: {
-        var next = !pipewire.nightModeEnabled
-        pipewire.nightModeEnabled = next
-        hub.setSetting("nightMode", next ? "1" : "0")
-        player.showOsd(next ? "深夜独映模式已开启 · 动态压限 + 对白增强" : "已退出深夜独映模式")
+        var next = !PipeWire.nightModeEnabled
+        PipeWire.nightModeEnabled = next
+        Hub.setSetting("nightMode", next ? "1" : "0")
+        Player.showOsd(next ? "深夜独映模式已开启 · 动态压限 + 对白增强" : "已退出深夜独映模式")
     } }
-    Shortcut { sequence: "S";           enabled: win.playerShortcutsReady; onActivated: player.takeScreenshot("") }
-    Shortcut { sequence: ".";           enabled: win.playerShortcutsReady; onActivated: { player.frameStep(); playerView.pokeChrome() } }
-    Shortcut { sequence: ",";           enabled: win.playerShortcutsReady; onActivated: { player.frameBackStep(); playerView.pokeChrome() } }
+    Shortcut { sequence: "S";           enabled: win.playerShortcutsReady; onActivated: Player.takeScreenshot("") }
+    Shortcut { sequence: ".";           enabled: win.playerShortcutsReady; onActivated: { Player.frameStep(); playerView.pokeChrome() } }
+    Shortcut { sequence: ",";           enabled: win.playerShortcutsReady; onActivated: { Player.frameBackStep(); playerView.pokeChrome() } }
     // 0..9 jump to 0%..90% of video; Alt+0..3 select HDR optical scope modes directly
-    Shortcut { sequence: "0"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.0) }
-    Shortcut { sequence: "1"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.1) }
-    Shortcut { sequence: "2"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.2) }
-    Shortcut { sequence: "3"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.3) }
-    Shortcut { sequence: "4"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.4) }
-    Shortcut { sequence: "5"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.5) }
-    Shortcut { sequence: "6"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.6) }
-    Shortcut { sequence: "7"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.7) }
-    Shortcut { sequence: "8"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.8) }
-    Shortcut { sequence: "9"; enabled: win.playerShortcutsReady; onActivated: player.seekFraction(0.9) }
-    Shortcut { sequence: "Alt+0"; enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(0) }
-    Shortcut { sequence: "Alt+1"; enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(1) }
-    Shortcut { sequence: "Alt+2"; enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(2) }
-    Shortcut { sequence: "Alt+3"; enabled: win.playerShortcutsReady; onActivated: player.setHdrAnalysisMode(3) }
+    Shortcut { sequence: "0"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.0) }
+    Shortcut { sequence: "1"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.1) }
+    Shortcut { sequence: "2"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.2) }
+    Shortcut { sequence: "3"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.3) }
+    Shortcut { sequence: "4"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.4) }
+    Shortcut { sequence: "5"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.5) }
+    Shortcut { sequence: "6"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.6) }
+    Shortcut { sequence: "7"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.7) }
+    Shortcut { sequence: "8"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.8) }
+    Shortcut { sequence: "9"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.9) }
+    Shortcut { sequence: "Alt+0"; enabled: win.playerShortcutsReady; onActivated: Player.setHdrAnalysisMode(0) }
+    Shortcut { sequence: "Alt+1"; enabled: win.playerShortcutsReady; onActivated: Player.setHdrAnalysisMode(1) }
+    Shortcut { sequence: "Alt+2"; enabled: win.playerShortcutsReady; onActivated: Player.setHdrAnalysisMode(2) }
+    Shortcut { sequence: "Alt+3"; enabled: win.playerShortcutsReady; onActivated: Player.setHdrAnalysisMode(3) }
     Shortcut {
         sequence: "Escape"
         onActivated: {
@@ -561,8 +563,8 @@ Window {
         onDropped: function(drop) {
             if (!drop.hasUrls || drop.urls.length === 0) return
             var first = drop.urls[0].toString()
-            if (win.isSubtitleFile(first) && player.hasMedia) {
-                player.addExternalSubtitle(first)
+            if (win.isSubtitleFile(first) && Player.hasMedia) {
+                Player.addExternalSubtitle(first)
                 win.showToast("已加载外挂字幕", false)
             } else {
                 win.openAndPlay(first, 0, false, "", [], 0, false)
@@ -591,7 +593,7 @@ Window {
             onToggleFullscreen: win.toggleFullscreenMode()
             onToggleAlwaysOnTop: {
                 win.alwaysOnTop = !win.alwaysOnTop
-                player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶")
+                Player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶")
             }
             onOpenFileRequested: fileDialog.open()
             onOpenTicketModal: function(path, title, specs, sourceId, ts) {
@@ -670,9 +672,9 @@ Window {
                     onPlayQueue: function(items, startIdx) {
                         win.playQueueItems(items, startIdx)
                     }
-                    onScanRequested: function(folderPath) { hub.scanFolder(folderPath) }
+                    onScanRequested: function(folderPath) { Hub.scanFolder(folderPath) }
                     onIndexDialoguesRequested: {
-                        hub.indexDialogues()
+                        Hub.indexDialogues()
                         win.showToast("正在扫描片库字幕建立台词瞬移索引…", false)
                     }
                     onOpenFileRequested: fileDialog.open()
@@ -689,19 +691,19 @@ Window {
                             "移除目录",
                             function() {
                                 if (win.activeFolderFilter === folderPath) win.activeFolderFilter = ""
-                                hub.removeFolderBookmark(folderPath, true)
+                                Hub.removeFolderBookmark(folderPath, true)
                             }
                         )
                     }
                     onFilterChanged: function(f) { win.activeLibFilter = f }
                     onConfirmDeleteMedia: function(path, title) {
                         confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
-                            hub.deleteMediaItem(path)
+                            Hub.deleteMediaItem(path)
                         })
                     }
                     onConfirmDeleteTicket: function(id, title) {
                         confirmDlg.ask("删除观影票根", "确定删除纪念票根「" + title + "」？", "删除", function() {
-                            hub.deleteTicket(id)
+                            Hub.deleteTicket(id)
                         })
                     }
                     onPosterContextMenuRequested: function(gx, gy, item) {
@@ -720,7 +722,7 @@ Window {
                     }
                     onConfirmDeleteSource: function(id, name) {
                         confirmDlg.ask("删除媒体服务器", "确定删除服务器「" + name + "」及其保存的认证凭据？", "删除", function() {
-                            hub.deleteRemoteSource(id)
+                            Hub.deleteRemoteSource(id)
                         })
                     }
                 }
@@ -741,14 +743,14 @@ Window {
                         var snapDur = item.durationSec || 0
                         var snapSid = item.sourceId || 0
                         var snapWatched = !!item.isWatched
-                        hub.removeHistory(snapPath)
+                        Hub.removeHistory(snapPath)
                         win.showUndoToast("已移除「" + snapTitle + "」的观看记录", "撤销", function() {
-                            hub.saveProgress(snapPath, snapTitle, snapPos, snapDur, snapSid, snapWatched)
-                            hub.refreshHistory()
+                            Hub.saveProgress(snapPath, snapTitle, snapPos, snapDur, snapSid, snapWatched)
+                            Hub.refreshHistory()
                         })
                     }
                     onConfirmClearHistory: confirmDlg.ask("清空播放记录", "确定清空所有历史观看进度？此操作不可撤销。", "全部清空", function() {
-                        hub.clearHistory()
+                        Hub.clearHistory()
                     })
                 }
             }
@@ -769,7 +771,7 @@ Window {
                     }
                     onConfirmDeleteMedia: function(path, title) {
                         confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
-                            hub.deleteMediaItem(path)
+                            Hub.deleteMediaItem(path)
                         })
                     }
                 }
@@ -788,7 +790,7 @@ Window {
                     }
                     onConfirmDeleteTicket: function(id, title) {
                         confirmDlg.ask("删除观影票根", "确定删除纪念票根「" + title + "」？", "删除", function() {
-                            hub.deleteTicket(id)
+                            Hub.deleteTicket(id)
                         })
                     }
                     onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
@@ -805,8 +807,8 @@ Window {
                     onPlayChannel: function(url, name, userAgent, referrer) {
                         var chPaths = [], chTitles = [], startIdx = 0
                         var ua = userAgent || "", ref = referrer || ""
-                        for (var i = 0; i < hub.iptvChannels.length; ++i) {
-                            var ch = hub.iptvChannels[i]
+                        for (var i = 0; i < Hub.iptvChannels.length; ++i) {
+                            var ch = Hub.iptvChannels[i]
                             chPaths.push(ch.url)
                             chTitles.push(ch.name)
                             if (ch.url === url) {
@@ -816,11 +818,11 @@ Window {
                             }
                         }
                         var headers = win.buildIptvHeaders(ua, ref)
-                        if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], headers)
+                        if (chPaths.length > 0) Player.setQueue(chPaths, chTitles, startIdx, [], headers)
                         win.openAndPlay(url, 0, false, name, headers, 0, true)
                     }
                     onConfirmClearIptv: confirmDlg.ask("清空直播频道", "确定清空全部已导入的 IPTV 频道？", "全部清空", function() {
-                        hub.clearIptv()
+                        Hub.clearIptv()
                     })
                 }
             }
@@ -835,7 +837,7 @@ Window {
                         "恢复默认设置",
                         "确定将所有外观、HDR 观感、快捷键和播放设置恢复默认值？（片库、收藏、服务器和票根不受影响）",
                         "恢复默认",
-                        function() { hub.resetSettings() }
+                        function() { Hub.resetSettings() }
                     )
                 }
             }
@@ -866,7 +868,7 @@ Window {
                         if (q.length > 0 && win.currentRoute !== "library") {
                             win.currentRoute = "library"
                         } else {
-                            hub.refreshLibrary(q, win.activeLibFilter, win.activeFolderFilter)
+                            Hub.refreshLibrary(q, win.activeLibFilter, win.activeFolderFilter)
                         }
                     }
                 }
@@ -882,14 +884,14 @@ Window {
                 onQuickPlayChannel: function(ch) {
                     if (!ch || !ch.url) return
                     var chPaths = [], chTitles = [], startIdx = 0
-                    for (var i = 0; i < hub.iptvChannels.length; ++i) {
-                        var c = hub.iptvChannels[i]
+                    for (var i = 0; i < Hub.iptvChannels.length; ++i) {
+                        var c = Hub.iptvChannels[i]
                         chPaths.push(c.url)
                         chTitles.push(c.name)
                         if (c.url === ch.url) startIdx = i
                     }
                     var headers = win.buildIptvHeaders(ch.userAgent || "", ch.referrer || "")
-                    if (chPaths.length > 0) player.setQueue(chPaths, chTitles, startIdx, [], headers)
+                    if (chPaths.length > 0) Player.setQueue(chPaths, chTitles, startIdx, [], headers)
                     win.openAndPlay(ch.url, 0, false, ch.name || "", headers, 0, true)
                 }
                 onQuickJumpDialogue: function(hit) {
@@ -900,9 +902,9 @@ Window {
                 onCommandTriggered: function(cmdId) {
                     if (cmdId === "open_file") fileDialog.open()
                     else if (cmdId === "open_url") openUrlModal.showModal()
-                    else if (cmdId === "index_dialogues") { hub.indexDialogues(); win.showToast("正在扫描片库字幕建立台词索引…", false) }
-                    else if (cmdId === "theme_dark") { Theme.applyThemePreference("dark", desktop.systemDark); hub.setSetting("themePreference", "dark"); hub.setSetting("darkMode", "1") }
-                    else if (cmdId === "theme_light") { Theme.applyThemePreference("light", desktop.systemDark); hub.setSetting("themePreference", "light"); hub.setSetting("darkMode", "0") }
+                    else if (cmdId === "index_dialogues") { Hub.indexDialogues(); win.showToast("正在扫描片库字幕建立台词索引…", false) }
+                    else if (cmdId === "theme_dark") { Theme.applyThemePreference("dark", Desktop.systemDark); Hub.setSetting("themePreference", "dark"); Hub.setSetting("darkMode", "1") }
+                    else if (cmdId === "theme_light") { Theme.applyThemePreference("light", Desktop.systemDark); Hub.setSetting("themePreference", "light"); Hub.setSetting("darkMode", "0") }
                     else if (cmdId === "route_settings_shortcuts") { win.activeSettingsSection = "shortcuts"; win.currentRoute = "settings" }
                     else if (cmdId === "route_settings_hw") { win.activeSettingsSection = "library"; win.currentRoute = "settings" }
                     else if (cmdId === "route_settings_ai") { win.activeSettingsSection = "ai"; win.currentRoute = "settings" }
@@ -913,7 +915,7 @@ Window {
             Rectangle {
                 id: miniPlayerPill
                 z: 32
-                visible: player.hasMedia && win.currentRoute !== "player"
+                visible: Player.hasMedia && win.currentRoute !== "player"
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 anchors.rightMargin: 20
@@ -942,7 +944,7 @@ Window {
                     height: 2; radius: 1; color: "#28ffffff"
                     Rectangle {
                         height: parent.height; radius: 1; color: "#f3f2ef"
-                        width: parent.width * (player.duration > 0 ? Math.min(1.0, Math.max(0.0, player.position / player.duration)) : 0)
+                        width: parent.width * (Player.duration > 0 ? Math.min(1.0, Math.max(0.0, Player.position / Player.duration)) : 0)
                     }
                 }
 
@@ -955,10 +957,10 @@ Window {
                         width: 28; height: 28; radius: 14
                         color: miniPlayMa.containsMouse ? "#ffffff" : "#e8e8ea"
                         anchors.verticalCenter: parent.verticalCenter
-                        VectorIcon { anchors.centerIn: parent; name: player.paused ? "play" : "pause"; size: 11; color: "#090a0c" }
+                        VectorIcon { anchors.centerIn: parent; name: Player.paused ? "play" : "pause"; size: 11; color: "#090a0c" }
                         MouseArea {
                             id: miniPlayMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            onClicked: player.togglePause()
+                            onClicked: Player.togglePause()
                         }
                     }
 
@@ -968,15 +970,15 @@ Window {
                         spacing: 1
                         Text {
                             width: parent.width
-                            text: player.mediaTitle || "正在播放"
+                            text: Player.mediaTitle || "正在播放"
                             color: "#f5f6f8"; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
                             elide: Text.ElideRight
                         }
                         Text {
                             width: parent.width
-                            text: (player.paused ? "暂停中 · " : (player.isAudioOnly ? "后台无损播放 · " : "播放中 · "))
-                                  + Theme.formatTime(player.position)
-                                  + (player.duration > 0 ? (" / " + Theme.formatTime(player.duration)) : "")
+                            text: (Player.paused ? "暂停中 · " : (Player.isAudioOnly ? "后台无损播放 · " : "播放中 · "))
+                                  + Theme.formatTime(Player.position)
+                                  + (Player.duration > 0 ? (" / " + Theme.formatTime(Player.duration)) : "")
                             color: "#9aa2b1"; font.family: Theme.fontMono; font.pixelSize: 10
                             elide: Text.ElideRight
                         }
@@ -986,7 +988,7 @@ Window {
                         iconName: "close"; compact: true; buttonHeight: 24; onDarkSurface: true
                         tooltip: "停止播放"
                         anchors.verticalCenter: parent.verticalCenter
-                        onClicked: player.stop()
+                        onClicked: Player.stop()
                     }
                 }
             }
@@ -1012,8 +1014,8 @@ Window {
                 })
             }
             onForgingCompleted: function() {
-                hub.refreshTickets()
-                hub.refreshScrapbook()
+                Hub.refreshTickets()
+                Hub.refreshScrapbook()
                 if (ticketsLoader.item) {
                     ticketsLoader.item.receiveIncomingTicket()
                 }

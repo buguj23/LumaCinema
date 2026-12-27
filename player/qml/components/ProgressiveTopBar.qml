@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import QtQuick.Window
 
 // LumaCinema v0.4 — Floating Cinema Atelier Top Navigation Bar (52px)
@@ -445,9 +447,9 @@ Item {
             tooltipBelow: true
             onClicked: {
                 var next = Theme.darkMode ? "light" : "dark"
-                Theme.applyThemePreference(next, desktop.systemDark)
-                hub.setSetting("themePreference", next)
-                hub.setSetting("darkMode", Theme.darkMode ? "1" : "0")
+                Theme.applyThemePreference(next, Desktop.systemDark)
+                Hub.setSetting("themePreference", next)
+                Hub.setSetting("darkMode", Theme.darkMode ? "1" : "0")
             }
         }
         IconButton {

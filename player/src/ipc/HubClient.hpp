@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/QmlSingletonSupport.hpp"
+
 #include "core/MediaLibraryModel.hpp"
 #include "core/SafeDispatch.hpp"
 
@@ -28,6 +30,8 @@ namespace luma {
 // - Resolves ephemeral same-origin auth headers via `sources.resolve_headers` for authenticated replay!
 class HubClient : public QObject {
     Q_OBJECT
+    QML_SINGLETON
+    QML_NAMED_ELEMENT(Hub)
     Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
     Q_PROPERTY(QString socketPath READ socketPath CONSTANT)
     Q_PROPERTY(QVariantList libraryItems READ libraryItems NOTIFY libraryChanged)
@@ -72,9 +76,10 @@ class HubClient : public QObject {
     Q_PROPERTY(QString defaultVideosDir READ defaultVideosDir CONSTANT)
 
 public:
+    LUMA_QML_SINGLETON_INSTANCE(HubClient)
     using Callback = std::function<void(bool ok, const QVariantMap &result)>;
 
-    explicit HubClient(QObject *parent = nullptr);
+    explicit HubClient(QObject *parent);
     ~HubClient() override;
 
     void setSocketPath(const QString &path);

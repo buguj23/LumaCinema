@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // LumaCinema v0.7 — 1:1 port of LBEILC/RhineLabUI's @kitlangton/rolling-number / rolling-text
 // Direction-aware vertical slot-machine rolling transition (460ms, interruptible mid-flight, 0% idle CPU).

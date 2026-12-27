@@ -595,6 +595,7 @@ name = "luma-hub"
 version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "chrono",
  "getrandom 0.4.4",
  "libc",

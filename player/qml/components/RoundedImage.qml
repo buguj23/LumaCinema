@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // Discrete-Bucket RoundedImage — Zero Cache-Thrash on Window Resize + Tight RAM Budget!
 // Maps arbitrary runtime widget sizes to fixed canonical aspect buckets (tiny 16:9, 2:3, 16:9, 1:1)

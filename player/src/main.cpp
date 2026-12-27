@@ -3,6 +3,7 @@
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvVideoItem.hpp"
 #include "ui/RhineArchiveItem.hpp"
+#include "core/AppFonts.hpp"
 #include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/RoundedImageProvider.hpp"
@@ -21,6 +22,7 @@
 #include <QLocalSocket>
 #include <QProcess>
 #include <QQmlApplicationEngine>
+#include <qqml.h>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -81,6 +83,7 @@ void maybeAutoStartHub(const QString &hubSockPath) {
 
 } // namespace
 
+extern void qml_register_types_LumaCinema();
 int main(int argc, char *argv[]) {
 #ifdef Q_OS_UNIX
     // Raise soft RLIMIT_NOFILE from legacy 1024 -> min(hard, 65536) to prevent Vulkan/ORT/large-library FD exhaustion
@@ -208,21 +211,19 @@ int main(int argc, char *argv[]) {
         instanceGuard.startPrimary();
     }
 
-    qmlRegisterType<luma::MpvVideoItem>("LumaCinema", 1, 0, "MpvVideoItem");
-    qmlRegisterType<luma::RhineArchiveItem>("LumaCinema", 1, 0, "RhineArchiveItem");
-
     // CRITICAL LIFETIME ORDER (LOG-01): declare `hub` BEFORE `player` so when main() exits,
     // `~MpvPlayerController()` runs while `hub` is STILL alive to receive flushProgress()!
-    luma::VulkanTelemetry vulkan;
-    luma::PipeWireController pipewire;
-    luma::DisplayColorProbe displayColor;
-    luma::HubClient hub;
+    luma::VulkanTelemetry vulkan(nullptr);
+    luma::PipeWireController pipewire(nullptr);
+    luma::DisplayColorProbe displayColor(nullptr);
+    luma::HubClient hub(nullptr);
     luma::MpvPlayerController player(&vulkan, &pipewire, &displayColor);
-    luma::TicketAudioPlayer ticketAudio;
+    luma::TicketAudioPlayer ticketAudio(nullptr);
     luma::MprisService mpris(&player);
-    luma::DesktopBridge desktop;
-    luma::WaylandNativeBridge waylandBridge;
+    luma::DesktopBridge desktop(nullptr);
+    luma::WaylandNativeBridge waylandBridge(nullptr);
     luma::VerificationServer verifyServer(&player, verifyEnabled, parser.value(verifySockOpt));
+    luma::AppFonts appFontsSingleton(appFonts);
 
     // Auto-start luma-hub daemon on demand when launched outside systemd/run.sh (E2E-01)
     maybeAutoStartHub(hub.socketPath());
@@ -263,20 +264,24 @@ int main(int argc, char *argv[]) {
     QObject::connect(&displayColor, &luma::DisplayColorProbe::profileChanged, &app, syncArtworkColorSpace);
     QObject::connect(&player, &luma::MpvPlayerController::colorManagementChanged, &app, syncArtworkColorSpace);
     engine.addImageProvider(QStringLiteral("rounded"), roundedProvider);
-    engine.rootContext()->setContextProperty(QStringLiteral("appFonts"), appFonts);
-    engine.rootContext()->setContextProperty(QStringLiteral("displayColor"), &displayColor);
-    engine.rootContext()->setContextProperty(QStringLiteral("player"), &player);
-    engine.rootContext()->setContextProperty(QStringLiteral("vulkan"), &vulkan);
-    engine.rootContext()->setContextProperty(QStringLiteral("pipewire"), &pipewire);
-    engine.rootContext()->setContextProperty(QStringLiteral("hub"), &hub);
-    engine.rootContext()->setContextProperty(QStringLiteral("ticketAudio"), &ticketAudio);
-    engine.rootContext()->setContextProperty(QStringLiteral("desktop"), &desktop);
-    engine.rootContext()->setContextProperty(QStringLiteral("waylandBridge"), &waylandBridge);
-    engine.rootContext()->setContextProperty(QStringLiteral("verifyServer"), &verifyServer);
+    // Statically-typed QML singletons (replaces legacy root-context properties so
+    // qmllint resolves every reference and QML has zero unqualified context lookups).
+    appFontsSingleton.setQmlInstance(&appFontsSingleton);
+    displayColor.setQmlInstance(&displayColor);
+    player.setQmlInstance(&player);
+    vulkan.setQmlInstance(&vulkan);
+    pipewire.setQmlInstance(&pipewire);
+    hub.setQmlInstance(&hub);
+    ticketAudio.setQmlInstance(&ticketAudio);
+    desktop.setQmlInstance(&desktop);
+    waylandBridge.setQmlInstance(&waylandBridge);
+    verifyServer.setQmlInstance(&verifyServer);
 
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed,
                      &app, []() { QCoreApplication::exit(-1); }, Qt::QueuedConnection);
 
+    // Ensure C++ singleton/type registrations from qmltyperegistrations.cpp are live before loadFromModule.
+    qml_register_types_LumaCinema();
     engine.loadFromModule(QStringLiteral("LumaCinema"), QStringLiteral("Main"));
 
     QQuickWindow *mainWindow = nullptr;

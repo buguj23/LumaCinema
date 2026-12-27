@@ -152,7 +152,7 @@ void testHubClientDelayedResponseAndStaleOrder() {
         }
     });
 
-    HubClient client;
+    HubClient client(nullptr);
     client.setSocketPath(sockPath);
 
     // Test 1: 1.4s delayed RPC with 4.0s timeout MUST succeed!
@@ -631,7 +631,7 @@ void testHubClientForgeAndAudioRpcs() {
         }
     });
 
-    HubClient client;
+    HubClient client(nullptr);
     client.setSocketPath(sockPath);
 
     // 1. Forge frames stale-order protection & freshDraw seed > 0

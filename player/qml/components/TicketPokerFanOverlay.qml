@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import QtQuick.Layouts
 
 // LumaCinema v0.7 — Museum Cotton-Rag Ticket Extraction & 4 Uniform-Size Poker Fan Cards
@@ -68,9 +70,9 @@ Item {
     readonly property var barcodeList: activeData.barcode || []
     readonly property string stillUrl: liveStillPath.length > 0 ? ("file://" + liveStillPath) : ""
     readonly property bool hasPlayablePath: !!(activeData.path && String(activeData.path).length > 0)
-    readonly property bool isThisAudio: ticketAudio.hasClip && ticketAudio.sourceTicketId === ticketId
-    readonly property bool vinylPlaying: isThisAudio && ticketAudio.playing && lastAudioMode === "vinyl"
-    readonly property bool randomPlaying: isThisAudio && ticketAudio.playing && lastAudioMode === "random"
+    readonly property bool isThisAudio: TicketAudio.hasClip && TicketAudio.sourceTicketId === ticketId
+    readonly property bool vinylPlaying: isThisAudio && TicketAudio.playing && lastAudioMode === "vinyl"
+    readonly property bool randomPlaying: isThisAudio && TicketAudio.playing && lastAudioMode === "random"
 
     // Tactile Museum Paper Palette — dynamically harmonized with the ticket's selected 6-material paper stock!
     readonly property bool isLightPaper: liveMaterial === "swiss" || liveMaterial === "hanken" || liveMaterial === "holo"
@@ -179,7 +181,7 @@ Item {
 
     function persistEdits() {
         if (ticketId <= 0) return
-        hub.updateTicket(ticketId, {
+        Hub.updateTicket(ticketId, {
             title: editTitle.trim() || String(activeData.title || ""),
             rating: editRating,
             note: editNote,
@@ -187,13 +189,13 @@ Item {
             stillPath: liveStillPath,
             timestampSec: liveStillTimestampSec
         })
-        hub.refreshTickets()
+        Hub.refreshTickets()
     }
 
     function switchMaterial(matId) {
         if (liveMaterial === matId) return
         liveMaterial = matId
-        hub.setSetting("ticketTheme", matId)
+        Hub.setSetting("ticketTheme", matId)
         if (!Theme.reducedMotion) {
             pressWipeAnim.stop()
             pressWipeAnim.restart()
@@ -205,13 +207,13 @@ Item {
         if (!hasPlayablePath) return
         var wantRandom = (mode === "random")
         if (!wantRandom && isThisAudio && lastAudioMode === "vinyl") {
-            ticketAudio.togglePlay()
+            TicketAudio.togglePlay()
             return
         }
         lastAudioMode = mode
-        ticketAudio.setLoading(true)
+        TicketAudio.setLoading(true)
         var ts = wantRandom ? -1.0 : (liveStillTimestampSec >= 0 ? liveStillTimestampSec : -1.0)
-        hub.extractTicketAudioClip(ticketId, String(activeData.path || ""), editTitle || String(activeData.title || ""), ts, wantRandom, 20.0)
+        Hub.extractTicketAudioClip(ticketId, String(activeData.path || ""), editTitle || String(activeData.title || ""), ts, wantRandom, 20.0)
     }
 
     function triggerCleanExport(action) {
@@ -225,8 +227,8 @@ Item {
         id: exportDelayTimer
         interval: 32; repeat: false
         onTriggered: {
-            if (fanOverlay.pendingExportAction === "copy") desktop.copyItemImage(poppedTicketCard)
-            else if (fanOverlay.pendingExportAction === "png") desktop.exportItemToPng(poppedTicketCard, fanOverlay.editTitle || "ticket", false)
+            if (fanOverlay.pendingExportAction === "copy") Desktop.copyItemImage(poppedTicketCard)
+            else if (fanOverlay.pendingExportAction === "png") Desktop.exportItemToPng(poppedTicketCard, fanOverlay.editTitle || "ticket", false)
             fanOverlay.pendingExportAction = ""
         }
     }
@@ -238,7 +240,7 @@ Item {
     }
 
     Connections {
-        target: desktop
+        target: Desktop
         function onItemGrabFinished() {
             if (fanOverlay.exportingClean) {
                 exportSafetyTimer.stop()
@@ -248,12 +250,12 @@ Item {
     }
 
     Connections {
-        target: hub
+        target: Hub
         function onTicketAudioClipReady(ok, tid, title, audioPath, timestampSec, clipDurationSec, waveform, errorMsg) {
             if (!fanOverlay.open) return
-            ticketAudio.setLoading(false)
+            TicketAudio.setLoading(false)
             if (ok && audioPath && audioPath.length > 0) {
-                ticketAudio.playClip(tid, title, audioPath, timestampSec, waveform || [])
+                TicketAudio.playClip(tid, title, audioPath, timestampSec, waveform || [])
             }
         }
     }
@@ -1016,7 +1018,7 @@ Item {
                                         color: fanOverlay.vinylPlaying ? fanOverlay.brass : fanOverlay.paperEdge
                                     }
                                     Text {
-                                        text: (hub.extractingTicketAudio && fanOverlay.lastAudioMode === "vinyl")
+                                        text: (Hub.extractingTicketAudio && fanOverlay.lastAudioMode === "vinyl")
                                               ? "采音中" : (fanOverlay.vinylPlaying ? "33 RPM" : "OST")
                                         color: fanOverlay.vinylPlaying ? fanOverlay.brass : fanOverlay.ink3
                                         font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold
@@ -1043,7 +1045,7 @@ Item {
                                     ctx.clearRect(0, 0, width, height)
                                     var cx = width * 0.5, cy = height * 0.5
                                     var r = vinylStage.discSize * 0.5 + 3.5
-                                    var e = fanOverlay.vinylPlaying ? ticketAudio.energyLevel : 0.0
+                                    var e = fanOverlay.vinylPlaying ? TicketAudio.energyLevel : 0.0
                                     ctx.fillStyle = fanOverlay.isLightPaper ? "rgba(24,23,20,0.06)" : "rgba(8,8,7,0.55)"
                                     ctx.beginPath(); ctx.arc(cx, cy, r + 2, 0, Math.PI * 2); ctx.fill()
                                     ctx.strokeStyle = fanOverlay.vinylPlaying
@@ -1139,7 +1141,7 @@ Item {
 
                             MouseArea {
                                 anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
+                                enabled: fanOverlay.hasPlayablePath && !Hub.extractingTicketAudio
                                 onClicked: {
                                     fanOverlay.activeCardIdx = 2
                                     fanOverlay.triggerAudio("vinyl")
@@ -1154,8 +1156,8 @@ Item {
                                 width: parent.width; height: 1.5; color: fanOverlay.paperInnerRule
                                 Rectangle {
                                     height: parent.height; color: fanOverlay.brass
-                                    width: parent.width * ((fanOverlay.isThisAudio && fanOverlay.lastAudioMode === "vinyl" && ticketAudio.durationSec > 0)
-                                                           ? Math.max(0.0, Math.min(1.0, ticketAudio.positionSec / ticketAudio.durationSec)) : 0.0)
+                                    width: parent.width * ((fanOverlay.isThisAudio && fanOverlay.lastAudioMode === "vinyl" && TicketAudio.durationSec > 0)
+                                                           ? Math.max(0.0, Math.min(1.0, TicketAudio.positionSec / TicketAudio.durationSec)) : 0.0)
                                 }
                             }
                             Rectangle {
@@ -1172,7 +1174,7 @@ Item {
                                     }
                                     Text {
                                         text: fanOverlay.vinylPlaying
-                                              ? ("暂停原声 · " + Theme.formatTime(ticketAudio.positionSec))
+                                              ? ("暂停原声 · " + Theme.formatTime(TicketAudio.positionSec))
                                               : "点击唱片播放原声"
                                         color: (vBtnMa.containsMouse || fanOverlay.vinylPlaying) ? (fanOverlay.isLightPaper ? "#faf8f3" : "#141312") : fanOverlay.ink1
                                         font.pixelSize: 11; font.weight: Font.Medium
@@ -1181,7 +1183,7 @@ Item {
                                 }
                                 MouseArea {
                                     id: vBtnMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                    enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
+                                    enabled: fanOverlay.hasPlayablePath && !Hub.extractingTicketAudio
                                     onClicked: {
                                         fanOverlay.activeCardIdx = 2
                                         fanOverlay.triggerAudio("vinyl")
@@ -1261,7 +1263,7 @@ Item {
                                 Text {
                                     anchors.right: parent.right
                                     text: (fanOverlay.isThisAudio && fanOverlay.lastAudioMode === "random")
-                                          ? ("TC " + Theme.formatTime(ticketAudio.clipTimestampSec))
+                                          ? ("TC " + Theme.formatTime(TicketAudio.clipTimestampSec))
                                           : "20s CLIP"
                                     color: fanOverlay.randomPlaying ? fanOverlay.brass : fanOverlay.ink3
                                     font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold
@@ -1303,8 +1305,8 @@ Item {
                                     ctx.beginPath(); ctx.moveTo(0, Math.round(midY) + 0.5); ctx.lineTo(width, Math.round(midY) + 0.5); ctx.stroke()
 
                                     // 16-Band Symmetric Studio Level Needles + Peak Caps
-                                    var bands = (fanOverlay.randomPlaying && ticketAudio.spectrumBands && ticketAudio.spectrumBands.length >= 16)
-                                                ? ticketAudio.spectrumBands : []
+                                    var bands = (fanOverlay.randomPlaying && TicketAudio.spectrumBands && TicketAudio.spectrumBands.length >= 16)
+                                                ? TicketAudio.spectrumBands : []
                                     var n = 16
                                     var step = width / n
                                     for (var i = 0; i < n; ++i) {
@@ -1340,17 +1342,17 @@ Item {
                             Text {
                                 anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                                 anchors.margins: 7; horizontalAlignment: Text.AlignHCenter
-                                text: (hub.extractingTicketAudio && fanOverlay.lastAudioMode === "random")
+                                text: (Hub.extractingTicketAudio && fanOverlay.lastAudioMode === "random")
                                       ? "正在定位随机音轨…"
                                       : (fanOverlay.randomPlaying
-                                         ? (Theme.formatTime(ticketAudio.clipTimestampSec) + " · " + Theme.formatTime(ticketAudio.positionSec) + " / " + Theme.formatTime(ticketAudio.durationSec))
+                                         ? (Theme.formatTime(TicketAudio.clipTimestampSec) + " · " + Theme.formatTime(TicketAudio.positionSec) + " / " + Theme.formatTime(TicketAudio.durationSec))
                                          : "点击随机抽取影片 20 秒原声")
                                 color: fanOverlay.ink2; font.family: Theme.fontMono; font.pixelSize: 9; elide: Text.ElideRight
                             }
 
                             MouseArea {
                                 anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
+                                enabled: fanOverlay.hasPlayablePath && !Hub.extractingTicketAudio
                                 onClicked: {
                                     fanOverlay.activeCardIdx = 3
                                     fanOverlay.triggerAudio("random")
@@ -1385,7 +1387,7 @@ Item {
                                     }
                                     MouseArea {
                                         id: rBtnMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                        enabled: fanOverlay.hasPlayablePath && !hub.extractingTicketAudio
+                                        enabled: fanOverlay.hasPlayablePath && !Hub.extractingTicketAudio
                                         onClicked: {
                                             fanOverlay.activeCardIdx = 3
                                             fanOverlay.triggerAudio("random")
@@ -1396,9 +1398,9 @@ Item {
                                     visible: fanOverlay.isThisAudio && fanOverlay.lastAudioMode === "random"
                                     Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 2
                                     color: "transparent"; border.width: 1; border.color: fanOverlay.paperEdge
-                                    Accessible.role: Accessible.Button; Accessible.name: ticketAudio.playing ? "暂停随机声音" : "继续随机声音"
-                                    VectorIcon { anchors.centerIn: parent; name: ticketAudio.playing ? "pause" : "play"; size: 11; color: fanOverlay.ink1 }
-                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: ticketAudio.togglePlay() }
+                                    Accessible.role: Accessible.Button; Accessible.name: TicketAudio.playing ? "暂停随机声音" : "继续随机声音"
+                                    VectorIcon { anchors.centerIn: parent; name: TicketAudio.playing ? "pause" : "play"; size: 11; color: fanOverlay.ink1 }
+                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: TicketAudio.togglePlay() }
                                 }
                             }
                         }

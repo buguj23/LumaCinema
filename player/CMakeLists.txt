@@ -73,12 +73,26 @@ add_library(luma-core STATIC
     src/ipc/HubClient.cpp
 )
 target_include_directories(luma-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(luma-core PUBLIC Qt6::Core Qt6::Gui Qt6::Network)
+target_link_libraries(luma-core PUBLIC Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml)
 target_compile_options(luma-core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 qt_add_executable(luma-cinema
     src/main.cpp
+    src/core/AppFonts.hpp
     src/core/DesktopBridge.hpp
+    src/core/DisplayColorProbe.hpp
+    src/core/DisplayColorProbe.cpp
+    src/core/HwDecRouter.hpp
+    src/core/HwDecRouter.cpp
+    src/core/MediaLibraryModel.hpp
+    src/core/MediaLibraryModel.cpp
+    src/core/SafeDispatch.hpp
+    src/core/SingleInstanceGuard.hpp
+    src/core/SingleInstanceGuard.cpp
+    src/core/UrlSanitizer.hpp
+    src/core/UrlSanitizer.cpp
+    src/ipc/HubClient.hpp
+    src/ipc/HubClient.cpp
     src/core/RoundedImageProvider.hpp
     src/core/WaylandNativeBridge.hpp
     src/core/WaylandNativeBridge.cpp
@@ -108,6 +122,19 @@ set_source_files_properties(qml/theme/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE
 qt_add_qml_module(luma-cinema
     URI LumaCinema
     VERSION 1.0
+    SOURCES
+        src/core/AppFonts.hpp
+        src/core/DisplayColorProbe.hpp
+        src/core/DesktopBridge.hpp
+        src/core/WaylandNativeBridge.hpp
+        src/gpu/VulkanTelemetry.hpp
+        src/audio/PipeWireController.hpp
+        src/audio/TicketAudioPlayer.hpp
+        src/ipc/HubClient.hpp
+        src/backend/MpvPlayerController.hpp
+        src/backend/MpvVideoItem.hpp
+        src/ui/RhineArchiveItem.hpp
+        src/verify/VerificationServer.hpp
     QML_FILES
         qml/Main.qml
         qml/theme/Theme.qml
@@ -181,7 +208,16 @@ add_custom_command(TARGET luma-cinema POST_BUILD
         "$<TARGET_FILE_DIR:luma-cinema>/shaders/presets"
 )
 
-target_include_directories(luma-cinema PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(luma-cinema PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/audio
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ipc
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/verify
+)
 if(LUMA_HAS_WAYLAND_NATIVE)
     target_include_directories(luma-cinema PRIVATE "${LUMA_WL_PROTO_DIR}")
     target_compile_definitions(luma-cinema PRIVATE LUMA_HAS_WAYLAND_NATIVE=1)
@@ -190,7 +226,6 @@ endif()
 target_compile_definitions(luma-cinema PRIVATE LUMA_APP_VERSION="${PROJECT_VERSION}")
 
 target_link_libraries(luma-cinema PRIVATE
-    luma-core
     Qt6::Core
     Qt6::Gui
     Qt6::Qml
@@ -241,4 +276,16 @@ if(BUILD_TESTING)
     target_link_libraries(luma_unit_tests PRIVATE luma-core Vulkan::Vulkan PkgConfig::PIPEWIRE)
     target_compile_options(luma_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME luma_unit_tests COMMAND luma_unit_tests)
+
+    find_package(Qt6 6.8 QUIET COMPONENTS QuickTest)
+    if(Qt6QuickTest_FOUND)
+        add_executable(luma_qml_tests tests/qml_test_main.cpp src/core/AppFonts.hpp)
+        target_include_directories(luma_qml_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_definitions(luma_qml_tests PRIVATE LUMA_QML_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/qml")
+        target_link_libraries(luma_qml_tests PRIVATE Qt6::QuickTest Qt6::Quick Qt6::Qml Qt6::Gui Qt6::Core)
+        add_test(NAME luma_qml_tests
+                 COMMAND luma_qml_tests -input ${CMAKE_CURRENT_SOURCE_DIR}/tests/qml)
+        set_tests_properties(luma_qml_tests PROPERTIES
+                             ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endif()
 endif()

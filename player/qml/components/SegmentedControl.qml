@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // Tactile Gliding-Pill Segmented Control (smooth OutQuint sliding indicator + pointer-down feedback)
 Rectangle {

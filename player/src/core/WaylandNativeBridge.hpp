@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/QmlSingletonSupport.hpp"
+
 #include <QObject>
 #include <QRect>
 #include <QVariantList>
@@ -15,13 +17,16 @@ namespace luma {
 // - wp_content_type_manager_v1 to tag active video playback as WP_CONTENT_TYPE_V1_TYPE_VIDEO
 class WaylandNativeBridge : public QObject {
     Q_OBJECT
+    QML_SINGLETON
+    QML_NAMED_ELEMENT(WaylandBridge)
     Q_PROPERTY(bool active READ active NOTIFY capabilitiesChanged)
     Q_PROPERTY(bool nativeBlurAvailable READ nativeBlurAvailable NOTIFY capabilitiesChanged)
     Q_PROPERTY(bool idleInhibitAvailable READ idleInhibitAvailable NOTIFY capabilitiesChanged)
     Q_PROPERTY(bool contentTypeAvailable READ contentTypeAvailable NOTIFY capabilitiesChanged)
 
 public:
-    explicit WaylandNativeBridge(QObject *parent = nullptr);
+    LUMA_QML_SINGLETON_INSTANCE(WaylandNativeBridge)
+    explicit WaylandNativeBridge(QObject *parent);
     ~WaylandNativeBridge() override;
 
     void attachWindow(QQuickWindow *window);

@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // LumaCinema v0.6 — Tactile Drag-to-Tear End-Credits Cinema Ticket Ritual
 // - Peeks quietly from the right edge during end credits (>=90% runtime)

@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import "../components"
 
 // In-Player Live TV Channel Switcher Glass Drawer with inline search & group filter
@@ -15,8 +17,8 @@ GlassIsland {
         var q = searchQuery.trim().toLowerCase()
         var g = selectedGroup
         var out = []
-        for (var i = 0; i < hub.iptvChannels.length; ++i) {
-            var ch = hub.iptvChannels[i]
+        for (var i = 0; i < Hub.iptvChannels.length; ++i) {
+            var ch = Hub.iptvChannels[i]
             if (g !== "全部" && g !== "" && (ch.groupName || "") !== g) continue
             if (q.length > 0) {
                 var n = (ch.name || "").toLowerCase()
@@ -38,7 +40,7 @@ GlassIsland {
         Row {
             width: parent.width
             Text {
-                text: "电视直播频道 (" + drawer.filteredChannels.length + "/" + hub.iptvChannels.length + ")"
+                text: "电视直播频道 (" + drawer.filteredChannels.length + "/" + Hub.iptvChannels.length + ")"
                 color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
                 width: parent.width - 48; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter
             }
@@ -75,7 +77,7 @@ GlassIsland {
 
         // Group filter chips (when > 1 group)
         Flickable {
-            visible: hub.iptvGroups.length > 1
+            visible: Hub.iptvGroups.length > 1
             width: parent.width; height: 28
             contentWidth: grpRow.implicitWidth; contentHeight: 28
             clip: true; boundsBehavior: Flickable.StopAtBounds
@@ -83,7 +85,7 @@ GlassIsland {
                 id: grpRow
                 spacing: 4
                 Repeater {
-                    model: hub.iptvGroups
+                    model: Hub.iptvGroups
                     Rectangle {
                         required property string modelData
                         readonly property bool sel: drawer.selectedGroup === modelData
@@ -103,7 +105,7 @@ GlassIsland {
             topPadding: 20
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap
-            text: hub.iptvChannels.length === 0
+            text: Hub.iptvChannels.length === 0
                   ? "尚未导入直播频道，请先在「电视直播」页导入 M3U 订阅"
                   : "当前筛选条件下没有匹配的频道"
             color: "#9aa2b1"; font.pixelSize: 12
@@ -112,7 +114,7 @@ GlassIsland {
         ListView {
             visible: drawer.filteredChannels.length > 0
             width: parent.width
-            height: Math.max(80, parent.height - (hub.iptvGroups.length > 1 ? 104 : 72))
+            height: Math.max(80, parent.height - (Hub.iptvGroups.length > 1 ? 104 : 72))
             spacing: 4
             clip: true
             boundsBehavior: Flickable.StopAtBounds
@@ -120,7 +122,7 @@ GlassIsland {
 
             delegate: Rectangle {
                 required property var modelData
-                readonly property bool isCurrent: modelData.url === player.currentPath
+                readonly property bool isCurrent: modelData.url === Player.currentPath
                 width: ListView.view.width
                 height: 38
                 radius: 8

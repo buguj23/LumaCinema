@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import QtQuick.Layouts
 
 // LumaCinema v0.7 — 1:1 Port of chthollyphile/folia-major (wall.css + Lattice.css + blockTemplates.ts)
@@ -48,7 +50,7 @@ Item {
     readonly property color secondaryCol: "#6a48ff"
 
     readonly property var frames: {
-        var all = hub.scrapbookFrames || []
+        var all = Hub.scrapbookFrames || []
         if (!filterMediaPath || filterMediaPath.length === 0) return all
         var out = []
         for (var i = 0; i < all.length; ++i) {
@@ -66,7 +68,7 @@ Item {
     }
 
     Connections {
-        target: hub
+        target: Hub
         function onForgeFramesReady(ok, list, durationSec) {
             if (!foliaWall.generatingFilmFrames) return
             var mp = foliaWall.filterMediaPath
@@ -76,10 +78,10 @@ Item {
                 for (var i = 0; i < list.length; ++i) {
                     var f = list[i]
                     if (f && f.timestampSec !== undefined) {
-                        hub.captureScrapbookFrame(mp, title, Number(f.timestampSec || 0), "", "分镜 #" + (i + 1))
+                        Hub.captureScrapbookFrame(mp, title, Number(f.timestampSec || 0), "", "分镜 #" + (i + 1))
                     }
                 }
-                hub.refreshScrapbook()
+                Hub.refreshScrapbook()
             }
         }
     }
@@ -281,7 +283,7 @@ Item {
             }
         }
         if (picked.length > 0) {
-            hub.stitchScrapbookFrames(picked, picked[0].title || "")
+            Hub.stitchScrapbookFrames(picked, picked[0].title || "")
         }
     }
 
@@ -581,7 +583,7 @@ Item {
                     enabled: !foliaWall.generatingFilmFrames
                     onClicked: {
                         foliaWall.generatingFilmFrames = true
-                        hub.extractForgeFrames(foliaWall.filterMediaPath, 10, false)
+                        Hub.extractForgeFrames(foliaWall.filterMediaPath, 10, false)
                     }
                 }
             }
@@ -823,7 +825,7 @@ Item {
                                 if (!foliaWall.focusedFrame) return
                                 var id = foliaWall.focusedFrame.id
                                 foliaWall.closeExpanded()
-                                hub.deleteScrapbookFrame(id)
+                                Hub.deleteScrapbookFrame(id)
                             }
                         }
                     }

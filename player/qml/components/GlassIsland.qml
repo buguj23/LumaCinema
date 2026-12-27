@@ -1,11 +1,13 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
+import QtQuick.Effects
 
-// Directional Optical Darkroom Acrylic Surface (v0.6 Cinema Atelier)
-// Replaces flat 4-sided 1px boxes with physical directional lighting:
-// - Subtle outer contact shadow
-// - Crisp 1px top specular rim catching overhead projector light
-// - Recessed bottom inner shadow groove for anodized acrylic depth
-// Zero live multi-pass blur FBOs -> silky 4K60 P99 frame pacing!
+// Directional Optical Darkroom Frosted Glass Surface (v0.7 Real Backdrop Blur)
+// - Real in-app frosted glass: captures the supplied backdrop item (live video/player
+//   frame) through ShaderEffectSource and blurs it with MultiEffect, gated strictly to
+//   visible overlays so the 4K60 video path stays untouched when no glass is shown.
+// - Falls back to the acrylic darkroom surface when no backdrop or blurDisabled is set.
 Item {
     id: root
 
@@ -13,7 +15,20 @@ Item {
     property color tintColor: Theme.theaterGlassTint
     property color solidColor: Theme.theaterGlassSolid
     property color borderColor: Theme.theaterGlassBorder
+    // Optional live backdrop source (e.g. the playing video item / post-effect output).
+    property Item backdropItem: null
+    property real backdropBlur: 0.78
+    property int backdropBlurMax: 40
+    property real backdropSaturation: 1.08
+    property real backdropBrightness: 0.92
     default property alias contentData: contentLayer.data
+
+    // True only while this glass panel is actually shown over a live backdrop.
+    readonly property bool hasLiveBackdrop: backdropItem !== null
+                                            && !Theme.blurDisabled
+                                            && visible
+                                            && opacity > 0.01
+                                            && width > 0 && height > 0
 
     // Soft outer contact shadow halo (physical elevation without heavy blur shader)
     Rectangle {
@@ -26,10 +41,58 @@ Item {
         color: "#52000000"
     }
 
+    // Real frosted-glass backdrop: crop the corresponding region of the live source
+    // into an offscreen texture, then blur/grade it with QtQuick.Effects MultiEffect.
+    ShaderEffectSource {
+        id: backdropSrc
+        visible: false
+        sourceItem: root.hasLiveBackdrop ? root.backdropItem : null
+        sourceRect: {
+            // Depend on geometry so the crop follows panel placement/animation.
+            var _dep = root.x + root.y + root.width + root.height
+            if (!root.backdropItem) return Qt.rect(0, 0, 0, 0)
+            var p = root.mapToItem(root.backdropItem, 0, 0)
+            return Qt.rect(p.x, p.y, root.width, root.height)
+        }
+        live: root.hasLiveBackdrop
+        smooth: true
+        recursive: false
+    }
+
+    MultiEffect {
+        anchors.fill: parent
+        visible: root.hasLiveBackdrop
+        source: backdropSrc
+        blurEnabled: true
+        blur: root.backdropBlur
+        blurMax: root.backdropBlurMax
+        saturation: root.backdropSaturation
+        brightness: root.backdropBrightness
+        maskEnabled: true
+        maskSource: blurMaskSrc
+    }
+
+    // Rounded-corner alpha mask for the blurred backdrop
+    Rectangle {
+        id: blurMaskShape
+        anchors.fill: parent
+        radius: root.radius
+        color: "#ffffffff"
+    }
+    ShaderEffectSource {
+        id: blurMaskSrc
+        visible: false
+        sourceItem: blurMaskShape
+        hideSource: true
+        live: true
+    }
+
     Rectangle {
         anchors.fill: parent
         radius: root.radius
-        color: Theme.blurDisabled ? root.solidColor : root.tintColor
+        color: root.hasLiveBackdrop
+               ? Qt.rgba(0.051, 0.059, 0.078, 0.58)
+               : (Theme.blurDisabled ? root.solidColor : root.tintColor)
         border.width: 1
         border.color: Theme.blurDisabled ? "#3effffff" : root.borderColor
         clip: true

@@ -1,12 +1,14 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import "../components"
 
 // Floating Frosted-Glass Playback Queue / Episode Switcher Drawer (Shortcut: P)
 GlassIsland {
     id: card
     width: 344
-    height: player.queueTitles.length > 0
-            ? Math.min(460, Math.min(parent ? Math.max(200, parent.height - 178) : 460, 88 + player.queueTitles.length * 40))
+    height: Player.queueTitles.length > 0
+            ? Math.min(460, Math.min(parent ? Math.max(200, parent.height - 178) : 460, 88 + Player.queueTitles.length * 40))
             : 102
     radius: 16
 
@@ -25,7 +27,7 @@ GlassIsland {
                 spacing: 8
                 VectorIcon { name: "list"; size: 14; color: "#93c5fd"; anchors.verticalCenter: parent.verticalCenter }
                 Text {
-                    text: "播放队列 (" + player.queueCount + ")"
+                    text: "播放队列 (" + Player.queueCount + ")"
                     color: "#ffffff"
                     font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
                     anchors.verticalCenter: parent.verticalCenter
@@ -37,29 +39,29 @@ GlassIsland {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 4
                 IconButton {
-                    label: player.queueLoopMode === "one" ? "单曲"
-                           : (player.queueLoopMode === "all" ? "循环"
-                              : (player.queueLoopMode === "shuffle" ? "随机" : "顺序"))
+                    label: Player.queueLoopMode === "one" ? "单曲"
+                           : (Player.queueLoopMode === "all" ? "循环"
+                              : (Player.queueLoopMode === "shuffle" ? "随机" : "顺序"))
                     compact: true; buttonHeight: 24; onDarkSurface: true; outlined: true
-                    active: player.queueLoopMode !== "off"
+                    active: Player.queueLoopMode !== "off"
                     tooltip: "切换队列循环/随机模式"
                     onClicked: {
                         var order = ["off", "all", "one", "shuffle"]
-                        var next = order[(order.indexOf(player.queueLoopMode) + 1) % order.length]
-                        player.setQueueLoopMode(next)
+                        var next = order[(order.indexOf(Player.queueLoopMode) + 1) % order.length]
+                        Player.setQueueLoopMode(next)
                     }
                 }
                 IconButton {
                     iconName: "prev"; compact: true; buttonHeight: 24; onDarkSurface: true
-                    enabled: player.queueIndex > 0
+                    enabled: Player.queueIndex > 0
                     tooltip: "上一项"
-                    onClicked: player.playPrevInQueue()
+                    onClicked: Player.playPrevInQueue()
                 }
                 IconButton {
                     iconName: "next"; compact: true; buttonHeight: 24; onDarkSurface: true
-                    enabled: player.hasNextInQueue
+                    enabled: Player.hasNextInQueue
                     tooltip: "下一项"
-                    onClicked: player.playNextInQueue()
+                    onClicked: Player.playNextInQueue()
                 }
             }
         }
@@ -67,7 +69,7 @@ GlassIsland {
         Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
 
         Text {
-            visible: player.queueTitles.length === 0
+            visible: Player.queueTitles.length === 0
             text: "当前为单文件播放 · 从片库或剧集起播自动生成队列"
             color: "#9aa2b1"
             font.pixelSize: 11
@@ -76,7 +78,7 @@ GlassIsland {
         }
 
         ListView {
-            visible: player.queueTitles.length > 0
+            visible: Player.queueTitles.length > 0
             width: Math.max(0, parent.width)
             height: Math.max(40, parent.height - 46)
             spacing: 4
@@ -85,12 +87,12 @@ GlassIsland {
             highlightResizeDuration: 0
             highlightMoveDuration: 0
             boundsBehavior: Flickable.StopAtBounds
-            model: player.queueTitles
+            model: Player.queueTitles
 
             delegate: Rectangle {
                 required property int index
                 required property string modelData
-                readonly property bool isCurrent: index === player.queueIndex
+                readonly property bool isCurrent: index === Player.queueIndex
                 width: Math.max(0, ListView.view.width)
                 height: 36
                 radius: 9
@@ -106,7 +108,7 @@ GlassIsland {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: player.playQueueIndex(index)
+                    onClicked: Player.playQueueIndex(index)
                 }
 
                 Row {
@@ -125,7 +127,7 @@ GlassIsland {
                     }
                     VectorIcon {
                         visible: parent.parent.isCurrent
-                        name: player.paused ? "pause" : "play"
+                        name: Player.paused ? "pause" : "play"
                         size: 11; color: "#60a5fa"
                         width: 22
                         anchors.verticalCenter: parent.verticalCenter
@@ -147,12 +149,12 @@ GlassIsland {
                             label: "↑"; compact: true; buttonHeight: 20; onDarkSurface: true
                             enabled: index > 0
                             tooltip: "上移"
-                            onClicked: player.moveQueueItem(index, index - 1)
+                            onClicked: Player.moveQueueItem(index, index - 1)
                         }
                         IconButton {
                             iconName: "close"; compact: true; buttonHeight: 20; onDarkSurface: true
                             tooltip: "从队列移除"
-                            onClicked: player.removeQueueIndex(index)
+                            onClicked: Player.removeQueueIndex(index)
                         }
                     }
                 }

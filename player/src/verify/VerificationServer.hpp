@@ -6,6 +6,9 @@
 #include <QPointer>
 #include <QQuickWindow>
 #include <QString>
+#include <qqmlregistration.h>
+
+#include "core/QmlSingletonSupport.hpp"
 
 namespace luma {
 
@@ -16,8 +19,11 @@ class MpvPlayerController;
 // Strictly sandboxes frame captures to a single allowed output directory.
 class VerificationServer : public QObject {
     Q_OBJECT
+    QML_SINGLETON
+    QML_NAMED_ELEMENT(VerifyServer)
 
 public:
+    LUMA_QML_SINGLETON_INSTANCE(VerificationServer)
     explicit VerificationServer(MpvPlayerController *player,
                                 bool enabled,
                                 const QString &socketPath = QString(),

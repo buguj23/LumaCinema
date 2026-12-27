@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import "../components"
 
 // Tabbed Subtitle / Dual-Sub / Audio / Picture / Chapters Drawer
@@ -123,13 +125,13 @@ GlassIsland {
                     Row {
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
                         IconButton {
-                            label: player.mediaInfo.isHdr
-                                   ? (player.hdrSubtitleDim ? "HDR防刺眼:开" : "HDR防刺眼:关")
-                                   : (player.hdrSubtitleDim ? "防刺眼:已预约" : "防刺眼:关")
+                            label: Player.mediaInfo.isHdr
+                                   ? (Player.hdrSubtitleDim ? "HDR防刺眼:开" : "HDR防刺眼:关")
+                                   : (Player.hdrSubtitleDim ? "防刺眼:已预约" : "防刺眼:关")
                             compact: true; buttonHeight: 26; onDarkSurface: true; outlined: true
-                            active: player.hdrSubtitleDim
-                            tooltip: player.mediaInfo.isHdr ? "降低 HDR 下纯白字幕亮度以保护眼睛" : "当前为 SDR 片源，已保存偏好，播放 HDR 时自动生效"
-                            onClicked: { player.setHdrSubtitleDim(!player.hdrSubtitleDim); hub.setSetting("hdrSubtitleDim", player.hdrSubtitleDim ? "1" : "0") }
+                            active: Player.hdrSubtitleDim
+                            tooltip: Player.mediaInfo.isHdr ? "降低 HDR 下纯白字幕亮度以保护眼睛" : "当前为 SDR 片源，已保存偏好，播放 HDR 时自动生效"
+                            onClicked: { Player.setHdrSubtitleDim(!Player.hdrSubtitleDim); Hub.setSetting("hdrSubtitleDim", Player.hdrSubtitleDim ? "1" : "0") }
                         }
                         IconButton {
                             iconName: "folder-open"; label: "外挂"; compact: true; buttonHeight: 26; onDarkSurface: true; outlined: true
@@ -142,24 +144,24 @@ GlassIsland {
                     width: parent.width; spacing: 4
                     IconButton {
                         width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
-                        active: player.activeSubtitleTrack <= 0
+                        active: Player.activeSubtitleTrack <= 0
                         label: "关闭字幕"
-                        onClicked: player.selectSubtitleTrack(0)
+                        onClicked: Player.selectSubtitleTrack(0)
                     }
                     Repeater {
-                        model: player.subtitleTracks
+                        model: Player.subtitleTracks
                         IconButton {
                             required property var modelData
                             width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
-                            active: player.activeSubtitleTrack === modelData.id
+                            active: Player.activeSubtitleTrack === modelData.id
                             label: drawer.formatTrackLabel(modelData, "字幕")
-                            onClicked: player.selectSubtitleTrack(modelData.id)
+                            onClicked: Player.selectSubtitleTrack(modelData.id)
                         }
                     }
 
                     // Helpful empty-state cue when file has no embedded subtitles (e.g. raw BDRip!)
                     Rectangle {
-                        visible: player.subtitleTracks.length === 0
+                        visible: Player.subtitleTracks.length === 0
                         width: parent.width; height: 34; radius: 8
                         color: "#14ffffff"; border.width: 1; border.color: "#1affffff"
                         Text {
@@ -172,25 +174,25 @@ GlassIsland {
 
                 // Dual Secondary Subtitle (when >= 2 tracks exist)
                 Column {
-                    visible: player.subtitleTracks.length >= 2
+                    visible: Player.subtitleTracks.length >= 2
                     width: parent.width; spacing: 4
                     Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
                     Text { text: "第二字幕（双语叠加）"; color: "#cfd5e0"; font.pixelSize: 11; font.weight: Font.Medium }
                     IconButton {
                         width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
-                        active: player.secondarySubtitleTrack <= 0
+                        active: Player.secondarySubtitleTrack <= 0
                         label: "关闭第二字幕"
-                        onClicked: player.selectSecondarySubtitleTrack(0)
+                        onClicked: Player.selectSecondarySubtitleTrack(0)
                     }
                     Repeater {
-                        model: player.subtitleTracks
+                        model: Player.subtitleTracks
                         IconButton {
                             required property var modelData
-                            visible: modelData.id !== player.activeSubtitleTrack
+                            visible: modelData.id !== Player.activeSubtitleTrack
                             width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
-                            active: player.secondarySubtitleTrack === modelData.id
+                            active: Player.secondarySubtitleTrack === modelData.id
                             label: drawer.formatTrackLabel(modelData, "字幕")
-                            onClicked: player.selectSecondarySubtitleTrack(modelData.id)
+                            onClicked: Player.selectSecondarySubtitleTrack(modelData.id)
                         }
                     }
                 }
@@ -200,28 +202,28 @@ GlassIsland {
                 StepperRow {
                     label: "字幕延迟"
                     minusLabel: "-0.2s"; plusLabel: "+0.2s"; resetLabel: "归零"
-                    valueText: player.subDelay.toFixed(1) + "s"
-                    onMinusClicked: player.adjustSubDelay(-0.2)
-                    onPlusClicked: player.adjustSubDelay(0.2)
-                    onResetClicked: player.setSubDelay(0.0)
+                    valueText: Player.subDelay.toFixed(1) + "s"
+                    onMinusClicked: Player.adjustSubDelay(-0.2)
+                    onPlusClicked: Player.adjustSubDelay(0.2)
+                    onResetClicked: Player.setSubDelay(0.0)
                 }
 
                 StepperRow {
                     label: "字幕字号"
                     minusLabel: "A-"; plusLabel: "A+"; resetLabel: "默认"
-                    valueText: Math.round(player.subScale * 100) + "%"
-                    onMinusClicked: { player.setSubScale(player.subScale - 0.1); hub.setSetting("subScale", player.subScale.toFixed(2)) }
-                    onPlusClicked: { player.setSubScale(player.subScale + 0.1); hub.setSetting("subScale", player.subScale.toFixed(2)) }
-                    onResetClicked: { player.setSubScale(1.0); hub.setSetting("subScale", "1.00") }
+                    valueText: Math.round(Player.subScale * 100) + "%"
+                    onMinusClicked: { Player.setSubScale(Player.subScale - 0.1); Hub.setSetting("subScale", Player.subScale.toFixed(2)) }
+                    onPlusClicked: { Player.setSubScale(Player.subScale + 0.1); Hub.setSetting("subScale", Player.subScale.toFixed(2)) }
+                    onResetClicked: { Player.setSubScale(1.0); Hub.setSetting("subScale", "1.00") }
                 }
 
                 StepperRow {
                     label: "垂直位置"
                     minusLabel: "上移"; plusLabel: "下移"; resetLabel: "默认"
-                    valueText: player.subPos + "%"
-                    onMinusClicked: { player.setSubPos(player.subPos - 4); hub.setSetting("subPos", String(player.subPos)) }
-                    onPlusClicked: { player.setSubPos(player.subPos + 4); hub.setSetting("subPos", String(player.subPos)) }
-                    onResetClicked: { player.setSubPos(96); hub.setSetting("subPos", "96") }
+                    valueText: Player.subPos + "%"
+                    onMinusClicked: { Player.setSubPos(Player.subPos - 4); Hub.setSetting("subPos", String(Player.subPos)) }
+                    onPlusClicked: { Player.setSubPos(Player.subPos + 4); Hub.setSetting("subPos", String(Player.subPos)) }
+                    onResetClicked: { Player.setSubPos(96); Hub.setSetting("subPos", "96") }
                 }
 
                 Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
@@ -232,20 +234,20 @@ GlassIsland {
                     Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "保留 ASS 特效原样"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium }
                     ToggleSwitch {
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
-                        checked: player.subAssPreserve
-                        onToggled: function(v) { player.setSubAssPreserve(v); hub.setSetting("subAssPreserve", v ? "1" : "0") }
+                        checked: Player.subAssPreserve
+                        onToggled: function(v) { Player.setSubAssPreserve(v); Hub.setSetting("subAssPreserve", v ? "1" : "0") }
                     }
                 }
 
                 Text {
-                    visible: player.subAssPreserve
+                    visible: Player.subAssPreserve
                     text: "开启时保留 ASS 彩色特效，以下样式仅对 SRT / 纯文本字幕生效"
                     color: "#8e96a6"; font.pixelSize: 10; width: parent.width; wrapMode: Text.Wrap
                 }
 
                 Column {
                     width: parent.width; spacing: 8
-                    opacity: player.subAssPreserve ? 0.72 : 1.0
+                    opacity: Player.subAssPreserve ? 0.72 : 1.0
 
                     Item {
                         width: parent.width; height: 28
@@ -261,7 +263,7 @@ GlassIsland {
                                 Rectangle {
                                     id: sfBtn
                                     required property var modelData
-                                    readonly property bool sel: player.subFont === modelData.id
+                                    readonly property bool sel: Player.subFont === modelData.id
                                     height: 28; width: sfLbl.implicitWidth + 16; radius: 8
                                     color: sel ? "#f5f4f0" : (sfMa.containsMouse ? "#24ffffff" : "#14ffffff")
                                     border.width: activeFocus ? 1.5 : 0
@@ -271,8 +273,8 @@ GlassIsland {
                                     Accessible.name: "字幕字体：" + modelData.label
                                     Accessible.checked: sel
                                     function activate() {
-                                        player.setSubFont(modelData.id)
-                                        hub.setSetting("subFont", modelData.id)
+                                        Player.setSubFont(modelData.id)
+                                        Hub.setSetting("subFont", modelData.id)
                                     }
                                     Keys.onReturnPressed: activate()
                                     Keys.onEnterPressed: activate()
@@ -307,7 +309,7 @@ GlassIsland {
                                 Rectangle {
                                     id: scBtn
                                     required property var modelData
-                                    readonly property bool sel: player.subColor.toUpperCase() === modelData.hex
+                                    readonly property bool sel: Player.subColor.toUpperCase() === modelData.hex
                                     width: 24; height: 24; radius: 12; color: modelData.hex
                                     border.width: activeFocus ? 2.5 : (sel ? 2.5 : 1)
                                     border.color: activeFocus ? "#93c5fd" : (sel ? "#3b82f6" : "#66ffffff")
@@ -316,8 +318,8 @@ GlassIsland {
                                     Accessible.name: "字幕颜色：" + modelData.name
                                     Accessible.checked: sel
                                     function activate() {
-                                        player.setSubColor(modelData.hex)
-                                        hub.setSetting("subColor", modelData.hex)
+                                        Player.setSubColor(modelData.hex)
+                                        Hub.setSetting("subColor", modelData.hex)
                                     }
                                     Keys.onReturnPressed: activate()
                                     Keys.onEnterPressed: activate()
@@ -337,9 +339,9 @@ GlassIsland {
                     StepperRow {
                         label: "描边粗细"
                         minusLabel: "-"; plusLabel: "+"; showReset: false
-                        valueText: player.subBorderSize.toFixed(1) + "px"
-                        onMinusClicked: { player.setSubBorderSize(player.subBorderSize - 0.4); hub.setSetting("subBorderSize", player.subBorderSize.toFixed(1)) }
-                        onPlusClicked: { player.setSubBorderSize(player.subBorderSize + 0.4); hub.setSetting("subBorderSize", player.subBorderSize.toFixed(1)) }
+                        valueText: Player.subBorderSize.toFixed(1) + "px"
+                        onMinusClicked: { Player.setSubBorderSize(Player.subBorderSize - 0.4); Hub.setSetting("subBorderSize", Player.subBorderSize.toFixed(1)) }
+                        onPlusClicked: { Player.setSubBorderSize(Player.subBorderSize + 0.4); Hub.setSetting("subBorderSize", Player.subBorderSize.toFixed(1)) }
                     }
 
                     Item {
@@ -348,22 +350,22 @@ GlassIsland {
                         SegmentedControl {
                             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                             width: 174; onDarkSurface: true
-                            currentValue: player.subBgOpacity < 0.1 ? 0.0 : (player.subBgOpacity < 0.5 ? 0.35 : 0.65)
+                            currentValue: Player.subBgOpacity < 0.1 ? 0.0 : (Player.subBgOpacity < 0.5 ? 0.35 : 0.65)
                             options: [{ value: 0.0, label: "无" }, { value: 0.35, label: "半透" }, { value: 0.65, label: "深底" }]
-                            onSelected: function(v) { player.setSubBgOpacity(v); hub.setSetting("subBgOpacity", v.toFixed(2)) }
+                            onSelected: function(v) { Player.setSubBgOpacity(v); Hub.setSetting("subBgOpacity", v.toFixed(2)) }
                         }
                     }
 
                     Item {
-                        visible: player.subtitleTracks.length >= 2
+                        visible: Player.subtitleTracks.length >= 2
                         width: parent.width; height: 32
                         Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "第二字幕位置"; color: "#cfd5e0"; font.pixelSize: 12 }
                         SegmentedControl {
                             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                             width: 174; onDarkSurface: true
-                            currentValue: player.secondarySubPos
+                            currentValue: Player.secondarySubPos
                             options: [{ value: "top", label: "画面顶部" }, { value: "above", label: "主字幕上方" }]
-                            onSelected: function(v) { player.setSecondarySubPos(v); hub.setSetting("secondarySubPos", v) }
+                            onSelected: function(v) { Player.setSecondarySubPos(v); Hub.setSetting("secondarySubPos", v) }
                         }
                     }
 
@@ -373,7 +375,7 @@ GlassIsland {
                         Text { text: "外挂字幕字符编码"; color: "#cfd5e0"; font.pixelSize: 11 }
                         SegmentedControl {
                             width: parent.width; onDarkSurface: true
-                            currentValue: player.subCodepage
+                            currentValue: Player.subCodepage
                             options: [
                                 { value: "auto",      label: "自动" },
                                 { value: "utf-8",     label: "UTF-8" },
@@ -381,7 +383,7 @@ GlassIsland {
                                 { value: "big5",      label: "Big5" },
                                 { value: "shift-jis", label: "Shift-JIS" }
                             ]
-                            onSelected: function(v) { player.setSubCodepage(v); hub.setSetting("subCodepage", v) }
+                            onSelected: function(v) { Player.setSubCodepage(v); Hub.setSetting("subCodepage", v) }
                         }
                     }
                 }
@@ -400,18 +402,18 @@ GlassIsland {
                     width: parent.width; spacing: 4
                     IconButton {
                         width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
-                        active: player.activeAudioTrack <= 0
+                        active: Player.activeAudioTrack <= 0
                         label: "静音 / 关闭音轨"
-                        onClicked: player.selectAudioTrack(0)
+                        onClicked: Player.selectAudioTrack(0)
                     }
                     Repeater {
-                        model: player.audioTracks
+                        model: Player.audioTracks
                         IconButton {
                             required property var modelData
                             width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
-                            active: player.activeAudioTrack === modelData.id
+                            active: Player.activeAudioTrack === modelData.id
                             label: drawer.formatTrackLabel(modelData, "音轨")
-                            onClicked: player.selectAudioTrack(modelData.id)
+                            onClicked: Player.selectAudioTrack(modelData.id)
                         }
                     }
                 }
@@ -419,10 +421,10 @@ GlassIsland {
                 StepperRow {
                     label: "音频延迟"
                     minusLabel: "-50ms"; plusLabel: "+50ms"; resetLabel: "归零"
-                    valueText: Math.round(player.audioDelay * 1000) + "ms"
-                    onMinusClicked: player.adjustAudioDelay(-0.05)
-                    onPlusClicked: player.adjustAudioDelay(0.05)
-                    onResetClicked: player.setAudioDelay(0.0)
+                    valueText: Math.round(Player.audioDelay * 1000) + "ms"
+                    onMinusClicked: Player.adjustAudioDelay(-0.05)
+                    onPlusClicked: Player.adjustAudioDelay(0.05)
+                    onResetClicked: Player.setAudioDelay(0.0)
                 }
 
                 Item {
@@ -431,13 +433,13 @@ GlassIsland {
                     SegmentedControl {
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                         width: 164; onDarkSurface: true
-                        currentValue: player.replayGainMode
+                        currentValue: Player.replayGainMode
                         options: [
                             { value: "no",    label: "关" },
                             { value: "track", label: "单曲" },
                             { value: "album", label: "专辑" }
                         ]
-                        onSelected: function(v) { player.setReplayGainMode(v); hub.setSetting("replayGainMode", v) }
+                        onSelected: function(v) { Player.setReplayGainMode(v); Hub.setSetting("replayGainMode", v) }
                     }
                 }
 
@@ -449,8 +451,8 @@ GlassIsland {
                     Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "实时去交错 (Deinterlace)"; color: "#cfd5e0"; font.pixelSize: 12 }
                     ToggleSwitch {
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
-                        checked: player.deinterlace
-                        onToggled: function(v) { player.setDeinterlace(v) }
+                        checked: Player.deinterlace
+                        onToggled: function(v) { Player.setDeinterlace(v) }
                     }
                 }
                 Row {
@@ -458,17 +460,17 @@ GlassIsland {
                     IconButton {
                         width: (parent.width - 8) / 2; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                         label: "‹ 上一帧 (,)"
-                        onClicked: player.frameStepBackward()
+                        onClicked: Player.frameStepBackward()
                     }
                     IconButton {
                         width: (parent.width - 8) / 2; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
                         label: "下一帧 (.) ›"
-                        onClicked: player.frameStepForward()
+                        onClicked: Player.frameStepForward()
                     }
                 }
                 SegmentedControl {
                     width: parent.width; onDarkSurface: true
-                    currentValue: player.aspectMode
+                    currentValue: Player.aspectMode
                     options: [
                         { value: "auto",    label: "适应" },
                         { value: "fill",    label: "填满" },
@@ -477,41 +479,41 @@ GlassIsland {
                         { value: "16:9",    label: "16:9" },
                         { value: "2.39:1",  label: "2.39" }
                     ]
-                    onSelected: function(v) { player.setAspectMode(v) }
+                    onSelected: function(v) { Player.setAspectMode(v) }
                 }
 
                 Row {
                     width: parent.width; spacing: 6
-                    IconButton { iconName: "rotate"; label: "旋转 " + player.videoRotate + "°"; compact: true; onDarkSurface: true; outlined: true; onClicked: player.setVideoRotate(player.videoRotate + 90) }
-                    IconButton { label: "缩小"; compact: true; onDarkSurface: true; outlined: true; onClicked: player.setVideoZoom(player.videoZoom - 0.1) }
-                    IconButton { label: "复位"; compact: true; onDarkSurface: true; outlined: true; onClicked: { player.setVideoZoom(0.0); player.setVideoRotate(0); player.setAspectMode("auto") } }
-                    IconButton { label: "放大"; compact: true; onDarkSurface: true; outlined: true; onClicked: player.setVideoZoom(player.videoZoom + 0.1) }
+                    IconButton { iconName: "rotate"; label: "旋转 " + Player.videoRotate + "°"; compact: true; onDarkSurface: true; outlined: true; onClicked: Player.setVideoRotate(Player.videoRotate + 90) }
+                    IconButton { label: "缩小"; compact: true; onDarkSurface: true; outlined: true; onClicked: Player.setVideoZoom(Player.videoZoom - 0.1) }
+                    IconButton { label: "复位"; compact: true; onDarkSurface: true; outlined: true; onClicked: { Player.setVideoZoom(0.0); Player.setVideoRotate(0); Player.setAspectMode("auto") } }
+                    IconButton { label: "放大"; compact: true; onDarkSurface: true; outlined: true; onClicked: Player.setVideoZoom(Player.videoZoom + 0.1) }
                 }
 
                 Item {
                     width: parent.width; height: 28
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "硬件解码 (" + (player.hwdecActive || "software") + ")"; color: "#cfd5e0"; font.pixelSize: 12 }
+                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "硬件解码 (" + (Player.hwdecActive || "software") + ")"; color: "#cfd5e0"; font.pixelSize: 12 }
                     ToggleSwitch {
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
-                        checked: player.hwdecEnabled
-                        onToggled: function(v) { player.setHwdecEnabled(v); hub.setSetting("hwdecEnabled", v ? "1" : "0") }
+                        checked: Player.hwdecEnabled
+                        onToggled: function(v) { Player.setHwdecEnabled(v); Hub.setSetting("hwdecEnabled", v ? "1" : "0") }
                     }
                 }
 
                 Column {
-                    visible: player.chapters.length > 0
+                    visible: Player.chapters.length > 0
                     width: parent.width; spacing: 6
                     Rectangle { width: parent.width; height: 1; color: "#20ffffff" }
-                    Text { text: "章节列表 (" + player.chapters.length + ")"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
+                    Text { text: "章节列表 (" + Player.chapters.length + ")"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
                     Repeater {
-                        model: player.chapters
+                        model: Player.chapters
                         IconButton {
                             required property int index
                             required property var modelData
                             width: trackCol.width; fullWidth: true; compact: true; onDarkSurface: true; outlined: true
-                            active: player.chapterIndex === index
+                            active: Player.chapterIndex === index
                             label: Theme.formatTime(modelData.time || 0) + "  " + (modelData.title || ("Chapter " + (index + 1)))
-                            onClicked: player.selectChapter(index)
+                            onClicked: Player.selectChapter(index)
                         }
                     }
                 }

@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // Grouped Global Search Dropdown (Movies + IPTV Channels + Quick Commands & Filter Chips)
 Item {
@@ -22,12 +24,12 @@ Item {
         onTriggered: {
             var q = drop.query.trim()
             if (drop.open && q.length >= 1) {
-                hub.searchLibraryFts(q, 12)
-                if (q.length >= 2) hub.searchDialogue(q, 10)
-                else hub.clearDialogueHits()
+                Hub.searchLibraryFts(q, 12)
+                if (q.length >= 2) Hub.searchDialogue(q, 10)
+                else Hub.clearDialogueHits()
             } else {
-                hub.clearSearchResults()
-                hub.clearDialogueHits()
+                Hub.clearSearchResults()
+                Hub.clearDialogueHits()
             }
         }
     }
@@ -35,18 +37,18 @@ Item {
     onQueryChanged: {
         if (open) {
             if (query.trim().length >= 1) dialogueDebounce.restart()
-            else { dialogueDebounce.stop(); hub.clearSearchResults(); hub.clearDialogueHits() }
+            else { dialogueDebounce.stop(); Hub.clearSearchResults(); Hub.clearDialogueHits() }
         }
     }
 
-    readonly property var matchedDialogue: (open && query.trim().length >= 2 && hub && hub.dialogueHits) ? hub.dialogueHits : []
+    readonly property var matchedDialogue: (open && query.trim().length >= 2 && Hub && Hub.dialogueHits) ? Hub.dialogueHits : []
 
     readonly property var matchedMedia: {
         var q = query.trim().toLowerCase()
-        if (q.length > 0 && hub && hub.searchResults && hub.searchResults.length > 0) {
-            return hub.searchResults.slice(0, 8)
+        if (q.length > 0 && Hub && Hub.searchResults && Hub.searchResults.length > 0) {
+            return Hub.searchResults.slice(0, 8)
         }
-        var catalog = (hub.allLibraryItems && hub.allLibraryItems.length > 0) ? hub.allLibraryItems : hub.libraryItems
+        var catalog = (Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems : Hub.libraryItems
         if (q.length === 0) return catalog.slice(0, 4)
         var out = []
         for (var i = 0; i < catalog.length && out.length < 6; ++i) {
@@ -65,8 +67,8 @@ Item {
         var q = query.trim().toLowerCase()
         if (q.length === 0) return []
         var out = []
-        for (var i = 0; i < hub.iptvChannels.length && out.length < 4; ++i) {
-            var ch = hub.iptvChannels[i]
+        for (var i = 0; i < Hub.iptvChannels.length && out.length < 4; ++i) {
+            var ch = Hub.iptvChannels[i]
             if ((ch.name || "").toLowerCase().indexOf(q) >= 0 || (ch.groupName || "").toLowerCase().indexOf(q) >= 0) {
                 out.push(ch)
             }
@@ -146,8 +148,8 @@ Item {
             if (query.trim().length >= 1) dialogueDebounce.restart()
         } else {
             dialogueDebounce.stop()
-            hub.clearSearchResults()
-            hub.clearDialogueHits()
+            Hub.clearSearchResults()
+            Hub.clearDialogueHits()
         }
     }
 
@@ -268,12 +270,12 @@ Item {
 
                 // Section 1.5: Dialogue Jump (台词瞬移搜索 — click to jump straight to exact second!)
                 Column {
-                    visible: drop.matchedDialogue.length > 0 || (drop.query.trim().length >= 2 && hub.dialogueSearching)
+                    visible: drop.matchedDialogue.length > 0 || (drop.query.trim().length >= 2 && Hub.dialogueSearching)
                     width: parent.width; spacing: 3
                     Row {
                         width: parent.width; leftPadding: 4; spacing: 6
                         Text {
-                            text: hub.dialogueSearching ? "台词瞬移检索中…" : ("台词瞬移 · Dialogue Jump (" + drop.matchedDialogue.length + ")")
+                            text: Hub.dialogueSearching ? "台词瞬移检索中…" : ("台词瞬移 · Dialogue Jump (" + drop.matchedDialogue.length + ")")
                             color: Theme.badgeHdr; font.pixelSize: 11; font.weight: Font.Medium
                         }
                     }

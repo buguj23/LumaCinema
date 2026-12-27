@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // Drag-and-Drop Visual Guide Overlay (zero GPU cost while hidden)
 Item {

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::Semaphore;
+mod uring;
 use walkdir::WalkDir;
 
 static GLOBAL_THUMB_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -132,16 +133,32 @@ pub fn browse_local_dir(dir: &Path) -> Vec<BrowseEntry> {
         Ok(r) => r,
         Err(_) => return entries,
     };
-    for ent in rd.flatten() {
-        let p = ent.path();
-        let name = ent.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
+    // Collect visible entries first, then batch-stat them via io_uring statx
+    // (falling back to std::fs::metadata when liburing/kernel support is absent).
+    let raw: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|ent| {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                return None;
+            }
+            Some((name, ent.path()))
+        })
+        .collect();
+    let paths: Vec<PathBuf> = raw.iter().map(|(_, p)| p.clone()).collect();
+    let batch_stats = uring::statx_batch(&paths);
+    for (idx, (name, p)) in raw.into_iter().enumerate() {
         // Follow symlinks when browsing local directories so symlinked media drives appear cleanly
-        let meta = std::fs::metadata(&p).ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let (is_dir, size_bytes) = match batch_stats.as_ref().and_then(|v| v.get(idx)).and_then(|s| s.as_ref()) {
+            Some(st) => (st.is_dir(), st.size),
+            None => {
+                let meta = std::fs::metadata(&p).ok();
+                (
+                    meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                    meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                )
+            }
+        };
         let is_media = !is_dir
             && p.extension()
                 .and_then(|s| s.to_str())

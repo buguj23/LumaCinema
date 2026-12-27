@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 
 // GPU-Tinted Vector Icon: monochrome SVG is rasterized ONCE per name/size (Qt image cache),
 // then tinted by a single precompiled shader uniform. Hover/theme color changes cost ZERO

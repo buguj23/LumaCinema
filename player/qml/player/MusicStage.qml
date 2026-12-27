@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import "../components"
 
 // LumaCinema v0.6 — Physical Vinyl Turntable + Sliding Cardboard Sleeve + Real PipeWire 16-Band RT Spectrum
@@ -6,27 +8,27 @@ Item {
     id: stage
     anchors.fill: parent
 
-    readonly property bool spinning: visible && player.hasMedia && !player.paused && !player.eofReached && !Theme.reducedMotion
-    readonly property bool wantSpectrum: visible && player.hasMedia && !player.paused && !player.eofReached
+    readonly property bool spinning: visible && Player.hasMedia && !Player.paused && !Player.eofReached && !Theme.reducedMotion
+    readonly property bool wantSpectrum: visible && Player.hasMedia && !Player.paused && !Player.eofReached
 
     onWantSpectrumChanged: {
-        if (pipewire) pipewire.setSpectrumActive(wantSpectrum)
+        if (PipeWire) PipeWire.setSpectrumActive(wantSpectrum)
     }
     Component.onCompleted: {
-        if (pipewire && wantSpectrum) pipewire.setSpectrumActive(true)
+        if (PipeWire && wantSpectrum) PipeWire.setSpectrumActive(true)
     }
     Component.onDestruction: {
-        if (pipewire) pipewire.setSpectrumActive(false)
+        if (PipeWire) PipeWire.setSpectrumActive(false)
     }
-    readonly property string codecUpper: (player.mediaInfo.audioCodec || "AUDIO").toUpperCase()
+    readonly property string codecUpper: (Player.mediaInfo.audioCodec || "AUDIO").toUpperCase()
     readonly property bool isLossless: codecUpper === "FLAC" || codecUpper === "ALAC" || codecUpper === "PCM_S16LE"
                                     || codecUpper === "PCM_S24LE" || codecUpper === "WAV" || codecUpper === "DSD"
                                     || codecUpper === "APE" || codecUpper === "WAVPACK"
-    readonly property bool isHiRes: !!player.mediaInfo.isHiResAudio
+    readonly property bool isHiRes: !!Player.mediaInfo.isHiResAudio
 
     readonly property var matchedLibraryItem: {
-        var cur = player.currentPath || ""
-        var catalog = (hub.allLibraryItems && hub.allLibraryItems.length > 0) ? hub.allLibraryItems : hub.libraryItems
+        var cur = Player.currentPath || ""
+        var catalog = (Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems : Hub.libraryItems
         if (cur.length === 0 || !catalog) return null
         for (var i = 0; i < catalog.length; ++i) {
             if (catalog[i].path === cur) return catalog[i]
@@ -141,7 +143,7 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: player.togglePause()
+                        onClicked: Player.togglePause()
                     }
                 }
 
@@ -313,29 +315,29 @@ Item {
                     }
                 }
                 Rectangle {
-                    visible: (player.mediaInfo.audioSampleRate || 0) > 0
+                    visible: (Player.mediaInfo.audioSampleRate || 0) > 0
                     height: 22; width: srTxt.implicitWidth + 14; radius: 6
                     color: "#20ffffff"; border.width: 1; border.color: "#32ffffff"
                     Text {
                         id: srTxt
                         anchors.centerIn: parent
-                        text: ((player.mediaInfo.audioSampleRate || 48000) / 1000.0).toFixed(1) + " kHz"
-                            + ((player.mediaInfo.audioBitDepth || 0) > 0 ? (" · " + player.mediaInfo.audioBitDepth + "-bit") : "")
-                            + " · " + (player.mediaInfo.audioChannels || "stereo")
+                        text: ((Player.mediaInfo.audioSampleRate || 48000) / 1000.0).toFixed(1) + " kHz"
+                            + ((Player.mediaInfo.audioBitDepth || 0) > 0 ? (" · " + Player.mediaInfo.audioBitDepth + "-bit") : "")
+                            + " · " + (Player.mediaInfo.audioChannels || "stereo")
                         color: "#cfd5e0"
                         font.family: Theme.fontMono; font.pixelSize: 10
                     }
                 }
                 // Live PipeWire momentary LUFS readout
                 Rectangle {
-                    visible: player.hasMedia && pipewire && pipewire.spectrumActive
+                    visible: Player.hasMedia && PipeWire && PipeWire.spectrumActive
                     height: 22; width: lufsTxt.implicitWidth + 12; radius: 6
                     color: "#1c090a0d"; border.width: 1; border.color: "#26ffffff"
                     Text {
                         id: lufsTxt
                         anchors.centerIn: parent
-                        text: (pipewire.momentaryLufs > -68 ? pipewire.momentaryLufs.toFixed(1) : "-∞") + " LUFS"
-                        color: pipewire.peakDbfs > -1.0 ? "#f87171" : "#9aa2b1"
+                        text: (PipeWire.momentaryLufs > -68 ? PipeWire.momentaryLufs.toFixed(1) : "-∞") + " LUFS"
+                        color: PipeWire.peakDbfs > -1.0 ? "#f87171" : "#9aa2b1"
                         font.family: Theme.fontMono; font.pixelSize: 9; font.weight: Font.DemiBold
                     }
                 }
@@ -343,7 +345,7 @@ Item {
 
             // Real PipeWire 16-Band RT Goertzel Audio Spectrum (GPU Scale transform, zero fake animations!)
             Rectangle {
-                visible: player.hasMedia
+                visible: Player.hasMedia
                 width: parent.width
                 height: 36
                 radius: 8
@@ -361,8 +363,8 @@ Item {
                         model: 16
                         Item {
                             required property int index
-                            readonly property real bandVal: (pipewire && pipewire.spectrumBands && pipewire.spectrumBands.length > index)
-                                    ? Math.max(0.06, Math.min(1.0, Number(pipewire.spectrumBands[index]) || 0.06))
+                            readonly property real bandVal: (PipeWire && PipeWire.spectrumBands && PipeWire.spectrumBands.length > index)
+                                    ? Math.max(0.06, Math.min(1.0, Number(PipeWire.spectrumBands[index]) || 0.06))
                                     : 0.06
                             width: Math.max(4, Math.floor((parent.width - 15 * 4) / 16))
                             height: parent.height
@@ -385,20 +387,20 @@ Item {
 
             Text {
                 width: parent.width
-                text: player.mediaTitle || "无损音频播放"
+                text: Player.mediaTitle || "无损音频播放"
                 color: "#ffffff"
                 font.family: Theme.fontSans; font.pixelSize: 22; font.weight: Font.Bold
                 wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
             }
 
             Text {
-                visible: (player.mediaInfo.audioArtist || "").length > 0 || (player.mediaInfo.audioAlbum || "").length > 0
+                visible: (Player.mediaInfo.audioArtist || "").length > 0 || (Player.mediaInfo.audioAlbum || "").length > 0
                 width: parent.width
                 text: {
                     var parts = []
-                    if (player.mediaInfo.audioArtist) parts.push(player.mediaInfo.audioArtist)
-                    if (player.mediaInfo.audioAlbum) parts.push(player.mediaInfo.audioAlbum)
-                    if ((player.mediaInfo.audioBitrateKbps || 0) > 0) parts.push(Math.round(player.mediaInfo.audioBitrateKbps) + " kbps")
+                    if (Player.mediaInfo.audioArtist) parts.push(Player.mediaInfo.audioArtist)
+                    if (Player.mediaInfo.audioAlbum) parts.push(Player.mediaInfo.audioAlbum)
+                    if ((Player.mediaInfo.audioBitrateKbps || 0) > 0) parts.push(Math.round(Player.mediaInfo.audioBitrateKbps) + " kbps")
                     return parts.join(" · ")
                 }
                 color: "#cfd5e0"
@@ -408,12 +410,12 @@ Item {
             Text {
                 width: parent.width
                 text: {
-                    var ch = String(player.mediaInfo.audioChannels || "").toLowerCase()
+                    var ch = String(Player.mediaInfo.audioChannels || "").toLowerCase()
                     var chDesc = (ch === "mono" || ch === "1") ? "单声道直通"
                                : (ch.indexOf("5.1") >= 0 || ch.indexOf("7.1") >= 0 ? (ch + " 环绕直通") : "立体声直通")
                     return "PipeWire 原生音频链路 · "
-                        + (pipewire.passthroughEnabled ? "HDMI 源码直通"
-                           : (pipewire.spatialProfile === "headphones-hrtf" ? "耳机双耳交叉声场" : chDesc))
+                        + (PipeWire.passthroughEnabled ? "HDMI 源码直通"
+                           : (PipeWire.spatialProfile === "headphones-hrtf" ? "耳机双耳交叉声场" : chDesc))
                 }
                 color: "#9aa2b1"
                 font.family: Theme.fontSans; font.pixelSize: 12; wrapMode: Text.Wrap
@@ -421,7 +423,7 @@ Item {
 
             // Synced Rolling .lrc / Embedded Lyrics Stage (click any line to seek!)
             Rectangle {
-                visible: player.hasLyrics
+                visible: Player.hasLyrics
                 width: parent.width
                 height: Math.min(184, Math.max(116, stage.height * 0.28))
                 radius: 12
@@ -441,13 +443,13 @@ Item {
                     preferredHighlightBegin: height * 0.35
                     preferredHighlightEnd: height * 0.55
                     highlightRangeMode: ListView.ApplyRange
-                    currentIndex: player.currentLyricIndex >= 0 ? player.currentLyricIndex : 0
-                    model: player.lyricsLines
+                    currentIndex: Player.currentLyricIndex >= 0 ? Player.currentLyricIndex : 0
+                    model: Player.lyricsLines
 
                     delegate: Item {
                         required property int index
                         required property var modelData
-                        readonly property bool isCurrent: index === player.currentLyricIndex
+                        readonly property bool isCurrent: index === Player.currentLyricIndex
                         width: lyricsList.width
                         height: Math.max(24, lyrTxt.implicitHeight + 4)
 
@@ -467,7 +469,7 @@ Item {
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: player.seekAbsolute(modelData.timeSec || 0)
+                            onClicked: Player.seekAbsolute(modelData.timeSec || 0)
                         }
                     }
                 }

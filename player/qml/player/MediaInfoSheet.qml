@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import "../components"
 
 GlassIsland {
@@ -8,22 +10,22 @@ GlassIsland {
     radius: 16
 
     onVisibleChanged: {
-        if (visible) vulkan.ensureInitialized()
+        if (visible) Vulkan.ensureInitialized()
     }
 
     function formatVideoBitrate() {
-        if (player.isAudioOnly) return "—"
-        var liveK = player.liveStats.videoBitrateKbps !== undefined
-                    ? player.liveStats.videoBitrateKbps
-                    : (player.mediaInfo.videoBitrateKbps || 0)
-        var estFlag = (player.liveStats.bitrateEstimated !== undefined)
-                      ? !!player.liveStats.bitrateEstimated
-                      : !!player.mediaInfo.bitrateEstimated
-        var avgK = player.liveStats.avgVideoBitrateKbps || player.mediaInfo.avgVideoBitrateKbps || 0
+        if (Player.isAudioOnly) return "—"
+        var liveK = Player.liveStats.videoBitrateKbps !== undefined
+                    ? Player.liveStats.videoBitrateKbps
+                    : (Player.mediaInfo.videoBitrateKbps || 0)
+        var estFlag = (Player.liveStats.bitrateEstimated !== undefined)
+                      ? !!Player.liveStats.bitrateEstimated
+                      : !!Player.mediaInfo.bitrateEstimated
+        var avgK = Player.liveStats.avgVideoBitrateKbps || Player.mediaInfo.avgVideoBitrateKbps || 0
         if (!estFlag && liveK > 0.1) {
             return (liveK >= 1000.0 ? ((liveK / 1000.0).toFixed(2) + " Mbps") : (Math.round(liveK) + " kbps")) + " (实时)"
         }
-        var estVal = avgK > 0.1 ? avgK : player.videoBitrateKbps
+        var estVal = avgK > 0.1 ? avgK : Player.videoBitrateKbps
         if (estVal > 0.1) {
             return "平均 ~" + (estVal >= 1000.0 ? ((estVal / 1000.0).toFixed(2) + " Mbps") : (Math.round(estVal) + " kbps")) + " (容器估算)"
         }
@@ -70,63 +72,63 @@ GlassIsland {
                     onClicked: {
                         var lines = [
                             "LumaCinema MediaInfo Report",
-                            "Title: " + (player.mediaTitle || "-"),
-                            "Backend: " + player.backendMode,
-                            "HwDec: " + (player.hwdecActive || "software") + " (" + (player.mediaInfo.pixelFormat || "-") + " " + (player.mediaInfo.bitDepth || 8) + "-bit)",
-                            "Video: " + (player.mediaInfo.videoCodec || "-").toUpperCase() + " " + (player.mediaInfo.width || 0) + "x" + (player.mediaInfo.height || 0) + " @ " + Number(player.mediaInfo.fps || 0).toFixed(3) + " fps",
+                            "Title: " + (Player.mediaTitle || "-"),
+                            "Backend: " + Player.backendMode,
+                            "HwDec: " + (Player.hwdecActive || "software") + " (" + (Player.mediaInfo.pixelFormat || "-") + " " + (Player.mediaInfo.bitDepth || 8) + "-bit)",
+                            "Video: " + (Player.mediaInfo.videoCodec || "-").toUpperCase() + " " + (Player.mediaInfo.width || 0) + "x" + (Player.mediaInfo.height || 0) + " @ " + Number(Player.mediaInfo.fps || 0).toFixed(3) + " fps",
                             "Bitrate: " + sheet.formatVideoBitrate(),
-                            "Color: " + (player.mediaInfo.primaries || "bt.709") + " / " + (player.mediaInfo.gamma || "bt.1886") + " · " + player.colorPipelineSummary,
-                            "HDR: " + (player.mediaInfo.isHdr ? (player.hdrFormatTag || "HDR") : "SDR"),
-                            "Audio: " + (player.mediaInfo.audioCodec || "-").toUpperCase() + " " + (player.mediaInfo.audioChannels || "-") + " " + (player.mediaInfo.audioSampleRate || 0) + " Hz",
-                            "GPU: " + (vulkan.primaryGpuName || "-") + " (" + Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramTotalMB) + " MB)"
+                            "Color: " + (Player.mediaInfo.primaries || "bt.709") + " / " + (Player.mediaInfo.gamma || "bt.1886") + " · " + Player.colorPipelineSummary,
+                            "HDR: " + (Player.mediaInfo.isHdr ? (Player.hdrFormatTag || "HDR") : "SDR"),
+                            "Audio: " + (Player.mediaInfo.audioCodec || "-").toUpperCase() + " " + (Player.mediaInfo.audioChannels || "-") + " " + (Player.mediaInfo.audioSampleRate || 0) + " Hz",
+                            "GPU: " + (Vulkan.primaryGpuName || "-") + " (" + Math.round(Vulkan.vramUsedMB) + " / " + Math.round(Vulkan.vramTotalMB) + " MB)"
                         ]
-                        desktop.copyText(lines.join("\n"), "完整 MediaInfo 规格报告已复制到剪贴板")
+                        Desktop.copyText(lines.join("\n"), "完整 MediaInfo 规格报告已复制到剪贴板")
                     }
                 }
             }
 
             // Static bound rows — ZERO 1Hz Repeater QQuickItem churn!
-            InfoRow { k: "渲染后端"; v: player.backendMode }
+            InfoRow { k: "渲染后端"; v: Player.backendMode }
             InfoRow {
                 k: "硬件解码"
-                v: (player.hwdecActive || "software")
-                   + " · " + (player.mediaInfo.pixelFormat || "-")
-                   + ((player.mediaInfo.bitDepth || 0) > 0 ? (" (" + player.mediaInfo.bitDepth + "-bit)") : "")
-                   + (player.mediaInfo.surfaceFormat && player.mediaInfo.surfaceFormat !== player.mediaInfo.pixelFormat ? (" / " + player.mediaInfo.surfaceFormat) : "")
+                v: (Player.hwdecActive || "software")
+                   + " · " + (Player.mediaInfo.pixelFormat || "-")
+                   + ((Player.mediaInfo.bitDepth || 0) > 0 ? (" (" + Player.mediaInfo.bitDepth + "-bit)") : "")
+                   + (Player.mediaInfo.surfaceFormat && Player.mediaInfo.surfaceFormat !== Player.mediaInfo.pixelFormat ? (" / " + Player.mediaInfo.surfaceFormat) : "")
             }
             InfoRow {
                 k: "视频规格"
-                v: player.isAudioOnly
+                v: Player.isAudioOnly
                    ? "纯音频模式（无视频轨）"
-                   : (((player.mediaInfo.videoCodec || "-").toUpperCase()) + " · " + (player.mediaInfo.width || 0) + "×" + (player.mediaInfo.height || 0) + " @ " + ((player.mediaInfo.fps || 0).toFixed(2)) + "fps")
+                   : (((Player.mediaInfo.videoCodec || "-").toUpperCase()) + " · " + (Player.mediaInfo.width || 0) + "×" + (Player.mediaInfo.height || 0) + " @ " + ((Player.mediaInfo.fps || 0).toFixed(2)) + "fps")
             }
             InfoRow { k: "视频码率"; v: sheet.formatVideoBitrate() }
-            InfoRow { k: "色彩空间"; v: (player.mediaInfo.primaries || "bt.709") + " / " + (player.mediaInfo.gamma || "bt.1886") }
-            InfoRow { k: "HDR 观感"; v: player.toneMode + " · " + player.toneMapping + " · Lift " + player.toneLiftFactor.toFixed(2) + "×" }
-            InfoRow { k: "HDR 峰值"; v: player.mediaInfo.isHdr ? ("HDR · Peak " + ((player.mediaInfo.maxCll || (player.mediaInfo.sigPeak || 1) * 203).toFixed(0)) + " nits") : "SDR" }
+            InfoRow { k: "色彩空间"; v: (Player.mediaInfo.primaries || "bt.709") + " / " + (Player.mediaInfo.gamma || "bt.1886") }
+            InfoRow { k: "HDR 观感"; v: Player.toneMode + " · " + Player.toneMapping + " · Lift " + Player.toneLiftFactor.toFixed(2) + "×" }
+            InfoRow { k: "HDR 峰值"; v: Player.mediaInfo.isHdr ? ("HDR · Peak " + ((Player.mediaInfo.maxCll || (Player.mediaInfo.sigPeak || 1) * 203).toFixed(0)) + " nits") : "SDR" }
             InfoRow {
                 k: "音频规格"
-                v: ((player.mediaInfo.audioCodec || "-").toUpperCase())
-                   + ((player.mediaInfo.audioBitDepth || 0) > 0 ? (" " + player.mediaInfo.audioBitDepth + "-bit") : "")
-                   + " · " + (player.mediaInfo.audioChannels || "-")
-                   + " · " + (player.mediaInfo.audioSampleRate || 0) + " Hz"
-                   + ((player.mediaInfo.audioBitrateKbps || 0) > 1 ? (" · " + Math.round(player.mediaInfo.audioBitrateKbps) + " kbps") : "")
+                v: ((Player.mediaInfo.audioCodec || "-").toUpperCase())
+                   + ((Player.mediaInfo.audioBitDepth || 0) > 0 ? (" " + Player.mediaInfo.audioBitDepth + "-bit") : "")
+                   + " · " + (Player.mediaInfo.audioChannels || "-")
+                   + " · " + (Player.mediaInfo.audioSampleRate || 0) + " Hz"
+                   + ((Player.mediaInfo.audioBitrateKbps || 0) > 1 ? (" · " + Math.round(Player.mediaInfo.audioBitrateKbps) + " kbps") : "")
             }
             InfoRow {
                 k: "图形芯片"
-                v: (vulkan.primaryGpuName || "检测中")
-                   + (vulkan.vulkanApiVersion && vulkan.vulkanApiVersion.length > 0 ? (" (" + vulkan.vulkanApiVersion + ")") : "")
+                v: (Vulkan.primaryGpuName || "检测中")
+                   + (Vulkan.vulkanApiVersion && Vulkan.vulkanApiVersion.length > 0 ? (" (" + Vulkan.vulkanApiVersion + ")") : "")
             }
             InfoRow {
                 k: "显存遥测"
-                v: vulkan.vramTotalMB > 0
-                   ? ("已用 " + Math.round(vulkan.vramUsedMB) + " / 总 " + Math.round(vulkan.vramTotalMB) + " MB (可用 " + Math.round(vulkan.vramAvailableMB) + " MB · " + vulkan.budgetTier + ")")
+                v: Vulkan.vramTotalMB > 0
+                   ? ("已用 " + Math.round(Vulkan.vramUsedMB) + " / 总 " + Math.round(Vulkan.vramTotalMB) + " MB (可用 " + Math.round(Vulkan.vramAvailableMB) + " MB · " + Vulkan.budgetTier + ")")
                    : "待检测 / 共享显存"
             }
             InfoRow {
                 k: "PipeWire"
-                v: pipewire.available
-                   ? ((pipewire.runtimeVersion && pipewire.runtimeVersion.length > 0 ? ("v" + pipewire.runtimeVersion + " · ") : "") + pipewire.audioSinks.length + " sinks")
+                v: PipeWire.available
+                   ? ((PipeWire.runtimeVersion && PipeWire.runtimeVersion.length > 0 ? ("v" + PipeWire.runtimeVersion + " · ") : "") + PipeWire.audioSinks.length + " sinks")
                    : "Unavailable"
             }
         }

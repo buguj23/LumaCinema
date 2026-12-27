@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import "../components"
 
 // Rich Media & Grouped-Series Detail Sheet with "Ends At HH:MM", Watched Toggle, Episode Picker & File Actions
@@ -25,9 +27,9 @@ Item {
             localWatched = !!itemData.isWatched
             batchWatchedOverride = -1
             if (itemData.accentColor && /^#[0-9a-fA-F]{6}$/.test(itemData.accentColor)) {
-                hub.fetchSimilarColorFilms(itemData.path || "", itemData.accentColor, 5)
+                Hub.fetchSimilarColorFilms(itemData.path || "", itemData.accentColor, 5)
             } else {
-                hub.clearSimilarColorFilms()
+                Hub.clearSimilarColorFilms()
             }
         }
     }
@@ -251,7 +253,7 @@ Item {
                             }
                             IconButton {
                                 iconName: "sparkles"
-                                label: desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出"
+                                label: Desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出"
                                 onClicked: {
                                     var item = modal.activeItem
                                     modal.closed()
@@ -275,10 +277,10 @@ Item {
                                                 if (!sid && ep.sourceId) sid = ep.sourceId
                                             }
                                         }
-                                        if (favPaths.length > 0) hub.setFavoriteBatch(favPaths, targetFav, sid)
+                                        if (favPaths.length > 0) Hub.setFavoriteBatch(favPaths, targetFav, sid)
                                     } else if (modal.activeItem && modal.activeItem.path) {
                                         modal.localFav = !modal.localFav
-                                        hub.toggleFavorite(modal.activeItem.path, modal.activeItem.sourceId || 0)
+                                        Hub.toggleFavorite(modal.activeItem.path, modal.activeItem.sourceId || 0)
                                     }
                                 }
                             }
@@ -296,10 +298,10 @@ Item {
                                             var ep2 = modal.episodeList[j]
                                             if (ep2 && ep2.path) wPaths.push(ep2.path)
                                         }
-                                        if (wPaths.length > 0) hub.setWatchedBatch(wPaths, targetW)
+                                        if (wPaths.length > 0) Hub.setWatchedBatch(wPaths, targetW)
                                     } else if (modal.activeItem && modal.activeItem.path) {
                                         modal.localWatched = !modal.localWatched
-                                        hub.toggleWatched(modal.activeItem.path)
+                                        Hub.toggleWatched(modal.activeItem.path)
                                     }
                                 }
                             }
@@ -307,14 +309,14 @@ Item {
                                 visible: !!(modal.activeItem && modal.activeItem.path && modal.activeItem.path.indexOf("://") < 0)
                                 iconName: "external"
                                 label: "打开目录"
-                                onClicked: desktop.revealInFileManager(modal.activeItem.path)
+                                onClicked: Desktop.revealInFileManager(modal.activeItem.path)
                             }
                             IconButton {
                                 visible: !!(modal.activeItem && modal.activeItem.path)
                                 iconName: "copy"
                                 label: "复制路径"
                                 onClicked: {
-                                    desktop.copyText(modal.activeItem.path, "文件路径已复制到剪贴板")
+                                    Desktop.copyText(modal.activeItem.path, "文件路径已复制到剪贴板")
                                 }
                             }
                             IconButton {
@@ -386,7 +388,7 @@ Item {
 
                 // Oklab Perceptual Color Curation Shelf ("同色系影片")
                 Column {
-                    visible: !!(modal.activeItem && modal.activeItem.accentColor && hub.similarColorItems && hub.similarColorItems.length > 0)
+                    visible: !!(modal.activeItem && modal.activeItem.accentColor && Hub.similarColorItems && Hub.similarColorItems.length > 0)
                     width: parent.width
                     spacing: 8
 
@@ -407,7 +409,7 @@ Item {
                         width: parent.width
                         spacing: 10
                         Repeater {
-                            model: hub.similarColorItems
+                            model: Hub.similarColorItems
                             Rectangle {
                                 required property var modelData
                                 width: Math.floor((parent.width - 40) / 5)

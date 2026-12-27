@@ -5,6 +5,7 @@
 #include <QMatrix4x4>
 #include <QPointF>
 #include <QQuickItem>
+#include <qqmlregistration.h>
 #include <QSGGeometry>
 #include <QVariantMap>
 #include <QVector>
@@ -20,6 +21,7 @@ namespace luma {
 // with zero software Canvas rasterization and full 60fps physical springs & waves.
 class RhineArchiveItem : public QQuickItem {
     Q_OBJECT
+    QML_NAMED_ELEMENT(RhineArchiveItem)
     Q_PROPERTY(bool darkTheme READ darkTheme WRITE setDarkTheme NOTIFY darkThemeChanged)
     Q_PROPERTY(int ticketCount READ ticketCount WRITE setTicketCount NOTIFY ticketCountChanged)
     Q_PROPERTY(int selectedIndex READ selectedIndex WRITE setSelectedIndex NOTIFY selectedIndexChanged)

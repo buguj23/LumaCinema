@@ -1,6 +1,7 @@
+pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Dialogs
 import LumaCinema
+import QtQuick.Dialogs
 import "../components"
 
 Item {
@@ -11,17 +12,23 @@ Item {
     // Unified drawer state: "" | "hdr" | "subtitle" | "audio" | "info" | "channels" | "queue"
     property string activeDrawer: ""
     property bool showStatsOverlay: false
-    onShowStatsOverlayChanged: player.setStatsOverlayActive(showStatsOverlay)
+    onShowStatsOverlayChanged: Player.setStatsOverlayActive(showStatsOverlay)
     property bool chromeVisible: true
     property bool topBarHovered: false
     readonly property bool moreMenuOpen: controlBar.moreMenuOpen
     readonly property bool chromeHovered: windowHover.hovered && (topBarHovered || controlBar.barHovered)
     property var targetWindow: null
-    readonly property bool chromePinned: !player.hasMedia || player.paused || player.isAudioOnly || player.directHdrActive
+    readonly property bool chromePinned: !Player.hasMedia || Player.paused || Player.isAudioOnly || Player.directHdrActive
                                        || activeDrawer !== "" || contextMenuOpen || controlBar.moreMenuOpen || chromeHovered
     readonly property bool effectiveChromeVisible: chromePinned || chromeVisible
     readonly property int topSafeMargin: effectiveChromeVisible ? 56 : 16
     readonly property int bottomSafeMargin: effectiveChromeVisible ? 114 : 20
+
+    // Live backdrop for real in-app frosted glass (video frame or post-processed output).
+    // Null when no video frame is on screen so GlassIsland falls back to acrylic cleanly.
+    readonly property Item glassBackdrop: (Player.hasVideoFrame && !Player.isAudioOnly && !Player.directHdrActive)
+                                          ? (postEffect.visible ? postEffect : videoLoader.item)
+                                          : null
 
     // Root pointer-leave detector: when cursor slides outside the player window during playback,
     // immediately dismiss top/bottom HUD bars instead of lingering for 3s or getting stuck hovered!
@@ -68,17 +75,17 @@ Item {
     property string watchedPath: ""
     property int pausedClockTick: 0
     property string activeAspectGuide: "off"
-    readonly property bool midnightMode: !!(pipewire && pipewire.nightModeEnabled)
+    readonly property bool midnightMode: !!(PipeWire && PipeWire.nightModeEnabled)
 
     function captureScrapbookMoment() {
-        if (!player.hasMedia || player.isAudioOnly || player.isLiveStream) return
-        var subLine = player.currentSubtitleText()
+        if (!Player.hasMedia || Player.isAudioOnly || Player.isLiveStream) return
+        var subLine = Player.currentSubtitleText()
         if (!Theme.reducedMotion) shutterFlashAnim.restart()
-        hub.captureScrapbookFrame(player.currentPath, player.mediaTitle, player.position, subLine, "")
+        Hub.captureScrapbookFrame(Player.currentPath, Player.mediaTitle, Player.position, subLine, "")
     }
 
     function triggerSeekFlash(deltaSec) {
-        if (!player.hasMedia || player.isAudioOnly || player.directHdrActive) return
+        if (!Player.hasMedia || Player.isAudioOnly || Player.directHdrActive) return
         var absSec = Math.max(1, Math.round(Math.abs(deltaSec)))
         seekFlashHud.forward = (deltaSec >= 0)
         seekFlashHud.labelText = (deltaSec >= 0 ? "+" : "-") + absSec + " 秒"
@@ -88,8 +95,8 @@ Item {
     }
 
     function computeEndingAtLabel(tick) {
-        if (!player.hasMedia || player.duration <= 30 || player.isLiveStream) return ""
-        var remSec = Math.max(0, (player.duration - player.position) / Math.max(0.25, player.speed))
+        if (!Player.hasMedia || Player.duration <= 30 || Player.isLiveStream) return ""
+        var remSec = Math.max(0, (Player.duration - Player.position) / Math.max(0.25, Player.speed))
         var remMin = Math.max(1, Math.round(remSec / 60))
         var finish = new Date(Date.now() + remSec * 1000)
         var hh = String(finish.getHours()).padStart(2, "0")
@@ -101,45 +108,45 @@ Item {
         id: pausedClockTimer
         interval: 15000
         repeat: true
-        running: player.hasMedia && player.paused && !player.isLiveStream && !player.isAudioOnly
+        running: Player.hasMedia && Player.paused && !Player.isLiveStream && !Player.isAudioOnly
         onTriggered: playerRoot.pausedClockTick += 1
     }
 
-    readonly property bool nextEpCountdownActive: player.hasMedia
-                                                  && !player.isAudioOnly
-                                                  && !player.isLiveStream
-                                                  && !player.directHdrActive
-                                                  && player.hasNextInQueue
-                                                  && player.autoPlayNext
-                                                  && player.duration > 40
-                                                  && (player.duration - player.position) <= 15.0
-                                                  && (player.duration - player.position) > 0.4
-                                                  && nextEpDismissedForPath !== player.currentPath
+    readonly property bool nextEpCountdownActive: Player.hasMedia
+                                                  && !Player.isAudioOnly
+                                                  && !Player.isLiveStream
+                                                  && !Player.directHdrActive
+                                                  && Player.hasNextInQueue
+                                                  && Player.autoPlayNext
+                                                  && Player.duration > 40
+                                                  && (Player.duration - Player.position) <= 15.0
+                                                  && (Player.duration - Player.position) > 0.4
+                                                  && nextEpDismissedForPath !== Player.currentPath
                                                   && activeDrawer === ""
 
     function buildTicketSpecs() {
         var parts = []
-        if (player.mediaInfo.videoCodec) {
-            var vc = player.mediaInfo.videoCodec.toUpperCase()
-            if ((player.mediaInfo.bitDepth || 0) >= 10) vc += " " + player.mediaInfo.bitDepth + "-bit"
+        if (Player.mediaInfo.videoCodec) {
+            var vc = Player.mediaInfo.videoCodec.toUpperCase()
+            if ((Player.mediaInfo.bitDepth || 0) >= 10) vc += " " + Player.mediaInfo.bitDepth + "-bit"
             parts.push(vc)
         }
-        if ((player.mediaInfo.width || 0) > 0 && (player.mediaInfo.height || 0) > 0) {
-            var res = player.mediaInfo.width + "×" + player.mediaInfo.height
-            var fpsVal = Number(player.mediaInfo.fps || 0)
+        if ((Player.mediaInfo.width || 0) > 0 && (Player.mediaInfo.height || 0) > 0) {
+            var res = Player.mediaInfo.width + "×" + Player.mediaInfo.height
+            var fpsVal = Number(Player.mediaInfo.fps || 0)
             if (fpsVal > 1.0) res += "@" + fpsVal.toFixed(fpsVal % 1 > 0.05 ? 3 : 0)
             parts.push(res)
         }
-        parts.push(player.mediaInfo.isHdr ? (player.hdrFormatTag || "HDR") : "SDR")
-        var prim = (player.effectiveTargetPrimaries || "").toLowerCase()
+        parts.push(Player.mediaInfo.isHdr ? (Player.hdrFormatTag || "HDR") : "SDR")
+        var prim = (Player.effectiveTargetPrimaries || "").toLowerCase()
         if (prim.indexOf("p3") >= 0) parts.push("DP3")
         else if (prim.indexOf("2020") >= 0) parts.push("BT.2020")
         else if (prim.indexOf("adobe") >= 0) parts.push("AdobeRGB")
         else parts.push("Rec.709")
-        parts.push(player.directHdrActive ? "Vulkan gpu-next" : "libmpv")
-        if (player.mediaInfo.audioCodec) {
-            var ac = player.mediaInfo.audioCodec.toUpperCase()
-            if ((player.mediaInfo.audioBitDepth || 0) >= 24) ac += " " + player.mediaInfo.audioBitDepth + "-bit"
+        parts.push(Player.directHdrActive ? "Vulkan gpu-next" : "libmpv")
+        if (Player.mediaInfo.audioCodec) {
+            var ac = Player.mediaInfo.audioCodec.toUpperCase()
+            if ((Player.mediaInfo.audioBitDepth || 0) >= 24) ac += " " + Player.mediaInfo.audioBitDepth + "-bit"
             parts.push("PW " + ac)
         }
         return parts.join(" · ")
@@ -149,9 +156,9 @@ Item {
         id: watchAccumulator
         interval: 1000
         repeat: true
-        running: player.hasMedia && !player.paused && !player.eofReached && !player.isLiveStream
+        running: Player.hasMedia && !Player.paused && !Player.eofReached && !Player.isLiveStream
         onTriggered: {
-            if (player.currentPath === playerRoot.watchedPath) {
+            if (Player.currentPath === playerRoot.watchedPath) {
                 playerRoot.watchedSeconds += 1.0
             }
         }
@@ -210,33 +217,33 @@ Item {
     }
 
     Connections {
-        target: player
+        target: Player
         function onHdrSplashTriggered(tag) {
             hdrSplash.trigger(tag)
         }
         function onResumeHintChanged() {
-            if (player.resumedFromSec > 5.0) resumeCueTimer.restart()
+            if (Player.resumedFromSec > 5.0) resumeCueTimer.restart()
         }
         function onMediaStateChanged() {
-            if (player.currentPath !== playerRoot.watchedPath) {
-                playerRoot.watchedPath = player.currentPath
+            if (Player.currentPath !== playerRoot.watchedPath) {
+                playerRoot.watchedPath = Player.currentPath
                 playerRoot.watchedSeconds = 0.0
-                if (player.currentPath.length > 0 && !player.isAudioOnly && !Theme.reducedMotion) {
+                if (Player.currentPath.length > 0 && !Player.isAudioOnly && !Theme.reducedMotion) {
                     cinemaOpeningAnim.restart()
                 }
             }
-            if (player.currentPath !== playerRoot.ticketCueShownForPath) {
+            if (Player.currentPath !== playerRoot.ticketCueShownForPath) {
                 playerRoot.ticketCueVisible = false
             }
         }
         function onPositionChanged() {
-            var minWatch = Math.min(30.0, player.duration * 0.5)
-            if (!player.isLiveStream && !player.isAudioOnly && player.duration >= 15.0 &&
+            var minWatch = Math.min(30.0, Player.duration * 0.5)
+            if (!Player.isLiveStream && !Player.isAudioOnly && Player.duration >= 15.0 &&
                 playerRoot.watchedSeconds >= minWatch &&
-                player.position >= player.duration * 0.90 &&
-                player.currentPath.length > 0 &&
-                player.currentPath !== playerRoot.ticketCueShownForPath) {
-                playerRoot.ticketCueShownForPath = player.currentPath
+                Player.position >= Player.duration * 0.90 &&
+                Player.currentPath.length > 0 &&
+                Player.currentPath !== playerRoot.ticketCueShownForPath) {
+                playerRoot.ticketCueShownForPath = Player.currentPath
                 playerRoot.ticketCueVisible = true
                 ticketCueHideTimer.restart()
             }
@@ -245,9 +252,9 @@ Item {
             // Only auto-launch the Ticket Forging Ceremony if the viewer genuinely watched the film
             // (never on scrubbing to the final second!) AND not when auto-advancing to the next episode!
             var minWatch = (dur > 0) ? Math.min(30.0, dur * 0.5) : 30.0
-            var willAutoPlayNext = player.hasNextInQueue && player.autoPlayNext
+            var willAutoPlayNext = Player.hasNextInQueue && Player.autoPlayNext
                                    && playerRoot.nextEpDismissedForPath !== path
-            if (!player.isLiveStream && !player.isAudioOnly && !player.directHdrActive &&
+            if (!Player.isLiveStream && !Player.isAudioOnly && !Player.directHdrActive &&
                 !willAutoPlayNext && !playerRoot.nextEpCountdownActive &&
                 playerRoot.watchedSeconds >= minWatch &&
                 path && path.length > 0 &&
@@ -255,7 +262,7 @@ Item {
                 playerRoot.autoForgedForPath = path
                 playerRoot.ticketCueVisible = false
                 var safeTs = (dur > 10.0) ? Math.max(2.0, dur * 0.45) : Math.max(0.0, pos)
-                playerRoot.openTicketModal(path, player.mediaTitle, playerRoot.buildTicketSpecs(), sourceId || player.currentSourceId, safeTs)
+                playerRoot.openTicketModal(path, Player.mediaTitle, playerRoot.buildTicketSpecs(), sourceId || Player.currentSourceId, safeTs)
             }
         }
     }
@@ -264,7 +271,7 @@ Item {
         id: resumeCueTimer
         interval: 6000
         repeat: false
-        onTriggered: player.clearResumeHint()
+        onTriggered: Player.clearResumeHint()
     }
 
     Timer {
@@ -278,7 +285,7 @@ Item {
         id: subDialog
         title: "选择外挂字幕文件"
         nameFilters: ["Subtitle Files (*.ass *.ssa *.srt *.vtt *.sup *.sub *.idx)", "All Files (*)"]
-        onAccepted: player.addExternalSubtitle(selectedFile.toString())
+        onAccepted: Player.addExternalSubtitle(selectedFile.toString())
     }
 
     Timer {
@@ -297,8 +304,8 @@ Item {
         interval: 220
         repeat: false
         onTriggered: {
-            if (player.hasMedia && !player.directHdrActive) {
-                player.togglePause()
+            if (Player.hasMedia && !Player.directHdrActive) {
+                Player.togglePause()
             }
         }
     }
@@ -362,13 +369,13 @@ Item {
                 tooltip: "返回放映厅"
                 tooltipBelow: true
                 onClicked: {
-                    player.flushProgress()
+                    Player.flushProgress()
                     playerRoot.backToLibrary()
                 }
             }
 
             Text {
-                text: player.mediaTitle || "LumaCinema"
+                text: Player.mediaTitle || "LumaCinema"
                 color: Theme.theaterInk1
                 font.family: Theme.fontSans
                 font.pixelSize: 14
@@ -382,18 +389,18 @@ Item {
                 visible: text.length > 0
                 text: {
                     var list = []
-                    if (player.isAudioOnly) {
-                        if (player.mediaInfo.audioCodec) list.push(player.mediaInfo.audioCodec.toUpperCase())
-                        if ((player.mediaInfo.audioBitDepth || 0) > 0) list.push(player.mediaInfo.audioBitDepth + "-BIT")
-                        if ((player.mediaInfo.audioSampleRate || 0) > 0) list.push(((player.mediaInfo.audioSampleRate || 0) / 1000.0).toFixed(1) + " KHZ")
+                    if (Player.isAudioOnly) {
+                        if (Player.mediaInfo.audioCodec) list.push(Player.mediaInfo.audioCodec.toUpperCase())
+                        if ((Player.mediaInfo.audioBitDepth || 0) > 0) list.push(Player.mediaInfo.audioBitDepth + "-BIT")
+                        if ((Player.mediaInfo.audioSampleRate || 0) > 0) list.push(((Player.mediaInfo.audioSampleRate || 0) / 1000.0).toFixed(1) + " KHZ")
                     } else {
-                        if ((player.mediaInfo.height || 0) >= 2000) list.push("4K")
-                        else if ((player.mediaInfo.height || 0) >= 1000) list.push("1080P")
-                        else if ((player.mediaInfo.height || 0) >= 700) list.push("720P")
-                        if (player.mediaInfo.isHdr) list.push(player.hdrFormatTag || "HDR")
-                        if (player.mediaInfo.videoCodec) list.push(player.mediaInfo.videoCodec.toUpperCase())
-                        if ((player.mediaInfo.bitDepth || 0) >= 10) list.push(player.mediaInfo.bitDepth + "-BIT")
-                        if (player.mediaInfo.audioCodec) list.push(player.mediaInfo.audioCodec.toUpperCase())
+                        if ((Player.mediaInfo.height || 0) >= 2000) list.push("4K")
+                        else if ((Player.mediaInfo.height || 0) >= 1000) list.push("1080P")
+                        else if ((Player.mediaInfo.height || 0) >= 700) list.push("720P")
+                        if (Player.mediaInfo.isHdr) list.push(Player.hdrFormatTag || "HDR")
+                        if (Player.mediaInfo.videoCodec) list.push(Player.mediaInfo.videoCodec.toUpperCase())
+                        if ((Player.mediaInfo.bitDepth || 0) >= 10) list.push(Player.mediaInfo.bitDepth + "-BIT")
+                        if (Player.mediaInfo.audioCodec) list.push(Player.mediaInfo.audioCodec.toUpperCase())
                     }
                     return list.join(" · ")
                 }
@@ -413,16 +420,16 @@ Item {
             spacing: 4
 
             Rectangle {
-                visible: !player.isAudioOnly
+                visible: !Player.isAudioOnly
                 height: 26
                 width: directRow.implicitWidth + 16
                 radius: 8
-                opacity: (player.directHdrActive || player.mediaInfo.isHdr || directMa.containsMouse) ? 1.0 : 0.68
-                color: player.directHdrActive ? "#2a3b82f6"
-                     : (player.mediaInfo.isHdr ? "#26d99a26" : (directMa.containsMouse ? "#20ffffff" : "#12ffffff"))
+                opacity: (Player.directHdrActive || Player.mediaInfo.isHdr || directMa.containsMouse) ? 1.0 : 0.68
+                color: Player.directHdrActive ? "#2a3b82f6"
+                     : (Player.mediaInfo.isHdr ? "#26d99a26" : (directMa.containsMouse ? "#20ffffff" : "#12ffffff"))
                 border.width: 1
-                border.color: player.directHdrActive ? "#7060a5fa"
-                            : (player.mediaInfo.isHdr ? "#60f5c451" : "#22ffffff")
+                border.color: Player.directHdrActive ? "#7060a5fa"
+                            : (Player.mediaInfo.isHdr ? "#60f5c451" : "#22ffffff")
                 scale: (directMa.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                 Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
@@ -434,14 +441,14 @@ Item {
                     spacing: 6
                     Rectangle {
                         width: 6; height: 6; radius: 3
-                        color: player.directHdrActive ? "#60a5fa" : (player.mediaInfo.isHdr ? "#f5c451" : "#9aa2b1")
+                        color: Player.directHdrActive ? "#60a5fa" : (Player.mediaInfo.isHdr ? "#f5c451" : "#9aa2b1")
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
-                        text: player.directHdrActive
+                        text: Player.directHdrActive
                               ? "Direct HDR"
-                              : (player.mediaInfo.isHdr ? "HDR 直出" : "Vulkan 直出")
-                        color: player.mediaInfo.isHdr && !player.directHdrActive ? "#fde68a" : "#e6e8ee"
+                              : (Player.mediaInfo.isHdr ? "HDR 直出" : "Vulkan 直出")
+                        color: Player.mediaInfo.isHdr && !Player.directHdrActive ? "#fde68a" : "#e6e8ee"
                         font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Medium
                         anchors.verticalCenter: parent.verticalCenter
                     }
@@ -453,8 +460,8 @@ Item {
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
-                        if (player.directHdrActive) player.stopCinemaDirectHdr()
-                        else player.launchCinemaDirectHdr()
+                        if (Player.directHdrActive) Player.stopCinemaDirectHdr()
+                        else Player.launchCinemaDirectHdr()
                     }
                 }
             }
@@ -513,9 +520,9 @@ Item {
         Loader {
             id: videoLoader
             anchors.fill: parent
-            active: player.engineActive && !player.directHdrActive
+            active: Player.engineActive && !Player.directHdrActive
             sourceComponent: MpvVideoItem {
-                controller: player
+                controller: Player
             }
         }
 
@@ -532,27 +539,27 @@ Item {
         ShaderEffect {
             id: postEffect
             anchors.fill: parent
-            visible: player.hasMedia && !player.directHdrActive && player.postShaderNeeded && videoLoader.item !== null
+            visible: Player.hasMedia && !Player.directHdrActive && Player.postShaderNeeded && videoLoader.item !== null
             fragmentShader: "qrc:/luma/luma_post.frag.qsb"
 
             property variant source: videoSrc
-            property real abActive: player.abSplitEnabled ? 1.0 : 0.0
-            property real abSplitX: player.abSplitPos
-            property real toneLift: player.toneLiftFactor
-            property real casStrength: player.effectiveEnhanceStrength
-            property real sdrBoost: player.sdrToHdrEnabled ? (player.sdrToHdrPeak / 1000.0) : 0.0
-            property real hdrSat: player.hdrSaturation / 100.0
-            property real hdrAnalysisMode: player.hdrAnalysisMode
-            property real outPrimaries: player.shaderOutPrimaries
+            property real abActive: Player.abSplitEnabled ? 1.0 : 0.0
+            property real abSplitX: Player.abSplitPos
+            property real toneLift: Player.toneLiftFactor
+            property real casStrength: Player.effectiveEnhanceStrength
+            property real sdrBoost: Player.sdrToHdrEnabled ? (Player.sdrToHdrPeak / 1000.0) : 0.0
+            property real hdrSat: Player.hdrSaturation / 100.0
+            property real hdrAnalysisMode: Player.hdrAnalysisMode
+            property real outPrimaries: Player.shaderOutPrimaries
             property vector2d texSize: Qt.vector2d(
                 Math.max(1, width * (playerRoot.Window.window ? playerRoot.Window.window.devicePixelRatio : 1.0)),
                 Math.max(1, height * (playerRoot.Window.window ? playerRoot.Window.window.devicePixelRatio : 1.0))
             )
             property vector4d vidRect: Qt.vector4d(
-                player.videoRect.x,
-                player.videoRect.y,
-                Math.max(0.01, player.videoRect.width),
-                Math.max(0.01, player.videoRect.height)
+                Player.videoRect.x,
+                Player.videoRect.y,
+                Math.max(0.01, Player.videoRect.width),
+                Math.max(0.01, Player.videoRect.height)
             )
         }
 
@@ -561,7 +568,7 @@ Item {
             anchors.fill: parent
             z: 3
             color: "#000000"
-            visible: player.hasMedia && !player.hasVideoFrame && !player.isAudioOnly && !player.directHdrActive
+            visible: Player.hasMedia && !Player.hasVideoFrame && !Player.isAudioOnly && !Player.directHdrActive
         }
 
         // Mouse & wheel controls — z: 5 so empty/Direct-HDR card (z: 18) and A/B handle (z: 20) stay clickable!
@@ -570,7 +577,7 @@ Item {
             z: 5
             anchors.fill: parent
             hoverEnabled: true
-            cursorShape: (!playerRoot.effectiveChromeVisible && player.hasMedia && !player.paused && !player.isAudioOnly && !player.directHdrActive)
+            cursorShape: (!playerRoot.effectiveChromeVisible && Player.hasMedia && !Player.paused && !Player.isAudioOnly && !Player.directHdrActive)
                          ? Qt.BlankCursor : Qt.ArrowCursor
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             onPositionChanged: playerRoot.pokeChrome()
@@ -595,7 +602,7 @@ Item {
                     controlBar.moreMenuOpen = false
                     return
                 }
-                if (mouse.button === Qt.LeftButton && player.hasMedia) {
+                if (mouse.button === Qt.LeftButton && Player.hasMedia) {
                     if (playerRoot.activeDrawer !== "") {
                         playerRoot.activeDrawer = ""
                     } else {
@@ -611,7 +618,7 @@ Item {
             }
             onWheel: function(wheel) {
                 playerRoot.pokeChrome()
-                player.setVolume(player.volume + (wheel.angleDelta.y > 0 ? 5 : -5))
+                Player.setVolume(Player.volume + (wheel.angleDelta.y > 0 ? 5 : -5))
             }
         }
 
@@ -621,11 +628,12 @@ Item {
             anchors.centerIn: parent
             width: Math.min(460, parent.width - 48)
             height: 214
-            visible: !player.hasMedia || player.directHdrActive
+            visible: !Player.hasMedia || Player.directHdrActive
 
             GlassIsland {
                 anchors.fill: parent
                 radius: 16
+                backdropItem: playerRoot.glassBackdrop
 
                 Column {
                     anchors.centerIn: parent
@@ -634,8 +642,8 @@ Item {
 
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: player.directHdrActive
-                              ? (desktop.isWayland ? "Cinema Direct HDR 已接管" : "Vulkan 独立直出已接管")
+                        text: Player.directHdrActive
+                              ? (Desktop.isWayland ? "Cinema Direct HDR 已接管" : "Vulkan 独立直出已接管")
                               : "LumaCinema 影院引擎就绪"
                         color: "#ffffff"
                         font.family: Theme.fontSans; font.pixelSize: 18; font.weight: Font.DemiBold
@@ -646,8 +654,8 @@ Item {
                         width: parent.width
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
-                        text: player.directHdrActive
-                              ? (desktop.isWayland
+                        text: Player.directHdrActive
+                              ? (Desktop.isWayland
                                  ? "原生 mpv (vo=gpu-next · libplacebo · wp_color_manager_v1) 正在独立窗口零拷贝输出 10-bit HDR 与 Direct Scanout；退出后将自动同步观看进度。"
                                  : "原生 mpv (vo=gpu-next · libplacebo · Vulkan) 正在独立窗口以独立渲染管线播放；退出后将自动同步观看进度。")
                               : "拖放本地视频 / 蓝光 ISO 或外挂字幕 (.srt/.ass/.sup) 到窗口，或点击下方打开影片；支持 HDR 观感、真实前后 A/B 分屏与实时亮度示波器。"
@@ -659,18 +667,18 @@ Item {
                         anchors.horizontalCenter: parent.horizontalCenter
                         spacing: 10
                         IconButton {
-                            visible: !player.directHdrActive
+                            visible: !Player.directHdrActive
                             iconName: "plus"
                             label: "打开本地影片"
                             accentFilled: true
                             onClicked: playerRoot.openFileRequested()
                         }
                         IconButton {
-                            visible: player.directHdrActive
+                            visible: Player.directHdrActive
                             iconName: "close"
                             label: "返回内嵌窗口"
                             accentFilled: true
-                            onClicked: player.stopCinemaDirectHdr()
+                            onClicked: Player.stopCinemaDirectHdr()
                         }
                     }
                 }
@@ -681,13 +689,13 @@ Item {
         Item {
             id: abOverlay
             anchors.fill: parent
-            visible: player.hasMedia && player.abSplitEnabled && !player.directHdrActive
+            visible: Player.hasMedia && Player.abSplitEnabled && !Player.directHdrActive
             z: 20
 
-            readonly property real videoLeftPx: player.videoRect.x * width
-            readonly property real videoTopPx: player.videoRect.y * height
-            readonly property real videoWidthPx: Math.max(1, player.videoRect.width * width)
-            readonly property real splitLineX: videoLeftPx + player.abSplitPos * videoWidthPx
+            readonly property real videoLeftPx: Player.videoRect.x * width
+            readonly property real videoTopPx: Player.videoRect.y * height
+            readonly property real videoWidthPx: Math.max(1, Player.videoRect.width * width)
+            readonly property real splitLineX: videoLeftPx + Player.abSplitPos * videoWidthPx
 
             Rectangle {
                 x: Math.max(16, abOverlay.videoLeftPx + 14)
@@ -706,18 +714,18 @@ Item {
                 x: Math.min(abOverlay.width - width - 16, abOverlay.videoLeftPx + abOverlay.videoWidthPx - width - 14)
                 y: Math.max(playerRoot.topSafeMargin, abOverlay.videoTopPx + 14)
                 width: lblB.implicitWidth + 22; height: 24; radius: 12
-                color: player.hasActiveEnhancement ? "#dd2563eb" : "#cc334155"
-                border.width: 1; border.color: player.hasActiveEnhancement ? "#93c5fd" : "#64748b"
+                color: Player.hasActiveEnhancement ? "#dd2563eb" : "#cc334155"
+                border.width: 1; border.color: Player.hasActiveEnhancement ? "#93c5fd" : "#64748b"
                 Text {
                     id: lblB
                     anchors.centerIn: parent
                     text: {
-                        if (!player.hasActiveEnhancement) return "B · 无增强（请在右侧面板开启）"
+                        if (!Player.hasActiveEnhancement) return "B · 无增强（请在右侧面板开启）"
                         var parts = []
-                        if (player.toneLiftFactor > 1.01) parts.push(player.toneMode === "bright" ? "明亮" : "动态")
-                        if (player.enhanceEnabled) parts.push("CAS " + Math.round(player.enhanceStrength * 100) + "%")
-                        if (player.sdrToHdrEnabled) parts.push("SDR→HDR")
-                        if (player.hdrSaturation > 0) parts.push("饱和+" + player.hdrSaturation + "%")
+                        if (Player.toneLiftFactor > 1.01) parts.push(Player.toneMode === "bright" ? "明亮" : "动态")
+                        if (Player.enhanceEnabled) parts.push("CAS " + Math.round(Player.enhanceStrength * 100) + "%")
+                        if (Player.sdrToHdrEnabled) parts.push("SDR→HDR")
+                        if (Player.hdrSaturation > 0) parts.push("饱和+" + Player.hdrSaturation + "%")
                         return "B · " + parts.join(" + ")
                     }
                     color: "#ffffff"
@@ -728,7 +736,7 @@ Item {
             Rectangle {
                 id: splitHandle
                 x: abOverlay.splitLineX - width / 2
-                y: abOverlay.videoTopPx + (player.videoRect.height * abOverlay.height) * 0.5 - height / 2
+                y: abOverlay.videoTopPx + (Player.videoRect.height * abOverlay.height) * 0.5 - height / 2
                 width: 32; height: 32; radius: 16
                 color: "#eb111318"
                 border.width: 1.5; border.color: "#f2ffffff"
@@ -740,7 +748,7 @@ Item {
                     onPositionChanged: function(mouse) {
                         var globalX = splitHandle.x + mouse.x
                         var normInVideo = (globalX - abOverlay.videoLeftPx) / abOverlay.videoWidthPx
-                        player.setAbSplitPos(normInVideo)
+                        Player.setAbSplitPos(normInVideo)
                     }
                 }
             }
@@ -749,7 +757,7 @@ Item {
         // OSD Toast Feedback Pill
         Rectangle {
             z: 40
-            visible: player.osdText.length > 0
+            visible: Player.osdText.length > 0
             anchors.top: parent.top
             anchors.topMargin: playerRoot.topSafeMargin + 4
             anchors.horizontalCenter: parent.horizontalCenter
@@ -764,7 +772,7 @@ Item {
                 anchors.centerIn: parent
                 width: Math.min(implicitWidth, parent.width - 24)
                 elide: Text.ElideRight
-                text: player.osdText
+                text: Player.osdText
                 color: "#ffffff"
                 font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.Medium
             }
@@ -774,11 +782,11 @@ Item {
         // docked at top-left below OSD/Stats/A-B Loop so it NEVER collides with subtitles or OSD!
         Rectangle {
             z: 22
-            visible: player.hasMedia && player.hdrAnalysisMode === 1 && !player.directHdrActive && !player.isAudioOnly
+            visible: Player.hasMedia && Player.hdrAnalysisMode === 1 && !Player.directHdrActive && !Player.isAudioOnly
             anchors.left: parent.left; anchors.top: parent.top
             anchors.leftMargin: 16
             anchors.topMargin: Math.max(
-                player.osdText.length > 0 ? (playerRoot.topSafeMargin + 44) : playerRoot.topSafeMargin,
+                Player.osdText.length > 0 ? (playerRoot.topSafeMargin + 44) : playerRoot.topSafeMargin,
                 abLoopPill.visible ? (abLoopPill.y + abLoopPill.height + 8)
                                    : (statsHud.visible ? (statsHud.y + statsHud.height + 10) : playerRoot.topSafeMargin))
             Behavior on anchors.topMargin { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
@@ -910,7 +918,7 @@ Item {
             id: aspectGuideOverlay
             z: 22
             anchors.fill: parent
-            visible: playerRoot.showStatsOverlay && playerRoot.activeAspectGuide !== "off" && !player.isAudioOnly && !player.directHdrActive
+            visible: playerRoot.showStatsOverlay && playerRoot.activeAspectGuide !== "off" && !Player.isAudioOnly && !Player.directHdrActive
             readonly property real targetAspect: playerRoot.activeAspectGuide === "2.39" ? 2.39
                                                : (playerRoot.activeAspectGuide === "1.85" ? 1.85 : (4.0 / 3.0))
             readonly property real stageAspect: height > 0 ? (width / height) : 1.777
@@ -957,12 +965,12 @@ Item {
         Rectangle {
             id: endingAtPlaque
             z: 32
-            readonly property bool shown: player.hasMedia
-                                       && player.paused
-                                       && !player.isLiveStream
-                                       && !player.isAudioOnly
-                                       && !player.directHdrActive
-                                       && player.duration > 30
+            readonly property bool shown: Player.hasMedia
+                                       && Player.paused
+                                       && !Player.isLiveStream
+                                       && !Player.isAudioOnly
+                                       && !Player.directHdrActive
+                                       && Player.duration > 30
                                        && playerRoot.activeDrawer === ""
                                        && !playerRoot.ticketCueVisible
                                        && !playerRoot.nextEpCountdownActive
@@ -1012,7 +1020,7 @@ Item {
         // P1-9: Centered Fatal Playback / Stream 404 Error Overlay with Reconnect action (when no video frame is active)
         Item {
             z: 43
-            visible: player.lastError.length > 0 && !player.hasVideoFrame && !player.isAudioOnly && !player.directHdrActive
+            visible: Player.lastError.length > 0 && !Player.hasVideoFrame && !Player.isAudioOnly && !Player.directHdrActive
             anchors.centerIn: parent
             width: Math.min(480, parent.width - 48)
             height: fatalErrCol.implicitHeight + 40
@@ -1020,6 +1028,7 @@ Item {
             GlassIsland {
                 anchors.fill: parent
                 radius: 16
+                backdropItem: playerRoot.glassBackdrop
 
                 Column {
                     id: fatalErrCol
@@ -1032,7 +1041,7 @@ Item {
                         spacing: 8
                         Rectangle { width: 10; height: 10; radius: 5; color: "#ef4444"; anchors.verticalCenter: parent.verticalCenter }
                         Text {
-                            text: player.isLiveStream ? "直播流连接失败或中断" : "媒体播放失败"
+                            text: Player.isLiveStream ? "直播流连接失败或中断" : "媒体播放失败"
                             color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 16; font.weight: Font.DemiBold
                         }
                     }
@@ -1041,7 +1050,7 @@ Item {
                         width: parent.width
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
-                        text: player.lastError
+                        text: Player.lastError
                         color: "#fca5a5"; font.family: Theme.fontSans; font.pixelSize: 12; lineHeight: 1.4
                     }
 
@@ -1049,38 +1058,38 @@ Item {
                         anchors.horizontalCenter: parent.horizontalCenter
                         spacing: 8
                         IconButton {
-                            visible: player.currentPath.length > 0
-                            iconName: "refresh"; label: player.isLiveStream ? "重新连接" : "重试加载"
+                            visible: Player.currentPath.length > 0
+                            iconName: "refresh"; label: Player.isLiveStream ? "重新连接" : "重试加载"
                             accentFilled: true
                             onClicked: {
-                                var p = player.currentPath
-                                var t = player.mediaTitle
-                                var sid = player.currentSourceId
-                                var live = player.isLiveStream
-                                var pos = Math.max(0, player.position)
-                                player.clearError()
+                                var p = Player.currentPath
+                                var t = Player.mediaTitle
+                                var sid = Player.currentSourceId
+                                var live = Player.isLiveStream
+                                var pos = Math.max(0, Player.position)
+                                Player.clearError()
                                 if (live) {
                                     var ua = "", ref = ""
-                                    for (var i = 0; i < hub.iptvChannels.length; ++i) {
-                                        if (hub.iptvChannels[i].url === p) {
-                                            ua = hub.iptvChannels[i].userAgent || ""
-                                            ref = hub.iptvChannels[i].referrer || ""
+                                    for (var i = 0; i < Hub.iptvChannels.length; ++i) {
+                                        if (Hub.iptvChannels[i].url === p) {
+                                            ua = Hub.iptvChannels[i].userAgent || ""
+                                            ref = Hub.iptvChannels[i].referrer || ""
                                             break
                                         }
                                     }
-                                    player.loadLiveChannel(p, t, ua, ref)
+                                    Player.loadLiveChannel(p, t, ua, ref)
                                 } else {
-                                    player.loadMedia(p, pos, t, [], sid, false)
+                                    Player.loadMedia(p, pos, t, [], sid, false)
                                 }
                             }
                         }
                         IconButton {
                             iconName: "back"; label: "返回片库"; onDarkSurface: true
-                            onClicked: { player.clearError(); player.stop(); playerRoot.backToLibrary() }
+                            onClicked: { Player.clearError(); Player.stop(); playerRoot.backToLibrary() }
                         }
                         IconButton {
                             iconName: "close"; label: "忽略"; onDarkSurface: true
-                            onClicked: player.clearError()
+                            onClicked: Player.clearError()
                         }
                     }
                 }
@@ -1090,14 +1099,14 @@ Item {
         // Vinyl Turntable Stage when playing lossless audio-only tracks (FLAC/WAV/MP3/OPUS)
         MusicStage {
             z: 10
-            visible: player.hasMedia && player.isAudioOnly && !player.directHdrActive
+            visible: Player.hasMedia && Player.isAudioOnly && !Player.directHdrActive
         }
 
         // TV-grade HDR Opening Badge (Dolby Vision / HDR10+ / HDR10 / HLG) — never overlaps drawers, A/B tag, or ticket cue!
         HdrSplash {
             id: hdrSplash
             z: 36
-            allowed: playerRoot.activeDrawer === "" && !playerRoot.ticketCueVisible && !player.abSplitEnabled
+            allowed: playerRoot.activeDrawer === "" && !playerRoot.ticketCueVisible && !Player.abSplitEnabled
             anchors.top: parent.top
             anchors.right: parent.right
             anchors.topMargin: playerRoot.topSafeMargin + 4
@@ -1116,7 +1125,7 @@ Item {
             property string iconName: "play"
 
             function pulse(pausedNow) {
-                if (Theme.reducedMotion || !player.hasMedia || player.isAudioOnly) return
+                if (Theme.reducedMotion || !Player.hasMedia || Player.isAudioOnly) return
                 iconName = pausedNow ? "pause" : "play"
                 rippleAnim.stop()
                 opacity = 0.90
@@ -1141,12 +1150,12 @@ Item {
             }
 
             Connections {
-                target: player
+                target: Player
                 property bool lastPaused: true
                 function onPlaybackStateChanged() {
-                    if (player.hasMedia && player.paused !== lastPaused) {
-                        lastPaused = player.paused
-                        centerRipple.pulse(player.paused)
+                    if (Player.hasMedia && Player.paused !== lastPaused) {
+                        lastPaused = Player.paused
+                        centerRipple.pulse(Player.paused)
                     }
                 }
             }
@@ -1170,7 +1179,7 @@ Item {
         Rectangle {
             id: resumeHintPill
             z: 28
-            visible: player.hasMedia && player.resumedFromSec > 5.0 && !player.isLiveStream
+            visible: Player.hasMedia && Player.resumedFromSec > 5.0 && !Player.isLiveStream
             anchors.left: parent.left; anchors.bottom: parent.bottom
             anchors.leftMargin: 18; anchors.bottomMargin: playerRoot.bottomSafeMargin
             height: 36; width: resRow.implicitWidth + 24; radius: 18
@@ -1178,10 +1187,10 @@ Item {
             Row {
                 id: resRow
                 anchors.centerIn: parent; spacing: 10
-                Text { text: "已从 " + Theme.formatTime(player.resumedFromSec) + " 继续播放 · 按 Home 从头开始"; color: "#f3f5f8"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                Text { text: "已从 " + Theme.formatTime(Player.resumedFromSec) + " 继续播放 · 按 Home 从头开始"; color: "#f3f5f8"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                 IconButton {
                     label: "从头播放"; compact: true; buttonHeight: 24; onDarkSurface: true; active: true
-                    onClicked: { player.seekAbsolute(0); player.clearResumeHint() }
+                    onClicked: { Player.seekAbsolute(0); Player.clearResumeHint() }
                 }
             }
         }
@@ -1190,26 +1199,26 @@ Item {
         Rectangle {
             id: abLoopPill
             z: 34
-            visible: player.hasMedia && player.abLoopA >= 0 && !player.isLiveStream
+            visible: Player.hasMedia && Player.abLoopA >= 0 && !Player.isLiveStream
             anchors.left: parent.left
             anchors.top: parent.top
             anchors.leftMargin: 16
             anchors.topMargin: statsHud.visible ? (statsHud.y + statsHud.height + 10) : playerRoot.topSafeMargin
             height: 30; width: abLoopRow.implicitWidth + 20; radius: 15
-            color: "#e412151f"; border.width: 1; border.color: player.abLoopActive ? "#8860a5fa" : "#55fbbf24"
+            color: "#e412151f"; border.width: 1; border.color: Player.abLoopActive ? "#8860a5fa" : "#55fbbf24"
             Row {
                 id: abLoopRow
                 anchors.centerIn: parent; spacing: 8
                 Text {
-                    text: player.abLoopActive
-                          ? ("A-B 循环 " + Theme.formatTime(player.abLoopA) + " → " + Theme.formatTime(player.abLoopB))
-                          : ("A 点 " + Theme.formatTime(player.abLoopA) + " · 按 Shift+L 设 B 点")
+                    text: Player.abLoopActive
+                          ? ("A-B 循环 " + Theme.formatTime(Player.abLoopA) + " → " + Theme.formatTime(Player.abLoopB))
+                          : ("A 点 " + Theme.formatTime(Player.abLoopA) + " · 按 Shift+L 设 B 点")
                     color: "#f1f5f9"; font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.Medium
                     anchors.verticalCenter: parent.verticalCenter
                 }
                 IconButton {
                     iconName: "close"; compact: true; buttonHeight: 20; onDarkSurface: true
-                    onClicked: player.clearAbLoop()
+                    onClicked: Player.clearAbLoop()
                 }
             }
         }
@@ -1241,12 +1250,12 @@ Item {
                 anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                 anchors.margins: 12; spacing: 8
                 Text {
-                    text: "即将自动播放下一集 · " + Math.max(1, Math.ceil(player.duration - player.position)) + "s"
+                    text: "即将自动播放下一集 · " + Math.max(1, Math.ceil(Player.duration - Player.position)) + "s"
                     color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Bold
                 }
                 Text {
                     width: parent.width
-                    text: player.nextQueueTitle || "下一集"
+                    text: Player.nextQueueTitle || "下一集"
                     color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
                     elide: Text.ElideRight
                 }
@@ -1254,13 +1263,13 @@ Item {
                     spacing: 8
                     IconButton {
                         iconName: "play"; label: "立即播放"; compact: true; buttonHeight: 26; accentFilled: true
-                        onClicked: player.playNextInQueue()
+                        onClicked: Player.playNextInQueue()
                     }
                     IconButton {
                         label: "取消"; compact: true; buttonHeight: 26; onDarkSurface: true; outlined: true
                         onClicked: {
-                            playerRoot.nextEpDismissedForPath = player.currentPath
-                            player.suppressAutoPlayForCurrent()
+                            playerRoot.nextEpDismissedForPath = Player.currentPath
+                            Player.suppressAutoPlayForCurrent()
                         }
                     }
                 }
@@ -1270,7 +1279,7 @@ Item {
         // End-of-Playback Replay + Forge Ticket Pill
         Row {
             z: 28
-            visible: player.hasMedia && player.eofReached && !player.isLiveStream && !player.directHdrActive
+            visible: Player.hasMedia && Player.eofReached && !Player.isLiveStream && !Player.directHdrActive
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom; anchors.bottomMargin: playerRoot.bottomSafeMargin + 8
             spacing: 10
@@ -1284,11 +1293,11 @@ Item {
                     VectorIcon { name: "refresh"; size: 14; color: "#ffffff"; anchors.verticalCenter: parent.verticalCenter }
                     Text { text: "播放完毕 · 按 Space 或点此重播"; color: "#ffffff"; font.pixelSize: 12; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
                 }
-                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: player.replayFromStart() }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Player.replayFromStart() }
             }
 
             Rectangle {
-                visible: !player.isAudioOnly
+                visible: !Player.isAudioOnly
                 height: 38; width: forgePillRow.implicitWidth + 26; radius: 19
                 color: "#ec19150c"; border.width: 1; border.color: "#aae6c27a"
                 Row {
@@ -1299,7 +1308,7 @@ Item {
                 }
                 MouseArea {
                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                    onClicked: playerRoot.openTicketModal(player.currentPath, player.mediaTitle, playerRoot.buildTicketSpecs(), player.currentSourceId, Math.max(0, player.duration * 0.45))
+                    onClicked: playerRoot.openTicketModal(Player.currentPath, Player.mediaTitle, playerRoot.buildTicketSpecs(), Player.currentSourceId, Math.max(0, Player.duration * 0.45))
                 }
             }
         }
@@ -1312,11 +1321,11 @@ Item {
             anchors.right: parent.right
             anchors.topMargin: playerRoot.topSafeMargin + 8
             anchors.rightMargin: 12
-            filmTitle: player.mediaTitle
+            filmTitle: Player.mediaTitle
             specsLine: playerRoot.buildTicketSpecs()
             onTearCompleted: {
                 playerRoot.ticketCueVisible = false
-                playerRoot.openTicketModal(player.currentPath, player.mediaTitle, playerRoot.buildTicketSpecs(), player.currentSourceId, player.position)
+                playerRoot.openTicketModal(Player.currentPath, Player.mediaTitle, playerRoot.buildTicketSpecs(), Player.currentSourceId, Player.position)
             }
             onDismissed: playerRoot.ticketCueVisible = false
         }
@@ -1345,6 +1354,7 @@ Item {
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
+            backdropItem: playerRoot.glassBackdrop
             transform: Translate {
                 x: hdrDrawer.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !hdrDrawer.swappingAway; NumberAnimation { duration: hdrDrawer.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1365,6 +1375,7 @@ Item {
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
+            backdropItem: playerRoot.glassBackdrop
             transform: Translate {
                 x: trackDrawer.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !trackDrawer.swappingAway; NumberAnimation { duration: trackDrawer.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1386,6 +1397,7 @@ Item {
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
+            backdropItem: playerRoot.glassBackdrop
             transform: Translate {
                 x: mediaInfoSheet.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !mediaInfoSheet.swappingAway; NumberAnimation { duration: mediaInfoSheet.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1405,13 +1417,14 @@ Item {
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
+            backdropItem: playerRoot.glassBackdrop
             transform: Translate {
                 x: channelsCard.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !channelsCard.swappingAway; NumberAnimation { duration: channelsCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
             }
             Behavior on opacity { enabled: !Theme.reducedMotion && !channelsCard.swappingAway; NumberAnimation { duration: channelsCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
             onChannelPicked: function(url, name, userAgent, referrer) {
-                player.loadLiveChannel(url, name, userAgent || "", referrer || "")
+                Player.loadLiveChannel(url, name, userAgent || "", referrer || "")
             }
         }
 
@@ -1427,6 +1440,7 @@ Item {
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
+            backdropItem: playerRoot.glassBackdrop
             transform: Translate {
                 x: queueCard.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !queueCard.swappingAway; NumberAnimation { duration: queueCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1438,7 +1452,7 @@ Item {
     // Hoisted Non-fatal Playback Error Banner (z: 52 above topBar so it is NEVER occluded!)
     Rectangle {
         z: 52
-        visible: player.lastError.length > 0 && (player.hasVideoFrame || player.isAudioOnly || player.directHdrActive)
+        visible: Player.lastError.length > 0 && (Player.hasVideoFrame || Player.isAudioOnly || Player.directHdrActive)
         anchors.top: parent.top
         anchors.topMargin: playerRoot.topSafeMargin + 6
         anchors.horizontalCenter: parent.horizontalCenter
@@ -1453,7 +1467,7 @@ Item {
             anchors.fill: parent; anchors.margins: 10
             spacing: 10
             Text {
-                text: player.lastError
+                text: Player.lastError
                 color: "#ffffff"
                 font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.Medium
                 wrapMode: Text.Wrap
@@ -1463,7 +1477,7 @@ Item {
             IconButton {
                 iconName: "close"; compact: true; onDarkSurface: true
                 anchors.verticalCenter: parent.verticalCenter
-                onClicked: player.clearError()
+                onClicked: Player.clearError()
             }
         }
     }
@@ -1481,6 +1495,7 @@ Item {
         width: 214
         height: ctxCol.implicitHeight + 16
         radius: 12
+        backdropItem: playerRoot.glassBackdrop
         transformOrigin: Item.TopLeft
         scale: isOpen ? 1.0 : 0.96
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
@@ -1492,23 +1507,23 @@ Item {
             anchors.margins: 8
             spacing: 2
 
-            IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: player.paused ? "play" : "pause"; label: player.paused ? "播放 (Space)" : "暂停 (Space)"; onClicked: { player.togglePause(); playerRoot.contextMenuOpen = false } }
+            IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: Player.paused ? "play" : "pause"; label: Player.paused ? "播放 (Space)" : "暂停 (Space)"; onClicked: { Player.togglePause(); playerRoot.contextMenuOpen = false } }
             IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "fullscreen"; label: playerRoot.fullscreen ? "退出全屏 (F)" : "进入全屏 (F)"; onClicked: { playerRoot.toggleFullscreen(); playerRoot.contextMenuOpen = false } }
-            IconButton { visible: !player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "split"; label: player.abSplitEnabled ? "关闭 A/B 对比 (B)" : "开启 A/B 对比 (B)"; active: player.abSplitEnabled; onClicked: { player.setAbSplitEnabled(!player.abSplitEnabled); playerRoot.contextMenuOpen = false } }
-            IconButton { visible: !player.isLiveStream; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "refresh"; label: player.abLoopActive ? "取消 A-B 片段循环 (Shift+L)" : (player.abLoopA >= 0 ? "设定循环终点 B (Shift+L)" : "设定 A-B 循环起点 (Shift+L)"); active: player.abLoopA >= 0; onClicked: { player.cycleAbLoop(); playerRoot.contextMenuOpen = false } }
-            IconButton { visible: !player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "sparkles"; label: "画质与 HDR 面板 (H)"; onClicked: playerRoot.toggleDrawer("hdr") }
-            IconButton { visible: !player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "subtitles"; label: "加载外挂字幕…"; onClicked: { playerRoot.contextMenuOpen = false; subDialog.open() } }
-            IconButton { visible: !player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "rotate"; label: "画面顺时针旋转 90°"; onClicked: { player.setVideoRotate(player.videoRotate + 90); playerRoot.contextMenuOpen = false } }
-            IconButton { visible: !player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "camera"; label: "截取当前画面 (S)"; onClicked: { player.takeScreenshot(""); playerRoot.contextMenuOpen = false } }
+            IconButton { visible: !Player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "split"; label: Player.abSplitEnabled ? "关闭 A/B 对比 (B)" : "开启 A/B 对比 (B)"; active: Player.abSplitEnabled; onClicked: { Player.setAbSplitEnabled(!Player.abSplitEnabled); playerRoot.contextMenuOpen = false } }
+            IconButton { visible: !Player.isLiveStream; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "refresh"; label: Player.abLoopActive ? "取消 A-B 片段循环 (Shift+L)" : (Player.abLoopA >= 0 ? "设定循环终点 B (Shift+L)" : "设定 A-B 循环起点 (Shift+L)"); active: Player.abLoopA >= 0; onClicked: { Player.cycleAbLoop(); playerRoot.contextMenuOpen = false } }
+            IconButton { visible: !Player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "sparkles"; label: "画质与 HDR 面板 (H)"; onClicked: playerRoot.toggleDrawer("hdr") }
+            IconButton { visible: !Player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "subtitles"; label: "加载外挂字幕…"; onClicked: { playerRoot.contextMenuOpen = false; subDialog.open() } }
+            IconButton { visible: !Player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "rotate"; label: "画面顺时针旋转 90°"; onClicked: { Player.setVideoRotate(Player.videoRotate + 90); playerRoot.contextMenuOpen = false } }
+            IconButton { visible: !Player.isAudioOnly; width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "camera"; label: "截取当前画面 (S)"; onClicked: { Player.takeScreenshot(""); playerRoot.contextMenuOpen = false } }
             IconButton {
-                visible: player.hasMedia && !player.isAudioOnly && !player.isLiveStream && player.currentPath.indexOf("://") < 0
+                visible: Player.hasMedia && !Player.isAudioOnly && !Player.isLiveStream && Player.currentPath.indexOf("://") < 0
                 width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "palette"; label: "定格名场面 · 分镜本 (Shift+G)"
                 onClicked: { playerRoot.contextMenuOpen = false; playerRoot.captureScrapbookMoment() }
             }
             IconButton {
-                visible: player.hasMedia && !player.isAudioOnly && !player.isLiveStream && player.currentPath.indexOf("://") < 0
+                visible: Player.hasMedia && !Player.isAudioOnly && !Player.isLiveStream && Player.currentPath.indexOf("://") < 0
                 width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "gallery"; label: "截取当前帧设为展示封面"
-                onClicked: { playerRoot.contextMenuOpen = false; hub.captureStillAsCover(player.currentPath, player.position) }
+                onClicked: { playerRoot.contextMenuOpen = false; Hub.captureStillAsCover(Player.currentPath, Player.position) }
             }
             IconButton {
                 width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "moon"
@@ -1516,10 +1531,10 @@ Item {
                 active: playerRoot.midnightMode
                 onClicked: {
                     playerRoot.contextMenuOpen = false
-                    var next = !pipewire.nightModeEnabled
-                    pipewire.setNightModeEnabled(next)
-                    hub.setSetting("nightMode", next ? "1" : "0")
-                    player.showOsd(next ? "深夜独映模式已开启 · 动态压限 + 暗房微光" : "已退出深夜独映模式")
+                    var next = !PipeWire.nightModeEnabled
+                    PipeWire.setNightModeEnabled(next)
+                    Hub.setSetting("nightMode", next ? "1" : "0")
+                    Player.showOsd(next ? "深夜独映模式已开启 · 动态压限 + 暗房微光" : "已退出深夜独映模式")
                 }
             }
             IconButton { width: parent.width; fullWidth: true; compact: true; onDarkSurface: true; iconName: "info"; label: "MediaInfo 规格 (I)"; onClicked: playerRoot.toggleDrawer("info") }
@@ -1555,8 +1570,8 @@ Item {
         onToggleStatsHud: playerRoot.showStatsOverlay = !playerRoot.showStatsOverlay
         onToggleFullscreen: playerRoot.toggleFullscreen()
         onGenerateTicket: {
-            if (player.hasMedia) {
-                playerRoot.openTicketModal(player.currentPath, player.mediaTitle, playerRoot.buildTicketSpecs(), player.currentSourceId, player.position)
+            if (Player.hasMedia) {
+                playerRoot.openTicketModal(Player.currentPath, Player.mediaTitle, playerRoot.buildTicketSpecs(), Player.currentSourceId, Player.position)
             }
         }
     }

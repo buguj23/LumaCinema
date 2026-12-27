@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/QmlSingletonSupport.hpp"
+
 #include <QAudioOutput>
 #include <QMediaPlayer>
 #include <QObject>
@@ -17,6 +19,8 @@ namespace luma {
 // with movie playback or disturb PipeWire/mpv state.
 class TicketAudioPlayer : public QObject {
     Q_OBJECT
+    QML_SINGLETON
+    QML_NAMED_ELEMENT(TicketAudio)
     Q_PROPERTY(bool playing READ playing NOTIFY playbackStateChanged)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
     Q_PROPERTY(bool hasClip READ hasClip NOTIFY clipChanged)
@@ -31,9 +35,10 @@ class TicketAudioPlayer : public QObject {
     Q_PROPERTY(QString audioError READ audioError NOTIFY errorChanged)
 
 public:
+    LUMA_QML_SINGLETON_INSTANCE(TicketAudioPlayer)
     static constexpr int kSpectrumBands = 16;
 
-    explicit TicketAudioPlayer(QObject *parent = nullptr);
+    explicit TicketAudioPlayer(QObject *parent);
     ~TicketAudioPlayer() override;
 
     bool playing() const { return m_playing; }

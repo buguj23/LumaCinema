@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/QmlSingletonSupport.hpp"
+
 #include <QObject>
 #include <QString>
 #include <QVariantList>
@@ -12,6 +14,8 @@ namespace luma {
 // Initializes on first explicit refresh() (e.g. opening Hardware Settings or starting playback).
 class VulkanTelemetry : public QObject {
     Q_OBJECT
+    QML_SINGLETON
+    QML_NAMED_ELEMENT(Vulkan)
     Q_PROPERTY(QString primaryGpuName READ primaryGpuName NOTIFY telemetryChanged)
     Q_PROPERTY(QString driverInfo READ driverInfo NOTIFY telemetryChanged)
     Q_PROPERTY(QString vulkanApiVersion READ vulkanApiVersion NOTIFY telemetryChanged)
@@ -31,7 +35,8 @@ class VulkanTelemetry : public QObject {
     Q_PROPERTY(QVariantList gpuList READ gpuList NOTIFY telemetryChanged)
 
 public:
-    explicit VulkanTelemetry(QObject *parent = nullptr);
+    LUMA_QML_SINGLETON_INSTANCE(VulkanTelemetry)
+    explicit VulkanTelemetry(QObject *parent);
     ~VulkanTelemetry() override;
 
     QString primaryGpuName() const { return m_primaryGpuName; }

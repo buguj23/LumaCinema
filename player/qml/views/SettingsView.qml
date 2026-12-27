@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import QtQuick.Dialogs
 import "../components"
 
@@ -15,30 +17,30 @@ Item {
         title: "选择显示器 ICC 色彩配置文件"
         nameFilters: ["ICC Profile (*.icc *.icm)", "All Files (*)"]
         onAccepted: {
-            player.setCustomIccPath(selectedFile.toString())
-            hub.setSetting("customIccPath", player.customIccPath)
-            if (player.displayColorMode !== "icc") {
-                player.setDisplayColorMode("icc")
-                hub.setSetting("displayColorMode", "icc")
+            Player.setCustomIccPath(selectedFile.toString())
+            Hub.setSetting("customIccPath", Player.customIccPath)
+            if (Player.displayColorMode !== "icc") {
+                Player.setDisplayColorMode("icc")
+                Hub.setSetting("displayColorMode", "icc")
             }
         }
     }
 
     onActiveSectionChanged: {
         if (activeSection === "library") {
-            vulkan.ensureInitialized()
-            hub.refreshCacheStats()
+            Vulkan.ensureInitialized()
+            Hub.refreshCacheStats()
         }
-        if (activeSection === "ai") hub.refreshMcpInfo()
+        if (activeSection === "ai") Hub.refreshMcpInfo()
     }
     onShowHardwareChanged: {
         if (showHardware) {
-            vulkan.ensureInitialized()
-            hub.refreshCacheStats()
+            Vulkan.ensureInitialized()
+            Hub.refreshCacheStats()
         }
     }
     onShowAiChanged: {
-        if (showAi) hub.refreshMcpInfo()
+        if (showAi) Hub.refreshMcpInfo()
     }
 
     readonly property bool searching: filterText.trim().length > 0
@@ -69,7 +71,7 @@ Item {
             width: parent.width
             eyebrow: ""
             title: "影院设置"
-            subtitle: (displayColor ? ("当前显示：" + displayColor.summaryTag + " · ") : "")
+            subtitle: (DisplayColor ? ("当前显示：" + DisplayColor.summaryTag + " · ") : "")
                       + "外观、色彩管理、PipeWire 音频、硬件维护与 MCP 接口"
             accentTint: "#3a4152"
             sidePadding: 28
@@ -265,9 +267,9 @@ Item {
                                     currentValue: Theme.themePreference
                                     options: [{ value: "light", label: "浅色" }, { value: "dark", label: "深色" }, { value: "system", label: "跟随系统" }]
                                     onSelected: function(v) {
-                                        Theme.applyThemePreference(v, desktop.systemDark)
-                                        hub.setSetting("themePreference", v)
-                                        hub.setSetting("darkMode", Theme.darkMode ? "1" : "0")
+                                        Theme.applyThemePreference(v, Desktop.systemDark)
+                                        Hub.setSetting("themePreference", v)
+                                        Hub.setSetting("darkMode", Theme.darkMode ? "1" : "0")
                                     }
                                 }
                             }
@@ -290,7 +292,7 @@ Item {
                                     width: 204; onDarkSurface: false
                                     currentValue: Theme.homeStyle
                                     options: [{ value: "library", label: "片库墙" }, { value: "welcome", label: "欢迎页" }, { value: "hub", label: "媒体中心" }]
-                                    onSelected: function(v) { Theme.homeStyle = v; hub.setSetting("homeStyle", v) }
+                                    onSelected: function(v) { Theme.homeStyle = v; Hub.setSetting("homeStyle", v) }
                                 }
                             }
                         }
@@ -330,7 +332,7 @@ Item {
                                         MouseArea {
                                             id: swMa
                                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                            onClicked: { Theme.accentName = modelData.id; hub.setSetting("accentName", modelData.id) }
+                                            onClicked: { Theme.accentName = modelData.id; Hub.setSetting("accentName", modelData.id) }
                                         }
                                     }
                                 }
@@ -355,8 +357,8 @@ Item {
                                                 if (/^#[0-9a-fA-F]{6}$/.test(text.trim())) {
                                                     Theme.customAccentHex = text.trim()
                                                     Theme.accentName = "custom"
-                                                    hub.setSetting("accentName", "custom")
-                                                    hub.setSetting("customAccentHex", Theme.customAccentHex)
+                                                    Hub.setSetting("accentName", "custom")
+                                                    Hub.setSetting("customAccentHex", Theme.customAccentHex)
                                                 }
                                             }
                                             onAccepted: commitHex()
@@ -407,7 +409,7 @@ Item {
                                     width: 132; onDarkSurface: false
                                     currentValue: Theme.reducedMotion ? "reduced" : "full"
                                     options: [{ value: "full", label: "完整" }, { value: "reduced", label: "减弱" }]
-                                    onSelected: function(v) { Theme.reducedMotion = (v === "reduced"); hub.setSetting("reducedMotion", Theme.reducedMotion ? "1" : "0") }
+                                    onSelected: function(v) { Theme.reducedMotion = (v === "reduced"); Hub.setSetting("reducedMotion", Theme.reducedMotion ? "1" : "0") }
                                 }
                             }
                             Rectangle { width: parent.width - 32; height: 1; anchors.horizontalCenter: parent.horizontalCenter; color: Theme.borderSubtle }
@@ -426,7 +428,7 @@ Item {
                                 ToggleSwitch {
                                     anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
                                     checked: Theme.blurDisabled
-                                    onToggled: function(v) { Theme.blurDisabled = v; hub.setSetting("blurDisabled", v ? "1" : "0") }
+                                    onToggled: function(v) { Theme.blurDisabled = v; Hub.setSetting("blurDisabled", v ? "1" : "0") }
                                 }
                             }
                         }
@@ -458,24 +460,24 @@ Item {
                                         width: parent.width; spacing: 8
                                         Rectangle {
                                             width: 7; height: 7; radius: 3.5; anchors.verticalCenter: parent.verticalCenter
-                                            color: displayColor.detectedGamut === "display-p3" || displayColor.detectedGamut === "bt.2020"
+                                            color: DisplayColor.detectedGamut === "display-p3" || DisplayColor.detectedGamut === "bt.2020"
                                                    ? Theme.badgeOk : Theme.accent
                                         }
                                         Text {
-                                            text: "当前屏幕探测：" + displayColor.detailLine
+                                            text: "当前屏幕探测：" + DisplayColor.detailLine
                                             color: Theme.ink1; font.pixelSize: 12; font.weight: Font.Medium
                                             elide: Text.ElideRight; width: parent.width - 82
                                             anchors.verticalCenter: parent.verticalCenter
                                         }
                                         IconButton {
                                             label: "重新探测"; compact: true; buttonHeight: 24; outlined: true
-                                            onClicked: displayColor.refresh()
+                                            onClicked: DisplayColor.refresh()
                                         }
                                     }
                                     Text {
-                                        text: "实测覆盖：sRGB " + Math.round(displayColor.srgbCoveragePct) + "% · Display P3 "
-                                              + Math.round(displayColor.p3CoveragePct) + "% · Adobe RGB "
-                                              + Math.round(displayColor.adobeCoveragePct) + "% · 链路：" + player.colorPipelineSummary
+                                        text: "实测覆盖：sRGB " + Math.round(DisplayColor.srgbCoveragePct) + "% · Display P3 "
+                                              + Math.round(DisplayColor.p3CoveragePct) + "% · Adobe RGB "
+                                              + Math.round(DisplayColor.adobeCoveragePct) + "% · 链路：" + Player.colorPipelineSummary
                                         color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
                                         width: parent.width; wrapMode: Text.Wrap
                                     }
@@ -493,18 +495,18 @@ Item {
                                 SegmentedControl {
                                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                     width: 252; onDarkSurface: false
-                                    currentValue: player.displayColorMode
+                                    currentValue: Player.displayColorMode
                                     options: [
                                         { value: "auto",   label: "自动(推荐)" },
                                         { value: "icc",    label: "ICC 3D LUT" },
                                         { value: "manual", label: "手动原色" }
                                     ]
-                                    onSelected: function(v) { player.setDisplayColorMode(v); hub.setSetting("displayColorMode", v) }
+                                    onSelected: function(v) { Player.setDisplayColorMode(v); Hub.setSetting("displayColorMode", v) }
                                 }
                             }
 
                             Item {
-                                visible: player.displayColorMode === "manual"
+                                visible: Player.displayColorMode === "manual"
                                 width: parent.width; height: Math.max(44, cm2Col.implicitHeight + 4)
                                 Column {
                                     id: cm2Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
@@ -515,7 +517,7 @@ Item {
                                 SegmentedControl {
                                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                     width: 324; onDarkSurface: false
-                                    currentValue: player.displayPrimaries
+                                    currentValue: Player.displayPrimaries
                                     options: [
                                         { value: "auto",       label: "自动" },
                                         { value: "bt.709",     label: "sRGB" },
@@ -523,12 +525,12 @@ Item {
                                         { value: "adobe",      label: "Adobe" },
                                         { value: "bt.2020",    label: "BT.2020" }
                                     ]
-                                    onSelected: function(v) { player.setDisplayPrimaries(v); hub.setSetting("displayPrimaries", v) }
+                                    onSelected: function(v) { Player.setDisplayPrimaries(v); Hub.setSetting("displayPrimaries", v) }
                                 }
                             }
 
                             Item {
-                                visible: player.displayColorMode === "manual"
+                                visible: Player.displayColorMode === "manual"
                                 width: parent.width; height: Math.max(44, cmTrcCol.implicitHeight + 4)
                                 Column {
                                     id: cmTrcCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
@@ -539,7 +541,7 @@ Item {
                                 SegmentedControl {
                                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                     width: 324; onDarkSurface: false
-                                    currentValue: player.displayTrc
+                                    currentValue: Player.displayTrc
                                     options: [
                                         { value: "auto",     label: "自动" },
                                         { value: "bt.1886",  label: "BT.1886" },
@@ -547,21 +549,21 @@ Item {
                                         { value: "gamma2.2", label: "2.2" },
                                         { value: "pq",       label: "PQ" }
                                     ]
-                                    onSelected: function(v) { player.setDisplayTrc(v); hub.setSetting("displayTrc", v) }
+                                    onSelected: function(v) { Player.setDisplayTrc(v); Hub.setSetting("displayTrc", v) }
                                 }
                             }
 
                             Item {
-                                visible: player.displayColorMode === "icc"
+                                visible: Player.displayColorMode === "icc"
                                 width: parent.width; height: Math.max(44, cmIccCol.implicitHeight + 4)
                                 Column {
                                     id: cmIccCol; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                                     width: Math.max(120, parent.width - 196)
                                     Text { text: "校色 ICC 配置文件"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
                                     Text {
-                                        text: player.customIccPath.length > 0
-                                              ? player.customIccPath
-                                              : (displayColor.iccPath.length > 0 ? ("跟随系统：" + displayColor.iccPath) : "未检测到系统 ICC，可手动选择 .icc")
+                                        text: Player.customIccPath.length > 0
+                                              ? Player.customIccPath
+                                              : (DisplayColor.iccPath.length > 0 ? ("跟随系统：" + DisplayColor.iccPath) : "未检测到系统 ICC，可手动选择 .icc")
                                         color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
                                         width: parent.width; elide: Text.ElideMiddle
                                     }
@@ -573,9 +575,9 @@ Item {
                                         onClicked: iccFileDialog.open()
                                     }
                                     IconButton {
-                                        visible: player.customIccPath.length > 0
+                                        visible: Player.customIccPath.length > 0
                                         label: "跟随系统"; compact: true; buttonHeight: 30; outlined: true
-                                        onClicked: { player.setCustomIccPath(""); hub.setSetting("customIccPath", "") }
+                                        onClicked: { Player.setCustomIccPath(""); Hub.setSetting("customIccPath", "") }
                                     }
                                 }
                             }
@@ -593,13 +595,13 @@ Item {
                                 SegmentedControl {
                                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                     width: 252; onDarkSurface: false
-                                    currentValue: player.filmGamutMode
+                                    currentValue: Player.filmGamutMode
                                     options: [
                                         { value: "reference", label: "标准参考" },
                                         { value: "cinema_p3", label: "影院 DP3" },
                                         { value: "native",    label: "原生直通" }
                                     ]
-                                    onSelected: function(v) { player.setFilmGamutMode(v); hub.setSetting("filmGamutMode", v) }
+                                    onSelected: function(v) { Player.setFilmGamutMode(v); Hub.setSetting("filmGamutMode", v) }
                                 }
                             }
                         }
@@ -625,9 +627,9 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 220; onDarkSurface: false
-                                currentValue: player.toneMode
+                                currentValue: Player.toneMode
                                 options: [{ value: "standard", label: "标准" }, { value: "detail", label: "层次" }, { value: "bright", label: "明亮" }, { value: "dynamic", label: "动态" }]
-                                onSelected: function(v) { player.setToneMode(v); hub.setSetting("toneMode", v) }
+                                onSelected: function(v) { Player.setToneMode(v); Hub.setSetting("toneMode", v) }
                             }
                         }
 
@@ -642,9 +644,9 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 240; onDarkSurface: false
-                                currentValue: player.toneMapping
+                                currentValue: Player.toneMapping
                                 options: [{ value: "bt.2390", label: "BT.2390" }, { value: "bt.2446a", label: "BT.2446a" }, { value: "spline", label: "Spline" }, { value: "st2094-40", label: "ST2094" }]
-                                onSelected: function(v) { player.setToneMapping(v); hub.setSetting("toneMapping", v) }
+                                onSelected: function(v) { Player.setToneMapping(v); Hub.setSetting("toneMapping", v) }
                             }
                         }
 
@@ -659,9 +661,9 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 210; onDarkSurface: false
-                                currentValue: player.seekStepSec
+                                currentValue: Player.seekStepSec
                                 options: [{ value: 5, label: "5 秒" }, { value: 10, label: "10 秒" }, { value: 15, label: "15 秒" }, { value: 30, label: "30 秒" }]
-                                onSelected: function(v) { player.setSeekStepSec(v); hub.setSetting("seekStepSec", "" + v) }
+                                onSelected: function(v) { Player.setSeekStepSec(v); Hub.setSetting("seekStepSec", "" + v) }
                             }
                         }
 
@@ -673,7 +675,7 @@ Item {
                                 Text { text: "硬件视频解码 (NVDEC / Vulkan Video)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
                                 Text { text: "关闭后切至 CPU 软解，可用于排查异常片源"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             }
-                            ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; checked: player.hwdecEnabled; onToggled: function(v) { player.setHwdecEnabled(v); hub.setSetting("hwdecEnabled", v ? "1" : "0") } }
+                            ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; checked: Player.hwdecEnabled; onToggled: function(v) { Player.setHwdecEnabled(v); Hub.setSetting("hwdecEnabled", v ? "1" : "0") } }
                         }
 
                         Item {
@@ -684,7 +686,7 @@ Item {
                                 Text { text: "HDR 字幕防刺眼压暗"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
                                 Text { text: "仅在播放真实 HDR 片源时柔化纯白字幕亮度，默认保留彩色 ASS 特效字幕"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             }
-                            ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; checked: player.hdrSubtitleDim; onToggled: function(v) { player.setHdrSubtitleDim(v); hub.setSetting("hdrSubtitleDim", v ? "1" : "0") } }
+                            ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; checked: Player.hdrSubtitleDim; onToggled: function(v) { Player.setHdrSubtitleDim(v); Hub.setSetting("hdrSubtitleDim", v ? "1" : "0") } }
                         }
 
                         Item {
@@ -695,7 +697,7 @@ Item {
                                 Text { text: "播完自动连播队列下一集"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
                                 Text { text: "从片库或分集列表起播时自动建立连续播放队列"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                             }
-                            ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; checked: player.autoPlayNext; onToggled: function(v) { player.setAutoPlayNext(v); hub.setSetting("autoPlayNext", v ? "1" : "0") } }
+                            ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; checked: Player.autoPlayNext; onToggled: function(v) { Player.setAutoPlayNext(v); Hub.setSetting("autoPlayNext", v ? "1" : "0") } }
                         }
 
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
@@ -711,9 +713,9 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 202; onDarkSurface: false
-                                currentValue: player.endAction
+                                currentValue: Player.endAction
                                 options: [{ value: "pause", label: "暂停" }, { value: "loop", label: "循环" }, { value: "close", label: "返回片库" }]
-                                onSelected: function(v) { player.setEndAction(v); hub.setSetting("endAction", v) }
+                                onSelected: function(v) { Player.setEndAction(v); Hub.setSetting("endAction", v) }
                             }
                         }
 
@@ -730,7 +732,7 @@ Item {
                                 width: 202; onDarkSurface: false
                                 currentValue: Theme.hudHideDelayMs
                                 options: [{ value: 0, label: "永不" }, { value: 3000, label: "3 秒" }, { value: 5000, label: "5 秒" }]
-                                onSelected: function(v) { Theme.hudHideDelayMs = v; hub.setSetting("hudHideDelayMs", String(v)) }
+                                onSelected: function(v) { Theme.hudHideDelayMs = v; Hub.setSetting("hudHideDelayMs", String(v)) }
                             }
                         }
 
@@ -745,9 +747,9 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 222; onDarkSurface: false
-                                currentValue: player.screenshotMode
+                                currentValue: Player.screenshotMode
                                 options: [{ value: "save", label: "存文件" }, { value: "clipboard", label: "剪贴板" }, { value: "save_and_copy", label: "存并复制" }]
-                                onSelected: function(v) { player.setScreenshotMode(v); hub.setSetting("screenshotMode", v) }
+                                onSelected: function(v) { Player.setScreenshotMode(v); Hub.setSetting("screenshotMode", v) }
                             }
                         }
 
@@ -762,9 +764,9 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 222; onDarkSurface: false
-                                currentValue: player.screenshotFormat
+                                currentValue: Player.screenshotFormat
                                 options: [{ value: "png", label: "PNG" }, { value: "webp", label: "WebP" }, { value: "jxl", label: "JXL" }]
-                                onSelected: function(v) { player.setScreenshotFormat(v); hub.setSetting("screenshotFormat", v) }
+                                onSelected: function(v) { Player.setScreenshotFormat(v); Hub.setSetting("screenshotFormat", v) }
                             }
                         }
 
@@ -781,7 +783,7 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 296; onDarkSurface: false
-                                currentValue: player.shaderPreset
+                                currentValue: Player.shaderPreset
                                 options: [
                                     { value: "none", label: "原画" },
                                     { value: "artcnn", label: "ArtCNN" },
@@ -789,7 +791,7 @@ Item {
                                     { value: "fsrcnnx", label: "FSRCNNX" },
                                     { value: "cfl", label: "CfL" }
                                 ]
-                                onSelected: function(v) { player.setShaderPreset(v); hub.setSetting("shaderPreset", v) }
+                                onSelected: function(v) { Player.setShaderPreset(v); Hub.setSetting("shaderPreset", v) }
                             }
                         }
 
@@ -804,14 +806,14 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 256; onDarkSurface: false
-                                currentValue: player.interpolationMode
+                                currentValue: Player.interpolationMode
                                 options: [
                                     { value: "off", label: "关" },
                                     { value: "oversample", label: "防抖动" },
                                     { value: "mvtools", label: "MVTools" },
                                     { value: "rife", label: "RIFE" }
                                 ]
-                                onSelected: function(v) { player.setInterpolationMode(v); hub.setSetting("interpolationMode", v) }
+                                onSelected: function(v) { Player.setInterpolationMode(v); Hub.setSetting("interpolationMode", v) }
                             }
                         }
 
@@ -826,14 +828,14 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 256; onDarkSurface: false
-                                currentValue: player.preferredAudioLang
+                                currentValue: Player.preferredAudioLang
                                 options: [
                                     { value: "jpn,ja,zho,chi,zh,eng,en", label: "日/中/英" },
                                     { value: "zho,chi,zh,cmn,eng,en,jpn,ja", label: "中/英/日" },
                                     { value: "eng,en,zho,chi,zh,jpn,ja", label: "英/中/日" },
                                     { value: "", label: "封装默认" }
                                 ]
-                                onSelected: function(v) { player.setPreferredAudioLang(v); hub.setSetting("preferredAudioLang", v) }
+                                onSelected: function(v) { Player.setPreferredAudioLang(v); Hub.setSetting("preferredAudioLang", v) }
                             }
                         }
 
@@ -848,14 +850,14 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 256; onDarkSurface: false
-                                currentValue: player.preferredSubLang
+                                currentValue: Player.preferredSubLang
                                 options: [
                                     { value: "chs,sc,zh-hans,zho,chi,zh,cht,tc", label: "简体优先" },
                                     { value: "cht,tc,zh-hant,zho,chi,zh,chs,sc", label: "繁体优先" },
                                     { value: "eng,en,zho,chi,zh", label: "英文优先" },
                                     { value: "jpn,ja,zho,chi,zh", label: "日文优先" }
                                 ]
-                                onSelected: function(v) { player.setPreferredSubLang(v); hub.setSetting("preferredSubLang", v) }
+                                onSelected: function(v) { Player.setPreferredSubLang(v); Hub.setSetting("preferredSubLang", v) }
                             }
                         }
 
@@ -870,7 +872,7 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 280; onDarkSurface: false
-                                currentValue: player.subCodepage
+                                currentValue: Player.subCodepage
                                 options: [
                                     { value: "auto", label: "自动" },
                                     { value: "utf8", label: "UTF-8" },
@@ -878,7 +880,7 @@ Item {
                                     { value: "big5", label: "Big5" },
                                     { value: "cp932", label: "SJIS" }
                                 ]
-                                onSelected: function(v) { player.setSubCodepage(v); hub.setSetting("subCodepage", v) }
+                                onSelected: function(v) { Player.setSubCodepage(v); Hub.setSetting("subCodepage", v) }
                             }
                         }
 
@@ -893,14 +895,14 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 240; onDarkSurface: false
-                                currentValue: player.remoteCacheMB
+                                currentValue: Player.remoteCacheMB
                                 options: [
                                     { value: 64, label: "64 MB" },
                                     { value: 128, label: "128 MB" },
                                     { value: 256, label: "256 MB" },
                                     { value: 512, label: "512 MB" }
                                 ]
-                                onSelected: function(v) { player.setRemoteCacheMB(v); hub.setSetting("remoteCacheMB", String(v)) }
+                                onSelected: function(v) { Player.setRemoteCacheMB(v); Hub.setSetting("remoteCacheMB", String(v)) }
                             }
                         }
                     }
@@ -962,25 +964,25 @@ Item {
                         Item {
                             width: parent.width; height: 32
                             Text {
-                                text: "PipeWire 音频输出设备" + (pipewire.runtimeVersion && pipewire.runtimeVersion.length > 0 ? (" (v" + pipewire.runtimeVersion + ")") : "")
+                                text: "PipeWire 音频输出设备" + (PipeWire.runtimeVersion && PipeWire.runtimeVersion.length > 0 ? (" (v" + PipeWire.runtimeVersion + ")") : "")
                                 color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold
                                 width: parent.width - 104; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter
                             }
-                            IconButton { anchors.right: parent.right; iconName: "refresh"; label: "刷新设备"; compact: true; onClicked: pipewire.refreshSinks() }
+                            IconButton { anchors.right: parent.right; iconName: "refresh"; label: "刷新设备"; compact: true; onClicked: PipeWire.refreshSinks() }
                         }
 
                         Flow {
                             width: parent.width; spacing: 8
                             IconButton {
-                                label: "自动默认输出"; compact: true; active: player.activeAudioDevice === "auto"
-                                onClicked: { player.selectAudioDevice("auto"); hub.setSetting("audioDevice", "auto") }
+                                label: "自动默认输出"; compact: true; active: Player.activeAudioDevice === "auto"
+                                onClicked: { Player.selectAudioDevice("auto"); Hub.setSetting("audioDevice", "auto") }
                             }
                             Repeater {
-                                model: pipewire.audioSinks
+                                model: PipeWire.audioSinks
                                 IconButton {
                                     required property var modelData
-                                    label: modelData.description; compact: true; active: player.activeAudioDevice === modelData.name
-                                    onClicked: { player.selectAudioDevice(modelData.name); hub.setSetting("audioDevice", modelData.name) }
+                                    label: modelData.description; compact: true; active: Player.activeAudioDevice === modelData.name
+                                    onClicked: { Player.selectAudioDevice(modelData.name); Hub.setSetting("audioDevice", modelData.name) }
                                 }
                             }
                         }
@@ -997,15 +999,15 @@ Item {
                             SegmentedControl {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 width: 226; onDarkSurface: false
-                                currentValue: pipewire.spatialProfile
+                                currentValue: PipeWire.spatialProfile
                                 options: [
                                     { value: "stereo", label: "原生立体声" },
                                     { value: "headphones-hrtf", label: "bs2b" },
                                     { value: "headphones-sofa", label: "SOFA" }
                                 ]
                                 onSelected: function(v) {
-                                    pipewire.spatialProfile = v
-                                    hub.setSetting("spatialProfile", v)
+                                    PipeWire.spatialProfile = v
+                                    Hub.setSetting("spatialProfile", v)
                                 }
                             }
                         }
@@ -1019,8 +1021,8 @@ Item {
                             }
                             ToggleSwitch {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                checked: pipewire.passthroughEnabled
-                                onToggled: function(v) { pipewire.passthroughEnabled = v; hub.setSetting("passthrough", v ? "1" : "0") }
+                                checked: PipeWire.passthroughEnabled
+                                onToggled: function(v) { PipeWire.passthroughEnabled = v; Hub.setSetting("passthrough", v ? "1" : "0") }
                             }
                         }
 
@@ -1033,10 +1035,10 @@ Item {
                             }
                             ToggleSwitch {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                checked: pipewire.nightModeEnabled
+                                checked: PipeWire.nightModeEnabled
                                 onToggled: function(v) {
-                                    pipewire.nightModeEnabled = v
-                                    hub.setSetting("nightMode", v ? "1" : "0")
+                                    PipeWire.nightModeEnabled = v
+                                    Hub.setSetting("nightMode", v ? "1" : "0")
                                 }
                             }
                         }
@@ -1050,8 +1052,8 @@ Item {
                             }
                             ToggleSwitch {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                checked: pipewire.loudnormEnabled
-                                onToggled: function(v) { pipewire.loudnormEnabled = v; hub.setSetting("loudnorm", v ? "1" : "0") }
+                                checked: PipeWire.loudnormEnabled
+                                onToggled: function(v) { PipeWire.loudnormEnabled = v; Hub.setSetting("loudnorm", v ? "1" : "0") }
                             }
                         }
 
@@ -1064,8 +1066,8 @@ Item {
                             }
                             ToggleSwitch {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                checked: pipewire.soxrEnabled
-                                onToggled: function(v) { pipewire.soxrEnabled = v; hub.setSetting("soxr", v ? "1" : "0") }
+                                checked: PipeWire.soxrEnabled
+                                onToggled: function(v) { PipeWire.soxrEnabled = v; Hub.setSetting("soxr", v ? "1" : "0") }
                             }
                         }
                     }
@@ -1082,23 +1084,23 @@ Item {
                             width: parent.width; height: Math.max(32, hwHeadTxt.implicitHeight)
                             Text {
                                 id: hwHeadTxt
-                                text: (vulkan.vulkanApiVersion && vulkan.vulkanApiVersion.length > 0 ? (vulkan.vulkanApiVersion + " ") : "")
+                                text: (Vulkan.vulkanApiVersion && Vulkan.vulkanApiVersion.length > 0 ? (Vulkan.vulkanApiVersion + " ") : "")
                                       + "显卡、显存与 Wayland 协议遥测（按需探测，待机不唤醒独显）"
                                 color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold
                                 width: Math.max(120, parent.width - 104); wrapMode: Text.Wrap
                                 anchors.verticalCenter: parent.verticalCenter
                             }
-                            IconButton { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; iconName: "refresh"; label: "探测显存"; compact: true; onClicked: vulkan.refresh() }
+                            IconButton { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; iconName: "refresh"; label: "探测显存"; compact: true; onClicked: Vulkan.refresh() }
                         }
-                        Text { text: "主显卡: " + (vulkan.primaryGpuName || "检测中") + (vulkan.driverInfo.length > 0 ? (" (" + vulkan.driverInfo + ")") : ""); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "显存占用: " + (vulkan.vramTotalMB > 0 ? (Math.round(vulkan.vramUsedMB) + " / " + Math.round(vulkan.vramTotalMB) + " MB · 可用 " + Math.round(vulkan.vramAvailableMB) + " MB · 档位 " + vulkan.budgetTier) : "未检测到独立显存 / 共享内存"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "硬解分流: " + (vulkan.supportsVulkanVideo ? ("Direct HDR 下 HEVC/AV1" + (vulkan.supportsVkVp9 ? "/VP9" : "") + " 走 Vulkan Video，H.264 走 NVDEC") : "NVDEC / VA-API"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "计算特性: DP4a " + (vulkan.dp4aSupported ? "就绪" : "不可用") + " · Optical Flow " + (vulkan.supportsNvOpticalFlow ? "就绪" : "无") + " · PresentTiming " + (vulkan.supportsPresentTiming ? "就绪" : "无") + " · RIFE " + (player.rifeAvailable ? "就绪" : "未装") + " · MVTools " + (player.mvtoolsAvailable ? "就绪" : "未装"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "主显卡: " + (Vulkan.primaryGpuName || "检测中") + (Vulkan.driverInfo.length > 0 ? (" (" + Vulkan.driverInfo + ")") : ""); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "显存占用: " + (Vulkan.vramTotalMB > 0 ? (Math.round(Vulkan.vramUsedMB) + " / " + Math.round(Vulkan.vramTotalMB) + " MB · 可用 " + Math.round(Vulkan.vramAvailableMB) + " MB · 档位 " + Vulkan.budgetTier) : "未检测到独立显存 / 共享内存"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "硬解分流: " + (Vulkan.supportsVulkanVideo ? ("Direct HDR 下 HEVC/AV1" + (Vulkan.supportsVkVp9 ? "/VP9" : "") + " 走 Vulkan Video，H.264 走 NVDEC") : "NVDEC / VA-API"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text { text: "计算特性: DP4a " + (Vulkan.dp4aSupported ? "就绪" : "不可用") + " · Optical Flow " + (Vulkan.supportsNvOpticalFlow ? "就绪" : "无") + " · PresentTiming " + (Vulkan.supportsPresentTiming ? "就绪" : "无") + " · RIFE " + (Player.rifeAvailable ? "就绪" : "未装") + " · MVTools " + (Player.mvtoolsAvailable ? "就绪" : "未装"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                         Text {
-                            visible: !!waylandBridge
-                            text: "Wayland 协议: 休眠抑制 " + (waylandBridge && waylandBridge.idleInhibitAvailable ? "就绪" : "回退 DBus")
-                                  + " · 视频内容标记 " + (waylandBridge && waylandBridge.contentTypeAvailable ? "就绪" : "无")
-                                  + " · 合成器背景模糊 " + (waylandBridge && waylandBridge.nativeBlurAvailable ? "就绪" : "无")
+                            visible: !!WaylandBridge
+                            text: "Wayland 协议: 休眠抑制 " + (WaylandBridge && WaylandBridge.idleInhibitAvailable ? "就绪" : "回退 DBus")
+                                  + " · 视频内容标记 " + (WaylandBridge && WaylandBridge.contentTypeAvailable ? "就绪" : "无")
+                                  + " · 合成器背景模糊 " + (WaylandBridge && WaylandBridge.nativeBlurAvailable ? "就绪" : "无")
                             color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap
                         }
                     }
@@ -1115,7 +1117,7 @@ Item {
                         Item {
                             width: parent.width; height: 28
                             Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "片库目录与磁盘缓存维护"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold }
-                            IconButton { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; iconName: "refresh"; label: "刷新占用"; compact: true; onClicked: hub.refreshCacheStats() }
+                            IconButton { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; iconName: "refresh"; label: "刷新占用"; compact: true; onClicked: Hub.refreshCacheStats() }
                         }
 
                         Item {
@@ -1127,15 +1129,15 @@ Item {
                             }
                             ToggleSwitch {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                checked: !hub.settings || String(hub.settings.scanFollowSymlinks || "1") !== "0"
-                                onToggled: function(v) { hub.setSetting("scanFollowSymlinks", v ? "1" : "0") }
+                                checked: !Hub.settings || String(Hub.settings.scanFollowSymlinks || "1") !== "0"
+                                onToggled: function(v) { Hub.setSetting("scanFollowSymlinks", v ? "1" : "0") }
                             }
                         }
 
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
 
                         Text {
-                            readonly property var cs: hub.cacheStats || ({})
+                            readonly property var cs: Hub.cacheStats || ({})
                             text: "可清理缓存总计: " + Theme.formatSize(cs.totalBytes || 0)
                                   + "（缩略图 " + Theme.formatSize(cs.thumbsBytes || 0)
                                   + " · 进度条预览 " + Theme.formatSize(cs.scrubBytes || 0)
@@ -1149,19 +1151,19 @@ Item {
 
                         Flow {
                             width: parent.width; spacing: 8
-                            IconButton { iconName: "trash"; label: "清理进度预览缓存"; compact: true; outlined: true; onClicked: hub.clearCache("scrub") }
-                            IconButton { iconName: "trash"; label: "清理票根音频缓存"; compact: true; outlined: true; onClicked: hub.clearCache("audio") }
-                            IconButton { iconName: "trash"; label: "清理全部可再生缓存"; compact: true; outlined: true; onClicked: hub.clearCache("all") }
+                            IconButton { iconName: "trash"; label: "清理进度预览缓存"; compact: true; outlined: true; onClicked: Hub.clearCache("scrub") }
+                            IconButton { iconName: "trash"; label: "清理票根音频缓存"; compact: true; outlined: true; onClicked: Hub.clearCache("audio") }
+                            IconButton { iconName: "trash"; label: "清理全部可再生缓存"; compact: true; outlined: true; onClicked: Hub.clearCache("all") }
                         }
 
-                        Rectangle { visible: hub.folderBookmarks.length > 0; width: parent.width; height: 1; color: Theme.borderSubtle }
+                        Rectangle { visible: Hub.folderBookmarks.length > 0; width: parent.width; height: 1; color: Theme.borderSubtle }
 
                         Column {
-                            visible: hub.folderBookmarks.length > 0
+                            visible: Hub.folderBookmarks.length > 0
                             width: parent.width; spacing: 6
-                            Text { text: "已索引本地目录 (" + hub.folderBookmarks.length + ")"; color: Theme.ink2; font.pixelSize: 12; font.weight: Font.Medium }
+                            Text { text: "已索引本地目录 (" + Hub.folderBookmarks.length + ")"; color: Theme.ink2; font.pixelSize: 12; font.weight: Font.Medium }
                             Repeater {
-                                model: hub.folderBookmarks
+                                model: Hub.folderBookmarks
                                 Item {
                                     required property var modelData
                                     width: parent.width; height: 32
@@ -1173,8 +1175,8 @@ Item {
                                     }
                                     Row {
                                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 6
-                                        IconButton { iconName: "refresh"; label: "重扫"; compact: true; buttonHeight: 26; outlined: true; onClicked: hub.scanFolder(modelData.path) }
-                                        IconButton { iconName: "trash"; compact: true; buttonHeight: 26; outlined: true; tooltip: "从片库移除该目录"; onClicked: hub.removeFolderBookmark(modelData.path, true) }
+                                        IconButton { iconName: "refresh"; label: "重扫"; compact: true; buttonHeight: 26; outlined: true; onClicked: Hub.scanFolder(modelData.path) }
+                                        IconButton { iconName: "trash"; compact: true; buttonHeight: 26; outlined: true; tooltip: "从片库移除该目录"; onClicked: Hub.removeFolderBookmark(modelData.path, true) }
                                     }
                                 }
                             }
@@ -1196,8 +1198,8 @@ Item {
                             Rectangle {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 height: 22; width: stLbl.implicitWidth + 14; radius: 11
-                                color: hub.connected ? "#2222c55e" : "#22ef4444"
-                                Text { id: stLbl; anchors.centerIn: parent; text: hub.connected ? "● MCP 运行中" : "● Hub 离线"; color: hub.connected ? Theme.badgeOk : Theme.badgeWarn; font.pixelSize: 11; font.weight: Font.DemiBold }
+                                color: Hub.connected ? "#2222c55e" : "#22ef4444"
+                                Text { id: stLbl; anchors.centerIn: parent; text: Hub.connected ? "● MCP 运行中" : "● Hub 离线"; color: Hub.connected ? Theme.badgeOk : Theme.badgeWarn; font.pixelSize: 11; font.weight: Font.DemiBold }
                             }
                         }
 
@@ -1211,15 +1213,15 @@ Item {
                             Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "只读保护模式（禁止 AI 修改播放与扫描）"; color: Theme.ink1; font.pixelSize: 13; font.weight: Font.Medium }
                             ToggleSwitch {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                checked: !!(hub.mcpInfo && hub.mcpInfo.readOnly)
-                                onToggled: function(v) { hub.setSetting("mcp_read_only", v ? "1" : "0") }
+                                checked: !!(Hub.mcpInfo && Hub.mcpInfo.readOnly)
+                                onToggled: function(v) { Hub.setSetting("mcp_read_only", v ? "1" : "0") }
                             }
                         }
 
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
 
-                        Text { text: "HTTP Endpoint: " + ((hub.mcpInfo && hub.mcpInfo.endpoint) || "http://127.0.0.1:47800/mcp"); color: Theme.accent; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.WrapAnywhere; width: parent.width }
-                        Text { text: "Token Path:    " + ((hub.mcpInfo && hub.mcpInfo.tokenPath) || "~/.local/share/lumacinema/mcp.token"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.WrapAnywhere; width: parent.width }
+                        Text { text: "HTTP Endpoint: " + ((Hub.mcpInfo && Hub.mcpInfo.endpoint) || "http://127.0.0.1:47800/mcp"); color: Theme.accent; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.WrapAnywhere; width: parent.width }
+                        Text { text: "Token Path:    " + ((Hub.mcpInfo && Hub.mcpInfo.tokenPath) || "~/.local/share/lumacinema/mcp.token"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.WrapAnywhere; width: parent.width }
                         Text { text: "Stdio Command: luma-hub --mcp-stdio"; color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11; width: parent.width }
 
                         Flow {
@@ -1227,23 +1229,23 @@ Item {
                             IconButton {
                                 iconName: "copy"; label: "复制 Bearer Token"; compact: true
                                 onClicked: {
-                                    if (hub.mcpInfo && hub.mcpInfo.token) {
-                                        desktop.copyText(hub.mcpInfo.token, "MCP Bearer Token 已复制到剪贴板")
+                                    if (Hub.mcpInfo && Hub.mcpInfo.token) {
+                                        Desktop.copyText(Hub.mcpInfo.token, "MCP Bearer Token 已复制到剪贴板")
                                     }
                                 }
                             }
                             IconButton {
                                 iconName: "copy"; label: "复制 curl 测试命令"; compact: true
                                 onClicked: {
-                                    var ep = (hub.mcpInfo && hub.mcpInfo.endpoint) || "http://127.0.0.1:47800/mcp"
-                                    var tok = (hub.mcpInfo && hub.mcpInfo.token) || "<TOKEN>"
-                                    desktop.copyText("curl -s -X POST " + ep + " -H 'Content-Type: application/json' -H 'Authorization: Bearer " + tok + "' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'", "curl 测试命令已复制到剪贴板")
+                                    var ep = (Hub.mcpInfo && Hub.mcpInfo.endpoint) || "http://127.0.0.1:47800/mcp"
+                                    var tok = (Hub.mcpInfo && Hub.mcpInfo.token) || "<TOKEN>"
+                                    Desktop.copyText("curl -s -X POST " + ep + " -H 'Content-Type: application/json' -H 'Authorization: Bearer " + tok + "' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'", "curl 测试命令已复制到剪贴板")
                                 }
                             }
                             IconButton {
                                 iconName: "copy"; label: "复制 MCP 客户端 JSON"; compact: true; accentFilled: true
                                 onClicked: {
-                                    desktop.copyText("{\"mcpServers\":{\"lumacinema\":{\"command\":\"luma-hub\",\"args\":[\"--mcp-stdio\"]}}}", "MCP 客户端配置 JSON 已复制到剪贴板")
+                                    Desktop.copyText("{\"mcpServers\":{\"lumacinema\":{\"command\":\"luma-hub\",\"args\":[\"--mcp-stdio\"]}}}", "MCP 客户端配置 JSON 已复制到剪贴板")
                                 }
                             }
                         }

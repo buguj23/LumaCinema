@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import LumaCinema
 import QtQuick.Layouts
 import QtQuick.Dialogs
 import "../components"
@@ -10,12 +12,12 @@ Item {
     id: iptvView
     property string selectedGroup: "全部"
     property string searchQuery: ""
-    property bool importDrawerOpen: hub.iptvTotal === 0
+    property bool importDrawerOpen: Hub.iptvTotal === 0
     signal playChannel(string url, string name, string userAgent, string referrer)
     signal confirmClearIptv()
 
     Connections {
-        target: hub
+        target: Hub
         function onIptvImported(ok) {
             if (ok) {
                 m3uInput.text = ""
@@ -27,20 +29,20 @@ Item {
     function applyExternalSearch(q) {
         searchQuery = q
         chanSearchIn.text = q
-        hub.refreshIptv(selectedGroup === "全部" ? "" : selectedGroup, q)
+        Hub.refreshIptv(selectedGroup === "全部" ? "" : selectedGroup, q)
     }
 
     FileDialog {
         id: m3uFileDialog
         title: "选择本地 M3U / M3U8 直播源"
         nameFilters: ["M3U Playlists (*.m3u *.m3u8 *.txt)", "All Files (*)"]
-        onAccepted: hub.importIptv(selectedFile.toString())
+        onAccepted: Hub.importIptv(selectedFile.toString())
     }
 
     Timer {
         id: chanSearchDebounce
         interval: 180
-        onTriggered: hub.refreshIptv(iptvView.selectedGroup === "全部" ? "" : iptvView.selectedGroup, iptvView.searchQuery)
+        onTriggered: Hub.refreshIptv(iptvView.selectedGroup === "全部" ? "" : iptvView.selectedGroup, iptvView.searchQuery)
     }
 
     readonly property real pagePad: 28
@@ -56,8 +58,8 @@ Item {
             Layout.fillWidth: true
             eyebrow: ""
             title: "直播频道"
-            subtitle: hub.iptvTotal > 0
-                      ? ("当前显示 " + hub.iptvChannels.length + " / 共 " + hub.iptvTotal + " 个频道 · " + Math.max(1, hub.iptvGroups.length - 1) + " 个分组")
+            subtitle: Hub.iptvTotal > 0
+                      ? ("当前显示 " + Hub.iptvChannels.length + " / 共 " + Hub.iptvTotal + " 个频道 · " + Math.max(1, Hub.iptvGroups.length - 1) + " 个分组")
                       : "支持 HTTP/HTTPS M3U 订阅链接与本地播放列表"
             accentTint: "#1f4f5c"
             sidePadding: iptvView.pagePad
@@ -70,7 +72,7 @@ Item {
                 onClicked: iptvView.importDrawerOpen = !iptvView.importDrawerOpen
             }
             IconButton {
-                visible: hub.iptvTotal > 0
+                visible: Hub.iptvTotal > 0
                 iconName: "trash"; label: "清空"; compact: true; onDarkSurface: Theme.darkMode; outlined: true
                 onClicked: iptvView.confirmClearIptv()
             }
@@ -146,7 +148,7 @@ Item {
                                 iconName: "plus"; label: "导入订阅 / 文本"; compact: true; accentFilled: true
                                 enabled: m3uInput.text.trim().length > 0
                                 onClicked: {
-                                    if (m3uInput.text.trim().length > 0) hub.importIptv(m3uInput.text)
+                                    if (m3uInput.text.trim().length > 0) Hub.importIptv(m3uInput.text)
                                 }
                             }
                             IconButton { iconName: "folder"; label: "选择本地 M3U 文件"; compact: true; outlined: true; onClicked: m3uFileDialog.open() }
@@ -160,7 +162,7 @@ Item {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 34
                 spacing: 12
-                visible: hub.iptvTotal > 0
+                visible: Hub.iptvTotal > 0
 
                 ListView {
                     Layout.fillWidth: true
@@ -168,7 +170,7 @@ Item {
                     orientation: ListView.Horizontal
                     spacing: 6; clip: true
                     boundsBehavior: Flickable.StopAtBounds
-                    model: hub.iptvGroups
+                    model: Hub.iptvGroups
                     delegate: Rectangle {
                         id: grpChip
                         required property string modelData
@@ -195,7 +197,7 @@ Item {
                             id: grpMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 iptvView.selectedGroup = grpChip.modelData
-                                hub.refreshIptv(grpChip.modelData === "全部" ? "" : grpChip.modelData, iptvView.searchQuery)
+                                Hub.refreshIptv(grpChip.modelData === "全部" ? "" : grpChip.modelData, iptvView.searchQuery)
                             }
                         }
                     }
@@ -233,7 +235,7 @@ Item {
 
             // Editorial Empty State
             Rectangle {
-                visible: hub.iptvChannels.length === 0
+                visible: Hub.iptvChannels.length === 0
                 Layout.fillWidth: true; Layout.fillHeight: true; Layout.maximumHeight: 220
                 radius: 14
                 color: Theme.darkMode ? "#8812151b" : Theme.bgRaised
@@ -243,7 +245,7 @@ Item {
                     VectorIcon { anchors.horizontalCenter: parent.horizontalCenter; name: "tv"; size: 28; color: Theme.ink3 }
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: hub.iptvTotal === 0 ? "尚未导入直播源" : "没有匹配的直播频道"
+                        text: Hub.iptvTotal === 0 ? "尚未导入直播源" : "没有匹配的直播频道"
                         color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
                     }
                     Text {
@@ -257,7 +259,7 @@ Item {
             // Responsive Broadcast Channel Grid (exact integer fit so 3 channels NEVER leave a right dead void!)
             GridView {
                 id: chGrid
-                visible: hub.iptvChannels.length > 0
+                visible: Hub.iptvChannels.length > 0
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 readonly property int cols: Math.max(1, Math.floor((Math.max(300, width) + 16) / 316))
@@ -268,7 +270,7 @@ Item {
                 highlightFollowsCurrentItem: false
                 highlightMoveDuration: 0
                 boundsBehavior: Flickable.StopAtBounds
-                model: hub.iptvChannels
+                model: Hub.iptvChannels
 
                 delegate: Item {
                     id: chCell
@@ -374,7 +376,7 @@ Item {
                             IconButton {
                                 iconName: "heart"; active: !!chCell.modelData.isFavorite; compact: true
                                 tooltip: chCell.modelData.isFavorite ? "取消收藏频道" : "收藏频道"
-                                onClicked: hub.toggleIptvFavorite(chCell.modelData.id)
+                                onClicked: Hub.toggleIptvFavorite(chCell.modelData.id)
                             }
                             Rectangle {
                                 width: 30; height: 30; radius: 15
