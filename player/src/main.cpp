@@ -267,10 +267,11 @@ int main(int argc, char *argv[]) {
 
     QQmlApplicationEngine engine;
     auto *roundedProvider = new luma::RoundedImageProvider();
-    auto syncArtworkColorSpace = [&displayColor, &player, roundedProvider]() {
+    auto syncArtworkColorSpace = [&displayColor, &player, roundedProvider, &desktop]() {
         // Use Display P3 artwork conversion ONLY on unmanaged wide-gamut displays (never double-profile under Wayland ICC!)
         const bool unmanagedP3 = !displayColor.compositorManagesColor()
                                  && (player.effectiveTargetPrimaries().contains(QStringLiteral("p3"), Qt::CaseInsensitive));
+        desktop.setArtworkColorTarget(unmanagedP3);
         roundedProvider->setTargetDisplayP3(unmanagedP3);
     };
     syncArtworkColorSpace();

@@ -348,7 +348,7 @@ if(BUILD_TESTING)
         src/audio/PipeWireController.hpp
         src/audio/PipeWireController.cpp
     )
-    target_link_libraries(luma_unit_tests PRIVATE luma-core Vulkan::Vulkan PkgConfig::PIPEWIRE)
+    target_link_libraries(luma_unit_tests PRIVATE luma-core Qt6::Quick Vulkan::Vulkan PkgConfig::PIPEWIRE)
     target_compile_options(luma_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME luma_unit_tests COMMAND luma_unit_tests)
 

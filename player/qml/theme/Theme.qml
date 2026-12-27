@@ -187,10 +187,11 @@ QtObject {
     readonly property int radiusControl: 8
     readonly property int radiusPill:    999
 
-    readonly property int durPress:  reducedMotion ? 0 : 95
-    readonly property int durFast:   reducedMotion ? 0 : 120
-    readonly property int durBase:   reducedMotion ? 0 : 190
-    readonly property int durSlow:   reducedMotion ? 0 : 280
+    readonly property int durPress:   reducedMotion ? 0 : 115
+    readonly property int durRelease: reducedMotion ? 0 : 75
+    readonly property int durFast:    reducedMotion ? 0 : 120
+    readonly property int durBase:    reducedMotion ? 0 : 190
+    readonly property int durSlow:    reducedMotion ? 0 : 280
 
     // Dynamically resolved sans-serif & monospace fonts
     readonly property string fontSans: (typeof AppFonts !== "undefined" && AppFonts && AppFonts.sans) ? AppFonts.sans : "Noto Sans CJK SC"

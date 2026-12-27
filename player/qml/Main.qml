@@ -20,7 +20,6 @@ Window {
     property string activeLibFilter: "all"
     property string activeSearchQuery: ""
     property string lastLoadedMediaPath: ""
-    property bool pendingDirectHdr: false
     property bool alwaysOnTop: false
     property bool isFullscreen: win.visibility === Window.FullScreen
 
@@ -195,8 +194,7 @@ Window {
     function playMediaSmart(path, resumeSec, directHdr, displayTitle, sourceId) {
         if (!path || path.length === 0) return
         if (path.indexOf("http://") === 0 || path.indexOf("https://") === 0) {
-            pendingDirectHdr = !!directHdr
-            Hub.resolveAndPlay(path, resumeSec || 0, displayTitle || "", sourceId || 0)
+            Hub.resolveAndPlay(path, resumeSec || 0, displayTitle || "", sourceId || 0, !!directHdr)
         } else {
             openAndPlay(path, resumeSec || 0, !!directHdr, displayTitle || "", [], sourceId || 0, false)
         }
@@ -339,10 +337,8 @@ Window {
         target: Hub
         function onSettingsLoaded() { win.applyPersistedSettings() }
         function onToastMessage(msg, isError) { win.showToast(msg, isError) }
-        function onResolvedStreamReady(path, resumeSec, title, httpHeaders, sourceId) {
-            var direct = win.pendingDirectHdr
-            win.pendingDirectHdr = false
-            win.openAndPlay(path, resumeSec, direct, title, httpHeaders, sourceId, false)
+        function onResolvedStreamReady(path, resumeSec, title, httpHeaders, sourceId, directHdr) {
+            win.openAndPlay(path, resumeSec, !!directHdr, title, httpHeaders, sourceId, false)
         }
     }
 

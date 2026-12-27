@@ -78,6 +78,7 @@ Item {
     property bool sealStamped: false
     property real flyProgress: 0.0          // 0..1 parabolic flight to Ticket Wallet nav tab
     property bool savingTicket: false
+    property bool quickSaveMode: false
     property var forgeSessionId: 0
 
     // Target coordinates for parabolic flight (top-nav "票夹" tab)
@@ -110,6 +111,7 @@ Item {
 
     function openFor(path, title, specs, sid, tsSec, defaultNote) {
         stopAllAnimations()
+        quickSaveMode = false
         forgeSessionId = Hub.beginForgeSession()
         mediaPath = (path || "").trim()
         customTitle = (title || "").trim()
@@ -168,6 +170,7 @@ Item {
     function openManualFromLibraryItem(item) {
         if (!item) return
         stopAllAnimations()
+        quickSaveMode = false
         forgeSessionId = Hub.beginForgeSession()
         mediaPath = item.path || ""
         customTitle = item.title || "未命名影片"
@@ -181,6 +184,7 @@ Item {
 
     function openBlankManualTicket() {
         stopAllAnimations()
+        quickSaveMode = false
         forgeSessionId = Hub.beginForgeSession()
         mediaPath = ""
         customTitle = "私人放映留念"
@@ -207,6 +211,7 @@ Item {
         stopAllAnimations()
         Hub.invalidateForgeSession()
         forgeSessionId = 0
+        quickSaveMode = false
         open = false
         savingTicket = false
         dismissed()
@@ -351,6 +356,26 @@ Item {
         materialRollAnim.restart()
     }
 
+    function quickFinalize() {
+        if (savingTicket || stage === "pick_film" || stage === "fly_out") return
+        quickSaveMode = true
+        stopAllAnimations()
+        if (finalStillPath.length === 0 && gachaCards.length > 0) {
+            let idx = Math.max(0, Math.min(selectedCardIdx, gachaCards.length - 1))
+            let card = gachaCards[idx]
+            if (card) {
+                finalStillPath = card.imagePath || ""
+                finalTimestampSec = Number(card.timestampSec || 0)
+                finalAccentColor = card.accentHex || "#d99a26"
+            }
+        }
+        if (finalTimestampSec < 0) finalTimestampSec = initialTimestampSec
+        if (finalStillPath.length === 0 && finalTimestampSec < 0 && filmDurationSec > 2) {
+            finalTimestampSec = filmDurationSec * 0.35
+        }
+        finalizeAndFlyToWallet()
+    }
+
     function finalizeAndFlyToWallet() {
         if (savingTicket) return
         savingTicket = true
@@ -389,15 +414,16 @@ Item {
 
     function launchFlightAfterPersist() {
         forgeSaveGuardTimer.stop()
-        stage = "fly_out"
-        flightStarted()
-        if (Theme.reducedMotion) {
+        if (Theme.reducedMotion || quickSaveMode) {
+            quickSaveMode = false
             sealStamped = true
             finishFlightAndClose()
-        } else {
-            sealStamped = true
-            flyOutAnim.restart()
+            return
         }
+        stage = "fly_out"
+        flightStarted()
+        sealStamped = true
+        flyOutAnim.restart()
     }
 
     Timer {
@@ -434,6 +460,7 @@ Item {
             if (ok) {
                 forge.launchFlightAfterPersist()
             } else {
+                forge.quickSaveMode = false
                 forge.savingTicket = false
             }
         }
@@ -733,6 +760,17 @@ Item {
         }
 
         IconButton {
+            id: forgeQuickSaveBtn
+            anchors.right: forgeExitBtn.left; anchors.rightMargin: 8
+            anchors.verticalCenter: parent.verticalCenter
+            visible: forge.open && forge.stage !== "pick_film" && forge.stage !== "fly_out" && !forge.savingTicket
+            iconName: "check"; label: "快速封存"; tooltip: "跳过仪式，使用默认标题与当前首帧立即保存"
+            compact: true; onDarkSurface: true; outlined: true
+            onClicked: forge.quickFinalize()
+        }
+
+        IconButton {
+            id: forgeExitBtn
             anchors.right: parent.right; anchors.rightMargin: 20
             anchors.verticalCenter: parent.verticalCenter
             iconName: "close"; label: "退出"; compact: true; onDarkSurface: true; outlined: true
@@ -2005,7 +2043,10 @@ Item {
                     label: forge.savingTicket ? "正在封缄入册…" : "封缄完成 · 飞入票夹"
                     accentFilled: true
                     enabled: !forge.savingTicket
-                    onClicked: forge.finalizeAndFlyToWallet()
+                    onClicked: {
+                        forge.quickSaveMode = false
+                        forge.finalizeAndFlyToWallet()
+                    }
                 }
             }
         }

@@ -3,6 +3,7 @@
 #include "core/HwDecRouter.hpp"
 #include "core/MediaHelpers.hpp"
 #include "core/MediaLibraryModel.hpp"
+#include "core/RoundedImageProvider.hpp"
 #include "core/SafeDispatch.hpp"
 #include "core/SingleInstanceGuard.hpp"
 #include "core/UrlSanitizer.hpp"
@@ -16,6 +17,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QImage>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QTemporaryDir>
@@ -248,6 +250,25 @@ void testDesktopBridgeSanitize() {
     expect(UrlSanitizer::sanitizeFileBaseName(QStringLiteral("Chou Kaguya-hime! (ver.2)")) ==
                QStringLiteral("Chou_Kaguya-hime!_(ver.2)"),
            "UrlSanitizer::sanitizeFileBaseName preserves safe punctuation and replaces spaces");
+}
+
+void testRoundedImageProviderCacheKey() {
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "Temporary directory for RoundedImageProvider test");
+    const QString imgPath = tmp.filePath(QStringLiteral("poster.png"));
+    QImage src(64, 64, QImage::Format_ARGB32);
+    src.fill(Qt::red);
+    expect(src.save(imgPath), "Saved test poster for RoundedImageProvider");
+
+    RoundedImageProvider provider;
+    QSize outSize;
+    const QString id = QStringLiteral("6/100x100/") + QString::fromLatin1(QUrl::toPercentEncoding(imgPath))
+                     + QStringLiteral("?v=12345-0");
+    const QImage out = provider.requestImage(id, &outSize, QSize());
+    expect(!out.isNull() && out.size() == QSize(100, 100) && outSize == QSize(100, 100),
+           "RoundedImageProvider ignores revision/color query key and renders requested cache bucket");
+    const QImage missing = provider.requestImage(QStringLiteral("6/100x100/%2Fnonexistent%2Fposter.png?v=1-0"), nullptr, QSize());
+    expect(missing.isNull(), "RoundedImageProvider returns null for missing local artwork");
 }
 
 void testMediaHelpersShadersAndSubtitles() {
@@ -586,6 +607,7 @@ void testHubClientForgeAndAudioRpcs() {
     bool scrapbookRefreshed = false;
     QString updatedTheme;
     int updatedId = 0;
+    int historyListCalls = 0;
 
     QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
         while (QLocalSocket *c = srv.nextPendingConnection()) {
@@ -673,6 +695,24 @@ void testHubClientForgeAndAudioRpcs() {
                                                                         QJsonObject{{QStringLiteral("timeSec"), 12.5}, {QStringLiteral("text"), QStringLiteral("Moonlight over Kyoto")}},
                                                                     }},
                                        });
+                    } else if (method == QStringLiteral("history.list")) {
+                        const int call = ++historyListCalls;
+                        if (call == 1) {
+                            replyLater(140, QJsonObject{{QStringLiteral("ok"), true},
+                                                        {QStringLiteral("items"), QJsonArray{QJsonObject{{QStringLiteral("title"), QStringLiteral("stale_history")}}}}});
+                        } else {
+                            replyLater(10, QJsonObject{{QStringLiteral("ok"), true},
+                                                       {QStringLiteral("items"), QJsonArray{QJsonObject{{QStringLiteral("title"), QStringLiteral("fresh_history")}}}}});
+                        }
+                    } else if (method == QStringLiteral("sources.resolve_headers")) {
+                        const QString rp = params.value(QStringLiteral("path")).toString();
+                        if (rp.contains(QStringLiteral("slow"))) {
+                            replyLater(140, QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("sourceId"), 11},
+                                                        {QStringLiteral("httpHeaders"), QJsonArray{QStringLiteral("X-Slow: 1")}}});
+                        } else {
+                            replyLater(10, QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("sourceId"), 22},
+                                                       {QStringLiteral("httpHeaders"), QJsonArray{QStringLiteral("X-Fresh: 1")}}});
+                        }
                     }
                 }
             });
@@ -804,6 +844,33 @@ void testHubClientForgeAndAudioRpcs() {
     expect(sessionSignals == 1 && observedSession == freshSession && !client.forgeFrames().isEmpty(),
            "HubClient delivers frame results tagged with the active Forge session");
 
+    // 8. Sequence guards for list refreshes and remote stream request binding
+    int resolvedCount = 0;
+    QString resolvedPath;
+    bool resolvedDirect = true;
+    int resolvedSource = -1;
+    QObject::connect(&client, &HubClient::resolvedStreamReady, &client,
+                     [&](const QString &p, double, const QString &, const QStringList &, int sid, bool direct) {
+                         ++resolvedCount;
+                         resolvedPath = p;
+                         resolvedSource = sid;
+                         resolvedDirect = direct;
+                     });
+    client.refreshHistory();
+    QTimer::singleShot(20, &client, [&client]() { client.refreshHistory(); });
+    client.resolveAndPlay(QStringLiteral("http://example.test/slow.m3u8"), 5.0, QStringLiteral("Slow"), 1, true);
+    QTimer::singleShot(20, &client, [&client]() {
+        client.resolveAndPlay(QStringLiteral("http://example.test/fresh.m3u8"), 9.0, QStringLiteral("Fresh"), 2, false);
+    });
+    QEventLoop seqLoop;
+    QTimer::singleShot(220, &seqLoop, &QEventLoop::quit);
+    seqLoop.exec();
+    expect(client.historyItems().size() == 1 &&
+               client.historyItems().first().toMap().value(QStringLiteral("title")).toString() == QStringLiteral("fresh_history"),
+           "HubClient drops stale history refresh response in favor of latest request");
+    expect(resolvedCount == 1 && resolvedPath.contains(QStringLiteral("fresh")) && !resolvedDirect && resolvedSource == 22,
+           "HubClient binds directHdr and headers to the latest remote resolve request");
+
     srv.close();
     QFile::remove(sockPath);
 }
@@ -912,6 +979,7 @@ int main(int argc, char *argv[]) {
     testSafeDispatch();
     testHwDecRouter();
     testDesktopBridgeSanitize();
+    testRoundedImageProviderCacheKey();
     testMediaHelpersShadersAndSubtitles();
     testMediaLibraryModel();
     testSingleInstanceGuard();

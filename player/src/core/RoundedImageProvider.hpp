@@ -18,7 +18,9 @@ namespace luma {
  * Asynchronous, zero-FBO, zero-ShaderEffect native rounded-corner image provider.
  *
  * URL format:
- *   image://rounded/<radiusLogical>/<logicalW>x<logicalH>/<percentEncodedLocalPath>
+ *   image://rounded/<radiusLogical>/<logicalW>x<logicalH>/<percentEncodedLocalPath>?v=<revision>-<colorGen>
+ * The optional query string is ignored by the provider but keeps Qt Quick's pixmap cache
+ * keyed to file revision and active artwork color target.
  *
  * Runs entirely off the GUI thread (ForceAsynchronousImageLoading), performs fast
  * libjpeg DCT downscaling when possible, center-crops (PreserveAspectCrop), and
@@ -51,7 +53,9 @@ public:
         const int logicalW = xPos > 0 ? dimStr.left(xPos).toInt() : 0;
         const int logicalH = xPos > 0 ? dimStr.mid(xPos + 1).toInt() : 0;
 
-        const QString encodedPath = id.mid(slash2 + 1);
+        const QString encodedWithQuery = id.mid(slash2 + 1);
+        const int queryPos = encodedWithQuery.indexOf(QLatin1Char('?'));
+        const QString encodedPath = queryPos >= 0 ? encodedWithQuery.left(queryPos) : encodedWithQuery;
         const QString localPath = QUrl::fromPercentEncoding(encodedPath.toUtf8());
         if (localPath.isEmpty()) return {};
 

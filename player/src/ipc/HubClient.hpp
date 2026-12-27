@@ -211,7 +211,7 @@ public:
     Q_INVOKABLE void closeRemoteBrowser();
     Q_INVOKABLE void deleteRemoteSource(int id);
     Q_INVOKABLE void refreshSources();
-    Q_INVOKABLE void resolveAndPlay(const QString &path, double resumeSec = 0.0, const QString &title = QString(), int sourceId = 0);
+    Q_INVOKABLE void resolveAndPlay(const QString &path, double resumeSec = 0.0, const QString &title = QString(), int sourceId = 0, bool directHdr = false);
 
     Q_INVOKABLE void importIptv(const QString &sourceOrContent);
     Q_INVOKABLE void refreshIptv(const QString &group = QString(), const QString &query = QString());
@@ -270,7 +270,7 @@ signals:
     void iptvImported(bool ok);
     void statusChanged();
     void toastMessage(const QString &msg, bool isError);
-    void resolvedStreamReady(const QString &path, double resumeSec, const QString &title, const QStringList &httpHeaders, int sourceId);
+    void resolvedStreamReady(const QString &path, double resumeSec, const QString &title, const QStringList &httpHeaders, int sourceId, bool directHdr);
     void framePreviewReady(const QString &imagePath, double timestampSec);
 
 private:
@@ -361,6 +361,17 @@ private:
 
     std::atomic<int> m_nextId{1};
     uint64_t m_libSeq = 0;
+    uint64_t m_allLibSeq = 0;
+    uint64_t m_foldersSeq = 0;
+    uint64_t m_historySeq = 0;
+    uint64_t m_favoritesSeq = 0;
+    uint64_t m_ticketsSeq = 0;
+    uint64_t m_sourcesSeq = 0;
+    uint64_t m_settingsSeq = 0;
+    uint64_t m_scrapbookSeq = 0;
+    uint64_t m_mcpInfoSeq = 0;
+    uint64_t m_cacheStatsSeq = 0;
+    uint64_t m_resolveSeq = 0;
     uint64_t m_remoteBrowseSeq = 0;
     uint64_t m_iptvSeq = 0;
     uint64_t m_localBrowseSeq = 0;

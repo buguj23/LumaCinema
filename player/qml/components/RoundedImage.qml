@@ -42,16 +42,19 @@ Item {
     readonly property string resolvedSource: {
         var s = root.source ? String(root.source) : ""
         if (s.length === 0 || root.width < 2 || root.height < 2) return ""
+        let colorGen = Desktop.artworkColorGeneration
         if (s.indexOf("file://") === 0) {
             let localPath = s.slice(7)
             return "image://rounded/" + root.bucketRadius
                  + "/" + root.bucketW + "x" + root.bucketH
                  + "/" + encodeURIComponent(localPath)
+                 + "?v=" + encodeURIComponent(Desktop.fileRevision(localPath) + "-" + colorGen)
         }
         if (s.indexOf("/") === 0) {
             return "image://rounded/" + root.bucketRadius
                  + "/" + root.bucketW + "x" + root.bucketH
                  + "/" + encodeURIComponent(s)
+                 + "?v=" + encodeURIComponent(Desktop.fileRevision(s) + "-" + colorGen)
         }
         return s
     }

@@ -16,11 +16,13 @@
 | P2 迁移忽略 DDL 错误并推进版本 | 每个版本迁移包在 SQLite 事务中；仅忽略 `duplicate column name`，其他 DDL 错误回滚且不推进 `user_version` | Rust 单测 `failed_migration_aborts_without_advancing_user_version` |
 | P2 强调色前景对比不足 | `Theme.accentFg` 使用 sRGB 线性化后的 WCAG 相对亮度，在深/浅两种候选前景间选择对比度更高者 | QML 单测 `test_theme_accent_contrast_uses_linearized_wcag` |
 | P2 工坊会话关联 | `HubClient` 增加 `beginForgeSession`/`invalidateForgeSession`；抽帧、单帧、建票回调携带会话并丢弃旧会话结果；工坊关闭/重开失效旧回调；`stopAllAnimations` 纳入 `recoilAnim` 与保存保护计时器 | C++ 测试 `HubClient ignores late frame results from a previous Forge session` |
+| P2 长列表异步刷新旧响应覆盖 | 全片库、文件夹、历史、收藏、票夹、片源、设置、分镜、MCP、缓存统计刷新均以递增序号守卫，仅最新请求可写状态与发信号；`resolveAndPlay` 捕获递增序号，丢弃过期回调，并把 `directHdr`、片源与请求头随 signal 绑定，移除 `Main.qml` 的共享 `pendingDirectHdr` 状态 | C++ 测试验证延迟的旧 `history.list` 被丢弃，以及延迟 `sources.resolve_headers` 返回时使用该请求自己的 `directHdr`/sourceId/headers |
+| P2 图片缓存键与显示 P3 目标 | `RoundedImage` 在 URL 追加 `?v=<mtimeMs-size>-<artworkColorGeneration>`，同路径替换文件或显示 P3 目标切换时产生新缓存键；provider 剥离查询串再解析本地路径；`DesktopBridge.fileRevision()` 提供无文件 I/O 的 revision | C++ 测试 `RoundedImageProvider strips cache-key query and rejects missing files` |
 | P2 片库推荐全量排序 | `heroPool` 改为有界 top-8 插入，不再对完整片库建数组并全量排序 | QML 编译/qmllint 与 E2E 通过 |
 | P2 CI 依赖声明落后 | 工作流显式安装 Qt 6.12.1（含 GuiPrivate、Multimedia、ShaderTools 与 svgtoqml），补齐 Wayland/EGL/字体/XKB 依赖，并固定拉取 VapourSynth4 公共头文件供 NVOF 插件编译 | 本地等效配置验证；未在 GitHub runner 上实际运行 |
 | P2 遥测后端名称 | `backendMode()` 报告渲染器实际上报的 `embedded-qquickrhi-vulkan-dmabuf16f` / `embedded-qquickrhi-opengl-fbo16f` 等；`FrameTimingBuffer` 注释说明其为 CPU 渲染间隔而非 GPU/呈现时间 | Vulkan、OpenGL、NVOF 视频测试通过 |
 | P3 质量门禁 | `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`ctest` 全部通过 | 见下 |
-| P3 文档与动效遗留 | 修正 `PlayerControlBar`、`GlassIsland`、`ARCHITECTURE.md`、`README.md` 的旧后端/单 pass/“零代价”/MCP 版本表述；票夹首次进入才播放 1.15 s 展陈（后续 220 ms），键盘选择改用 `forceSnap` 不触发装饰波；Ctrl+K 搜索瞬时打开；`PosterCard` 移除指针倾斜与阴影高度动画；`PokerFan` 随机可视化遵循 reducedMotion 且窗口失活暂停；`MusicStage` 黑胶/频谱遵循窗口激活；工坊标题悬浮改为单次 1.6 s | qmllint（仅剩 Theme 单例已知误报）与 E2E 零 QML 警告 |
+| P3 文档与动效遗留 | 修正 `PlayerControlBar`、`GlassIsland`、`ARCHITECTURE.md`、`README.md` 的旧后端/单 pass/“零代价”/MCP 版本表述；票夹首次进入才播放 1.15 s 展陈（后续 220 ms），键盘选择改用 `forceSnap` 不触发装饰波；Ctrl+K 搜索瞬时打开；`PosterCard` 移除指针倾斜与阴影高度动画；`PokerFan` 随机可视化遵循 reducedMotion 且窗口失活暂停；`MusicStage` 黑胶/频谱遵循窗口激活；工坊标题悬浮改为单次 1.6 s；工坊增加“快速封存”路径，使用默认标题与当前/首帧直接保存，并在 reducedMotion 下立即完成；`Theme.durPress` 调整为 115 ms，`IconButton` 释放恢复单独使用 75 ms `durRelease` | qmllint（仅剩 Theme 单例已知误报）与 E2E 零 QML 警告 |
 
 ## 验证记录
 
@@ -38,8 +40,8 @@
 1. **大片库完整分页与轻量 DTO**：前端 `HubClient::fetchLibraryPage` 仍以 2000/页加载并累计至 20,000 条后停止；尚需服务端排序/稳定游标分页、`MediaSummary`/`MediaDetails` 分离、增量模型更新与显式“已加载/总数/继续加载”UI。这需要贯通 Rust 查询、IPC 协议、模型与 QML 视图，未以调大常量冒充完成。
 2. **片库路由组合延迟**：本轮仅消除 `heroPool` 全量排序；路由 Loader 重建、JSON→`QVariantMap`、`MediaLibraryModel::setRawItems` 全量重置和重复刷新仍需按 route/theme/resize/首帧分别计时后增量改造。
 3. **60 轮切片后 RSS 保留**：尚未确认泄漏或设定缓存预算；需分解匿名内存、解码器、渲染目标与分配器保留，不能用反复销毁 mpv 或 `malloc_trim` 作为默认修复。
-4. **长列表异步刷新旧响应覆盖**：历史、收藏、票夹、设置、分镜列表共用请求版本边界，以及远程片源 `pendingDirectHdr` 与 `onResolvedStreamReady` 的请求对象绑定，仍待统一请求版本/会话模型。
+4. **统一请求版本/会话模型**：历史、收藏、票夹、设置、分镜列表的过期响应丢弃与远程片源请求绑定已各自修复，但仍分散在多组序号与回调中，未抽象为统一请求上下文/取消机制，也未与 `PlaybackSession` 状态机合并。
 5. **PlaybackSession 状态机与 God-File 拆分**：`MpvPlayerController.cpp`、`hub/src/db/mod.rs`、`scanner/mod.rs`、`api/mod.rs`、`TicketForgeOverlay.qml`、`HubClient.cpp` 等职责边界仍需逐步重构；本轮未进行风险较高的整体重写。
-6. **图片缓存键与预算**：`RoundedImage` 同路径替换的 revision/mtime 与显示 P3 目标未纳入缓存键；CPU/GPU/抽帧缓存预算待独立海报集验证后实施。
-7. **UI/动效后续项**：工坊快速保存路径与完整仪式分离、票夹紧凑列表/搜索、HDR 抽屉默认不透明度与对比检查、统一按钮/焦点组件、玻璃 blur A/B 预算，以及 reducedMotion 中途切换和动画中隐藏窗口的实机测试仍待完成。
+6. **缓存预算**：图片 revision/P3 目标已纳入缓存键；CPU/GPU/抽帧缓存预算与上限策略仍需独立海报集验证后实施。
+7. **UI/动效后续项**：票夹紧凑列表/搜索、HDR 抽屉默认不透明度与对比检查、统一按钮/焦点组件、玻璃 blur A/B 预算，以及 reducedMotion 切换与动画中隐藏窗口的实机测试仍待完成；工坊快速保存已与完整仪式分离。
 8. **CI 云端执行**：工作流已更新但本次未在 GitHub Actions runner 上实际运行，不能宣称云端 CI 已通过。

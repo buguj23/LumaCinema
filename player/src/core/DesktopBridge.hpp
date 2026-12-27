@@ -38,6 +38,7 @@ class DesktopBridge : public QObject {
     Q_PROPERTY(bool isWayland READ isWayland CONSTANT)
     Q_PROPERTY(QString displayServer READ displayServer CONSTANT)
     Q_PROPERTY(QString defaultVideosDir READ defaultVideosDir CONSTANT)
+    Q_PROPERTY(int artworkColorGeneration READ artworkColorGeneration NOTIFY artworkColorGenerationChanged)
 
 public:
     LUMA_QML_SINGLETON_INSTANCE(DesktopBridge)
@@ -55,6 +56,20 @@ public:
     }
 
     bool systemDark() const { return m_systemDark; }
+    int artworkColorGeneration() const { return m_artworkColorGeneration; }
+    void setArtworkColorTarget(bool displayP3) {
+        if (m_artworkColorP3 == displayP3 && m_artworkColorGeneration > 0) return;
+        m_artworkColorP3 = displayP3;
+        ++m_artworkColorGeneration;
+        emit artworkColorGenerationChanged();
+    }
+    // Cache-busting revision for image://rounded URLs; changes when the file is replaced.
+    Q_INVOKABLE QString fileRevision(const QString &path) const {
+        const QFileInfo fi(path);
+        if (!fi.exists()) return QStringLiteral("0");
+        return QString::number(fi.lastModified().toMSecsSinceEpoch())
+             + QLatin1Char('-') + QString::number(fi.size());
+    }
     bool isWayland() const {
         return QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
     }
@@ -183,11 +198,14 @@ public:
 
 signals:
     void systemDarkChanged();
+    void artworkColorGenerationChanged();
     void actionMessage(const QString &msg, bool isError);
     void itemGrabFinished();
 
 private:
     bool m_systemDark = false;
+    bool m_artworkColorP3 = false;
+    int m_artworkColorGeneration = 0;
 };
 
 } // namespace luma

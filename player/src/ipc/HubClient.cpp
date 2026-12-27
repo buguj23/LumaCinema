@@ -356,13 +356,15 @@ void HubClient::refreshAll() {
     refreshMcpInfo();
     refreshCurrentLibrary();
     // Ensure global search / audio-stage catalog has the full unfiltered library even if a filter is active
+    const uint64_t allSeq = ++m_allLibSeq;
     if (!m_lastLibQuery.isEmpty() || m_lastLibFilter != QStringLiteral("all") || !m_lastLibFolder.isEmpty()) {
-        callRpcAsync(QStringLiteral("library.list"), {{QStringLiteral("limit"), 2000}}, 8000, [this](bool ok, const QVariantMap &res) {
-            if (ok) {
-                m_allLibraryItems = res.value(QStringLiteral("items")).toList();
-                emit allLibraryChanged();
-            }
-        });
+        callRpcAsync(QStringLiteral("library.list"), {{QStringLiteral("limit"), 2000}}, 8000,
+                     [this, allSeq](bool ok, const QVariantMap &res) {
+                         if (ok && allSeq == m_allLibSeq) {
+                             m_allLibraryItems = res.value(QStringLiteral("items")).toList();
+                             emit allLibraryChanged();
+                         }
+                     });
     }
     refreshHistory();
     refreshFavorites();
@@ -522,8 +524,9 @@ void HubClient::removeFolderBookmark(const QString &path, bool deleteItems) {
 }
 
 void HubClient::refreshFolders() {
-    callRpcAsync(QStringLiteral("folders.list"), {}, 5000, [this](bool ok, const QVariantMap &res) {
-        if (ok) {
+    const uint64_t seq = ++m_foldersSeq;
+    callRpcAsync(QStringLiteral("folders.list"), {}, 5000, [this, seq](bool ok, const QVariantMap &res) {
+        if (ok && seq == m_foldersSeq) {
             m_folderBookmarks = res.value(QStringLiteral("folders")).toList();
             emit foldersChanged();
         }
@@ -557,8 +560,9 @@ void HubClient::saveProgress(const QString &path, const QString &title, double p
 }
 
 void HubClient::refreshHistory() {
-    callRpcAsync(QStringLiteral("history.list"), {}, 5000, [this](bool ok, const QVariantMap &res) {
-        if (ok) {
+    const uint64_t seq = ++m_historySeq;
+    callRpcAsync(QStringLiteral("history.list"), {}, 5000, [this, seq](bool ok, const QVariantMap &res) {
+        if (ok && seq == m_historySeq) {
             m_historyItems = res.value(QStringLiteral("items")).toList();
             emit historyChanged();
         }
@@ -757,8 +761,9 @@ void HubClient::setWatchedBatch(const QStringList &paths, bool watched) {
 }
 
 void HubClient::refreshFavorites() {
-    callRpcAsync(QStringLiteral("favorites.list"), {}, 5000, [this](bool ok, const QVariantMap &res) {
-        if (ok) {
+    const uint64_t seq = ++m_favoritesSeq;
+    callRpcAsync(QStringLiteral("favorites.list"), {}, 5000, [this, seq](bool ok, const QVariantMap &res) {
+        if (ok && seq == m_favoritesSeq) {
             m_favoriteItems = res.value(QStringLiteral("items")).toList();
             emit favoritesChanged();
         }
@@ -1078,8 +1083,9 @@ void HubClient::deleteTicket(int id) {
 }
 
 void HubClient::refreshTickets() {
-    callRpcAsync(QStringLiteral("tickets.list"), {}, 5000, [this](bool ok, const QVariantMap &res) {
-        if (ok) {
+    const uint64_t seq = ++m_ticketsSeq;
+    callRpcAsync(QStringLiteral("tickets.list"), {}, 5000, [this, seq](bool ok, const QVariantMap &res) {
+        if (ok && seq == m_ticketsSeq) {
             m_tickets = res.value(QStringLiteral("tickets")).toList();
             emit ticketsChanged();
         }
@@ -1207,24 +1213,27 @@ void HubClient::deleteRemoteSource(int id) {
 }
 
 void HubClient::refreshSources() {
-    callRpcAsync(QStringLiteral("sources.list"), {}, 5000, [this](bool ok, const QVariantMap &res) {
-        if (ok) {
+    const uint64_t seq = ++m_sourcesSeq;
+    callRpcAsync(QStringLiteral("sources.list"), {}, 5000, [this, seq](bool ok, const QVariantMap &res) {
+        if (ok && seq == m_sourcesSeq) {
             m_sources = res.value(QStringLiteral("sources")).toList();
             emit sourcesChanged();
         }
     });
 }
 
-void HubClient::resolveAndPlay(const QString &path, double resumeSec, const QString &title, int sourceId) {
+void HubClient::resolveAndPlay(const QString &path, double resumeSec, const QString &title, int sourceId, bool directHdr) {
     const QString trimmed = path.trimmed();
     if (trimmed.isEmpty()) return;
+    const uint64_t seq = ++m_resolveSeq;
     if (!(trimmed.startsWith(QStringLiteral("http://")) || trimmed.startsWith(QStringLiteral("https://")))) {
-        emit resolvedStreamReady(trimmed, resumeSec, title, QStringList{}, sourceId);
+        emit resolvedStreamReady(trimmed, resumeSec, title, QStringList{}, sourceId, directHdr);
         return;
     }
     callRpcAsync(QStringLiteral("sources.resolve_headers"),
                  {{QStringLiteral("path"), trimmed}, {QStringLiteral("sourceId"), sourceId}}, 4000,
-                 [this, trimmed, resumeSec, title, sourceId](bool ok, const QVariantMap &res) {
+                 [this, seq, trimmed, resumeSec, title, sourceId, directHdr](bool ok, const QVariantMap &res) {
+                     if (seq != m_resolveSeq) return;
                      QStringList headers;
                      int sid = sourceId;
                      if (ok) {
@@ -1233,7 +1242,7 @@ void HubClient::resolveAndPlay(const QString &path, double resumeSec, const QStr
                              headers << v.toString();
                          }
                      }
-                     emit resolvedStreamReady(trimmed, resumeSec, title, headers, sid);
+                     emit resolvedStreamReady(trimmed, resumeSec, title, headers, sid, directHdr);
                  });
 }
 
@@ -1314,8 +1323,9 @@ void HubClient::clearIptv() {
 }
 
 void HubClient::refreshSettings() {
-    callRpcAsync(QStringLiteral("settings.get"), {}, 5000, [this](bool ok, const QVariantMap &res) {
-        if (ok) {
+    const uint64_t seq = ++m_settingsSeq;
+    callRpcAsync(QStringLiteral("settings.get"), {}, 5000, [this, seq](bool ok, const QVariantMap &res) {
+        if (ok && seq == m_settingsSeq) {
             m_settings = res.value(QStringLiteral("settings")).toMap();
             emit settingsChanged();
             emit settingsLoaded();
@@ -1378,8 +1388,9 @@ QString HubClient::getSetting(const QString &key, const QString &fallback) const
 }
 
 void HubClient::refreshMcpInfo() {
-    callRpcAsync(QStringLiteral("hub.mcp_info"), {}, 4000, [this](bool ok, const QVariantMap &res) {
-        if (ok) {
+    const uint64_t seq = ++m_mcpInfoSeq;
+    callRpcAsync(QStringLiteral("hub.mcp_info"), {}, 4000, [this, seq](bool ok, const QVariantMap &res) {
+        if (ok && seq == m_mcpInfoSeq) {
             m_mcpInfo = res;
             emit mcpInfoChanged();
         }
@@ -1492,8 +1503,9 @@ void HubClient::refreshScrapbook(const QString &mediaPathFilter) {
     if (!mediaPathFilter.trimmed().isEmpty()) {
         params[QStringLiteral("mediaPath")] = UrlSanitizer::redact(mediaPathFilter.trimmed());
     }
-    callRpcAsync(QStringLiteral("scrapbook.list"), params, 6000, [this](bool ok, const QVariantMap &res) {
-        if (ok) {
+    const uint64_t seq = ++m_scrapbookSeq;
+    callRpcAsync(QStringLiteral("scrapbook.list"), params, 6000, [this, seq](bool ok, const QVariantMap &res) {
+        if (ok && seq == m_scrapbookSeq) {
             m_scrapbookFrames = res.value(QStringLiteral("frames")).toList();
             emit scrapbookChanged();
         }
@@ -1759,8 +1771,9 @@ void HubClient::clearSearchResults() {
 }
 
 void HubClient::refreshCacheStats() {
-    callRpcAsync(QStringLiteral("cache.stats"), {}, 5000, [this](bool ok, const QVariantMap &res) {
-        if (ok && res.value(QStringLiteral("ok")).toBool()) {
+    const uint64_t seq = ++m_cacheStatsSeq;
+    callRpcAsync(QStringLiteral("cache.stats"), {}, 5000, [this, seq](bool ok, const QVariantMap &res) {
+        if (ok && seq == m_cacheStatsSeq && res.value(QStringLiteral("ok")).toBool()) {
             m_cacheStats = res;
             emit cacheStatsChanged();
         }

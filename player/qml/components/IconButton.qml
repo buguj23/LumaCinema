@@ -64,7 +64,7 @@ Item {
         scale: (ma.pressed && btn.enabled && !Theme.reducedMotion) ? 0.96 : 1.0
         Behavior on scale {
             enabled: !Theme.reducedMotion
-            NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic }
+            NumberAnimation { duration: ma.pressed ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic }
         }
 
         Rectangle {
