@@ -28,6 +28,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
+      - name: Install ffmpeg for scanner media tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Unit tests
         run: cargo test
 
@@ -37,7 +39,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install validators
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends desktop-file-utils appstream python3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream python3 python3-pip
+          python3 -m pip install --break-system-packages --no-cache-dir numpy
       - name: Color math & shader matrix verification
         run: python3 tests/test_color_math.py
       - name: VapourSynth script syntax check
@@ -70,13 +75,15 @@ jobs:
             libmpv-dev libpipewire-0.3-dev libvulkan-dev libgl-dev libegl-dev \
             libwayland-dev wayland-protocols \
             libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6
-      - name: Provide VapourSynth4 API header (NVOF plugin compile dependency)
-        # Ubuntu noble has no VapourSynth dev package; pin the public VapourSynth4 API header.
+      - name: Provide VapourSynth4 headers (NVOF plugin compile dependency)
+        # Ubuntu noble has no VapourSynth dev package; pin the public VapourSynth4 API headers.
         run: |
           sudo mkdir -p /usr/local/include/vapoursynth
-          curl -fsSL https://raw.githubusercontent.com/vapoursynth/vapoursynth/R70/include/VapourSynth4.h \
-            -o /tmp/VapourSynth4.h
-          sudo install -m 0644 /tmp/VapourSynth4.h /usr/local/include/vapoursynth/VapourSynth4.h
+          for h in VapourSynth4.h VSHelper4.h; do
+            curl -fsSL "https://raw.githubusercontent.com/vapoursynth/vapoursynth/R70/include/${h}" \
+              -o "/tmp/${h}"
+            sudo install -m 0644 "/tmp/${h}" "/usr/local/include/vapoursynth/${h}"
+          done
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON
       - name: Build

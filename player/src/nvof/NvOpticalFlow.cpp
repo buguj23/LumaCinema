@@ -4,6 +4,12 @@
 #include <cctype>
 #include <cstring>
 
+// Older Vulkan headers (e.g. Ubuntu 24.04) only expose the historic
+// VK_FORMAT_R16G16_S10_5_NV alias for the optical-flow vector format.
+#ifndef VK_FORMAT_R16G16_SFIXED5_NV
+#define VK_FORMAT_R16G16_SFIXED5_NV VK_FORMAT_R16G16_S10_5_NV
+#endif
+
 namespace luma {
 
 namespace {
