@@ -9,6 +9,8 @@ Item {
     id: libView
 
     property string folderFilter: ""
+    property bool routeActive: true
+    property bool detailWarmed: false
     property string searchQuery: ""
     property string activeFilter: "all" // all | 4k | series | extras | favorites | unwatched
     property real initialScrollY: 0
@@ -41,6 +43,7 @@ Item {
     function closeDetail() { selectedDetail = null }
     function openDetail(item) {
         if (!item) return
+        detailWarmed = true
         selectedDetail = item
         if (item.path && !item.detailsLoaded) Hub.fetchMediaDetails(item.path)
     }
@@ -160,21 +163,21 @@ Item {
     // Keyboard navigation on the full-screen Hero showcase (yields to any focused TextInput)
     Shortcut {
         sequence: "Left"
-        enabled: libView.visible && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
+        enabled: libView.routeActive && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
                  && libView.heroPool.length > 1 && libView.currentScrollY < libView.heroFullHeight * 0.72
                  && !libView.textInputFocused
         onActivated: libView.stepHero(-1)
     }
     Shortcut {
         sequence: "Right"
-        enabled: libView.visible && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
+        enabled: libView.routeActive && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
                  && libView.heroPool.length > 1 && libView.currentScrollY < libView.heroFullHeight * 0.72
                  && !libView.textInputFocused
         onActivated: libView.stepHero(1)
     }
     Shortcut {
         sequence: "Down"
-        enabled: libView.visible && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
+        enabled: libView.routeActive && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
                  && Theme.homeStyle !== "welcome" && libView.currentScrollY < 16
                  && !libView.textInputFocused
         onActivated: libView.scrollToLibrary()
@@ -2051,18 +2054,23 @@ Item {
         }
     }
 
-    DetailSheet {
+    Loader {
+        id: detailLoader
+        anchors.fill: parent
         z: 40
-        itemData: libView.selectedDetail
-        onClosed: libView.selectedDetail = null
-        onPlayItem: function(item, directHdr) {
-            libView.playMedia(item.path, item.resumeSec || 0, directHdr, item.title || "", item.sourceId || 0)
-        }
-        onPlayEpisodeQueue: function(eps, startIdx) {
-            libView.playQueue(eps, startIdx)
-        }
-        onConfirmDeleteItem: function(item) {
-            libView.confirmDeleteMedia(item.path, item.title || "未命名影片")
+        active: libView.selectedDetail !== null || libView.detailWarmed
+        sourceComponent: DetailSheet {
+            itemData: libView.selectedDetail
+            onClosed: libView.selectedDetail = null
+            onPlayItem: function(item, directHdr) {
+                libView.playMedia(item.path, item.resumeSec || 0, directHdr, item.title || "", item.sourceId || 0)
+            }
+            onPlayEpisodeQueue: function(eps, startIdx) {
+                libView.playQueue(eps, startIdx)
+            }
+            onConfirmDeleteItem: function(item) {
+                libView.confirmDeleteMedia(item.path, item.title || "未命名影片")
+            }
         }
     }
 

@@ -11,6 +11,7 @@ Item {
     signal posterContextMenuRequested(real gx, real gy, var item)
     signal confirmDeleteMedia(string path, string title)
     property var selectedDetail: null
+    property bool detailWarmed: false
     readonly property bool detailOpen: selectedDetail !== null
     readonly property real scrollY: favGrid.contentY
     function closeDetail() { selectedDetail = null }
@@ -96,7 +97,7 @@ Item {
                 width: favView.cardWidth
                 height: favView.cardHeight
                 itemData: itemObj94.modelData
-                onClicked: function(item) { favView.selectedDetail = item }
+                onClicked: function(item) { favView.detailWarmed = true; favView.selectedDetail = item }
                 onPlayClicked: function(item) {
                     if (item.episodes && item.episodes.length > 1) favView.playQueue(item.episodes, 0)
                     else favView.playMedia(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
@@ -117,12 +118,17 @@ Item {
         }
     }
 
-    DetailSheet {
+    Loader {
+        id: detailLoader
+        anchors.fill: parent
         z: 40
-        itemData: favView.selectedDetail
-        onClosed: favView.selectedDetail = null
-        onPlayItem: function(item, directHdr) { favView.playMedia(item.path, item.resumeSec || 0, directHdr, item.title || "", item.sourceId || 0) }
-        onPlayEpisodeQueue: function(eps, startIdx) { favView.playQueue(eps, startIdx) }
-        onConfirmDeleteItem: function(item) { favView.confirmDeleteMedia(item.path, item.title || "未命名影片") }
+        active: favView.selectedDetail !== null || favView.detailWarmed
+        sourceComponent: DetailSheet {
+            itemData: favView.selectedDetail
+            onClosed: favView.selectedDetail = null
+            onPlayItem: function(item, directHdr) { favView.playMedia(item.path, item.resumeSec || 0, directHdr, item.title || "", item.sourceId || 0) }
+            onPlayEpisodeQueue: function(eps, startIdx) { favView.playQueue(eps, startIdx) }
+            onConfirmDeleteItem: function(item) { favView.confirmDeleteMedia(item.path, item.title || "未命名影片") }
+        }
     }
 }

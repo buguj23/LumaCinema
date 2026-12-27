@@ -19,6 +19,9 @@
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <cmath>
 #include <numeric>
 
@@ -183,6 +186,11 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
 
     connect(m_directLauncher, &DirectHdrLauncher::activeChanged, this, [this](bool active) {
         m_directHdrActive = active;
+        if (active) {
+            m_session.setPhase(PlaybackSession::Phase::DirectHdr);
+        } else if (hasMedia()) {
+            m_session.setPhase(PlaybackSession::Phase::Loading);
+        }
         m_hwdecReason = m_directLauncher->lastHwdecReason();
         syncTimers();
         emit backendChanged();
@@ -197,11 +205,12 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         m_position = pos;
         emit positionChanged();
         if (finalSync && !m_directHdrActive && !m_currentPath.isEmpty()) {
-            const QString resumeTarget = m_playbackTarget.isEmpty() ? m_currentPath : m_playbackTarget;
-            if (!m_embeddedLoadedForCurrent) {
+            const auto &sessionReq = m_session.request();
+            const QString resumeTarget = sessionReq.target.isEmpty() ? m_currentPath : sessionReq.target;
+            if (!m_session.embeddedLoadedForCurrent()) {
                 // Direct HDR was launched cold (e.g. from DetailSheet / --direct-hdr):
                 // hand off seamlessly to embedded playback at the exact synced timestamp!
-                loadMedia(resumeTarget, std::max(0.0, pos), m_mediaTitle, m_currentHttpHeaders, m_currentSourceId, m_isLiveStream);
+                loadMedia(resumeTarget, std::max(0.0, pos), m_mediaTitle, sessionReq.httpHeaders, m_currentSourceId, m_isLiveStream);
             } else if (m_renderContextReady && m_mpv) {
                 const QByteArray sec = QByteArray::number(std::max(0.0, pos), 'f', 3);
                 const char *cmd[] = {"seek", sec.constData(), "absolute", nullptr};
@@ -210,7 +219,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
                 mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &pauseFlag);
             } else {
                 // Wait for MpvVideoItem to re-mount its OpenGL render context, then seek & resume cleanly!
-                m_pendingDirectReturnPos = std::max(0.0, pos);
+                m_session.setPendingDirectReturnPos(std::max(0.0, pos));
             }
         }
         if (hasMedia() && m_duration > 1.0 && !m_isLiveStream) {
@@ -646,23 +655,13 @@ void MpvPlayerController::applyHwDecRouting(const QString &codec) {
 
 void MpvPlayerController::setRenderContextReady(bool ready) {
     m_renderContextReady = ready;
-    if (ready && !m_pendingPath.isEmpty() && !m_directHdrActive) {
-        const QString p = m_pendingPath;
-        const QString t = m_pendingTitle;
-        const double r = m_pendingResumeSec;
-        const QStringList hdrs = m_pendingHeaders;
-        const int sid = m_pendingSourceId;
-        const bool live = m_pendingLiveStream;
-        m_pendingPath.clear();
-        m_pendingTitle.clear();
-        m_pendingHeaders.clear();
-        m_pendingResumeSec = 0.0;
-        m_pendingSourceId = 0;
-        m_pendingLiveStream = false;
-        loadMedia(p, r, t, hdrs, sid, live);
-    } else if (ready && m_pendingDirectReturnPos >= 0.0 && !m_directHdrActive && m_mpv) {
-        const double pos = m_pendingDirectReturnPos;
-        m_pendingDirectReturnPos = -1.0;
+    if (ready && m_session.hasPending() && !m_directHdrActive) {
+        const std::optional<PlaybackSession::PendingRequest> pending = m_session.takePending();
+        loadMedia(pending->target, pending->resumeSec, pending->title,
+                  pending->httpHeaders, pending->sourceId, pending->liveStream);
+    } else if (ready && m_session.pendingDirectReturnPos() >= 0.0 && !m_directHdrActive && m_mpv) {
+        const double pos = m_session.pendingDirectReturnPos();
+        m_session.clearPendingDirectReturnPos();
         const QByteArray sec = QByteArray::number(pos, 'f', 3);
         const char *cmd[] = {"seek", sec.constData(), "absolute", nullptr};
         mpv_command_async(m_mpv, 0, cmd);
@@ -671,32 +670,37 @@ void MpvPlayerController::setRenderContextReady(bool ready) {
     }
 }
 
-void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
-                                             double resumeSec,
-                                             const QString &displayTitle,
-                                             const QStringList &httpHeaders,
-                                             int sourceId,
-                                             bool liveStream) {
-    if (pathOrUrl.trimmed().isEmpty()) {
-        return;
-    }
-    flushProgress();
-    if (m_directHdrActive) {
-        m_directLauncher->stop(true);
-    }
-
+PlaybackSession::Request MpvPlayerController::makeSessionRequest(const QString &pathOrUrl,
+                                                                double resumeSec,
+                                                                const QString &displayTitle,
+                                                                const QStringList &httpHeaders,
+                                                                int sourceId,
+                                                                bool liveStream) const {
+    PlaybackSession::Request req;
     QString target = pathOrUrl.trimmed();
     if (target.startsWith(QStringLiteral("file://"))) {
         target = QUrl(target).toLocalFile();
     }
-    const QString safePath = UrlSanitizer::redact(target);
+    req.target = target;
+    req.safePath = UrlSanitizer::redact(target);
+    req.httpHeaders = httpHeaders;
+    req.sourceId = sourceId;
+    req.resumeSec = resumeSec;
+    const QString trimmedTitle = displayTitle.trimmed();
+    req.explicitTitle = !trimmedTitle.isEmpty();
+    req.title = req.explicitTitle ? trimmedTitle : QFileInfo(req.safePath).completeBaseName();
+    if (req.title.isEmpty()) req.title = req.safePath;
+    req.audioOnly = isAudioPath(req.safePath);
+    req.liveStream = liveStream || detectLiveUrl(req.safePath);
+    return req;
+}
 
+void MpvPlayerController::resetSessionMetadata(bool embedded) {
+    // Shared reset contract for embedded and Direct HDR loads so no stale title, track,
+    // chapter, color or EOF state leaks from the previous session.
     m_lastError.clear();
     resetAbLoopSilent();
-    m_pendingPath.clear();
-    m_pendingDirectReturnPos = -1.0;
-    m_embeddedLoadedForCurrent = false;
-    m_position = std::max(0.0, resumeSec);
+    m_position = 0.0;
     m_duration = 0.0;
     m_videoBitrateKbps = 0.0;
     m_bitrateHistory.clear();
@@ -717,16 +721,36 @@ void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
     m_secondarySubtitleTrack = 0;
     m_chapterIndex = -1;
     m_chapterTitle.clear();
-    m_isAudioOnly = isAudioPath(safePath);
-    m_isLiveStream = liveStream || detectLiveUrl(safePath);
-    loadSyncedLyrics(target);
-    m_playbackTarget = target;
-    m_currentPath = safePath;
-    m_currentSourceId = sourceId;
-    m_currentHttpHeaders = httpHeaders;
-    m_hasExplicitTitle = !displayTitle.trimmed().isEmpty();
-    m_mediaTitle = m_hasExplicitTitle ? displayTitle.trimmed() : QFileInfo(safePath).completeBaseName();
-    if (m_mediaTitle.isEmpty()) m_mediaTitle = safePath;
+    if (embedded) {
+        m_timingBuf->reset();
+    }
+}
+
+void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
+                                             double resumeSec,
+                                             const QString &displayTitle,
+                                             const QStringList &httpHeaders,
+                                             int sourceId,
+                                             bool liveStream) {
+    if (pathOrUrl.trimmed().isEmpty()) {
+        return;
+    }
+    flushProgress();
+    if (m_directHdrActive) {
+        m_directLauncher->stop(true);
+    }
+
+    const PlaybackSession::Request req = makeSessionRequest(
+        pathOrUrl, resumeSec, displayTitle, httpHeaders, sourceId, liveStream);
+    resetSessionMetadata(false);
+    m_position = std::max(0.0, resumeSec);
+    m_session.beginLoad(req, false, 0.0);
+    loadSyncedLyrics(req.target);
+    m_currentPath = req.safePath;
+    m_currentSourceId = req.sourceId;
+    m_mediaTitle = req.title;
+    m_isAudioOnly = req.audioOnly;
+    m_isLiveStream = req.liveStream;
 
     if (m_mpv) {
         const char *stopCmd[] = {"stop", nullptr};
@@ -772,66 +796,25 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
         m_directLauncher->stop();
     }
 
-    QString target = pathOrUrl.trimmed();
-    if (target.startsWith(QStringLiteral("file://"))) {
-        target = QUrl(target).toLocalFile();
-    }
-
-    const QString safePath = UrlSanitizer::redact(target);
-
-    // Reset ALL stale metadata immediately
-    m_lastError.clear();
-    resetAbLoopSilent();
-    m_position = 0.0;
-    m_duration = 0.0;
-    m_videoBitrateKbps = 0.0;
-    m_bitrateHistory.clear();
-    m_liveStats.clear();
-    m_eofReached = false;
-    m_eofReported = false;
-    m_autoPlaySuppressedForCurrent = false;
+    const PlaybackSession::Request req = makeSessionRequest(
+        pathOrUrl, resumeSec, displayTitle, httpHeaders, sourceId, liveStream);
+    resetSessionMetadata(true);
     if (m_hasVideoFrame) {
         m_hasVideoFrame = false;
         emit videoFrameChanged();
     }
-    m_resumedFromSec = (resumeSec > 5.0) ? resumeSec : 0.0;
+    const double resumedFromSec = (resumeSec > 5.0) ? resumeSec : 0.0;
+    m_session.beginLoad(req, true, resumedFromSec);
     emit resumeHintChanged();
-    m_isAudioOnly = isAudioPath(safePath);
-    m_isLiveStream = liveStream || detectLiveUrl(safePath);
-    loadSyncedLyrics(target);
-    m_hdrFormatTag.clear();
-    m_mediaInfo.clear();
-    m_audioTracks.clear();
-    m_subtitleTracks.clear();
-    m_chapters.clear();
-    m_activeAudioTrack = 0;
-    m_activeSubtitleTrack = 0;
-    m_secondarySubtitleTrack = 0;
-    m_chapterIndex = -1;
-    m_chapterTitle.clear();
-    m_timingBuf->reset();
-
-    m_pendingDirectReturnPos = -1.0;
-    m_embeddedLoadedForCurrent = true;
-    m_playbackTarget = target;
-    m_currentPath = safePath;
-    m_currentSourceId = sourceId;
-    m_currentHttpHeaders = httpHeaders;
-    m_hasExplicitTitle = !displayTitle.trimmed().isEmpty();
-    if (m_hasExplicitTitle) {
-        m_mediaTitle = displayTitle.trimmed();
-    } else {
-        m_mediaTitle = QFileInfo(safePath).completeBaseName();
-        if (m_mediaTitle.isEmpty()) m_mediaTitle = safePath;
-    }
+    loadSyncedLyrics(req.target);
+    m_currentPath = req.safePath;
+    m_currentSourceId = req.sourceId;
+    m_mediaTitle = req.title;
+    m_isAudioOnly = req.audioOnly;
+    m_isLiveStream = req.liveStream;
 
     if (!m_renderContextReady) {
-        m_pendingPath = target;
-        m_pendingTitle = displayTitle;
-        m_pendingHeaders = httpHeaders;
-        m_pendingResumeSec = resumeSec;
-        m_pendingSourceId = sourceId;
-        m_pendingLiveStream = m_isLiveStream;
+        m_session.deferUntilRenderContextReady(req);
         emit mediaStateChanged();
         emit mediaInfoChanged();
         emit tracksChanged();
@@ -839,25 +822,25 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
     }
 
     // Adaptive demuxer cache: lighter 64 MiB for local SSD/HDD, deeper 192 MiB for remote/IPTV streams
-    const bool isRemote = target.contains(QStringLiteral("://"));
+    const bool isRemote = req.target.contains(QStringLiteral("://"));
     const int cacheMb = isRemote ? m_remoteCacheMB : m_localCacheMB;
     mpv_set_property_string(m_mpv, "demuxer-max-bytes", QStringLiteral("%1MiB").arg(cacheMb).toUtf8().constData());
 
-    if (!httpHeaders.isEmpty()) {
-        const QByteArray joined = httpHeaders.join(QLatin1Char(',')).toUtf8();
+    if (!req.httpHeaders.isEmpty()) {
+        const QByteArray joined = req.httpHeaders.join(QLatin1Char(',')).toUtf8();
         mpv_set_property_string(m_mpv, "http-header-fields", joined.constData());
     } else {
         mpv_set_property_string(m_mpv, "http-header-fields", "");
     }
 
-    if (resumeSec > 1.0 && !m_isLiveStream) {
-        const QByteArray startOpt = QByteArray::number(resumeSec, 'f', 2);
+    if (req.resumeSec > 1.0 && !m_isLiveStream) {
+        const QByteArray startOpt = QByteArray::number(req.resumeSec, 'f', 2);
         mpv_set_property_string(m_mpv, "start", startOpt.constData());
     } else {
         mpv_set_property_string(m_mpv, "start", "none");
     }
 
-    const QByteArray utf8 = target.toUtf8();
+    const QByteArray utf8 = req.target.toUtf8();
     const char *cmd[] = {"loadfile", utf8.constData(), "replace", nullptr};
     mpv_command_async(m_mpv, 0, cmd);
 
@@ -970,23 +953,17 @@ void MpvPlayerController::stop() {
     m_directLauncher->stop();
 
     // Clear ANY pending deferred load so closing before renderContextReady NEVER causes zombie playback!
-    m_pendingPath.clear();
-    m_pendingTitle.clear();
-    m_pendingHeaders.clear();
-    m_pendingResumeSec = 0.0;
-    m_pendingSourceId = 0;
-    m_pendingLiveStream = false;
+    m_session.clearPending();
+    m_session.clearPendingDirectReturnPos();
 
     if (m_mpv) {
         const char *cmd[] = {"stop", nullptr};
         mpv_command_async(m_mpv, 0, cmd);
     }
+    m_session.reset();
     m_currentPath.clear();
-    m_playbackTarget.clear();
     m_currentSourceId = 0;
-    m_currentHttpHeaders.clear();
     m_mediaTitle.clear();
-    m_hasExplicitTitle = false;
     m_paused = true;
     m_eofReached = false;
     m_eofReported = false;
@@ -1005,7 +982,6 @@ void MpvPlayerController::stop() {
     }
     m_hdrFormatTag.clear();
     resetAbLoopSilent();
-    m_resumedFromSec = 0.0;
     emit resumeHintChanged();
     m_position = 0.0;
     m_duration = 0.0;
@@ -1023,6 +999,12 @@ void MpvPlayerController::stop() {
     emit tracksChanged();
     emit positionChanged();
     emit bitrateChanged();
+#ifdef __GLIBC__
+    // libmpv tears down decode/filter threads asynchronously after the stop command.
+    // Once they are gone, return freed arena pages to the OS instead of holding a
+    // multi-hundred-MB RSS high-water mark for the rest of the desktop session.
+    QTimer::singleShot(700, this, []() { ::malloc_trim(0); });
+#endif
 }
 
 void MpvPlayerController::seekAbsolute(double seconds) {
@@ -1566,7 +1548,7 @@ void MpvPlayerController::setLocalCacheMB(int mb) {
     const int c = std::clamp(mb, 16, 512);
     if (m_localCacheMB == c) return;
     m_localCacheMB = c;
-    if (m_mpv && !m_playbackTarget.contains(QStringLiteral("://"))) {
+    if (m_mpv && !m_session.request().target.contains(QStringLiteral("://"))) {
         mpv_set_property_string(m_mpv, "demuxer-max-bytes", QStringLiteral("%1MiB").arg(c).toUtf8().constData());
     }
     emit playbackStateChanged();
@@ -1576,7 +1558,7 @@ void MpvPlayerController::setRemoteCacheMB(int mb) {
     const int c = std::clamp(mb, 32, 1024);
     if (m_remoteCacheMB == c) return;
     m_remoteCacheMB = c;
-    if (m_mpv && m_playbackTarget.contains(QStringLiteral("://"))) {
+    if (m_mpv && m_session.request().target.contains(QStringLiteral("://"))) {
         mpv_set_property_string(m_mpv, "demuxer-max-bytes", QStringLiteral("%1MiB").arg(c).toUtf8().constData());
     }
     emit playbackStateChanged();
@@ -1709,8 +1691,8 @@ void MpvPlayerController::clearError() {
 }
 
 void MpvPlayerController::clearResumeHint() {
-    if (m_resumedFromSec > 0.0) {
-        m_resumedFromSec = 0.0;
+    if (m_session.resumedFromSec() > 0.0) {
+        m_session.setResumedFromSec(0.0);
         emit resumeHintChanged();
     }
 }
@@ -1812,15 +1794,12 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     if (m_vulkan) m_vulkan->ensureInitialized();
 
     // Prevent startup race: cancel any queued embedded load so embedded & direct mpv NEVER play simultaneously!
-    m_pendingPath.clear();
-    m_pendingTitle.clear();
-    m_pendingHeaders.clear();
-    m_pendingResumeSec = 0.0;
-    m_pendingSourceId = 0;
+    m_session.clearPending();
 
     // Capture embedded loaded state BEFORE clearing it so explicit subtitle-off survives into Direct HDR!
-    const bool wasEmbeddedLoaded = m_embeddedLoadedForCurrent;
-    m_embeddedLoadedForCurrent = false;
+    const bool wasEmbeddedLoaded = m_session.embeddedLoadedForCurrent();
+    m_session.setEmbeddedLoadedForCurrent(false);
+    m_session.setPhase(PlaybackSession::Phase::DirectHdr);
     if (m_mpv) {
         const char *stopCmd[] = {"stop", nullptr};
         mpv_command_async(m_mpv, 0, stopCmd);
@@ -1829,9 +1808,10 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     const QString vCodec = m_mediaInfo.value(QStringLiteral("videoCodec")).toString();
     DirectHdrLaunchParams p;
     // Pass private unredacted target URL so authenticated signed/token URLs never 401/403 in Direct HDR (LOG-02)!
-    p.mediaPath = m_playbackTarget.isEmpty() ? m_currentPath : m_playbackTarget;
+    const auto &sessionReq = m_session.request();
+    p.mediaPath = sessionReq.target.isEmpty() ? m_currentPath : sessionReq.target;
     p.mediaTitle = m_mediaTitle;
-    p.httpHeaders = m_currentHttpHeaders;
+    p.httpHeaders = sessionReq.httpHeaders;
     p.codec = vCodec;
     p.isNvidia = m_vulkan && m_vulkan->primaryGpuName().contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
     p.supportsVulkanVideo = m_vulkan && m_vulkan->supportsVulkanVideoCodec(vCodec);
@@ -3053,6 +3033,8 @@ void MpvPlayerController::drainMpvEvents() {
             m_lastError.clear();
             m_eofReached = false;
             m_eofReported = false;
+            m_session.setPhase(m_paused ? PlaybackSession::Phase::Paused
+                                        : PlaybackSession::Phase::Playing);
             emit errorOccurred(QString());
             refreshMediaInfo();
             refreshTracksAndChapters();
@@ -3092,11 +3074,13 @@ void MpvPlayerController::drainMpvEvents() {
                     emit videoFrameChanged();
                 }
                 const QString reason = QString::fromUtf8(mpv_error_string(ef->error));
+                m_session.setPhase(PlaybackSession::Phase::Error);
                 m_lastError = QStringLiteral("播放失败：%1（%2）").arg(reason, UrlSanitizer::redact(m_currentPath));
                 emit errorOccurred(m_lastError);
                 showOsd(QStringLiteral("播放失败：%1").arg(reason));
             } else if (ef->reason == MPV_END_FILE_REASON_EOF) {
                 m_eofReached = true;
+                m_session.setPhase(PlaybackSession::Phase::Ended);
                 syncTimers();
                 emit playbackStateChanged();
                 if (!m_eofReported) {
@@ -3146,6 +3130,11 @@ void MpvPlayerController::drainMpvEvents() {
             switch (ev->reply_userdata) {
             case 1:
                 m_paused = *static_cast<int *>(prop->data) != 0;
+                if (m_session.phase() != PlaybackSession::Phase::Loading
+                    && m_session.phase() != PlaybackSession::Phase::DirectHdr) {
+                    m_session.setPhase(m_paused ? PlaybackSession::Phase::Paused
+                                                : PlaybackSession::Phase::Playing);
+                }
                 syncTimers();
                 emit playbackStateChanged();
                 break;
@@ -3171,7 +3160,7 @@ void MpvPlayerController::drainMpvEvents() {
                 emit playbackStateChanged();
                 break;
             case 7:
-                if (*static_cast<char **>(prop->data) && !m_hasExplicitTitle) {
+                if (*static_cast<char **>(prop->data) && !m_session.request().explicitTitle) {
                     QString t = QString::fromUtf8(*static_cast<char **>(prop->data)).trimmed();
                     if (!t.isEmpty() && !t.contains(QStringLiteral("://"))) {
                         // Strip raw container extensions if mpv fell back to filename as media-title

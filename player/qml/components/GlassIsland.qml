@@ -23,6 +23,9 @@ Item {
     property int backdropBlurMax: 40
     property real backdropSaturation: 1.08
     property real backdropBrightness: 0.92
+    // Opaque scrim composited over the live blur; busy UIs (e.g. HDR controls) can raise
+    // this for stable text contrast while keeping the blur as an optional appearance layer.
+    property color liveOverlayColor: Qt.rgba(0.051, 0.059, 0.078, 0.58)
     default property alias contentData: contentLayer.data
 
     // True only while this glass panel is actually shown over a live backdrop.
@@ -86,14 +89,14 @@ Item {
         visible: false
         sourceItem: blurMaskShape
         hideSource: true
-        live: true
+        live: root.hasLiveBackdrop
     }
 
     Rectangle {
         anchors.fill: parent
         radius: root.radius
         color: root.hasLiveBackdrop
-               ? Qt.rgba(0.051, 0.059, 0.078, 0.58)
+               ? root.liveOverlayColor
                : (Theme.blurDisabled ? root.solidColor : root.tintColor)
         border.width: 1
         border.color: Theme.blurDisabled ? "#3effffff" : root.borderColor

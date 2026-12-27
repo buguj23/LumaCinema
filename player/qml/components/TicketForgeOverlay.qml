@@ -938,7 +938,7 @@ Item {
             // Gentle continuous sine-wave up & down levitation around the blank ticket
             property real bobPhase: 0.0
             NumberAnimation on bobPhase {
-                running: forge.open && forge.stage === "title" && !forge.titleEditing && !Theme.reducedMotion
+                running: forge.open && forge.Window.active && forge.stage === "title" && !forge.titleEditing && !Theme.reducedMotion
                 from: 0.0; to: Math.PI * 2; duration: 1600; loops: 1
             }
 

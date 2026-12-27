@@ -36,6 +36,9 @@
 #ifdef Q_OS_UNIX
 #include <sys/resource.h>
 #endif
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace {
 
@@ -86,6 +89,13 @@ void maybeAutoStartHub(const QString &hubSockPath) {
 
 extern void qml_register_types_LumaCinema();
 int main(int argc, char *argv[]) {
+#ifdef __GLIBC__
+    // Bound glibc's per-thread arena cache and dynamic mmap threshold. libmpv creates
+    // short-lived decode/filter threads whose freed buffers otherwise leave dozens of
+    // 64 MiB arenas resident (observed ~1 GB RSS growth over 60 load/seek cycles).
+    ::mallopt(M_ARENA_MAX, 4);
+    ::mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+#endif
 #ifdef Q_OS_UNIX
     // Raise soft RLIMIT_NOFILE from legacy 1024 -> min(hard, 65536) to prevent Vulkan/ORT/large-library FD exhaustion
     struct rlimit rl{};

@@ -27,6 +27,7 @@ Window {
     property real savedLibraryScrollY: 0
     property int savedHeroIndex: 0
     property real libraryScrollY: 0
+    property bool libraryWarmed: currentRoute === "library"
 
     property string activeSettingsSection: "appearance"
     property string toastText: ""
@@ -58,6 +59,7 @@ Window {
 
     // Pause background video when leaving "player" — NEVER pause background Hi-Res audio playback!
     onCurrentRouteChanged: {
+        if (currentRoute === "library") libraryWarmed = true
         if (currentRoute !== "player" && Player.hasMedia && !Player.paused && !Player.directHdrActive && !Player.isAudioOnly) {
             Player.setPaused(true)
         }
@@ -650,8 +652,13 @@ Window {
                 id: libLoader
                 anchors.fill: parent
                 z: 1
-                active: win.currentRoute === "library"
+                // Keep the heaviest view (and its scroll position) warm once opened; hidden views
+                // disable shortcuts and pointer input through routeActive/enabled.
+                active: win.currentRoute === "library" || win.libraryWarmed
+                visible: win.currentRoute === "library"
+                enabled: win.currentRoute === "library"
                 sourceComponent: LibraryView {
+                    routeActive: win.currentRoute === "library"
                     folderFilter: win.activeFolderFilter
                     activeFilter: win.activeLibFilter
                     searchQuery: win.activeSearchQuery

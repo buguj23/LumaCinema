@@ -108,6 +108,7 @@ add_library(luma-core STATIC
     src/core/UrlSanitizer.cpp
     src/ipc/HubClient.hpp
     src/ipc/HubClient.cpp
+    src/ipc/HubClientLibrary.cpp
 )
 target_include_directories(luma-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(luma-core PUBLIC Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml)
@@ -130,6 +131,7 @@ qt_add_executable(luma-cinema
     src/core/UrlSanitizer.cpp
     src/ipc/HubClient.hpp
     src/ipc/HubClient.cpp
+    src/ipc/HubClientLibrary.cpp
     src/core/RoundedImageProvider.hpp
     src/core/WaylandNativeBridge.hpp
     src/core/WaylandNativeBridge.cpp

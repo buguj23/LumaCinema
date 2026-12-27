@@ -4,6 +4,7 @@
 
 #include "audio/PipeWireController.hpp"
 #include "backend/DirectHdrLauncher.hpp"
+#include "backend/PlaybackSession.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/SafeDispatch.hpp"
@@ -227,7 +228,7 @@ public:
     bool isLiveStream() const { return m_isLiveStream; }
     bool hasVideoFrame() const { return m_hasVideoFrame; }
     QString hdrFormatTag() const { return m_hdrFormatTag; }
-    double resumedFromSec() const { return m_resumedFromSec; }
+    double resumedFromSec() const { return m_session.resumedFromSec(); }
     double position() const { return m_position; }
     double duration() const { return m_duration; }
     double volume() const { return m_volume; }
@@ -561,6 +562,15 @@ private:
     static bool isAudioPath(const QString &path);
     static bool detectLiveUrl(const QString &path);
 
+    PlaybackSession::Request makeSessionRequest(const QString &pathOrUrl,
+                                                double resumeSec,
+                                                const QString &displayTitle,
+                                                const QStringList &httpHeaders,
+                                                int sourceId,
+                                                bool liveStream) const;
+    void resetSessionMetadata(bool embedded);
+    PlaybackSession m_session;
+
     mpv_handle *m_mpv = nullptr;
     VulkanTelemetry *m_vulkan = nullptr;
     PipeWireController *m_pipewire = nullptr;
@@ -573,18 +583,8 @@ private:
     bool m_engineActive = false;
     bool m_renderContextReady = false;
     bool m_suppressOsd = false;
-    bool m_embeddedLoadedForCurrent = false;
-    double m_pendingDirectReturnPos = -1.0;
     QString m_currentPath;
-    QString m_playbackTarget; // Private unredacted target URL for actual playback (NEVER exposed to UI/Hub/logs!)
     int m_currentSourceId = 0;
-    QStringList m_currentHttpHeaders;
-    QString m_pendingPath;
-    QString m_pendingTitle;
-    QStringList m_pendingHeaders;
-    double m_pendingResumeSec = 0.0;
-    int m_pendingSourceId = 0;
-    bool m_pendingLiveStream = false;
     struct PendingScreenshot {
         QString path;
         QString mode;
@@ -592,7 +592,6 @@ private:
     QHash<uint64_t, PendingScreenshot> m_pendingScreenshots;
     uint64_t m_nextScreenshotReplyId = 1001;
     QString m_mediaTitle;
-    bool m_hasExplicitTitle = false;
     bool m_paused = true;
     bool m_eofReached = false;
     bool m_eofReported = false;
@@ -600,7 +599,6 @@ private:
     bool m_isLiveStream = false;
     bool m_hasVideoFrame = false;
     QString m_hdrFormatTag;
-    double m_resumedFromSec = 0.0;
     double m_position = 0.0;
     double m_duration = 0.0;
     double m_volume = 100.0;

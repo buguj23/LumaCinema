@@ -22,6 +22,20 @@ class QTimer;
 
 namespace luma {
 
+// Unified monotonic request gate for one RPC domain. Every async response carries the
+// generation token issued by begin(); stale or invalidated responses are rejected before
+// they can overwrite newer UI state.
+class LatestRequest {
+public:
+    uint64_t begin() { return ++m_generation; }
+    uint64_t token() const { return m_generation; }
+    bool isCurrent(uint64_t token) const { return token != 0 && token == m_generation; }
+    void invalidate() { ++m_generation; }
+
+private:
+    uint64_t m_generation = 0;
+};
+
 // 100% NON-BLOCKING asynchronous HubClient:
 // - Uses SafeEmitter (ZERO cross-thread QPointer UAF risk!)
 // - Uses wall-clock QElapsedTimer loop (fixes the 1.0s early-break timeout bug!)
@@ -355,7 +369,7 @@ private:
     bool m_libraryLoading = false;
     bool m_libraryLoaded = false;
     QVariantMap m_libraryNextCursor;
-    uint64_t m_searchSeq = 0;
+    LatestRequest m_searchRequest;
     QVariantList m_sources;
     QVariantList m_remoteBrowseEntries;
     QString m_remoteBrowseTitle;
@@ -374,29 +388,29 @@ private:
     QVariantMap m_mcpInfo;
 
     std::atomic<int> m_nextId{1};
-    uint64_t m_libSeq = 0;
-    uint64_t m_allLibSeq = 0;
-    uint64_t m_foldersSeq = 0;
-    uint64_t m_historySeq = 0;
-    uint64_t m_favoritesSeq = 0;
-    uint64_t m_ticketsSeq = 0;
-    uint64_t m_sourcesSeq = 0;
-    uint64_t m_settingsSeq = 0;
-    uint64_t m_scrapbookSeq = 0;
-    uint64_t m_mcpInfoSeq = 0;
-    uint64_t m_cacheStatsSeq = 0;
-    uint64_t m_resolveSeq = 0;
-    uint64_t m_remoteBrowseSeq = 0;
-    uint64_t m_iptvSeq = 0;
-    uint64_t m_localBrowseSeq = 0;
-    uint64_t m_previewSeq = 0;
-    uint64_t m_dialogueSeq = 0;
-    uint64_t m_dialogueCuesSeq = 0;
-    uint64_t m_similarSeq = 0;
-    uint64_t m_forgeSeq = 0;
-    uint64_t m_singleFrameSeq = 0;
+    LatestRequest m_libRequest;
+    LatestRequest m_allLibRequest;
+    LatestRequest m_foldersRequest;
+    LatestRequest m_historyRequest;
+    LatestRequest m_favoritesRequest;
+    LatestRequest m_ticketsRequest;
+    LatestRequest m_sourcesRequest;
+    LatestRequest m_settingsRequest;
+    LatestRequest m_scrapbookRequest;
+    LatestRequest m_mcpInfoRequest;
+    LatestRequest m_cacheStatsRequest;
+    LatestRequest m_resolveRequest;
+    LatestRequest m_remoteBrowseRequest;
+    LatestRequest m_iptvRequest;
+    LatestRequest m_localBrowseRequest;
+    LatestRequest m_previewRequest;
+    LatestRequest m_dialogueRequest;
+    LatestRequest m_dialogueCuesRequest;
+    LatestRequest m_similarRequest;
+    LatestRequest m_forgeRequest;
+    LatestRequest m_singleFrameRequest;
     uint64_t m_forgeSession = 0;
-    uint64_t m_ticketAudioSeq = 0;
+    LatestRequest m_ticketAudioRequest;
     std::shared_ptr<SafeEmitter<HubClient>> m_emitter;
 };
 

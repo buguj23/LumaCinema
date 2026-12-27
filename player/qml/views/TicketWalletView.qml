@@ -34,6 +34,10 @@ Item {
     readonly property string viewMode: pageIndex === 1 ? "folia" : "archive"
     property int columnGroupIdx: 0
     property int focusedIndex: 0
+    // Compact list mode: keyboard/search/time-sorted alternative to the 3D showcase.
+    property bool compactListOpen: false
+    property string searchText: ""
+    property string sortMode: "recent" // recent | oldest | title | rating
     property int rollDir: 1   // +1 stepping down/next, -1 stepping up/prev
 
     // Choreographed entrance reveal state (callout-rule draw + staggered summary/CTA)
@@ -186,19 +190,45 @@ Item {
 
     readonly property var filteredTickets: {
         var all = Hub.tickets || []
-        if (columnGroupIdx === 0) return all
+        var q = searchText.trim().toLowerCase()
         var out = []
         for (let i = 0; i < all.length; ++i) {
             let t = all[i]
             if (!t) continue
-            if (columnGroupIdx === 1 && (t.rating || 5) >= 5) out.push(t)
-            else if (columnGroupIdx === 2 && storyboardCountForPath(String(t.path || "")) > 0) out.push(t)
-            else if (columnGroupIdx === 3) {
+            if (columnGroupIdx === 1 && (t.rating || 5) < 5) continue
+            if (columnGroupIdx === 2 && storyboardCountForPath(String(t.path || "")) <= 0) continue
+            if (columnGroupIdx === 3) {
                 let m = String(t.materialTheme || "classic")
-                if (m === "classic" || m === "holo" || m === "velvet" || m === "obsidian") out.push(t)
+                if (!(m === "classic" || m === "holo" || m === "velvet" || m === "obsidian")) continue
             }
+            if (q.length > 0) {
+                let hay = (String(t.title || "") + " " + String(t.note || "") + " "
+                           + String(t.watchedAt || "") + " " + String(t.materialTheme || "")).toLowerCase()
+                if (hay.indexOf(q) < 0) continue
+            }
+            out.push(t)
+        }
+        if (sortMode === "oldest") {
+            out.sort(function(a, b) { return String(a.watchedAt || "").localeCompare(String(b.watchedAt || "")) })
+        } else if (sortMode === "title") {
+            out.sort(function(a, b) { return String(a.title || "").localeCompare(String(b.title || "")) })
+        } else if (sortMode === "rating") {
+            out.sort(function(a, b) { return Number(b.rating || 0) - Number(a.rating || 0) })
         }
         return out
+    }
+
+    function cycleSortMode() {
+        sortMode = sortMode === "recent" ? "oldest"
+                   : (sortMode === "oldest" ? "title"
+                   : (sortMode === "title" ? "rating" : "recent"))
+    }
+
+    function sortLabel(mode) {
+        if (mode === "oldest") return "最早"
+        if (mode === "title") return "片名"
+        if (mode === "rating") return "评分"
+        return "最近"
     }
 
     readonly property var activeTicket: (filteredTickets.length > 0)
@@ -622,6 +652,7 @@ Item {
                 animEnabled: walletView.visible
                              && walletView.pageIndex === 0
                              && !walletView.showcaseOpen
+                             && !walletView.compactListOpen
                              && walletView.Window.active
 
                 onDraggedSelectionStep: function(newIdx, newCol) {
@@ -911,6 +942,18 @@ Item {
                 spacing: 8
 
                 IconButton {
+                    iconName: walletView.compactListOpen ? "gallery" : "list"
+                    label: walletView.compactListOpen ? "展陈" : "列表"
+                    compact: true; outlined: true
+                    active: walletView.compactListOpen
+                    onDarkSurface: Theme.darkMode
+                    tooltip: walletView.compactListOpen ? "返回 3D 票根展陈" : "打开紧凑列表、搜索与时间排序"
+                    onClicked: {
+                        walletView.compactListOpen = !walletView.compactListOpen
+                        if (walletView.compactListOpen) listSearch.forceActiveFocus()
+                    }
+                }
+                IconButton {
                     iconName: "gallery"
                     label: "分镜墙"
                     compact: true; outlined: true
@@ -959,6 +1002,181 @@ Item {
                             anchors.centerIn: parent
                             iconName: "ticket"; label: "锻造首张观影票根"; accentFilled: true
                             onClicked: walletView.openNewTicketModal()
+                        }
+                    }
+                }
+            }
+
+            // Compact searchable list alternative to the 3D showcase (keeps showcase default)
+            Rectangle {
+                id: compactListPanel
+                z: 11
+                visible: walletView.compactListOpen
+                anchors.top: parent.top; anchors.bottom: parent.bottom
+                anchors.left: parent.left; anchors.right: parent.right
+                anchors.topMargin: Math.round(124 * walletView.hudScale)
+                anchors.bottomMargin: 54
+                anchors.leftMargin: Math.round(44 * walletView.hudScale)
+                anchors.rightMargin: Math.round(36 * walletView.hudScale)
+                radius: 14
+                color: Theme.darkMode ? "#f411181b" : "#f8f2efe9"
+                border.width: 1; border.color: walletView.rlRule
+
+                MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.AllButtons
+                    onWheel: function(w) { w.accepted = true }
+                }
+
+                Column {
+                    anchors.fill: parent
+                    anchors.margins: 16
+                    spacing: 10
+
+                    Row {
+                        width: parent.width
+                        spacing: 8
+                        Rectangle {
+                            width: parent.width - sortBtn.width - filterRow.width - 16
+                            height: 34; radius: 8
+                            color: Theme.darkMode ? "#22ffffff" : "#16000000"
+                            border.width: 1; border.color: walletView.rlRule
+                            TextInput {
+                                id: listSearch
+                                anchors.fill: parent
+                                anchors.leftMargin: 12; anchors.rightMargin: 12
+                                verticalAlignment: TextInput.AlignVCenter
+                                color: walletView.rlInk
+                                selectionColor: walletView.rlAccent
+                                selectedTextColor: "#ffffff"
+                                font.family: Theme.fontSans; font.pixelSize: 13
+                                text: walletView.searchText
+                                onTextChanged: walletView.searchText = text
+                                Accessible.name: "搜索票根"
+                                Keys.onEscapePressed: {
+                                    if (walletView.searchText.length > 0) walletView.searchText = ""
+                                    else walletView.compactListOpen = false
+                                }
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: listSearch.text.length === 0
+                                    text: "搜索片名、备注、日期或工艺…"
+                                    color: walletView.rlSubtle
+                                    font.family: Theme.fontSans; font.pixelSize: 13
+                                }
+                            }
+                        }
+                        IconButton {
+                            id: sortBtn
+                            iconName: "list"
+                            label: "排序：" + walletView.sortLabel(walletView.sortMode)
+                            compact: true; outlined: true
+                            onDarkSurface: Theme.darkMode
+                            tooltip: "切换排序：最近 / 最早 / 片名 / 评分"
+                            onClicked: walletView.cycleSortMode()
+                        }
+                        Row {
+                            id: filterRow
+                            spacing: 6
+                            anchors.verticalCenter: parent.verticalCenter
+                            Repeater {
+                                model: walletView.columnGroups
+                                IconButton {
+                                    required property var modelData
+                                    required property int index
+                                    label: modelData.label
+                                    compact: true; outlined: true
+                                    active: walletView.columnGroupIdx === index
+                                    onDarkSurface: Theme.darkMode
+                                    onClicked: walletView.columnGroupIdx = index
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: walletView.filteredTickets.length > 0
+                              ? ("共 " + walletView.filteredTickets.length + " 枚 · 点击任意行查看完整票根")
+                              : "没有匹配的票根"
+                        color: walletView.rlMuted
+                        font.family: Theme.fontSans; font.pixelSize: 11
+                    }
+
+                    ListView {
+                        id: compactTicketList
+                        width: parent.width
+                        height: Math.max(0, parent.height - 66)
+                        clip: true
+                        spacing: 6
+                        model: walletView.filteredTickets
+                        boundsBehavior: Flickable.StopAtBounds
+
+                        delegate: Rectangle {
+                            required property var modelData
+                            required property int index
+                            width: compactTicketList.width - 10
+                            height: 54
+                            radius: 9
+                            color: rowMa.containsMouse ? (Theme.darkMode ? "#2affffff" : "#14000000") : "transparent"
+                            border.width: 1
+                            border.color: walletView.rlRule
+                            Accessible.role: Accessible.Button
+                            Accessible.name: "票根：" + String(modelData.title || "未命名影片")
+                            Keys.onReturnPressed: {
+                                walletView.focusedIndex = index
+                                walletView.openPoker(modelData, walletView.filteredTickets.length - index)
+                            }
+                            Keys.onEnterPressed: {
+                                walletView.focusedIndex = index
+                                walletView.openPoker(modelData, walletView.filteredTickets.length - index)
+                            }
+                            Row {
+                                anchors.fill: parent
+                                anchors.leftMargin: 12; anchors.rightMargin: 12
+                                spacing: 10
+                                Rectangle {
+                                    width: 4; height: 30; radius: 2
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: walletView.extractSignatureColor(modelData)
+                                }
+                                Column {
+                                    width: parent.width - 120
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 2
+                                    Text {
+                                        width: parent.width
+                                        text: String(modelData.title || "未命名影片")
+                                        color: walletView.rlInk
+                                        font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                    }
+                                    Text {
+                                        width: parent.width
+                                        text: (String(modelData.watchedAt || "").slice(0, 10) || "无日期")
+                                              + "  ·  " + String(modelData.materialTheme || "classic")
+                                              + (String(modelData.note || "").length > 0 ? ("  ·  " + String(modelData.note)) : "")
+                                        color: walletView.rlMuted
+                                        font.family: Theme.fontMono; font.pixelSize: 10
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "★".repeat(Math.max(1, Math.min(5, Number(modelData.rating || 5))))
+                                    color: walletView.rlAccent
+                                    font.pixelSize: 11
+                                }
+                            }
+                            MouseArea {
+                                id: rowMa
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    walletView.focusedIndex = index
+                                    walletView.openPoker(modelData, walletView.filteredTickets.length - index)
+                                }
+                            }
                         }
                     }
                 }
