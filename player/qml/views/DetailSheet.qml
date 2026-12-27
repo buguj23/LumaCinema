@@ -19,9 +19,14 @@ Item {
     property bool localFav: false
     property bool localWatched: false
     property int batchWatchedOverride: -1 // -1 = use per-ep isWatched, 0 = unwatched, 1 = watched
+    property string lastDetailPath: ""
     onItemDataChanged: {
         if (itemData !== null) {
             displayItem = itemData
+            const pathKey = String(itemData.path || "")
+            // Details arrive asynchronously for the same selected item; keep local toggle state and shelf.
+            if (pathKey.length > 0 && pathKey === lastDetailPath) return
+            lastDetailPath = pathKey
             localFav = !!itemData.isFavorite
             localWatched = !!itemData.isWatched
             batchWatchedOverride = -1
@@ -33,7 +38,10 @@ Item {
         }
     }
     onVisibleChanged: {
-        if (!visible && itemData === null) displayItem = null
+        if (!visible && itemData === null) {
+            displayItem = null
+            lastDetailPath = ""
+        }
     }
 
     signal closed()

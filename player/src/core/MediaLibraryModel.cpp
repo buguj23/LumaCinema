@@ -79,6 +79,57 @@ void MediaLibraryModel::setRawItems(const QVariantList &rawItems) {
     rebuildDisplayItems();
 }
 
+void MediaLibraryModel::appendRawItems(const QVariantList &rawItems) {
+    if (rawItems.isEmpty()) return;
+    m_rawItems.append(rawItems);
+    QVariantList nextDisplay = buildGrouped(m_rawItems, m_groupSeries);
+    sortDisplayItems(nextDisplay, m_sortBy, m_sortAsc);
+
+    auto identityFor = [](const QVariant &value) -> QString {
+        const QVariantMap item = value.toMap();
+        const QVariantList episodes = item.value(QStringLiteral("episodes")).toList();
+        if (!episodes.isEmpty()) {
+            QStringList paths;
+            paths.reserve(episodes.size());
+            for (const QVariant &ep : episodes) {
+                paths.append(ep.toMap().value(QStringLiteral("path")).toString());
+            }
+            return QStringLiteral("series:") + paths.join(QLatin1Char('\n'));
+        }
+        return QStringLiteral("item:") + item.value(QStringLiteral("path")).toString();
+    };
+
+    const int oldCount = static_cast<int>(m_displayItems.size());
+    const int newCount = static_cast<int>(nextDisplay.size());
+    int common = 0;
+    while (common < oldCount && common < newCount
+           && identityFor(m_displayItems[common]) == identityFor(nextDisplay[common])) {
+        ++common;
+    }
+    if (common == oldCount && common == newCount) return;
+
+    if (common == 0 && oldCount > 0) {
+        beginResetModel();
+        m_displayItems = std::move(nextDisplay);
+        endResetModel();
+        emit countChanged();
+        return;
+    }
+    if (common < oldCount) {
+        beginRemoveRows(QModelIndex(), common, oldCount - 1);
+        m_displayItems = m_displayItems.mid(0, common);
+        endRemoveRows();
+    }
+    if (common < newCount) {
+        beginInsertRows(QModelIndex(), common, newCount - 1);
+        for (int i = common; i < newCount; ++i) {
+            m_displayItems.append(nextDisplay.at(i));
+        }
+        endInsertRows();
+    }
+    emit countChanged();
+}
+
 namespace {
 
 // Perceptual Oklab Hue sorting key for Darkroom Light Table View ("spectrum" sort):
@@ -484,6 +535,15 @@ QVariantMap MediaLibraryModel::itemAt(int row) const {
 
 QVariantList MediaLibraryModel::allDisplayItems() const {
     return m_displayItems;
+}
+
+QVariantList MediaLibraryModel::displayItems(int offset, int limit) const {
+    if (offset < 0) offset = 0;
+    if (offset >= m_displayItems.size()) return {};
+    if (limit < 0 || offset + limit > m_displayItems.size()) {
+        return m_displayItems.mid(offset);
+    }
+    return m_displayItems.mid(offset, limit);
 }
 
 } // namespace luma

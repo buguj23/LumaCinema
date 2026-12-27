@@ -54,6 +54,9 @@ class HubClient : public QObject {
     Q_PROPERTY(QVariantList searchResults READ searchResults NOTIFY searchResultsChanged)
     Q_PROPERTY(QVariantMap cacheStats READ cacheStats NOTIFY cacheStatsChanged)
     Q_PROPERTY(int libraryTotal READ libraryTotal NOTIFY libraryChanged)
+    Q_PROPERTY(bool libraryHasMore READ libraryHasMore NOTIFY libraryPageStateChanged)
+    Q_PROPERTY(bool libraryLoading READ libraryLoading NOTIFY libraryPageStateChanged)
+    Q_PROPERTY(int libraryLoadedCount READ libraryLoadedCount NOTIFY libraryPageStateChanged)
     Q_PROPERTY(QVariantList sources READ sources NOTIFY sourcesChanged)
     Q_PROPERTY(QVariantList remoteBrowseEntries READ remoteBrowseEntries NOTIFY remoteBrowseChanged)
     Q_PROPERTY(QString remoteBrowseTitle READ remoteBrowseTitle NOTIFY remoteBrowseChanged)
@@ -107,6 +110,9 @@ public:
     QVariantList searchResults() const { return m_searchResults; }
     QVariantMap cacheStats() const { return m_cacheStats; }
     int libraryTotal() const { return m_libraryTotal > 0 ? m_libraryTotal : static_cast<int>(m_libraryItems.size()); }
+    bool libraryHasMore() const { return m_libraryHasMore; }
+    bool libraryLoading() const { return m_libraryLoading; }
+    int libraryLoadedCount() const { return static_cast<int>(m_libraryItems.size()); }
     QVariantList sources() const { return m_sources; }
     QVariantList remoteBrowseEntries() const { return m_remoteBrowseEntries; }
     QString remoteBrowseTitle() const { return m_remoteBrowseTitle; }
@@ -135,6 +141,8 @@ public:
                                     const QString &filter = QStringLiteral("all"),
                                     const QString &folder = QString());
     Q_INVOKABLE void refreshCurrentLibrary();
+    Q_INVOKABLE void loadMoreLibrary();
+    Q_INVOKABLE void fetchMediaDetails(const QString &path);
     Q_INVOKABLE void deleteMediaItem(const QString &path);
     Q_INVOKABLE void scanFolder(const QString &folderPath);
     Q_INVOKABLE void browseFolder(const QString &folderPath);
@@ -228,6 +236,8 @@ public:
 signals:
     void connectionChanged();
     void libraryChanged();
+    void libraryPageStateChanged();
+    void mediaDetailsReady(const QString &path, const QVariantMap &details);
     void allLibraryChanged();
     void historyChanged();
     void favoritesChanged();
@@ -283,6 +293,7 @@ private:
     };
 
     void ensureSocket();
+    void refreshCatalog();
     void scheduleReconnect();
     void flushPendingWrites();
     void onSocketConnected();
@@ -293,7 +304,7 @@ private:
     void setConnectedState(bool connected);
     void startThumbPolling(int initialPending);
     void pollThumbStatus();
-    void fetchLibraryPage(uint64_t seq, bool isUnfiltered, int offset, QVariantList accum);
+    void fetchLibraryPage(uint64_t seq, bool append);
     void fetchIptvPage(uint64_t seq, int offset, QVariantList accum);
     void patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll = false, bool completed = false);
     void patchHistoryFavoritesInPlace(const QSet<QString> &paths, bool favorite);
@@ -311,7 +322,6 @@ private:
     bool m_scanning = false;
     bool m_generatingTicket = false;
     int m_pendingThumbs = 0;
-    int m_lastPolledPending = 0;
     QTimer *m_thumbPollTimer = nullptr;
     QString m_statusMessage = QStringLiteral("独立模式（luma-hub 未连接）");
 
@@ -341,6 +351,10 @@ private:
     QVariantList m_searchResults;
     QVariantMap m_cacheStats;
     int m_libraryTotal = 0;
+    bool m_libraryHasMore = false;
+    bool m_libraryLoading = false;
+    bool m_libraryLoaded = false;
+    QVariantMap m_libraryNextCursor;
     uint64_t m_searchSeq = 0;
     QVariantList m_sources;
     QVariantList m_remoteBrowseEntries;

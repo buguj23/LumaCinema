@@ -1,4 +1,4 @@
-use crate::db::LibraryDb;
+use crate::db::{LibraryDb, MediaCursor, MediaPageRequest, MediaSort, MediaSummary};
 use crate::scanner;
 use crate::vfs;
 use serde_json::{Value, json};
@@ -343,31 +343,150 @@ pub async fn dispatch_rpc(
             };
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let after_id = params.get("afterId").and_then(Value::as_i64);
-            match tokio::task::spawn_blocking(move || {
-                db_c.list_media_page(
-                    q.as_deref(),
-                    f.as_deref(),
-                    folder.as_deref(),
-                    eff_limit,
-                    offset,
-                    after_id,
-                )
-            })
-            .await
-            {
-                Ok(Ok((items, total, has_more))) => json!({
-                    "ok": true,
-                    "items": items,
-                    "total": total,
-                    "hasMore": has_more,
-                    "limit": eff_limit,
-                    "offset": offset
-                }),
-                Ok(Err(e)) => {
-                    json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false })
+            let summary = params
+                .get("summary")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let sort_raw = params
+                .get("sort")
+                .and_then(Value::as_str)
+                .unwrap_or("recent");
+            let ascending = params.get("asc").and_then(Value::as_bool).unwrap_or(false);
+            let cursor_result: Result<Option<MediaCursor>, String> = match params.get("cursor") {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => serde_json::from_value::<MediaCursor>(value.clone())
+                    .map(Some)
+                    .map_err(|_| "invalid cursor".to_string()),
+            };
+            if let Err(error) = cursor_result {
+                json!({ "ok": false, "error": error, "items": [], "total": 0, "hasMore": false })
+            } else if let Some(sort) = MediaSort::parse(sort_raw) {
+                let cursor = cursor_result.ok().flatten();
+                let eff_offset = if cursor.is_some() { 0 } else { offset };
+                match tokio::task::spawn_blocking(move || {
+                    let req = MediaPageRequest {
+                        query: q.as_deref(),
+                        filter: f.as_deref(),
+                        folder: folder.as_deref(),
+                        limit: eff_limit,
+                        offset: eff_offset,
+                        sort,
+                        ascending,
+                        cursor: cursor.as_ref(),
+                    };
+                    let page: rusqlite::Result<(Value, i64, bool, Option<MediaCursor>)> = if summary
+                    {
+                        if let Some(aid) = after_id.filter(|_| cursor.is_none()) {
+                            db_c.list_media_page(
+                                q.as_deref(),
+                                f.as_deref(),
+                                folder.as_deref(),
+                                eff_limit,
+                                eff_offset,
+                                Some(aid),
+                            )
+                            .map(|(items, total, has_more)| {
+                                let summaries: Vec<MediaSummary> =
+                                    items.iter().map(MediaSummary::from).collect();
+                                (
+                                    serde_json::to_value(&summaries).unwrap_or_else(|_| json!([])),
+                                    total,
+                                    has_more,
+                                    None,
+                                )
+                            })
+                        } else {
+                            db_c.list_media_summary_page_cursor(req).map(
+                                |(items, total, has_more, next_cursor)| {
+                                    (
+                                        serde_json::to_value(&items).unwrap_or_else(|_| json!([])),
+                                        total,
+                                        has_more,
+                                        next_cursor,
+                                    )
+                                },
+                            )
+                        }
+                    } else if let Some(aid) = after_id.filter(|_| cursor.is_none()) {
+                        db_c.list_media_page(
+                            q.as_deref(),
+                            f.as_deref(),
+                            folder.as_deref(),
+                            eff_limit,
+                            eff_offset,
+                            Some(aid),
+                        )
+                        .map(|(items, total, has_more)| {
+                            (
+                                serde_json::to_value(&items).unwrap_or_else(|_| json!([])),
+                                total,
+                                has_more,
+                                None,
+                            )
+                        })
+                    } else {
+                        db_c.list_media_page_cursor(req).map(
+                            |(items, total, has_more, next_cursor)| {
+                                (
+                                    serde_json::to_value(&items).unwrap_or_else(|_| json!([])),
+                                    total,
+                                    has_more,
+                                    next_cursor,
+                                )
+                            },
+                        )
+                    };
+                    page
+                })
+                .await
+                {
+                    Ok(Ok((items_value, total, has_more, next_cursor))) => {
+                        let next_cursor_value = next_cursor
+                            .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
+                            .unwrap_or(Value::Null);
+                        json!({
+                            "ok": true,
+                            "items": items_value,
+                            "total": total,
+                            "hasMore": has_more,
+                            "nextCursor": next_cursor_value,
+                            "limit": eff_limit,
+                            "offset": eff_offset,
+                            "sort": sort_raw,
+                            "ascending": ascending,
+                            "summary": summary
+                        })
+                    }
+                    Ok(Err(e)) => {
+                        json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false })
+                    }
+                    Err(e) => {
+                        json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false })
+                    }
                 }
-                Err(e) => {
-                    json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false })
+            } else {
+                json!({ "ok": false, "error": format!("unsupported sort: {sort_raw}"), "items": [], "total": 0, "hasMore": false })
+            }
+        }
+        "library.details" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if path.is_empty() {
+                json!({ "ok": false, "error": "missing path" })
+            } else {
+                let db_c = db.clone();
+                match tokio::task::spawn_blocking(move || db_c.get_media_by_path(&path)).await {
+                    Ok(Ok(Some(mut item))) => {
+                        item.mtime_sec = 0;
+                        json!({ "ok": true, "item": item })
+                    }
+                    Ok(Ok(None)) => json!({ "ok": false, "error": "media item not found" }),
+                    Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
             }
         }
@@ -2310,6 +2429,108 @@ mod tests {
         assert_eq!(p1["result"]["total"], 1150);
         assert_eq!(p1["result"]["hasMore"], true);
         assert_eq!(p1["result"]["items"].as_array().unwrap().len(), 500);
+
+        let summary_page = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":71,"method":"library.list","params":{"limit":500,"summary":true,"sort":"title","asc":true}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(summary_page["result"]["ok"], true);
+        assert_eq!(summary_page["result"]["total"], 1150);
+        let first_summary = &summary_page["result"]["items"][0];
+        assert!(
+            first_summary.get("actors").is_none(),
+            "summary omits heavy cast details"
+        );
+        assert!(
+            first_summary.get("genres").is_none(),
+            "summary omits heavy genre details"
+        );
+        assert_eq!(first_summary["detailsLoaded"], false);
+        let first_path = first_summary["path"].as_str().unwrap().to_string();
+
+        let (title_order, _, _, _) = db
+            .list_media_page_cursor(MediaPageRequest {
+                query: None,
+                filter: None,
+                folder: None,
+                limit: 500,
+                offset: 0,
+                sort: MediaSort::Title,
+                ascending: true,
+                cursor: None,
+            })
+            .unwrap();
+        let expected_first_titles: Vec<String> =
+            title_order.iter().map(|m| m.title.clone()).collect();
+
+        let mut seen_paths = std::collections::HashSet::new();
+        let mut seen_titles = Vec::new();
+        let mut cursor = Value::Null;
+        let mut pages = 0;
+        loop {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 72,
+                "method": "library.list",
+                "params": {"limit": 500, "summary": true, "sort": "title", "asc": true, "cursor": cursor}
+            });
+            let page = dispatch_rpc(&request.to_string(), &db, &td, &mcp).await;
+            assert_eq!(page["result"]["ok"], true);
+            pages += 1;
+            for item in page["result"]["items"].as_array().unwrap() {
+                seen_paths.insert(item["path"].as_str().unwrap().to_string());
+                seen_titles.push(item["title"].as_str().unwrap().to_string());
+            }
+            if !page["result"]["hasMore"].as_bool().unwrap() {
+                assert!(page["result"]["nextCursor"].is_null());
+                break;
+            }
+            cursor = page["result"]["nextCursor"].clone();
+        }
+        assert_eq!(
+            pages, 3,
+            "1150 rows at 500/page must take exactly 3 cursor pages"
+        );
+        assert_eq!(
+            seen_paths.len(),
+            1150,
+            "cursor pages must not duplicate or skip items"
+        );
+        assert_eq!(
+            &seen_titles[..expected_first_titles.len()],
+            expected_first_titles.as_slice(),
+            "cursor page titles match direct sorted database query"
+        );
+
+        let detail = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":73,"method":"library.details","params":{"path":first_path}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(detail["result"]["ok"], true);
+        assert_eq!(detail["result"]["item"]["path"], first_path);
+        assert!(
+            detail["result"]["item"].get("actors").is_some(),
+            "details returns full metadata fields"
+        );
+        assert!(
+            detail["result"]["item"].get("genres").is_some(),
+            "details returns full metadata fields"
+        );
+
+        let invalid_cursor = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":74,"method":"library.list","params":{"cursor":"not-an-object"}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(invalid_cursor["result"]["ok"], false);
 
         let sim = dispatch_rpc(
             &json!({"jsonrpc":"2.0","id":8,"method":"library.similar_color","params":{"hex":"#d4a853","limit":3}}).to_string(),

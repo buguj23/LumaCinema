@@ -39,6 +39,11 @@ Item {
     readonly property bool showcaseOpen: showcaseOverlayItem ? showcaseOverlayItem.open : false
     readonly property bool popoversOpen: sortMenuOpen || folderMenuOpen
     function closeDetail() { selectedDetail = null }
+    function openDetail(item) {
+        if (!item) return
+        selectedDetail = item
+        if (item.path && !item.detailsLoaded) Hub.fetchMediaDetails(item.path)
+    }
     function closeShowcase() { if (showcaseOverlayItem) showcaseOverlayItem.dismiss() }
     function closePopovers() { sortMenuOpen = false; folderMenuOpen = false }
     function openHomeTicketShowcase(ticketData, serialIdx) {
@@ -206,6 +211,15 @@ Item {
 
     Connections {
         target: Hub
+        function onMediaDetailsReady(path, details) {
+            if (!libView.selectedDetail) return
+            if (String(libView.selectedDetail.path || "") !== String(path || "")) return
+            var merged = Object.assign({}, libView.selectedDetail, details)
+            if (libView.selectedDetail.episodes) merged.episodes = libView.selectedDetail.episodes
+            if (libView.selectedDetail.episodeCount) merged.episodeCount = libView.selectedDetail.episodeCount
+            merged.detailsLoaded = true
+            libView.selectedDetail = merged
+        }
         function onSettingsChanged() {
             var m = (Hub.settings && Hub.settings.libraryViewMode) ? String(Hub.settings.libraryViewMode) : "poster"
             libView.viewMode = (m === "gallery" || m === "list" || m === "lighttable") ? m : "poster"
@@ -319,12 +333,14 @@ Item {
         }
     }
 
+    // Hero selection only needs a bounded head window; avoids copying/sorting the full loaded library in JS.
     readonly property var displayItems: {
         var _dep1 = Hub.libraryItems
-        var _dep2 = Hub.libraryModel.groupSeries
-        var _dep3 = Hub.libraryModel.sortBy
-        var _dep4 = Hub.libraryModel.sortAsc
-        return Hub.libraryModel.allDisplayItems()
+        var _dep2 = Hub.libraryModel.count
+        var _dep3 = Hub.libraryModel.groupSeries
+        var _dep4 = Hub.libraryModel.sortBy
+        var _dep5 = Hub.libraryModel.sortAsc
+        return Hub.libraryModel.displayItems(0, 600)
     }
 
     // Strictly genuinely in-progress items for Continue Watching (excludes finished items)
@@ -460,7 +476,33 @@ Item {
         maximumFlickVelocity: 7500
         model: Hub.libraryModel
         delegate: libView.listMode ? listDelegateComp : (libView.lightTableMode ? lightTableDelegateComp : posterDelegateComp)
-        footer: Item { width: 1; height: Math.max(120, Math.round(libView.height * 0.34)) }
+        footer: Item {
+            width: posterGrid.width
+            height: Math.max(120, Math.round(libView.height * 0.34))
+
+            Column {
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.top: parent.top
+                anchors.topMargin: 8
+                spacing: 10
+                visible: Hub.libraryHasMore || Hub.libraryLoading || (Hub.libraryTotal > Hub.libraryLoadedCount)
+
+                Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: Hub.libraryLoading
+                          ? "正在载入下一批…"
+                          : ("已加载 " + Hub.libraryLoadedCount + " / 共 " + Hub.libraryTotal + " 部")
+                    color: Theme.ink3
+                    font.family: Theme.fontMono; font.pixelSize: 11
+                }
+                IconButton {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: Hub.libraryHasMore && !Hub.libraryLoading
+                    iconName: "chevron-down"; label: "继续加载"; compact: true; outlined: true
+                    onClicked: Hub.loadMoreLibrary()
+                }
+            }
+        }
 
         onMovementStarted: { heroScrollAnim.stop(); wheelGlideAnim.stop(); libView.wheelAnimating = false }
         onContentYChanged: {
@@ -469,6 +511,10 @@ Item {
             }
             if (libView.restoredScroll) {
                 libView.scrollPositionUpdated(Math.max(0, contentY - originY))
+            }
+            if (Hub.libraryHasMore && !Hub.libraryLoading
+                    && contentY + height > contentHeight - Math.max(640, Math.round(height * 0.85))) {
+                Hub.loadMoreLibrary()
             }
         }
         onOriginYChanged: {
@@ -882,7 +928,7 @@ Item {
                                     MouseArea {
                                         id: infoHeroMa
                                         anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                        onClicked: libView.selectedDetail = heroSlide.modelData
+                                        onClicked: libView.openDetail(heroSlide.modelData)
                                     }
                                 }
                             }
@@ -1082,7 +1128,7 @@ Item {
                         width: Math.max(180, parent.width - welcomeActions.implicitWidth - 64)
                         spacing: 4
                         Text { width: parent.width; text: "我的影院"; color: Theme.ink1; font.pixelSize: 20; font.weight: Font.Bold; elide: Text.ElideRight }
-                        Text { width: parent.width; text: "已索引 " + Hub.libraryItems.length + " 部媒体 · " + Hub.sources.length + " 个媒体源 · " + Hub.tickets.length + " 张观影票根"; color: Theme.ink3; font.pixelSize: 12; elide: Text.ElideRight }
+                        Text { width: parent.width; text: "已索引 " + Hub.libraryTotal + " 部媒体" + (Hub.libraryHasMore ? "（已加载 " + Hub.libraryLoadedCount + "）" : "") + " · " + Hub.sources.length + " 个媒体源 · " + Hub.tickets.length + " 张观影票根"; color: Theme.ink3; font.pixelSize: 12; elide: Text.ElideRight }
                     }
                     Row {
                         id: welcomeActions
@@ -1371,7 +1417,7 @@ Item {
                             spacing: 10
 
                             Text {
-                                text: (libView.folderFilter.length > 0 ? libView.activeFolderName : "典藏片库") + " · " + Hub.libraryModel.count
+                                text: (libView.folderFilter.length > 0 ? libView.activeFolderName : "典藏片库") + " · " + Hub.libraryModel.count + (Hub.libraryHasMore ? "（已加载 " + Hub.libraryLoadedCount + " / " + Hub.libraryTotal + "）" : "")
                                 color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
                                 width: Math.min(implicitWidth, 210); elide: Text.ElideRight
                                 anchors.verticalCenter: parent.verticalCenter
@@ -1623,7 +1669,7 @@ Item {
                 width: libView.cardWidth
                 landscapeMode: libView.landscapeMode
                 itemData: pCell.itemData
-                onClicked: function(item) { libView.selectedDetail = item }
+                onClicked: function(item) { libView.openDetail(item) }
                 onPlayClicked: function(item) {
                     if (item.episodes && item.episodes.length > 1) libView.playQueue(item.episodes, 0)
                     else libView.playMedia(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
@@ -1721,7 +1767,7 @@ Item {
                             let pt = ltMa.mapToItem(null, m.x, m.y)
                             libView.posterContextMenuRequested(pt.x, pt.y, ltCell.itemData)
                         } else {
-                            libView.selectedDetail = ltCell.itemData
+                            libView.openDetail(ltCell.itemData)
                         }
                     }
                     onDoubleClicked: {
@@ -1781,7 +1827,7 @@ Item {
                             let pt = listMa.mapToItem(null, m.x, m.y)
                             libView.posterContextMenuRequested(pt.x, pt.y, listCell.itemData)
                         } else {
-                            libView.selectedDetail = listCell.itemData
+                            libView.openDetail(listCell.itemData)
                         }
                     }
                 }

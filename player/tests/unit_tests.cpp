@@ -12,6 +12,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QJsonArray>
@@ -22,6 +23,7 @@
 #include <QLocalSocket>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <thread>
@@ -463,6 +465,43 @@ void testMediaLibraryModel() {
     expect(model.itemAt(0).value(QStringLiteral("title")).toString() == QStringLiteral("Alpha"),
            "MediaLibraryModel sorts by file size descending");
 
+    // Incremental page append: new rows insert without resetting the model or destroying delegates
+    MediaLibraryModel appendModel;
+    appendModel.setRawItems(QVariantList{a, b});
+    int appendResets = 0;
+    int rowsInserted = 0;
+    int rowsRemoved = 0;
+    QObject::connect(&appendModel, &QAbstractItemModel::modelReset, &appendModel, [&]() { ++appendResets; });
+    QObject::connect(&appendModel, &QAbstractItemModel::rowsInserted, &appendModel,
+                     [&](const QModelIndex &, int, int) { ++rowsInserted; });
+    QObject::connect(&appendModel, &QAbstractItemModel::rowsRemoved, &appendModel,
+                     [&](const QModelIndex &, int, int) { ++rowsRemoved; });
+    auto c = makeItem(QStringLiteral("/v/c.mkv"), QStringLiteral("Middle"), QString());
+    auto d = makeItem(QStringLiteral("/v/d.mkv"), QStringLiteral("Beta"), QString());
+    appendModel.appendRawItems(QVariantList{c, d});
+    expect(appendModel.rowCount() == 4 && appendResets == 0 && rowsInserted == 1 && rowsRemoved == 0,
+           "MediaLibraryModel appendRawItems inserts new rows incrementally without modelReset");
+    expect(appendModel.itemAt(2).value(QStringLiteral("title")).toString() == QStringLiteral("Middle"),
+           "MediaLibraryModel incremental append preserves server page order");
+
+    // Series episodes arriving on a later page merge into the existing row without a full reset
+    MediaLibraryModel appendSeries;
+    auto epA = makeItem(QStringLiteral("/v/later_01.mkv"), QStringLiteral("Later Show"), QStringLiteral("S01E01"));
+    appendSeries.setRawItems(QVariantList{d, epA});
+    int seriesResets = 0;
+    QObject::connect(&appendSeries, &QAbstractItemModel::modelReset, &appendSeries, [&]() { ++seriesResets; });
+    auto epB = makeItem(QStringLiteral("/v/later_02.mkv"), QStringLiteral("Later Show"), QStringLiteral("S01E02"));
+    appendSeries.appendRawItems(QVariantList{epB});
+    bool mergedSeries = false;
+    for (int i = 0; i < appendSeries.rowCount(); ++i) {
+        const QVariantMap it = appendSeries.itemAt(i);
+        if (it.value(QStringLiteral("title")).toString() == QStringLiteral("Later Show")) {
+            mergedSeries = it.value(QStringLiteral("episodeCount")).toInt() == 2;
+        }
+    }
+    expect(appendSeries.rowCount() == 2 && mergedSeries && seriesResets == 0,
+           "MediaLibraryModel appendRawItems merges a later page's episode into an existing series row without reset");
+
     // v0.4 Series regressions: Ep1 finished -> Ep2 rep, natural numeric S01E20 < S01E100, year-aware grouping
     MediaLibraryModel v04Model;
     QVariantList epItems;
@@ -588,6 +627,132 @@ void testSingleInstanceGuard() {
     hungClientThread.join();
     hungSrv.close();
     expect(!hungForwarded, "SingleInstanceGuard::tryForwardToPrimary returns false on ACK timeout (never drops file)");
+}
+
+void testHubClientLibraryPagingAndDetails() {
+    const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                             QStringLiteral("/luma-ctest-paging-%1.sock").arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "Mock Unix RPC server (paging/details) listens cleanly");
+
+    QVector<QJsonObject> listRequests;
+    QString detailRequestPath;
+
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
+        while (QLocalSocket *c = srv.nextPendingConnection()) {
+            QObject::connect(c, &QLocalSocket::readyRead, c, [&, c]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+                    QJsonObject result;
+                    if (method == QStringLiteral("library.list")) {
+                        listRequests.append(params);
+                        const bool append = params.contains(QStringLiteral("cursor"));
+                        QJsonArray items;
+                        if (!append) {
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/movies/p1.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Page One A")}});
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/movies/p2.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Page One B")}});
+                            result = QJsonObject{{QStringLiteral("items"), items},
+                                                 {QStringLiteral("total"), 4},
+                                                 {QStringLiteral("hasMore"), true},
+                                                 {QStringLiteral("nextCursor"), QJsonObject{{QStringLiteral("id"), 2}}}};
+                        } else {
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/movies/p3.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Page Two A")}});
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/movies/p4.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Page Two B")}});
+                            result = QJsonObject{{QStringLiteral("items"), items},
+                                                 {QStringLiteral("total"), 4},
+                                                 {QStringLiteral("hasMore"), false},
+                                                 {QStringLiteral("nextCursor"), QJsonValue::Null}};
+                        }
+                    } else if (method == QStringLiteral("library.details")) {
+                        detailRequestPath = params.value(QStringLiteral("path")).toString();
+                        result = QJsonObject{
+                            {QStringLiteral("ok"), true},
+                            {QStringLiteral("item"), QJsonObject{{QStringLiteral("path"), detailRequestPath},
+                                                                   {QStringLiteral("title"), QStringLiteral("Page One A")},
+                                                                   {QStringLiteral("genres"), QJsonArray{QStringLiteral("Drama")}},
+                                                                   {QStringLiteral("actors"), QJsonArray{QStringLiteral("Actor A")}},
+                                                                   {QStringLiteral("overview"), QStringLiteral("Full detail overview")}}}};
+                    } else {
+                        result = QJsonObject{{QStringLiteral("ok"), true}};
+                    }
+                    QJsonObject env;
+                    env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                    env[QStringLiteral("id")] = id;
+                    env[QStringLiteral("result")] = result;
+                    QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                    out.append('\n');
+                    QTimer::singleShot(5, c, [c, out]() {
+                        if (c) {
+                            c->write(out);
+                            c->flush();
+                        }
+                    });
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 2000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+    };
+
+    HubClient client(nullptr);
+    client.setSocketPath(sockPath);
+
+    int modelResets = 0;
+    QObject::connect(client.libraryModel(), &QAbstractItemModel::modelReset, &client, [&]() { ++modelResets; });
+
+    client.refreshLibrary(QString(), QStringLiteral("all"), QString());
+    expect(waitUntil([&]() { return client.libraryLoadedCount() == 2 && client.libraryHasMore(); }, 2000),
+           "HubClient publishes the first cursor page and reports libraryHasMore");
+    expect(listRequests.size() == 1 && listRequests.first().value(QStringLiteral("summary")).toBool() &&
+               listRequests.first().value(QStringLiteral("limit")).toInt() == 300 &&
+               listRequests.first().value(QStringLiteral("sort")).toString() == QStringLiteral("recent") &&
+               !listRequests.first().contains(QStringLiteral("cursor")),
+           "HubClient requests a lightweight summary cursor page with server sort parameters");
+    expect(client.libraryModel()->rowCount() == 2 && modelResets == 1,
+           "HubClient initial library page populates the model with one reset");
+
+    client.loadMoreLibrary();
+    expect(waitUntil([&]() { return client.libraryLoadedCount() == 4 && !client.libraryHasMore(); }, 2000),
+           "HubClient loadMoreLibrary appends the next cursor page");
+    expect(listRequests.size() == 2 &&
+               listRequests.at(1).value(QStringLiteral("cursor")).toObject().value(QStringLiteral("id")).toInt() == 2,
+           "HubClient sends the opaque nextCursor back for the following page");
+    expect(client.libraryModel()->rowCount() == 4 && modelResets == 1,
+           "HubClient appends additional pages without resetting MediaLibraryModel");
+    expect(client.libraryTotal() == 4 && client.libraryLoadedCount() == 4,
+           "HubClient exposes loaded and total counts for large-library status UI");
+
+    QVariantMap detailResult;
+    client.connect(&client, &HubClient::mediaDetailsReady, &client,
+                   [&](const QString &path, const QVariantMap &details) {
+                       if (path == QStringLiteral("/movies/p1.mkv")) detailResult = details;
+                   });
+    client.fetchMediaDetails(QStringLiteral("/movies/p1.mkv"));
+    expect(waitUntil([&]() { return !detailResult.isEmpty(); }, 2000),
+           "HubClient fetchMediaDetails emits the full metadata payload");
+    expect(detailRequestPath == QStringLiteral("/movies/p1.mkv") &&
+               detailResult.value(QStringLiteral("detailsLoaded")).toBool() &&
+               detailResult.value(QStringLiteral("actors")).toList().size() == 1,
+           "HubClient binds library.details response to the requested path and marks detailsLoaded");
 }
 
 void testHubClientForgeAndAudioRpcs() {
@@ -984,6 +1149,7 @@ int main(int argc, char *argv[]) {
     testMediaLibraryModel();
     testSingleInstanceGuard();
     testHubClientDelayedResponseAndStaleOrder();
+    testHubClientLibraryPagingAndDetails();
     testHubClientForgeAndAudioRpcs();
     testDisplayColorProbe();
     testVulkanTelemetryVramMath();

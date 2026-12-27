@@ -44,12 +44,14 @@ public:
     void setSortAsc(bool asc);
 
     void setRawItems(const QVariantList &rawItems);
+    void appendRawItems(const QVariantList &rawItems);
     void patchFavorite(const QSet<QString> &paths, bool favorite, bool removeWhenFalse);
     void patchWatched(const QSet<QString> &paths, bool watched, bool removeWhenTrue);
     void patchProgress(const QString &path, double resumeSec, double durationSec, bool clearAll, bool completed);
 
     Q_INVOKABLE QVariantMap itemAt(int row) const;
     Q_INVOKABLE QVariantList allDisplayItems() const;
+    Q_INVOKABLE QVariantList displayItems(int offset = 0, int limit = -1) const;
 
 signals:
     void countChanged();

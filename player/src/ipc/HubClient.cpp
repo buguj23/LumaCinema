@@ -23,6 +23,10 @@
 
 namespace luma {
 
+namespace {
+constexpr int kLibraryPageSize = 300;
+}
+
 HubClient::HubClient(QObject *parent)
     : QObject(parent),
       m_libraryModel(new MediaLibraryModel(this)),
@@ -55,6 +59,12 @@ HubClient::HubClient(QObject *parent)
         if (!m_connected) {
             ping();
         }
+    });
+
+    // Server-side sort order must reset the cursor window so every page is drawn from the same ordering.
+    connect(m_libraryModel, &MediaLibraryModel::sortChanged, this, [this]() {
+        if (!m_connected) return;
+        refreshCurrentLibrary();
     });
 }
 
@@ -276,7 +286,6 @@ void HubClient::callRpcAsync(const QString &method, const QVariantMap &params, i
 
 void HubClient::startThumbPolling(int initialPending) {
     m_pendingThumbs = initialPending;
-    m_lastPolledPending = initialPending;
     emit thumbStatusChanged();
     if (initialPending > 0) {
         if (!m_thumbPollTimer->isActive()) {
@@ -294,16 +303,15 @@ void HubClient::pollThumbStatus() {
             return;
         }
         const int pending = res.value(QStringLiteral("pending")).toInt();
-        const bool progressed = (pending < m_lastPolledPending);
         m_pendingThumbs = pending;
-        m_lastPolledPending = pending;
         emit thumbStatusChanged();
 
-        if (progressed || pending == 0) {
-            refreshCurrentLibrary();
-        }
+        // Only reload the library window when the thumbnail queue drains. Intermediate polls
+        // used to reload the first page every 900 ms, discarding lazy-loaded pages and forcing
+        // the grid to rebuild while scanning was still in flight.
         if (pending == 0) {
             m_thumbPollTimer->stop();
+            refreshCurrentLibrary();
         }
     });
 }
@@ -355,17 +363,7 @@ void HubClient::refreshAll() {
     refreshSettings();
     refreshMcpInfo();
     refreshCurrentLibrary();
-    // Ensure global search / audio-stage catalog has the full unfiltered library even if a filter is active
-    const uint64_t allSeq = ++m_allLibSeq;
-    if (!m_lastLibQuery.isEmpty() || m_lastLibFilter != QStringLiteral("all") || !m_lastLibFolder.isEmpty()) {
-        callRpcAsync(QStringLiteral("library.list"), {{QStringLiteral("limit"), 2000}}, 8000,
-                     [this, allSeq](bool ok, const QVariantMap &res) {
-                         if (ok && allSeq == m_allLibSeq) {
-                             m_allLibraryItems = res.value(QStringLiteral("items")).toList();
-                             emit allLibraryChanged();
-                         }
-                     });
-    }
+    refreshCatalog();
     refreshHistory();
     refreshFavorites();
     refreshFolders();
@@ -377,54 +375,109 @@ void HubClient::refreshAll() {
     browseFolder(m_browsePath);
 }
 
-void HubClient::refreshLibrary(const QString &query, const QString &filter, const QString &folder) {
-    m_lastLibQuery = query.trimmed();
-    m_lastLibFilter = filter.trimmed().isEmpty() ? QStringLiteral("all") : filter.trimmed();
-    m_lastLibFolder = folder.trimmed();
-    refreshCurrentLibrary();
-}
-
-void HubClient::fetchLibraryPage(uint64_t seq, bool isUnfiltered, int offset, QVariantList accum) {
-    QVariantMap params;
-    if (!m_lastLibQuery.isEmpty()) params[QStringLiteral("query")] = m_lastLibQuery;
-    if (!m_lastLibFilter.isEmpty()) params[QStringLiteral("filter")] = m_lastLibFilter;
-    if (!m_lastLibFolder.isEmpty()) params[QStringLiteral("folder")] = m_lastLibFolder;
-    params[QStringLiteral("limit")] = 2000;
-    params[QStringLiteral("offset")] = offset;
-
-    callRpcAsync(QStringLiteral("library.list"), params, 10000,
-                 [this, seq, isUnfiltered, offset, accum = std::move(accum)](bool ok, const QVariantMap &res) mutable {
-                     if (!ok || seq != m_libSeq) return;
-                     const QVariantList page = res.value(QStringLiteral("items")).toList();
-                     accum.append(page);
-                     const int total = res.value(QStringLiteral("total"), static_cast<int>(accum.size())).toInt();
-                     const bool hasMore = res.value(QStringLiteral("hasMore"), false).toBool()
-                                          || (!page.isEmpty() && accum.size() < total);
-                     m_libraryTotal = total;
-                     if (hasMore && !page.isEmpty() && accum.size() < 20000) {
-                         // Publish first page immediately for zero-lag perceived latency, then stream remaining pages!
-                         if (offset == 0) {
-                             m_libraryItems = accum;
-                             m_libraryModel->setRawItems(m_libraryItems);
-                             emit libraryChanged();
-                         }
-                         fetchLibraryPage(seq, isUnfiltered, offset + static_cast<int>(page.size()), std::move(accum));
-                         return;
-                     }
-                     m_libraryItems = std::move(accum);
-                     m_libraryModel->setRawItems(m_libraryItems);
-                     emit libraryChanged();
-                     if (isUnfiltered) {
-                         m_allLibraryItems = m_libraryItems;
+void HubClient::refreshCatalog() {
+    // Lightweight summary catalog for global search / playback accent / ticket forge, independent
+    // of the lazy-paged visible library window so loading more pages never shrinks the catalog.
+    const uint64_t allSeq = ++m_allLibSeq;
+    callRpcAsync(QStringLiteral("library.list"),
+                 {{QStringLiteral("limit"), 2000}, {QStringLiteral("summary"), true}}, 8000,
+                 [this, allSeq](bool ok, const QVariantMap &res) {
+                     if (ok && allSeq == m_allLibSeq) {
+                         m_allLibraryItems = res.value(QStringLiteral("items")).toList();
                          emit allLibraryChanged();
                      }
                  });
 }
 
+void HubClient::refreshLibrary(const QString &query, const QString &filter, const QString &folder) {
+    const QString nq = query.trimmed();
+    const QString nf = filter.trimmed().isEmpty() ? QStringLiteral("all") : filter.trimmed();
+    const QString nfolder = folder.trimmed();
+    const bool same = nq == m_lastLibQuery && nf == m_lastLibFilter && nfolder == m_lastLibFolder;
+    if (same && m_libraryLoaded) {
+        // Route revisit with unchanged filter: keep the already loaded page window and scroll position.
+        return;
+    }
+    m_lastLibQuery = nq;
+    m_lastLibFilter = nf;
+    m_lastLibFolder = nfolder;
+    refreshCurrentLibrary();
+}
+
+void HubClient::fetchLibraryPage(uint64_t seq, bool append) {
+    if (append && (m_libraryLoading || !m_libraryHasMore || m_libraryNextCursor.isEmpty())) return;
+
+    QVariantMap params;
+    if (!m_lastLibQuery.isEmpty()) params[QStringLiteral("query")] = m_lastLibQuery;
+    if (!m_lastLibFilter.isEmpty()) params[QStringLiteral("filter")] = m_lastLibFilter;
+    if (!m_lastLibFolder.isEmpty()) params[QStringLiteral("folder")] = m_lastLibFolder;
+    const QString rawSort = m_libraryModel ? m_libraryModel->sortBy() : QStringLiteral("recent");
+    const bool spectrumSort = rawSort == QStringLiteral("spectrum");
+    params[QStringLiteral("limit")] = kLibraryPageSize;
+    params[QStringLiteral("summary")] = true;
+    params[QStringLiteral("sort")] = spectrumSort ? QStringLiteral("recent") : rawSort;
+    params[QStringLiteral("asc")] = spectrumSort ? false : (m_libraryModel && m_libraryModel->sortAsc());
+    if (append) params[QStringLiteral("cursor")] = m_libraryNextCursor;
+
+    m_libraryLoading = true;
+    emit libraryPageStateChanged();
+
+    callRpcAsync(QStringLiteral("library.list"), params, 10000,
+                 [this, seq, append](bool ok, const QVariantMap &res) {
+                     if (seq != m_libSeq) return;
+                     m_libraryLoading = false;
+                     if (!ok) {
+                         emit libraryPageStateChanged();
+                         return;
+                     }
+                     const QVariantList page = res.value(QStringLiteral("items")).toList();
+                     const int total = res.value(QStringLiteral("total"), static_cast<int>(m_libraryItems.size() + page.size())).toInt();
+                     const bool hasMore = res.value(QStringLiteral("hasMore"), false).toBool();
+                     const QVariantMap nextCursor = res.value(QStringLiteral("nextCursor")).toMap();
+                     m_libraryTotal = total;
+                     m_libraryHasMore = hasMore && !nextCursor.isEmpty() && !page.isEmpty();
+                     m_libraryNextCursor = nextCursor;
+
+                     if (append) {
+                         if (!page.isEmpty()) {
+                             m_libraryItems.append(page);
+                             m_libraryModel->appendRawItems(page);
+                         }
+                     } else {
+                         m_libraryItems = page;
+                         m_libraryModel->setRawItems(m_libraryItems);
+                         m_libraryLoaded = true;
+                     }
+                     emit libraryPageStateChanged();
+                     emit libraryChanged();
+                 });
+}
+
 void HubClient::refreshCurrentLibrary() {
     const uint64_t seq = ++m_libSeq;
-    const bool isUnfiltered = m_lastLibQuery.isEmpty() && m_lastLibFilter == QStringLiteral("all") && m_lastLibFolder.isEmpty();
-    fetchLibraryPage(seq, isUnfiltered, 0, QVariantList{});
+    m_libraryHasMore = false;
+    m_libraryNextCursor.clear();
+    m_libraryLoading = false;
+    m_libraryLoaded = false;
+    fetchLibraryPage(seq, false);
+}
+
+void HubClient::loadMoreLibrary() {
+    if (m_libraryLoading || !m_libraryHasMore || m_libraryNextCursor.isEmpty()) return;
+    fetchLibraryPage(m_libSeq, true);
+}
+
+void HubClient::fetchMediaDetails(const QString &path) {
+    const QString cleanPath = path.trimmed();
+    if (cleanPath.isEmpty()) return;
+    callRpcAsync(QStringLiteral("library.details"), {{QStringLiteral("path"), cleanPath}}, 5000,
+                 [this, cleanPath](bool ok, const QVariantMap &res) {
+                     if (!ok) return;
+                     QVariantMap item = res.value(QStringLiteral("item")).toMap();
+                     if (item.isEmpty()) return;
+                     item[QStringLiteral("detailsLoaded")] = true;
+                     emit mediaDetailsReady(cleanPath, item);
+                 });
 }
 
 void HubClient::deleteMediaItem(const QString &path) {
@@ -432,6 +485,7 @@ void HubClient::deleteMediaItem(const QString &path) {
     callRpcAsync(QStringLiteral("library.delete"), {{QStringLiteral("path"), path}}, 5000, [this](bool ok, const QVariantMap &) {
         if (ok) {
             refreshCurrentLibrary();
+            refreshCatalog();
             refreshHistory();
             refreshFavorites();
             refreshFolders();
@@ -461,6 +515,7 @@ void HubClient::scanFolder(const QString &folderPath) {
                          emit statusChanged();
                          emit toastMessage(m_statusMessage, false);
                          refreshCurrentLibrary();
+                         refreshCatalog();
                          refreshFolders();
                          // Real pending-count status polling (replaces blind 1.2s/3.5s timers!)
                          if (pendingThumbs > 0) {
@@ -549,7 +604,6 @@ void HubClient::saveProgress(const QString &path, const QString &title, double p
             refreshHistory();
             if (res.value(QStringLiteral("enrichmentStarted")).toBool()) {
                 m_pendingThumbs = std::max(m_pendingThumbs, 1);
-                m_lastPolledPending = std::max(m_lastPolledPending, 1);
                 emit thumbStatusChanged();
                 if (!m_thumbPollTimer->isActive()) {
                     m_thumbPollTimer->start();
