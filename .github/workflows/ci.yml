@@ -28,8 +28,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
-      - name: Install ffmpeg for scanner media tests
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install scanner runtime libraries for hub tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ffmpeg libturbojpeg0 libpng16-16t64 libwebp7
       - name: Unit tests
         run: cargo test
 
