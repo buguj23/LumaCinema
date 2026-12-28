@@ -3,7 +3,7 @@ import QtQuick
 import LumaCinema
 
 // LumaCinema 首页 — 极简电影档案馆
-//   Hero:   画廊照片墙（海报/背景 + 分镜剧照混排，慢速漂流与聚光选中）
+//   Hero:   单张全幅电影海报（未观看/无票根/未看完；无封装海报则每次启动随机截帧）
 //   Body:   Fladder 横版续播大卡 + 圆角筛选胶囊 + 极简海报墙（Folia PICTURE 揭画动效）
 //   Wall:   Folia Bravais 晶格分镜故事墙全屏覆盖层
 // 回退契约与 LibraryView 完全一致，Main.qml 双 Loader 运行时热切换；原 LibraryView.qml 零改动。
@@ -262,7 +262,7 @@ Item {
             width: homeFlick.width
             height: heroSec.height + bodySec.height
 
-            // ================= HERO: 照片墙（保留全部原有胶囊、片名、按钮布局） =================
+            // ================= HERO: 单张全幅电影海报 / 票根静帧 =================
             Item {
                 id: heroSec
                 width: parent.width
@@ -273,17 +273,12 @@ Item {
                 PhotoWallHero {
                     id: photoWall
                     anchors.fill: parent
-                    items: libView.archiveItems
-                    frames: Hub.scrapbookFrames || []
-                    selectedIndex: libView.safeSelectedIdx
-                    accent: libView.rAccent
+                    item: libView.selectedItem
+                    tickets: Hub.tickets || []
                     paper: libView.rlPaper
-                    surface: libView.rSurface
                     darkMode: Theme.darkMode
                     reducedMotion: Theme.reducedMotion
-                    wallActive: libView.visible && libView.routeActive && !libView.storyboardOpen && !libView.detailOpen
-                    onFilmSelected: function(index) { libView.selectMatrixIndex(index) }
-                    onPlayRequested: function(item) { libView.playItem(item) }
+                    onPlayRequested: function(it) { libView.playItem(it) }
                 }
 
                 // Top-center: minimal 2-char filter pills
@@ -372,65 +367,19 @@ Item {
                     }
                 }
 
-                // Bottom-center: minimal archive index stepper (←  01 / 12  →)
-                Row {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.bottom: parent.bottom; anchors.bottomMargin: 46
-                    z: 12
-                    spacing: 18
-
-                    Text {
-                        text: "←"
-                        color: prevIdxMa.containsMouse ? libView.rAccent : libView.rInk
-                        font.pixelSize: 18
-                        anchors.verticalCenter: parent.verticalCenter
-                        MouseArea { id: prevIdxMa; anchors.fill: parent; anchors.margins: -10; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: libView.stepArchive(-1) }
-                    }
-                    Text {
-                        text: libView.archiveItems.length > 0
-                              ? (("0" + (libView.safeSelectedIdx + 1)).slice(-2) + " / " + ("0" + libView.archiveItems.length).slice(-2))
-                              : "00 / 00"
-                        color: libView.rMuted
-                        font.family: Theme.fontMono; font.pixelSize: 11
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
-                    Text {
-                        text: "→"
-                        color: nextIdxMa.containsMouse ? libView.rAccent : libView.rInk
-                        font.pixelSize: 18
-                        anchors.verticalCenter: parent.verticalCenter
-                        MouseArea { id: nextIdxMa; anchors.fill: parent; anchors.margins: -10; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: libView.stepArchive(1) }
-                    }
-                }
-
-                // Bottom-right: 3 icon-only circles (storyboard wall / theme / scroll down)
-                Row {
+                // Bottom-right: keep only theme toggle circle (gallery stepper, board & scroll-down buttons removed)
+                Rectangle {
                     anchors.right: parent.right; anchors.rightMargin: 34
                     anchors.bottom: parent.bottom; anchors.bottomMargin: 34
                     z: 12
-                    spacing: 10
-
-                    Repeater {
-                        model: [
-                            { icon: "gallery", act: "board" },
-                            { icon: Theme.darkMode ? "sun" : "moon", act: "theme" },
-                            { icon: "chevron-down", act: "down" }
-                        ]
-                        delegate: Rectangle {
-                            required property var modelData
-                            width: 40; height: 40; radius: 20
-                            color: icMa.containsMouse ? libView.rAccent : Qt.rgba(libView.rlPaper.r, libView.rlPaper.g, libView.rlPaper.b, 0.72)
-                            border.width: 1; border.color: icMa.containsMouse ? libView.rAccent : libView.rLine
-                            VectorIcon { anchors.centerIn: parent; name: modelData.icon; size: 16; color: icMa.containsMouse ? "#11181b" : libView.rInk }
-                            MouseArea {
-                                id: icMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (modelData.act === "board") libView.storyboardOpen = true
-                                    else if (modelData.act === "theme") libView.toggleTheme()
-                                    else if (modelData.act === "down") libView.scrollToLibrary()
-                                }
-                            }
-                        }
+                    width: 40; height: 40; radius: 20
+                    color: themeCircleMa.containsMouse ? libView.rAccent : Qt.rgba(libView.rlPaper.r, libView.rlPaper.g, libView.rlPaper.b, 0.72)
+                    border.width: 1; border.color: themeCircleMa.containsMouse ? libView.rAccent : libView.rLine
+                    VectorIcon { anchors.centerIn: parent; name: Theme.darkMode ? "sun" : "moon"; size: 16; color: themeCircleMa.containsMouse ? "#11181b" : libView.rInk }
+                    MouseArea {
+                        id: themeCircleMa
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: libView.toggleTheme()
                     }
                 }
             }
