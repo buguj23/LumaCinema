@@ -283,7 +283,7 @@ Item {
                                         id: homeRowCol
                                         width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
                                         Text { text: "首页视图样式"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
-                                        Text { text: Theme.homeShell === "legacy" ? "在片库海报墙、分时段问候欢迎页与媒体中心三种布局间切换" : "当前为档案馆版首页（莱茵 3D 胶片矩阵 × Fladder 片库 × Folia 分镜）；切回经典版后可选用这三种旧版布局"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                        Text { text: Theme.homeShell === "legacy" ? "在片库海报墙、分时段问候欢迎页与媒体中心三种布局间切换" : "当前为新首页（照片墙 × Fladder 片库 × Folia 分镜）；切回经典版后可选用这三种旧版布局"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                                     }
                                 }
                                 SegmentedControl {
@@ -307,7 +307,7 @@ Item {
                                         id: shellRowCol
                                         width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
                                         Text { text: "首页版本切换"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
-                                        Text { text: "档案馆版（莱茵 3D 矩阵）与经典版一键切换，随时回退"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                        Text { text: "新首页（照片墙）与经典版一键切换，随时回退"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                                     }
                                 }
                                 SegmentedControl {

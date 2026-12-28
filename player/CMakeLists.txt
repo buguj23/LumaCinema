@@ -218,8 +218,8 @@ qt_add_qml_module(luma-cinema
         qml/views/home/ArtImage.qml
         qml/views/home/ArchiveResumeCard.qml
         qml/views/home/ArchiveUncover.qml
-        qml/views/home/CrossfadeImage.qml
         qml/views/home/FilterPillsRow.qml
+        qml/views/home/PhotoWallHero.qml
         qml/views/ServersView.qml
         qml/views/HistoryView.qml
         qml/views/FavoritesView.qml

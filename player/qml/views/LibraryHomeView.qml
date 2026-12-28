@@ -3,7 +3,7 @@ import QtQuick
 import LumaCinema
 
 // LumaCinema 首页 — 极简电影档案馆
-//   Hero:   rhine-lab-music 原生 3D 磨砂阵列矩阵（RhineArchiveItem 单次 GPU 批绘）+ 选中盒体抬升映射电影画面
+//   Hero:   画廊照片墙（海报/背景 + 分镜剧照混排，慢速漂流与聚光选中）
 //   Body:   Fladder 横版续播大卡 + 圆角筛选胶囊 + 极简海报墙（Folia PICTURE 揭画动效）
 //   Wall:   Folia Bravais 晶格分镜故事墙全屏覆盖层
 // 回退契约与 LibraryView 完全一致，Main.qml 双 Loader 运行时热切换；原 LibraryView.qml 零改动。
@@ -55,13 +55,15 @@ Item {
     signal scrollPositionUpdated(real yVal)
     signal heroIndexUpdated(int idx)
 
-    // Rhine palette — exact match to RhineArchiveItem fog colors (#e8e5e1 light / #11181b dark)
+    // Smooth theme palette (#e8e5e1 light / #11181b dark)
     function mixColor(lh, dh, t) {
         var a = Qt.color(lh), b = Qt.color(dh)
         var c = Math.max(0, Math.min(1, t))
         return Qt.rgba(a.r + (b.r - a.r) * c, a.g + (b.g - a.g) * c, a.b + (b.b - a.b) * c, 1.0)
     }
-    readonly property real tb: rhineArchive.themeBlend
+    property real themeMix: Theme.darkMode ? 1.0 : 0.0
+    Behavior on themeMix { NumberAnimation { duration: 500; easing.type: Easing.OutCubic } }
+    readonly property real tb: themeMix
     readonly property color rlPaper: mixColor("#e8e5e1", "#11181b", tb)
     readonly property color rSurface: mixColor("#efece7", "#172024", tb)
     readonly property color rInk: mixColor("#171a17", "#e0e3dc", tb)
@@ -187,17 +189,11 @@ Item {
     function stepArchive(d) {
         var n = archiveItems.length
         if (n <= 1) return
-        rhineArchive.cancelExtraction()
-        rhineArchive.cancelMomentum()
         selectedIndex = ((safeSelectedIdx + d) % n + n) % n
-        rhineArchive.emitSelectionRipple(selectedIndex, libView.columnGroupIdx)
     }
     function selectMatrixIndex(idx) {
         if (idx < 0 || idx >= archiveItems.length) return
-        if (idx !== safeSelectedIdx) {
-            selectedIndex = idx
-            rhineArchive.emitSelectionRipple(idx, libView.columnGroupIdx)
-        }
+        selectedIndex = idx
     }
     function openActiveArchive() { if (selectedItem) openDetail(selectedItem) }
     function openFilmStoryboardStage(a, b) { storyboardOpen = true }
@@ -209,7 +205,7 @@ Item {
     onActiveFilterChanged: {
         libView.selectedIndex = 0
         if (libView.bodyRevealed) libView.entranceEpoch++
-        Qt.callLater(function() { rhineArchive.triggerEntranceWave() })
+        Qt.callLater(function() { photoWall.triggerReveal() })
     }
 
     readonly property real heroHeight: Math.max(660, Math.round(height))
@@ -265,7 +261,7 @@ Item {
             width: homeFlick.width
             height: heroSec.height + bodySec.height
 
-            // ================= HERO: Rhine Lab 原生 3D 胶片阵列 + 抬升画面 =================
+            // ================= HERO: 照片墙（保留全部原有胶囊、片名、按钮布局） =================
             Item {
                 id: heroSec
                 width: parent.width
@@ -273,111 +269,20 @@ Item {
 
                 Rectangle { anchors.fill: parent; color: libView.rlPaper }
 
-                RhineArchiveItem {
-                    id: rhineArchive
-                    objectName: "rhineArchive"
+                PhotoWallHero {
+                    id: photoWall
                     anchors.fill: parent
-                    darkTheme: Theme.darkMode
-                    ticketCount: libView.archiveItems.length
+                    items: libView.archiveItems
+                    frames: Hub.scrapbookFrames || []
                     selectedIndex: libView.safeSelectedIdx
-                    columnGroup: libView.columnGroupIdx
-                    previewLift: libView.archiveItems.length > 0 ? 1.45 : 0.0
-                    ticketColors: []
-                    activeBarcode: []
+                    accent: libView.rAccent
+                    paper: libView.rlPaper
+                    surface: libView.rSurface
+                    darkMode: Theme.darkMode
                     reducedMotion: Theme.reducedMotion
-                    animEnabled: libView.visible && libView.routeActive && !libView.storyboardOpen && !libView.detailOpen
-
-                    onDraggedSelectionStep: function(newIdx, newCol) {
-                        if (newCol !== libView.columnGroupIdx) libView.columnGroupIdx = newCol
-                        if (newIdx !== libView.selectedIndex && newIdx >= 0 && newIdx < libView.archiveItems.length) {
-                            libView.selectedIndex = newIdx
-                        }
-                    }
-                }
-
-                // Selected cassette front face — pure cinema artwork mapped by exact 4x4 homography
-                Item {
-                    id: slabFaceOverlay
-                    objectName: "slabFaceOverlay"
-                    x: 0; y: 0
-                    width: rhineArchive.overlayWidth
-                    height: Math.max(0, Math.min(rhineArchive.overlayHeight, rhineArchive.selectedOverlayClipHeight))
-                    clip: true
-                    z: 4
-                    opacity: rhineArchive.selectedOverlayOpacity
-                    visible: opacity > 0.02 && height > 2
-                    transform: Matrix4x4 { matrix: rhineArchive.selectedTransform }
-
-                    Item {
-                        width: rhineArchive.overlayWidth
-                        height: rhineArchive.overlayHeight
-
-                        CrossfadeImage {
-                            anchors.fill: parent
-                            source: libView.selectedArtUrl
-                            fallbackSource: libView.selectedPosterUrl
-                        }
-                        Rectangle {
-                            anchors.fill: parent
-                            color: "transparent"
-                            border.width: 1
-                            border.color: Qt.rgba(1, 1, 1, 0.18)
-                        }
-                    }
-                }
-
-                // Unified pointer interaction: parallax hover, 3D plane drag, click to select
-                property real pDownX: 0
-                property real pDownY: 0
-                property bool pMoved: false
-                property bool planeMode: false
-
-                MouseArea {
-                    id: matrixMa
-                    anchors.fill: parent
-                    z: 6
-                    hoverEnabled: true
-                    cursorShape: libView.planeMode ? Qt.ClosedHandCursor : (hoveredSlabIdx >= 0 ? Qt.PointingHandCursor : Qt.OpenHandCursor)
-                    property int hoveredSlabIdx: rhineArchive.hoveredIndex
-
-                    onPressed: function(mouse) {
-                        libView.pDownX = mouse.x
-                        libView.pDownY = mouse.y
-                        libView.pMoved = false
-                        libView.planeMode = false
-                        rhineArchive.cancelMomentum()
-                    }
-                    onPositionChanged: function(mouse) {
-                        if (width <= 0 || height <= 0) return
-                        rhineArchive.setPointerNormalized(mouse.x / width - 0.5, mouse.y / height - 0.5)
-                        if (!pressed) return
-                        var dx = mouse.x - libView.pDownX, dy = mouse.y - libView.pDownY
-                        if (Math.hypot(dx, dy) > 8) libView.pMoved = true
-                        if (libView.pMoved && !libView.planeMode) {
-                            libView.planeMode = true
-                            rhineArchive.beginPlaneDrag(libView.pDownX, libView.pDownY, Date.now() - 16)
-                        }
-                        if (libView.planeMode) rhineArchive.updatePlaneDrag(mouse.x, mouse.y, Date.now())
-                    }
-                    onReleased: function(mouse) {
-                        if (libView.planeMode) {
-                            rhineArchive.endPlaneDrag(Date.now(), true)
-                        } else if (!libView.pMoved) {
-                            var idx = rhineArchive.hitTestTicket(mouse.x, mouse.y)
-                            if (idx >= 0) libView.selectMatrixIndex(idx)
-                        }
-                        libView.planeMode = false
-                    }
-                    onCanceled: {
-                        if (libView.planeMode) rhineArchive.endPlaneDrag(Date.now(), false)
-                        libView.planeMode = false
-                    }
-                    onExited: {
-                        rhineArchive.setPointerNormalized(-99, -99)
-                    }
-                    onDoubleClicked: function(mouse) {
-                        libView.playItem(libView.selectedItem)
-                    }
+                    wallActive: libView.visible && libView.routeActive && !libView.storyboardOpen && !libView.detailOpen
+                    onFilmSelected: function(index) { libView.selectMatrixIndex(index) }
+                    onPlayRequested: function(item) { libView.playItem(item) }
                 }
 
                 // Top-center: minimal 2-char filter pills
@@ -851,9 +756,7 @@ Item {
         Hub.refreshTickets()
         Hub.refreshScrapbook()
         selectedIndex = initialHeroIndex
-        if (rhineArchive) rhineArchive.forceSnap(selectedIndex, 0)
         homeFlick.contentY = clampScrollY(initialScrollY)
         if (homeFlick.contentY > heroHeight * 0.22) libView.bodyRevealed = true
-        Qt.callLater(function() { if (rhineArchive) rhineArchive.triggerEntranceWave() })
     }
 }

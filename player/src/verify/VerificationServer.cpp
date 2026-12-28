@@ -8,6 +8,8 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QJsonDocument>
+#include <QPointer>
+#include <QTimer>
 #include <QLocalSocket>
 #include <QMouseEvent>
 #include <QQuickItem>
@@ -370,10 +372,15 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             const QPointF globalPos = m_window->mapToGlobal(pos);
             QMouseEvent moveEv(QEvent::MouseMove, pos, globalPos, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
             QCoreApplication::sendEvent(m_window, &moveEv);
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
             QMouseEvent pressEv(QEvent::MouseButtonPress, pos, globalPos, btn, btn, Qt::NoModifier);
             QCoreApplication::sendEvent(m_window, &pressEv);
+            QEventLoop clickLoop;
+            QTimer::singleShot(40, &clickLoop, &QEventLoop::quit);
+            clickLoop.exec();
             QMouseEvent releaseEv(QEvent::MouseButtonRelease, pos, globalPos, btn, Qt::NoButton, Qt::NoModifier);
             QCoreApplication::sendEvent(m_window, &releaseEv);
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         } else if (action == QStringLiteral("invoke_home") && m_window) {
             const QString fn = params.value(QStringLiteral("fn")).toString();
             std::function<bool(QQuickItem*)> walk = [&](QQuickItem *it) -> bool {
