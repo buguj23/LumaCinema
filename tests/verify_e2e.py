@@ -685,14 +685,27 @@ def main() -> int:
 
         unix_rpc(str(verify_sock), "player_command", {"action": "tone_mode", "mode": "bright"})
         time.sleep(0.35)
-        cap_br = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_br.png"})["result"]
-        delta_br = cap_br["rightMeanLuminance"] - cap_br["leftMeanLuminance"]
-        assert 0.025 < delta_br < 0.065, f"Unexpected bright A/B luminance delta: {delta_br:.4f}"
+        # Poll instead of a fixed sleep: software llvmpipe + mpv vf-chain rebuild can exceed 350ms
+        # on 4-vCPU CI runners (observed p99 Qt frame >300ms), so one-shot grabs catch stale frames.
+        cap_br = None
+        delta_br = 0.0
+        for _ in range(20):
+            cap_br = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_br.png"})["result"]
+            delta_br = cap_br["rightMeanLuminance"] - cap_br["leftMeanLuminance"]
+            if 0.025 < delta_br < 0.065:
+                break
+            time.sleep(0.35)
+        assert 0.025 < delta_br < 0.065, f"Unexpected bright A/B luminance delta: {delta_br:.4f} (left={cap_br['leftMeanLuminance']:.4f}, right={cap_br['rightMeanLuminance']:.4f})"
 
         unix_rpc(str(verify_sock), "player_command", {"action": "tone_mode", "mode": "dynamic"})
         time.sleep(0.35)
-        cap_dyn = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_dyn.png"})["result"]
-        assert (cap_dyn["rightMeanLuminance"] - cap_dyn["leftMeanLuminance"]) > delta_br + 0.012
+        cap_dyn = None
+        for _ in range(20):
+            cap_dyn = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_dyn.png"})["result"]
+            if (cap_dyn["rightMeanLuminance"] - cap_dyn["leftMeanLuminance"]) > delta_br + 0.012:
+                break
+            time.sleep(0.35)
+        assert (cap_dyn["rightMeanLuminance"] - cap_dyn["leftMeanLuminance"]) > delta_br + 0.012, f"Unexpected dynamic A/B luminance delta: {(cap_dyn['rightMeanLuminance'] - cap_dyn['leftMeanLuminance']):.4f} vs bright {delta_br:.4f}"
 
         # 10-bit HDR + A/B + Bottom-Left Scope + HDR Drawer (with PQ curve & shader presets)
         unix_rpc(str(verify_sock), "player_command", {"action": "load", "path": str(fixtures["hdr"])})
