@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
   pull_request:
 
 concurrency:
@@ -67,9 +67,14 @@ jobs:
           appstreamcli validate --pedantic --no-net packaging/io.lumacinema.LumaCinema.metainfo.xml
 
   cpp-player:
-    name: C++23 / Qt 6 Player Build, CTest & Headless E2E
+    name: C++23 / Qt ${{ matrix.qt }} Build, CTest & Headless E2E
     needs: [rust-hub]
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Test both the declared Qt >= 6.7 floor (LNX-01) and the latest supported toolchain.
+        qt: ['6.7.3', '6.12.1']
     steps:
       - uses: actions/checkout@v4
       - name: Download luma-hub artifact
@@ -79,12 +84,12 @@ jobs:
           path: hub/target/release
       - name: Make luma-hub executable
         run: chmod +x hub/target/release/luma-hub
-      # Ubuntu 24.04 ships Qt 6.4, below the project's Qt >= 6.7 minimum. Install the
-      # supported Qt 6.12 toolchain explicitly (including private Gui headers and svgtoqml).
-      - name: Install Qt 6.12 (with GuiPrivate, QtMultimedia, ShaderTools)
+      # Ubuntu 24.04 ships Qt 6.4, below the project's Qt >= 6.7 minimum. Install Qt
+      # explicitly (including private Gui headers for QQuickRhiItem QRhi access).
+      - name: Install Qt ${{ matrix.qt }} (with GuiPrivate, QtMultimedia, ShaderTools)
         uses: jurplel/install-qt-action@v4
         with:
-          version: '6.12.1'
+          version: ${{ matrix.qt }}
           cache: true
           modules: 'qtmultimedia qtshadertools'
       - name: Install C++ build, mpv, PipeWire, Wayland, Vulkan & Headless E2E deps
@@ -95,6 +100,7 @@ jobs:
             libmpv-dev libpipewire-0.3-dev libvulkan-dev libgl-dev libegl-dev \
             libwayland-dev wayland-protocols \
             libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 \
+            liburing2 \
             xvfb mesa-vulkan-drivers libgl1-mesa-dri ffmpeg python3
       - name: Configure (verifies optional NVOF plugin without VapourSynth headers)
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON

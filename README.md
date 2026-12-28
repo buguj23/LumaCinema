@@ -41,7 +41,7 @@ LumaCinema pairs a darkroom and ivory gallery interface (**「光影暗房 · Ci
 | `libmpv` | `mpv.pc >= 2.0` (`mpv >= 0.35`) | Direct HDR adapts CLI flags automatically across mpv 0.35–0.42+ |
 | PipeWire & Vulkan | `libpipewire-0.3`, Vulkan 1.1 headers & ICD | Automatic OpenGL / Mesa llvmpipe fallback when no hardware Vulkan GPU is present |
 | Wayland protocols (optional) | `wayland-client`, `wayland-scanner`, `wayland-protocols` | Each protocol (`idle-inhibit`, `content-type`, `ext-background-effect`, `kwin-blur`) is probed independently so Hyprland, Niri, Sway, GNOME, and KDE all get supported native hints |
-| VapourSynth / NVOF (optional) | `VapourSynth4.h` (`-DENABLE_NVOF_PLUGIN=AUTO`) | Disabled cleanly on non-NVIDIA hosts or distros without VapourSynth dev headers |
+| VapourSynth / NVOF (optional) | `VapourSynth4.h` (`ENABLE_NVOF_PLUGIN` boolean: `ON` default auto-detects headers, `OFF` disables) | Disabled cleanly on non-NVIDIA hosts or distros without VapourSynth dev headers; pass `-DENABLE_NVOF_PLUGIN=OFF` to force-skip |
 | Python 3 | Python 3.10+ (stdlib only) | Zero external packages (`numpy` is NOT required for `tests/test_color_math.py`) |
 
 ### Distro Install Commands
@@ -54,7 +54,7 @@ sudo pacman -S --needed cmake ninja pkgconf rust \
   wayland wayland-protocols liburing ffmpeg libsecret python
 
 # Debian 13 (trixie) / Ubuntu 26.04+ (resolute)
-# (On Ubuntu 24.04, install Qt >= 6.7 separately because apt ships Qt 6.4.)
+# (On Ubuntu 24.04, apt ships Qt 6.4 — follow the Ubuntu 24.04 Qt 6.7 note right below instead.)
 sudo apt-get update && sudo apt-get install -y \
   cmake ninja-build pkg-config g++ cargo \
   qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-multimedia-dev qt6-shadertools-dev \
@@ -68,6 +68,33 @@ sudo dnf install -y \
   qt6-qtmultimedia-devel qt6-qtshadertools-devel \
   mpv-devel pipewire-devel vulkan-headers vulkan-loader-devel mesa-libGL-devel mesa-libEGL-devel \
   wayland-devel wayland-protocols-devel liburing-devel ffmpeg-free libsecret python3
+```
+
+### Ubuntu 24.04 LTS: Qt 6.7.3 Toolchain Setup
+
+Ubuntu 24.04's official `apt` repositories only ship Qt **6.4.2** (below the Qt >= 6.7 floor). CI verifies the Qt **6.7.3** build floor on `ubuntu-24.04` via `install-qt-action` (alongside Qt 6.12). To build natively on Ubuntu 24.04 using the exact same Qt 6.7.3 packages, install Qt via `aqtinstall` into a local venv:
+
+```bash
+# 1. System build & runtime dependencies (omit apt's Qt6 dev packages)
+sudo apt-get update && sudo apt-get install -y \
+  cmake ninja-build pkg-config g++ python3 python3-venv \
+  libmpv-dev libpipewire-0.3-dev libvulkan-dev libgl-dev libegl-dev \
+  libwayland-dev wayland-protocols libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 \
+  libfontconfig1 libfreetype6 liburing-dev ffmpeg libsecret-tools
+
+# 2. Install Qt 6.7.3 + private headers + modules via aqtinstall (isolated venv, no PEP 668 conflict)
+python3 -m venv /tmp/luma-aqt-venv
+/tmp/luma-aqt-venv/bin/pip install -U pip aqtinstall
+# Use a writable prefix; /opt/Qt works with sudo mkdir -p /opt/Qt && sudo chown "$USER" /opt/Qt,
+# or simply install into "$HOME/Qt" as shown here.
+/tmp/luma-aqt-venv/bin/aqt install-qt linux desktop 6.7.3 linux_gcc_64 -O "$HOME/Qt" --modules qtmultimedia qtshadertools
+
+# 3. Configure & build pointing CMake at Qt 6.7.3
+export CMAKE_PREFIX_PATH="$HOME/Qt/6.7.3/gcc_64:${CMAKE_PREFIX_PATH:-}"
+export PATH="$HOME/Qt/6.7.3/gcc_64/bin:${PATH}"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON
+cmake --build build -j"$(nproc)"
+ctest --test-dir build --output-on-failure
 ```
 
 ### Runtime Notes (All Hardware & Desktops)

@@ -629,14 +629,13 @@ Window {
             if (favItem && favItem.detailOpen) { favItem.closeDetail(); return }
             if (ticketsItem && ticketsItem.showcaseOpen) { ticketsItem.closeShowcase(); return }
             if (win.currentRoute === "library" && (win.activeSearchQuery.length > 0 || topBarShell.searchText.length > 0)) {
+                // clearSearch() -> searchSubmitted("") already updates activeSearchQuery & refreshes once.
                 topBarShell.clearSearch()
-                win.activeSearchQuery = ""
-                Hub.refreshLibrary("", win.activeLibFilter, win.activeFolderFilter)
                 return
             }
             if (win.currentRoute === "iptv" && topBarShell.searchText.length > 0) {
+                // clearSearch() -> searchSubmitted("") already triggers applyExternalSearch("").
                 topBarShell.clearSearch()
-                if (iptvLoader.item) iptvLoader.item.applyExternalSearch("")
                 return
             }
             if (win.currentRoute === "player") {
@@ -789,9 +788,8 @@ Window {
                     onFolderFilterSelected: function(f) { win.activeFolderFilter = f }
                     onClearFolderFilterRequested: win.activeFolderFilter = ""
                     onClearSearchRequested: {
+                        // clearSearch() -> searchSubmitted("") updates activeSearchQuery & refreshes once.
                         topBarShell.clearSearch()
-                        win.activeSearchQuery = ""
-                        Hub.refreshLibrary("", win.activeLibFilter, win.activeFolderFilter)
                     }
                     onRemoveFolderBookmarkRequested: function(folderPath, folderName) {
                         confirmDlg.ask(
@@ -859,9 +857,8 @@ Window {
                     onFolderFilterSelected: function(f) { win.activeFolderFilter = f }
                     onClearFolderFilterRequested: win.activeFolderFilter = ""
                     onClearSearchRequested: {
+                        // clearSearch() -> searchSubmitted("") updates activeSearchQuery & refreshes once.
                         topBarShell.clearSearch()
-                        win.activeSearchQuery = ""
-                        Hub.refreshLibrary("", win.activeLibFilter, win.activeFolderFilter)
                     }
                     onRemoveFolderBookmarkRequested: function(folderPath, folderName) {
                         confirmDlg.ask(
