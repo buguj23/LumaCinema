@@ -18,6 +18,8 @@ Item {
     property bool overDarkHero: false
     property var targetWindow: null
     property bool searchDropOpen: false
+    property bool customBackdropEnabled: false
+    property color customBackdropColor: "#11181b"
     property var recentQueries: []
     property real ticketTabPulse: 0.0
 
@@ -114,11 +116,12 @@ Item {
         opacity: bar.overDarkHero ? 0.0 : 1.0
         visible: opacity > 0.01
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
-        color: Theme.darkMode ? "#f5090a0c" : "#f7f4f2ed"
+        color: bar.customBackdropEnabled ? bar.customBackdropColor : (Theme.darkMode ? "#f5090a0c" : "#f7f4f2ed")
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
             height: 1
             color: Theme.borderSubtle
+            visible: !bar.customBackdropEnabled
         }
     }
 

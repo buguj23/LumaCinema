@@ -10,9 +10,12 @@
 #include <QJsonDocument>
 #include <QLocalSocket>
 #include <QMouseEvent>
+#include <QQuickItem>
+#include <QQuickWindow>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 
 namespace luma {
@@ -334,12 +337,68 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
         } else if (action == QStringLiteral("resize_window") && m_window) {
             m_window->resize(params.value(QStringLiteral("width")).toInt(1280),
                              params.value(QStringLiteral("height")).toInt(780));
+        } else if (action == QStringLiteral("set_window_opacity") && m_window) {
+            m_window->setOpacity(params.value(QStringLiteral("value")).toDouble(1.0));
         } else if (action == QStringLiteral("inject_mouse_move") && m_window) {
             const QPointF pos(params.value(QStringLiteral("x")).toDouble(),
                               params.value(QStringLiteral("y")).toDouble());
             QMouseEvent ev(QEvent::MouseMove, pos, m_window->mapToGlobal(pos),
                            Qt::NoButton, Qt::NoButton, Qt::NoModifier);
             QCoreApplication::sendEvent(m_window, &ev);
+        } else if (action == QStringLiteral("inject_key") && m_window) {
+            const QString k = params.value(QStringLiteral("key")).toString();
+            int keyCode = -1;
+            if (k.compare(QLatin1String("Escape"), Qt::CaseInsensitive) == 0) keyCode = Qt::Key_Escape;
+            else if (k.compare(QLatin1String("Left"), Qt::CaseInsensitive) == 0) keyCode = Qt::Key_Left;
+            else if (k.compare(QLatin1String("Right"), Qt::CaseInsensitive) == 0) keyCode = Qt::Key_Right;
+            else if (k.compare(QLatin1String("Return"), Qt::CaseInsensitive) == 0) keyCode = Qt::Key_Return;
+            else if (k.compare(QLatin1String("Space"), Qt::CaseInsensitive) == 0) keyCode = Qt::Key_Space;
+            else if (k.length() == 1) keyCode = k.at(0).toUpper().unicode();
+            if (keyCode > 0) {
+                const int mod = params.value(QStringLiteral("shift")).toBool(false) ? Qt::ShiftModifier : Qt::NoModifier;
+                QKeyEvent pressEv(QEvent::KeyPress, keyCode, static_cast<Qt::KeyboardModifiers>(mod));
+                QKeyEvent releaseEv(QEvent::KeyRelease, keyCode, static_cast<Qt::KeyboardModifiers>(mod));
+                QCoreApplication::sendEvent(m_window, &pressEv);
+                QCoreApplication::sendEvent(m_window, &releaseEv);
+            }
+        } else if (action == QStringLiteral("inject_mouse_click") && m_window) {
+            const QPointF pos(params.value(QStringLiteral("x")).toDouble(),
+                              params.value(QStringLiteral("y")).toDouble());
+            const Qt::MouseButton btn = params.value(QStringLiteral("button")).toString() == QLatin1String("right")
+                                            ? Qt::RightButton
+                                            : Qt::LeftButton;
+            const QPointF globalPos = m_window->mapToGlobal(pos);
+            QMouseEvent moveEv(QEvent::MouseMove, pos, globalPos, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(m_window, &moveEv);
+            QMouseEvent pressEv(QEvent::MouseButtonPress, pos, globalPos, btn, btn, Qt::NoModifier);
+            QCoreApplication::sendEvent(m_window, &pressEv);
+            QMouseEvent releaseEv(QEvent::MouseButtonRelease, pos, globalPos, btn, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(m_window, &releaseEv);
+        } else if (action == QStringLiteral("invoke_home") && m_window) {
+            const QString fn = params.value(QStringLiteral("fn")).toString();
+            std::function<bool(QQuickItem*)> walk = [&](QQuickItem *it) -> bool {
+                if (!it) return false;
+                if (it->metaObject()->indexOfMethod("switchToLegacy()") >= 0) {
+                    if (fn == QStringLiteral("legacy")) QMetaObject::invokeMethod(it, "switchToLegacy", Qt::DirectConnection);
+                    else if (fn == QStringLiteral("scrollToLibrary")) QMetaObject::invokeMethod(it, "scrollToLibrary", Qt::DirectConnection);
+                    else if (fn == QStringLiteral("scrollToHeroTop")) QMetaObject::invokeMethod(it, "scrollToHeroTop", Qt::DirectConnection);
+                    else if (fn == QStringLiteral("openActiveArchive")) QMetaObject::invokeMethod(it, "openActiveArchive", Qt::DirectConnection);
+                    else if (fn == QStringLiteral("showArchiveStage")) QMetaObject::invokeMethod(it, "showArchiveStage", Qt::DirectConnection);
+                    else if (fn == QStringLiteral("storyboard")) {
+                        QString a, b;
+                        QMetaObject::invokeMethod(it, "openFilmStoryboardStage", Qt::DirectConnection,
+                                                  QGenericArgument("QString", &a), QGenericArgument("QString", &b));
+                    } else if (fn == QStringLiteral("filter")) {
+                        const QString f = params.value(QStringLiteral("value")).toString();
+                        it->setProperty("activeFilter", f);
+                        it->setProperty("selectedIndex", 0);
+                    }
+                    return true;
+                }
+                for (QQuickItem *c : it->childItems()) if (walk(c)) return true;
+                return false;
+            };
+            walk(m_window->contentItem());
         } else if (action == QStringLiteral("inject_wheel") && m_window) {
             const QPointF pos(params.value(QStringLiteral("x")).toDouble(m_window->width() * 0.5),
                               params.value(QStringLiteral("y")).toDouble(m_window->height() * 0.5));

@@ -278,6 +278,27 @@ RhineArchiveItem::CameraBasis RhineArchiveItem::buildCamera(double width, double
         cam.right.z * cam.fwd.x - cam.right.x * cam.fwd.z,
         cam.right.x * cam.fwd.y - cam.right.y * cam.fwd.x
     };
+    if (m_previewLift > 0.0) {
+        // Cinema home framing: centered museum-grade telephoto over the undulating rack.
+        cam.pos = {-62.26 + m_pointerX.value * 0.24, 36.8 - m_pointerY.value * 0.24, 43.28};
+        const Vec3 t2 = {0.8, 1.8, 0.2};
+        fx = t2.x - cam.pos.x; fy = t2.y - cam.pos.y; fz = t2.z - cam.pos.z;
+        const double fl2 = std::sqrt(fx * fx + fy * fy + fz * fz);
+        cam.fwd = {fx / fl2, fy / fl2, fz / fl2};
+        double rx2 = -cam.fwd.z, rz2 = cam.fwd.x;
+        const double rl2 = std::sqrt(rx2 * rx2 + rz2 * rz2);
+        cam.right = {rx2 / rl2, 0.0, rz2 / rl2};
+        cam.up = {
+            cam.right.y * cam.fwd.z - cam.right.z * cam.fwd.y,
+            cam.right.z * cam.fwd.x - cam.right.x * cam.fwd.z,
+            cam.right.x * cam.fwd.y - cam.right.y * cam.fwd.x
+        };
+        const double fov2 = 6.2 * kDegToRad;
+        cam.focalY = (height * 0.5) / std::tan(fov2 * 0.5);
+        cam.cx = width * 0.50;
+        cam.cy = height * 0.545;
+        return cam;
+    }
     const double fovRad = 7.4 * kDegToRad;
     cam.focalY = (height * 0.5) / std::tan(fovRad * 0.5);
     cam.cx = width * 0.44;
@@ -528,6 +549,20 @@ void RhineArchiveItem::setAnimEnabled(bool en) {
         stopLoop();
     }
     emit animEnabledChanged();
+}
+
+void RhineArchiveItem::setPreviewLift(qreal v) {
+    v = std::clamp(v, 0.0, 4.0);
+    if (std::abs(m_previewLift - v) < 1e-6) return;
+    m_previewLift = v;
+    if (v > 0.0 && !m_extracting && m_ticketCount > 0) {
+        m_lift.value = std::max(m_lift.value, v);
+        m_lift.velocity = 0.0;
+    }
+    rebuildSceneGeometry();
+    startLoopIfNeeded();
+    update();
+    emit previewLiftChanged();
 }
 
 void RhineArchiveItem::triggerEntranceWave() {
@@ -1021,7 +1056,8 @@ bool RhineArchiveItem::hasPendingMotion() const {
             std::abs(m_laneRails[static_cast<size_t>(li)].velocity) > 0.005) return true;
     }
     if (std::abs(m_columnTrack.value - m_columnGroup) > 0.002 || std::abs(m_columnTrack.velocity) > 0.005) return true;
-    if (std::abs(m_lift.value - kRestLift) > 0.003 || std::abs(m_lift.velocity) > 0.005) return true;
+    const double restLiftT = (m_previewLift > 0.0 && m_ticketCount > 0) ? m_previewLift : kRestLift;
+    if (std::abs(m_lift.value - restLiftT) > 0.003 || std::abs(m_lift.velocity) > 0.005) return true;
     if (std::abs(m_pointerX.value - m_targetPointerX) > 0.002 || std::abs(m_pointerY.value - m_targetPointerY) > 0.002) return true;
     const bool allowHover = m_hasHoverSlab && m_pointerInside && !m_extracting && !m_dragging;
     const int activeHoverLi = std::clamp(m_hoverLane, -3, 4) + 3;
@@ -1200,7 +1236,9 @@ void RhineArchiveItem::stepSimulation(double dt) {
     }
 
     // 4. Lift spring: strictly flush (0.0) at rest, smoothly extracts to kInspectionLift ONLY when clicked!
-    const double liftTarget = m_extracting ? kInspectionLift : kRestLift;
+    // When previewLift > 0 (cinema home mode), the selected cassette rests proudly elevated above the rack.
+    const double restLiftTarget = (m_previewLift > 0.0 && m_ticketCount > 0) ? m_previewLift : kRestLift;
+    const double liftTarget = m_extracting ? kInspectionLift : restLiftTarget;
     damp(m_lift, liftTarget, m_extracting ? 5.2 : 6.2, dt);
 
     // 5. Damped pointer parallax + per-lane independent silky hover inhale/exhale springs!
@@ -1312,6 +1350,7 @@ void RhineArchiveItem::rebuildSceneGeometry() {
 
     m_themeLatest.clear();
     const CameraBasis cam = buildCamera(W, H);
+    const bool previewMode = (m_previewLift > 0.0);
 
     // Calibrated Light (#e8e5e1) & Dark (#11181b) photographic frosted polymer palettes
     const Rgb fogL{232, 229, 225}, fogD{17, 24, 27};
@@ -1330,6 +1369,9 @@ void RhineArchiveItem::rebuildSceneGeometry() {
     const Rgb rimL{255, 253, 249}, rimD{126, 138, 144};
     const Rgb inlaySelL{176, 134, 78}, inlaySelD{208, 172, 112};
     const Rgb pinL{142, 136, 128}, pinD{166, 176, 178};
+    // Preview light-mode warm stoneware relief (clear tonal separation against #e8e5e1 paper)
+    const Rgb pTopL{236, 231, 222}, pFrontTopL{216, 207, 193}, pFrontMidL{186, 175, 158}, pFrontBotL{146, 134, 117};
+    const Rgb pGrooveL{196, 185, 169}, pLeftTL{208, 198, 182}, pLeftBL{160, 147, 130};
 
     struct SlabDraw {
         double wx, wy, baseWy, wz, depth;
@@ -1427,7 +1469,13 @@ void RhineArchiveItem::rebuildSceneGeometry() {
             }
 
             // All slabs (stored tickets & normal slabs alike!) move seamlessly with the connected wave matrix!
-            double lift = baseLift + (m_extracting && isSel ? (waveLift * 0.25) : waveLift);
+            double lift = baseLift + (previewMode ? (isSel ? waveLift * 0.2 : waveLift * 0.25)
+                                                  : (m_extracting && isSel ? (waveLift * 0.25) : waveLift));
+            if (previewMode && !isSel) {
+                // Sculptural undulating relief across the matte monolith field (settled standing wave).
+                lift += 0.40 * std::sin(absRow * 0.28 + laneRel * 0.85)
+                      + 0.24 * std::cos(laneRel * 1.35 - absRow * 0.16);
+            }
             if (!m_extracting && hasTicket && m_hoverLifts.contains(tIdx)) {
                 lift += m_hoverLifts.value(tIdx) * 0.35;
             }
@@ -1492,7 +1540,8 @@ void RhineArchiveItem::rebuildSceneGeometry() {
 
         // 2. Front broad frosted polymer face (+Z) — physical studio key-light illumination catching every rising wave crest!
         // Stored ticket slabs (sl.ticketIdx >= 0) wear their ticket's extracted film signature color!
-        const bool hasTicketPigment = (sl.ticketIdx >= 0
+        // In cinema preview mode (previewLift > 0), keep slab bodies pure matte frosted slate like RhineLabUI archive.
+        const bool hasTicketPigment = (!previewMode) && (sl.ticketIdx >= 0
                                        && static_cast<size_t>(sl.ticketIdx) < m_ticketPalette.size()
                                        && m_ticketPalette[static_cast<size_t>(sl.ticketIdx)].isValid());
         Rgb pigFrontTL = frontSelTL, pigFrontBL = frontSelBL, pigFrontTD = frontSelTD, pigFrontBD = frontSelBD;
@@ -1528,9 +1577,9 @@ void RhineArchiveItem::rebuildSceneGeometry() {
 
         const double elevLight = std::clamp(sl.wy * 0.38, 0.0, 0.85);
         const Rgb studioHi = lerpRgb(Rgb{255, 253, 248}, Rgb{195, 206, 212}, dk);
-        const Rgb baseFT = lerpRgb(frontTopL, frontTopD, dk);
-        const Rgb baseFM = lerpRgb(frontMidL, frontMidD, dk);
-        const Rgb baseFB = lerpRgb(frontBotL, frontBotD, dk);
+        const Rgb baseFT = lerpRgb(previewMode ? pFrontTopL : frontTopL, frontTopD, dk);
+        const Rgb baseFM = lerpRgb(previewMode ? pFrontMidL : frontMidL, frontMidD, dk);
+        const Rgb baseFB = lerpRgb(previewMode ? pFrontBotL : frontBotL, frontBotD, dk);
         const Rgb selFT  = hasTicketPigment ? lerpRgb(lerpRgb(pigFrontTL, pigFrontTD, dk), studioHi, elevLight * 0.24)
                                             : lerpRgb(frontSelTL, frontSelTD, dk);
         const Rgb selFB  = hasTicketPigment ? lerpRgb(lerpRgb(pigFrontBL, pigFrontBD, dk), studioHi, elevLight * 0.14)
@@ -1568,7 +1617,7 @@ void RhineArchiveItem::rebuildSceneGeometry() {
 
         // 2c. True 3D Z-occluded internal ticket details (rings, perforated seam, notches, chromatic barcode)
         // Revealed ONLY during click-extraction (m_extracting / m_lift) so flush/gliding colored cassettes stay sleek & pure!
-        if (sl.isSel && (m_extracting || m_lift.value > 0.35) && sl.wy > 0.45) {
+        if (!previewMode && sl.isSel && (m_extracting || m_lift.value > 0.35) && sl.wy > 0.45) {
             const Rgb ringOuter = lerpRgb(Rgb{155, 142, 126}, Rgb{187, 195, 188}, dk);
             const Rgb ringInner = hasTicketPigment ? lerpRgb(pigInlayL, pigInlayD, dk)
                                                    : lerpRgb(Rgb{180, 144, 98},  Rgb{200, 165, 102}, dk);
@@ -1638,12 +1687,12 @@ void RhineArchiveItem::rebuildSceneGeometry() {
         }
 
         // 3. Left end-cap vertical spine (-X) with matching elevation studio light & ticket pigment
-        const Rgb baseLT = lerpRgb(leftCapTL, leftCapTD, dk);
+        const Rgb baseLT = lerpRgb(previewMode ? pLeftTL : leftCapTL, leftCapTD, dk);
+        const Rgb baseLB = lerpRgb(previewMode ? pLeftBL : leftCapBL, leftCapBD, dk);
         const Rgb selLCol = hasTicketPigment ? lerpRgb(lerpRgb(pigLeftL, pigLeftD, dk), studioHi, elevLight * 0.20)
                                              : lerpRgb(leftSelL, leftSelD, dk);
         const Rgb lTop = lerpRgb(hasTicketPigment ? selLCol : lerpRgb(baseLT, selLCol, elevLight * 0.85), fogRgb, fogAmt);
-        const Rgb lBot = lerpRgb(hasTicketPigment ? lerpRgb(selFB, lerpRgb(leftCapBL, leftCapBD, dk), 0.35)
-                                                  : lerpRgb(leftCapBL, leftCapBD, dk),
+        const Rgb lBot = lerpRgb(hasTicketPigment ? lerpRgb(selFB, leftCapBL, 0.35) : baseLB,
                                  fogRgb, fogAmt * 0.90);
         pushQuad(verts,
                  pTopBL.x, pTopBL.y, lTop, 1.0,
@@ -1652,7 +1701,7 @@ void RhineArchiveItem::rebuildSceneGeometry() {
                  pBotBL.x, pBotBL.y, lBot, 1.0);
 
         // 4. Luminous frosted top chamfer face (+Y) catching studio key-light & ticket pigment
-        const Rgb baseTop = lerpRgb(topLightL, topLightD, dk);
+        const Rgb baseTop = lerpRgb(previewMode ? pTopL : topLightL, topLightD, dk);
         const Rgb selTop  = hasTicketPigment ? lerpRgb(lerpRgb(pigTopL, pigTopD, dk), studioHi, elevLight * 0.28)
                                              : lerpRgb(topSelL, topSelD, dk);
         const Rgb tCol = lerpRgb(hasTicketPigment ? selTop : lerpRgb(baseTop, selTop, elevLight), fogRgb, fogAmt);
@@ -1668,7 +1717,7 @@ void RhineArchiveItem::rebuildSceneGeometry() {
         const ProjPt g2 = cam.project(x1 - 0.36, y1, z1 - 0.10);
         const ProjPt g3 = cam.project(x0 + 0.18, y1, z1 - 0.10);
         const Rgb grBase = hasTicketPigment ? lerpRgb(pigGrooveL, pigGrooveD, dk)
-                                            : lerpRgb(topGrooveL, topGrooveD, dk);
+                                            : lerpRgb(previewMode ? pGrooveL : topGrooveL, topGrooveD, dk);
         const Rgb grCol = lerpRgb(grBase, fogRgb, std::min(1.0, fogAmt * 0.85 + (hasTicketPigment ? 0.08 : 0.25)));
         pushQuad(verts,
                  g0.x, g0.y, grCol, 1.0,
@@ -1677,25 +1726,35 @@ void RhineArchiveItem::rebuildSceneGeometry() {
                  g3.x, g3.y, grCol, 1.0);
 
         // 5. Specular top lip rim + sub-pixel anti-aliased silhouette feathering (eliminates diagonal stair-stepping!)
-        const Rgb rimCol = lerpRgb(hasTicketPigment ? lerpRgb(pigRimL, pigRimD, dk) : lerpRgb(rimL, rimD, dk),
-                                   fogRgb, fogAmt * 0.86);
+        const Rgb rimBase = previewMode ? lerpRgb(Rgb{244, 240, 232}, Rgb{126, 138, 144}, dk)
+                                        : (hasTicketPigment ? lerpRgb(pigRimL, pigRimD, dk) : lerpRgb(rimL, rimD, dk));
+        const Rgb rimCol = lerpRgb(rimBase, fogRgb, fogAmt * 0.86);
         const double rimHalf = sl.isSel ? 0.85 : (hasTicketPigment ? 0.68 : 0.56);
         pushLineQuad(verts, pTopBL.x, pTopBL.y, pTopBR.x, pTopBR.y, rimHalf * 0.82, tCol, 0.52);
         pushLineQuad(verts, pTopBR.x, pTopBR.y, pTopFR.x, pTopFR.y, rimHalf * 0.82, tCol, 0.52);
-        pushLineQuad(verts, pTopBL.x, pTopBL.y, pTopFL.x, pTopFL.y, rimHalf, rimCol, 0.92);
-        pushLineQuad(verts, pTopFL.x, pTopFL.y, pTopFR.x, pTopFR.y, rimHalf, rimCol, 0.95);
+        pushLineQuad(verts, pTopBL.x, pTopBL.y, pTopFL.x, pTopFL.y, rimHalf, rimCol, previewMode ? 0.60 : 0.92);
+        pushLineQuad(verts, pTopFL.x, pTopFL.y, pTopFR.x, pTopFR.y, rimHalf, rimCol, previewMode ? 0.64 : 0.95);
         pushLineQuad(verts, pTopFL.x, pTopFL.y, pBotFL.x, pBotFL.y, rimHalf * 0.72, rimCol, 0.44);
         pushLineQuad(verts, pTopBL.x, pTopBL.y, pBotBL.x, pBotBL.y, rimHalf * 0.65, lTop, 0.42);
 
         // 6. Flush RhineLab Index_Inlay notch: glows in the ticket's extracted signature pigment!
-        const ProjPt in0 = cam.project(x1 - 0.22, y1, z0 + 0.05);
-        const ProjPt in1 = cam.project(x1 - 0.05, y1, z0 + 0.05);
-        const ProjPt in2 = cam.project(x1 - 0.05, y1, z1 - 0.03);
-        const ProjPt in3 = cam.project(x1 - 0.22, y1, z1 - 0.03);
+        double inL = x1 - 0.22, inR = x1 - 0.05;
+        if (previewMode) {
+            // Scattered brass index inlays along each slab top (like RhineLabUI's physical cassette markers).
+            const double frac = static_cast<double>(((cellHash(sl.absRow, sl.laneRel) % 100) + 100) % 100) / 100.0;
+            inL = x0 + 0.50 + frac * (x1 - x0 - 1.30);
+            inR = inL + 0.17;
+        }
+        const ProjPt in0 = cam.project(inL, y1, z0 + 0.05);
+        const ProjPt in1 = cam.project(inR, y1, z0 + 0.05);
+        const ProjPt in2 = cam.project(inR, y1, z1 - 0.03);
+        const ProjPt in3 = cam.project(inL, y1, z1 - 0.03);
         const bool isSavedGold = (sl.ticketIdx >= 0);
+        const Rgb amberInlayL{126, 94, 56}, amberInlayD{172, 138, 92};
         const Rgb emptyInlayL{226, 220, 211}, emptyInlayD{66, 75, 80};
-        const Rgb inCol = lerpRgb(isSavedGold ? lerpRgb(pigInlayL, pigInlayD, dk)
-                                              : lerpRgb(emptyInlayL, emptyInlayD, dk),
+        const Rgb inCol = lerpRgb(previewMode ? lerpRgb(amberInlayL, amberInlayD, dk)
+                                              : (isSavedGold ? lerpRgb(pigInlayL, pigInlayD, dk)
+                                                             : lerpRgb(emptyInlayL, emptyInlayD, dk)),
                                   fogRgb, fogAmt * 0.72);
         pushQuad(verts,
                  in0.x, in0.y, inCol, 1.0,
@@ -1729,7 +1788,9 @@ void RhineArchiveItem::rebuildSceneGeometry() {
                                           QPointF(pBotFR.x, pBotFR.y),
                                           QPointF(pBotFL.x, pBotFL.y),
                                           overlayWidth(), overlayHeight());
-            const double emergeFade = (m_extracting || m_lift.value > 0.35) ? smooth3((sl.wy - 0.45) / 0.65) : 0.0;
+            const double emergeFade = previewMode
+                ? smooth3((sl.wy - 0.35) / 0.65)
+                : ((m_extracting || m_lift.value > 0.35) ? smooth3((sl.wy - 0.45) / 0.65) : 0.0);
             selOverlayOp = std::clamp((1.0 - fogAmt * 0.8) * emergeFade, 0.0, 1.0);
         } else if (foundSelQuad && sl.laneRel == 0) {
             // Same-lane foreground slab drawn AFTER sl.isSel -> exact edge-ray intersection at selTextX!

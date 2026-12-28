@@ -16,6 +16,7 @@ QtObject {
     property bool blurDisabled: false
     property bool reducedMotion: false
     property string homeStyle: "library" // "welcome" | "library" | "hub"
+    property string homeShell: "figma" // "figma" (Cinema Atelier 2.0) | "legacy" (经典可回退首页)
     property int hudHideDelayMs: 3000    // 0 = never hide, >0 = ms
 
     // Dynamic Oklab-inspired ambient poster spill color (5-8% darkroom bounce light)

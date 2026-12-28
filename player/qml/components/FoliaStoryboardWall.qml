@@ -452,7 +452,8 @@ Item {
                             model: (tileRoot.fr && tileRoot.fr.palette) ? tileRoot.fr.palette : []
                             Rectangle {
                                 required property string modelData
-                                width: parent.width / Math.max(1, (tileRoot.fr.palette || []).length)
+                                readonly property int palLen: (tileRoot.fr && tileRoot.fr.palette) ? Math.max(1, tileRoot.fr.palette.length) : 1
+                                width: (parent ? parent.width : 120) / palLen
                                 height: 3; color: modelData
                             }
                         }

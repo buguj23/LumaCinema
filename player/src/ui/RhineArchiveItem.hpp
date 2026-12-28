@@ -31,6 +31,7 @@ class RhineArchiveItem : public QQuickItem {
     Q_PROPERTY(int hoveredIndex READ hoveredIndex NOTIFY hoveredIndexChanged)
     Q_PROPERTY(bool reducedMotion READ reducedMotion WRITE setReducedMotion NOTIFY reducedMotionChanged)
     Q_PROPERTY(bool animEnabled READ animEnabled WRITE setAnimEnabled NOTIFY animEnabledChanged)
+    Q_PROPERTY(qreal previewLift READ previewLift WRITE setPreviewLift NOTIFY previewLiftChanged)
     Q_PROPERTY(bool extracting READ extracting NOTIFY extractingChanged)
     Q_PROPERTY(bool dragging READ dragging NOTIFY draggingChanged)
     Q_PROPERTY(qreal themeBlend READ themeBlend NOTIFY themeBlendChanged)
@@ -76,6 +77,9 @@ public:
 
     bool animEnabled() const { return m_animEnabled; }
     void setAnimEnabled(bool en);
+
+    qreal previewLift() const { return m_previewLift; }
+    void setPreviewLift(qreal v);
 
     bool extracting() const { return m_extracting; }
     bool dragging() const { return m_dragging; }
@@ -123,6 +127,7 @@ signals:
     void hoveredIndexChanged();
     void reducedMotionChanged();
     void animEnabledChanged();
+    void previewLiftChanged();
     void extractingChanged();
     void draggingChanged();
     void themeBlendChanged();
@@ -231,6 +236,7 @@ private:
     int m_hoveredIndex = -1;
     bool m_reducedMotion = false;
     bool m_animEnabled = true;
+    qreal m_previewLift = 0.0;
 
     // Clocks & timer
     int m_timerId = 0;

@@ -73,7 +73,7 @@ Window {
     }
 
     readonly property var forgeItem: forgeLoader.item
-    readonly property var libItem: libLoader.item
+    readonly property var libItem: Theme.homeShell === "legacy" ? legacyLibLoader.item : figmaLibLoader.item
     readonly property var favItem: favLoader.item
     readonly property var ticketsItem: ticketsLoader.item
     readonly property bool forgeOpen: forgeItem ? forgeItem.open : false
@@ -224,6 +224,7 @@ Window {
         Theme.accentName = Hub.getSetting("accentName", "graphite") || "graphite"
         Theme.customAccentHex = Hub.getSetting("customAccentHex", "#3b82f6") || "#3b82f6"
         Theme.homeStyle = Hub.getSetting("homeStyle", "library") || "library"
+        Theme.homeShell = Hub.getSetting("homeShell", "figma") || "figma"
 
         var hudMs = parseInt(Hub.getSetting("hudHideDelayMs", "3000"))
         Theme.hudHideDelayMs = isNaN(hudMs) ? 3000 : hudMs
@@ -649,15 +650,78 @@ Window {
 
             // On-demand lazy route Loaders — only the active route is instantiated
             Loader {
-                id: libLoader
+                id: legacyLibLoader
                 anchors.fill: parent
                 z: 1
-                // Keep the heaviest view (and its scroll position) warm once opened; hidden views
-                // disable shortcuts and pointer input through routeActive/enabled.
-                active: win.currentRoute === "library" || win.libraryWarmed
-                visible: win.currentRoute === "library"
-                enabled: win.currentRoute === "library"
+                active: (win.currentRoute === "library" || win.libraryWarmed) && Theme.homeShell === "legacy"
+                visible: win.currentRoute === "library" && Theme.homeShell === "legacy"
+                enabled: win.currentRoute === "library" && Theme.homeShell === "legacy"
                 sourceComponent: LibraryView {
+                    routeActive: win.currentRoute === "library"
+                    folderFilter: win.activeFolderFilter
+                    activeFilter: win.activeLibFilter
+                    searchQuery: win.activeSearchQuery
+                    initialScrollY: win.savedLibraryScrollY
+                    initialHeroIndex: win.savedHeroIndex
+                    onScrollPositionUpdated: function(yVal) {
+                        win.libraryScrollY = yVal
+                        win.savedLibraryScrollY = yVal
+                    }
+                    onHeroIndexUpdated: function(idx) { win.savedHeroIndex = idx }
+                    onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
+                        win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
+                    }
+                    onPlayQueue: function(items, startIdx) {
+                        win.playQueueItems(items, startIdx)
+                    }
+                    onScanRequested: function(folderPath) { Hub.scanFolder(folderPath) }
+                    onIndexDialoguesRequested: {
+                        Hub.indexDialogues()
+                        win.showToast("正在扫描片库字幕建立台词瞬移索引…", false)
+                    }
+                    onOpenFileRequested: fileDialog.open()
+                    onOpenUrlRequested: openUrlModal.showModal()
+                    onOpenHistoryRequested: win.currentRoute = "history"
+                    onOpenServersRequested: win.currentRoute = "servers"
+                    onOpenTicketsRequested: win.currentRoute = "tickets"
+                    onFolderFilterSelected: function(f) { win.activeFolderFilter = f }
+                    onClearFolderFilterRequested: win.activeFolderFilter = ""
+                    onRemoveFolderBookmarkRequested: function(folderPath, folderName) {
+                        confirmDlg.ask(
+                            "移除目录收藏",
+                            "确定移除目录「" + folderName + "」？该目录下的入库影片记录也会一并从片库中清理（不会删除磁盘原文件）。",
+                            "移除目录",
+                            function() {
+                                if (win.activeFolderFilter === folderPath) win.activeFolderFilter = ""
+                                Hub.removeFolderBookmark(folderPath, true)
+                            }
+                        )
+                    }
+                    onFilterChanged: function(f) { win.activeLibFilter = f }
+                    onConfirmDeleteMedia: function(path, title) {
+                        confirmDlg.ask("移出片库", "确定将「" + title + "」从片库中移除？（不会删除磁盘原文件）", "移出", function() {
+                            Hub.deleteMediaItem(path)
+                        })
+                    }
+                    onConfirmDeleteTicket: function(id, title) {
+                        confirmDlg.ask("删除观影票根", "确定删除纪念票根「" + title + "」？", "删除", function() {
+                            Hub.deleteTicket(id)
+                        })
+                    }
+                    onPosterContextMenuRequested: function(gx, gy, item) {
+                        win.openPosterContextMenu(gx, gy, item)
+                    }
+                }
+            }
+
+            Loader {
+                id: figmaLibLoader
+                anchors.fill: parent
+                z: 1
+                active: (win.currentRoute === "library" || win.libraryWarmed) && Theme.homeShell !== "legacy"
+                visible: win.currentRoute === "library" && Theme.homeShell !== "legacy"
+                enabled: win.currentRoute === "library" && Theme.homeShell !== "legacy"
+                sourceComponent: LibraryHomeView {
                     routeActive: win.currentRoute === "library"
                     folderFilter: win.activeFolderFilter
                     activeFilter: win.activeLibFilter
@@ -855,7 +919,9 @@ Window {
                 anchors.top: parent.top
                 currentRoute: win.currentRoute
                 activeFilter: win.activeLibFilter
-                overDarkHero: (win.currentRoute === "library" && Theme.homeStyle !== "welcome" && win.libraryScrollY < Math.max(240, Math.round(win.height * 0.84) - 72))
+                customBackdropEnabled: (win.currentRoute === "library" && Theme.homeShell !== "legacy")
+                customBackdropColor: Theme.darkMode ? "#11181b" : "#e8e5e1"
+                overDarkHero: (win.currentRoute === "library" && (Theme.homeShell === "legacy" ? (Theme.homeStyle !== "welcome" && win.libraryScrollY < Math.max(240, Math.round(win.height * 0.84) - 72)) : false))
                               || (win.currentRoute === "tickets" && (!ticketsItem || !ticketsItem.isLightCanvas))
                               || (Theme.darkMode && (win.currentRoute === "iptv" || win.currentRoute === "servers" || win.currentRoute === "history" || win.currentRoute === "favorites" || win.currentRoute === "settings"))
                 targetWindow: win
@@ -911,6 +977,47 @@ Window {
                     else if (cmdId === "route_settings_shortcuts") { win.activeSettingsSection = "shortcuts"; win.currentRoute = "settings" }
                     else if (cmdId === "route_settings_hw") { win.activeSettingsSection = "library"; win.currentRoute = "settings" }
                     else if (cmdId === "route_settings_ai") { win.activeSettingsSection = "ai"; win.currentRoute = "settings" }
+                }
+            }
+
+            // Folia Storyboard Wall overlay for the new archive home (above topBarShell, closed by window Escape Shortcut)
+            Item {
+                id: homeStoryboardOverlay
+                anchors.fill: parent
+                z: 60
+                visible: (Theme.homeShell !== "legacy") && (win.currentRoute === "library")
+                         && (libItem && libItem.storyboardOpen === true)
+
+                Rectangle { anchors.fill: parent; color: Theme.darkMode ? "#070707" : "#fafaf9" }
+
+                FoliaStoryboardWall {
+                    id: homeFoliaWall
+                    anchors.fill: parent
+                    wallActive: homeStoryboardOverlay.visible && (libItem ? libItem.routeActive : false)
+                    filterMediaPath: ""
+                    filterTitle: ""
+                    onPlayFrameRequested: function(mp, ts, title) {
+                        libItem.playMedia(mp, ts, false, title, 0)
+                    }
+                }
+
+                Connections {
+                    target: homeStoryboardOverlay
+                    function onVisibleChanged() {
+                        homeFoliaWall.closeExpanded()
+                        if (homeStoryboardOverlay.visible) homeFoliaWall.pickRandomDrift(true)
+                    }
+                }
+
+                Rectangle {
+                    x: 22; y: 22; width: 40; height: 40; radius: 20
+                    color: sbHomeBackMa.containsMouse ? "#c5a16b" : "#b8101416"
+                    border.width: 1; border.color: "#30ffffff"
+                    VectorIcon { anchors.centerIn: parent; name: "back"; size: 18; color: "#ffffff" }
+                    MouseArea {
+                        id: sbHomeBackMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: if (libItem) libItem.closePopovers()
+                    }
                 }
             }
 

@@ -283,15 +283,39 @@ Item {
                                         id: homeRowCol
                                         width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
                                         Text { text: "首页视图样式"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
-                                        Text { text: "在片库海报墙、分时段问候欢迎页与媒体中心三种布局间切换"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                        Text { text: Theme.homeShell === "legacy" ? "在片库海报墙、分时段问候欢迎页与媒体中心三种布局间切换" : "当前为档案馆版首页（莱茵 3D 胶片矩阵 × Fladder 片库 × Folia 分镜）；切回经典版后可选用这三种旧版布局"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                                     }
                                 }
                                 SegmentedControl {
                                     anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
                                     width: 204; onDarkSurface: false
+                                    enabled: Theme.homeShell === "legacy"
+                                    opacity: Theme.homeShell === "legacy" ? 1.0 : 0.45
                                     currentValue: Theme.homeStyle
                                     options: [{ value: "library", label: "片库墙" }, { value: "welcome", label: "欢迎页" }, { value: "hub", label: "媒体中心" }]
                                     onSelected: function(v) { Theme.homeStyle = v; Hub.setSetting("homeStyle", v) }
+                                }
+                            }
+                            Rectangle { width: parent.width - 32; height: 1; anchors.horizontalCenter: parent.horizontalCenter; color: Theme.borderSubtle }
+                            Item {
+                                width: parent.width; height: Math.max(64, shellRowCol.implicitHeight + 26)
+                                Row {
+                                    anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(120, parent.width - 246); spacing: 12
+                                    Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "sparkles"; size: 16; color: Theme.ink2 } }
+                                    Column {
+                                        id: shellRowCol
+                                        width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
+                                        Text { text: "首页版本切换"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                        Text { text: "档案馆版（莱茵 3D 矩阵）与经典版一键切换，随时回退"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                    }
+                                }
+                                SegmentedControl {
+                                    anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
+                                    width: 196; onDarkSurface: false
+                                    currentValue: Theme.homeShell
+                                    options: [{ value: "figma", label: "档案馆版" }, { value: "legacy", label: "经典版" }]
+                                    onSelected: function(v) { Theme.homeShell = v; Hub.setSetting("homeShell", v) }
                                 }
                             }
                         }
