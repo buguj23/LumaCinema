@@ -17,6 +17,9 @@ Item {
     property string searchText: ""
     property bool overDarkHero: false
     property var targetWindow: null
+    // When true, the compositor / WM draws native window decorations (rounded corners, shadow,
+    // min/max/close), so we suppress duplicate custom window controls and drag overlay.
+    property bool nativeWindowFrame: false
     property bool searchDropOpen: false
     property bool customBackdropEnabled: false
     property color customBackdropColor: "#11181b"
@@ -153,9 +156,10 @@ Item {
         }
     }
 
-    // Drag & double-click maximize area on empty bar space
+    // Drag & double-click maximize area on empty bar space (frameless mode only)
     MouseArea {
         anchors.fill: parent
+        enabled: !bar.nativeWindowFrame
         onPressed: if (bar.targetWindow) bar.targetWindow.startSystemMove()
         onDoubleClicked: {
             if (!bar.targetWindow) return
@@ -540,13 +544,15 @@ Item {
         }
 
         Rectangle {
+            visible: !bar.nativeWindowFrame
             width: 1; height: 14
             color: bar.overDarkHero ? "#2cffffff" : Theme.borderSubtle
             anchors.verticalCenter: parent.verticalCenter
         }
 
-        IconButton { iconName: "minimize"; compact: true; onDarkSurface: bar.lightInk; tooltip: "最小化"; tooltipBelow: true; onClicked: if (bar.targetWindow) bar.targetWindow.showMinimized() }
+        IconButton { visible: !bar.nativeWindowFrame; iconName: "minimize"; compact: true; onDarkSurface: bar.lightInk; tooltip: "最小化"; tooltipBelow: true; onClicked: if (bar.targetWindow) bar.targetWindow.showMinimized() }
         IconButton {
+            visible: !bar.nativeWindowFrame
             iconName: "maximize"; compact: true; onDarkSurface: bar.lightInk
             tooltip: "最大化 / 还原"; tooltipBelow: true
             onClicked: {
@@ -555,6 +561,6 @@ Item {
                 else bar.targetWindow.showMaximized()
             }
         }
-        IconButton { iconName: "close"; compact: true; onDarkSurface: bar.lightInk; tooltip: "关闭窗口"; tooltipBelow: true; onClicked: if (bar.targetWindow) bar.targetWindow.close() }
+        IconButton { visible: !bar.nativeWindowFrame; iconName: "close"; compact: true; onDarkSurface: bar.lightInk; tooltip: "关闭窗口"; tooltipBelow: true; onClicked: if (bar.targetWindow) bar.targetWindow.close() }
     }
 }

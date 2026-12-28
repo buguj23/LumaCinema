@@ -109,6 +109,10 @@ jobs:
       - name: Run CTest (C++ unit tests + QtQuickTest QML suite)
         run: ctest --test-dir build --output-on-failure
       - name: Run Headless E2E Verification (xvfb + software OpenGL RHI)
+        env:
+          # llvmpipe on 4-vCPU GitHub runners renders 10-bit HDR + A/B + scopes at ~10-25 fps;
+          # keep deadlock guard (sampleCount >= 5) with a CPU-bound software raster budget.
+          LUMA_E2E_MAX_P50_FRAME_MS: '250'
         run: |
           LIBGL_ALWAYS_SOFTWARE=1 QSG_RHI_BACKEND=opengl QT_QPA_PLATFORM=xcb \
             xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/verify_e2e.py

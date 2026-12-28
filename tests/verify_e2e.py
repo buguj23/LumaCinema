@@ -705,7 +705,8 @@ def main() -> int:
         time.sleep(1.2)
         timings = unix_rpc(str(verify_sock), "dump_frame_timings")["result"]
         print(f"      Render-thread timings: samples={timings['sampleCount']}, p50={timings['p50FrameMs']:.1f}ms, p99={timings['p99FrameMs']:.1f}ms")
-        assert timings["sampleCount"] >= 5 and timings["p50FrameMs"] < 80.0
+        max_p50_ms = float(os.environ.get("LUMA_E2E_MAX_P50_FRAME_MS", "80"))
+        assert timings["sampleCount"] >= 5 and timings["p50FrameMs"] < max_p50_ms, f"Render frame p50 {timings['p50FrameMs']:.1f}ms exceeds budget {max_p50_ms:.1f}ms (samples={timings['sampleCount']})"
         unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "04_player_scope_ab_drawer.png"})
 
         # Test 960x600 minimum window with HDR Drawer + A/B active (proves ZERO top clipping & ZERO right-pill bleed!)

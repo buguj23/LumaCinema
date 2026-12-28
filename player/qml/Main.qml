@@ -13,7 +13,9 @@ Window {
     // LNX-19: Start hidden so main.cpp calls setGraphicsConfiguration() strictly BEFORE win->show().
     visible: false
     color: Theme.bgWindow
-    flags: Qt.Window | Qt.FramelessWindowHint | (alwaysOnTop ? Qt.WindowStaysOnTopHint : 0)
+    // Native window decorations by default: compositor / WM supplies native rounded corners,
+    // native shadow, native resize & titlebar across KDE, GNOME, XFCE, Hyprland, Niri, Sway and X11 WMs.
+    flags: Qt.Window | (nativeWindowFrame ? 0 : Qt.FramelessWindowHint) | (alwaysOnTop ? Qt.WindowStaysOnTopHint : 0)
     title: Player.hasMedia ? (Player.mediaTitle + " — LumaCinema") : "LumaCinema"
 
     property string currentRoute: Player.hasMedia ? "player" : "library"
@@ -22,6 +24,7 @@ Window {
     property string activeSearchQuery: ""
     property string lastLoadedMediaPath: ""
     property bool alwaysOnTop: false
+    property bool nativeWindowFrame: true
     property bool isFullscreen: win.visibility === Window.FullScreen
 
     // Preserve LibraryView & secondary route states across lazy route switches (P2-04)
@@ -364,6 +367,7 @@ Window {
         PipeWire.loudnormEnabled = (Hub.getSetting("loudnorm", "0") === "1")
         PipeWire.soxrEnabled = (Hub.getSetting("soxr", "0") === "1")
         PipeWire.spectrumEnabled = (Hub.getSetting("audioSpectrumEnabled", "1") !== "0")
+        win.nativeWindowFrame = (Hub.getSetting("nativeWindowFrame", "1") !== "0")
         var db = parseFloat(Hub.getSetting("dialogueBoostDb", "0.0"))
         PipeWire.dialogueBoostDb = isNaN(db) ? 0.0 : db
 
@@ -1024,6 +1028,11 @@ Window {
                 enabled: win.currentRoute === "settings"
                 sourceComponent: SettingsView {
                     activeSection: win.activeSettingsSection
+                    nativeWindowFrame: win.nativeWindowFrame
+                    onNativeWindowFrameChangeRequested: function(enabled) {
+                        win.nativeWindowFrame = enabled
+                        Hub.setSetting("nativeWindowFrame", enabled ? "1" : "0")
+                    }
                     onSectionSelected: function(sec) { win.activeSettingsSection = sec }
                     onConfirmResetSettings: confirmDlg.ask(
                         "恢复默认设置",
@@ -1050,6 +1059,7 @@ Window {
                               || (win.currentRoute === "tickets" && (!ticketsItem || !ticketsItem.isLightCanvas))
                               || (Theme.darkMode && (win.currentRoute === "iptv" || win.currentRoute === "servers" || win.currentRoute === "history" || win.currentRoute === "favorites" || win.currentRoute === "settings"))
                 targetWindow: win
+                nativeWindowFrame: win.nativeWindowFrame
                 onRouteSelected: function(r) {
                     if (win.currentRoute === r) win.syncRouteData(r)
                     else win.currentRoute = r
@@ -1513,7 +1523,7 @@ Window {
         id: resizeHandles
         anchors.fill: parent
         z: 95
-        visible: !win.isFullscreen && win.visibility !== Window.Maximized
+        visible: !win.nativeWindowFrame && !win.isFullscreen && win.visibility !== Window.Maximized
 
         readonly property int edgeSize: 6
         readonly property int cornerSize: 12
@@ -1532,7 +1542,7 @@ Window {
     Rectangle {
         z: 100
         anchors.fill: parent
-        visible: !win.isFullscreen
+        visible: !win.nativeWindowFrame && !win.isFullscreen
         color: "transparent"
         border.width: 1
         border.color: Theme.borderSubtle

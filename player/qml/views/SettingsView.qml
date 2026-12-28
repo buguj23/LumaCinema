@@ -8,8 +8,10 @@ Item {
     id: settingsView
     property string activeSection: "appearance"
     property string filterText: ""
+    property bool nativeWindowFrame: true
     signal sectionSelected(string section)
     signal confirmResetSettings()
+    signal nativeWindowFrameChangeRequested(bool enabled)
 
     FileDialog {
         id: iccFileDialog
@@ -48,7 +50,7 @@ Item {
         return keywords.toLowerCase().indexOf(filterText.trim().toLowerCase()) >= 0
     }
 
-    readonly property bool showAppearanceTheme: (activeSection === "appearance" || searching) && matches("外观 主题 浅色 深色 跟随系统 首页样式 欢迎页 片库 媒体中心 theme dark light system home")
+    readonly property bool showAppearanceTheme: (activeSection === "appearance" || searching) && matches("外观 主题 浅色 深色 跟随系统 首页样式 欢迎页 片库 媒体中心 原生 圆角 窗口 边框 theme dark light system home native rounded window frame corners")
     readonly property bool showAppearanceAccent: (activeSection === "appearance" || searching) && matches("强调色 颜色 hex accent color")
     readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 模糊 毛玻璃 blur motion")
     readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 色域 dp3 display p3 srgb adobe bt2020 icc 显示器 色彩管理 校色 观感 标准 层次 明亮 动态 快进 步长 字幕 编码 音轨 语言 缓存 缓冲 超分 着色器 补帧 硬解 软解 自动连播 播完 截图 格式 png webp jxl 全屏 隐藏 gamut color profile")
@@ -316,6 +318,26 @@ Item {
                                     currentValue: Theme.homeShell
                                     options: [{ value: "figma", label: "档案馆版" }, { value: "legacy", label: "经典版" }]
                                     onSelected: function(v) { Theme.homeShell = v; Hub.setSetting("homeShell", v) }
+                                }
+                            }
+                            Rectangle { width: parent.width - 32; height: 1; anchors.horizontalCenter: parent.horizontalCenter; color: Theme.borderSubtle }
+                            Item {
+                                width: parent.width; height: Math.max(64, nativeFrameCol.implicitHeight + 26)
+                                Row {
+                                    anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(120, parent.width - 120); spacing: 12
+                                    Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "maximize"; size: 16; color: Theme.ink2 } }
+                                    Column {
+                                        id: nativeFrameCol
+                                        width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
+                                        Text { text: "系统原生窗口边框与圆角"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                        Text { text: "由桌面合成器 / 窗口管理器绘制原生圆角、阴影与标题栏（适配各发行版与桌面）；关闭后使用无边框沉浸窗口"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                    }
+                                }
+                                ToggleSwitch {
+                                    anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
+                                    checked: settingsView.nativeWindowFrame
+                                    onToggled: function(v) { settingsView.nativeWindowFrameChangeRequested(v) }
                                 }
                             }
                         }

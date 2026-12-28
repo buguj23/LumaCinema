@@ -200,17 +200,14 @@ Item {
     readonly property real pitch: cardH + gap
     readonly property int rowsPerHalf: Math.max(4, Math.ceil((planeH + pitch * 2) / pitch))
     readonly property real cycleH: rowsPerHalf * pitch
-    property real parallaxX: 0
-    property real parallaxY: 0
-    Behavior on parallaxX { NumberAnimation { duration: 900; easing.type: Easing.OutCubic } }
-    Behavior on parallaxY { NumberAnimation { duration: 900; easing.type: Easing.OutCubic } }
 
     Item {
         id: planeContainer
         width: root.planeW
         height: root.planeH
-        x: (root.width - width) / 2 + root.parallaxX
-        y: (root.height - height) / 2 + root.parallaxY
+        // Fixed geometry: no cursor-parallax sway on the home photo wall.
+        x: (root.width - width) / 2
+        y: (root.height - height) / 2
         rotation: -7
         transformOrigin: Item.Center
 
@@ -335,20 +332,6 @@ Item {
                 }
             }
         }
-    }
-
-    // Optical parallax with cursor
-    MouseArea {
-        anchors.fill: parent
-        hoverEnabled: true
-        acceptedButtons: Qt.NoButton
-        z: 35
-        onPositionChanged: function(m) {
-            if (root.reducedMotion || width <= 0 || height <= 0) return
-            root.parallaxX = -(m.x / width - 0.5) * 26
-            root.parallaxY = -(m.y / height - 0.5) * 20
-        }
-        onExited: { root.parallaxX = 0; root.parallaxY = 0 }
     }
 
     // Top & bottom scrims so existing hero typography & pills stay crisp
