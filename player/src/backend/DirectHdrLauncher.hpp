@@ -10,7 +10,6 @@
 #include <QString>
 #include <QStringList>
 #include <QVariantMap>
-#include <atomic>
 #include <memory>
 
 class QLocalSocket;
@@ -89,6 +88,37 @@ public:
     bool isActive() const { return m_active; }
     bool isPaused() const { return m_paused; }
     QString lastHwdecReason() const { return m_hwdecReason; }
+
+    // VapourSynth interpolation filters operate on the whole filter graph and, on
+    // precise seeks, mpv has to run them over every frame from the preceding GOP
+    // keyframe before the seek target reaches the screen. With RIFE/MVTools/NVOF
+    // that stalls the external window for tens of seconds on mid-range GPUs and
+    // breaks Direct HDR's zero-copy scanout path. Default to mpv's lightweight
+    // oversample interpolation in Direct HDR; opt in to VapourSynth via
+    // LUMA_DIRECT_HDR_VS_INTERP=1.
+    static QString effectiveInterpolationMode(const QString &requestedMode, bool rifeAvailable,
+                                              bool nvofAvailable, bool mvtoolsAvailable,
+                                              bool allowVsInterp) {
+        if (requestedMode == QStringLiteral("rife") || requestedMode == QStringLiteral("nvof")
+            || requestedMode == QStringLiteral("mvtools")) {
+            if (allowVsInterp) {
+                if (requestedMode == QStringLiteral("rife") && rifeAvailable) {
+                    return requestedMode;
+                }
+                if (requestedMode == QStringLiteral("nvof") && nvofAvailable) {
+                    return requestedMode;
+                }
+                if (requestedMode == QStringLiteral("mvtools") && mvtoolsAvailable) {
+                    return requestedMode;
+                }
+            }
+            return QStringLiteral("oversample");
+        }
+        if (requestedMode == QStringLiteral("oversample") || requestedMode == QStringLiteral("off")) {
+            return requestedMode;
+        }
+        return QStringLiteral("off");
+    }
 
     bool launch(const DirectHdrLaunchParams &params, QString *errorOut = nullptr);
     void stop(bool waitSynchronously = false);

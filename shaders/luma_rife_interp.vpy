@@ -1,8 +1,10 @@
 # LumaCinema Built-in VapourSynth Practical-RIFE 4.26/4.25 Motion Interpolation Filter
 # Backend priority:
 #   1. vs-mlrt TensorRT (vstrt) FP16 — if installed
-#   2. vs-mlrt ONNX Runtime CUDA (vsort) FP16 + CUDA Graph — real-time 1080p SDR interpolation on CUDA GPUs
-#   3. librife.so (NCNN-Vulkan) — cross-vendor fallback for AMD/Intel GPUs (with 32px border pad + crop)
+#   2. NCNN-Vulkan (librife.so) FP16 + 32px border pad + built-in scene-change detection
+#      (preferred over ORT CUDA when TensorRT is unavailable — much faster on this stack)
+#   3. vs-mlrt ONNX Runtime CUDA (vsort) FP16 — opt-in via LUMA_RIFE_BACKEND=ort or when
+#      NCNN-Vulkan is unavailable
 #   4. Zero-crash passthrough when unavailable, >1080p, >=48fps, PQ/HLG HDR (default bypass unless
 #      LUMA_RIFE_ALLOW_HDR=1), or Dolby Vision IPTPQc2 / HDR10+ dynamic RPU metadata
 # Propagates explicit H.273 matrix/primaries/transfer/range on interpolated SDR output
@@ -48,21 +50,46 @@ def _pick_vulkan_gpu():
             return int(env)
         except ValueError:
             pass
-    # Prefer discrete GPU (NVIDIA 0x10de / AMD 0x1002) over Intel iGPU (0x8086) on hybrid laptops
+    # NCNN enumerates Vulkan physical devices (often discrete GPU first), which does NOT
+    # match /sys/class/drm/cardN ordering on hybrid laptops (e.g. card1=iGPU, card2=dGPU
+    # while Vulkan reports GPU0=dGPU, GPU1=iGPU). Query vulkaninfo --summary for the real index.
     try:
-        cards = sorted(glob.glob("/sys/class/drm/card[0-9]/device/vendor"))
-        vendors = []
-        for vf in cards:
-            try:
-                vendors.append(open(vf, "r", encoding="utf-8").read().strip().lower())
-            except OSError:
-                pass
-        if len(vendors) > 1:
-            for idx, v in enumerate(vendors):
-                if v in ("0x10de", "0x1002"):
-                    return idx
+        import re
+        import subprocess
+
+        res = subprocess.run(
+            ["vulkaninfo", "--summary"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        gpus = {}
+        cur = None
+        for line in res.stdout.splitlines():
+            m = re.match(r"\s*GPU(\d+)\s*:", line)
+            if m:
+                cur = int(m.group(1))
+                gpus[cur] = {"vendor": "", "type": ""}
+                continue
+            if cur is None:
+                continue
+            mv = re.search(r"vendorID\s*=\s*(0x[0-9a-fA-F]+)", line)
+            if mv:
+                gpus[cur]["vendor"] = mv.group(1).lower()
+            mt = re.search(r"deviceType\s*=\s*(\S+)", line)
+            if mt:
+                gpus[cur]["type"] = mt.group(1).upper()
+        # Prefer a discrete NVIDIA/AMD GPU; this is the same priority ncnn recommends.
+        for idx in sorted(gpus):
+            g = gpus[idx]
+            if "DISCRETE" in g["type"] and g["vendor"] in ("0x10de", "0x1002"):
+                return idx
+        for idx in sorted(gpus):
+            if gpus[idx]["vendor"] in ("0x10de", "0x1002"):
+                return idx
     except Exception:
         pass
+    # ncnn default is GPU 0; never guess a DRM-derived index that may point at the iGPU.
     return 0
 
 
@@ -98,17 +125,6 @@ def _target_fps_pair(fps_num, fps_den, src_fps):
     if is_ntsc:
         return 60000, 1001
     return 60, 1
-
-
-def _has_dynamic_hdr_rpu(src_clip):
-    # Never strip Dolby Vision RPU or HDR10+ dynamic metadata via sRGB-trained RIFE
-    try:
-        props = src_clip.get_frame(0).props
-        if "_DolbyVisionRPU" in props or "_HDR10Plus" in props:
-            return True
-    except Exception:
-        pass
-    return False
 
 
 def _attach_scene_change_props(src_yuv, target_rgb):
@@ -192,7 +208,9 @@ def _log_rife(message):
     print(f"[LumaCinema RIFE] {message}", file=sys.stderr)
 
 
-# Safe bypass for >1080p, >=48fps, Dolby Vision IPTPQc2 (matrix==14), dynamic RPU/HDR10+, or PQ/HLG HDR by default
+# Safe bypass for >1080p, >=48fps, Dolby Vision IPTPQc2 (matrix==14), or PQ/HLG HDR by default.
+# (Do not probe src_clip.get_frame(0) during script init: mpv's VS bridge rejects frame
+# requests during init and returns a black dummy frame, which only logs warnings.)
 allow_hdr_rife = os.environ.get("LUMA_RIFE_ALLOW_HDR", "0").strip() == "1"
 is_pq_or_hlg = transfer in (16, 18)
 bypass_reasons = []
@@ -202,8 +220,6 @@ if src_fps >= 48.0:
     bypass_reasons.append(f"fps({src_fps:.2f})")
 if matrix == 14:
     bypass_reasons.append("dolby_vision_ipt")
-if _has_dynamic_hdr_rpu(clip):
-    bypass_reasons.append("dynamic_hdr_rpu")
 if is_pq_or_hlg and not allow_hdr_rife:
     bypass_reasons.append(f"hdr_transfer({transfer})")
 
@@ -213,7 +229,30 @@ if bypass_reasons:
 else:
     done = False
 
-    # Tier 1 & 2: vs-mlrt (TensorRT or ONNX Runtime CUDA FP16 + CUDA Graph)
+    # Tier order: vs-mlrt TensorRT > NCNN-Vulkan > vs-mlrt ONNX Runtime CUDA.
+    # NCNN-Vulkan is frequently 2-20x faster than vsort's ORT CUDA path on hybrid
+    # systems and avoids ORT's CUDA teardown crash on process exit. Force ORT with
+    # LUMA_RIFE_BACKEND=ort if desired.
+    if not hasattr(core, "rife"):
+        for plugin in (
+            sorted(glob.glob("/usr/lib/python3*/site-packages/vapoursynth/plugins/librife.so"))
+            + [
+                "/usr/lib/vapoursynth/librife.so",
+                "/usr/local/lib/vapoursynth/librife.so",
+                "/usr/lib64/vapoursynth/librife.so",
+            ]
+        ):
+            if os.path.isfile(plugin):
+                try:
+                    core.std.LoadPlugin(plugin)
+                    break
+                except Exception:
+                    pass
+    ncnn_model = _find_ncnn_model()
+    force_ort = os.environ.get("LUMA_RIFE_BACKEND", "").strip().lower() in ("ort", "vsmlrt", "cuda")
+    prefer_ncnn = (not hasattr(core, "trt")) and bool(ncnn_model) and hasattr(core, "rife") and not force_ort
+
+    # Tier 1 & 3: vs-mlrt (TensorRT or ONNX Runtime CUDA FP16 + CUDA Graph)
     vsmlrt = None
     if hasattr(core, "trt") or hasattr(core, "ort"):
         try:
@@ -222,7 +261,7 @@ else:
         except Exception:
             vsmlrt = None
 
-    if vsmlrt is not None:
+    if vsmlrt is not None and not prefer_ncnn:
         model_pref = os.environ.get("LUMA_RIFE_MODEL", "auto").strip().lower()
         rife_v2_dir = os.path.join(vsmlrt.models_path, "rife_v2")
         selected_model_name, model_enum = _select_onnx_model(vsmlrt, rife_v2_dir, model_pref)
@@ -299,24 +338,8 @@ else:
                 out.set_output()
                 done = True
 
-    # Tier 3: Cross-vendor NCNN-Vulkan fallback (with 32px border padding + NTSC fractional fps)
+    # Tier 2: Cross-vendor NCNN-Vulkan fallback (with 32px border padding + NTSC fractional fps)
     if not done:
-        if not hasattr(core, "rife"):
-            for plugin in (
-                sorted(glob.glob("/usr/lib/python3*/site-packages/vapoursynth/plugins/librife.so"))
-                + [
-                    "/usr/lib/vapoursynth/librife.so",
-                    "/usr/local/lib/vapoursynth/librife.so",
-                    "/usr/lib64/vapoursynth/librife.so",
-                ]
-            ):
-                if os.path.isfile(plugin):
-                    try:
-                        core.std.LoadPlugin(plugin)
-                        break
-                    except Exception:
-                        pass
-        ncnn_model = _find_ncnn_model()
         if hasattr(core, "rife") and ncnn_model:
             if clip.format is not None and clip.format.color_family != vs.RGB:
                 rgb = core.resize.Bicubic(

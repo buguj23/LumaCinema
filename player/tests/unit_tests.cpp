@@ -1,4 +1,5 @@
 #include "audio/PipeWireController.hpp"
+#include "backend/DirectHdrLauncher.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/MediaHelpers.hpp"
@@ -1100,6 +1101,30 @@ void testVulkanTelemetryVramMath() {
            "VulkanTelemetry::computeAvailableVramMB subtracts process-only VRAM usage from budget");
 }
 
+void testDirectHdrInterpolationFallback() {
+    using L = DirectHdrLauncher;
+    // VapourSynth filters pre-filter the entire GOP before a precise seek; Direct HDR must
+    // default rife/nvof/mvtools to mpv's lightweight oversample interpolation.
+    expect(L::effectiveInterpolationMode("rife", true, true, true, false) == "oversample",
+           "Direct HDR falls back rife -> oversample unless VapourSynth interp is enabled");
+    expect(L::effectiveInterpolationMode("nvof", true, true, true, false) == "oversample",
+           "Direct HDR falls back nvof -> oversample unless VapourSynth interp is enabled");
+    expect(L::effectiveInterpolationMode("mvtools", true, true, true, false) == "oversample",
+           "Direct HDR falls back mvtools -> oversample unless VapourSynth interp is enabled");
+    expect(L::effectiveInterpolationMode("rife", true, true, true, true) == "rife",
+           "Direct HDR honours VapourSynth rife when explicitly opted in and available");
+    expect(L::effectiveInterpolationMode("nvof", false, false, true, true) == "oversample",
+           "Direct HDR falls back nvof when unavailable even with opt-in");
+    expect(L::effectiveInterpolationMode("mvtools", false, true, false, true) == "oversample",
+           "Direct HDR falls back mvtools when unavailable even with opt-in");
+    expect(L::effectiveInterpolationMode("oversample", true, true, true, false) == "oversample",
+           "Direct HDR keeps explicit oversample mode");
+    expect(L::effectiveInterpolationMode("off", true, true, true, false) == "off",
+           "Direct HDR keeps explicit off mode");
+    expect(L::effectiveInterpolationMode("unknown-mode", true, true, true, true) == "off",
+           "Direct HDR normalises unknown interpolation modes to off");
+}
+
 void testPipeWireBs1770Lufs() {
     auto genStereoSine = [](double freqHz, double sampleRate, double amp, int durationMs) {
         const int frames = static_cast<int>(sampleRate * durationMs / 1000.0);
@@ -1153,6 +1178,7 @@ int main(int argc, char *argv[]) {
     testHubClientForgeAndAudioRpcs();
     testDisplayColorProbe();
     testVulkanTelemetryVramMath();
+    testDirectHdrInterpolationFallback();
     testPipeWireBs1770Lufs();
     return g_failures == 0 ? 0 : 1;
 }

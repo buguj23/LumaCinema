@@ -501,15 +501,19 @@ private:
 
     bool ensureVertexBuffer(QRhiCommandBuffer *cb) {
         if (!m_vbuf) {
-            // Fullscreen triangle covering the viewport. UVs are pre-flipped for the
-            // active backend so the fragment shader's (1 - v) always puts the video's
-            // GL-bottom-up row 1 (top) at the logical top of QQuickRhiItem's color buffer.
-            const float vBottom = m_isVulkan ? 0.0f : 1.0f; // NDC y = -1
-            const float vTop = m_isVulkan ? 1.0f : 0.0f;    // NDC y = +1
+            // Fullscreen triangle covering the viewport. The third vertex sits at
+            // NDC y = +3 (twice the viewport height), so its texcoord must be
+            // extrapolated past the top edge so the fragment shader's y-flip
+            // (1 - v) still samples the full texture: Vulkan at NDC y=+3 maps to
+            // v=-1, GL maps to v=+2 (both yield 1-v = 0/1 at the far edge). Without
+            // extrapolation linear interpolation spans only part of the texture
+            // and stretches/crops the video vertically.
+            const float vBottom = m_isVulkan ? 1.0f : 0.0f; // NDC y = -1
+            const float vFarTop = m_isVulkan ? -1.0f : 2.0f; // NDC y = +3 (y=+1 -> 0.0 / 1.0)
             const float verts[12] = {
                 -1.0f, -1.0f, 0.0f, vBottom,
                  3.0f, -1.0f, 2.0f, vBottom,
-                -1.0f,  3.0f, 0.0f, vTop,
+                -1.0f,  3.0f, 0.0f, vFarTop,
             };
             std::memcpy(m_vertexData, verts, sizeof(verts));
             m_vbuf = m_rhi->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer,
