@@ -32,7 +32,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ffmpeg libturbojpeg0 libpng16-16t64 libwebp7
+            ffmpeg libturbojpeg libpng16-16t64 libwebp7
       - name: Unit tests
         run: cargo test
 
