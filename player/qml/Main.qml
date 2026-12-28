@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Effects
 import LumaCinema
 import QtQuick.Window
 import QtQuick.Dialogs
@@ -12,9 +13,9 @@ Window {
     minimumHeight: 600
     // LNX-19: Start hidden so main.cpp calls setGraphicsConfiguration() strictly BEFORE win->show().
     visible: false
-    color: Theme.bgWindow
-    // Native window decorations by default: compositor / WM supplies native rounded corners,
-    // native shadow, native resize & titlebar across KDE, GNOME, XFCE, Hyprland, Niri, Sway and X11 WMs.
+    // Frameless mode uses a transparent surface + rounded alpha mask so the compositor shows
+    // 12px rounded corners on every desktop (KDE/GNOME/wlroots/X11) with our own floating top bar.
+    color: win.framelessRounded ? "transparent" : Theme.bgWindow
     flags: Qt.Window | (nativeWindowFrame ? 0 : Qt.FramelessWindowHint) | (alwaysOnTop ? Qt.WindowStaysOnTopHint : 0)
     title: Player.hasMedia ? (Player.mediaTitle + " — LumaCinema") : "LumaCinema"
 
@@ -24,8 +25,10 @@ Window {
     property string activeSearchQuery: ""
     property string lastLoadedMediaPath: ""
     property bool alwaysOnTop: false
-    property bool nativeWindowFrame: true
+    property bool nativeWindowFrame: false
     property bool isFullscreen: win.visibility === Window.FullScreen
+    readonly property bool framelessRounded: !win.nativeWindowFrame && !win.isFullscreen && win.visibility !== Window.Maximized
+    readonly property real windowCornerRadius: win.framelessRounded ? 12 : 0
 
     // Preserve LibraryView & secondary route states across lazy route switches (P2-04)
     property real savedLibraryScrollY: 0
@@ -367,7 +370,7 @@ Window {
         PipeWire.loudnormEnabled = (Hub.getSetting("loudnorm", "0") === "1")
         PipeWire.soxrEnabled = (Hub.getSetting("soxr", "0") === "1")
         PipeWire.spectrumEnabled = (Hub.getSetting("audioSpectrumEnabled", "1") !== "0")
-        win.nativeWindowFrame = (Hub.getSetting("nativeWindowFrame", "1") !== "0")
+        win.nativeWindowFrame = (Hub.getSetting("nativeWindowFrame", "0") === "1")
         var db = parseFloat(Hub.getSetting("dialogueBoostDb", "0.0"))
         PipeWire.dialogueBoostDb = isNaN(db) ? 0.0 : db
 
@@ -677,6 +680,14 @@ Window {
     Item {
         id: rootScope
         anchors.fill: parent
+        // True rounded-corner alpha mask on the root surface (layer is off in native-frame,
+        // maximized & fullscreen states so video/scroll performance is untouched there).
+        layer.enabled: win.framelessRounded
+        layer.effect: MultiEffect {
+            maskEnabled: true
+            maskSource: windowCornerMask
+            maskThresholdMin: 0.5
+        }
 
         // LAYER 0: PlayerView (MpvVideoItem lazily mounted once engineActive is true + Cinema Curtain Transition)
         PlayerView {
@@ -1543,8 +1554,24 @@ Window {
         z: 100
         anchors.fill: parent
         visible: !win.nativeWindowFrame && !win.isFullscreen
+        radius: win.windowCornerRadius
         color: "transparent"
         border.width: 1
         border.color: Theme.borderSubtle
+    }
+
+    // Offscreen rounded mask source used only while framelessRounded is true (not drawn itself).
+    Item {
+        id: windowCornerMask
+        width: rootScope.width
+        height: rootScope.height
+        visible: false
+        layer.enabled: true
+
+        Rectangle {
+            anchors.fill: parent
+            radius: win.windowCornerRadius
+            color: "white"
+        }
     }
 }

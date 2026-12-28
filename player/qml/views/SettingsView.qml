@@ -8,7 +8,7 @@ Item {
     id: settingsView
     property string activeSection: "appearance"
     property string filterText: ""
-    property bool nativeWindowFrame: true
+    property bool nativeWindowFrame: false
     signal sectionSelected(string section)
     signal confirmResetSettings()
     signal nativeWindowFrameChangeRequested(bool enabled)
@@ -330,8 +330,8 @@ Item {
                                     Column {
                                         id: nativeFrameCol
                                         width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
-                                        Text { text: "系统原生窗口边框与圆角"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
-                                        Text { text: "由桌面合成器 / 窗口管理器绘制原生圆角、阴影与标题栏（适配各发行版与桌面）；关闭后使用无边框沉浸窗口"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                        Text { text: "系统原生窗口边框（标题栏）"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                        Text { text: "默认关闭：无边框 + 自绘顶栏 + 12px 圆角。开启后交由桌面合成器绘制系统标题栏与边框"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                                     }
                                 }
                                 ToggleSwitch {
