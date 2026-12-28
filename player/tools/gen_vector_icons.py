@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build-time VectorIcon generator using Qt 6.12 svgtoqml.
+"""Build-time VectorIcon generator using Qt svgtoqml (Qt 6.7+).
 
 Converts every source SVG in player/icons/ into native QtQuick.Shapes curve-renderer
 ShapePath data and emits a single AOT-friendly VectorIcon.qml. Stroke/fill colors are
@@ -8,6 +8,7 @@ updates with zero SVG parsing, zero rasterization and zero texture uploads.
 """
 import argparse
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -79,12 +80,28 @@ def main():
         svg = icons_dir / f"{name}.svg"
         out = tmp_dir / f"{name}.qml"
         if not out.exists() or out.stat().st_mtime < svg.stat().st_mtime:
-            subprocess.run(
-                [args.svgtoqml, "-c", "-p", str(svg), str(out)],
-                check=True,
+            # svgtoqml on Qt 6.7 constructs a QGuiApplication (requires a QPA platform plugin
+            # even when not opening a window) and only accepts long --curve-renderer /
+            # --optimize-paths flags (-c / -p short aliases were added in a later Qt 6 release).
+            env = dict(os.environ)
+            env.setdefault("QT_QPA_PLATFORM", "offscreen")
+            proc = subprocess.run(
+                [
+                    args.svgtoqml,
+                    "--curve-renderer",
+                    "--optimize-paths",
+                    str(svg),
+                    str(out),
+                ],
+                env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+            if proc.returncode != 0:
+                stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"svgtoqml failed for {svg.name} (exit {proc.returncode}): {stderr}"
+                )
         generated = out.read_text(encoding="utf-8")
         blocks = extract_shape_paths(generated)
         if not blocks:

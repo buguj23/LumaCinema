@@ -32,7 +32,7 @@ pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
 find_program(WAYLAND_SCANNER_EXECUTABLE wayland-scanner)
 
-# Qt 6.12 svgtoqml: precompile VectorIcon SVGs into native QtQuick.Shapes curve-renderer components at build time
+# Qt svgtoqml (6.7+): precompile VectorIcon SVGs into native QtQuick.Shapes curve-renderer components at build time
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_program(SVGTOQML_EXECUTABLE svgtoqml
     HINTS "${Qt6_DIR}/../../../bin" /usr/lib/qt6/bin /usr/lib/x86_64-linux-gnu/qt6/bin)
