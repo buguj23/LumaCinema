@@ -19,7 +19,7 @@
 | P2 长列表异步刷新旧响应覆盖 | 全片库、文件夹、历史、收藏、票夹、片源、设置、分镜、MCP、缓存统计刷新均以递增序号守卫，仅最新请求可写状态与发信号；`resolveAndPlay` 捕获递增序号，丢弃过期回调，并把 `directHdr`、片源与请求头随 signal 绑定，移除 `Main.qml` 的共享 `pendingDirectHdr` 状态 | C++ 测试验证延迟的旧 `history.list` 被丢弃，以及延迟 `sources.resolve_headers` 返回时使用该请求自己的 `directHdr`/sourceId/headers |
 | P2 图片缓存键与显示 P3 目标 | `RoundedImage` 在 URL 追加 `?v=<mtimeMs-size>-<artworkColorGeneration>`，同路径替换文件或显示 P3 目标切换时产生新缓存键；provider 剥离查询串再解析本地路径；`DesktopBridge.fileRevision()` 提供无文件 I/O 的 revision | C++ 测试 `RoundedImageProvider strips cache-key query and rejects missing files` |
 | P2 片库推荐全量排序 | `heroPool` 改为有界 top-8 插入，且输入改为 `MediaLibraryModel.displayItems(0, 600)` 有界切片，不再对完整片库建数组并全量排序；`appendRawItems` 前缀 diff 增量追加，正常续页不发 modelReset；`refreshLibrary` 同筛选路由回访不重复请求；缩略图轮询仅在队列清空时刷新片库，避免 900 ms 周期重置懒加载页；`allLibraryItems` 独立轻量 catalog 刷新，不随分页缩减 | QML 编译/qmllint、Rust/C++ 单测与 E2E 零 QML 告警通过 |
-| P2 CI 依赖声明落后 | 工作流显式安装 Qt 6.12.1（含 GuiPrivate、Multimedia、ShaderTools 与 svgtoqml），补齐 Wayland/EGL/字体/XKB 依赖，并固定拉取 VapourSynth4/VSHelper4 公共头文件供 NVOF 插件编译；为 Rust 测试安装 ffmpeg 与 libturbojpeg/libpng/libwebp，为 color-math 安装 numpy | 已在 GitHub Actions 实际运行：`58fa1e1` 上 C++/Qt 与 Color/打包作业通过，Rust 仅缺图片解码运行库；`8773c6b` 补齐依赖后触发最终验证（结果见文末记录） |
+| P2 CI 依赖声明落后 | 工作流显式安装 Qt 6.12.1（含 GuiPrivate、Multimedia、ShaderTools 与 svgtoqml），补齐 Wayland/EGL/字体/XKB 依赖，并固定拉取 VapourSynth4/VSHelper4 公共头文件供 NVOF 插件编译；为 Rust 测试安装 ffmpeg 与 libturbojpeg/libpng/libwebp，为 color-math 安装 numpy | **GitHub Actions 实际运行通过**：run `52231716685`（`5618fa2`）三作业全部 success（Rust Hub、Color/Packaging、C++/Qt Build & CTest） |
 | P2 遥测后端名称 | `backendMode()` 报告渲染器实际上报的 `embedded-qquickrhi-vulkan-dmabuf16f` / `embedded-qquickrhi-opengl-fbo16f` 等；`FrameTimingBuffer` 注释说明其为 CPU 渲染间隔而非 GPU/呈现时间 | Vulkan、OpenGL、NVOF 视频测试通过 |
 | P3 质量门禁 | `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`ctest` 全部通过 | 见下 |
 | P3 文档与动效遗留 | 修正 `PlayerControlBar`、`GlassIsland`、`ARCHITECTURE.md`、`README.md` 的旧后端/单 pass/“零代价”/MCP 版本表述；票夹首次进入才播放 1.15 s 展陈（后续 220 ms），键盘选择改用 `forceSnap` 不触发装饰波；Ctrl+K 搜索瞬时打开；`PosterCard` 移除指针倾斜与阴影高度动画；`PokerFan` 随机可视化遵循 reducedMotion 且窗口失活暂停；`MusicStage` 黑胶/频谱遵循窗口激活；工坊标题悬浮改为单次 1.6 s；工坊增加“快速封存”路径，使用默认标题与当前/首帧直接保存，并在 reducedMotion 下立即完成；`Theme.durPress` 调整为 115 ms，`IconButton` 释放恢复单独使用 75 ms `durRelease` | qmllint（仅剩 Theme 单例已知误报）与 E2E 零 QML 警告 |
@@ -78,11 +78,15 @@
 3. **God-File 进一步拆分**：`scanner/mod.rs`、`api/mod.rs`、`TicketForgeOverlay.qml`、`MpvPlayerController.cpp` 仍较大，尚未整体重写。
 4. **统一控件与焦点组件**：按钮/开关/Tab 焦点圈定与屏幕阅读器实机验证尚未完成；票夹紧凑列表已补，但统一 Button/Modal 契约仍需提炼。
 5. **玻璃 blur A/B**：已减少隐藏状态更新并提供 HDR 抽屉稳定遮罩，但尚未完成同视频/同窗口下 blur 开/关、DPR、实时背景的帧时间与纹理预算 A/B 测量。
-6. **GitHub Actions 云端执行**：已实际触发并检查云端运行。首次修复后运行（`58fa1e1`，run `52140495233`）中 **C++23 / Qt 6 Build & CTest** 与 **Color Math / Packaging** 作业通过；**Rust Hub** 作业仍有 1 项失败：`imgdecode` 进程内 JPEG 解码测试因 runner 未安装 `libturbojpeg`/`libpng`/`libwebp` 运行时库而失败（`53 passed; 1 failed`）。已在 `8773c6b` 的 CI 工作流为 Rust 作业安装 `ffmpeg libturbojpeg0 libpng16-16t64 libwebp7` 并重新触发；最终运行结果见下方 CI 记录。
+6. **GitHub Actions 云端执行**：已完成实际运行与修复闭环。首次修复后运行（`58fa1e1`，run `52140495233`）中 **C++23 / Qt 6 Build & CTest** 与 **Color Math / Packaging** 作业通过；**Rust Hub** 作业因 runner 缺少进程内图片解码运行时库失败。随后补齐 `ffmpeg libturbojpeg libpng16-16t64 libwebp7`（并修正 Ubuntu noble 包名为 `libturbojpeg`），最终运行 run `52231716685`（`5618fa2`）三作业全部通过。
 
 
 ### GitHub Actions 云端实际执行记录
 
-- 运行链接：<https://github.com/buguj23/LumaCinema/actions/runs/52140495233>（`58fa1e1`，三作业中两通过一失败，失败原因与修复见上）
-- 修复提交：`58fa1e1`（安装 ffmpeg、numpy、VapourSynth4/VSHelper4 头文件，兼容旧 Vulkan 头文件的 `VK_FORMAT_R16G16_S10_5_NV` 别名），`8773c6b`（安装进程内图片解码运行时库）
-- 最终状态：待网络恢复后核对 `8773c6b` 触发的云端运行结果；本地等效 `cargo test`、`ctest`、`verify_e2e.py` 与 `performance_stress.py` 均通过。
+- 中间运行：run `52140495233`（`58fa1e1`）C++/Qt 与 Color/Packaging 通过，Rust 因缺图片解码运行库失败；run `52141381278`（`8773c6b`）Rust 在 apt 安装步骤因包名 `libturbojpeg0` 不存在失败（Ubuntu noble 正确包名为 `libturbojpeg`）。
+- 修复提交：`58fa1e1`（安装 ffmpeg、numpy、VapourSynth4/VSHelper4 头文件，兼容旧 Vulkan 头文件的 `VK_FORMAT_R16G16_S10_5_NV` 别名），`8773c6b`（安装进程内图片解码运行时库），`5618fa2`（修正 `libturbojpeg` 包名）。
+- **最终运行：<https://github.com/buguj23/LumaCinema/actions/runs/52231716685>（`5618fa2`）completed / success，三项作业全部 success：**
+  - Rust Hub (fmt, clippy, test) — success
+  - Color Math, VapourSynth & Freedesktop Lint — success
+  - C++23 / Qt 6 Player Build & CTest — success
+- 本地等效 `cargo test`（54 passed）、`ctest`（2/2）、`verify_e2e.py`、`test_video_rhi.py`（Vulkan/OpenGL）、`test_nvof_player.py`、`test_slow_reader.py` 与 `performance_stress.py` 均通过。
