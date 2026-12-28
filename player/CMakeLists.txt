@@ -1,6 +1,6 @@
 include(GNUInstallDirs)
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS
+find_package(Qt6 6.7 REQUIRED COMPONENTS
     Core
     Gui
     Qml
@@ -12,7 +12,7 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS
     DBus
     Multimedia
 )
-find_package(Qt6 6.8 OPTIONAL_COMPONENTS GuiPrivate)
+find_package(Qt6 6.7 OPTIONAL_COMPONENTS GuiPrivate)
 if(NOT TARGET Qt6::GuiPrivate)
     message(FATAL_ERROR "Qt6 GuiPrivate headers (rhi/qrhi.h) are required for the QQuickRhiItem video pipeline")
 endif()
@@ -22,6 +22,12 @@ find_library(LUMA_GL_LIBRARY NAMES GL REQUIRED)
 find_package(Vulkan REQUIRED)
 
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv>=2.0)
+# LNX-12: mpv.pc Version is libmpv client API version (2.0≈mpv 0.35, 2.2≈0.37, 2.5≈0.40/0.41, 2.6≈0.42),
+# NOT the mpv release version. Log clearly so packagers know what runtime capabilities are present.
+message(STATUS "LumaCinema libmpv client API version: ${MPV_VERSION} (2.0≈mpv 0.35, 2.2≈0.37, 2.5≈0.40/0.41, 2.6≈0.42)")
+if(MPV_VERSION VERSION_LESS "2.2")
+    message(STATUS "LumaCinema notice: libmpv API ${MPV_VERSION} (<2.2 / mpv 0.37) detected; Direct HDR & newer subtitle/HDR options will adapt at runtime")
+endif()
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
 find_program(WAYLAND_SCANNER_EXECUTABLE wayland-scanner)
@@ -59,18 +65,31 @@ else()
 endif()
 
 set(LUMA_WL_PROTO_SRCS "")
+set(LUMA_WL_PROTO_DEFS "")
 set(LUMA_WL_PROTO_DIR "${CMAKE_CURRENT_BINARY_DIR}/wayland_protocols")
-set(_wl_bg_xml "/usr/share/wayland-protocols/staging/ext-background-effect/ext-background-effect-v1.xml")
-set(_wl_idle_xml "/usr/share/wayland-protocols/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml")
-set(_wl_ct_xml "/usr/share/wayland-protocols/staging/content-type/content-type-v1.xml")
-set(_wl_kblur_xml "/usr/share/plasma-wayland-protocols/blur.xml")
 set(LUMA_HAS_WAYLAND_NATIVE FALSE)
 
-if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivate
-   AND EXISTS "${_wl_bg_xml}" AND EXISTS "${_wl_idle_xml}" AND EXISTS "${_wl_ct_xml}" AND EXISTS "${_wl_kblur_xml}")
+if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivate)
+    pkg_get_variable(_wl_proto_datadir wayland-protocols pkgdatadir)
+    if(NOT _wl_proto_datadir)
+        set(_wl_proto_datadir "/usr/share/wayland-protocols")
+    endif()
+    pkg_get_variable(_plasma_wl_datadir plasma-wayland-protocols pkgdatadir)
+    if(NOT _plasma_wl_datadir)
+        set(_plasma_wl_datadir "/usr/share/plasma-wayland-protocols")
+    endif()
+
+    set(_wl_bg_xml "${_wl_proto_datadir}/staging/ext-background-effect/ext-background-effect-v1.xml")
+    set(_wl_idle_xml "${_wl_proto_datadir}/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml")
+    set(_wl_ct_xml "${_wl_proto_datadir}/staging/content-type/content-type-v1.xml")
+    set(_wl_kblur_xml "${_plasma_wl_datadir}/blur.xml")
+
     enable_language(C)
     file(MAKE_DIRECTORY "${LUMA_WL_PROTO_DIR}")
-    function(luma_gen_wl_proto XML_FILE OUT_STEM)
+    function(luma_gen_wl_proto XML_FILE OUT_STEM DEF_MACRO)
+        if(NOT EXISTS "${XML_FILE}")
+            return()
+        endif()
         set(_hdr "${LUMA_WL_PROTO_DIR}/wayland-${OUT_STEM}-client-protocol.h")
         set(_src "${LUMA_WL_PROTO_DIR}/wayland-${OUT_STEM}-protocol.c")
         add_custom_command(
@@ -81,16 +100,26 @@ if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivat
             COMMENT "Generating Wayland client protocol ${OUT_STEM}"
         )
         list(APPEND LUMA_WL_PROTO_SRCS "${_hdr}" "${_src}")
+        list(APPEND LUMA_WL_PROTO_DEFS "${DEF_MACRO}=1")
         set(LUMA_WL_PROTO_SRCS "${LUMA_WL_PROTO_SRCS}" PARENT_SCOPE)
+        set(LUMA_WL_PROTO_DEFS "${LUMA_WL_PROTO_DEFS}" PARENT_SCOPE)
     endfunction()
-    luma_gen_wl_proto("${_wl_bg_xml}" "ext-background-effect-v1")
-    luma_gen_wl_proto("${_wl_idle_xml}" "idle-inhibit-unstable-v1")
-    luma_gen_wl_proto("${_wl_ct_xml}" "content-type-v1")
-    luma_gen_wl_proto("${_wl_kblur_xml}" "kwin-blur")
-    set(LUMA_HAS_WAYLAND_NATIVE TRUE)
+
+    # Probe each Wayland protocol XML independently (LNX-08 / LNX-09):
+    # Hyprland / Niri / Sway / GNOME / Debian / Ubuntu / NixOS keep native idle-inhibit
+    # & content-type even when KDE's plasma-wayland-protocols or ext-background-effect are absent!
+    luma_gen_wl_proto("${_wl_idle_xml}" "idle-inhibit-unstable-v1" "LUMA_HAS_WL_IDLE_INHIBIT")
+    luma_gen_wl_proto("${_wl_ct_xml}" "content-type-v1" "LUMA_HAS_WL_CONTENT_TYPE")
+    luma_gen_wl_proto("${_wl_bg_xml}" "ext-background-effect-v1" "LUMA_HAS_WL_BG_EFFECT")
+    luma_gen_wl_proto("${_wl_kblur_xml}" "kwin-blur" "LUMA_HAS_WL_KWIN_BLUR")
+
+    if(LUMA_WL_PROTO_SRCS)
+        set(LUMA_HAS_WAYLAND_NATIVE TRUE)
+        message(STATUS "LumaCinema native Wayland protocols enabled: ${LUMA_WL_PROTO_DEFS}")
+    endif()
 endif()
 
-qt_standard_project_setup(REQUIRES 6.8)
+qt_standard_project_setup(REQUIRES 6.7)
 
 # Shared core library so both luma-cinema and CTest unit tests link cleanly
 add_library(luma-core STATIC
@@ -258,9 +287,6 @@ add_custom_command(TARGET luma-cinema POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_SOURCE_DIR}/shaders/luma_nvof_interp.vpy"
         "$<TARGET_FILE_DIR:luma-cinema>/shaders/luma_nvof_interp.vpy"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "$<TARGET_FILE:luma_nvof>"
-        "$<TARGET_FILE_DIR:luma-cinema>/$<TARGET_FILE_NAME:luma_nvof>"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_SOURCE_DIR}/shaders/presets"
         "$<TARGET_FILE_DIR:luma-cinema>/shaders/presets"
@@ -278,7 +304,7 @@ target_include_directories(luma-cinema PRIVATE
 )
 if(LUMA_HAS_WAYLAND_NATIVE)
     target_include_directories(luma-cinema PRIVATE "${LUMA_WL_PROTO_DIR}")
-    target_compile_definitions(luma-cinema PRIVATE LUMA_HAS_WAYLAND_NATIVE=1)
+    target_compile_definitions(luma-cinema PRIVATE LUMA_HAS_WAYLAND_NATIVE=1 ${LUMA_WL_PROTO_DEFS})
     target_link_libraries(luma-cinema PRIVATE PkgConfig::WAYLAND_CLIENT Qt6::GuiPrivate)
 endif()
 target_compile_definitions(luma-cinema PRIVATE LUMA_APP_VERSION="${PROJECT_VERSION}")
@@ -303,26 +329,41 @@ target_link_libraries(luma-cinema PRIVATE
 
 target_compile_options(luma-cinema PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
-# VK_NV_optical_flow VapourSynth plugin (hardware optical-flow frame interpolation)
-find_path(VAPOURSYNTH_INCLUDE_DIR vapoursynth/VapourSynth4.h
-    HINTS /usr/include /usr/local/include REQUIRED)
-add_library(luma_nvof SHARED
-    src/nvof/NvOpticalFlow.hpp
-    src/nvof/NvOpticalFlow.cpp
-    src/nvof/VsNvOfPlugin.cpp
-)
-target_include_directories(luma_nvof PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${VAPOURSYNTH_INCLUDE_DIR}
-)
-target_link_libraries(luma_nvof PRIVATE Vulkan::Vulkan)
-find_package(OpenMP)
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(luma_nvof PRIVATE OpenMP::OpenMP_CXX)
+# Optional VK_NV_optical_flow VapourSynth plugin (LNX-02):
+# Gracefully skipped on distros/hardware without VapourSynth4 headers (e.g. Debian/Ubuntu official repos,
+# AMD/Intel/ARM systems) so luma-cinema always configures and builds cleanly everywhere!
+option(ENABLE_NVOF_PLUGIN "Build optional VK_NV_optical_flow VapourSynth plugin" ON)
+if(ENABLE_NVOF_PLUGIN)
+    pkg_check_modules(VAPOURSYNTH QUIET IMPORTED_TARGET vapoursynth)
+    find_path(VAPOURSYNTH_INCLUDE_DIR vapoursynth/VapourSynth4.h
+        HINTS ${VAPOURSYNTH_INCLUDE_DIRS} /usr/include /usr/local/include)
+    if(VAPOURSYNTH_INCLUDE_DIR)
+        add_library(luma_nvof SHARED
+            src/nvof/NvOpticalFlow.hpp
+            src/nvof/NvOpticalFlow.cpp
+            src/nvof/VsNvOfPlugin.cpp
+        )
+        target_include_directories(luma_nvof PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${VAPOURSYNTH_INCLUDE_DIR}
+        )
+        target_link_libraries(luma_nvof PRIVATE Vulkan::Vulkan)
+        find_package(OpenMP)
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(luma_nvof PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+        target_compile_options(luma_nvof PRIVATE -Wall -Wextra -Wno-unused-parameter)
+        set_target_properties(luma_nvof PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN OFF)
+        add_custom_command(TARGET luma-cinema POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:luma_nvof>"
+                "$<TARGET_FILE_DIR:luma-cinema>/$<TARGET_FILE_NAME:luma_nvof>"
+        )
+        install(TARGETS luma_nvof LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/lumacinema)
+    else()
+        message(STATUS "VapourSynth4 headers not found: skipping optional luma_nvof plugin (main player builds normally)")
+    endif()
 endif()
-target_compile_options(luma_nvof PRIVATE -Wall -Wextra -Wno-unused-parameter)
-set_target_properties(luma_nvof PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN OFF)
-install(TARGETS luma_nvof LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/lumacinema)
 
 # Relocatable standard GNUInstallDirs install rules
 install(TARGETS luma-cinema RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -360,7 +401,7 @@ if(BUILD_TESTING)
     target_compile_options(luma_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME luma_unit_tests COMMAND luma_unit_tests)
 
-    find_package(Qt6 6.8 QUIET COMPONENTS QuickTest)
+    find_package(Qt6 6.7 QUIET COMPONENTS QuickTest)
     if(Qt6QuickTest_FOUND)
         add_executable(luma_qml_tests tests/qml_test_main.cpp src/core/AppFonts.hpp)
         target_include_directories(luma_qml_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

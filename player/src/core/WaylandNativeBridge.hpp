@@ -21,6 +21,7 @@ class WaylandNativeBridge : public QObject {
     QML_NAMED_ELEMENT(WaylandBridge)
     Q_PROPERTY(bool active READ active NOTIFY capabilitiesChanged)
     Q_PROPERTY(bool nativeBlurAvailable READ nativeBlurAvailable NOTIFY capabilitiesChanged)
+    Q_PROPERTY(bool nativeBlurActive READ nativeBlurActive NOTIFY capabilitiesChanged)
     Q_PROPERTY(bool idleInhibitAvailable READ idleInhibitAvailable NOTIFY capabilitiesChanged)
     Q_PROPERTY(bool contentTypeAvailable READ contentTypeAvailable NOTIFY capabilitiesChanged)
 
@@ -33,6 +34,7 @@ public:
 
     bool active() const { return m_active; }
     bool nativeBlurAvailable() const { return m_nativeBlurAvailable; }
+    bool nativeBlurActive() const { return m_nativeBlurActive; }
     bool idleInhibitAvailable() const { return m_idleInhibitAvailable; }
     bool contentTypeAvailable() const { return m_contentTypeAvailable; }
 
@@ -44,11 +46,13 @@ signals:
     void capabilitiesChanged();
 
 private:
+    void recomputeCapabilities(bool emitSignal = true);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 
     bool m_active = false;
     bool m_nativeBlurAvailable = false;
+    bool m_nativeBlurActive = false;
     bool m_idleInhibitAvailable = false;
     bool m_contentTypeAvailable = false;
     bool m_videoPlaying = false;

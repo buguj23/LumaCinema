@@ -122,5 +122,68 @@ Item {
             wait(0)
             compare(icon.artReady, false)
         }
+
+        Component {
+            id: keyboardHarnessComp
+            Item {
+                width: 320; height: 140
+                property int parentSpaceCount: 0
+                property int buttonClicks: 0
+                property int toggleCount: 0
+                property string segValue: "a"
+                property alias btn: testBtn
+                property alias sw: testSw
+                property alias seg: testSeg
+
+                Keys.onSpacePressed: parentSpaceCount++
+
+                IconButton {
+                    id: testBtn
+                    x: 8; y: 8
+                    label: "字幕"
+                    onClicked: parent.buttonClicks++
+                }
+                ToggleSwitch {
+                    id: testSw
+                    x: 8; y: 50
+                    onToggled: function(v) { checked = v; parent.toggleCount++ }
+                }
+                SegmentedControl {
+                    id: testSeg
+                    x: 8; y: 90
+                    width: 240; height: 32
+                    currentValue: parent.segValue
+                    options: [
+                        { value: "a", label: "全部" },
+                        { value: "b", label: "未看完" },
+                        { value: "c", label: "已看完" }
+                    ]
+                    onSelected: function(v) { parent.segValue = v }
+                }
+            }
+        }
+
+        function test_p1_08_keyboard_controls_consume_space_and_navigate() {
+            const h = createTemporaryObject(keyboardHarnessComp, host)
+            verify(h !== null)
+
+            // IconButton exposes isInteractiveButton and consumes Space/Return without leaking to parent
+            compare(h.btn.isInteractiveButton, true)
+            h.btn.forceActiveFocus()
+            verify(h.btn.activeFocus)
+            keyClick(Qt.Key_Space)
+            keyClick(Qt.Key_Return)
+            compare(h.buttonClicks, 2)
+            compare(h.parentSpaceCount, 0)
+
+            // ToggleSwitch exposes isInteractiveControl and consumes Space without leaking to parent
+            compare(h.sw.isInteractiveControl, true)
+            h.sw.forceActiveFocus()
+            verify(h.sw.activeFocus)
+            keyClick(Qt.Key_Space)
+            compare(h.sw.checked, true)
+            compare(h.toggleCount, 1)
+            compare(h.parentSpaceCount, 0)
+        }
     }
 }

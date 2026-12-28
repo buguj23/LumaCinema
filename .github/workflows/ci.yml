@@ -24,17 +24,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: hub
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Clippy (-D warnings)
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Install scanner runtime libraries for hub tests
+      - name: Install scanner & io_uring dev/runtime libraries for hub tests
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            pkg-config liburing-dev \
             ffmpeg libturbojpeg libpng16-16t64 libwebp7
-      - name: Unit tests
+          pkg-config --exists liburing
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings, with liburing FFI compiled)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests (with liburing FFI compiled)
         run: cargo test
+      - name: Build release luma-hub for E2E verification
+        run: cargo build --release --bin luma-hub
+      - name: Upload luma-hub artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luma-hub-bin
+          path: hub/target/release/luma-hub
+          retention-days: 1
 
   color-and-packaging:
     name: Color Math, VapourSynth & Freedesktop Lint
@@ -44,12 +54,11 @@ jobs:
       - name: Install validators
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream python3 python3-pip
-          python3 -m pip install --break-system-packages --no-cache-dir numpy
-      - name: Color math & shader matrix verification
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream python3
+      - name: Color math & shader matrix verification (zero-dependency Python stdlib)
         run: python3 tests/test_color_math.py
       - name: VapourSynth script syntax check
-        run: python3 -m py_compile shaders/luma_rife_interp.vpy shaders/luma_mvtools_interp.vpy
+        run: python3 -m py_compile shaders/luma_rife_interp.vpy shaders/luma_mvtools_interp.vpy shaders/luma_nvof_interp.vpy
       - name: Shell script syntax check
         run: bash -n scripts/install-local.sh scripts/run.sh
       - name: Validate Freedesktop desktop & AppStream metainfo
@@ -58,11 +67,19 @@ jobs:
           appstreamcli validate --pedantic --no-net packaging/io.lumacinema.LumaCinema.metainfo.xml
 
   cpp-player:
-    name: C++23 / Qt 6 Player Build & CTest
+    name: C++23 / Qt 6 Player Build, CTest & Headless E2E
+    needs: [rust-hub]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      # Ubuntu 24.04 ships Qt 6.4, below the project's Qt >= 6.8 minimum. Install the
+      - name: Download luma-hub artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: luma-hub-bin
+          path: hub/target/release
+      - name: Make luma-hub executable
+        run: chmod +x hub/target/release/luma-hub
+      # Ubuntu 24.04 ships Qt 6.4, below the project's Qt >= 6.7 minimum. Install the
       # supported Qt 6.12 toolchain explicitly (including private Gui headers and svgtoqml).
       - name: Install Qt 6.12 (with GuiPrivate, QtMultimedia, ShaderTools)
         uses: jurplel/install-qt-action@v4
@@ -70,26 +87,22 @@ jobs:
           version: '6.12.1'
           cache: true
           modules: 'qtmultimedia qtshadertools'
-      - name: Install C++ build, mpv, PipeWire, Wayland, Vulkan & VapourSynth deps
+      - name: Install C++ build, mpv, PipeWire, Wayland, Vulkan & Headless E2E deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config g++ \
             libmpv-dev libpipewire-0.3-dev libvulkan-dev libgl-dev libegl-dev \
             libwayland-dev wayland-protocols \
-            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6
-      - name: Provide VapourSynth4 headers (NVOF plugin compile dependency)
-        # Ubuntu noble has no VapourSynth dev package; pin the public VapourSynth4 API headers.
-        run: |
-          sudo mkdir -p /usr/local/include/vapoursynth
-          for h in VapourSynth4.h VSHelper4.h; do
-            curl -fsSL "https://raw.githubusercontent.com/vapoursynth/vapoursynth/R70/include/${h}" \
-              -o "/tmp/${h}"
-            sudo install -m 0644 "/tmp/${h}" "/usr/local/include/vapoursynth/${h}"
-          done
-      - name: Configure
+            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 \
+            xvfb mesa-vulkan-drivers libgl1-mesa-dri ffmpeg python3
+      - name: Configure (verifies optional NVOF plugin without VapourSynth headers)
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON
       - name: Build
         run: cmake --build build -j"$(nproc)"
-      - name: Run CTest
+      - name: Run CTest (C++ unit tests + QtQuickTest QML suite)
         run: ctest --test-dir build --output-on-failure
+      - name: Run Headless E2E Verification (xvfb + software OpenGL RHI)
+        run: |
+          LIBGL_ALWAYS_SOFTWARE=1 QSG_RHI_BACKEND=opengl QT_QPA_PLATFORM=xcb \
+            xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/verify_e2e.py

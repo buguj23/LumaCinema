@@ -29,6 +29,54 @@ LumaCinema pairs a darkroom and ivory gallery interface (**「光影暗房 · Ci
 - LumaCinema's own source code is licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
 - Bundled third-party GLSL shader presets under [`shaders/presets/`](shaders/presets/UPSTREAM_LICENSES.md) retain their upstream **MIT** and **LGPL-3.0-or-later** licenses; the full LGPLv3 text is included in [`LICENSES/LGPL-3.0-or-later.txt`](LICENSES/LGPL-3.0-or-later.txt).
 
+## Linux Build & Runtime Dependencies
+
+### Minimum Supported Baseline
+
+| Component | Minimum Version | Notes |
+|---|---|---|
+| C++ compiler | GCC 13+ / Clang 17+ (C++23) | With CMake >= 3.24 and Ninja |
+| Rust toolchain | Rust stable (edition 2021) | Builds `luma-hub` daemon |
+| Qt 6 | **>= 6.7** (`Base` + private Gui headers, `Quick`, `Multimedia`, `ShaderTools`, `DBus`, `QuickTest`) | Ubuntu 24.04 ships Qt 6.4 (below minimum); use Qt >= 6.7 via `aqtinstall` or Qt Online Installer on 24.04 |
+| `libmpv` | `mpv.pc >= 2.0` (`mpv >= 0.35`) | Direct HDR adapts CLI flags automatically across mpv 0.35–0.42+ |
+| PipeWire & Vulkan | `libpipewire-0.3`, Vulkan 1.1 headers & ICD | Automatic OpenGL / Mesa llvmpipe fallback when no hardware Vulkan GPU is present |
+| Wayland protocols (optional) | `wayland-client`, `wayland-scanner`, `wayland-protocols` | Each protocol (`idle-inhibit`, `content-type`, `ext-background-effect`, `kwin-blur`) is probed independently so Hyprland, Niri, Sway, GNOME, and KDE all get supported native hints |
+| VapourSynth / NVOF (optional) | `VapourSynth4.h` (`-DENABLE_NVOF_PLUGIN=AUTO`) | Disabled cleanly on non-NVIDIA hosts or distros without VapourSynth dev headers |
+| Python 3 | Python 3.10+ (stdlib only) | Zero external packages (`numpy` is NOT required for `tests/test_color_math.py`) |
+
+### Distro Install Commands
+
+```bash
+# Arch Linux / CachyOS
+sudo pacman -S --needed cmake ninja pkgconf rust \
+  qt6-base qt6-declarative qt6-multimedia qt6-shadertools \
+  mpv pipewire vulkan-headers vulkan-icd-loader libglvnd \
+  wayland wayland-protocols liburing ffmpeg libsecret python
+
+# Debian 13 (trixie) / Ubuntu 26.04+ (resolute)
+# (On Ubuntu 24.04, install Qt >= 6.7 separately because apt ships Qt 6.4.)
+sudo apt-get update && sudo apt-get install -y \
+  cmake ninja-build pkg-config g++ cargo \
+  qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-multimedia-dev qt6-shadertools-dev \
+  libmpv-dev libpipewire-0.3-dev libvulkan-dev libgl-dev libegl-dev \
+  libwayland-dev wayland-protocols liburing-dev ffmpeg libsecret-tools python3
+
+# Fedora 42+
+sudo dnf install -y \
+  cmake ninja-build pkgconf-pkg-config gcc-c++ cargo \
+  qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
+  qt6-qtmultimedia-devel qt6-qtshadertools-devel \
+  mpv-devel pipewire-devel vulkan-headers vulkan-loader-devel mesa-libGL-devel mesa-libEGL-devel \
+  wayland-devel wayland-protocols-devel liburing-devel ffmpeg-free libsecret python3
+```
+
+### Runtime Notes (All Hardware & Desktops)
+
+- **Desktops & Compositors**: First-class support for KDE Plasma, GNOME, **Hyprland**, **Niri**, Sway, and X11/XFCE (idle inhibition chains Wayland `zwp_idle_inhibit_manager_v1`, freedesktop/GNOME/XFCE D-Bus ScreenSaver, and X11 `xdg-screensaver`).
+- **Keyring / Credentials**: Install `libsecret-tools` (`secret-tool`) plus a Secret Service daemon (`gnome-keyring` / `kwallet` / `keepassxc`) for persistent encrypted remote-server credentials. On minimal Wayland setups without a keyring daemon, credentials are kept in session RAM only and are **never** written as plaintext into SQLite.
+- **Hardware Video Decode (Intel / AMD / NVIDIA)**: Install `mesa-va-drivers` / `libva-mesa-driver` (AMD) or `intel-media-va-driver-non-free` (Debian/Ubuntu Intel AV1 VA-API decode; the free driver omits AV1 on Intel Gen12+/Arc).
+- **Optional Motion Interpolation**: Install `vapoursynth` plus `mvtools` (`mvtools.so` / `libmvtools.so`), `vs-mlrt` / RIFE, or NVIDIA `VK_NV_optical_flow` (`libluma_nvof.so`).
+
 ## Build, Test & Install
 
 ```bash
@@ -42,7 +90,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=O
 cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 
-# 3. Color math & shader verification
+# 3. Color math & shader verification (zero external Python dependencies)
 python3 tests/test_color_math.py
 python3 -m py_compile shaders/*.vpy
 

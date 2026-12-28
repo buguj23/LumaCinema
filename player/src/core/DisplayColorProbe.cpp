@@ -8,7 +8,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointF>
+#include <QProcess>
 #include <QScreen>
+#include <QStandardPaths>
 #include <QWindow>
 #include <QtEndian>
 #include <algorithm>
@@ -337,15 +339,71 @@ ChromaticityTriangle DisplayColorProbe::readDrmEdidForConnector(const QString &c
             }
         }
     }
-    // Fallback: first connected output with valid EDID
+    // LNX-13: Only fall back to an unmatched connected output when there is a SINGLE connected monitor
+    // (avoids grabbing laptop eDP-1's EDID when displaying on an external wide-gamut DP-1 monitor!).
+    QStringList connectedEntries;
     for (const QString &entry : entries) {
         QFile st(drmDir.filePath(entry + QStringLiteral("/status")));
         if (st.open(QIODevice::ReadOnly) && st.readAll().trimmed() == "connected") {
+            connectedEntries.append(entry);
+        }
+    }
+    if (connectedEntries.size() == 1) {
+        auto tri = tryEntry(connectedEntries.first());
+        if (tri.valid) return tri;
+    } else if (connectorName.isEmpty()) {
+        for (const QString &entry : connectedEntries) {
             auto tri = tryEntry(entry);
             if (tri.valid) return tri;
         }
     }
     return {};
+}
+
+DisplayColorProbe::SessionColorGate DisplayColorProbe::evaluateSessionColorGate(
+    const QString &platformName,
+    const QString &xdgCurrentDesktop) {
+    SessionColorGate gate;
+    // LNX-13: Strictly trust Qt's active QPA platform — NEVER `|| !WAYLAND_DISPLAY.isEmpty()`
+    // which misclassifies QT_QPA_PLATFORM=xcb / X11 sessions as Wayland!
+    gate.waylandSession = platformName.contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
+    const QString de = xdgCurrentDesktop.toUpper();
+    gate.useKwinConfig = gate.waylandSession && de.contains(QStringLiteral("KDE"));
+    return gate;
+}
+
+QString DisplayColorProbe::readColordIccForConnector(const QString &connectorName) {
+    // LNX-13: Non-KDE desktops (GNOME, XFCE, Cinnamon, Sway/Hyprland/Niri with colord) store
+    // active display ICC profiles in freedesktop colord (`colormgr`).
+    const QString colormgr = QStandardPaths::findExecutable(QStringLiteral("colormgr"));
+    if (colormgr.isEmpty()) return {};
+    QProcess p;
+    p.start(colormgr, {QStringLiteral("get-devices-by-kind"), QStringLiteral("display")});
+    if (!p.waitForFinished(700) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+        return {};
+    }
+    const QString out = QString::fromUtf8(p.readAllStandardOutput());
+    const QStringList blocks = out.split(QStringLiteral("\n\n"), Qt::SkipEmptyParts);
+    QString fallbackIcc;
+    for (const QString &block : blocks) {
+        QString devId;
+        QString iccPath;
+        for (const QString &line : block.split(QLatin1Char('\n'))) {
+            const QString t = line.trimmed();
+            if (t.startsWith(QStringLiteral("Device ID:"))) {
+                devId = t.mid(10).trimmed();
+            } else if (t.startsWith(QStringLiteral("Filename:")) && iccPath.isEmpty()) {
+                const QString cand = t.mid(9).trimmed();
+                if (QFileInfo(cand).isFile()) iccPath = cand;
+            }
+        }
+        if (iccPath.isEmpty()) continue;
+        if (fallbackIcc.isEmpty()) fallbackIcc = iccPath;
+        if (!connectorName.isEmpty() && devId.contains(connectorName, Qt::CaseInsensitive)) {
+            return iccPath;
+        }
+    }
+    return blocks.size() == 1 ? fallbackIcc : QString();
 }
 
 void DisplayColorProbe::readKwinOutputConfig(const QString &connectorName,
@@ -407,8 +465,8 @@ void DisplayColorProbe::refresh() {
     DisplayColorReport rep;
     const bool hasGuiApp = (qobject_cast<QGuiApplication *>(QCoreApplication::instance()) != nullptr);
     const QString platform = hasGuiApp ? QGuiApplication::platformName() : QString();
-    rep.waylandSession = platform.contains(QStringLiteral("wayland"), Qt::CaseInsensitive)
-                         || !qEnvironmentVariable("WAYLAND_DISPLAY").isEmpty();
+    const SessionColorGate gate = evaluateSessionColorGate(platform, qEnvironmentVariable("XDG_CURRENT_DESKTOP"));
+    rep.waylandSession = gate.waylandSession;
 
     QString connector = m_activeConnector;
     if (connector.isEmpty() && hasGuiApp && QGuiApplication::primaryScreen()) {
@@ -416,25 +474,38 @@ void DisplayColorProbe::refresh() {
     }
     rep.connectorName = connector.isEmpty() ? QStringLiteral("Display") : connector;
 
-    // 1. Query KDE Plasma 6 KWin output config (instant zero-subprocess JSON read)
-    QString kwinIcc;
-    QString kwinSource;
-    bool kwinHdr = false;
-    bool kwinWcg = false;
-    readKwinOutputConfig(connector, &kwinIcc, &kwinSource, &kwinHdr, &kwinWcg);
+    // 1. Query KDE Plasma 6 KWin output config ONLY on verified KDE Wayland sessions (LNX-13)
+    QString activeIcc;
+    if (gate.useKwinConfig) {
+        QString kwinIcc;
+        QString kwinSource;
+        bool kwinHdr = false;
+        bool kwinWcg = false;
+        readKwinOutputConfig(connector, &kwinIcc, &kwinSource, &kwinHdr, &kwinWcg);
 
-    rep.hdrEnabled = kwinHdr;
-    rep.wcgEnabled = kwinWcg;
-    const bool kwinUsesIcc = (kwinSource.compare(QStringLiteral("ICC"), Qt::CaseInsensitive) == 0)
-                             && !kwinIcc.isEmpty() && QFileInfo::exists(kwinIcc);
-    rep.compositorManagesColor = rep.waylandSession && (kwinUsesIcc || kwinHdr || kwinWcg);
+        rep.hdrEnabled = kwinHdr;
+        rep.wcgEnabled = kwinWcg;
+        const bool kwinUsesIcc = (kwinSource.compare(QStringLiteral("ICC"), Qt::CaseInsensitive) == 0)
+                                 && !kwinIcc.isEmpty() && QFileInfo::exists(kwinIcc);
+        rep.compositorManagesColor = kwinUsesIcc || kwinHdr || kwinWcg;
+        if (!kwinIcc.isEmpty() && QFileInfo::exists(kwinIcc)) {
+            activeIcc = kwinIcc;
+        }
+    } else {
+        // Non-KDE desktop (GNOME / Hyprland / Niri / Sway / XFCE / X11):
+        // Never leak stale kwinoutputconfig.json! Consult freedesktop colord for ICC profile.
+        rep.hdrEnabled = false;
+        rep.wcgEnabled = false;
+        rep.compositorManagesColor = false;
+        activeIcc = readColordIccForConnector(connector);
+    }
 
     // 2. Parse active ICC profile if present, and ALSO read hardware EDID
     ParsedIccProfile icc;
-    if (!kwinIcc.isEmpty() && QFileInfo::exists(kwinIcc)) {
-        icc = parseIccFile(kwinIcc);
-        rep.iccPath = kwinIcc;
-        rep.iccDescription = !icc.description.isEmpty() ? icc.description : QFileInfo(kwinIcc).completeBaseName();
+    if (!activeIcc.isEmpty() && QFileInfo::exists(activeIcc)) {
+        icc = parseIccFile(activeIcc);
+        rep.iccPath = activeIcc;
+        rep.iccDescription = !icc.description.isEmpty() ? icc.description : QFileInfo(activeIcc).completeBaseName();
     }
 
     const ChromaticityTriangle edidTri = readDrmEdidForConnector(connector);

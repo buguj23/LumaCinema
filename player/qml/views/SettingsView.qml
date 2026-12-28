@@ -696,8 +696,26 @@ Item {
                             Column {
                                 id: pb4Col; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                                 width: Math.max(120, parent.width - 68)
-                                Text { text: "硬件视频解码 (NVDEC / Vulkan Video)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
-                                Text { text: "关闭后切至 CPU 软解，可用于排查异常片源"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                Text {
+                                    text: Vulkan.isNvidiaPrimary
+                                          ? "硬件视频解码 (NVDEC / Vulkan Video)"
+                                          : "硬件视频解码 (VA-API / Vulkan Video)"
+                                    color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap
+                                }
+                                Text {
+                                    text: {
+                                        var base = Player.hwdecEnabled
+                                            ? (Player.hwdecReason && Player.hwdecReason.length > 0
+                                                   ? ("当前策略：" + Player.hwdecReason)
+                                                   : "关闭后切至 CPU 软解，可用于排查异常片源")
+                                            : "已手动关闭硬解，当前使用 CPU 软解"
+                                        if (Vulkan.vaapiDriverHint && Vulkan.vaapiDriverHint.length > 0) {
+                                            base += " · " + Vulkan.vaapiDriverHint
+                                        }
+                                        return base
+                                    }
+                                    color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap
+                                }
                             }
                             ToggleSwitch { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; checked: Player.hwdecEnabled; onToggled: function(v) { Player.setHwdecEnabled(v); Hub.setSetting("hwdecEnabled", v ? "1" : "0") } }
                         }
@@ -1120,13 +1138,22 @@ Item {
                         }
                         Text { text: "主显卡: " + (Vulkan.primaryGpuName || "检测中") + (Vulkan.driverInfo.length > 0 ? (" (" + Vulkan.driverInfo + ")") : ""); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                         Text { text: "显存占用: " + (Vulkan.vramTotalMB > 0 ? (Math.round(Vulkan.vramUsedMB) + " / " + Math.round(Vulkan.vramTotalMB) + " MB · 可用 " + Math.round(Vulkan.vramAvailableMB) + " MB · 档位 " + Vulkan.budgetTier) : "未检测到独立显存 / 共享内存"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                        Text { text: "硬解分流: " + (Vulkan.supportsVulkanVideo ? ("Direct HDR 下 HEVC/AV1" + (Vulkan.supportsVkVp9 ? "/VP9" : "") + " 走 Vulkan Video，H.264 走 NVDEC") : "NVDEC / VA-API"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                        Text {
+                            text: "硬解分流: " + (Vulkan.supportsVulkanVideo
+                                ? ("Direct HDR 下 HEVC/AV1" + (Vulkan.supportsVkVp9 ? "/VP9" : "")
+                                   + " 走 Vulkan Video，H.264 走 " + (Vulkan.isNvidiaPrimary ? "NVDEC" : "VA-API"))
+                                : (Vulkan.isNvidiaPrimary ? "NVDEC / CUDA" : "VA-API"))
+                                + (Vulkan.vaapiDriverHint && Vulkan.vaapiDriverHint.length > 0 ? (" · " + Vulkan.vaapiDriverHint) : "")
+                            color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap
+                        }
                         Text { text: "计算特性: DP4a " + (Vulkan.dp4aSupported ? "就绪" : "不可用") + " · Optical Flow " + (Vulkan.supportsNvOpticalFlow ? "就绪" : "无") + " · PresentTiming " + (Vulkan.supportsPresentTiming ? "就绪" : "无") + " · RIFE " + (Player.rifeAvailable ? "就绪" : "未装") + " · MVTools " + (Player.mvtoolsAvailable ? "就绪" : "未装") + " · NVOF " + (Player.nvofAvailable ? "就绪" : "未装"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                         Text {
                             visible: !!WaylandBridge
                             text: "Wayland 协议: 休眠抑制 " + (WaylandBridge && WaylandBridge.idleInhibitAvailable ? "就绪" : "回退 DBus")
                                   + " · 视频内容标记 " + (WaylandBridge && WaylandBridge.contentTypeAvailable ? "就绪" : "无")
-                                  + " · 合成器背景模糊 " + (WaylandBridge && WaylandBridge.nativeBlurAvailable ? "就绪" : "无")
+                                  + " · 合成器背景模糊 " + (WaylandBridge && WaylandBridge.nativeBlurActive
+                                                        ? "已启用"
+                                                        : (WaylandBridge && WaylandBridge.nativeBlurAvailable ? "协议支持（应用未启用）" : "无"))
                             color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap
                         }
                     }

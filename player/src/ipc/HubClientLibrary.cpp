@@ -43,11 +43,10 @@ void HubClient::fetchLibraryPage(uint64_t seq, bool append) {
     if (!m_lastLibFilter.isEmpty()) params[QStringLiteral("filter")] = m_lastLibFilter;
     if (!m_lastLibFolder.isEmpty()) params[QStringLiteral("folder")] = m_lastLibFolder;
     const QString rawSort = m_libraryModel ? m_libraryModel->sortBy() : QStringLiteral("recent");
-    const bool spectrumSort = rawSort == QStringLiteral("spectrum");
     params[QStringLiteral("limit")] = kLibraryPageSize;
     params[QStringLiteral("summary")] = true;
-    params[QStringLiteral("sort")] = spectrumSort ? QStringLiteral("recent") : rawSort;
-    params[QStringLiteral("asc")] = spectrumSort ? false : (m_libraryModel && m_libraryModel->sortAsc());
+    params[QStringLiteral("sort")] = rawSort;
+    params[QStringLiteral("asc")] = (m_libraryModel && m_libraryModel->sortAsc());
     if (append) params[QStringLiteral("cursor")] = m_libraryNextCursor;
 
     m_libraryLoading = true;
@@ -81,7 +80,8 @@ void HubClient::fetchLibraryPage(uint64_t seq, bool append) {
                      }
                      emit libraryPageStateChanged();
                      emit libraryChanged();
-                 });
+                 },
+                 [this, seq]() { return !m_libRequest.isCurrent(seq); });
 }
 
 void HubClient::refreshCurrentLibrary() {

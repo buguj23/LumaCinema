@@ -19,6 +19,8 @@ Item {
     property bool fullWidth: false
     property int buttonHeight: compact ? 30 : 34
 
+    readonly property bool isInteractiveButton: true
+
     signal clicked()
 
     implicitHeight: buttonHeight
@@ -27,9 +29,24 @@ Item {
     activeFocusOnTab: enabled
     Accessible.role: Accessible.Button
     Accessible.name: label.length > 0 ? label : (tooltip.length > 0 ? tooltip : iconName)
-    Keys.onReturnPressed: if (btn.enabled) btn.clicked()
-    Keys.onEnterPressed: if (btn.enabled) btn.clicked()
-    Keys.onSpacePressed: if (btn.enabled) btn.clicked()
+    Keys.onReturnPressed: function(event) {
+        if (btn.enabled) {
+            btn.clicked()
+            event.accepted = true
+        }
+    }
+    Keys.onEnterPressed: function(event) {
+        if (btn.enabled) {
+            btn.clicked()
+            event.accepted = true
+        }
+    }
+    Keys.onSpacePressed: function(event) {
+        if (btn.enabled) {
+            btn.clicked()
+            event.accepted = true
+        }
+    }
     Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
 
     readonly property color fgColor: {

@@ -189,6 +189,43 @@ fn strict_public_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+fn is_lan_only_domain(host: &str) -> bool {
+    let low = host.trim_end_matches('.').to_ascii_lowercase();
+    !low.is_empty()
+        && (!low.contains('.') || low.ends_with(".lan") || low.ends_with(".localdomain"))
+}
+
+/// Returns true for loopback, RFC1918, CGNAT, link-local, ULA, `.local`/`.internal`/
+/// `.home.arpa`/`.lan`/`.localdomain`, and single-label LAN hostnames so NAS/WebDAV/
+/// Jellyfin/Emby credentials NEVER leak to `HTTP_PROXY` / `HTTPS_PROXY` (LNX-06).
+pub fn should_bypass_proxy(url: &Url) -> bool {
+    if is_private_or_loopback_host(url) {
+        return true;
+    }
+    matches!(url.host(), Some(url::Host::Domain(d)) if is_lan_only_domain(d))
+}
+
+fn has_proxy_env() -> bool {
+    [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+}
+
+fn format_http_status_err(prefix: &str, status: reqwest::StatusCode) -> String {
+    if (status.as_u16() == 502 || status.as_u16() == 407) && has_proxy_env() {
+        format!("{prefix} HTTP {status}（检测到系统代理，请检查代理状态或 NO_PROXY 绕过设置）")
+    } else {
+        format!("{prefix} HTTP {status}")
+    }
+}
+
 fn shared_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -200,6 +237,28 @@ fn shared_client() -> &'static reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+fn direct_lan_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(12))
+            .pool_max_idle_per_host(4)
+            .redirect(ssrf_safe_redirect_policy())
+            .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn client_for_url(raw_url: &str) -> &'static reqwest::Client {
+    if Url::parse(raw_url.trim()).is_ok_and(|u| should_bypass_proxy(&u)) {
+        direct_lan_client()
+    } else {
+        shared_client()
+    }
 }
 
 fn public_fetch_client() -> &'static reqwest::Client {
@@ -341,8 +400,8 @@ pub fn auth_headers_for_source(src: &RemoteSource, target_url: &str) -> Vec<Stri
 }
 
 pub async fn test_source(src: &RemoteSource) -> Result<String, String> {
-    let client = shared_client();
     let base = src.url.trim_end_matches('/');
+    let client = client_for_url(base);
 
     match src.protocol.as_str() {
         "webdav" => {
@@ -357,7 +416,7 @@ pub async fn test_source(src: &RemoteSource) -> Result<String, String> {
             if resp.status().is_success() || resp.status().as_u16() == 207 {
                 Ok("WebDAV 连接正常 (207 Multi-Status)".into())
             } else {
-                Err(format!("WebDAV HTTP {}", resp.status()))
+                Err(format_http_status_err("WebDAV", resp.status()))
             }
         }
         "jellyfin" | "emby" => {
@@ -398,10 +457,9 @@ pub async fn test_source(src: &RemoteSource) -> Result<String, String> {
                     src.protocol.to_uppercase()
                 ))
             } else {
-                Err(format!(
-                    "{} HTTP {}",
-                    src.protocol.to_uppercase(),
-                    info_resp.status()
+                Err(format_http_status_err(
+                    &src.protocol.to_uppercase(),
+                    info_resp.status(),
                 ))
             }
         }
@@ -410,7 +468,7 @@ pub async fn test_source(src: &RemoteSource) -> Result<String, String> {
             if resp.status().is_success() || resp.status().as_u16() == 405 {
                 Ok("HTTP 源可达".into())
             } else {
-                Err(format!("HTTP {}", resp.status()))
+                Err(format_http_status_err("HTTP", resp.status()))
             }
         }
         other => Err(format!(
@@ -475,8 +533,8 @@ async fn discover_jellyfin_user_id(
 }
 
 pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<RemoteEntry>, String> {
-    let client = shared_client();
     let base = src.url.trim_end_matches('/');
+    let client = client_for_url(base);
 
     match src.protocol.as_str() {
         "webdav" => {
@@ -494,7 +552,10 @@ pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<Remo
             }
             let resp = req.send().await.map_err(|e| e.to_string())?;
             if !resp.status().is_success() && resp.status().as_u16() != 207 {
-                return Err(format!("WebDAV PROPFIND failed: HTTP {}", resp.status()));
+                return Err(format_http_status_err(
+                    "WebDAV PROPFIND failed:",
+                    resp.status(),
+                ));
             }
             let bytes = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await?;
             let xml =
@@ -1031,6 +1092,7 @@ mod tests {
             username: "u".into(),
             secret: "p".into(),
             has_secret: true,
+            secret_storage: "keyring".into(),
             online: true,
             last_error: String::new(),
         };
@@ -1194,6 +1256,82 @@ mod tests {
                 &[SocketAddr::from(([93, 184, 216, 34], 0))]
             )
             .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn lnx_06_lan_urls_bypass_proxy_and_connect_directly() {
+        for lan in [
+            "http://192.168.123.46:5005/webdav/",
+            "http://10.0.0.5:8096/",
+            "http://172.16.4.2:5244/dav",
+            "http://127.0.0.1:8080/dav",
+            "http://169.254.1.10/dav",
+            "http://100.64.0.2:8096/",
+            "http://[::1]:5244/dav",
+            "http://[fd00::42]:8096/",
+            "http://localhost:5244/dav",
+            "http://nas.local:5005/webdav",
+            "http://jellyfin.lan:8096/",
+            "http://mynas:5005/webdav",
+        ] {
+            let u = Url::parse(lan).unwrap();
+            assert!(
+                should_bypass_proxy(&u),
+                "LNX-06: LAN URL must bypass system proxy: {lan}"
+            );
+        }
+        for public in [
+            "https://webdav.example.com/dav",
+            "https://93.184.216.34:8443/dav",
+            "https://media.cloud-provider.org/jellyfin",
+        ] {
+            let u = Url::parse(public).unwrap();
+            assert!(
+                !should_bypass_proxy(&u),
+                "LNX-06: Public URL should respect system proxy: {public}"
+            );
+        }
+
+        // Real direct-LAN WebDAV PROPFIND against loopback mock server (must succeed with 207
+        // directly even if the host environment has HTTP_PROXY/HTTPS_PROXY set!)
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp =
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                return req;
+            }
+            String::new()
+        });
+
+        let src = RemoteSource {
+            id: 7,
+            name: "LAN NAS".into(),
+            protocol: "webdav".into(),
+            url: format!("http://{addr}/webdav"),
+            username: "nasuser".into(),
+            secret: "LanSecretPass999".into(),
+            has_secret: true,
+            secret_storage: "memory".into(),
+            online: false,
+            last_error: String::new(),
+        };
+        let res = test_source(&src).await;
+        assert!(
+            res.is_ok(),
+            "Direct LAN WebDAV probe should bypass any env HTTP_PROXY: {res:?}"
+        );
+        let raw_req = srv.await.unwrap();
+        assert!(
+            raw_req.starts_with("PROPFIND /webdav/ HTTP/"),
+            "Expected origin-form direct PROPFIND request, got: {raw_req}"
         );
     }
 }

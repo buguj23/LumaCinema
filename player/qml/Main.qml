@@ -10,7 +10,8 @@ Window {
     height: 780
     minimumWidth: 960
     minimumHeight: 600
-    visible: true
+    // LNX-19: Start hidden so main.cpp calls setGraphicsConfiguration() strictly BEFORE win->show().
+    visible: false
     color: Theme.bgWindow
     flags: Qt.Window | Qt.FramelessWindowHint | (alwaysOnTop ? Qt.WindowStaysOnTopHint : 0)
     title: Player.hasMedia ? (Player.mediaTitle + " — LumaCinema") : "LumaCinema"
@@ -23,11 +24,36 @@ Window {
     property bool alwaysOnTop: false
     property bool isFullscreen: win.visibility === Window.FullScreen
 
-    // Preserve LibraryView state across lazy route switches (scroll position & active Hero index)
+    // Preserve LibraryView & secondary route states across lazy route switches (P2-04)
     property real savedLibraryScrollY: 0
     property int savedHeroIndex: 0
     property real libraryScrollY: 0
     property bool libraryWarmed: currentRoute === "library"
+
+    // Bounded LRU warm cache (max 2 secondary routes) + persistent state snapshot for HistoryView
+    property var warmSecondaryRoutes: []
+    property string savedHistoryStatusFilter: "all"
+    property string savedHistorySearchFilter: ""
+    property real savedHistoryScrollY: 0
+    property double lastHistoryRefreshMs: 0
+
+    function touchWarmRoute(route) {
+        if (route !== "history" && route !== "favorites" && route !== "tickets"
+                && route !== "servers" && route !== "iptv" && route !== "settings") {
+            return
+        }
+        let next = [route]
+        for (let i = 0; i < warmSecondaryRoutes.length; ++i) {
+            if (warmSecondaryRoutes[i] !== route && next.length < 2) {
+                next.push(warmSecondaryRoutes[i])
+            }
+        }
+        warmSecondaryRoutes = next
+    }
+
+    function isRouteWarm(route) {
+        return currentRoute === route || warmSecondaryRoutes.indexOf(route) >= 0
+    }
 
     property string activeSettingsSection: "appearance"
     property string toastText: ""
@@ -38,28 +64,40 @@ Window {
     function syncRouteData(route) {
         if (!Hub.connected) return
         if (route === "library") {
+            // P2-04: Only refresh what library actually needs; NEVER pull 1 MiB history.list or tickets.list here!
             Hub.refreshLibrary(activeSearchQuery, activeLibFilter, activeFolderFilter)
             Hub.refreshFolders()
-            Hub.refreshHistory()
-            Hub.refreshTickets()
         } else if (route === "favorites") {
             Hub.refreshFavorites()
         } else if (route === "tickets") {
             Hub.refreshTickets()
+            Hub.refreshScrapbook()
         } else if (route === "history") {
-            Hub.refreshHistory()
+            const nowMs = Date.now()
+            const qSync = Hub.historyQuery === savedHistorySearchFilter.trim()
+                     && Hub.historyStatusFilter === savedHistoryStatusFilter
+            const fresh = lastHistoryRefreshMs > 0 && (nowMs - lastHistoryRefreshMs) < 5000 && qSync
+            if (!fresh) {
+                lastHistoryRefreshMs = nowMs
+                Hub.refreshHistory(savedHistorySearchFilter, savedHistoryStatusFilter)
+            }
         } else if (route === "servers") {
             Hub.refreshSources()
+            if (!Hub.browseEntries || Hub.browseEntries.length === 0) {
+                Hub.browseFolder(Hub.browsePath)
+            }
         } else if (route === "iptv") {
             Hub.refreshIptv("", "")
         } else if (route === "settings") {
             Hub.refreshMcpInfo()
+            Hub.refreshCacheStats()
         }
     }
 
     // Pause background video when leaving "player" — NEVER pause background Hi-Res audio playback!
     onCurrentRouteChanged: {
         if (currentRoute === "library") libraryWarmed = true
+        touchWarmRoute(currentRoute)
         if (currentRoute !== "player" && Player.hasMedia && !Player.paused && !Player.directHdrActive && !Player.isAudioOnly) {
             Player.setPaused(true)
         }
@@ -91,10 +129,24 @@ Window {
         Qt.callLater(function() { forgeLoader.active = false })
     }
 
+    readonly property bool focusOnInteractiveButton: {
+        const f = win.activeFocusItem
+        if (!f) return false
+        return Boolean((f.hasOwnProperty("isInteractiveButton") && f["isInteractiveButton"])
+                       || (f.hasOwnProperty("isInteractiveControl") && f["isInteractiveControl"]))
+    }
+
+    readonly property bool playerOverlayOpen: win.currentRoute === "player"
+                                           && (playerView.activeDrawer !== ""
+                                               || playerView.moreMenuOpen
+                                               || playerView.contextMenuOpen)
+
     readonly property bool anyModalOpen: confirmDlg.open
                                       || win.forgeOpen
                                       || openUrlModal.open
                                       || ctxMenu.open
+                                      || topBarShell.searchDropOpen
+                                      || playerSearchOverlay.open
                                       || (libItem ? (libItem.detailOpen || libItem.showcaseOpen) : false)
                                       || (favItem ? favItem.detailOpen : false)
                                       || (ticketsItem ? ticketsItem.showcaseOpen : false)
@@ -102,6 +154,7 @@ Window {
     readonly property bool playerShortcutsReady: win.currentRoute === "player"
                                               && !win.isEditingText
                                               && !win.anyModalOpen
+                                              && !win.playerOverlayOpen
 
     function showToast(msg, isErr) {
         toastText = msg
@@ -310,6 +363,7 @@ Window {
         PipeWire.nightModeEnabled = (Hub.getSetting("nightMode", "0") === "1")
         PipeWire.loudnormEnabled = (Hub.getSetting("loudnorm", "0") === "1")
         PipeWire.soxrEnabled = (Hub.getSetting("soxr", "0") === "1")
+        PipeWire.spectrumEnabled = (Hub.getSetting("audioSpectrumEnabled", "1") !== "0")
         var db = parseFloat(Hub.getSetting("dialogueBoostDb", "0.0"))
         PipeWire.dialogueBoostDb = isNaN(db) ? 0.0 : db
 
@@ -340,6 +394,12 @@ Window {
         target: Hub
         function onSettingsLoaded() { win.applyPersistedSettings() }
         function onToastMessage(msg, isError) { win.showToast(msg, isError) }
+        function onHistoryRemoved(path, snapshot) {
+            var title = (snapshot && snapshot.title) ? snapshot.title : "该条记录"
+            win.showUndoToast("已移除「" + title + "」的观看记录", "撤销", function() {
+                Hub.restoreHistory(snapshot)
+            })
+        }
         function onResolvedStreamReady(path, resumeSec, title, httpHeaders, sourceId, directHdr) {
             win.openAndPlay(path, resumeSec, !!directHdr, title, httpHeaders, sourceId, false)
         }
@@ -455,13 +515,40 @@ Window {
         }
     }
 
+    function handleQuickJumpDialogue(hit) {
+        if (!hit || !hit.mediaPath) return
+        if (Player.hasMedia && Player.currentPath === hit.mediaPath) {
+            Player.seekAbsolute(Number(hit.startSec || 0))
+            if (win.currentRoute !== "player") win.currentRoute = "player"
+        } else {
+            win.playMediaSmart(hit.mediaPath, Number(hit.startSec || 0), false, hit.title || "", hit.sourceId || 0)
+        }
+        win.showToast("台词瞬移 ↦ " + Theme.formatTime(hit.startSec || 0), false)
+    }
+
+    function handleGlobalCommand(cmdId) {
+        if (cmdId === "open_file") fileDialog.open()
+        else if (cmdId === "open_url") openUrlModal.showModal()
+        else if (cmdId === "index_dialogues") { Hub.indexDialogues(); win.showToast("正在扫描片库字幕建立台词索引…", false) }
+        else if (cmdId === "theme_dark") { Theme.applyThemePreference("dark", Desktop.systemDark); Hub.setSetting("themePreference", "dark"); Hub.setSetting("darkMode", "1") }
+        else if (cmdId === "theme_light") { Theme.applyThemePreference("light", Desktop.systemDark); Hub.setSetting("themePreference", "light"); Hub.setSetting("darkMode", "0") }
+        else if (cmdId === "route_settings_shortcuts") { win.activeSettingsSection = "shortcuts"; win.currentRoute = "settings" }
+        else if (cmdId === "route_settings_hw") { win.activeSettingsSection = "library"; win.currentRoute = "settings" }
+        else if (cmdId === "route_settings_ai") { win.activeSettingsSection = "ai"; win.currentRoute = "settings" }
+    }
+
     // Window-level Cinema Keyboard Shortcuts
     Shortcut {
         sequence: "Ctrl+K"
-        enabled: !win.anyModalOpen
+        enabled: !confirmDlg.open && !win.forgeOpen && !openUrlModal.open && !ctxMenu.open
         onActivated: {
-            if (win.currentRoute === "player") win.currentRoute = "library"
-            topBarShell.focusSearchInput()
+            if (win.currentRoute === "player") {
+                // P1-05: Keep playing in-place; open cross-route search overlay above PlayerView!
+                if (playerSearchOverlay.open) playerSearchOverlay.closeOverlay()
+                else playerSearchOverlay.openOverlay()
+            } else {
+                topBarShell.focusSearchInput()
+            }
         }
     }
     Shortcut {
@@ -474,10 +561,10 @@ Window {
         enabled: !win.anyModalOpen
         onActivated: openUrlModal.showModal()
     }
-    Shortcut { sequence: "Shift+I";     enabled: win.playerShortcutsReady; onActivated: playerView.showStatsOverlay = !playerView.showStatsOverlay }
+    Shortcut { sequence: "Shift+I";     enabled: win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen; onActivated: playerView.showStatsOverlay = !playerView.showStatsOverlay }
     Shortcut { sequence: "PgUp";        enabled: win.playerShortcutsReady; onActivated: { if (Player.isLiveStream) Player.playPrevInQueue(); else Player.prevChapter() } }
     Shortcut { sequence: "PgDown";      enabled: win.playerShortcutsReady; onActivated: { if (Player.isLiveStream) Player.playNextInQueue(); else Player.nextChapter() } }
-    Shortcut { sequence: "Space";       enabled: win.playerShortcutsReady; onActivated: { Player.togglePause(); playerView.pokeChrome() } }
+    Shortcut { sequence: "Space";       enabled: win.playerShortcutsReady && !win.focusOnInteractiveButton; onActivated: { Player.togglePause(); playerView.pokeChrome() } }
     Shortcut { sequence: "K";           enabled: win.playerShortcutsReady; onActivated: { Player.togglePause(); playerView.pokeChrome() } }
     Shortcut { sequence: "J";           enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec); playerView.triggerSeekFlash(-Player.seekStepSec); playerView.pokeChrome() } }
     Shortcut { sequence: "L";           enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(Player.seekStepSec); playerView.triggerSeekFlash(Player.seekStepSec); playerView.pokeChrome() } }
@@ -494,9 +581,9 @@ Window {
     Shortcut { sequence: "Backspace";   enabled: win.playerShortcutsReady; onActivated: { Player.setSpeed(1.0); playerView.pokeChrome() } }
     Shortcut { sequence: "F";           enabled: win.playerShortcutsReady; onActivated: win.toggleFullscreenMode() }
     Shortcut { sequence: "M";           enabled: win.playerShortcutsReady; onActivated: { Player.setMuted(!Player.muted); playerView.pokeChrome() } }
-    Shortcut { sequence: "I";           enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("info") }
-    Shortcut { sequence: "H";           enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("hdr") }
-    Shortcut { sequence: "P";           enabled: win.playerShortcutsReady; onActivated: playerView.toggleDrawer("queue") }
+    Shortcut { sequence: "I";           enabled: win.playerShortcutsReady || (win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen && playerView.activeDrawer === "info"); onActivated: playerView.toggleDrawer("info") }
+    Shortcut { sequence: "H";           enabled: win.playerShortcutsReady || (win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen && playerView.activeDrawer === "hdr"); onActivated: playerView.toggleDrawer("hdr") }
+    Shortcut { sequence: "P";           enabled: win.playerShortcutsReady || (win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen && playerView.activeDrawer === "queue"); onActivated: playerView.toggleDrawer("queue") }
     Shortcut { sequence: "B";           enabled: win.playerShortcutsReady; onActivated: { Player.setAbSplitEnabled(!Player.abSplitEnabled); playerView.pokeChrome() } }
     Shortcut { sequence: "Shift+L";     enabled: win.playerShortcutsReady; onActivated: { Player.cycleAbLoop(); playerView.pokeChrome() } }
     Shortcut { sequence: "Alt+L";       enabled: win.playerShortcutsReady; onActivated: { Player.clearAbLoop(); playerView.pokeChrome() } }
@@ -534,11 +621,24 @@ Window {
             if (win.forgeOpen) { win.dismissTicketForge(); return }
             if (openUrlModal.open) { openUrlModal.open = false; return }
             if (ctxMenu.open) { ctxMenu.dismiss(); return }
+            if (playerSearchOverlay.open) { playerSearchOverlay.closeOverlay(); return }
+            if (topBarShell.searchDropOpen) { topBarShell.closeSearch(); return }
             if (libItem && libItem.showcaseOpen) { libItem.closeShowcase(); return }
             if (libItem && libItem.detailOpen) { libItem.closeDetail(); return }
             if (libItem && libItem.popoversOpen) { libItem.closePopovers(); return }
             if (favItem && favItem.detailOpen) { favItem.closeDetail(); return }
             if (ticketsItem && ticketsItem.showcaseOpen) { ticketsItem.closeShowcase(); return }
+            if (win.currentRoute === "library" && (win.activeSearchQuery.length > 0 || topBarShell.searchText.length > 0)) {
+                topBarShell.clearSearch()
+                win.activeSearchQuery = ""
+                Hub.refreshLibrary("", win.activeLibFilter, win.activeFolderFilter)
+                return
+            }
+            if (win.currentRoute === "iptv" && topBarShell.searchText.length > 0) {
+                topBarShell.clearSearch()
+                if (iptvLoader.item) iptvLoader.item.applyExternalSearch("")
+                return
+            }
             if (win.currentRoute === "player") {
                 if (playerView.activeDrawer !== "" || playerView.contextMenuOpen || playerView.showStatsOverlay || playerView.moreMenuOpen) {
                     playerView.closeAllOverlays()
@@ -551,8 +651,8 @@ Window {
 
     FileDialog {
         id: fileDialog
-        title: "选择视频、音频或蓝光 ISO 文件"
-        nameFilters: ["Media Files (*.mkv *.mp4 *.m4v *.mov *.ts *.m2ts *.webm *.avi *.iso *.flac *.wav *.mp3 *.opus *.aac *.m4a)", "All Files (*)"]
+        title: "选择本地视频或音频文件"
+        nameFilters: ["Media Files (*.mkv *.mp4 *.m4v *.mov *.ts *.m2ts *.webm *.avi *.flac *.wav *.mp3 *.opus *.aac *.m4a)", "All Files (*)"]
         onAccepted: win.openAndPlay(selectedFile.toString(), 0, false, "", [], 0, false)
     }
 
@@ -580,7 +680,9 @@ Window {
             id: playerView
             anchors.fill: parent
             z: win.currentRoute === "player" ? 20 : 0
+            foreground: win.currentRoute === "player"
             opacity: win.currentRoute === "player" ? 1.0 : 0.0
+            visible: opacity > 0.01
             scale: win.currentRoute === "player" ? 1.0 : (Theme.reducedMotion ? 1.0 : 0.985)
             Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 280; easing.type: Easing.OutQuint } }
             Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 340; easing.type: Easing.OutExpo } }
@@ -686,6 +788,11 @@ Window {
                     onOpenTicketsRequested: win.currentRoute = "tickets"
                     onFolderFilterSelected: function(f) { win.activeFolderFilter = f }
                     onClearFolderFilterRequested: win.activeFolderFilter = ""
+                    onClearSearchRequested: {
+                        topBarShell.clearSearch()
+                        win.activeSearchQuery = ""
+                        Hub.refreshLibrary("", win.activeLibFilter, win.activeFolderFilter)
+                    }
                     onRemoveFolderBookmarkRequested: function(folderPath, folderName) {
                         confirmDlg.ask(
                             "移除目录收藏",
@@ -751,6 +858,11 @@ Window {
                     onOpenTicketsRequested: win.currentRoute = "tickets"
                     onFolderFilterSelected: function(f) { win.activeFolderFilter = f }
                     onClearFolderFilterRequested: win.activeFolderFilter = ""
+                    onClearSearchRequested: {
+                        topBarShell.clearSearch()
+                        win.activeSearchQuery = ""
+                        Hub.refreshLibrary("", win.activeLibFilter, win.activeFolderFilter)
+                    }
                     onRemoveFolderBookmarkRequested: function(folderPath, folderName) {
                         confirmDlg.ask(
                             "移除目录收藏",
@@ -782,7 +894,9 @@ Window {
             Loader {
                 id: serversLoader
                 anchors.fill: parent
-                active: win.currentRoute === "servers"
+                active: win.isRouteWarm("servers")
+                visible: win.currentRoute === "servers"
+                enabled: win.currentRoute === "servers"
                 sourceComponent: ServersView {
                     onPlayMedia: function(path, resumeSec, directHdr, title, httpHeaders, sourceId) {
                         win.openAndPlay(path, resumeSec, directHdr, title, httpHeaders, sourceId, false)
@@ -796,25 +910,30 @@ Window {
             }
 
             Loader {
+                id: historyLoader
                 anchors.fill: parent
-                active: win.currentRoute === "history"
+                active: win.isRouteWarm("history")
+                visible: win.currentRoute === "history"
+                enabled: win.currentRoute === "history"
                 sourceComponent: HistoryView {
+                    statusFilter: win.savedHistoryStatusFilter
+                    searchFilter: win.savedHistorySearchFilter
+                    initialScrollY: win.savedHistoryScrollY
+                    onStatusFilterUpdated: function(st) {
+                        win.savedHistoryStatusFilter = st
+                        win.lastHistoryRefreshMs = Date.now()
+                    }
+                    onSearchFilterUpdated: function(q) {
+                        win.savedHistorySearchFilter = q
+                        win.lastHistoryRefreshMs = Date.now()
+                    }
+                    onScrollPositionUpdated: function(yVal) { win.savedHistoryScrollY = yVal }
                     onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
                         win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
                     }
                     onDeleteHistoryRequested: function(item) {
                         if (!item || !item.path) return
-                        var snapPath = item.path
-                        var snapTitle = item.title || "该条记录"
-                        var snapPos = item.resumeSec || 0
-                        var snapDur = item.durationSec || 0
-                        var snapSid = item.sourceId || 0
-                        var snapWatched = !!item.isWatched
-                        Hub.removeHistory(snapPath)
-                        win.showUndoToast("已移除「" + snapTitle + "」的观看记录", "撤销", function() {
-                            Hub.saveProgress(snapPath, snapTitle, snapPos, snapDur, snapSid, snapWatched)
-                            Hub.refreshHistory()
-                        })
+                        Hub.removeHistory(item.path)
                     }
                     onConfirmClearHistory: confirmDlg.ask("清空播放记录", "确定清空所有历史观看进度？此操作不可撤销。", "全部清空", function() {
                         Hub.clearHistory()
@@ -825,7 +944,9 @@ Window {
             Loader {
                 id: favLoader
                 anchors.fill: parent
-                active: win.currentRoute === "favorites"
+                active: win.isRouteWarm("favorites")
+                visible: win.currentRoute === "favorites"
+                enabled: win.currentRoute === "favorites"
                 sourceComponent: FavoritesView {
                     onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
                         win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
@@ -847,7 +968,9 @@ Window {
             Loader {
                 id: ticketsLoader
                 anchors.fill: parent
-                active: win.currentRoute === "tickets"
+                active: win.isRouteWarm("tickets")
+                visible: win.currentRoute === "tickets"
+                enabled: win.currentRoute === "tickets"
                 sourceComponent: TicketWalletView {
                     onOpenNewTicketModal: {
                         win.openTicketForge("", "", "", 0, -1.0, "")
@@ -869,7 +992,9 @@ Window {
             Loader {
                 id: iptvLoader
                 anchors.fill: parent
-                active: win.currentRoute === "iptv"
+                active: win.isRouteWarm("iptv")
+                visible: win.currentRoute === "iptv"
+                enabled: win.currentRoute === "iptv"
                 sourceComponent: IptvView {
                     onPlayChannel: function(url, name, userAgent, referrer) {
                         var chPaths = [], chTitles = [], startIdx = 0
@@ -895,8 +1020,11 @@ Window {
             }
 
             Loader {
+                id: settingsLoader
                 anchors.fill: parent
-                active: win.currentRoute === "settings"
+                active: win.isRouteWarm("settings")
+                visible: win.currentRoute === "settings"
+                enabled: win.currentRoute === "settings"
                 sourceComponent: SettingsView {
                     activeSection: win.activeSettingsSection
                     onSectionSelected: function(sec) { win.activeSettingsSection = sec }
@@ -963,21 +1091,8 @@ Window {
                     if (chPaths.length > 0) Player.setQueue(chPaths, chTitles, startIdx, [], headers)
                     win.openAndPlay(ch.url, 0, false, ch.name || "", headers, 0, true)
                 }
-                onQuickJumpDialogue: function(hit) {
-                    if (!hit || !hit.mediaPath) return
-                    win.playMediaSmart(hit.mediaPath, Number(hit.startSec || 0), false, hit.title || "", hit.sourceId || 0)
-                    win.showToast("台词瞬移 ↦ " + Theme.formatTime(hit.startSec || 0), false)
-                }
-                onCommandTriggered: function(cmdId) {
-                    if (cmdId === "open_file") fileDialog.open()
-                    else if (cmdId === "open_url") openUrlModal.showModal()
-                    else if (cmdId === "index_dialogues") { Hub.indexDialogues(); win.showToast("正在扫描片库字幕建立台词索引…", false) }
-                    else if (cmdId === "theme_dark") { Theme.applyThemePreference("dark", Desktop.systemDark); Hub.setSetting("themePreference", "dark"); Hub.setSetting("darkMode", "1") }
-                    else if (cmdId === "theme_light") { Theme.applyThemePreference("light", Desktop.systemDark); Hub.setSetting("themePreference", "light"); Hub.setSetting("darkMode", "0") }
-                    else if (cmdId === "route_settings_shortcuts") { win.activeSettingsSection = "shortcuts"; win.currentRoute = "settings" }
-                    else if (cmdId === "route_settings_hw") { win.activeSettingsSection = "library"; win.currentRoute = "settings" }
-                    else if (cmdId === "route_settings_ai") { win.activeSettingsSection = "ai"; win.currentRoute = "settings" }
-                }
+                onQuickJumpDialogue: function(hit) { win.handleQuickJumpDialogue(hit) }
+                onCommandTriggered: function(cmdId) { win.handleGlobalCommand(cmdId) }
             }
 
             // Folia Storyboard Wall overlay for the new archive home (above topBarShell, closed by window Escape Shortcut)
@@ -1136,6 +1251,177 @@ Window {
             }
         }
     }
+    // P1-05: Cross-route floating Command & Search Overlay (Ctrl+K while playing NEVER switches route or pauses!)
+    Item {
+        id: playerSearchOverlay
+        anchors.fill: parent
+        z: 55
+        property bool open: false
+        visible: open
+
+        function openOverlay() {
+            open = true
+            playerSearchDropdown.instantOpen = true
+            playerSearchInput.forceActiveFocus()
+            playerSearchInput.selectAll()
+        }
+
+        function closeOverlay() {
+            playerSearchDebounce.stop()
+            open = false
+            playerSearchInput.focus = false
+            Hub.clearSearchResults()
+            Hub.clearDialogueHits()
+            if (win.currentRoute === "player") {
+                playerView.forceActiveFocus()
+            }
+        }
+
+        Timer {
+            id: playerSearchDebounce
+            interval: 280
+            onTriggered: playerSearchDropdown.runServerSearch(playerSearchInput.text)
+        }
+
+        // Click outside to dismiss without touching playback state
+        MouseArea {
+            anchors.fill: parent
+            onClicked: playerSearchOverlay.closeOverlay()
+        }
+
+        Column {
+            anchors.top: parent.top
+            anchors.topMargin: 56
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: Math.min(parent.width - 48, 480)
+            spacing: 8
+
+            Rectangle {
+                width: parent.width
+                height: 44
+                radius: 14
+                color: "#f2101319"
+                border.width: 1
+                border.color: playerSearchInput.activeFocus ? "#93c5fd" : "#38ffffff"
+
+                Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: 14
+                    anchors.rightMargin: 12
+                    spacing: 10
+
+                    VectorIcon { name: "search"; size: 15; color: "#c9d1de"; anchors.verticalCenter: parent.verticalCenter }
+
+                    TextInput {
+                        id: playerSearchInput
+                        width: parent.width - 96
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: "#f8fafc"
+                        font.family: Theme.fontSans
+                        font.pixelSize: 13
+                        clip: true
+                        Accessible.role: Accessible.EditableText
+                        Accessible.name: "播放器全局搜索"
+                        onTextChanged: {
+                            playerSearchDropdown.resetSelection()
+                            if (text.trim().length === 0) {
+                                playerSearchDebounce.stop()
+                                Hub.clearSearchResults()
+                                Hub.clearDialogueHits()
+                            } else {
+                                playerSearchDebounce.restart()
+                            }
+                        }
+                        onAccepted: {
+                            playerSearchDebounce.stop()
+                            if (playerSearchDropdown.activateSelected()) {
+                                playerSearchOverlay.closeOverlay()
+                                return
+                            }
+                            var q = text.trim()
+                            if (q.length > 0) {
+                                topBarShell.recordSearchQuery(q)
+                                win.activeSearchQuery = q
+                                playerSearchOverlay.closeOverlay()
+                                win.currentRoute = "library"
+                            } else {
+                                playerSearchOverlay.closeOverlay()
+                            }
+                        }
+                        Keys.onDownPressed: function(ev) {
+                            ev.accepted = true
+                            playerSearchDropdown.moveSelection(1)
+                        }
+                        Keys.onUpPressed: function(ev) {
+                            ev.accepted = true
+                            playerSearchDropdown.moveSelection(-1)
+                        }
+                        Keys.onEscapePressed: function(ev) {
+                            ev.accepted = true
+                            playerSearchOverlay.closeOverlay()
+                        }
+
+                        Text {
+                            visible: playerSearchInput.text.length === 0
+                            text: "搜索影片、台词瞬移或命令…（播放不中断）"
+                            color: "#94a3b8"
+                            font.family: Theme.fontSans
+                            font.pixelSize: 13
+                            elide: Text.ElideRight
+                            width: parent.width
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+
+                    Rectangle {
+                        height: 22; width: 42; radius: 5
+                        color: "#22ffffff"; border.width: 1; border.color: "#28ffffff"
+                        anchors.verticalCenter: parent.verticalCenter
+                        Text { anchors.centerIn: parent; text: "ESC"; color: "#cbd5e1"; font.family: Theme.fontMono; font.pixelSize: 10 }
+                    }
+                }
+            }
+
+            SearchDropdown {
+                id: playerSearchDropdown
+                open: playerSearchOverlay.open
+                query: playerSearchInput.text
+                recentQueries: topBarShell.recentQueries
+                width: parent.width
+                height: Math.min(410, Math.max(220, win.height - 140))
+                onClosed: playerSearchOverlay.closeOverlay()
+                onPlayMedia: function(item) {
+                    topBarShell.recordSearchQuery(playerSearchInput.text)
+                    playerSearchOverlay.closeOverlay()
+                    if (item && item.path) win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
+                }
+                onPlayChannel: function(ch) {
+                    topBarShell.recordSearchQuery(playerSearchInput.text)
+                    playerSearchOverlay.closeOverlay()
+                    topBarShell.quickPlayChannel(ch)
+                }
+                onJumpDialogue: function(hit) {
+                    topBarShell.recordSearchQuery(playerSearchInput.text)
+                    playerSearchOverlay.closeOverlay()
+                    win.handleQuickJumpDialogue(hit)
+                }
+                onFilterPicked: function(f) {
+                    playerSearchOverlay.closeOverlay()
+                    win.activeLibFilter = f
+                    win.currentRoute = "library"
+                }
+                onCommandTriggered: function(cmdId) {
+                    playerSearchOverlay.closeOverlay()
+                    win.handleGlobalCommand(cmdId)
+                }
+                onQueryPicked: function(q) {
+                    playerSearchInput.text = q
+                    playerSearchDropdown.runServerSearch(q)
+                }
+            }
+        }
+    }
+
     OpenUrlModal {
         id: openUrlModal
         onPlayUrl: function(url, title, isLive) {

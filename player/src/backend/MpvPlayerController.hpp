@@ -10,6 +10,7 @@
 #include "core/SafeDispatch.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <QObject>
 #include <QRectF>
@@ -205,7 +206,12 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(int activeSubtitleTrack READ activeSubtitleTrack NOTIFY tracksChanged)
     Q_PROPERTY(int secondarySubtitleTrack READ secondarySubtitleTrack NOTIFY tracksChanged)
     Q_PROPERTY(QString hwdecActive READ hwdecActive NOTIFY mediaInfoChanged)
+    Q_PROPERTY(QString hwdecDisplayLabel READ hwdecDisplayLabel NOTIFY mediaInfoChanged)
+    Q_PROPERTY(bool hwdecUsingHardware READ hwdecUsingHardware NOTIFY mediaInfoChanged)
     Q_PROPERTY(QString hwdecReason READ hwdecReason NOTIFY mediaInfoChanged)
+    Q_PROPERTY(bool seekPending READ seekPending NOTIFY seekPendingChanged)
+    Q_PROPERTY(double seekTarget READ seekTarget NOTIFY seekPendingChanged)
+    Q_PROPERTY(bool isRemoteMedia READ isRemoteMedia NOTIFY mediaStateChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY errorOccurred)
 
 public:
@@ -353,7 +359,18 @@ public:
     int activeSubtitleTrack() const { return m_activeSubtitleTrack; }
     int secondarySubtitleTrack() const { return m_secondarySubtitleTrack; }
     QString hwdecActive() const { return m_hwdecActive; }
+    QString hwdecDisplayLabel() const;
+    bool hwdecUsingHardware() const;
     QString hwdecReason() const { return m_hwdecReason; }
+    bool seekPending() const { return m_seekPending; }
+    double seekTarget() const { return m_seekTarget; }
+    bool isRemoteMedia() const {
+        return m_currentPath.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)
+            || m_currentPath.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)
+            || m_currentPath.startsWith(QStringLiteral("dav://"), Qt::CaseInsensitive)
+            || m_currentPath.startsWith(QStringLiteral("davs://"), Qt::CaseInsensitive)
+            || m_currentPath.startsWith(QStringLiteral("rtsp://"), Qt::CaseInsensitive);
+    }
     QString lastError() const { return m_lastError; }
 
     // Silent settings restore bracket (prevents OSD popups & redundant mpv writes on startup)
@@ -508,6 +525,7 @@ signals:
     void videoFrameChanged();
     void playbackStateChanged();
     void positionChanged();
+    void seekPendingChanged();
     void audioStateChanged();
     void backendChanged();
     void enhanceChanged();
@@ -548,7 +566,10 @@ private:
     QStringList resolvePresetShaderPaths(bool vulkanDp4aCapable) const;
     static bool probeMvtoolsAvailable();
     static bool probeRifeAvailable();
+    static QString resolveNvofPluginPath();
     bool probeNvofAvailable() const;
+    void probeVapourSynthCapabilitiesAsync();
+    bool isVsInterpolationActive() const;
     void autoDiscoverExternalSubtitles();
     void loadSyncedLyrics(const QString &mediaPath);
     void updateCurrentLyricIndex();
@@ -667,9 +688,11 @@ private:
     int m_activeAudioTrack = 0;
     int m_activeSubtitleTrack = 0;
     int m_secondarySubtitleTrack = 0;
-    QString m_hwdecActive = QStringLiteral("auto");
+    QString m_hwdecActive = QStringLiteral("software");
     QString m_hwdecReason;
     QString m_lastError;
+    bool m_seekPending = false;
+    double m_seekTarget = -1.0;
 
     double m_subDelay = 0.0;
     double m_audioDelay = 0.0;
@@ -703,7 +726,13 @@ private:
     QTimer *m_osdTimer = nullptr;
     QTimer *m_progressTimer = nullptr;
     QTimer *m_bitrateTimer = nullptr;
+    QTimer *m_renderReadyGuardTimer = nullptr;
+    QTimer *m_seekPendingGuardTimer = nullptr;
+    QTimer *m_idleTrimTimer = nullptr;
     bool m_statsOverlayActive = false;
+    QString m_lastProgressSnapshotPath;
+    double m_lastProgressSnapshotPos = -1.0;
+    QElapsedTimer m_lastProgressSnapshotTimer;
 };
 
 } // namespace luma

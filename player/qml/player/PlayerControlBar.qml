@@ -16,11 +16,14 @@ Item {
     property bool barHovered: false
     property bool moreMenuOpen: false
 
-    // Scrubbing preview & throttle state
+    // Scrubbing preview & target-confirmed seek state (P2-07)
     property bool scrubbing: false
     property real scrubRatio: 0.0
     property real hoverRatio: 0.0
     property real pendingSeekSec: -1
+    property real lastSentSeekSec: -1
+    property real releaseSeekTargetSec: -1
+    property bool showSeekSpinner: false
     property bool showTotalTime: false
     property string previewThumbPath: ""
     property real previewThumbTs: -1
@@ -110,15 +113,54 @@ Item {
                 bar.previewThumbPath = ""
                 bar.previewThumbTs = -1
                 bar.previewMediaPath = Player.currentPath
+                bar.scrubbing = false
+                bar.releaseSeekTargetSec = -1
+                bar.showSeekSpinner = false
+                seekSpinnerDelay.stop()
+                scrubHoldTimer.stop()
+            }
+        }
+        function onSeekPendingChanged() {
+            if (Player.seekPending) {
+                seekSpinnerDelay.restart()
+            } else {
+                seekSpinnerDelay.stop()
+                bar.showSeekSpinner = false
+                bar.checkScrubReleaseArrival()
+            }
+        }
+        function onPositionChanged() {
+            bar.checkScrubReleaseArrival()
+        }
+    }
+
+    function checkScrubReleaseArrival() {
+        if (!scrubMa.pressed && bar.scrubbing && bar.releaseSeekTargetSec >= 0) {
+            if (!Player.seekPending && Math.abs(Player.position - bar.releaseSeekTargetSec) <= 1.5) {
+                scrubHoldTimer.stop()
+                bar.releaseSeekTargetSec = -1
+                bar.scrubbing = false
             }
         }
     }
 
+    // Delayed seeking indicator (>120ms) so fast local SSD seeks never flash a spinner (P2-07)
+    Timer {
+        id: seekSpinnerDelay
+        interval: 120
+        repeat: false
+        onTriggered: if (Player.seekPending) bar.showSeekSpinner = true
+    }
+
+    // Generous 2.0s fallback guard (replaces blind 180ms rebound timer!)
     Timer {
         id: scrubHoldTimer
-        interval: 180
+        interval: 2000
         repeat: false
-        onTriggered: bar.scrubbing = false
+        onTriggered: {
+            bar.releaseSeekTargetSec = -1
+            bar.scrubbing = false
+        }
     }
 
     Timer {
@@ -127,6 +169,7 @@ Item {
         repeat: false
         onTriggered: {
             if (bar.pendingSeekSec >= 0) {
+                bar.lastSentSeekSec = bar.pendingSeekSec
                 Player.seekAbsolute(bar.pendingSeekSec)
                 bar.pendingSeekSec = -1
             }
@@ -134,8 +177,14 @@ Item {
     }
 
     function queueSeek(sec) {
+        // P2-07: On remote HTTP/WebDAV streams, do NOT fire 60ms live seek bursts during drag
+        // (avoids canceling/re-downloading overlapping Range chunks; seek once cleanly on release).
+        if (Player.isRemoteMedia) {
+            return
+        }
         pendingSeekSec = sec
         if (!seekThrottle.running) {
+            lastSentSeekSec = sec
             Player.seekAbsolute(sec)
             pendingSeekSec = -1
             seekThrottle.start()
@@ -377,7 +426,8 @@ Item {
                 Text {
                     id: curTimeTxt
                     text: Theme.formatTime(bar.scrubbing ? (bar.scrubRatio * Player.duration) : Player.position)
-                    color: "#e6e8ee"
+                          + (bar.showSeekSpinner ? " · 缓冲中" : "")
+                    color: bar.showSeekSpinner ? Theme.accent : "#e6e8ee"
                     font.family: Theme.fontMono
                     font.pixelSize: 11
                     width: Math.max(50, implicitWidth)
@@ -555,6 +605,7 @@ Item {
                         onPressed: function(mouse) {
                             if (Player.duration <= 0) return
                             scrubHoldTimer.stop()
+                            bar.releaseSeekTargetSec = -1
                             var r = Math.min(1.0, Math.max(0.0, mouse.x / Math.max(1, width)))
                             bar.scrubbing = true
                             bar.scrubRatio = r
@@ -577,9 +628,15 @@ Item {
                                 bar.scrubRatio = r
                                 seekThrottle.stop()
                                 bar.pendingSeekSec = -1
-                                Player.seekAbsolute(r * Player.duration)
+                                let targetSec = r * Player.duration
+                                bar.releaseSeekTargetSec = targetSec
+                                if (Player.isRemoteMedia || bar.lastSentSeekSec < 0 || Math.abs(targetSec - bar.lastSentSeekSec) > 0.15) {
+                                    bar.lastSentSeekSec = targetSec
+                                    Player.seekAbsolute(targetSec)
+                                }
                                 scrubHoldTimer.restart()
                             } else {
+                                bar.releaseSeekTargetSec = -1
                                 bar.scrubbing = false
                             }
                         }
@@ -619,14 +676,36 @@ Item {
                     anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 4
+                    readonly property bool singleSeekMode: !Player.isLiveStream && Player.chapters.length <= 1 && Player.queueCount <= 1
+                    readonly property int largeSeekSec: Math.max(Player.seekStepSec * 3, 15)
+                    readonly property bool prevQueueEnabled: Player.queueIndex > 0
+                    readonly property bool nextQueueEnabled: Player.hasNextInQueue
 
                     IconButton {
-                        iconName: "prev"; compact: true; buttonHeight: 28; onDarkSurface: true
-                        tooltip: Player.isLiveStream ? "上一频道" : (Player.chapters.length > 1 ? "上一章节" : (Player.queueCount > 1 ? "上一项" : "后退 30 秒"))
+                        iconName: leftCluster.singleSeekMode ? "back10" : "prev"
+                        compact: true; buttonHeight: 28; onDarkSurface: true
+                        enabled: Player.isLiveStream
+                                 ? leftCluster.prevQueueEnabled
+                                 : (Player.chapters.length > 1
+                                    ? true
+                                    : (Player.queueCount > 1 ? leftCluster.prevQueueEnabled : (Player.duration > 0)))
+                        tooltip: Player.isLiveStream
+                                 ? (leftCluster.prevQueueEnabled ? "上一频道" : "已是第一个频道")
+                                 : (Player.chapters.length > 1
+                                    ? "上一章节"
+                                    : (Player.queueCount > 1
+                                       ? (leftCluster.prevQueueEnabled ? "上一项" : "已是第一项")
+                                       : ("大步后退 " + leftCluster.largeSeekSec + " 秒")))
                         onClicked: {
-                            if (Player.isLiveStream) Player.playPrevInQueue()
-                            else if (Player.chapters.length > 1) Player.prevChapter()
-                            else if (!Player.playPrevInQueue()) Player.seekRelative(-30)
+                            if (Player.isLiveStream) {
+                                if (leftCluster.prevQueueEnabled) Player.playPrevInQueue()
+                            } else if (Player.chapters.length > 1) {
+                                Player.prevChapter()
+                            } else if (Player.queueCount > 1) {
+                                if (leftCluster.prevQueueEnabled) Player.playPrevInQueue()
+                            } else {
+                                Player.seekRelative(-leftCluster.largeSeekSec)
+                            }
                         }
                     }
                     IconButton { visible: !Player.isLiveStream; iconName: "back10"; compact: true; buttonHeight: 28; onDarkSurface: true; tooltip: "后退 " + Player.seekStepSec + " 秒"; onClicked: Player.seekRelative(-Player.seekStepSec) }
@@ -663,12 +742,30 @@ Item {
 
                     IconButton { visible: !Player.isLiveStream; iconName: "fwd10"; compact: true; buttonHeight: 28; onDarkSurface: true; tooltip: "前进 " + Player.seekStepSec + " 秒"; onClicked: Player.seekRelative(Player.seekStepSec) }
                     IconButton {
-                        iconName: "next"; compact: true; buttonHeight: 28; onDarkSurface: true
-                        tooltip: Player.isLiveStream ? "下一频道" : (Player.chapters.length > 1 ? "下一章节" : (Player.queueCount > 1 ? "下一项" : "前进 30 秒"))
+                        iconName: leftCluster.singleSeekMode ? "fwd10" : "next"
+                        compact: true; buttonHeight: 28; onDarkSurface: true
+                        enabled: Player.isLiveStream
+                                 ? leftCluster.nextQueueEnabled
+                                 : (Player.chapters.length > 1
+                                    ? true
+                                    : (Player.queueCount > 1 ? leftCluster.nextQueueEnabled : (Player.duration > 0)))
+                        tooltip: Player.isLiveStream
+                                 ? (leftCluster.nextQueueEnabled ? "下一频道" : "已是最后一个频道")
+                                 : (Player.chapters.length > 1
+                                    ? "下一章节"
+                                    : (Player.queueCount > 1
+                                       ? (leftCluster.nextQueueEnabled ? "下一项" : "已是最后一项")
+                                       : ("大步前进 " + leftCluster.largeSeekSec + " 秒")))
                         onClicked: {
-                            if (Player.isLiveStream) Player.playNextInQueue()
-                            else if (Player.chapters.length > 1) Player.nextChapter()
-                            else if (!Player.playNextInQueue()) Player.seekRelative(30)
+                            if (Player.isLiveStream) {
+                                if (leftCluster.nextQueueEnabled) Player.playNextInQueue()
+                            } else if (Player.chapters.length > 1) {
+                                Player.nextChapter()
+                            } else if (Player.queueCount > 1) {
+                                if (leftCluster.nextQueueEnabled) Player.playNextInQueue()
+                            } else {
+                                Player.seekRelative(leftCluster.largeSeekSec)
+                            }
                         }
                     }
 
@@ -759,7 +856,7 @@ Item {
                             return aParts.length > 0 ? aParts.join(" · ") : "Hi-Res Audio"
                         }
                         if ((Player.mediaInfo.width || 0) > 0) {
-                            let parts = [Player.mediaInfo.width + "×" + Player.mediaInfo.height, Player.hwdecActive || "software"]
+                            let parts = [Player.mediaInfo.width + "×" + Player.mediaInfo.height, Player.hwdecDisplayLabel]
                             if (Player.chapters.length > 0 && Player.chapterIndex >= 0) {
                                 parts.unshift("第 " + (Player.chapterIndex + 1) + "/" + Player.chapters.length + " 章")
                             } else if (Player.videoBitrateKbps > 0.1) {

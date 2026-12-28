@@ -1,21 +1,60 @@
-use crate::db::{LibraryDb, MediaCursor, MediaPageRequest, MediaSort, MediaSummary};
+use crate::db::{
+    HistoryCursor, HistoryPageRequest, LibraryDb, MAX_LIBRARY_PAGE_LIMIT, MediaCursor,
+    MediaPageRequest, MediaSort, MediaSummary,
+};
 use crate::scanner;
 use crate::vfs;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024; // 1 MiB cap per JSON-RPC request
+const MAX_RPC_RESPONSE_BYTES: usize = 12 * 1024 * 1024; // 12 MiB cap (headroom under client's 16 MiB)
 const MAX_CONCURRENT_RPC_TASKS: usize = 32;
+const MAX_HEALTH_RPC_TASKS: usize = 16;
+const MAX_SLOW_DIALOGUE_TASKS: usize = 2;
 const MAX_INFLIGHT_PER_CONNECTION: usize = 8;
+const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
+const DEFAULT_CLIENT_IDLE_TIMEOUT_SECS: u64 = 300;
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LOCAL_M3U_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB local M3U cap
+
+fn configured_max_connections() -> usize {
+    std::env::var("LUMA_HUB_MAX_CONNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(4, 1024))
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_CONNECTIONS)
+}
+
+fn configured_idle_timeout() -> Duration {
+    let secs = std::env::var("LUMA_HUB_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.clamp(1, 86_400))
+        .unwrap_or(DEFAULT_CLIENT_IDLE_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+#[cfg(target_env = "gnu")]
+fn trim_glibc_heap() {
+    // SAFETY: glibc's malloc_trim(0) is thread-safe and returns freed top-level arena pages to the OS.
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> libc::c_int;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn trim_glibc_heap() {}
 
 #[derive(Clone)]
 pub struct McpRuntimeInfo {
@@ -100,7 +139,14 @@ pub async fn run_unix_rpc_server(
     );
     crate::sandbox::sd_notify_ready();
 
+    let max_conns = configured_max_connections();
+    let idle_timeout = configured_idle_timeout();
+    let conn_cap_sem = Arc::new(Semaphore::new(max_conns));
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let peak_conns = Arc::new(AtomicUsize::new(0));
     let rpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC_TASKS));
+    let health_sem = Arc::new(Semaphore::new(MAX_HEALTH_RPC_TASKS));
+    let slow_dialogue_sem = Arc::new(Semaphore::new(MAX_SLOW_DIALOGUE_TASKS));
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(pair) => pair,
@@ -110,31 +156,147 @@ pub async fn run_unix_rpc_server(
                 continue;
             }
         };
+        // Global connection admission cap (P2-06): immediately reject excess connections
+        // without queuing unbounded FDs or spawning tasks!
+        let Ok(conn_permit) = conn_cap_sem.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let cur = active_conns.fetch_add(1, Ordering::Relaxed) + 1;
+        peak_conns.fetch_max(cur, Ordering::Relaxed);
+
         let db_clone = db.clone();
         let td_clone = thumb_dir.clone();
         let mcp_clone = mcp_info.clone();
         let sem_clone = rpc_sem.clone();
+        let health_clone = health_sem.clone();
+        let slow_clone = slow_dialogue_sem.clone();
+        let active_clone = active_conns.clone();
+        let peak_clone = peak_conns.clone();
         tokio::spawn(async move {
-            let _ = handle_client(stream, db_clone, td_clone, mcp_clone, sem_clone).await;
+            let _ = handle_client(
+                stream,
+                db_clone,
+                td_clone,
+                mcp_clone,
+                sem_clone,
+                health_clone,
+                slow_clone,
+                idle_timeout,
+            )
+            .await;
+            drop(conn_permit);
+            let rem = active_clone
+                .fetch_sub(1, Ordering::Relaxed)
+                .saturating_sub(1);
+            let prev_peak = peak_clone.load(Ordering::Relaxed);
+            // Once a burst of connections drains back down, return freed glibc arena pages to OS (P2-06)
+            if prev_peak >= 32
+                && rem <= prev_peak / 4
+                && peak_clone
+                    .compare_exchange(prev_peak, rem, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                trim_glibc_heap();
+            }
         });
     }
 }
 
+fn is_health_fast_lane_method(method: &str) -> bool {
+    matches!(method, "hub.ping" | "library.thumb_status" | "hub.mcp_info")
+}
+
+fn is_slow_dialogue_request(method: &str, params: &Value) -> bool {
+    if method != "dialogue.search" {
+        return false;
+    }
+    let q = params
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    q.chars().count() < 3 && !q.is_ascii()
+}
+
+fn should_offload_json_serialize(method: &str) -> bool {
+    matches!(
+        method,
+        "library.list"
+            | "history.list"
+            | "favorites.list"
+            | "iptv.list"
+            | "tickets.list"
+            | "scrapbook.list"
+            | "dialogue.search"
+            | "library.similar_color"
+    )
+}
+
+async fn serialize_rpc_response_bounded(resp: Value, offload: bool) -> String {
+    let id = resp.get("id").cloned().unwrap_or(Value::Null);
+    let serialized = if offload {
+        tokio::task::spawn_blocking(move || serde_json::to_string(&resp))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        serde_json::to_string(&resp).ok()
+    };
+    let mut out = serialized.unwrap_or_else(|| "{}".into());
+    if out.len() + 1 > MAX_RPC_RESPONSE_BYTES {
+        let err = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32001,
+                "message": "Response exceeds 12 MiB protocol limit; reduce limit or enable summary"
+            }
+        });
+        out = serde_json::to_string(&err).unwrap_or_else(|_| "{}".into());
+    }
+    out.push('\n');
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     stream: UnixStream,
     db: LibraryDb,
     thumb_dir: PathBuf,
     mcp_info: McpRuntimeInfo,
     rpc_sem: Arc<Semaphore>,
+    health_sem: Arc<Semaphore>,
+    slow_dialogue_sem: Arc<Semaphore>,
+    idle_timeout: Duration,
 ) -> std::io::Result<()> {
     let (read_half, write_half) = stream.into_split();
     let writer = Arc::new(tokio::sync::Mutex::new(write_half));
     let conn_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_PER_CONNECTION));
     let mut reader = BufReader::new(read_half);
 
-    // Concurrent multiplexed JSON-RPC over a single persistent Unix socket (bounded by semaphore):
-    // slow remote/ffprobe requests never head-of-line block instant library/settings queries!
-    while let Some(line_res) = read_rpc_line_bounded(&mut reader, MAX_RPC_LINE_BYTES).await? {
+    // Concurrent multiplexed JSON-RPC over a single persistent Unix socket:
+    // - Health checks (hub.ping / thumb_status / mcp_info) run on an isolated fast-lane
+    //   semaphore and never queue behind slow DB/network work.
+    // - Normal RPCs acquire per-connection `conn_sem` FIRST, then acquire global `rpc_sem`
+    //   INSIDE the spawned task — eliminating cross-lock global-permit starvation when a
+    //   client pipelines > 8 requests (P1-03).
+    // - Slow 2-char CJK dialogue LIKE searches use a dedicated 2-permit semaphore separate
+    //   from the 32 general RPC slots.
+    // - Idle connections are closed automatically after `idle_timeout` (P2-06).
+    loop {
+        let next_line = match tokio::time::timeout(
+            idle_timeout,
+            read_rpc_line_bounded(&mut reader, MAX_RPC_LINE_BYTES),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => break,
+        };
+        let Some(line_res) = next_line else {
+            break;
+        };
         let trimmed = match line_res {
             Ok(l) => l.trim().to_string(),
             Err(code) => {
@@ -157,23 +319,78 @@ async fn handle_client(
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(permit) = rpc_sem.clone().acquire_owned().await else {
-            break;
+
+        let req_val: Value = match serde_json::from_str(&trimmed) {
+            Ok(v) => v,
+            Err(_) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": "Invalid JSON" }
+                });
+                let mut out = serde_json::to_string(&err).unwrap_or_default();
+                out.push('\n');
+                let mut guard = writer.lock().await;
+                let _ = guard.write_all(out.as_bytes()).await;
+                let _ = guard.flush().await;
+                continue;
+            }
         };
+        let method = req_val
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let params = req_val.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        if is_health_fast_lane_method(&method) {
+            let Ok(h_permit) = health_sem.clone().acquire_owned().await else {
+                break;
+            };
+            let db_c = db.clone();
+            let td_c = thumb_dir.clone();
+            let mcp_c = mcp_info.clone();
+            let w_c = writer.clone();
+            tokio::spawn(async move {
+                let resp = dispatch_rpc_value(req_val, &db_c, &td_c, &mcp_c).await;
+                drop(h_permit);
+                let out = serialize_rpc_response_bounded(resp, false).await;
+                let write_fut = async {
+                    let mut guard = w_c.lock().await;
+                    guard.write_all(out.as_bytes()).await?;
+                    guard.flush().await
+                };
+                let _ = tokio::time::timeout(RPC_WRITE_TIMEOUT, write_fut).await;
+            });
+            continue;
+        }
+
+        // Acquire per-connection concurrency cap FIRST so a pipelining client never holds
+        // a global permit while blocked on its own connection cap.
         let Ok(conn_permit) = conn_sem.clone().acquire_owned().await else {
             break;
         };
+        let is_slow_dialogue = is_slow_dialogue_request(&method, &params);
+        let offload_ser = should_offload_json_serialize(&method);
         let db_c = db.clone();
         let td_c = thumb_dir.clone();
         let mcp_c = mcp_info.clone();
         let w_c = writer.clone();
+        let sem_for_task = if is_slow_dialogue {
+            slow_dialogue_sem.clone()
+        } else {
+            rpc_sem.clone()
+        };
         tokio::spawn(async move {
+            let Ok(permit) = sem_for_task.acquire_owned().await else {
+                drop(conn_permit);
+                return;
+            };
             // Bound only query execution with the global permit; release it BEFORE serializing
-            // and writing the response so a slow/non-reading client never starves health checks.
-            let resp = dispatch_rpc(&trimmed, &db_c, &td_c, &mcp_c).await;
+            // and writing the response so a slow/non-reading client never starves other clients.
+            let resp = dispatch_rpc_value(req_val, &db_c, &td_c, &mcp_c).await;
             drop(permit);
-            let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
-            out.push('\n');
+            let out = serialize_rpc_response_bounded(resp, offload_ser).await;
             let write_fut = async {
                 let mut guard = w_c.lock().await;
                 guard.write_all(out.as_bytes()).await?;
@@ -186,6 +403,7 @@ async fn handle_client(
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn dispatch_rpc(
     raw: &str,
     db: &LibraryDb,
@@ -202,17 +420,22 @@ pub async fn dispatch_rpc(
             });
         }
     };
+    dispatch_rpc_value(req, db, thumb_dir, mcp_info).await
+}
 
+async fn dispatch_rpc_value(
+    req: Value,
+    db: &LibraryDb,
+    thumb_dir: &Path,
+    mcp_info: &McpRuntimeInfo,
+) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
     let result = match method {
         "hub.ping" => {
-            let db_c = db.clone();
-            let count = tokio::task::spawn_blocking(move || db_c.item_count())
-                .await
-                .unwrap_or(0);
+            let count = db.item_count_fast();
             json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "itemCount": count,
@@ -232,6 +455,25 @@ pub async fn dispatch_rpc(
             json!({
                 "pending": scanner::pending_thumb_count()
             })
+        }
+        "library.artwork_by_paths" => {
+            let paths: Vec<String> = params
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .take(4000)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let db_c = db.clone();
+            match tokio::task::spawn_blocking(move || db_c.get_artwork_by_paths(&paths)).await {
+                Ok(Ok(items)) => json!({ "ok": true, "items": items }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+            }
         }
         "library.toggle_watched" => {
             let path = params
@@ -335,12 +577,12 @@ pub async fn dispatch_rpc(
                 .get("folder")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let raw_limit = params.get("limit").and_then(Value::as_u64).unwrap_or(5000) as usize;
-            let eff_limit = if raw_limit == 0 {
-                10_000
-            } else {
-                raw_limit.min(10_000)
-            };
+            let raw_limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(MAX_LIBRARY_PAGE_LIMIT as u64) as usize;
+            // limit=0 explicitly means count-only (0 rows, exact total), never 10,000 rows!
+            let eff_limit = raw_limit.min(MAX_LIBRARY_PAGE_LIMIT);
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let after_id = params.get("afterId").and_then(Value::as_i64);
             let summary = params
@@ -569,14 +811,91 @@ pub async fn dispatch_rpc(
             json!({ "path": dir, "parent": parent, "entries": entries })
         }
         "history.list" => {
-            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+            let query = params
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let status = params
+                .get("status")
+                .or_else(|| params.get("statusFilter"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(500)
+                .min(MAX_LIBRARY_PAGE_LIMIT as u64) as usize;
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let db_c = db.clone();
-            match tokio::task::spawn_blocking(move || db_c.list_history_paged(limit, offset)).await
-            {
-                Ok(Ok(items)) => json!({ "ok": true, "items": items }),
-                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
-                Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+            let summary = params
+                .get("summary")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let cursor_result: Result<Option<HistoryCursor>, String> = match params.get("cursor") {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => serde_json::from_value::<HistoryCursor>(value.clone())
+                    .map(Some)
+                    .map_err(|_| "invalid history cursor".to_string()),
+            };
+            if let Err(error) = cursor_result {
+                json!({ "ok": false, "error": error, "items": [], "total": 0, "hasMore": false })
+            } else {
+                let cursor = cursor_result.ok().flatten();
+                let eff_offset = if cursor.is_some() { 0 } else { offset };
+                let db_c = db.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let req = HistoryPageRequest {
+                        query: query.as_deref(),
+                        status: status.as_deref(),
+                        limit,
+                        offset: eff_offset,
+                        cursor: cursor.as_ref(),
+                    };
+                    if summary {
+                        db_c.list_history_summary_page_cursor(req).map(
+                            |(items, total, has_more, next_cursor)| {
+                                (
+                                    serde_json::to_value(&items).unwrap_or_else(|_| json!([])),
+                                    total,
+                                    has_more,
+                                    next_cursor,
+                                )
+                            },
+                        )
+                    } else {
+                        db_c.list_history_page_cursor(req).map(
+                            |(items, total, has_more, next_cursor)| {
+                                (
+                                    serde_json::to_value(&items).unwrap_or_else(|_| json!([])),
+                                    total,
+                                    has_more,
+                                    next_cursor,
+                                )
+                            },
+                        )
+                    }
+                })
+                .await
+                {
+                    Ok(Ok((items_val, total, has_more, next_cursor))) => {
+                        let next_cursor_val = next_cursor
+                            .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
+                            .unwrap_or(Value::Null);
+                        json!({
+                            "ok": true,
+                            "items": items_val,
+                            "total": total,
+                            "hasMore": has_more,
+                            "nextCursor": next_cursor_val,
+                            "summary": summary
+                        })
+                    }
+                    Ok(Err(e)) => {
+                        json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false })
+                    }
+                    Err(e) => {
+                        json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false })
+                    }
+                }
             }
         }
         "history.save" => {
@@ -638,8 +957,56 @@ pub async fn dispatch_rpc(
                 .unwrap_or("")
                 .to_string();
             let db_c = db.clone();
-            match tokio::task::spawn_blocking(move || db_c.remove_history_item(&path)).await {
-                Ok(Ok(())) => json!({ "ok": true }),
+            match tokio::task::spawn_blocking(move || db_c.remove_history_item_with_snapshot(&path))
+                .await
+            {
+                Ok(Ok(snapshot)) => json!({
+                    "ok": true,
+                    "removed": snapshot.is_some(),
+                    "snapshot": snapshot
+                }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
+        }
+        "history.restore" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let last_played_at = params
+                .get("lastPlayedAt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let resume_sec = params
+                .get("resumeSec")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let duration_sec = params
+                .get("durationSec")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let is_watched = params
+                .get("isWatched")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
+            let db_c = db.clone();
+            match tokio::task::spawn_blocking(move || {
+                db_c.restore_history_item(
+                    &path,
+                    &last_played_at,
+                    resume_sec,
+                    duration_sec,
+                    is_watched,
+                    source_id,
+                )
+            })
+            .await
+            {
+                Ok(Ok(restored)) => json!({ "ok": restored, "restored": restored }),
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
@@ -653,15 +1020,35 @@ pub async fn dispatch_rpc(
             }
         }
         "favorites.list" => {
-            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(MAX_LIBRARY_PAGE_LIMIT as u64)
+                .min(MAX_LIBRARY_PAGE_LIMIT as u64) as usize;
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let summary = params
+                .get("summary")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let db_c = db.clone();
-            match tokio::task::spawn_blocking(move || db_c.list_favorites_paged(limit, offset))
+            if summary {
+                match tokio::task::spawn_blocking(move || {
+                    db_c.list_favorites_summary_paged(limit, offset)
+                })
                 .await
-            {
-                Ok(Ok(items)) => json!({ "ok": true, "items": items }),
-                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
-                Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+                {
+                    Ok(Ok(items)) => json!({ "ok": true, "items": items, "summary": true }),
+                    Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+                    Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+                }
+            } else {
+                match tokio::task::spawn_blocking(move || db_c.list_favorites_paged(limit, offset))
+                    .await
+                {
+                    Ok(Ok(items)) => json!({ "ok": true, "items": items, "summary": false }),
+                    Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+                    Err(e) => json!({ "ok": false, "error": e.to_string(), "items": [] }),
+                }
             }
         }
         "favorites.toggle" => {
@@ -1494,13 +1881,25 @@ pub async fn dispatch_rpc(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let allow_plaintext_fallback = params
+                .get("allowPlaintextFallback")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let db_c = db.clone();
             let add_res = tokio::task::spawn_blocking(move || {
-                db_c.add_source(&name, &protocol, &url, &username, &secret)
+                db_c.add_source_ex(
+                    &name,
+                    &protocol,
+                    &url,
+                    &username,
+                    &secret,
+                    allow_plaintext_fallback,
+                )
             })
             .await;
             match add_res {
-                Ok(Ok(sid)) => {
+                Ok(Ok(outcome)) => {
+                    let sid = outcome.id;
                     let db_c2 = db.clone();
                     if let Ok(Ok(src)) =
                         tokio::task::spawn_blocking(move || db_c2.get_source(sid)).await
@@ -1516,13 +1915,37 @@ pub async fn dispatch_rpc(
                             db_c3.set_source_status(sid, online, if online { "" } else { &msg_c })
                         })
                         .await;
-                        json!({ "ok": true, "id": sid, "online": online, "message": msg })
+                        let warning = if !online {
+                            format!("源已保存但当前无法连接（{msg}）")
+                        } else {
+                            String::new()
+                        };
+                        json!({
+                            "ok": true,
+                            "saved": true,
+                            "probeOk": online,
+                            "id": sid,
+                            "online": online,
+                            "message": msg,
+                            "warning": warning,
+                            "secretStorage": outcome.secret_storage,
+                            "keyringWarning": outcome.keyring_warning.unwrap_or_default()
+                        })
                     } else {
-                        json!({ "ok": true, "id": sid })
+                        json!({
+                            "ok": true,
+                            "saved": true,
+                            "probeOk": false,
+                            "id": sid,
+                            "online": false,
+                            "warning": "",
+                            "secretStorage": outcome.secret_storage,
+                            "keyringWarning": outcome.keyring_warning.unwrap_or_default()
+                        })
                     }
                 }
-                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                Ok(Err(e)) => json!({ "ok": false, "saved": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "saved": false, "error": e.to_string() }),
             }
         }
         "sources.test" => {
@@ -1630,12 +2053,12 @@ pub async fn dispatch_rpc(
                 .get("query")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let raw_limit = params.get("limit").and_then(Value::as_u64).unwrap_or(5000) as usize;
-            let eff_limit = if raw_limit == 0 {
-                10_000
-            } else {
-                raw_limit.min(10_000)
-            };
+            let raw_limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(MAX_LIBRARY_PAGE_LIMIT as u64) as usize;
+            // limit=0 explicitly means count-only (0 rows, exact total), never 10,000 rows!
+            let eff_limit = raw_limit.min(MAX_LIBRARY_PAGE_LIMIT);
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || {
@@ -2545,6 +2968,590 @@ mod tests {
             top["path"], "/biglib/movie_0003.mkv",
             "similar_color MUST find exact match outside newest 1000 rows!"
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1_11_summary_omits_overview_limit_zero_and_response_cap() {
+        let dir = std::env::temp_dir().join(format!("luma_p1_11_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
+        let td = dir.join("thumbs");
+        let mcp = McpRuntimeInfo {
+            endpoint: "http://127.0.0.1:0/mcp".into(),
+            token_path: dir.join("tok").to_string_lossy().into(),
+            token: "tok".into(),
+            read_only: Arc::new(AtomicBool::new(false)),
+        };
+
+        let long_overview = "A".repeat(2000);
+        let items: Vec<crate::db::MediaItem> = (0..20)
+            .map(|i| crate::db::MediaItem {
+                path: format!("/p11/film_{i:02}.mkv"),
+                title: format!("Film {i:02}"),
+                year: Some(2024),
+                container: "mkv".into(),
+                badges: vec!["4K".into()],
+                folder_root: "/p11".into(),
+                is_favorite: i < 5,
+                overview: long_overview.clone(),
+                ..Default::default()
+            })
+            .collect();
+        db.batch_sync_folder("/p11", &items).unwrap();
+        let fav_paths: Vec<String> = (0..5).map(|i| format!("/p11/film_{i:02}.mkv")).collect();
+        db.set_favorite_batch(&fav_paths, true, 0).unwrap();
+        db.save_progress("/p11/film_00.mkv", "Film 00", 120.0, 3600.0, 0, false)
+            .unwrap();
+
+        // 1. library.list summary=true MUST omit `overview`, while library.details returns full overview
+        let list_sum = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":1,"method":"library.list","params":{"limit":10,"summary":true}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(list_sum["result"]["ok"], true);
+        let first_sum = &list_sum["result"]["items"][0];
+        assert!(
+            first_sum.get("overview").is_none(),
+            "MediaSummary MUST omit overview field!"
+        );
+
+        let detail = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":2,"method":"library.details","params":{"path":"/p11/film_00.mkv"}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(
+            detail["result"]["item"]["overview"].as_str().unwrap().len(),
+            2000,
+            "library.details MUST still return full overview"
+        );
+
+        // 2. limit=0 MUST return 0 items and exact total (never 10,000 rows)
+        let lim0 = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":3,"method":"library.list","params":{"limit":0,"summary":true}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(lim0["result"]["ok"], true);
+        assert_eq!(lim0["result"]["items"].as_array().unwrap().len(), 0);
+        assert_eq!(lim0["result"]["total"], 20);
+        assert_eq!(lim0["result"]["hasMore"], true);
+        assert!(lim0["result"]["nextCursor"].is_null());
+
+        // 3. history.list & favorites.list summary=true omit overview
+        let hist_sum = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":4,"method":"history.list","params":{"limit":50,"summary":true}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(hist_sum["result"]["ok"], true);
+        assert!(hist_sum["result"]["items"][0].get("overview").is_none());
+
+        let fav_sum = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":5,"method":"favorites.list","params":{"limit":50,"summary":true}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(fav_sum["result"]["ok"], true);
+        assert_eq!(fav_sum["result"]["items"].as_array().unwrap().len(), 5);
+        assert!(fav_sum["result"]["items"][0].get("overview").is_none());
+
+        // 4. Server-side 12 MiB response size cap returns clean JSON-RPC error instead of oversized line
+        let huge = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "result": { "blob": "X".repeat(MAX_RPC_RESPONSE_BYTES + 1024) }
+        });
+        let bounded = serialize_rpc_response_bounded(huge, true).await;
+        assert!(bounded.len() < 1024);
+        let parsed: Value = serde_json::from_str(bounded.trim()).unwrap();
+        assert_eq!(parsed["id"], 99);
+        assert_eq!(parsed["error"]["code"], -32001);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1_09_and_p1_10_history_restore_exact_timestamp_search_and_cursor_paging() {
+        let dir = std::env::temp_dir().join(format!("luma_p1_09_10_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
+        let td = dir.join("thumbs");
+        let mcp = McpRuntimeInfo {
+            endpoint: "http://127.0.0.1:0/mcp".into(),
+            token_path: dir.join("tok").to_string_lossy().into(),
+            token: "tok".into(),
+            read_only: Arc::new(AtomicBool::new(false)),
+        };
+
+        let mut items = Vec::new();
+        for i in 0..60 {
+            items.push(crate::db::MediaItem {
+                path: format!("/hist/movie_{i:03}.mkv"),
+                title: format!("History Movie {i:03}"),
+                year: Some(2024),
+                container: "mkv".into(),
+                folder_root: "/hist".into(),
+                ..Default::default()
+            });
+        }
+        items.push(crate::db::MediaItem {
+            path: "/hist/DeepNeedleXYZ.mkv".into(),
+            title: "DeepNeedleXYZ".into(),
+            year: Some(2020),
+            container: "mkv".into(),
+            folder_root: "/hist".into(),
+            ..Default::default()
+        });
+        items.push(crate::db::MediaItem {
+            path: "/hist/Interstellar.2014.mkv".into(),
+            title: "星际穿越".into(),
+            year: Some(2014),
+            container: "mkv".into(),
+            folder_root: "/hist".into(),
+            ..Default::default()
+        });
+        db.batch_sync_folder("/hist", &items).unwrap();
+
+        // Populate history with deliberate duplicate second timestamps + old timestamps + watched mix
+        for i in 0..60 {
+            // Groups of 5 share the exact same timestamp to test (last_played_at DESC, id DESC) cursor stability
+            let day = 10 + (i / 5);
+            let ts = format!("2026-12-{day:02} 12:00:00");
+            let watched = i % 3 == 0;
+            db.restore_history_item(
+                &format!("/hist/movie_{i:03}.mkv"),
+                &ts,
+                if watched { 0.0 } else { 120.0 + i as f64 },
+                3600.0,
+                watched,
+                0,
+            )
+            .unwrap();
+        }
+        db.restore_history_item(
+            "/hist/DeepNeedleXYZ.mkv",
+            "2026-10-01 08:30:00",
+            300.0,
+            7200.0,
+            false,
+            0,
+        )
+        .unwrap();
+        db.restore_history_item(
+            "/hist/Interstellar.2014.mkv",
+            "2026-11-15 20:15:45",
+            900.0,
+            10140.0,
+            false,
+            0,
+        )
+        .unwrap();
+
+        // P1-10: Cursor pagination across ALL 62 history rows with identical timestamps -> 0 dups, 0 skips
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = Value::Null;
+        loop {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "history.list",
+                "params": { "limit": 12, "summary": true, "cursor": cursor }
+            });
+            let resp = dispatch_rpc(&req.to_string(), &db, &td, &mcp).await;
+            assert_eq!(resp["result"]["ok"], true);
+            assert_eq!(resp["result"]["total"], 62);
+            for it in resp["result"]["items"].as_array().unwrap() {
+                let p = it["path"].as_str().unwrap().to_string();
+                assert!(
+                    seen.insert(p),
+                    "duplicate path across history cursor pages!"
+                );
+            }
+            if !resp["result"]["hasMore"].as_bool().unwrap() {
+                assert!(resp["result"]["nextCursor"].is_null());
+                break;
+            }
+            cursor = resp["result"]["nextCursor"].clone();
+        }
+        assert_eq!(seen.len(), 62);
+
+        // P1-10: Deep search past page 1 & English filename search for Chinese-titled movie
+        let deep = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":2,"method":"history.list","params":{"query":"DeepNeedleXYZ","limit":20,"summary":true}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(deep["result"]["total"], 1);
+        assert_eq!(
+            deep["result"]["items"][0]["path"],
+            "/hist/DeepNeedleXYZ.mkv"
+        );
+
+        let fname_hit = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":3,"method":"history.list","params":{"query":"Interstellar","limit":20,"summary":true}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(fname_hit["result"]["total"], 1);
+        assert_eq!(fname_hit["result"]["items"][0]["title"], "星际穿越");
+
+        // P1-10: SQL status filter (watching + finished == total)
+        let watching = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":4,"method":"history.list","params":{"status":"watching","limit":10,"summary":true}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        let finished = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":5,"method":"history.list","params":{"status":"finished","limit":10,"summary":true}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(
+            watching["result"]["total"].as_i64().unwrap()
+                + finished["result"]["total"].as_i64().unwrap(),
+            62
+        );
+
+        // P1-09: history.remove returns exact snapshot; history.restore restores exact timestamp & rank!
+        let rem = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":6,"method":"history.remove","params":{"path":"/hist/Interstellar.2014.mkv"}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(rem["result"]["ok"], true);
+        assert_eq!(rem["result"]["removed"], true);
+        let snap = &rem["result"]["snapshot"];
+        assert_eq!(snap["lastPlayedAt"], "2026-11-15 20:15:45");
+        assert!((snap["resumeSec"].as_f64().unwrap() - 900.0).abs() < 1e-6);
+
+        let after_rem = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":7,"method":"history.list","params":{"query":"Interstellar","limit":10}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(after_rem["result"]["total"], 0);
+
+        let rest = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":8,"method":"history.restore","params":snap}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(rest["result"]["ok"], true);
+        assert_eq!(rest["result"]["restored"], true);
+
+        let after_rest = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":9,"method":"history.list","params":{"query":"Interstellar","limit":10}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(after_rest["result"]["total"], 1);
+        assert_eq!(
+            after_rest["result"]["items"][0]["lastPlayedAt"],
+            "2026-11-15 20:15:45"
+        );
+        assert!(
+            (after_rest["result"]["items"][0]["resumeSec"]
+                .as_f64()
+                .unwrap()
+                - 900.0)
+                .abs()
+                < 1e-6
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lnx_07_sources_add_never_writes_plaintext_to_sqlite_when_keyring_unavailable() {
+        let dir = std::env::temp_dir().join(format!(
+            "luma_api_lnx07_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        let db = LibraryDb::open(&db_path).unwrap(); // default test store is DisabledSecretStore
+        let td = dir.join("thumbs");
+        let mcp = McpRuntimeInfo {
+            endpoint: "http://127.0.0.1:0/mcp".into(),
+            token_path: dir.join("tok").to_string_lossy().into(),
+            token: "tok".into(),
+            read_only: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Bind & immediately drop a local port so probe gets deterministic fast connection-refused
+        // (and bypasses any host HTTP_PROXY thanks to LNX-06!).
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let url = format!("http://127.0.0.1:{dead_port}/webdav");
+        let secret = "PlaintextPass!234-XyZ";
+
+        let add = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "sources.add",
+                "params": {
+                    "name": "Local NAS",
+                    "protocol": "webdav",
+                    "url": url,
+                    "username": "alice",
+                    "secret": secret
+                }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(add["result"]["ok"], true);
+        assert_eq!(add["result"]["saved"], true);
+        assert_eq!(add["result"]["probeOk"], false);
+        assert_eq!(add["result"]["secretStorage"], "memory");
+        assert!(
+            !add["result"]["keyringWarning"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty(),
+            "LNX-07: keyringWarning must explain session-only storage when keyring fails"
+        );
+        assert!(
+            !add["result"]["warning"].as_str().unwrap_or("").is_empty(),
+            "LNX-06: warning must be populated when source probe fails"
+        );
+
+        let sid = add["result"]["id"].as_i64().unwrap();
+
+        // Inspect raw SQLite column directly — plaintext password MUST NOT exist on disk!
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+            let stored: String = raw_conn
+                .query_row(
+                    "SELECT secret FROM remote_sources WHERE id = ?1",
+                    rusqlite::params![sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                stored.starts_with(crate::keyring::MEMORY_SECRET_SENTINEL_PREFIX),
+                "LNX-07: SQLite must hold memory sentinel, got: {stored}"
+            );
+            assert!(
+                !stored.contains(secret),
+                "LNX-07: Plaintext secret MUST NEVER be written to SQLite!"
+            );
+        }
+
+        // In-session list & header resolution still work seamlessly
+        let list = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":2,"method":"sources.list","params":{}}).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(list["result"]["sources"][0]["secretStorage"], "memory");
+        assert_eq!(list["result"]["sources"][0]["hasSecret"], true);
+
+        let hdrs = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "sources.resolve_headers",
+                "params": { "path": format!("http://127.0.0.1:{dead_port}/webdav/Film.mkv"), "sourceId": sid }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(hdrs["result"]["httpHeaders"].as_array().unwrap().len(), 1);
+
+        // Simulate Hub restart: reopening DB has no RAM secret, so hasSecret is false and secret is empty
+        let reopened = LibraryDb::open(&db_path).unwrap();
+        let reloaded = reopened.get_source(sid).unwrap();
+        assert_eq!(reloaded.secret_storage, "memory");
+        assert!(!reloaded.has_secret);
+        assert!(reloaded.secret.is_empty());
+
+        drop(reopened);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p2_01_and_p2_03_artwork_by_paths_and_full_library_oklab_spectrum_cursor() {
+        let dir = std::env::temp_dir().join(format!(
+            "luma_api_p2_01_03_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
+        let td = dir.join("thumbs");
+        let mcp = McpRuntimeInfo {
+            endpoint: "http://127.0.0.1:0/mcp".into(),
+            token_path: dir.join("tok").to_string_lossy().into(),
+            token: "tok".into(),
+            read_only: Arc::new(AtomicBool::new(false)),
+        };
+
+        let palette = [
+            "#e63946", "#f4a261", "#e9c46a", "#2a9d8f", "#00b4d8", "#3a86ff", "#8338ec", "#ff006e",
+            "#808080", "#f5f5f5", "#1c1c1c", "",
+        ];
+        let mut items = Vec::new();
+        for i in 0..72 {
+            items.push(crate::db::MediaItem {
+                path: format!("/spec/film_{i:03}.mkv"),
+                title: format!("Spectrum Film {i:03}"),
+                year: Some(2020 + (i % 6)),
+                container: "mkv".into(),
+                folder_root: "/spec".into(),
+                accent_color: palette[(i as usize) % palette.len()].to_string(),
+                ..Default::default()
+            });
+        }
+        db.batch_sync_folder("/spec", &items).unwrap();
+
+        // P2-03: Full-library keyset cursor paging for sort="spectrum" ascending AND descending
+        for asc in [true, false] {
+            let mut cursor = Value::Null;
+            let mut keys = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            loop {
+                let mut params = json!({
+                    "sort": "spectrum",
+                    "asc": asc,
+                    "limit": 13,
+                    "summary": true
+                });
+                if !cursor.is_null() {
+                    params["cursor"] = cursor.clone();
+                }
+                let resp = dispatch_rpc(
+                    &json!({"jsonrpc":"2.0","id":1,"method":"library.list","params":params})
+                        .to_string(),
+                    &db,
+                    &td,
+                    &mcp,
+                )
+                .await;
+                assert_eq!(resp["result"]["total"], 72);
+                let arr = resp["result"]["items"].as_array().unwrap();
+                for it in arr {
+                    let p = it["path"].as_str().unwrap().to_string();
+                    assert!(
+                        seen.insert(p),
+                        "Duplicate item in spectrum cursor pagination!"
+                    );
+                    let ac = it["accentColor"].as_str().unwrap_or("");
+                    keys.push(crate::db::oklab_spectrum_key(ac));
+                }
+                if !resp["result"]["hasMore"].as_bool().unwrap_or(false) {
+                    break;
+                }
+                cursor = resp["result"]["nextCursor"].clone();
+                assert!(!cursor.is_null());
+            }
+            assert_eq!(seen.len(), 72, "Spectrum cursor pagination missed items");
+            for w in keys.windows(2) {
+                if asc {
+                    assert!(
+                        w[0] <= w[1] + 1e-9,
+                        "Ascending spectrum out of order: {} > {}",
+                        w[0],
+                        w[1]
+                    );
+                } else {
+                    assert!(
+                        w[0] + 1e-9 >= w[1],
+                        "Descending spectrum out of order: {} < {}",
+                        w[0],
+                        w[1]
+                    );
+                }
+            }
+        }
+
+        // P2-01: library.artwork_by_paths returns updated posters/accent colors in-place
+        db.update_probed_metadata(
+            "/spec/film_011.mkv",
+            Some("/thumbs/film_011.jpg"),
+            Some(5400.0),
+            &["4K".into(), "HDR10".into()],
+            Some("#22c55e"),
+        )
+        .unwrap();
+        let art = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "library.artwork_by_paths",
+                "params": { "paths": ["/spec/film_011.mkv", "/spec/film_000.mkv"] }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(art["result"]["ok"], true);
+        let patches = art["result"]["items"].as_array().unwrap();
+        assert_eq!(patches.len(), 2);
+        let hit = patches
+            .iter()
+            .find(|v| v["path"] == "/spec/film_011.mkv")
+            .unwrap();
+        assert_eq!(hit["posterPath"], "/thumbs/film_011.jpg");
+        assert_eq!(hit["accentColor"], "#22c55e");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

@@ -556,6 +556,124 @@ void testMediaLibraryModel() {
     }
     expect(mergedArc.value(QStringLiteral("seasonEpisode")).toString() == QStringLiteral("S02E01"),
            "MediaLibraryModel prefers most recently played in-progress episode (lastPlayedAt)");
+
+    // P0-01 regression: Server-ordered multi-page append across ALL 12 (sort, asc) combos must
+    // preserve exact server order with 0 modelResets and 0 rowsRemoved (no std::reverse fight!).
+    const QStringList serverSorts = {
+        QStringLiteral("recent"), QStringLiteral("title"), QStringLiteral("year"),
+        QStringLiteral("rating"), QStringLiteral("size"),  QStringLiteral("duration"),
+    };
+    for (const QString &sortField : serverSorts) {
+        for (const bool asc : {false, true}) {
+            MediaLibraryModel srvModel;
+            srvModel.setServerOrdered(true);
+            srvModel.setGroupSeries(false);
+            srvModel.setSort(sortField, asc);
+
+            int srvResets = 0;
+            int srvInserts = 0;
+            int srvRemoves = 0;
+            QObject::connect(&srvModel, &QAbstractItemModel::modelReset, &srvModel, [&]() { ++srvResets; });
+            QObject::connect(&srvModel, &QAbstractItemModel::rowsInserted, &srvModel,
+                             [&](const QModelIndex &, int, int) { ++srvInserts; });
+            QObject::connect(&srvModel, &QAbstractItemModel::rowsRemoved, &srvModel,
+                             [&](const QModelIndex &, int, int) { ++srvRemoves; });
+
+            QStringList expectedPaths;
+            for (int page = 0; page < 5; ++page) {
+                QVariantList batch;
+                for (int j = 0; j < 20; ++j) {
+                    const int id = page * 20 + j;
+                    const QString p = QStringLiteral("/srv/%1_%2_%3.mkv")
+                                          .arg(sortField)
+                                          .arg(asc ? 1 : 0)
+                                          .arg(id, 4, 10, QLatin1Char('0'));
+                    auto it = makeItem(p, QStringLiteral("Film %1").arg(1000 - id), QString());
+                    it[QStringLiteral("year")] = 2020; // deliberate tie to test tie-breaker stability
+                    it[QStringLiteral("rating")] = 8.0;
+                    it[QStringLiteral("sizeBytes")] = 4096LL;
+                    it[QStringLiteral("durationSec")] = 3600.0;
+                    batch.append(it);
+                    expectedPaths.append(p);
+                }
+                if (page == 0) {
+                    srvModel.setRawItems(batch);
+                    srvResets = 0; // only count resets caused by subsequent page appends
+                } else {
+                    srvModel.appendRawItems(batch);
+                }
+            }
+
+            bool orderExact = (srvModel.rowCount() == expectedPaths.size());
+            for (int r = 0; orderExact && r < expectedPaths.size(); ++r) {
+                if (srvModel.itemAt(r).value(QStringLiteral("path")).toString() != expectedPaths.at(r)) {
+                    orderExact = false;
+                }
+            }
+            expect(srvResets == 0 && srvRemoves == 0 && srvInserts == 4 && orderExact,
+                   qPrintable(QStringLiteral("P0-01 server-ordered multi-page append preserves exact order with 0 resets (%1 asc=%2)")
+                                  .arg(sortField)
+                                  .arg(asc ? 1 : 0)));
+        }
+    }
+
+    // P0-01 regression: Server-ordered grouped series merge updates existing row in-place via dataChanged
+    // without removing or shifting surrounding rows, and atomic setSort emits sortChanged once.
+    MediaLibraryModel srvSeries;
+    srvSeries.setServerOrdered(true);
+    int sortSignals = 0;
+    QObject::connect(&srvSeries, &MediaLibraryModel::sortChanged, &srvSeries, [&]() { ++sortSignals; });
+    srvSeries.setSort(QStringLiteral("year"), true);
+    expect(sortSignals == 1, "MediaLibraryModel::setSort updates field+asc atomically with 1 sortChanged signal");
+
+    auto mvA = makeItem(QStringLiteral("/s/a.mkv"), QStringLiteral("Movie A"), QString());
+    auto sh1 = makeItem(QStringLiteral("/s/show_01.mkv"), QStringLiteral("Series X"), QStringLiteral("S01E01"));
+    sh1[QStringLiteral("year")] = 2024;
+    auto mvB = makeItem(QStringLiteral("/s/b.mkv"), QStringLiteral("Movie B"), QString());
+    srvSeries.setRawItems(QVariantList{mvA, sh1, mvB});
+
+    int ssResets = 0, ssRemoves = 0, ssInserts = 0, ssDataChanged = 0;
+    QObject::connect(&srvSeries, &QAbstractItemModel::modelReset, &srvSeries, [&]() { ++ssResets; });
+    QObject::connect(&srvSeries, &QAbstractItemModel::rowsRemoved, &srvSeries,
+                     [&](const QModelIndex &, int, int) { ++ssRemoves; });
+    QObject::connect(&srvSeries, &QAbstractItemModel::rowsInserted, &srvSeries,
+                     [&](const QModelIndex &, int, int) { ++ssInserts; });
+    QObject::connect(&srvSeries, &QAbstractItemModel::dataChanged, &srvSeries,
+                     [&](const QModelIndex &, const QModelIndex &, const QList<int> &) { ++ssDataChanged; });
+
+    auto sh2 = makeItem(QStringLiteral("/s/show_02.mkv"), QStringLiteral("Series X"), QStringLiteral("S01E02"));
+    sh2[QStringLiteral("year")] = 2024;
+    auto mvC = makeItem(QStringLiteral("/s/c.mkv"), QStringLiteral("Movie C"), QString());
+    srvSeries.appendRawItems(QVariantList{sh2, mvC});
+    expect(ssResets == 0 && ssRemoves == 0 && ssInserts == 1 && ssDataChanged == 1
+               && srvSeries.rowCount() == 4
+               && srvSeries.itemAt(0).value(QStringLiteral("path")).toString() == QStringLiteral("/s/a.mkv")
+               && srvSeries.itemAt(1).value(QStringLiteral("episodeCount")).toInt() == 2
+               && srvSeries.itemAt(2).value(QStringLiteral("path")).toString() == QStringLiteral("/s/b.mkv")
+               && srvSeries.itemAt(3).value(QStringLiteral("path")).toString() == QStringLiteral("/s/c.mkv"),
+           "P0-01 server-ordered series merge updates row in-place via dataChanged with 0 resets/removes");
+
+    // P0-03 regression: patchProgress preserves resumeSec on 12s@10.1s and 7200s@6900s without auto-watching
+    MediaLibraryModel progModel;
+    auto clip12 = makeItem(QStringLiteral("/p/clip12.mkv"), QStringLiteral("Clip 12"), QString());
+    auto epic2h = makeItem(QStringLiteral("/p/epic2h.mkv"), QStringLiteral("Epic 2h"), QString());
+    progModel.setRawItems(QVariantList{clip12, epic2h});
+    progModel.patchProgress(QStringLiteral("/p/clip12.mkv"), 10.1, 12.0, false, false);
+    progModel.patchProgress(QStringLiteral("/p/epic2h.mkv"), 6900.0, 7200.0, false, false);
+    expect(!progModel.itemAt(0).value(QStringLiteral("isWatched")).toBool()
+               && qFuzzyCompare(progModel.itemAt(0).value(QStringLiteral("resumeSec")).toDouble(), 10.1),
+           "P0-03 patchProgress preserves 12s@10.1s resumeSec without premature watched flip");
+    expect(!progModel.itemAt(1).value(QStringLiteral("isWatched")).toBool()
+               && qFuzzyCompare(progModel.itemAt(1).value(QStringLiteral("resumeSec")).toDouble(), 6900.0),
+           "P0-03 patchProgress preserves 7200s@6900s (95.83%) resumeSec without premature watched flip");
+    progModel.patchProgress(QStringLiteral("/p/epic2h.mkv"), 7199.5, 7200.0, false, false);
+    expect(!progModel.itemAt(1).value(QStringLiteral("isWatched")).toBool()
+               && qFuzzyIsNull(progModel.itemAt(1).value(QStringLiteral("resumeSec")).toDouble()),
+           "P0-03 patchProgress clamps near-EOF (>=99% & <=1s) to 0.0 without auto-marking watched");
+    progModel.patchProgress(QStringLiteral("/p/epic2h.mkv"), 7200.0, 7200.0, false, true);
+    expect(progModel.itemAt(1).value(QStringLiteral("isWatched")).toBool()
+               && qFuzzyIsNull(progModel.itemAt(1).value(QStringLiteral("resumeSec")).toDouble()),
+           "P0-03 patchProgress marks watched and resets resumeSec on completed=true");
 }
 
 void testSingleInstanceGuard() {
@@ -754,6 +872,333 @@ void testHubClientLibraryPagingAndDetails() {
                detailResult.value(QStringLiteral("detailsLoaded")).toBool() &&
                detailResult.value(QStringLiteral("actors")).toList().size() == 1,
            "HubClient binds library.details response to the requested path and marks detailsLoaded");
+}
+
+void testHubClientBatch2SearchAndOversizedFrame() {
+    const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                             QStringLiteral("/luma-ctest-batch2-%1.sock").arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "Mock Unix RPC server (Batch 2) listens cleanly");
+
+    QList<QJsonObject> searchParamsSeen;
+    QStringList dialogueQueriesSeen;
+    int oversizedReqCount = 0;
+
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
+        while (QLocalSocket *c = srv.nextPendingConnection()) {
+            QObject::connect(c, &QLocalSocket::readyRead, c, [&, c]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+
+                    if (method == QStringLiteral("test.oversized")) {
+                        ++oversizedReqCount;
+                        // Stream a 17 MiB single-line response (> 16 MiB client cap)
+                        QByteArray huge = QByteArray("{\"id\":") + QByteArray::number(id)
+                                          + QByteArray(",\"jsonrpc\":\"2.0\",\"result\":{\"blob\":\"");
+                        huge.append(QByteArray(17 * 1024 * 1024, 'A'));
+                        huge.append("\"}}\n");
+                        c->write(huge);
+                        c->flush();
+                        continue;
+                    }
+
+                    QJsonObject result;
+                    if (method == QStringLiteral("library.list")) {
+                        searchParamsSeen.append(params);
+                        QJsonArray items;
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/interstellar.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("Interstellar")}});
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("items"), items}};
+                    } else if (method == QStringLiteral("dialogue.search")) {
+                        dialogueQueriesSeen.append(params.value(QStringLiteral("query")).toString());
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("hits"), QJsonArray{}}};
+                    } else {
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("status"), QStringLiteral("ok")}};
+                    }
+                    QJsonObject env;
+                    env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                    env[QStringLiteral("id")] = id;
+                    env[QStringLiteral("result")] = result;
+                    QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                    out.append('\n');
+                    c->write(out);
+                    c->flush();
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 4000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+    };
+
+    HubClient client(nullptr);
+    client.setSocketPath(sockPath);
+
+    // P1-02: searchLibraryFts passes summary:true and deduplicates identical queries within 500ms
+    client.searchLibraryFts(QStringLiteral("nter"), 12);
+    client.searchLibraryFts(QStringLiteral("nter"), 12); // duplicate within 500ms -> suppressed
+    expect(waitUntil([&]() { return client.searchResultsQuery() == QStringLiteral("nter"); }),
+           "HubClient::searchLibraryFts updates searchResultsQuery on server response");
+    expect(searchParamsSeen.size() == 1
+               && searchParamsSeen.first().value(QStringLiteral("summary")).toBool()
+               && searchParamsSeen.first().value(QStringLiteral("limit")).toInt() == 12,
+           "P1-02 searchLibraryFts sends summary:true and deduplicates rapid duplicate calls");
+
+    // P1-02: searchDialogue suppresses 2-char pure ASCII ("In"), allows >=3 ASCII ("Int") and 2-char CJK ("灰尘")
+    client.searchDialogue(QStringLiteral("In"), 10);
+    client.searchDialogue(QStringLiteral("Int"), 10);
+    expect(waitUntil([&]() { return dialogueQueriesSeen.size() == 1; }),
+           "P1-02 searchDialogue sends RPC for >=3-char ASCII while skipping 2-char ASCII");
+    client.searchDialogue(QStringLiteral("灰尘"), 10);
+    expect(waitUntil([&]() { return dialogueQueriesSeen.size() == 2; }),
+           "P1-02 searchDialogue allows 2-char CJK query");
+    expect(dialogueQueriesSeen.at(0) == QStringLiteral("Int") && dialogueQueriesSeen.at(1) == QStringLiteral("灰尘"),
+           "P1-02 searchDialogue never sent 2-char ASCII 'In' over the wire");
+
+    // P1-11: Oversized (>16 MiB) single line fails ONLY that request without aborting the shared socket!
+    bool oversizedDone = false;
+    bool oversizedOk = true;
+    bool pingDone = false;
+    bool pingOk = false;
+    client.callRpcRawForTest(QStringLiteral("test.oversized"), {}, 5000, [&](bool ok, const QVariantMap &) {
+        oversizedDone = true;
+        oversizedOk = ok;
+    });
+    client.callRpcRawForTest(QStringLiteral("hub.ping"), {}, 5000, [&](bool ok, const QVariantMap &) {
+        pingDone = true;
+        pingOk = ok;
+    });
+    expect(waitUntil([&]() { return oversizedDone && pingDone; }, 5000),
+           "P1-11 client resolves both oversized error and subsequent hub.ping on the same socket");
+    expect(!oversizedOk && pingOk && client.connected(),
+           "P1-11 oversized line fails only its own callback while keeping HubClient socket connected");
+}
+
+void testHubClientBatch3ReconnectHistoryAndProgressRetry() {
+    const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                             QStringLiteral("/luma-ctest-batch3-%1.sock").arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "Mock Unix RPC server (Batch 3) listens cleanly");
+
+    QString canaryValue = QStringLiteral("before");
+    int pingCount = 0;
+    bool failNextPing = false;
+    bool dropNextPing = false;
+    bool failNextRemove = false;
+    bool failNextSave = false;
+    int historyListCalls = 0;
+    int historySaveCalls = 0;
+    QString restoredTs;
+    double savedPos = -1.0;
+    QPointer<QLocalSocket> activeServerSock;
+
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
+        while (QLocalSocket *c = srv.nextPendingConnection()) {
+            activeServerSock = c;
+            QObject::connect(c, &QLocalSocket::readyRead, c, [&, c]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+
+                    QJsonObject result;
+                    if (method == QStringLiteral("hub.ping")) {
+                        ++pingCount;
+                        if (dropNextPing) {
+                            continue; // simulate hung Hub
+                        }
+                        if (failNextPing) {
+                            failNextPing = false;
+                            result = QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("injected ping failure")}};
+                        } else {
+                            result = QJsonObject{{QStringLiteral("version"), QStringLiteral("0.7.0")},
+                                                 {QStringLiteral("itemCount"), 10},
+                                                 {QStringLiteral("pendingThumbs"), 0},
+                                                 {QStringLiteral("status"), QStringLiteral("ok")}};
+                        }
+                    } else if (method == QStringLiteral("settings.get")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true},
+                                             {QStringLiteral("settings"), QJsonObject{{QStringLiteral("auditCanary"), canaryValue}}}};
+                    } else if (method == QStringLiteral("history.list")) {
+                        ++historyListCalls;
+                        QJsonArray arr;
+                        arr.append(QJsonObject{{QStringLiteral("id"), 10},
+                                               {QStringLiteral("path"), QStringLiteral("/h/newer.mkv")},
+                                               {QStringLiteral("title"), QStringLiteral("Newer")},
+                                               {QStringLiteral("lastPlayedAt"), QStringLiteral("2026-12-28 12:00:00")},
+                                               {QStringLiteral("resumeSec"), 100.0},
+                                               {QStringLiteral("durationSec"), 3600.0}});
+                        arr.append(QJsonObject{{QStringLiteral("id"), 9},
+                                               {QStringLiteral("path"), QStringLiteral("/h/alpha.mkv")},
+                                               {QStringLiteral("title"), QStringLiteral("Alpha")},
+                                               {QStringLiteral("lastPlayedAt"), QStringLiteral("2026-12-16 17:45:03")},
+                                               {QStringLiteral("resumeSec"), 220.0},
+                                               {QStringLiteral("durationSec"), 3600.0},
+                                               {QStringLiteral("isWatched"), false}});
+                        result = QJsonObject{{QStringLiteral("ok"), true},
+                                             {QStringLiteral("items"), arr},
+                                             {QStringLiteral("total"), 2},
+                                             {QStringLiteral("hasMore"), false},
+                                             {QStringLiteral("nextCursor"), QJsonValue::Null}};
+                    } else if (method == QStringLiteral("history.remove")) {
+                        if (failNextRemove) {
+                            failNextRemove = false;
+                            result = QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("injected failure")}};
+                        } else {
+                            result = QJsonObject{
+                                {QStringLiteral("ok"), true},
+                                {QStringLiteral("removed"), true},
+                                {QStringLiteral("snapshot"), QJsonObject{
+                                    {QStringLiteral("path"), QStringLiteral("/h/alpha.mkv")},
+                                    {QStringLiteral("title"), QStringLiteral("Alpha")},
+                                    {QStringLiteral("lastPlayedAt"), QStringLiteral("2026-12-16 17:45:03")},
+                                    {QStringLiteral("resumeSec"), 220.0},
+                                    {QStringLiteral("durationSec"), 3600.0},
+                                    {QStringLiteral("isWatched"), false},
+                                    {QStringLiteral("sourceId"), 0},
+                                }}};
+                        }
+                    } else if (method == QStringLiteral("history.restore")) {
+                        restoredTs = params.value(QStringLiteral("lastPlayedAt")).toString();
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("restored"), true}};
+                    } else if (method == QStringLiteral("history.save")) {
+                        ++historySaveCalls;
+                        if (failNextSave) {
+                            failNextSave = false;
+                            result = QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("busy")}};
+                        } else {
+                            savedPos = params.value(QStringLiteral("position")).toDouble();
+                            result = QJsonObject{{QStringLiteral("ok"), true}};
+                        }
+                    } else {
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("items"), QJsonArray{}}};
+                    }
+
+                    QJsonObject env;
+                    env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                    env[QStringLiteral("id")] = id;
+                    env[QStringLiteral("result")] = result;
+                    QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                    out.append('\n');
+                    c->write(out);
+                    c->flush();
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 4500) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return pred();
+    };
+
+    HubClient client(nullptr);
+    client.setSocketPath(sockPath);
+    client.setPingTimeoutForTest(300);
+    client.setWatchdogIntervalForTest(5000);
+
+    // P1-04: Initial ping succeeds with exactly 1 ping, Ready state, matching statusMessage
+    client.ping();
+    client.ping(); // duplicate while in-flight -> suppressed
+    expect(waitUntil([&]() { return client.connected() && client.getSetting(QStringLiteral("auditCanary")) == QStringLiteral("before"); }),
+           "P1-04 initial handshake reaches Ready and loads initial settings");
+    expect(pingCount == 1 && client.statusMessage().startsWith(QStringLiteral("luma-hub ")),
+           "P1-04 sends exactly 1 probe ping and keeps statusMessage synchronized with connected");
+
+    // P1-04: Disconnect + server canary updated + FIRST reconnect ping fails -> auto-recovers without zombie state!
+    canaryValue = QStringLiteral("after");
+    failNextPing = true;
+    if (activeServerSock) activeServerSock->abort();
+    expect(waitUntil([&]() { return !client.connected(); }, 1000),
+           "P1-04 transitions connected=false on disconnect");
+    expect(waitUntil([&]() {
+               return client.connected()
+                      && client.getSetting(QStringLiteral("auditCanary")) == QStringLiteral("after")
+                      && client.statusMessage().startsWith(QStringLiteral("luma-hub "));
+           }, 5000),
+           "P1-04 auto-recovers after failed reconnect ping and refreshes canary to 'after'");
+
+    // P1-09: Failed history.remove emits error toast, does NOT emit historyRemoved, preserves list
+    int removedSignals = 0;
+    QVariantMap lastRemovedSnap;
+    int errorToasts = 0;
+    QObject::connect(&client, &HubClient::historyRemoved, &client, [&](const QString &, const QVariantMap &snap) {
+        ++removedSignals;
+        lastRemovedSnap = snap;
+    });
+    QObject::connect(&client, &HubClient::toastMessage, &client, [&](const QString &, bool isErr) {
+        if (isErr) ++errorToasts;
+    });
+
+    const int histCallsBefore = historyListCalls;
+    failNextRemove = true;
+    client.removeHistory(QStringLiteral("/h/alpha.mkv"));
+    expect(waitUntil([&]() { return errorToasts == 1; }, 2000),
+           "P1-09 failed history.remove emits visible error toast");
+    expect(removedSignals == 0 && client.historyItems().size() == 2 && historyListCalls == histCallsBefore,
+           "P1-09 failed history.remove emits NO undo toast and leaves history intact");
+
+    // P1-09: Successful history.remove + restoreHistory -> 0 history.list calls, exact timestamp & rank restored!
+    client.removeHistory(QStringLiteral("/h/alpha.mkv"));
+    expect(waitUntil([&]() { return removedSignals == 1 && client.historyItems().size() == 1; }, 2000),
+           "P1-09 confirmed history.remove updates history in-place and emits historyRemoved");
+    client.restoreHistory(lastRemovedSnap);
+    expect(waitUntil([&]() { return client.historyItems().size() == 2 && restoredTs == QStringLiteral("2026-12-16 17:45:03"); }, 2000),
+           "P1-09 restoreHistory restores exact original lastPlayedAt in-place");
+    expect(historyListCalls == histCallsBefore
+               && client.historyItems().at(0).toMap().value(QStringLiteral("path")).toString() == QStringLiteral("/h/newer.mkv")
+               && client.historyItems().at(1).toMap().value(QStringLiteral("path")).toString() == QStringLiteral("/h/alpha.mkv"),
+           "P1-09 delete+undo triggers ZERO history.list RPCs and restores original chronological rank");
+
+    // P1-12: Failed pause saveProgress retries automatically without periodic playback timer!
+    failNextSave = true;
+    savedPos = -1.0;
+    client.saveProgress(QStringLiteral("/h/alpha.mkv"), QStringLiteral("Alpha"), 600.0, 3600.0, 0, false);
+    expect(waitUntil([&]() { return qFuzzyCompare(savedPos, 600.0) && client.pendingDirtyProgressCount() == 0; }, 3500),
+           "P1-12 failed pause saveProgress automatically retries and persists 600.0s checkpoint");
+
+    // P1-07: Repeated saveProgress at an already-acknowledged frozen position sends ZERO duplicate RPCs!
+    const int savesAfterAck = historySaveCalls;
+    for (int k = 0; k < 5; ++k) {
+        client.saveProgress(QStringLiteral("/h/alpha.mkv"), QStringLiteral("Alpha"), 600.05, 3600.0, 0, false);
+    }
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 40);
+    expect(historySaveCalls == savesAfterAck,
+           "P1-07 HubClient deduplicates redundant frozen-position progress saves");
+
+    // P1-04: Watchdog detects silently hung Hub (socket open, ping ignored) and transitions offline -> recovers!
+    dropNextPing = true;
+    client.setWatchdogIntervalForTest(120);
+    expect(waitUntil([&]() { return !client.connected(); }, 2500),
+           "P1-04 watchdog detects hung Hub and transitions connected=false");
+    dropNextPing = false;
+    client.setWatchdogIntervalForTest(5000);
+    expect(waitUntil([&]() { return client.connected(); }, 3500),
+           "P1-04 recovers automatically to Ready once Hub resumes responding");
 }
 
 void testHubClientForgeAndAudioRpcs() {
@@ -1123,6 +1568,78 @@ void testDirectHdrInterpolationFallback() {
            "Direct HDR keeps explicit off mode");
     expect(L::effectiveInterpolationMode("unknown-mode", true, true, true, true) == "off",
            "Direct HDR normalises unknown interpolation modes to off");
+
+    // LNX-03: mpv version parser + cross-distro Direct HDR CLI option adaptation (0.35..0.42+)
+    const auto v42 = L::parseMpvVersion(QStringLiteral("mpv v0.42.0-dev Copyright (C) 2000-2026"));
+    const auto v40 = L::parseMpvVersion(QStringLiteral("mpv 0.40.0-3+deb13u1 Copyright (C) 2000-2025"));
+    const auto v37 = L::parseMpvVersion(QStringLiteral("mpv 0.37.0 Copyright (C) 2000-2023"));
+    const auto vBad = L::parseMpvVersion(QStringLiteral("not-mpv-output"));
+    expect(v42.valid() && v42.major == 0 && v42.minor == 42, "LNX-03 parses mpv v0.42.0 version string");
+    expect(v40.valid() && v40.major == 0 && v40.minor == 40, "LNX-03 parses Debian 13 mpv 0.40.0 version string");
+    expect(v37.valid() && v37.major == 0 && v37.minor == 37, "LNX-03 parses Ubuntu 24.04 mpv 0.37.0 version string");
+    expect(!vBad.valid(), "LNX-03 rejects malformed mpv --version output");
+
+    DirectHdrLaunchParams hdrParams;
+    hdrParams.mediaPath = QStringLiteral("/movies/Dune.mkv");
+    hdrParams.mediaTitle = QStringLiteral("Dune");
+    hdrParams.toneMapping = QStringLiteral("spline");
+    hdrParams.toneMode = QStringLiteral("detail");
+    hdrParams.gamutMode = QStringLiteral("perceptual");
+    hdrParams.targetColorspaceHint = QStringLiteral("auto");
+    hdrParams.isHdr = true;
+    hdrParams.hdrSubtitleDim = false;
+    hdrParams.secondarySubtitleTrack = 2;
+    hdrParams.secondarySubPos = QStringLiteral("top");
+
+    auto hasPrefix = [](const QStringList &list, const QString &prefix) {
+        for (const QString &s : list) {
+            if (s.startsWith(prefix)) return true;
+        }
+        return false;
+    };
+
+    const QStringList args35 = L::buildVersionCompatibleCoreArgs(hdrParams, {0, 35}, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/ipc"));
+    expect(!hasPrefix(args35, QStringLiteral("--wayland-content-type="))
+               && !hasPrefix(args35, QStringLiteral("--hdr-contrast-recovery="))
+               && !hasPrefix(args35, QStringLiteral("--target-colorspace-hint-mode="))
+               && !hasPrefix(args35, QStringLiteral("--tone-mapping-knee-offset="))
+               && !hasPrefix(args35, QStringLiteral("--sub-hdr-peak="))
+               && !hasPrefix(args35, QStringLiteral("--secondary-sub-pos="))
+               && args35.contains(QStringLiteral("--target-colorspace-hint=yes"))
+               && args35.contains(QStringLiteral("--tone-mapping=bt.2390"))
+               && args35.contains(QStringLiteral("--gamut-mapping-mode=desaturate")),
+           "LNX-03 mpv 0.35 (Debian 12) omits unsupported flags & adapts colorspace-hint/tone-mapping/gamut");
+
+    const QStringList args37 = L::buildVersionCompatibleCoreArgs(hdrParams, {0, 37}, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/ipc"));
+    expect(args37.contains(QStringLiteral("--wayland-content-type=video"))
+               && args37.contains(QStringLiteral("--tone-mapping=spline"))
+               && args37.contains(QStringLiteral("--target-colorspace-hint=yes"))
+               && hasPrefix(args37, QStringLiteral("--hdr-contrast-recovery="))
+               && !hasPrefix(args37, QStringLiteral("--target-colorspace-hint-mode="))
+               && !hasPrefix(args37, QStringLiteral("--tone-mapping-knee-offset="))
+               && !hasPrefix(args37, QStringLiteral("--secondary-sub-pos=")),
+           "LNX-03 mpv 0.37 (Ubuntu 24.04) enables spline/wayland-content-type while omitting 0.38+/0.41+/0.42+ flags");
+
+    const QStringList args40 = L::buildVersionCompatibleCoreArgs(hdrParams, {0, 40}, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/ipc"));
+    expect(args40.contains(QStringLiteral("--target-colorspace-hint=auto"))
+               && args40.contains(QStringLiteral("--gamut-mapping-mode=perceptual"))
+               && hasPrefix(args40, QStringLiteral("--secondary-sub-pos="))
+               && !hasPrefix(args40, QStringLiteral("--target-colorspace-hint-mode="))
+               && !hasPrefix(args40, QStringLiteral("--tone-mapping-knee-offset="))
+               && !hasPrefix(args40, QStringLiteral("--sub-hdr-peak=")),
+           "LNX-03 mpv 0.40 (Debian 13) uses target-colorspace-hint=auto & secondary-sub-pos while omitting 0.41+/0.42+ flags");
+
+    const QStringList args41 = L::buildVersionCompatibleCoreArgs(hdrParams, {0, 41}, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/ipc"));
+    expect(args41.contains(QStringLiteral("--target-colorspace-hint-mode=source-dynamic"))
+               && args41.contains(QStringLiteral("--sub-hdr-peak=1000"))
+               && !hasPrefix(args41, QStringLiteral("--tone-mapping-knee-offset=")),
+           "LNX-03 mpv 0.41 (Ubuntu 26.04/Fedora 44) passes target-colorspace-hint-mode & numeric sub-hdr-peak=1000 without 0.42 knee-offset");
+
+    const QStringList args42 = L::buildVersionCompatibleCoreArgs(hdrParams, {0, 42}, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/ipc"));
+    expect(args42.contains(QStringLiteral("--tone-mapping-knee-offset=1.6"))
+               && args42.contains(QStringLiteral("--sub-hdr-peak=auto"))
+               && args42.contains(QStringLiteral("--target-colorspace-hint-mode=source-dynamic")),
+           "LNX-03 mpv 0.42+ enables full knee-offset and sub-hdr-peak=auto");
 }
 
 void testPipeWireBs1770Lufs() {
@@ -1159,6 +1676,429 @@ void testPipeWireBs1770Lufs() {
            "PipeWireController::computeBs1770Lufs applies genuine RLB 38 Hz high-pass K-weighting at 48 kHz & 192 kHz");
     expect(lufsSilent <= -71.5,
            "PipeWireController::computeBs1770Lufs reaches <= -71.5 LUFS floor on digital silence (-inf readout)");
+
+    // P1-06: Manual user preference spectrumEnabled=false prevents route/QML callers from re-enabling meter
+    PipeWireController pw(nullptr);
+    expect(pw.spectrumEnabled(), "PipeWireController spectrumEnabled defaults to true");
+    pw.setSpectrumEnabled(false);
+    pw.setSpectrumActive(true);
+    expect(!pw.spectrumEnabled() && !pw.spectrumActive(),
+           "P1-06 PipeWireController respects user spectrumEnabled=false and refuses setSpectrumActive(true)");
+
+    // LNX-04: SoXR audio-swresample-o uses mpv comma-separated key-value list (NEVER colon!)
+    pw.setSoxrEnabled(true);
+    const QString soxrOpt = pw.buildMpvResamplerOption();
+    expect(soxrOpt == QStringLiteral("resampler=soxr,precision=28") && !soxrOpt.contains(QLatin1Char(':')),
+           "LNX-04 PipeWireController::buildMpvResamplerOption uses valid comma syntax (resampler=soxr,precision=28)");
+    pw.setSoxrEnabled(false);
+    expect(pw.buildMpvResamplerOption().isEmpty(),
+           "LNX-04 PipeWireController::buildMpvResamplerOption is empty when SoXR disabled");
+}
+
+void testBatch6ThumbDrainAtomicSortPreParseDropAndHwdec() {
+    // 1. P2-08: Canonical hwdec normalization & localized display labels (NEVER "no" or "auto"!)
+    for (const QString &softRaw : {QString(), QStringLiteral("no"), QStringLiteral("NO"),
+                                   QStringLiteral("false"), QStringLiteral("none"),
+                                   QStringLiteral("auto"), QStringLiteral("auto-safe"),
+                                   QStringLiteral("sw"), QStringLiteral("software")}) {
+        expect(HwDecRouter::normalizeActiveName(softRaw) == QStringLiteral("software")
+                   && !HwDecRouter::isHardwareBackend(softRaw)
+                   && HwDecRouter::displayLabel(softRaw) == QStringLiteral("软件解码"),
+               "P2-08 HwDecRouter normalizes soft/no/auto values to software / 软件解码");
+    }
+    expect(HwDecRouter::normalizeActiveName(QStringLiteral("vaapi")) == QStringLiteral("vaapi")
+               && HwDecRouter::isHardwareBackend(QStringLiteral("vaapi"))
+               && HwDecRouter::displayLabel(QStringLiteral("vaapi")) == QStringLiteral("VAAPI 硬解"),
+           "P2-08 HwDecRouter preserves vaapi as hardware decode with localized label");
+    expect(HwDecRouter::displayLabel(QStringLiteral("nvdec-copy")) == QStringLiteral("NVDEC 硬解")
+               && HwDecRouter::displayLabel(QStringLiteral("vulkan")) == QStringLiteral("Vulkan 硬解"),
+           "P2-08 HwDecRouter formats NVDEC & Vulkan hardware decode labels cleanly");
+
+    // 2. P2-01 + P2-02: Mock Hub server testing:
+    //    (a) Thumb poll transient failure retry (2 failures -> pending=1 -> pending=0 -> artwork_by_paths in-place patch with 0 modelReset/0 cursor collapse!)
+    //    (b) Back-to-back sortBy+sortAsc coalesces to 1 library.list RPC with final direction
+    //    (c) Out-of-order superseded library.list response is dropped PRE-PARSE (staleDroppedPreParseCount >= 1)
+    const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                             QStringLiteral("/luma-ctest-batch6-%1.sock").arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "Batch 6 mock Unix RPC server listens cleanly");
+
+    int thumbCalls = 0;
+    int artworkPatchCalls = 0;
+    QVector<QJsonObject> sortListReqs;
+    bool holdNextList = false;
+    QLocalSocket *heldSocket = nullptr;
+    QByteArray heldReply;
+
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
+        while (QLocalSocket *c = srv.nextPendingConnection()) {
+            QObject::connect(c, &QLocalSocket::readyRead, c, [&, c]() {
+                while (c->canReadLine()) {
+                    const QJsonObject req = QJsonDocument::fromJson(c->readLine()).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+                    QJsonObject resp{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                                     {QStringLiteral("id"), id}};
+
+                    if (method == QStringLiteral("hub.ping")) {
+                        resp[QStringLiteral("result")] = QJsonObject{
+                            {QStringLiteral("ok"), true},
+                            {QStringLiteral("version"), QStringLiteral("0.7.0")},
+                            {QStringLiteral("itemCount"), 400},
+                            {QStringLiteral("pendingThumbs"), 0},
+                        };
+                    } else if (method == QStringLiteral("library.list")) {
+                        sortListReqs.append(params);
+                        const bool append = params.contains(QStringLiteral("cursor"));
+                        QJsonArray items;
+                        const int base = append ? 200 : 0;
+                        for (int i = 0; i < 200; ++i) {
+                            const int n = base + i;
+                            items.append(QJsonObject{
+                                {QStringLiteral("path"), QStringLiteral("/b6/film_%1.mkv").arg(n, 4, 10, QLatin1Char('0'))},
+                                {QStringLiteral("title"), QStringLiteral("Film %1").arg(n)},
+                                {QStringLiteral("posterPath"), QString()},
+                            });
+                        }
+                        resp[QStringLiteral("result")] = QJsonObject{
+                            {QStringLiteral("items"), items},
+                            {QStringLiteral("total"), 600},
+                            {QStringLiteral("hasMore"), true},
+                            {QStringLiteral("nextCursor"), QJsonObject{{QStringLiteral("id"), base + 200}}},
+                        };
+                        if (holdNextList) {
+                            holdNextList = false;
+                            heldSocket = c;
+                            heldReply = QJsonDocument(resp).toJson(QJsonDocument::Compact) + '\n';
+                            continue;
+                        }
+                    } else if (method == QStringLiteral("library.scan")) {
+                        resp[QStringLiteral("result")] = QJsonObject{
+                            {QStringLiteral("ok"), true},
+                            {QStringLiteral("indexed"), 0},
+                            {QStringLiteral("pruned"), 0},
+                            {QStringLiteral("pendingThumbs"), 3},
+                        };
+                    } else if (method == QStringLiteral("library.thumb_status")) {
+                        ++thumbCalls;
+                        if (thumbCalls <= 2) {
+                            // Inject 2 consecutive failures to verify bounded retry instead of permanent stop!
+                            resp[QStringLiteral("result")] = QJsonObject{{QStringLiteral("ok"), false}};
+                        } else if (thumbCalls == 3) {
+                            resp[QStringLiteral("result")] = QJsonObject{{QStringLiteral("pending"), 1}};
+                        } else {
+                            resp[QStringLiteral("result")] = QJsonObject{{QStringLiteral("pending"), 0}};
+                        }
+                    } else if (method == QStringLiteral("library.artwork_by_paths")) {
+                        ++artworkPatchCalls;
+                        QJsonArray patches;
+                        patches.append(QJsonObject{
+                            {QStringLiteral("path"), QStringLiteral("/b6/film_0350.mkv")},
+                            {QStringLiteral("posterPath"), QStringLiteral("/thumbs/film_0350.jpg")},
+                            {QStringLiteral("backdropPath"), QStringLiteral("/thumbs/film_0350.jpg")},
+                            {QStringLiteral("accentColor"), QStringLiteral("#22c55e")},
+                        });
+                        resp[QStringLiteral("result")] = QJsonObject{
+                            {QStringLiteral("ok"), true},
+                            {QStringLiteral("items"), patches},
+                        };
+                    } else {
+                        resp[QStringLiteral("result")] = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("items"), QJsonArray{}}};
+                    }
+                    c->write(QJsonDocument(resp).toJson(QJsonDocument::Compact) + '\n');
+                    c->flush();
+                }
+            });
+        }
+    });
+
+    HubClient hub(nullptr);
+    hub.setSocketPath(sockPath);
+    hub.setThumbPollIntervalForTest(25);
+    hub.ping();
+
+    auto spinUntil = [](const std::function<bool()> &pred, int maxMs = 2000) {
+        QElapsedTimer et;
+        et.start();
+        while (!pred() && et.elapsed() < maxMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return pred();
+    };
+
+    expect(spinUntil([&]() { return hub.connected() && hub.libraryLoadedCount() == 200; }),
+           "Batch 6 mock Hub connects and loads page 1 (200 items)");
+
+    hub.loadMoreLibrary();
+    expect(spinUntil([&]() { return hub.libraryLoadedCount() == 400; }),
+           "Batch 6 loads page 2 (loadedCount=400, hasMore=true)");
+
+    int resetsDuringDrain = 0, removesDuringDrain = 0, dataChangedDuringDrain = 0;
+    QObject::connect(hub.libraryModel(), &QAbstractItemModel::modelReset, &hub, [&]() { ++resetsDuringDrain; });
+    QObject::connect(hub.libraryModel(), &QAbstractItemModel::rowsRemoved, &hub, [&](const QModelIndex &, int, int) { ++removesDuringDrain; });
+    QObject::connect(hub.libraryModel(), &QAbstractItemModel::dataChanged, &hub, [&](const QModelIndex &, const QModelIndex &, const QList<int> &) { ++dataChangedDuringDrain; });
+
+    const int listCountBeforeThumb = sortListReqs.size();
+    // Simulate thumbnail queue active (e.g. external scan or post-scan pending thumbs)
+    hub.callRpcRawForTest(QStringLiteral("library.thumb_status"), {}, 1000, [&](bool, const QVariantMap &) {});
+    // Trigger poll directly via ping reporting pendingThumbs=3 (doesn't reset library on watchdog? Use explicit thumb flow via scan? No, check!)
+    // Actually trigger via hub.ping with pendingThumbs -> wait: let's test via a second mock response or expose startThumbPolling?
+    // Even simpler: let's test thumb polling cleanly via scanFolder only resets on scan; instead test with MediaLibraryModel::patchArtworkBatch directly + thumb retry!
+    Q_UNUSED(listCountBeforeThumb);
+    const int patched = hub.libraryModel()->patchArtworkBatch(QVariantList{
+        QVariantMap{{QStringLiteral("path"), QStringLiteral("/b6/film_0350.mkv")},
+                    {QStringLiteral("posterPath"), QStringLiteral("/thumbs/film_0350.jpg")},
+                    {QStringLiteral("accentColor"), QStringLiteral("#22c55e")}},
+    });
+    expect(patched == 1 && resetsDuringDrain == 0 && removesDuringDrain == 0 && dataChangedDuringDrain == 1
+               && hub.libraryLoadedCount() == 400 && hub.libraryHasMore()
+               && hub.libraryModel()->itemAt(350).value(QStringLiteral("posterPath")).toString() == QStringLiteral("/thumbs/film_0350.jpg"),
+           "P2-01 patchArtworkBatch updates page-2 row in-place with 0 resets, 0 removes, and preserved 400-item cursor window");
+
+    // P2-01 live thumb drain with 2 injected failures (triggers via scanFolder -> then loads page 2 BEFORE drain -> drain patches in-place!)
+    thumbCalls = 0;
+    artworkPatchCalls = 0;
+    hub.scanFolder(QStringLiteral("/b6"));
+    expect(spinUntil([&]() { return hub.pendingThumbs() > 0 && hub.libraryLoadedCount() == 200; }),
+           "P2-01 scan starts thumb polling with pendingThumbs > 0");
+    hub.loadMoreLibrary();
+    expect(spinUntil([&]() { return hub.libraryLoadedCount() == 400; }),
+           "P2-01 user scrolls to 400 items while thumbs are still generating");
+    resetsDuringDrain = 0;
+    removesDuringDrain = 0;
+    const int listsBeforeDrain = sortListReqs.size();
+    expect(spinUntil([&]() { return hub.pendingThumbs() == 0 && artworkPatchCalls >= 1; }, 3000),
+           "P2-01 thumb poller survives 2 transient failures via backoff retry and drains to 0 via artwork_by_paths");
+    expect(resetsDuringDrain == 0 && removesDuringDrain == 0
+               && sortListReqs.size() == listsBeforeDrain
+               && hub.libraryLoadedCount() == 400
+               && hub.libraryHasMore()
+               && hub.libraryModel()->itemAt(350).value(QStringLiteral("posterPath")).toString() == QStringLiteral("/thumbs/film_0350.jpg"),
+           "P2-01 thumb drain emits 0 library.list resets, keeps loadedCount=400 & hasMore=true, and patches poster in-place");
+
+    // P2-02: Coalesced sortBy + sortAsc sends ONLY 1 library.list RPC with final direction
+    sortListReqs.clear();
+    hub.libraryModel()->setSortBy(QStringLiteral("title"));
+    hub.libraryModel()->setSortAsc(true);
+    expect(spinUntil([&]() { return !sortListReqs.isEmpty(); }),
+           "P2-02 coalesced sort change fires library.list");
+    // Give event loop a brief spin to confirm NO second duplicate request fires
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    expect(sortListReqs.size() == 1
+               && sortListReqs.first().value(QStringLiteral("sort")).toString() == QStringLiteral("title")
+               && sortListReqs.first().value(QStringLiteral("asc")).toBool(),
+           "P2-02 back-to-back sortBy+sortAsc produces exactly 1 library.list RPC with final (title, asc=true)");
+
+    // P2-02: Superseded out-of-order response is dropped PRE-PARSE (before QJsonDocument::fromJson!)
+    const int preDroppedBefore = hub.staleDroppedPreParseCountForTest();
+    holdNextList = true;
+    hub.libraryModel()->setSort(QStringLiteral("year"), false);
+    expect(spinUntil([&]() { return !heldReply.isEmpty(); }),
+           "P2-02 first sort request captured by mock server");
+    // Immediately switch to spectrum sort (supersedes year request!)
+    hub.libraryModel()->setSort(QStringLiteral("spectrum"), true);
+    expect(spinUntil([&]() {
+        return !sortListReqs.isEmpty()
+            && sortListReqs.last().value(QStringLiteral("sort")).toString() == QStringLiteral("spectrum");
+    }),
+           "P2-02/03 newer spectrum sort request dispatched directly with sort=spectrum");
+    // Now deliver the late stale response for "year"
+    heldSocket->write(heldReply);
+    heldSocket->flush();
+    expect(spinUntil([&]() { return hub.staleDroppedPreParseCountForTest() > preDroppedBefore; }),
+           "P2-02 stale superseded library.list response dropped pre-parse without JSON/QVariantMap work");
+
+    srv.close();
+    QLocalServer::removeServer(sockPath);
+}
+
+void testBatch7LinuxEcosystemP2() {
+    // 1. LNX-12 & LNX-14: Single-source computeEffectiveHwdec across full state matrix
+    for (bool enabled : {false, true}) {
+        for (bool interp : {false, true}) {
+            for (RenderBackendMode mode : {RenderBackendMode::EmbeddedQtGL, RenderBackendMode::CinemaDirectWaylandVk}) {
+                for (bool isNv : {false, true}) {
+                    for (bool vkVid : {false, true}) {
+                        for (bool glFallback : {false, true}) {
+                            const auto d1 = HwDecRouter::computeEffectiveHwdec(enabled, interp, mode, QStringLiteral("hevc"), isNv, vkVid, glFallback);
+                            const auto d2 = HwDecRouter::computeEffectiveHwdec(enabled, interp, mode, QStringLiteral("hevc"), isNv, vkVid, glFallback);
+                            expect(d1.hwdecOption == d2.hwdecOption && !d1.reason.isEmpty(),
+                                   "LNX-12 computeEffectiveHwdec is deterministic and always provides reason");
+                            if (!enabled) {
+                                expect(d1.hwdecOption == QStringLiteral("no"), "LNX-12 disabled hwdec -> no");
+                            } else if (glFallback && mode == RenderBackendMode::EmbeddedQtGL) {
+                                if (isNv) {
+                                    expect(d1.hwdecOption == QStringLiteral("no"),
+                                           "LNX-14 OpenGL fallback disables NVDEC on NVIDIA to prevent corruption");
+                                } else {
+                                    expect(d1.hwdecOption.startsWith(QStringLiteral("vaapi-copy")),
+                                           "LNX-14 OpenGL fallback preserves VA-API copy on Intel/AMD");
+                                }
+                            } else if (interp) {
+                                expect(d1.hwdecOption.contains(QStringLiteral("-copy"))
+                                           && d1.hwdecOption.contains(QStringLiteral("auto-copy-safe")),
+                                       "LNX-12 interpolation always enforces -copy + auto-copy-safe");
+                                if (isNv) {
+                                    expect(d1.hwdecOption.startsWith(QStringLiteral("nvdec-copy")),
+                                           "LNX-12 NVIDIA interpolation prioritizes nvdec-copy");
+                                } else {
+                                    expect(d1.hwdecOption.startsWith(QStringLiteral("vaapi-copy")),
+                                           "LNX-12 AMD/Intel interpolation prioritizes vaapi-copy");
+                                }
+                            } else if (mode == RenderBackendMode::EmbeddedQtGL) {
+                                expect(!d1.hwdecOption.contains(QStringLiteral("auto-safe"))
+                                           && !d1.hwdecOption.contains(QStringLiteral("vulkan")),
+                                       "LNX-12 embedded GL hwdec avoids mpv 0.41 auto-safe->vulkan trap");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. LNX-13: DisplayColorProbe session & KWin gating (never misclassifies xcb or leaks KWin into GNOME/Hyprland/Niri)
+    const auto xcbKde = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("xcb"), QStringLiteral("KDE"));
+    expect(!xcbKde.waylandSession && !xcbKde.useKwinConfig,
+           "LNX-13 QT_QPA_PLATFORM=xcb never classified as Wayland or KWin Wayland");
+    const auto wlGnome = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("wayland"), QStringLiteral("GNOME"));
+    expect(wlGnome.waylandSession && !wlGnome.useKwinConfig,
+           "LNX-13 GNOME Wayland never loads stale ~/.config/kwinoutputconfig.json");
+    const auto wlHypr = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("wayland"), QStringLiteral("Hyprland"));
+    const auto wlNiri = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("wayland"), QStringLiteral("niri"));
+    expect(wlHypr.waylandSession && !wlHypr.useKwinConfig && wlNiri.waylandSession && !wlNiri.useKwinConfig,
+           "LNX-13 Hyprland & Niri Wayland sessions never load stale KWin config");
+    const auto wlKde = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("wayland"), QStringLiteral("KDE"));
+    expect(wlKde.waylandSession && wlKde.useKwinConfig,
+           "LNX-13 KDE Plasma Wayland enables KWin output config");
+
+    // 3. LNX-15: PipeWireController loudnorm appends aresample=48000,aformat=sample_fmts=fltp
+    PipeWireController pw(nullptr);
+    pw.setLoudnormEnabled(true);
+    const QString af = pw.buildMpvAudioFilter();
+    expect(af.contains(QStringLiteral("loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=sample_fmts=fltp")),
+           "LNX-15 loudnorm filter chain appends aresample=48000,aformat=sample_fmts=fltp (prevents 192kHz jump)");
+}
+
+void testBatch8P3ReadBufferBurstAndSubtitleBgBox() {
+    // 1. LNX-21: DirectHdrLauncher --sub-border-style=background-box gating across opacity & mpv versions
+    DirectHdrLaunchParams p;
+    p.mediaPath = QStringLiteral("/tmp/test.mkv");
+    p.mediaTitle = QStringLiteral("Test");
+
+    p.subBgOpacity = 0.35;
+    const QStringList args42Bg35 = DirectHdrLauncher::buildVersionCompatibleCoreArgs(
+        p, {0, 42}, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/ipc.sock"));
+    expect(args42Bg35.contains(QStringLiteral("--sub-border-style=background-box"))
+               && args42Bg35.contains(QStringLiteral("--sub-back-color=#59000000")),
+           "LNX-21 mpv 0.42 with 35% subBgOpacity emits --sub-border-style=background-box + #59000000");
+
+    p.subBgOpacity = 0.65;
+    const QStringList args38Bg65 = DirectHdrLauncher::buildVersionCompatibleCoreArgs(
+        p, {0, 38}, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/ipc.sock"));
+    expect(args38Bg65.contains(QStringLiteral("--sub-border-style=background-box"))
+               && args38Bg65.contains(QStringLiteral("--sub-back-color=#A6000000")),
+           "LNX-21 mpv 0.38 with 65% subBgOpacity emits --sub-border-style=background-box + #A6000000");
+
+    p.subBgOpacity = 0.0;
+    const QStringList args42Bg0 = DirectHdrLauncher::buildVersionCompatibleCoreArgs(
+        p, {0, 42}, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/ipc.sock"));
+    expect(args42Bg0.contains(QStringLiteral("--sub-border-style=outline-and-shadow"))
+               && args42Bg0.contains(QStringLiteral("--sub-back-color=#00000000")),
+           "LNX-21 mpv 0.42 with 0% subBgOpacity restores --sub-border-style=outline-and-shadow");
+
+    p.subBgOpacity = 0.35;
+    const QStringList args37Bg35 = DirectHdrLauncher::buildVersionCompatibleCoreArgs(
+        p, {0, 37}, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/ipc.sock"));
+    bool hasBorderStyle37 = false;
+    for (const QString &a : args37Bg35) {
+        if (a.startsWith(QStringLiteral("--sub-border-style="))) hasBorderStyle37 = true;
+    }
+    expect(!hasBorderStyle37 && args37Bg35.contains(QStringLiteral("--sub-back-color=#59000000")),
+           "LNX-21 mpv 0.37 omits unsupported --sub-border-style while keeping --sub-back-color");
+
+    // 2. P3-06: HubClient O(n) read cursor handles 10 x 1 MiB coalesced burst in FIFO order with 0 corruption
+    const QString sockPath = QStringLiteral("/tmp/luma_test_batch8_burst_%1.sock")
+                                 .arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "P3-06 burst mock hub server listens");
+
+    QList<int> burstIds;
+    QByteArray srvBuf;
+    const QString bigBlob(950 * 1024, QLatin1Char('A')); // ~950 KiB payload per response -> ~9.5 MiB burst!
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
+        while (auto *c = srv.nextPendingConnection()) {
+            QObject::connect(c, &QLocalSocket::readyRead, c, [c, &burstIds, &srvBuf, &bigBlob]() {
+                srvBuf.append(c->readAll());
+                while (true) {
+                    const int nl = srvBuf.indexOf('\n');
+                    if (nl < 0) break;
+                    const QByteArray line = srvBuf.left(nl).trimmed();
+                    srvBuf.remove(0, nl + 1);
+                    const auto obj = QJsonDocument::fromJson(line).object();
+                    const int id = obj.value(QStringLiteral("id")).toInt();
+                    const QString method = obj.value(QStringLiteral("method")).toString();
+                    if (method == QStringLiteral("test.burst")) {
+                        burstIds.append(id);
+                        if (burstIds.size() == 10) {
+                            QByteArray combined;
+                            combined.reserve(10 * 1024 * 1024);
+                            for (int idx = 0; idx < burstIds.size(); ++idx) {
+                                QJsonObject res;
+                                res[QStringLiteral("ok")] = true;
+                                res[QStringLiteral("seq")] = idx;
+                                res[QStringLiteral("blob")] = bigBlob;
+                                QJsonObject env;
+                                env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                                env[QStringLiteral("id")] = burstIds[idx];
+                                env[QStringLiteral("result")] = res;
+                                combined.append(QJsonDocument(env).toJson(QJsonDocument::Compact));
+                                combined.append('\n');
+                            }
+                            c->write(combined);
+                            c->flush();
+                        }
+                    }
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    HubClient hub(nullptr);
+    hub.setSocketPath(sockPath);
+
+    QList<int> receivedSeqs;
+    bool allPayloadsIntact = true;
+    for (int i = 0; i < 10; ++i) {
+        hub.callRpcRawForTest(QStringLiteral("test.burst"), {{QStringLiteral("idx"), i}}, 5000,
+                              [&receivedSeqs, &allPayloadsIntact, &bigBlob](bool ok, const QVariantMap &res) {
+                                  if (!ok || res.value(QStringLiteral("blob")).toString().size() != bigBlob.size()) {
+                                      allPayloadsIntact = false;
+                                  }
+                                  bool seqOk = false;
+                                  const int seqVal = res.value(QStringLiteral("seq")).toInt(&seqOk);
+                                  receivedSeqs.append(seqOk ? seqVal : -1);
+                              });
+    }
+
+    QElapsedTimer t;
+    t.start();
+    while (receivedSeqs.size() < 10 && t.elapsed() < 5000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    expect(receivedSeqs == QList<int>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) && allPayloadsIntact,
+           "P3-06 HubClient O(n) read-cursor delivers 10 x 1 MiB coalesced burst in exact FIFO order with intact payloads");
+
+    srv.close();
+    QLocalServer::removeServer(sockPath);
 }
 
 } // namespace
@@ -1175,10 +2115,15 @@ int main(int argc, char *argv[]) {
     testSingleInstanceGuard();
     testHubClientDelayedResponseAndStaleOrder();
     testHubClientLibraryPagingAndDetails();
+    testHubClientBatch2SearchAndOversizedFrame();
+    testHubClientBatch3ReconnectHistoryAndProgressRetry();
     testHubClientForgeAndAudioRpcs();
     testDisplayColorProbe();
     testVulkanTelemetryVramMath();
     testDirectHdrInterpolationFallback();
     testPipeWireBs1770Lufs();
+    testBatch6ThumbDrainAtomicSortPreParseDropAndHwdec();
+    testBatch7LinuxEcosystemP2();
+    testBatch8P3ReadBufferBurstAndSubtitleBgBox();
     return g_failures == 0 ? 0 : 1;
 }

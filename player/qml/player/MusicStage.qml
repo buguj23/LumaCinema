@@ -7,17 +7,35 @@ Item {
     id: stage
     anchors.fill: parent
 
+    property bool foreground: true
     readonly property bool windowActive: stage.Window.active
-    readonly property bool spinning: visible && windowActive && Player.hasMedia && !Player.paused && !Player.eofReached && !Theme.reducedMotion
-    readonly property bool wantSpectrum: visible && windowActive && Player.hasMedia && !Player.paused && !Player.eofReached
+    readonly property bool stageVisible: foreground && visible && windowActive
+    readonly property bool spinning: stageVisible && Player.hasMedia && !Player.paused && !Player.eofReached && !Theme.reducedMotion
+    readonly property bool wantSpectrum: stageVisible && Player.hasMedia && !Player.paused && !Player.eofReached && PipeWire && PipeWire.spectrumEnabled
 
+    function syncSpinAnimation() {
+        if (spinning) {
+            if (!discSpinAnim.running) {
+                const cur = ((vinylDisc.rotation % 360) + 360) % 360
+                discSpinAnim.from = cur
+                discSpinAnim.to = cur + 360
+                discSpinAnim.start()
+            }
+        } else if (discSpinAnim.running) {
+            discSpinAnim.stop()
+        }
+    }
+
+    onSpinningChanged: syncSpinAnimation()
     onWantSpectrumChanged: {
         if (PipeWire) PipeWire.setSpectrumActive(wantSpectrum)
     }
     Component.onCompleted: {
-        if (PipeWire && wantSpectrum) PipeWire.setSpectrumActive(true)
+        syncSpinAnimation()
+        if (PipeWire) PipeWire.setSpectrumActive(wantSpectrum)
     }
     Component.onDestruction: {
+        discSpinAnim.stop()
         if (PipeWire) PipeWire.setSpectrumActive(false)
     }
     readonly property string codecUpper: (Player.mediaInfo.audioCodec || "AUDIO").toUpperCase()
@@ -161,8 +179,7 @@ Item {
                         to: 360
                         duration: 12000
                         loops: Animation.Infinite
-                        running: stage.visible && stage.windowActive && !Theme.reducedMotion
-                        paused: discSpinAnim.running && !stage.spinning
+                        running: false
                     }
 
                     Rectangle {

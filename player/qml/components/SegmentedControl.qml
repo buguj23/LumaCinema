@@ -7,10 +7,27 @@ Rectangle {
     id: seg
     height: 32
     radius: Theme.radiusPill
+    readonly property bool isInteractiveControl: true
     property bool onDarkSurface: true
     property var options: [] // [{ value: ..., label: "..." }]
     property var currentValue: null
     signal selected(var value)
+
+    function selectStep(delta, moveFocus) {
+        if (!options || options.length < 2) return
+        var base = currentIndex >= 0 ? currentIndex : 0
+        var next = (base + delta + options.length) % options.length
+        selected(options[next].value)
+        if (moveFocus && segRep.itemAt(next)) {
+            segRep.itemAt(next).forceActiveFocus()
+        }
+    }
+
+    Keys.onLeftPressed: function(event) { selectStep(-1, false); event.accepted = true }
+    Keys.onRightPressed: function(event) { selectStep(1, false); event.accepted = true }
+    Keys.onSpacePressed: function(event) { selectStep(1, false); event.accepted = true }
+    Keys.onReturnPressed: function(event) { event.accepted = true }
+    Keys.onEnterPressed: function(event) { event.accepted = true }
 
     readonly property int currentIndex: {
         for (let i = 0; i < options.length; ++i) {
@@ -60,20 +77,39 @@ Rectangle {
         anchors.margins: 3
 
         Repeater {
+            id: segRep
             model: seg.options
 
             Item {
                 id: segOpt
                 required property var modelData
+                required property int index
+                readonly property bool isInteractiveControl: true
                 readonly property bool isCurrent: seg.currentValue === modelData.value
                 width: seg.itemWidth
                 height: parent.height
                 activeFocusOnTab: true
                 Accessible.role: Accessible.RadioButton
                 Accessible.name: modelData.label || ""
-                Keys.onReturnPressed: seg.selected(modelData.value)
-                Keys.onEnterPressed: seg.selected(modelData.value)
-                Keys.onSpacePressed: seg.selected(modelData.value)
+                Keys.onReturnPressed: function(event) { seg.selected(modelData.value); event.accepted = true }
+                Keys.onEnterPressed: function(event) { seg.selected(modelData.value); event.accepted = true }
+                Keys.onSpacePressed: function(event) { seg.selected(modelData.value); event.accepted = true }
+                Keys.onLeftPressed: function(event) {
+                    if (seg.options.length > 1) {
+                        const prev = (segOpt.index - 1 + seg.options.length) % seg.options.length
+                        seg.selected(seg.options[prev].value)
+                        if (segRep.itemAt(prev)) segRep.itemAt(prev).forceActiveFocus()
+                        event.accepted = true
+                    }
+                }
+                Keys.onRightPressed: function(event) {
+                    if (seg.options.length > 1) {
+                        const next = (segOpt.index + 1) % seg.options.length
+                        seg.selected(seg.options[next].value)
+                        if (segRep.itemAt(next)) segRep.itemAt(next).forceActiveFocus()
+                        event.accepted = true
+                    }
+                }
 
                 Rectangle {
                     anchors.fill: parent

@@ -19,33 +19,35 @@ Item {
     signal commandTriggered(string cmdId)
     signal queryPicked(string q)
 
-    Timer {
-        id: dialogueDebounce
-        interval: 150
-        onTriggered: {
-            var q = drop.query.trim()
-            if (drop.open && q.length >= 1) {
-                Hub.searchLibraryFts(q, 12)
-                if (q.length >= 2) Hub.searchDialogue(q, 10)
-                else Hub.clearDialogueHits()
-            } else {
-                Hub.clearSearchResults()
-                Hub.clearDialogueHits()
-            }
+    function runServerSearch(rawQ) {
+        var q = String(rawQ || "").trim()
+        if (!drop.open || q.length < 1) {
+            Hub.clearSearchResults()
+            Hub.clearDialogueHits()
+            return
+        }
+        Hub.searchLibraryFts(q, 12)
+        var isAscii = /^[\x00-\x7F]+$/.test(q)
+        if ((!isAscii && q.length >= 2) || (isAscii && q.length >= 3)) {
+            Hub.searchDialogue(q, 10)
+        } else {
+            Hub.clearDialogueHits()
         }
     }
 
-    onQueryChanged: {
-        if (open) {
-            if (query.trim().length >= 1) dialogueDebounce.restart()
-            else { dialogueDebounce.stop(); Hub.clearSearchResults(); Hub.clearDialogueHits() }
-        }
+    readonly property var matchedDialogue: {
+        var q = query.trim()
+        var isAscii = /^[\x00-\x7F]+$/.test(q)
+        var eligible = (!isAscii && q.length >= 2) || (isAscii && q.length >= 3)
+        return (open && eligible && Hub && Hub.dialogueHits) ? Hub.dialogueHits : []
     }
-
-    readonly property var matchedDialogue: (open && query.trim().length >= 2 && Hub && Hub.dialogueHits) ? Hub.dialogueHits : []
 
     readonly property var matchedMedia: {
-        var q = query.trim().toLowerCase()
+        var q = query.trim()
+        var qLow = q.toLowerCase()
+        if (q.length > 0 && Hub && Hub.searchResultsQuery === q) {
+            return (Hub.searchResults || []).slice(0, 8)
+        }
         if (q.length > 0 && Hub && Hub.searchResults && Hub.searchResults.length > 0) {
             return Hub.searchResults.slice(0, 8)
         }
@@ -57,7 +59,7 @@ Item {
             let title = (it.title || "").toLowerCase()
             let se = (it.seasonEpisode || "").toLowerCase()
             let badges = it.badges ? it.badges.join(" ").toLowerCase() : ""
-            if (title.indexOf(q) >= 0 || se.indexOf(q) >= 0 || badges.indexOf(q) >= 0) {
+            if (title.indexOf(qLow) >= 0 || se.indexOf(qLow) >= 0 || badges.indexOf(qLow) >= 0) {
                 out.push(it)
             }
         }
@@ -146,9 +148,11 @@ Item {
     onOpenChanged: {
         if (open) {
             resetSelection()
-            if (query.trim().length >= 1) dialogueDebounce.restart()
+            const q = query.trim()
+            if (q.length >= 1 && Hub.searchResultsQuery !== q) {
+                runServerSearch(q)
+            }
         } else {
-            dialogueDebounce.stop()
             instantOpen = false
             Hub.clearSearchResults()
             Hub.clearDialogueHits()

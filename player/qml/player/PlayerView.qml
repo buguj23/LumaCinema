@@ -5,7 +5,9 @@ import QtQuick.Dialogs
 
 Item {
     id: playerRoot
+    focus: foreground
 
+    property bool foreground: true
     property bool fullscreen: false
     property bool alwaysOnTop: false
     // Unified drawer state: "" | "hdr" | "subtitle" | "audio" | "info" | "channels" | "queue"
@@ -105,7 +107,7 @@ Item {
         id: pausedClockTimer
         interval: 15000
         repeat: true
-        running: Player.hasMedia && Player.paused && !Player.isLiveStream && !Player.isAudioOnly
+        running: playerRoot.foreground && Player.hasMedia && Player.paused && !Player.isLiveStream && !Player.isAudioOnly
         onTriggered: playerRoot.pausedClockTick += 1
     }
 
@@ -201,6 +203,9 @@ Item {
         contextMenuOpen = false
         controlBar.moreMenuOpen = false
         showStatsOverlay = false
+        if (foreground) {
+            playerRoot.forceActiveFocus()
+        }
     }
 
     function pokeChrome() {
@@ -417,11 +422,12 @@ Item {
             spacing: 4
 
             Rectangle {
+                id: directPill
                 visible: !Player.isAudioOnly
                 height: 26
                 width: directRow.implicitWidth + 16
                 radius: 8
-                opacity: (Player.directHdrActive || Player.mediaInfo.isHdr || directMa.containsMouse) ? 1.0 : 0.68
+                opacity: (Player.directHdrActive || Player.mediaInfo.isHdr || directMa.containsMouse) ? 1.0 : 0.72
                 color: Player.directHdrActive ? "#2a3b82f6"
                      : (Player.mediaInfo.isHdr ? "#26d99a26" : (directMa.containsMouse ? "#20ffffff" : "#12ffffff"))
                 border.width: 1
@@ -432,22 +438,64 @@ Item {
                 Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
                 anchors.verticalCenter: parent.verticalCenter
 
+                readonly property string directTooltip: Player.directHdrActive
+                    ? "退出独立 Direct HDR 窗口并返回内嵌播放器"
+                    : ("点击切换至独立 Vulkan Direct HDR 窗口（原生 mpv gpu-next 渲染；当前内嵌：" + Player.backendMode + "）")
+
                 Row {
                     id: directRow
                     anchors.centerIn: parent
                     spacing: 6
                     Rectangle {
+                        visible: Player.directHdrActive
                         width: 6; height: 6; radius: 3
-                        color: Player.directHdrActive ? "#60a5fa" : (Player.mediaInfo.isHdr ? "#f5c451" : "#9aa2b1")
+                        color: "#60a5fa"
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    VectorIcon {
+                        visible: !Player.directHdrActive
+                        name: "external"
+                        size: 11
+                        color: Player.mediaInfo.isHdr ? "#f5c451" : "#c5cbd6"
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
                         text: Player.directHdrActive
                               ? "Direct HDR"
-                              : (Player.mediaInfo.isHdr ? "HDR 直出" : "Vulkan 直出")
+                              : (Player.mediaInfo.isHdr ? "HDR 直出" : "影院直出")
                         color: Player.mediaInfo.isHdr && !Player.directHdrActive ? "#fde68a" : "#e6e8ee"
                         font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Medium
                         anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+
+                // Window-clamped explanatory tooltip (P3-05)
+                Rectangle {
+                    id: directTipBox
+                    visible: directMa.containsMouse
+                    z: 140
+                    y: directPill.height + 8
+                    x: {
+                        var desired = (directPill.width - width) * 0.5
+                        if (!playerRoot.targetWindow) return desired
+                        var pt = directPill.mapToItem(null, 0, 0)
+                        var minX = 8 - pt.x
+                        var maxX = playerRoot.targetWindow.width - width - 8 - pt.x
+                        return Math.max(minX, Math.min(maxX, desired))
+                    }
+                    width: directTipTxt.implicitWidth + 16
+                    height: 26
+                    radius: 7
+                    color: "#f4111319"
+                    border.width: 1
+                    border.color: "#38ffffff"
+                    Text {
+                        id: directTipTxt
+                        anchors.centerIn: parent
+                        text: directPill.directTooltip
+                        color: "#f3f5f8"
+                        font.family: Theme.fontSans
+                        font.pixelSize: 11
                     }
                 }
 
@@ -655,7 +703,7 @@ Item {
                               ? (Desktop.isWayland
                                  ? "原生 mpv (vo=gpu-next · libplacebo · wp_color_manager_v1) 正在独立窗口零拷贝输出 10-bit HDR 与 Direct Scanout；退出后将自动同步观看进度。"
                                  : "原生 mpv (vo=gpu-next · libplacebo · Vulkan) 正在独立窗口以独立渲染管线播放；退出后将自动同步观看进度。")
-                              : "拖放本地视频 / 蓝光 ISO 或外挂字幕 (.srt/.ass/.sup) 到窗口，或点击下方打开影片；支持 HDR 观感、真实前后 A/B 分屏与实时亮度示波器。"
+                              : "拖放本地视频、无损音频或外挂字幕 (.srt/.ass/.sup) 到窗口，或点击下方打开影片；支持 HDR 观感、真实前后 A/B 分屏与实时亮度示波器。"
                         color: "#c5cbd6"
                         font.family: Theme.fontSans; font.pixelSize: 13; lineHeight: 1.45
                     }
@@ -1097,7 +1145,8 @@ Item {
         // Vinyl Turntable Stage when playing lossless audio-only tracks (FLAC/WAV/MP3/OPUS)
         MusicStage {
             z: 10
-            visible: Player.hasMedia && Player.isAudioOnly && !Player.directHdrActive
+            foreground: playerRoot.foreground
+            visible: playerRoot.foreground && Player.hasMedia && Player.isAudioOnly && !Player.directHdrActive
         }
 
         // TV-grade HDR Opening Badge (Dolby Vision / HDR10+ / HDR10 / HLG) — never overlaps drawers, A/B tag, or ticket cue!
@@ -1163,7 +1212,8 @@ Item {
         StatsOverlay {
             id: statsHud
             z: 35
-            visible: playerRoot.showStatsOverlay
+            foreground: playerRoot.foreground
+            visible: playerRoot.foreground && playerRoot.showStatsOverlay
             anchors.top: parent.top
             anchors.left: parent.left
             anchors.topMargin: playerRoot.topSafeMargin + 2

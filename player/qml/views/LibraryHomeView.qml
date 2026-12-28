@@ -47,6 +47,7 @@ Item {
     signal openTicketsRequested()
     signal folderFilterSelected(string folderPath)
     signal clearFolderFilterRequested()
+    signal clearSearchRequested()
     signal removeFolderBookmarkRequested(string folderPath, string folderName)
     signal filterChanged(string filterId)
     signal confirmDeleteMedia(string path, string title)
@@ -498,16 +499,43 @@ Item {
                         width: parent.width
                         height: 32
 
-                        FilterPillsRow {
+                        Row {
                             anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                            options: libView.filterOptions
-                            current: libView.activeFilter
-                            accent: libView.rAccent
-                            ink: libView.rInk
-                            paper: libView.rlPaper
-                            lineColor: libView.rLine
-                            darkTextOnAccent: Theme.darkMode
-                            onPicked: function(fid) { libView.activeFilter = fid; libView.filterChanged(fid) }
+                            spacing: 10
+
+                            FilterPillsRow {
+                                anchors.verticalCenter: parent.verticalCenter
+                                options: libView.filterOptions
+                                current: libView.activeFilter
+                                accent: libView.rAccent
+                                ink: libView.rInk
+                                paper: libView.rlPaper
+                                lineColor: libView.rLine
+                                darkTextOnAccent: Theme.darkMode
+                                onPicked: function(fid) { libView.activeFilter = fid; libView.filterChanged(fid) }
+                            }
+
+                            Rectangle {
+                                visible: libView.searchQuery.trim().length > 0
+                                height: 28; width: homeSearchChipRow.implicitWidth + 16; radius: 14
+                                color: libView.rSurface
+                                border.width: 1; border.color: libView.rAccent
+                                anchors.verticalCenter: parent.verticalCenter
+                                Row {
+                                    id: homeSearchChipRow
+                                    anchors.centerIn: parent; spacing: 6
+                                    Text {
+                                        text: "搜索：“" + (libView.searchQuery.trim().length > 14 ? (libView.searchQuery.trim().slice(0, 13) + "…") : libView.searchQuery.trim()) + "”"
+                                        color: libView.rInk; font.pixelSize: 11; font.weight: Font.Medium
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                    VectorIcon { name: "close"; size: 10; color: libView.rMuted; anchors.verticalCenter: parent.verticalCenter }
+                                }
+                                MouseArea {
+                                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: libView.clearSearchRequested()
+                                }
+                            }
                         }
 
                         Row {
@@ -706,9 +734,13 @@ Item {
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                            if (Hub.libraryModel.sortBy === modelData.id) Hub.libraryModel.sortAsc = !Hub.libraryModel.sortAsc
-                            else Hub.libraryModel.sortBy = modelData.id
+                            if (Hub.libraryModel.sortBy === modelData.id) {
+                                Hub.libraryModel.setSort(modelData.id, !Hub.libraryModel.sortAsc)
+                            } else {
+                                Hub.libraryModel.setSort(modelData.id, modelData.id === "title" || modelData.id === "spectrum")
+                            }
                             Hub.setSetting("librarySortBy", Hub.libraryModel.sortBy)
+                            Hub.setSetting("librarySortAsc", Hub.libraryModel.sortAsc ? "1" : "0")
                             libView.sortMenuOpen = false
                             if (libView.bodyRevealed) libView.entranceEpoch++
                         }

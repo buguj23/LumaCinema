@@ -303,13 +303,62 @@ def generate_fixtures(media_dir: Path) -> dict[str, Path]:
     return {"hdr": hdr_mkv, "ab": ab_clip, "rec709": rec709, "flac": flac_track}
 
 
-def wait_for_file(path: Path, timeout: float = 10.0) -> bool:
+def format_exit_status(rc: int | None) -> str:
+    if rc is None:
+        return "running"
+    if rc < 0:
+        try:
+            sig_name = signal.Signals(-rc).name
+        except ValueError:
+            sig_name = f"SIG{-rc}"
+        return f"killed by {sig_name} ({rc})"
+    return f"exit code {rc}"
+
+
+def tail_log(log_path: Path, max_lines: int = 50) -> str:
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-max_lines:])
+    except Exception as exc:
+        return f"<unable to read {log_path}: {exc}>"
+
+
+def wait_for_file(path: Path, timeout: float = 10.0, proc: subprocess.Popen | None = None, log_path: Path | None = None, label: str = "process") -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         if path.exists():
             return True
+        if proc is not None and proc.poll() is not None:
+            tail = f"\nstderr tail:\n{tail_log(log_path)}" if log_path is not None else ""
+            raise AssertionError(f"{label} exited prematurely ({format_exit_status(proc.returncode)}) before {path.name} appeared.{tail}")
         time.sleep(0.06)
     return False
+
+
+def wait_for_verify_ready(proc: subprocess.Popen, sock_path: Path, log_path: Path, timeout: float = 15.0) -> dict:
+    deadline = time.time() + timeout
+    last_err: Exception | None = None
+    while time.time() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            raise AssertionError(
+                f"luma-cinema exited prematurely ({format_exit_status(rc)}) while waiting for verify IPC.\n"
+                f"stderr tail:\n{tail_log(log_path)}"
+            )
+        if sock_path.exists():
+            try:
+                res = unix_rpc(str(sock_path), "dump_process_stats", timeout=2.0)
+                if "result" in res:
+                    return res["result"]
+            except Exception as exc:
+                last_err = exc
+        time.sleep(0.1)
+    rc = proc.poll()
+    raise AssertionError(
+        f"luma-cinema verify IPC did not become ready within {timeout:.1f}s "
+        f"(state={format_exit_status(rc)}, last_err={last_err!r}).\n"
+        f"stderr tail:\n{tail_log(log_path)}"
+    )
 
 
 def main() -> int:
@@ -352,15 +401,34 @@ def main() -> int:
     mock_srv, mock_port = start_mock_remote_server()
     hub_proc = None
     player_proc = None
+    hub_stdout_path = sandbox / "hub.stdout.log"
+    hub_stderr_path = sandbox / "hub.stderr.log"
+    player_stdout_path = sandbox / "player.stdout.log"
+    player_stderr_path = sandbox / "player.stderr.log"
+    log_handles = []
+
+    def open_log(p: Path):
+        fh = open(p, "w", encoding="utf-8")
+        log_handles.append(fh)
+        return fh
 
     try:
         print(f"[1/9] Generating 15 test fixtures (10-bit HEVC HDR, SMPTE Rec.709, FLAC, hyphen/CJK & TV series) ...")
         fixtures = generate_fixtures(media_dir)
 
         print(f"[2/9] Launching sandboxed luma-hub & checking bounded OS thread count ...")
-        hub_proc = subprocess.Popen([str(HUB_BIN)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        assert wait_for_file(hub_sock, 8.0), "luma-hub Unix socket did not appear"
-        assert wait_for_file(token_file, 5.0), "luma-hub MCP Bearer token file did not appear"
+        hub_proc = subprocess.Popen(
+            [str(HUB_BIN)],
+            env=env,
+            stdout=open_log(hub_stdout_path),
+            stderr=open_log(hub_stderr_path),
+        )
+        assert wait_for_file(hub_sock, 8.0, proc=hub_proc, log_path=hub_stderr_path, label="luma-hub"), (
+            f"luma-hub Unix socket did not appear.\nstderr tail:\n{tail_log(hub_stderr_path)}"
+        )
+        assert wait_for_file(token_file, 5.0, proc=hub_proc, log_path=hub_stderr_path, label="luma-hub"), (
+            f"luma-hub MCP Bearer token file did not appear.\nstderr tail:\n{tail_log(hub_stderr_path)}"
+        )
         assert (token_file.stat().st_mode & 0o777) == 0o600
         mcp_token = token_file.read_text(encoding="utf-8").strip()
 
@@ -396,13 +464,13 @@ def main() -> int:
         assert cstats.get("ok") is True, f"cache.stats must succeed, got {cstats}"
 
         print("[4/9] Measuring EMPTY-library idle RSS BEFORE scan ...")
-        player_proc = subprocess.Popen([str(PLAYER_BIN), "--enable-verify"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if not wait_for_file(verify_sock, 10.0):
-            player_proc.terminate()
-            _, err_out = player_proc.communicate(timeout=3)
-            raise AssertionError(f"luma-cinema verify socket missing. stderr:\n{err_out}")
-        time.sleep(1.5)
-        empty_stats = unix_rpc(str(verify_sock), "dump_process_stats")["result"]
+        player_proc = subprocess.Popen(
+            [str(PLAYER_BIN), "--enable-verify"],
+            env=env,
+            stdout=open_log(player_stdout_path),
+            stderr=open_log(player_stderr_path),
+        )
+        empty_stats = wait_for_verify_ready(player_proc, verify_sock, player_stderr_path, timeout=15.0)
         print(f"      Empty-library idle stats: engineActive={empty_stats['engineActive']}, RSS={empty_stats['rssMB']:.1f} MB")
         assert empty_stats["engineActive"] is False
 
@@ -684,7 +752,9 @@ def main() -> int:
 
         print("[8/9] Checking ZERO QML runtime errors/warnings (TypeError / ReferenceError / ShaderEffect / Row anchors / Window) on stderr ...")
         player_proc.terminate()
-        _, player_stderr = player_proc.communicate(timeout=5)
+        player_proc.wait(timeout=5)
+        assert not verify_sock.exists(), "luma-cinema leaked lumacinema-verify.sock on SIGTERM!"
+        player_stderr = player_stderr_path.read_text(encoding="utf-8", errors="replace")
         bad_markers = (
             "TypeError",
             "ReferenceError",
@@ -712,6 +782,11 @@ def main() -> int:
                     p.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     p.kill()
+        for fh in log_handles:
+            try:
+                fh.close()
+            except Exception:
+                pass
         mock_srv.shutdown()
         shutil.rmtree(sandbox, ignore_errors=True)
 

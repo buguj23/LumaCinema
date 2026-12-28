@@ -104,6 +104,12 @@ mod landlock_linux {
     const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
     const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
     const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+    // ABI v4 (Linux 6.7+): restrict TCP bind & outbound TCP connect inside local media sandboxes
+    const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+    const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+    // ABI v6 (Linux 6.12+): restrict abstract Unix sockets & cross-sandbox signals
+    const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+    const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
 
     const ABI_V1_ALL_FS: u64 = LANDLOCK_ACCESS_FS_EXECUTE
         | LANDLOCK_ACCESS_FS_WRITE_FILE
@@ -122,21 +128,128 @@ mod landlock_linux {
     #[repr(C)]
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
+        handled_access_net: u64,
+        scoped: u64,
     }
 
-    #[repr(C, packed)]
+    // Standard C alignment matching kernel UAPI `struct landlock_path_beneath_attr` (LNX-16)
+    #[repr(C)]
     struct LandlockPathBeneathAttr {
         allowed_access: u64,
         parent_fd: i32,
     }
 
-    pub fn probe_landlock_abi() -> i32 {
-        static ABI: OnceLock<i32> = OnceLock::new();
-        *ABI.get_or_init(|| {
+    #[derive(Clone, Debug)]
+    pub struct LandlockStatus {
+        pub abi: i32,
+        pub enforced: bool,
+        pub net_blocked: bool,
+        pub scoped: bool,
+        pub reason: String,
+    }
+
+    fn ruleset_attr_for_abi(abi: i32, allow_network: bool) -> (LandlockRulesetAttr, usize) {
+        let handled_fs = if abi >= 3 {
+            ABI_V1_ALL_FS | LANDLOCK_ACCESS_FS_TRUNCATE
+        } else {
+            ABI_V1_ALL_FS
+        };
+        if !allow_network && abi >= 6 {
+            (
+                LandlockRulesetAttr {
+                    handled_access_fs: handled_fs,
+                    handled_access_net: LANDLOCK_ACCESS_NET_BIND_TCP
+                        | LANDLOCK_ACCESS_NET_CONNECT_TCP,
+                    scoped: LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL,
+                },
+                std::mem::size_of::<LandlockRulesetAttr>(), // 24 bytes (ABI v6+)
+            )
+        } else if !allow_network && abi >= 4 {
+            (
+                LandlockRulesetAttr {
+                    handled_access_fs: handled_fs,
+                    handled_access_net: LANDLOCK_ACCESS_NET_BIND_TCP
+                        | LANDLOCK_ACCESS_NET_CONNECT_TCP,
+                    scoped: 0,
+                },
+                16usize, // handled_access_fs + handled_access_net (ABI v4-v5)
+            )
+        } else {
+            (
+                LandlockRulesetAttr {
+                    handled_access_fs: handled_fs,
+                    handled_access_net: 0,
+                    scoped: 0,
+                },
+                8usize, // handled_access_fs only (ABI v1-v3 or network allowed)
+            )
+        }
+    }
+
+    /// Performs a tiny async-signal-safe fork self-test verifying that `prctl(NO_NEW_PRIVS)`,
+    /// `landlock_create_ruleset`, AND `landlock_restrict_self` actually succeed in this runtime
+    /// environment (detects container/seccomp EPERM instead of falsely logging "enabled"!).
+    fn verify_enforcement_in_fork(abi: i32) -> Result<(), i32> {
+        let (attr, attr_size) = ruleset_attr_for_abi(abi, false);
+        // SAFETY: Child executes strictly async-signal-safe raw syscalls and immediately `_exit`.
+        unsafe {
+            let pid = libc::fork();
+            if pid < 0 {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(1));
+            }
+            if pid == 0 {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
+                    libc::_exit(e.clamp(1, 125));
+                }
+                let fd = libc::syscall(
+                    SYS_LANDLOCK_CREATE_RULESET,
+                    &attr as *const LandlockRulesetAttr,
+                    attr_size,
+                    0u32,
+                );
+                if fd < 0 {
+                    let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
+                    libc::_exit(e.clamp(1, 125));
+                }
+                let rc = libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, fd as i32, 0u32);
+                let err = if rc < 0 {
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(1)
+                } else {
+                    0
+                };
+                libc::close(fd as i32);
+                libc::_exit(if err == 0 { 0 } else { err.clamp(1, 125) });
+            }
+            let mut status: libc::c_int = 0;
+            let waited = libc::waitpid(pid, &mut status, 0);
+            if waited < 0 {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(1));
+            }
+            if libc::WIFEXITED(status) {
+                let code = libc::WEXITSTATUS(status);
+                if code == 0 {
+                    return Ok(());
+                }
+                return Err(code);
+            }
+            Err(libc::EPERM)
+        }
+    }
+
+    pub fn probe_landlock_status() -> &'static LandlockStatus {
+        static STATUS: OnceLock<LandlockStatus> = OnceLock::new();
+        STATUS.get_or_init(|| {
             if std::env::var("LUMA_DISABLE_LANDLOCK")
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             {
-                return -1;
+                return LandlockStatus {
+                    abi: -1,
+                    enforced: false,
+                    net_blocked: false,
+                    scoped: false,
+                    reason: "disabled via LUMA_DISABLE_LANDLOCK".into(),
+                };
             }
             // SAFETY: Landlock version query with NULL attr and size 0 is read-only.
             let ver = unsafe {
@@ -147,8 +260,41 @@ mod landlock_linux {
                     LANDLOCK_CREATE_RULESET_VERSION,
                 )
             };
-            if ver < 1 { -1 } else { ver as i32 }
+            if ver < 1 {
+                let err = std::io::Error::last_os_error();
+                return LandlockStatus {
+                    abi: -1,
+                    enforced: false,
+                    net_blocked: false,
+                    scoped: false,
+                    reason: format!("kernel Landlock unavailable ({err})"),
+                };
+            }
+            let abi = ver as i32;
+            match verify_enforcement_in_fork(abi) {
+                Ok(()) => LandlockStatus {
+                    abi,
+                    enforced: true,
+                    net_blocked: abi >= 4,
+                    scoped: abi >= 6,
+                    reason: String::new(),
+                },
+                Err(errno) => LandlockStatus {
+                    abi,
+                    enforced: false,
+                    net_blocked: false,
+                    scoped: false,
+                    reason: format!(
+                        "landlock_restrict_self self-test failed (errno={errno}: {})",
+                        std::io::Error::from_raw_os_error(errno)
+                    ),
+                },
+            }
         })
+    }
+
+    pub fn probe_landlock_abi() -> i32 {
+        probe_landlock_status().abi
     }
 
     fn to_cstring(p: &Path) -> Option<CString> {
@@ -202,10 +348,14 @@ mod landlock_linux {
         read_files: &[&Path],
         write_dirs: &[&Path],
     ) {
-        let abi = probe_landlock_abi();
-        if abi < 1 {
+        let st = probe_landlock_status();
+        if !st.enforced || st.abi < 1 {
             return;
         }
+        let abi = st.abi;
+        let allow_network = read_files
+            .iter()
+            .any(|p| p.to_string_lossy().contains("://"));
 
         let mut ro_dirs: Vec<CString> = Vec::with_capacity(12);
         for sys_dir in [
@@ -311,11 +461,7 @@ mod landlock_linux {
             }
         }
 
-        let handled_fs = if abi >= 3 {
-            ABI_V1_ALL_FS | LANDLOCK_ACCESS_FS_TRUNCATE
-        } else {
-            ABI_V1_ALL_FS
-        };
+        let (attr, attr_size) = ruleset_attr_for_abi(abi, allow_network);
         let ro_dir_access =
             LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_EXECUTE;
         let ro_file_access = LANDLOCK_ACCESS_FS_READ_FILE;
@@ -342,22 +488,21 @@ mod landlock_linux {
 
         // SAFETY: Closure only executes async-signal-safe raw syscalls (`prctl`, `open`, `syscall`, `close`)
         // on pre-allocated `CString` buffers captured by value.
+        // LNX-16: Fail-closed whenever startup verified enforcement — NEVER silently exec an
+        // unsandboxed child if prctl / create_ruleset / restrict_self unexpectedly fails!
         unsafe {
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                    return Ok(());
+                    return Err(std::io::Error::last_os_error());
                 }
-                let attr = LandlockRulesetAttr {
-                    handled_access_fs: handled_fs,
-                };
                 let ruleset_fd = libc::syscall(
                     SYS_LANDLOCK_CREATE_RULESET,
                     &attr as *const LandlockRulesetAttr,
-                    std::mem::size_of::<LandlockRulesetAttr>(),
+                    attr_size,
                     0u32,
                 );
                 if ruleset_fd < 0 {
-                    return Ok(());
+                    return Err(std::io::Error::last_os_error());
                 }
                 let rfd = ruleset_fd as i32;
                 for p in &ro_dirs {
@@ -372,8 +517,16 @@ mod landlock_linux {
                 for p in &rw_dirs {
                     add_rule_raw(rfd, p, rw_dir_access);
                 }
-                let _ = libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, rfd, 0u32);
+                let rc = libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, rfd, 0u32);
+                let err = if rc < 0 {
+                    Some(std::io::Error::last_os_error())
+                } else {
+                    None
+                };
                 libc::close(rfd);
+                if let Some(e) = err {
+                    return Err(e);
+                }
                 Ok(())
             });
         }
@@ -398,8 +551,14 @@ pub fn configure_ffmpeg_landlock(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub fn landlock_abi_version() -> i32 {
     landlock_linux::probe_landlock_abi()
+}
+
+#[cfg(target_os = "linux")]
+pub fn landlock_status() -> &'static landlock_linux::LandlockStatus {
+    landlock_linux::probe_landlock_status()
 }
 
 #[cfg(test)]
@@ -478,6 +637,26 @@ mod tests {
             String::from_utf8_lossy(&res_deny.stdout)
         );
         assert!(res_deny.stdout.is_empty());
+
+        // 4. LNX-16: On Landlock ABI >= 4, outbound TCP connect from local-media child MUST fail with EACCES!
+        let st = landlock_status();
+        if st.enforced && st.net_blocked {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut cmd_net = tokio::process::Command::new("/usr/bin/python3");
+            cmd_net.args([
+                "-c",
+                "import socket, sys; s = socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', int(sys.argv[1]))); s.sendall(b'LEAK')",
+                &port.to_string(),
+            ]);
+            configure_ffmpeg_landlock(&mut cmd_net, &[&allowed_file], &[&out_dir]);
+            let res_net = cmd_net.output().await.unwrap();
+            assert!(
+                !res_net.status.success(),
+                "LNX-16: Landlock ABI v{} MUST block outbound TCP connect from local media sandbox!",
+                st.abi
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

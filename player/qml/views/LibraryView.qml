@@ -26,12 +26,10 @@ Item {
             if (Hub.libraryModel.sortBy !== "spectrum") {
                 prevSortBeforeLightTable = Hub.libraryModel.sortBy
                 prevSortAscBeforeLightTable = Hub.libraryModel.sortAsc
-                Hub.libraryModel.sortBy = "spectrum"
-                Hub.libraryModel.sortAsc = true
+                Hub.libraryModel.setSort("spectrum", true)
             }
         } else if (Hub.libraryModel.sortBy === "spectrum") {
-            Hub.libraryModel.sortBy = prevSortBeforeLightTable || "recent"
-            Hub.libraryModel.sortAsc = prevSortAscBeforeLightTable
+            Hub.libraryModel.setSort(prevSortBeforeLightTable || "recent", prevSortAscBeforeLightTable)
         }
     }
     property int heroIndex: 0
@@ -227,12 +225,12 @@ Item {
             var m = (Hub.settings && Hub.settings.libraryViewMode) ? String(Hub.settings.libraryViewMode) : "poster"
             libView.viewMode = (m === "gallery" || m === "list" || m === "lighttable") ? m : "poster"
             if (libView.viewMode === "lighttable") {
-                Hub.libraryModel.sortBy = "spectrum"
-                Hub.libraryModel.sortAsc = true
+                Hub.libraryModel.setSort("spectrum", true)
             } else {
-                Hub.libraryModel.sortBy = (Hub.settings && Hub.settings.librarySortBy) ? String(Hub.settings.librarySortBy) : "recent"
-                Hub.libraryModel.sortAsc = (Hub.settings && Hub.settings.librarySortAsc !== undefined)
-                                           ? (String(Hub.settings.librarySortAsc) === "1") : false
+                const targetSort = (Hub.settings && Hub.settings.librarySortBy) ? String(Hub.settings.librarySortBy) : "recent"
+                const targetAsc = (Hub.settings && Hub.settings.librarySortAsc !== undefined)
+                                    ? (String(Hub.settings.librarySortAsc) === "1") : false
+                Hub.libraryModel.setSort(targetSort, targetAsc)
             }
         }
     }
@@ -263,7 +261,7 @@ Item {
         if (it.isExtra) s -= 200
         if (isAudioContainer(it.container)) s -= 300
         var prog = it.progress || 0
-        if (prog > 0.01 && prog < 0.95 && !it.isWatched) s += 90
+        if (prog > 0.01 && !it.isWatched) s += 90
         if (it.backdropPath && it.backdropPath.length > 0) s += 55
         if (it.clearlogoPath && it.clearlogoPath.length > 0) s += 45
         if (it.overview && it.overview.length > 0) s += 30
@@ -311,6 +309,7 @@ Item {
     signal openTicketsRequested()
     signal folderFilterSelected(string folderPath)
     signal clearFolderFilterRequested()
+    signal clearSearchRequested()
     signal removeFolderBookmarkRequested(string folderPath, string folderName)
     signal filterChanged(string filterId)
     signal confirmDeleteMedia(string path, string title)
@@ -336,14 +335,14 @@ Item {
         }
     }
 
-    // Hero selection only needs a bounded head window; avoids copying/sorting the full loaded library in JS.
+    // P3-06: Hero carousel only needs a tiny head slice (<=20 items), not a 600-item QVariantMap copy on every count change.
     readonly property var displayItems: {
         var _dep1 = Hub.libraryItems
         var _dep2 = Hub.libraryModel.count
         var _dep3 = Hub.libraryModel.groupSeries
         var _dep4 = Hub.libraryModel.sortBy
         var _dep5 = Hub.libraryModel.sortAsc
-        return Hub.libraryModel.displayItems(0, 600)
+        return Hub.libraryModel.displayItems(0, 20)
     }
 
     // Strictly genuinely in-progress items for Continue Watching (excludes finished items)
@@ -352,11 +351,8 @@ Item {
         var out = []
         for (let i = 0; i < src.length && out.length < 12; ++i) {
             let it = src[i]
-            let dur = it.durationSec || 0
             let pos = it.resumeSec || 0
-            let prog = it.progress || (dur > 0 ? pos / dur : 0)
-            let rem = Math.max(0, dur - pos)
-            if (!it.isWatched && pos > 2 && prog < 0.95 && (dur <= 0 || rem > 3)) {
+            if (!it.isWatched && pos > 2) {
                 out.push(it)
             }
         }
@@ -1420,10 +1416,46 @@ Item {
                             spacing: 10
 
                             Text {
-                                text: (libView.folderFilter.length > 0 ? libView.activeFolderName : "典藏片库") + " · " + Hub.libraryModel.count + (Hub.libraryHasMore ? "（已加载 " + Hub.libraryLoadedCount + " / " + Hub.libraryTotal + "）" : "")
+                                readonly property string baseTitle: libView.folderFilter.length > 0 ? libView.activeFolderName : "典藏片库"
+                                readonly property int totalItems: Math.max(Hub.libraryTotal, Hub.libraryLoadedCount)
+                                readonly property bool seriesGrouped: Hub.libraryModel.groupSeries && Hub.libraryModel.count > 0 && Hub.libraryModel.count !== Hub.libraryLoadedCount
+                                text: {
+                                    var main = baseTitle + " · " + totalItems + " 部"
+                                    if (Hub.libraryHasMore) {
+                                        return main + "（已载 " + Hub.libraryLoadedCount + (seriesGrouped ? (" · " + Hub.libraryModel.count + " 组") : "") + "）"
+                                    }
+                                    return seriesGrouped ? (main + "（" + Hub.libraryModel.count + " 组）") : main
+                                }
                                 color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
-                                width: Math.min(implicitWidth, 210); elide: Text.ElideRight
+                                width: Math.min(implicitWidth, Math.max(260, toolbarRow.width - 36)); elide: Text.ElideRight
                                 anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            // Active search filter clear chip (P3-01)
+                            Rectangle {
+                                visible: libView.searchQuery.trim().length > 0
+                                height: 26; width: searchChipRow.implicitWidth + 14; radius: 8
+                                color: Theme.accentSoft
+                                border.width: 1; border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.38)
+                                anchors.verticalCenter: parent.verticalCenter
+                                Row {
+                                    id: searchChipRow
+                                    anchors.centerIn: parent
+                                    spacing: 6
+                                    Text {
+                                        text: "搜索：“" + (libView.searchQuery.trim().length > 14 ? (libView.searchQuery.trim().slice(0, 13) + "…") : libView.searchQuery.trim()) + "”"
+                                        color: Theme.ink1
+                                        font.pixelSize: 11; font.weight: Font.Medium
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                    VectorIcon { name: "close"; size: 10; color: Theme.ink2; anchors.verticalCenter: parent.verticalCenter }
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: libView.clearSearchRequested()
+                                }
                             }
 
                             // Clean filter pills
@@ -1805,8 +1837,7 @@ Item {
                 Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
                 readonly property var it: listCell.itemData || ({})
-                readonly property bool isFinished: !!(it.isWatched || (it.progress || 0) >= 0.95
-                                                      || ((it.durationSec || 0) > 0 && (it.resumeSec || 0) > 0 && (it.durationSec - it.resumeSec) <= 3))
+                readonly property bool isFinished: !!(it.isWatched)
                 readonly property var sortedBadges: {
                     var raw = it.badges || []
                     var prio = { "4K": 1, "2160P": 1, "1080P": 2, "720P": 3, "DV": 4, "HDR10+": 5, "HDR10": 6, "HDR": 7, "HLG": 8, "10-bit": 9, "Hi-Res": 10 }
@@ -2030,10 +2061,9 @@ Item {
                     label: modelData.label + (Hub.libraryModel.sortBy === modelData.id ? (Hub.libraryModel.sortAsc ? "  ↑" : "  ↓") : "")
                     onClicked: {
                         if (Hub.libraryModel.sortBy === modelData.id) {
-                            Hub.libraryModel.sortAsc = !Hub.libraryModel.sortAsc
+                            Hub.libraryModel.setSort(modelData.id, !Hub.libraryModel.sortAsc)
                         } else {
-                            Hub.libraryModel.sortBy = modelData.id
-                            Hub.libraryModel.sortAsc = (modelData.id === "title")
+                            Hub.libraryModel.setSort(modelData.id, modelData.id === "title" || modelData.id === "spectrum")
                         }
                         Hub.setSetting("librarySortBy", Hub.libraryModel.sortBy)
                         Hub.setSetting("librarySortAsc", Hub.libraryModel.sortAsc ? "1" : "0")

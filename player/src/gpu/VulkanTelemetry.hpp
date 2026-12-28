@@ -17,6 +17,10 @@ class VulkanTelemetry : public QObject {
     QML_SINGLETON
     QML_NAMED_ELEMENT(Vulkan)
     Q_PROPERTY(QString primaryGpuName READ primaryGpuName NOTIFY telemetryChanged)
+    Q_PROPERTY(bool isNvidiaPrimary READ isNvidiaPrimary NOTIFY telemetryChanged)
+    Q_PROPERTY(bool isIntelPrimary READ isIntelPrimary NOTIFY telemetryChanged)
+    Q_PROPERTY(bool isAmdPrimary READ isAmdPrimary NOTIFY telemetryChanged)
+    Q_PROPERTY(QString vaapiDriverHint READ vaapiDriverHint NOTIFY telemetryChanged)
     Q_PROPERTY(QString driverInfo READ driverInfo NOTIFY telemetryChanged)
     Q_PROPERTY(QString vulkanApiVersion READ vulkanApiVersion NOTIFY telemetryChanged)
     Q_PROPERTY(double vramUsedMB READ vramUsedMB NOTIFY telemetryChanged)
@@ -40,6 +44,20 @@ public:
     ~VulkanTelemetry() override;
 
     QString primaryGpuName() const { return m_primaryGpuName; }
+    bool isNvidiaPrimary() const {
+        return m_primaryVendorId == 0x10DEu
+            || m_primaryGpuName.contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
+    }
+    bool isIntelPrimary() const {
+        return m_primaryVendorId == 0x8086u
+            || m_primaryGpuName.contains(QStringLiteral("Intel"), Qt::CaseInsensitive);
+    }
+    bool isAmdPrimary() const {
+        return m_primaryVendorId == 0x1002u
+            || m_primaryGpuName.contains(QStringLiteral("AMD"), Qt::CaseInsensitive)
+            || m_primaryGpuName.contains(QStringLiteral("Radeon"), Qt::CaseInsensitive);
+    }
+    QString vaapiDriverHint() const { return m_vaapiDriverHint; }
     QString driverInfo() const { return m_driverInfo; }
     QString vulkanApiVersion() const { return m_vulkanApiVersion; }
     double vramUsedMB() const { return m_vramUsedMB; }
@@ -65,6 +83,8 @@ public:
     Q_INVOKABLE void ensureInitialized();
     Q_INVOKABLE void refresh();
     Q_INVOKABLE QVariantMap snapshot() const;
+    // LNX-14: Align telemetry & HwDecRouter vendor choice with Qt Quick's actual scene-graph GPU
+    void syncActiveSceneGraphDevice(uint32_t vendorId, uint32_t deviceId, const QString &deviceName);
 
 signals:
     void telemetryChanged();
@@ -74,7 +94,12 @@ private:
     Impl *m_impl = nullptr;
 
     bool m_initialized = false;
+    uint32_t m_primaryVendorId = 0;
+    uint32_t m_preferredVendorId = 0;
+    uint32_t m_preferredDeviceId = 0;
+    QString m_preferredDeviceName;
     QString m_primaryGpuName = QStringLiteral("GPU 按需探测（待机节能中）");
+    QString m_vaapiDriverHint;
     QString m_driverInfo;
     QString m_vulkanApiVersion = QStringLiteral("Vulkan");
     double m_vramUsedMB = 0.0;

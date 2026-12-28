@@ -60,74 +60,42 @@ void MediaLibraryModel::setGroupSeries(bool group) {
 }
 
 void MediaLibraryModel::setSortBy(const QString &field) {
-    const QString norm = field.trimmed().isEmpty() ? QStringLiteral("recent") : field.trimmed();
-    if (m_sortBy == norm) return;
-    m_sortBy = norm;
-    rebuildDisplayItems();
-    emit sortChanged();
+    setSort(field, m_sortAsc);
 }
 
 void MediaLibraryModel::setSortAsc(bool asc) {
-    if (m_sortAsc == asc) return;
+    setSort(m_sortBy, asc);
+}
+
+void MediaLibraryModel::setSort(const QString &field, bool asc) {
+    const QString norm = field.trimmed().isEmpty() ? QStringLiteral("recent") : field.trimmed();
+    if (m_sortBy == norm && m_sortAsc == asc) return;
+    m_sortBy = norm;
     m_sortAsc = asc;
-    rebuildDisplayItems();
+    if (usesClientSort()) {
+        rebuildDisplayItems();
+    }
     emit sortChanged();
+}
+
+void MediaLibraryModel::setServerOrdered(bool ordered) {
+    m_serverOrdered = ordered;
+}
+
+bool MediaLibraryModel::usesClientSort() const {
+    return !m_serverOrdered;
+}
+
+bool MediaLibraryModel::preservesAppendOrder() const {
+    if (m_serverOrdered) {
+        return true;
+    }
+    return m_sortBy == QStringLiteral("recent") && !m_sortAsc;
 }
 
 void MediaLibraryModel::setRawItems(const QVariantList &rawItems) {
     m_rawItems = rawItems;
     rebuildDisplayItems();
-}
-
-void MediaLibraryModel::appendRawItems(const QVariantList &rawItems) {
-    if (rawItems.isEmpty()) return;
-    m_rawItems.append(rawItems);
-    QVariantList nextDisplay = buildGrouped(m_rawItems, m_groupSeries);
-    sortDisplayItems(nextDisplay, m_sortBy, m_sortAsc);
-
-    auto identityFor = [](const QVariant &value) -> QString {
-        const QVariantMap item = value.toMap();
-        const QVariantList episodes = item.value(QStringLiteral("episodes")).toList();
-        if (!episodes.isEmpty()) {
-            QStringList paths;
-            paths.reserve(episodes.size());
-            for (const QVariant &ep : episodes) {
-                paths.append(ep.toMap().value(QStringLiteral("path")).toString());
-            }
-            return QStringLiteral("series:") + paths.join(QLatin1Char('\n'));
-        }
-        return QStringLiteral("item:") + item.value(QStringLiteral("path")).toString();
-    };
-
-    const int oldCount = static_cast<int>(m_displayItems.size());
-    const int newCount = static_cast<int>(nextDisplay.size());
-    int common = 0;
-    while (common < oldCount && common < newCount
-           && identityFor(m_displayItems[common]) == identityFor(nextDisplay[common])) {
-        ++common;
-    }
-    if (common == oldCount && common == newCount) return;
-
-    if (common == 0 && oldCount > 0) {
-        beginResetModel();
-        m_displayItems = std::move(nextDisplay);
-        endResetModel();
-        emit countChanged();
-        return;
-    }
-    if (common < oldCount) {
-        beginRemoveRows(QModelIndex(), common, oldCount - 1);
-        m_displayItems = m_displayItems.mid(0, common);
-        endRemoveRows();
-    }
-    if (common < newCount) {
-        beginInsertRows(QModelIndex(), common, newCount - 1);
-        for (int i = common; i < newCount; ++i) {
-            m_displayItems.append(nextDisplay.at(i));
-        }
-        endInsertRows();
-    }
-    emit countChanged();
 }
 
 namespace {
@@ -237,9 +205,191 @@ void syncSeriesRepresentative(QVariantMap &entry, const QVariantList &eps) {
     entry[QStringLiteral("episodeCount")] = static_cast<int>(eps.size());
 }
 
+void finalizeSeriesEntry(QVariantMap &entry) {
+    QVariantList eps = entry.value(QStringLiteral("episodes")).toList();
+    if (eps.size() > 1) {
+        std::sort(eps.begin(), eps.end(), [](const QVariant &a, const QVariant &b) {
+            const QString sa = a.toMap().value(QStringLiteral("seasonEpisode")).toString();
+            const QString sb = b.toMap().value(QStringLiteral("seasonEpisode")).toString();
+            const auto ka = parseSeasonEpisodeKey(sa);
+            const auto kb = parseSeasonEpisodeKey(sb);
+            if (ka != kb) return ka < kb;
+            return sa < sb;
+        });
+    }
+    syncSeriesRepresentative(entry, eps);
+}
+
 } // namespace
 
-QVariantList MediaLibraryModel::buildGrouped(const QVariantList &raw, bool groupSeries) {
+void MediaLibraryModel::appendRawItems(const QVariantList &rawItems) {
+    if (rawItems.isEmpty()) return;
+
+    // Fast O(page.size()) incremental append when server keyset order is authoritative
+    // (all 12 server-sorted orders, or default local recent-desc order).
+    // Never emits modelReset or removeRows; series episodes merging into an earlier card
+    // update that row in-place via targeted dataChanged().
+    if (preservesAppendOrder()) {
+        const int oldCount = static_cast<int>(m_displayItems.size());
+        m_rawItems.reserve(m_rawItems.size() + rawItems.size());
+        m_rawItems.append(rawItems);
+
+        if (!m_groupSeries) {
+            const int addCount = static_cast<int>(rawItems.size());
+            beginInsertRows(QModelIndex(), oldCount, oldCount + addCount - 1);
+            m_displayItems.reserve(oldCount + addCount);
+            m_displayItems.append(rawItems);
+            endInsertRows();
+            emit countChanged();
+            return;
+        }
+
+        QVariantList newDisplayItems;
+        newDisplayItems.reserve(rawItems.size());
+        QSet<int> dirtyExistingRows;
+        QSet<int> dirtyNewRows;
+
+        for (const QVariant &v : rawItems) {
+            const QVariantMap it = v.toMap();
+            const QString se = it.value(QStringLiteral("seasonEpisode")).toString();
+            const QString title = it.value(QStringLiteral("title")).toString();
+            if (!se.isEmpty() && !title.isEmpty()) {
+                const int yr = it.value(QStringLiteral("year")).toInt();
+                const QString normTitle = title.toLower();
+                auto &candidates = m_seriesGroupRows[normTitle];
+                int matchRow = -1;
+                for (const auto &cand : candidates) {
+                    const int anchorYr = cand.second;
+                    if (yr == 0 || anchorYr == 0 || std::abs(yr - anchorYr) <= 5) {
+                        matchRow = cand.first;
+                        break;
+                    }
+                }
+                if (matchRow >= 0) {
+                    QVariantMap existing = (matchRow < oldCount)
+                                               ? m_displayItems[matchRow].toMap()
+                                               : newDisplayItems[matchRow - oldCount].toMap();
+                    QVariantList eps = existing.value(QStringLiteral("episodes")).toList();
+                    eps.append(it);
+                    existing[QStringLiteral("episodes")] = eps;
+                    existing[QStringLiteral("episodeCount")] = static_cast<int>(eps.size());
+                    if (yr > 0) {
+                        const int curYr = existing.value(QStringLiteral("year")).toInt();
+                        if (curYr == 0 || yr < curYr) {
+                            existing[QStringLiteral("year")] = yr;
+                        }
+                    }
+                    if (matchRow < oldCount) {
+                        m_displayItems[matchRow] = existing;
+                        dirtyExistingRows.insert(matchRow);
+                    } else {
+                        newDisplayItems[matchRow - oldCount] = existing;
+                        dirtyNewRows.insert(matchRow - oldCount);
+                    }
+                } else {
+                    QVariantMap copy = it;
+                    copy[QStringLiteral("episodes")] = QVariantList{it};
+                    copy[QStringLiteral("episodeCount")] = 1;
+                    const int localIdx = static_cast<int>(newDisplayItems.size());
+                    const int globalRow = oldCount + localIdx;
+                    candidates.append({globalRow, yr});
+                    newDisplayItems.append(copy);
+                    dirtyNewRows.insert(localIdx);
+                }
+            } else {
+                newDisplayItems.append(it);
+            }
+        }
+
+        if (!dirtyExistingRows.isEmpty()) {
+            QList<int> sortedDirty(dirtyExistingRows.begin(), dirtyExistingRows.end());
+            std::sort(sortedDirty.begin(), sortedDirty.end());
+            for (const int row : sortedDirty) {
+                QVariantMap entry = m_displayItems[row].toMap();
+                finalizeSeriesEntry(entry);
+                m_displayItems[row] = entry;
+                const QModelIndex idx = index(row);
+                emit dataChanged(idx, idx, {ItemDataRole, PathRole, IsFavoriteRole, IsWatchedRole, ProgressRole});
+            }
+        }
+
+        for (const int localIdx : dirtyNewRows) {
+            QVariantMap entry = newDisplayItems[localIdx].toMap();
+            finalizeSeriesEntry(entry);
+            newDisplayItems[localIdx] = entry;
+        }
+
+        if (!newDisplayItems.isEmpty()) {
+            const int addCount = static_cast<int>(newDisplayItems.size());
+            beginInsertRows(QModelIndex(), oldCount, oldCount + addCount - 1);
+            m_displayItems.reserve(oldCount + addCount);
+            for (QVariant &item : newDisplayItems) {
+                m_displayItems.append(std::move(item));
+            }
+            endInsertRows();
+            emit countChanged();
+        }
+        return;
+    }
+
+    // Client-side sort fallback (e.g. Oklab spectrum sort or standalone local sort).
+    m_rawItems.append(rawItems);
+    QVariantList nextDisplay = buildGrouped(m_rawItems, m_groupSeries);
+    sortDisplayItems(nextDisplay, m_sortBy, m_sortAsc);
+
+    auto identityFor = [](const QVariant &value) -> QString {
+        const QVariantMap item = value.toMap();
+        const QVariantList episodes = item.value(QStringLiteral("episodes")).toList();
+        if (!episodes.isEmpty()) {
+            QStringList paths;
+            paths.reserve(episodes.size());
+            for (const QVariant &ep : episodes) {
+                paths.append(ep.toMap().value(QStringLiteral("path")).toString());
+            }
+            return QStringLiteral("series:") + paths.join(QLatin1Char('\n'));
+        }
+        return QStringLiteral("item:") + item.value(QStringLiteral("path")).toString();
+    };
+
+    const int oldCount = static_cast<int>(m_displayItems.size());
+    const int newCount = static_cast<int>(nextDisplay.size());
+    int common = 0;
+    while (common < oldCount && common < newCount
+           && identityFor(m_displayItems[common]) == identityFor(nextDisplay[common])) {
+        ++common;
+    }
+    if (common == oldCount && common == newCount) return;
+
+    if (common == 0 && oldCount > 0) {
+        beginResetModel();
+        m_displayItems = std::move(nextDisplay);
+        if (m_groupSeries) rebuildSeriesIndex();
+        else m_seriesGroupRows.clear();
+        endResetModel();
+        emit countChanged();
+        return;
+    }
+    if (common < oldCount) {
+        beginRemoveRows(QModelIndex(), common, oldCount - 1);
+        m_displayItems = m_displayItems.mid(0, common);
+        endRemoveRows();
+    }
+    if (common < newCount) {
+        beginInsertRows(QModelIndex(), common, newCount - 1);
+        for (int i = common; i < newCount; ++i) {
+            m_displayItems.append(nextDisplay.at(i));
+        }
+        endInsertRows();
+    }
+    if (m_groupSeries) rebuildSeriesIndex();
+    else m_seriesGroupRows.clear();
+    emit countChanged();
+}
+
+QVariantList MediaLibraryModel::buildGrouped(const QVariantList &raw,
+                                             bool groupSeries,
+                                             QHash<QString, QList<std::pair<int, int>>> *groupIndexOut) {
+    if (groupIndexOut) groupIndexOut->clear();
     if (!groupSeries || raw.isEmpty()) {
         return raw;
     }
@@ -296,19 +446,12 @@ QVariantList MediaLibraryModel::buildGrouped(const QVariantList &raw, bool group
 
     for (const int idx : seriesRowIndices) {
         QVariantMap entry = out[idx].toMap();
-        QVariantList eps = entry.value(QStringLiteral("episodes")).toList();
-        if (eps.size() > 1) {
-            std::sort(eps.begin(), eps.end(), [](const QVariant &a, const QVariant &b) {
-                const QString sa = a.toMap().value(QStringLiteral("seasonEpisode")).toString();
-                const QString sb = b.toMap().value(QStringLiteral("seasonEpisode")).toString();
-                const auto ka = parseSeasonEpisodeKey(sa);
-                const auto kb = parseSeasonEpisodeKey(sb);
-                if (ka != kb) return ka < kb;
-                return sa < sb;
-            });
-        }
-        syncSeriesRepresentative(entry, eps);
+        finalizeSeriesEntry(entry);
         out[idx] = entry;
+    }
+
+    if (groupIndexOut) {
+        *groupIndexOut = std::move(titleGroups);
     }
 
     return out;
@@ -359,10 +502,29 @@ void MediaLibraryModel::sortDisplayItems(QVariantList &items, const QString &sor
     });
 }
 
+void MediaLibraryModel::rebuildSeriesIndex() {
+    m_seriesGroupRows.clear();
+    if (!m_groupSeries) return;
+    for (int row = 0; row < m_displayItems.size(); ++row) {
+        const QVariantMap item = m_displayItems[row].toMap();
+        if (!item.contains(QStringLiteral("episodes"))) continue;
+        const QString title = item.value(QStringLiteral("title")).toString();
+        if (title.isEmpty()) continue;
+        const int yr = item.value(QStringLiteral("year")).toInt();
+        m_seriesGroupRows[title.toLower()].append({row, yr});
+    }
+}
+
 void MediaLibraryModel::rebuildDisplayItems() {
     beginResetModel();
-    m_displayItems = buildGrouped(m_rawItems, m_groupSeries);
-    sortDisplayItems(m_displayItems, m_sortBy, m_sortAsc);
+    m_seriesGroupRows.clear();
+    m_displayItems = buildGrouped(m_rawItems, m_groupSeries, &m_seriesGroupRows);
+    if (usesClientSort()) {
+        sortDisplayItems(m_displayItems, m_sortBy, m_sortAsc);
+        if (m_groupSeries) {
+            rebuildSeriesIndex();
+        }
+    }
     endResetModel();
     emit countChanged();
 }
@@ -477,8 +639,9 @@ void MediaLibraryModel::patchProgress(const QString &path, double resumeSec, dou
             return false;
         }
         const double dur = clearAll ? item.value(QStringLiteral("durationSec")).toDouble() : durationSec;
-        const bool finished = (!clearAll && (completed || (dur > 10.0 && (resumeSec >= dur * 0.95 || (dur - resumeSec) <= 2.0))));
-        const double storedPos = (clearAll || finished || (dur > 10.0 && (resumeSec >= dur * 0.98 || (dur - resumeSec) <= 2.0)))
+        const bool finished = (!clearAll && completed);
+        const bool nearEof = (!clearAll && dur > 1.0 && resumeSec >= dur * 0.99 && (dur - resumeSec) <= 1.0);
+        const double storedPos = (clearAll || finished || nearEof)
                                      ? 0.0
                                      : std::max(0.0, resumeSec);
         item[QStringLiteral("resumeSec")] = storedPos;
@@ -526,6 +689,88 @@ void MediaLibraryModel::patchProgress(const QString &path, double resumeSec, dou
             emit dataChanged(idx, idx, {ItemDataRole, ProgressRole, IsWatchedRole});
         }
     }
+}
+
+int MediaLibraryModel::patchArtworkBatch(const QVariantList &patches) {
+    if (patches.isEmpty()) return 0;
+
+    QHash<QString, QVariantMap> byPath;
+    byPath.reserve(patches.size());
+    for (const QVariant &v : patches) {
+        const QVariantMap pm = v.toMap();
+        const QString p = pm.value(QStringLiteral("path")).toString();
+        if (!p.isEmpty()) {
+            byPath.insert(p, pm);
+        }
+    }
+    if (byPath.isEmpty()) return 0;
+
+    auto applyPatch = [](QVariantMap &target, const QVariantMap &pm) -> bool {
+        bool changed = false;
+        auto updateStr = [&](const QString &key) {
+            const QString val = pm.value(key).toString();
+            if (!val.isEmpty() && target.value(key).toString() != val) {
+                target[key] = val;
+                changed = true;
+            }
+        };
+        updateStr(QStringLiteral("posterPath"));
+        updateStr(QStringLiteral("backdropPath"));
+        updateStr(QStringLiteral("clearlogoPath"));
+        updateStr(QStringLiteral("accentColor"));
+        const QVariantList badges = pm.value(QStringLiteral("badges")).toList();
+        if (!badges.isEmpty() && target.value(QStringLiteral("badges")).toList() != badges) {
+            target[QStringLiteral("badges")] = badges;
+            changed = true;
+        }
+        const double dur = pm.value(QStringLiteral("durationSec")).toDouble();
+        if (dur > 0.5 && std::abs(target.value(QStringLiteral("durationSec")).toDouble() - dur) > 0.5) {
+            target[QStringLiteral("durationSec")] = dur;
+            changed = true;
+        }
+        return changed;
+    };
+
+    for (int i = 0; i < m_rawItems.size(); ++i) {
+        QVariantMap item = m_rawItems[i].toMap();
+        const auto it = byPath.constFind(item.value(QStringLiteral("path")).toString());
+        if (it != byPath.constEnd() && applyPatch(item, *it)) {
+            m_rawItems[i] = item;
+        }
+    }
+
+    int updatedRows = 0;
+    for (int row = 0; row < m_displayItems.size(); ++row) {
+        QVariantMap item = m_displayItems[row].toMap();
+        bool rowChanged = false;
+        const auto it = byPath.constFind(item.value(QStringLiteral("path")).toString());
+        if (it != byPath.constEnd()) {
+            rowChanged = applyPatch(item, *it) || rowChanged;
+        }
+        if (item.contains(QStringLiteral("episodes"))) {
+            QVariantList eps = item.value(QStringLiteral("episodes")).toList();
+            bool epChanged = false;
+            for (int j = 0; j < eps.size(); ++j) {
+                QVariantMap ep = eps[j].toMap();
+                const auto eit = byPath.constFind(ep.value(QStringLiteral("path")).toString());
+                if (eit != byPath.constEnd() && applyPatch(ep, *eit)) {
+                    eps[j] = ep;
+                    epChanged = true;
+                }
+            }
+            if (epChanged) {
+                syncSeriesRepresentative(item, eps);
+                rowChanged = true;
+            }
+        }
+        if (rowChanged) {
+            m_displayItems[row] = item;
+            const QModelIndex idx = index(row);
+            emit dataChanged(idx, idx, {ItemDataRole});
+            ++updatedRows;
+        }
+    }
+    return updatedRows;
 }
 
 QVariantMap MediaLibraryModel::itemAt(int row) const {

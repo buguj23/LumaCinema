@@ -38,6 +38,7 @@ class PipeWireController : public QObject {
     Q_PROPERTY(bool sofaHrtfAvailable READ sofaHrtfAvailable CONSTANT)
 
     // Live PipeWire monitor telemetry (on-demand for MusicStage turntable & Cinema Viewfinder HUD)
+    Q_PROPERTY(bool spectrumEnabled READ spectrumEnabled WRITE setSpectrumEnabled NOTIFY spectrumEnabledChanged)
     Q_PROPERTY(bool spectrumActive READ spectrumActive WRITE setSpectrumActive NOTIFY spectrumActiveChanged)
     Q_PROPERTY(QVariantList spectrumBands READ spectrumBands NOTIFY meterUpdated)
     Q_PROPERTY(QVariantList channelLevels READ channelLevels NOTIFY meterUpdated)
@@ -62,8 +63,10 @@ public:
     bool loudnormEnabled() const { return m_loudnormEnabled; }
     bool soxrEnabled() const { return m_soxrEnabled; }
     QString selectedSink() const { return m_selectedSink; }
-    bool sofaHrtfAvailable() const { return !m_sofaPath.isEmpty(); }
+    bool sofaHrtfAvailable() const;
+    static bool hasLavfiFilter(const char *filterName);
 
+    bool spectrumEnabled() const { return m_spectrumEnabled; }
     bool spectrumActive() const { return m_spectrumActive; }
     QVariantList spectrumBands() const { return m_spectrumBands; }
     QVariantList channelLevels() const { return m_channelLevels; }
@@ -78,6 +81,7 @@ public:
     void setSoxrEnabled(bool enabled);
     void setSelectedSink(const QString &sinkName);
     Q_INVOKABLE void setPlaybackActive(bool active);
+    Q_INVOKABLE void setSpectrumEnabled(bool enabled);
     Q_INVOKABLE void setSpectrumActive(bool active);
     Q_INVOKABLE void refreshSinks();
 
@@ -92,6 +96,7 @@ signals:
     void stateChanged();
     void audioConfigChanged();
     void selectedSinkChanged(const QString &sinkName);
+    void spectrumEnabledChanged();
     void spectrumActiveChanged();
     void meterUpdated();
 
@@ -121,6 +126,7 @@ private:
     QString m_sofaPath;
     bool m_playbackActive = false;
 
+    bool m_spectrumEnabled = true;
     bool m_spectrumActive = false;
     QVariantList m_spectrumBands;
     QVariantList m_channelLevels;

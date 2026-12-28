@@ -1,9 +1,12 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QHash>
+#include <QList>
 #include <QSet>
 #include <QVariantList>
 #include <QVariantMap>
+#include <utility>
 
 namespace luma {
 
@@ -43,11 +46,17 @@ public:
     bool sortAsc() const { return m_sortAsc; }
     void setSortAsc(bool asc);
 
+    Q_INVOKABLE void setSort(const QString &field, bool asc);
+
+    bool serverOrdered() const { return m_serverOrdered; }
+    void setServerOrdered(bool ordered);
+
     void setRawItems(const QVariantList &rawItems);
     void appendRawItems(const QVariantList &rawItems);
     void patchFavorite(const QSet<QString> &paths, bool favorite, bool removeWhenFalse);
     void patchWatched(const QSet<QString> &paths, bool watched, bool removeWhenTrue);
     void patchProgress(const QString &path, double resumeSec, double durationSec, bool clearAll, bool completed);
+    int patchArtworkBatch(const QVariantList &patches);
 
     Q_INVOKABLE QVariantMap itemAt(int row) const;
     Q_INVOKABLE QVariantList allDisplayItems() const;
@@ -59,13 +68,20 @@ signals:
     void sortChanged();
 
 private:
+    bool usesClientSort() const;
+    bool preservesAppendOrder() const;
     void rebuildDisplayItems();
-    static QVariantList buildGrouped(const QVariantList &raw, bool groupSeries);
+    void rebuildSeriesIndex();
+    static QVariantList buildGrouped(const QVariantList &raw,
+                                     bool groupSeries,
+                                     QHash<QString, QList<std::pair<int, int>>> *groupIndexOut = nullptr);
     static void sortDisplayItems(QVariantList &items, const QString &sortBy, bool sortAsc);
 
     QVariantList m_rawItems;
     QVariantList m_displayItems;
+    QHash<QString, QList<std::pair<int, int>>> m_seriesGroupRows;
     bool m_groupSeries = true;
+    bool m_serverOrdered = false;
     QString m_sortBy = QStringLiteral("recent");
     bool m_sortAsc = false;
 };

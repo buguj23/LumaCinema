@@ -3,13 +3,17 @@
 #include "core/SafeDispatch.hpp"
 
 #include <QByteArray>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QList>
 #include <QObject>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QString>
 #include <QStringList>
 #include <QVariantMap>
+#include <algorithm>
+#include <cmath>
 #include <memory>
 
 class QLocalSocket;
@@ -37,6 +41,7 @@ struct DirectHdrLaunchParams {
     QString interpolationMode;
     QString interpScriptFile;
     QString interpColorUserData;
+    QString nvofPluginPath;
     QStringList presetShaderFiles;
     double volume = 100.0;
     bool muted = false;
@@ -120,6 +125,158 @@ public:
         return QStringLiteral("off");
     }
 
+    struct MpvVersion {
+        int major = 0;
+        int minor = 0;
+        bool valid() const { return major > 0 || minor > 0; }
+        bool atLeast(int maj, int min) const {
+            return major > maj || (major == maj && minor >= min);
+        }
+    };
+
+    static MpvVersion parseMpvVersion(const QString &versionOutput) {
+        static const QRegularExpression re(QStringLiteral(R"(mpv\s+v?(\d+)\.(\d+))"));
+        const auto m = re.match(versionOutput);
+        if (m.hasMatch()) {
+            return {m.captured(1).toInt(), m.captured(2).toInt()};
+        }
+        return {0, 0};
+    }
+
+    // Build version-safe Direct HDR CLI flags (LNX-03):
+    // Automatically strips or adapts options unavailable on older distro mpv builds (0.35..0.41)
+    // so Ubuntu 24.04/26.04, Debian 12/13, Fedora 44/45, openSUSE, and Arch all launch cleanly!
+    static QStringList buildVersionCompatibleCoreArgs(const DirectHdrLaunchParams &p,
+                                                      MpvVersion ver,
+                                                      bool isWayland,
+                                                      const QString &effectiveHwdec,
+                                                      const QString &ipcPath) {
+        // Conservative fallback when version could not be parsed: assume mpv 0.37 baseline
+        const MpvVersion v = ver.valid() ? ver : MpvVersion{0, 37};
+        const bool usesNeuralPreset = (p.shaderPreset == QStringLiteral("artcnn")
+                                       || p.shaderPreset == QStringLiteral("artcnn-lite")
+                                       || p.shaderPreset == QStringLiteral("cunny")
+                                       || p.shaderPreset == QStringLiteral("fsrcnnx")
+                                       || p.shaderPreset == QStringLiteral("chroma"));
+        const QString rawCsHint = !p.targetColorspaceHint.isEmpty()
+                                      ? p.targetColorspaceHint
+                                      : (p.sdrToHdrEnabled ? QStringLiteral("yes") : QStringLiteral("auto"));
+        const QString reqToneMap = p.toneMapping.isEmpty() ? QStringLiteral("spline") : p.toneMapping;
+        const QString effToneMap = (!v.atLeast(0, 37) && reqToneMap == QStringLiteral("spline"))
+                                       ? QStringLiteral("bt.2390")
+                                       : reqToneMap;
+        const QString reqGamut = p.gamutMode.isEmpty() ? QStringLiteral("perceptual") : p.gamutMode;
+        const QString effGamut = (!v.atLeast(0, 38) && reqGamut == QStringLiteral("perceptual"))
+                                     ? QStringLiteral("desaturate")
+                                     : reqGamut;
+
+        QStringList args;
+        args << QStringLiteral("--no-config")
+             << QStringLiteral("--osc=yes")
+             << QStringLiteral("--osd-bar=yes")
+             << QStringLiteral("--force-window=yes")
+             << QStringLiteral("--keep-open=yes");
+        if (isWayland && v.atLeast(0, 36)) {
+            args << QStringLiteral("--wayland-content-type=video");
+        }
+        args << QStringLiteral("--vo=%1").arg(v.atLeast(0, 35) ? QStringLiteral("gpu-next") : QStringLiteral("gpu"))
+             << QStringLiteral("--gpu-api=vulkan")
+             << QStringLiteral("--gpu-context=%1").arg(isWayland ? QStringLiteral("waylandvk") : QStringLiteral("x11vk"));
+
+        if (v.atLeast(0, 40)) {
+            args << QStringLiteral("--target-colorspace-hint=%1").arg(rawCsHint);
+        } else if (v.atLeast(0, 35)) {
+            const QString boolHint = (rawCsHint == QStringLiteral("auto"))
+                                         ? ((p.isHdr || p.sdrToHdrEnabled) ? QStringLiteral("yes") : QStringLiteral("no"))
+                                         : rawCsHint;
+            args << QStringLiteral("--target-colorspace-hint=%1").arg(boolHint);
+        }
+        if (v.atLeast(0, 41)) {
+            args << QStringLiteral("--target-colorspace-hint-mode=source-dynamic");
+        }
+        args << QStringLiteral("--target-contrast=auto")
+             << QStringLiteral("--hdr-compute-peak=yes")
+             << QStringLiteral("--hdr-peak-percentile=99.995")
+             << QStringLiteral("--tone-mapping=%1").arg(effToneMap);
+        if (v.atLeast(0, 42)) {
+            args << QStringLiteral("--tone-mapping-knee-offset=%1").arg(p.toneMode == QStringLiteral("detail") ? QStringLiteral("1.6") : QStringLiteral("1.0"));
+        }
+        if (v.atLeast(0, 36)) {
+            args << QStringLiteral("--hdr-contrast-recovery=%1").arg(p.toneMode == QStringLiteral("detail") ? QStringLiteral("0.3") : QStringLiteral("0.0"));
+        }
+        args << QStringLiteral("--gamut-mapping-mode=%1").arg(effGamut);
+
+        if (!p.iccProfilePath.isEmpty() && QFileInfo::exists(p.iccProfilePath)) {
+            args << QStringLiteral("--icc-profile=%1").arg(p.iccProfilePath)
+                 << QStringLiteral("--icc-intent=1");
+        } else {
+            if (!p.targetPrim.isEmpty() && p.targetPrim != QStringLiteral("auto")) {
+                args << QStringLiteral("--target-prim=%1").arg(p.targetPrim);
+            }
+            if (!p.targetTrc.isEmpty() && p.targetTrc != QStringLiteral("auto")) {
+                args << QStringLiteral("--target-trc=%1").arg(p.targetTrc);
+            }
+        }
+
+        args << QStringLiteral("--hwdec=%1").arg(effectiveHwdec)
+             << QStringLiteral("--scale=%1").arg(usesNeuralPreset ? QStringLiteral("ewa_lanczos") : QStringLiteral("spline36"))
+             << QStringLiteral("--cscale=spline36")
+             << QStringLiteral("--dscale=mitchell")
+             << QStringLiteral("--correct-downscaling=yes")
+             << QStringLiteral("--scale-antiring=0.6")
+             << QStringLiteral("--cscale-antiring=0.6")
+             << QStringLiteral("--dither-depth=auto")
+             << QStringLiteral("--ao=pipewire,pulse,alsa")
+             << QStringLiteral("--sub-auto=fuzzy")
+             << QStringLiteral("--slang=zh,chi,chs,cht,zho,en,eng")
+             << QStringLiteral("--alang=ja,jpn,zh,chi,en,eng")
+             << QStringLiteral("--volume=%1").arg(p.volume, 0, 'f', 1)
+             << QStringLiteral("--mute=%1").arg(p.muted ? QStringLiteral("yes") : QStringLiteral("no"))
+             << QStringLiteral("--speed=%1").arg(p.speed, 0, 'f', 3)
+             << QStringLiteral("--sub-delay=%1").arg(p.subDelay, 0, 'f', 2)
+             << QStringLiteral("--audio-delay=%1").arg(p.audioDelay, 0, 'f', 2)
+             << QStringLiteral("--sub-scale=%1").arg(std::clamp(p.subScale, 0.4, 2.5), 0, 'f', 2)
+             << QStringLiteral("--sub-pos=%1").arg(std::clamp(p.subPos, 10, 100))
+             << QStringLiteral("--sub-color=%1").arg(p.subColor.isEmpty() ? QStringLiteral("#FFFFFF") : p.subColor)
+             << QStringLiteral("--sub-border-size=%1").arg(std::clamp(p.subBorderSize, 0.0, 6.0), 0, 'f', 1)
+             << QStringLiteral("--start=%1").arg(p.startPosition, 0, 'f', 2)
+             << QStringLiteral("--input-ipc-server=%1").arg(ipcPath)
+             << QStringLiteral("--title=LumaCinema · Direct HDR — %1").arg(p.mediaTitle);
+
+        // Linear HDR subtitle luminance cap (mpv 0.41+: <sdr|10-10000>; 0.42+ adds `auto`)
+        if (p.isHdr && v.atLeast(0, 41)) {
+            if (p.hdrSubtitleDim) {
+                args << QStringLiteral("--sub-hdr-peak=sdr")
+                     << QStringLiteral("--image-subs-hdr-peak=sdr");
+            } else {
+                args << QStringLiteral("--sub-hdr-peak=%1").arg(v.atLeast(0, 42) ? QStringLiteral("auto") : QStringLiteral("1000"))
+                     << QStringLiteral("--image-subs-hdr-peak=video");
+            }
+        }
+        if (!p.subFont.trimmed().isEmpty()) {
+            args << QStringLiteral("--sub-font=%1").arg(p.subFont.trimmed());
+        }
+        const int subBgAlpha = std::clamp(static_cast<int>(std::round(p.subBgOpacity * 255.0)), 0, 255);
+        const QString subAlphaHex = QString::number(subBgAlpha, 16).rightJustified(2, QLatin1Char('0')).toUpper();
+        if (v.atLeast(0, 38)) {
+            // LNX-21: Enable background-box when backdrop opacity > 0 so sub-back-color renders a box, not just shadow
+            args << QStringLiteral("--sub-border-style=%1")
+                        .arg(p.subBgOpacity > 0.01 ? QStringLiteral("background-box")
+                                                   : QStringLiteral("outline-and-shadow"));
+        }
+        args << (QStringLiteral("--sub-back-color=#") + subAlphaHex + QStringLiteral("000000"));
+        args << QStringLiteral("--sub-ass-override=%1").arg(p.subAssPreserve ? QStringLiteral("no") : QStringLiteral("force"));
+
+        if (p.secondarySubtitleTrack > 0) {
+            args << QStringLiteral("--secondary-sid=%1").arg(p.secondarySubtitleTrack);
+            if (v.atLeast(0, 38)) {
+                const int secPos = (p.secondarySubPos == QStringLiteral("above")) ? std::max(10, p.subPos - 14) : 4;
+                args << QStringLiteral("--secondary-sub-pos=%1").arg(secPos);
+            }
+        }
+        return args;
+    }
+
     bool launch(const DirectHdrLaunchParams &params, QString *errorOut = nullptr);
     void stop(bool waitSynchronously = false);
     void pushShaderOptsAsync(const QString &shaderOpts);
@@ -137,10 +294,11 @@ signals:
     void positionSynced(double positionSec, bool finalSync);
     void telemetrySynced(const QVariantMap &telemetry);
     void processError(const QString &message);
+    void fallbackToEmbeddedRequested(const QString &reason);
 
 private:
     static void prewarmMpvBinaryAsync();
-    static QString findWorkingMpvBinary(QString *diagOut = nullptr);
+    static QString findWorkingMpvBinary(QString *diagOut = nullptr, MpvVersion *versionOut = nullptr);
     static QString sanitizeHeaderValue(const QString &raw);
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
     void ensureIpcConnected();
@@ -162,6 +320,7 @@ private:
     double m_lastSyncedPos = -1.0;
     uint64_t m_launchGen = 0;
     bool m_active = false;
+    bool m_ipcConnectedOnce = false;
     bool m_paused = false;
     std::shared_ptr<SafeEmitter<DirectHdrLauncher>> m_emitter;
 };

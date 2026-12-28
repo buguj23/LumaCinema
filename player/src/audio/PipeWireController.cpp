@@ -17,6 +17,7 @@
 #include <cstring>
 
 #ifdef Q_OS_UNIX
+#include <dlfcn.h>
 #include <unistd.h>
 #endif
 
@@ -648,9 +649,19 @@ void PipeWireController::setPlaybackActive(bool active) {
     }
 }
 
+void PipeWireController::setSpectrumEnabled(bool enabled) {
+    if (m_spectrumEnabled == enabled) return;
+    m_spectrumEnabled = enabled;
+    if (!m_spectrumEnabled) {
+        setSpectrumActive(false);
+    }
+    emit spectrumEnabledChanged();
+}
+
 void PipeWireController::setSpectrumActive(bool active) {
-    if (m_spectrumActive == active) return;
-    m_spectrumActive = active;
+    const bool eff = active && m_spectrumEnabled;
+    if (m_spectrumActive == eff) return;
+    m_spectrumActive = eff;
     if (m_hotplug && m_hotplug->loop && m_hotplug->connected) {
         pw_thread_loop_lock(m_hotplug->loop);
         if (m_spectrumActive) startMeterStreamLocked();
@@ -767,6 +778,44 @@ void PipeWireController::setSelectedSink(const QString &sinkName) {
     emit selectedSinkChanged(m_selectedSink);
 }
 
+bool PipeWireController::hasLavfiFilter(const char *filterName) {
+#ifdef Q_OS_UNIX
+    using AvFilterGetByNameFn = const void *(*)(const char *);
+    static AvFilterGetByNameFn fn = []() -> AvFilterGetByNameFn {
+        if (void *sym = dlsym(RTLD_DEFAULT, "avfilter_get_by_name")) {
+            return reinterpret_cast<AvFilterGetByNameFn>(sym);
+        }
+        static const char *kLibNames[] = {
+            "libavfilter.so",
+            "libavfilter.so.12",
+            "libavfilter.so.11",
+            "libavfilter.so.10",
+            "libavfilter.so.9",
+            "libavfilter.so.8",
+        };
+        for (const char *lib : kLibNames) {
+            if (void *h = dlopen(lib, RTLD_LAZY | RTLD_LOCAL)) {
+                if (void *sym = dlsym(h, "avfilter_get_by_name")) {
+                    return reinterpret_cast<AvFilterGetByNameFn>(sym);
+                }
+            }
+        }
+        return nullptr;
+    }();
+    if (!fn || !filterName || !*filterName) {
+        return true; // Unable to probe libavfilter symbol in current process -> defer to mpv runtime guard
+    }
+    return fn(filterName) != nullptr;
+#else
+    Q_UNUSED(filterName);
+    return true;
+#endif
+}
+
+bool PipeWireController::sofaHrtfAvailable() const {
+    return !m_sofaPath.isEmpty() && hasLavfiFilter("sofalizer");
+}
+
 QString PipeWireController::buildMpvAudioFilter() const {
     if (m_passthroughEnabled) {
         return {};
@@ -785,8 +834,12 @@ QString PipeWireController::buildMpvAudioFilter() const {
                    << QStringLiteral("alimiter=limit=0.95:attack=5:release=50");
     }
 
-    if (m_loudnormEnabled) {
-        lavfiParts << QStringLiteral("loudnorm=I=-16:TP=-1.5:LRA=11");
+    // LNX-15: FFmpeg `loudnorm` oversamples internally to 192 kHz double; ALWAYS follow with
+    // `aresample=48000,aformat=sample_fmts=fltp` so DAC/PipeWire doesn't jump to 192 kHz!
+    if (m_loudnormEnabled && hasLavfiFilter("loudnorm")) {
+        lavfiParts << QStringLiteral("loudnorm=I=-16:TP=-1.5:LRA=11")
+                   << QStringLiteral("aresample=48000")
+                   << QStringLiteral("aformat=sample_fmts=fltp");
     }
 
     QStringList chain;
@@ -794,15 +847,18 @@ QString PipeWireController::buildMpvAudioFilter() const {
         chain << (QStringLiteral("lavfi=[") + lavfiParts.join(QLatin1Char(',')) + QLatin1Char(']'));
     }
 
-    if (m_spatialProfile == QStringLiteral("headphones-sofa") && !m_sofaPath.isEmpty()) {
+    // LNX-15: Verify `sofalizer` / `bs2b` actually exist in system libavfilter before emitting into `af`
+    // (missing filter otherwise causes mpv to drop the entire audio track to aid=no!)
+    if (m_spatialProfile == QStringLiteral("headphones-sofa") && sofaHrtfAvailable()) {
         QString esc = m_sofaPath;
         esc.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
         esc.replace(QLatin1Char(':'), QStringLiteral("\\:"));
         esc.replace(QLatin1Char('\''), QStringLiteral("\\'"));
         chain << QStringLiteral("lavfi=[sofalizer=sofa='%1':type=freq:radius=1.5]").arg(esc);
-    } else if (m_spatialProfile == QStringLiteral("headphones-hrtf")
-               || m_spatialProfile == QStringLiteral("headphones-crossfeed")
-               || m_spatialProfile == QStringLiteral("headphones-sofa")) {
+    } else if ((m_spatialProfile == QStringLiteral("headphones-hrtf")
+                || m_spatialProfile == QStringLiteral("headphones-crossfeed")
+                || m_spatialProfile == QStringLiteral("headphones-sofa"))
+               && hasLavfiFilter("bs2b")) {
         chain << QStringLiteral("lavfi=[aformat=channel_layouts=stereo,bs2b=profile=jmeier]");
     }
     return chain.join(QLatin1Char(','));
@@ -816,7 +872,8 @@ QString PipeWireController::buildMpvSpdifOption() const {
 }
 
 QString PipeWireController::buildMpvResamplerOption() const {
-    return m_soxrEnabled ? QStringLiteral("resampler=soxr:precision=28") : QString();
+    // LNX-04: mpv's --audio-swresample-o takes comma-separated FFmpeg AVOptions (NOT colon-separated)!
+    return m_soxrEnabled ? QStringLiteral("resampler=soxr,precision=28") : QString();
 }
 
 } // namespace luma

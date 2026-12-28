@@ -74,7 +74,7 @@ GlassIsland {
                             "LumaCinema MediaInfo Report",
                             "Title: " + (Player.mediaTitle || "-"),
                             "Backend: " + Player.backendMode,
-                            "HwDec: " + (Player.hwdecActive || "software") + " (" + (Player.mediaInfo.pixelFormat || "-") + " " + (Player.mediaInfo.bitDepth || 8) + "-bit)",
+                            "Decode: " + Player.hwdecDisplayLabel + " (" + (Player.mediaInfo.pixelFormat || "-") + " " + (Player.mediaInfo.bitDepth || 8) + "-bit)",
                             "Video: " + (Player.mediaInfo.videoCodec || "-").toUpperCase() + " " + (Player.mediaInfo.width || 0) + "x" + (Player.mediaInfo.height || 0) + " @ " + Number(Player.mediaInfo.fps || 0).toFixed(3) + " fps",
                             "Bitrate: " + sheet.formatVideoBitrate(),
                             "Color: " + (Player.mediaInfo.primaries || "bt.709") + " / " + (Player.mediaInfo.gamma || "bt.1886") + " · " + Player.colorPipelineSummary,
@@ -90,8 +90,8 @@ GlassIsland {
             // Static bound rows — ZERO 1Hz Repeater QQuickItem churn!
             InfoRow { k: "渲染后端"; v: Player.backendMode }
             InfoRow {
-                k: "硬件解码"
-                v: (Player.hwdecActive || "software")
+                k: "视频解码"
+                v: Player.hwdecDisplayLabel
                    + " · " + (Player.mediaInfo.pixelFormat || "-")
                    + ((Player.mediaInfo.bitDepth || 0) > 0 ? (" (" + Player.mediaInfo.bitDepth + "-bit)") : "")
                    + (Player.mediaInfo.surfaceFormat && Player.mediaInfo.surfaceFormat !== Player.mediaInfo.pixelFormat ? (" / " + Player.mediaInfo.surfaceFormat) : "")

@@ -3,9 +3,11 @@
 #include "core/UrlSanitizer.hpp"
 
 #include <QCoreApplication>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QImage>
 #include <QJsonDocument>
 #include <QPointer>
@@ -92,11 +94,8 @@ VerificationServer::VerificationServer(MpvPlayerController *player,
         m_socketPath = UrlSanitizer::privateRuntimeDir() + QStringLiteral("/lumacinema-verify.sock");
     }
 
-    QDir().mkpath(m_sandboxDir);
-    QLocalServer::removeServer(m_socketPath);
     m_server.setSocketOptions(QLocalServer::UserAccessOption);
     connect(&m_server, &QLocalServer::newConnection, this, &VerificationServer::onNewConnection);
-    m_server.listen(m_socketPath);
 }
 
 VerificationServer::~VerificationServer() {
@@ -106,8 +105,33 @@ VerificationServer::~VerificationServer() {
     }
 }
 
+void VerificationServer::startListening() {
+    if (!m_enabled || m_server.isListening() || m_socketPath.isEmpty()) {
+        return;
+    }
+    QDir().mkpath(m_sandboxDir);
+    QLocalServer::removeServer(m_socketPath);
+    if (!m_server.listen(m_socketPath)) {
+        qWarning().noquote() << "[LumaCinema] VerificationServer failed to listen on"
+                             << m_socketPath << ":" << m_server.errorString();
+    }
+}
+
 void VerificationServer::setWindow(QQuickWindow *window) {
     m_window = window;
+    if (!m_enabled) {
+        return;
+    }
+    if (!window || window->isSceneGraphInitialized()) {
+        startListening();
+        return;
+    }
+    connect(window, &QQuickWindow::sceneGraphInitialized,
+            this, &VerificationServer::startListening,
+            Qt::QueuedConnection);
+    if (QGuiApplication::platformName() == QStringLiteral("offscreen")) {
+        QTimer::singleShot(150, this, &VerificationServer::startListening);
+    }
 }
 
 void VerificationServer::onNewConnection() {

@@ -245,7 +245,13 @@ Item {
                                 width: parent.width - 20; spacing: 2
                                 Text {
                                     text: srvNodeCard.modelData.name + "  [" + (srvNodeCard.modelData.protocol || "").toUpperCase() + "]"
-                                          + (srvNodeCard.modelData.hasSecret ? " · 已认证" : "")
+                                          + (srvNodeCard.modelData.secretStorage === "keyring"
+                                                 ? " · 钥匙串已认证"
+                                                 : srvNodeCard.modelData.secretStorage === "memory"
+                                                     ? (srvNodeCard.modelData.hasSecret ? " · 仅本次会话认证" : " · 凭据已失效（请重输）")
+                                                     : srvNodeCard.modelData.secretStorage === "plaintext_fallback"
+                                                         ? " · 本地明文凭据"
+                                                         : (srvNodeCard.modelData.hasSecret ? " · 已认证" : ""))
                                     color: Theme.ink1; font.pixelSize: 13; font.weight: Font.Medium; elide: Text.ElideRight; width: parent.width
                                 }
                                 Text {

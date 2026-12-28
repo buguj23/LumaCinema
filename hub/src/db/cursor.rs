@@ -1,10 +1,10 @@
-use super::{LibraryDb, MediaItem, MediaQueryOpts, MediaSummary};
+use super::{LibraryDb, MediaItem, MediaQueryOpts, MediaSummary, escape_like, oklab_spectrum_key};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 pub(super) const MEDIA_SELECT_COLUMNS: &str = "m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.overview, m.rating, m.clearlogo_path, m.accent_color, m.genres_json, m.director, m.studio, m.actors_json, m.tmdb_id, m.imdb_id";
 
-const MEDIA_SUMMARY_SELECT_COLUMNS: &str = "m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.overview, m.rating, m.clearlogo_path, m.accent_color";
+pub(super) const MEDIA_SUMMARY_SELECT_COLUMNS: &str = "m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.rating, m.clearlogo_path, m.accent_color";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaSort {
@@ -14,6 +14,7 @@ pub enum MediaSort {
     Rating,
     Size,
     Duration,
+    Spectrum,
 }
 
 impl MediaSort {
@@ -25,6 +26,7 @@ impl MediaSort {
             "rating" => Some(Self::Rating),
             "size" => Some(Self::Size),
             "duration" => Some(Self::Duration),
+            "spectrum" => Some(Self::Spectrum),
             _ => None,
         }
     }
@@ -50,6 +52,21 @@ pub struct MediaPageRequest<'a> {
     pub sort: MediaSort,
     pub ascending: bool,
     pub cursor: Option<&'a MediaCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryCursor {
+    pub last_played_at: String,
+    pub id: i64,
+}
+
+pub struct HistoryPageRequest<'a> {
+    pub query: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub limit: usize,
+    pub offset: usize,
+    pub cursor: Option<&'a HistoryCursor>,
 }
 
 fn build_media_cursor_predicate(
@@ -98,7 +115,11 @@ fn build_media_cursor_predicate(
                 ],
             )
         }
-        MediaSort::Year | MediaSort::Rating | MediaSort::Size | MediaSort::Duration => {
+        MediaSort::Year
+        | MediaSort::Rating
+        | MediaSort::Size
+        | MediaSort::Duration
+        | MediaSort::Spectrum => {
             let (expr, value) = match sort {
                 MediaSort::Year => (
                     "CAST(COALESCE(m.year, 0) AS REAL)",
@@ -111,6 +132,10 @@ fn build_media_cursor_predicate(
                 ),
                 MediaSort::Duration => (
                     "COALESCE(m.duration_sec, 0.0)",
+                    SqlValue::Real(cursor.sort_num),
+                ),
+                MediaSort::Spectrum => (
+                    "COALESCE(m.oklab_hue, 1000.0)",
                     SqlValue::Real(cursor.sort_num),
                 ),
                 MediaSort::Recent | MediaSort::Title => unreachable!(),
@@ -142,12 +167,14 @@ fn build_media_cursor_fields(
     rating: f64,
     duration_sec: f64,
     size_bytes: i64,
+    accent_color: &str,
     sort: MediaSort,
 ) -> MediaCursor {
     let sort_num = match sort {
         MediaSort::Year => year.unwrap_or(0) as f64,
         MediaSort::Rating => rating,
         MediaSort::Duration => duration_sec,
+        MediaSort::Spectrum => oklab_spectrum_key(accent_color),
         MediaSort::Recent | MediaSort::Title | MediaSort::Size => 0.0,
     };
     MediaCursor {
@@ -178,6 +205,7 @@ fn build_media_cursor_from_item(
         item.rating,
         item.duration_sec,
         item.size_bytes,
+        &item.accent_color,
         sort,
     )
 }
@@ -196,6 +224,7 @@ fn build_media_cursor_from_summary(
         item.rating,
         item.duration_sec,
         item.size_bytes,
+        &item.accent_color,
         sort,
     )
 }
@@ -263,6 +292,9 @@ impl LibraryDb {
             MediaSort::Duration => format!(
                 "ORDER BY m.is_extra ASC, COALESCE(m.duration_sec, 0.0) {asc_sql}, m.id {asc_sql}"
             ),
+            MediaSort::Spectrum => format!(
+                "ORDER BY m.is_extra ASC, COALESCE(m.oklab_hue, 1000.0) {asc_sql}, m.id {asc_sql}"
+            ),
         };
         let probe_limit = limit.saturating_add(1);
         let offset_sql = if cursor.is_none() && offset > 0 {
@@ -311,11 +343,48 @@ impl LibraryDb {
         C: Fn(&T, String, MediaSort) -> MediaCursor,
     {
         let conn = self.lock_reader();
-        let eff_limit = if req.limit == 0 {
-            10_000
-        } else {
-            req.limit.min(10_000)
-        };
+        if req.limit == 0 {
+            let (_, count_sql, binds, count_bind_count, used_fts) = self.build_media_cursor_query(
+                req.query,
+                req.filter,
+                req.folder,
+                req.sort,
+                req.ascending,
+                None,
+                false,
+                0,
+                0,
+                select_columns,
+            );
+            let params_refs: Vec<&dyn rusqlite::ToSql> = binds[..count_bind_count]
+                .iter()
+                .map(|v| v as &dyn rusqlite::ToSql)
+                .collect();
+            let mut total: i64 =
+                conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?;
+            if total == 0 && used_fts && self.should_fallback_to_like(req.query) {
+                let (_, fb_count_sql, fb_binds, fb_count_binds, _) = self.build_media_cursor_query(
+                    req.query,
+                    req.filter,
+                    req.folder,
+                    req.sort,
+                    req.ascending,
+                    None,
+                    true,
+                    0,
+                    0,
+                    select_columns,
+                );
+                let fb_refs: Vec<&dyn rusqlite::ToSql> = fb_binds[..fb_count_binds]
+                    .iter()
+                    .map(|v| v as &dyn rusqlite::ToSql)
+                    .collect();
+                total = conn.query_row(&fb_count_sql, fb_refs.as_slice(), |r| r.get(0))?;
+            }
+            return Ok((Vec::new(), total, total > 0, None));
+        }
+
+        let eff_limit = req.limit.min(super::MAX_LIBRARY_PAGE_LIMIT);
         let (sql, count_sql, binds, count_bind_count, used_fts) = self.build_media_cursor_query(
             req.query,
             req.filter,
@@ -333,15 +402,8 @@ impl LibraryDb {
         let mut active_count_bind_count = count_bind_count;
         let mut active_count_sql = count_sql;
 
-        // Fall back to multi-token LIKE when a non-ASCII/CJK mid-word or punctuated query matched 0 FTS5 tokens
-        if rows.is_empty()
-            && used_fts
-            && req.query.is_some_and(|q| {
-                !q.is_ascii()
-                    || q.chars()
-                        .any(|c| !c.is_alphanumeric() && !c.is_whitespace())
-            })
-        {
+        // Fall back to multi-token LIKE only when FTS tokenization could miss punctuation or non-trigram substrings
+        if rows.is_empty() && used_fts && self.should_fallback_to_like(req.query) {
             let (fb_sql, fb_count_sql, fb_binds, fb_count_binds, _) = self
                 .build_media_cursor_query(
                     req.query,
@@ -402,9 +464,253 @@ impl LibraryDb {
         self.list_cursor_page(
             req,
             MEDIA_SUMMARY_SELECT_COLUMNS,
-            22,
+            21,
             Self::map_media_summary_row,
             build_media_cursor_from_summary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_history_cursor_query(
+        &self,
+        query: Option<&str>,
+        status: Option<&str>,
+        cursor: Option<&HistoryCursor>,
+        force_like_fallback: bool,
+        limit: usize,
+        offset: usize,
+        select_columns: &str,
+    ) -> (String, String, Vec<rusqlite::types::Value>, usize, bool) {
+        use rusqlite::types::Value as SqlValue;
+        let mut from_join = String::from("FROM media_items m");
+        let mut where_clauses: Vec<String> = vec!["m.last_played_at IS NOT NULL".into()];
+        let mut binds: Vec<SqlValue> = Vec::new();
+        let mut used_fts = false;
+
+        match status.map(str::trim).unwrap_or("all") {
+            "watching" => where_clauses.push("m.is_watched = 0".into()),
+            "finished" => where_clauses.push("m.is_watched = 1".into()),
+            _ => {}
+        }
+
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let fts_tokens: Vec<String> = q
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(|w| format!("\"{w}\"*"))
+                .collect();
+            let raw_tokens: Vec<String> = q
+                .split_whitespace()
+                .map(|w| w.replace('"', ""))
+                .filter(|w| !w.is_empty())
+                .collect();
+            let long_tokens: Vec<&String> = raw_tokens
+                .iter()
+                .filter(|w| w.chars().count() >= 3)
+                .collect();
+            let short_tokens: Vec<&String> = raw_tokens
+                .iter()
+                .filter(|w| w.chars().count() < 3)
+                .collect();
+
+            if !force_like_fallback && self.has_trigram_fts && !long_tokens.is_empty() {
+                from_join.push_str(" INNER JOIN media_fts_trigram ft ON ft.rowid = m.id");
+                where_clauses.push("media_fts_trigram MATCH ?".into());
+                let tri_expr: Vec<String> =
+                    long_tokens.iter().map(|w| format!("\"{w}\"")).collect();
+                binds.push(SqlValue::Text(tri_expr.join(" AND ")));
+                for tok in short_tokens {
+                    let like = format!("%{}%", escape_like(tok));
+                    where_clauses.push(
+                        "(m.title LIKE ? ESCAPE '\\' OR m.file_name LIKE ? ESCAPE '\\' OR m.badges_json LIKE ? ESCAPE '\\' OR m.season_episode LIKE ? ESCAPE '\\')".into(),
+                    );
+                    binds.push(SqlValue::Text(like.clone()));
+                    binds.push(SqlValue::Text(like.clone()));
+                    binds.push(SqlValue::Text(like.clone()));
+                    binds.push(SqlValue::Text(like));
+                }
+                used_fts = true;
+            } else if !force_like_fallback
+                && !self.has_trigram_fts
+                && !fts_tokens.is_empty()
+                && short_tokens.is_empty()
+            {
+                from_join.push_str(" INNER JOIN media_fts f ON f.rowid = m.id");
+                where_clauses.push("media_fts MATCH ?".into());
+                binds.push(SqlValue::Text(fts_tokens.join(" AND ")));
+                used_fts = true;
+            } else {
+                let like_tokens: Vec<&str> =
+                    q.split_whitespace().filter(|w| !w.is_empty()).collect();
+                for tok in like_tokens {
+                    let like = format!("%{}%", escape_like(tok));
+                    where_clauses.push(
+                        "(m.title LIKE ? ESCAPE '\\' OR m.file_name LIKE ? ESCAPE '\\' OR m.badges_json LIKE ? ESCAPE '\\' OR m.season_episode LIKE ? ESCAPE '\\')".into(),
+                    );
+                    binds.push(SqlValue::Text(like.clone()));
+                    binds.push(SqlValue::Text(like.clone()));
+                    binds.push(SqlValue::Text(like.clone()));
+                    binds.push(SqlValue::Text(like));
+                }
+            }
+        }
+
+        let base_where = format!(" WHERE {}", where_clauses.join(" AND "));
+        let count_sql = format!("SELECT COUNT(*) {from_join}{base_where}");
+        let count_bind_count = binds.len();
+
+        let mut full_where = base_where;
+        if let Some(cur) = cursor {
+            full_where
+                .push_str(" AND (m.last_played_at < ? OR (m.last_played_at = ? AND m.id < ?))");
+            binds.push(SqlValue::Text(cur.last_played_at.clone()));
+            binds.push(SqlValue::Text(cur.last_played_at.clone()));
+            binds.push(SqlValue::Integer(cur.id));
+        }
+
+        let probe_limit = limit.saturating_add(1);
+        let offset_sql = if cursor.is_none() && offset > 0 {
+            format!(" OFFSET {offset}")
+        } else {
+            String::new()
+        };
+        let select_sql = format!(
+            "SELECT {select_columns} {from_join}{full_where} ORDER BY m.last_played_at DESC, m.id DESC LIMIT {probe_limit}{offset_sql}"
+        );
+        (select_sql, count_sql, binds, count_bind_count, used_fts)
+    }
+
+    fn list_history_cursor_internal<T, F, C>(
+        &self,
+        req: HistoryPageRequest<'_>,
+        select_columns: &str,
+        map_row: F,
+        make_cursor: C,
+    ) -> rusqlite::Result<(Vec<T>, i64, bool, Option<HistoryCursor>)>
+    where
+        F: Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+        C: Fn(&T) -> Option<HistoryCursor>,
+    {
+        let conn = self.lock_reader();
+        if req.limit == 0 {
+            let (_, count_sql, binds, count_bind_count, used_fts) = self
+                .build_history_cursor_query(
+                    req.query,
+                    req.status,
+                    None,
+                    false,
+                    0,
+                    0,
+                    select_columns,
+                );
+            let params_refs: Vec<&dyn rusqlite::ToSql> = binds[..count_bind_count]
+                .iter()
+                .map(|v| v as &dyn rusqlite::ToSql)
+                .collect();
+            let mut total: i64 =
+                conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?;
+            if total == 0 && used_fts && self.should_fallback_to_like(req.query) {
+                let (_, fb_count_sql, fb_binds, fb_count_binds, _) = self
+                    .build_history_cursor_query(
+                        req.query,
+                        req.status,
+                        None,
+                        true,
+                        0,
+                        0,
+                        select_columns,
+                    );
+                let fb_refs: Vec<&dyn rusqlite::ToSql> = fb_binds[..fb_count_binds]
+                    .iter()
+                    .map(|v| v as &dyn rusqlite::ToSql)
+                    .collect();
+                total = conn.query_row(&fb_count_sql, fb_refs.as_slice(), |r| r.get(0))?;
+            }
+            return Ok((Vec::new(), total, total > 0, None));
+        }
+
+        let eff_limit = req.limit.min(super::MAX_LIBRARY_PAGE_LIMIT);
+        let (sql, count_sql, binds, count_bind_count, used_fts) = self.build_history_cursor_query(
+            req.query,
+            req.status,
+            req.cursor,
+            false,
+            eff_limit,
+            req.offset,
+            select_columns,
+        );
+        let run_select =
+            |qsql: &str, qbinds: &[rusqlite::types::Value]| -> rusqlite::Result<Vec<T>> {
+                let prefs: Vec<&dyn rusqlite::ToSql> =
+                    qbinds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+                let mut stmt = conn.prepare(qsql)?;
+                let rows = stmt.query_map(prefs.as_slice(), &map_row)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            };
+
+        let mut items = run_select(&sql, &binds)?;
+        let mut active_binds = binds;
+        let mut active_count_bind_count = count_bind_count;
+        let mut active_count_sql = count_sql;
+
+        if items.is_empty() && used_fts && self.should_fallback_to_like(req.query) {
+            let (fb_sql, fb_count_sql, fb_binds, fb_count_binds, _) = self
+                .build_history_cursor_query(
+                    req.query,
+                    req.status,
+                    req.cursor,
+                    true,
+                    eff_limit,
+                    req.offset,
+                    select_columns,
+                );
+            items = run_select(&fb_sql, &fb_binds)?;
+            active_binds = fb_binds;
+            active_count_bind_count = fb_count_binds;
+            active_count_sql = fb_count_sql;
+        }
+
+        let count_refs: Vec<&dyn rusqlite::ToSql> = active_binds[..active_count_bind_count]
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
+        let total: i64 = conn.query_row(&active_count_sql, count_refs.as_slice(), |r| r.get(0))?;
+        let has_more = items.len() > eff_limit;
+        items.truncate(eff_limit);
+        let next_cursor = if has_more {
+            items.last().and_then(&make_cursor)
+        } else {
+            None
+        };
+        Ok((items, total, has_more, next_cursor))
+    }
+
+    pub fn list_history_page_cursor(
+        &self,
+        req: HistoryPageRequest<'_>,
+    ) -> rusqlite::Result<(Vec<MediaItem>, i64, bool, Option<HistoryCursor>)> {
+        self.list_history_cursor_internal(req, MEDIA_SELECT_COLUMNS, Self::map_media_row, |item| {
+            item.last_played_at.as_ref().map(|ts| HistoryCursor {
+                last_played_at: ts.clone(),
+                id: item.id,
+            })
+        })
+    }
+
+    pub fn list_history_summary_page_cursor(
+        &self,
+        req: HistoryPageRequest<'_>,
+    ) -> rusqlite::Result<(Vec<MediaSummary>, i64, bool, Option<HistoryCursor>)> {
+        self.list_history_cursor_internal(
+            req,
+            MEDIA_SUMMARY_SELECT_COLUMNS,
+            Self::map_media_summary_row,
+            |item| {
+                item.last_played_at.as_ref().map(|ts| HistoryCursor {
+                    last_played_at: ts.clone(),
+                    id: item.id,
+                })
+            },
         )
     }
 }

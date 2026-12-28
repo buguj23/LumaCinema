@@ -25,12 +25,14 @@ namespace luma {
 
 namespace {
 constexpr int kLibraryPageSize = 300;
+constexpr int kHistoryPageSize = 200;
 }
 
 HubClient::HubClient(QObject *parent)
     : QObject(parent),
       m_libraryModel(new MediaLibraryModel(this)),
       m_emitter(std::make_shared<SafeEmitter<HubClient>>(this)) {
+    m_libraryModel->setServerOrdered(true);
     const QString envSock = qEnvironmentVariable("LUMA_HUB_SOCKET").trimmed();
     m_socketPath = !envSock.isEmpty()
                        ? envSock
@@ -50,28 +52,58 @@ HubClient::HubClient(QObject *parent)
     m_browsePath = m_defaultVideosDir;
 
     m_thumbPollTimer = new QTimer(this);
-    m_thumbPollTimer->setInterval(900);
+    m_thumbPollTimer->setInterval(m_thumbPollBaseIntervalMs);
     connect(m_thumbPollTimer, &QTimer::timeout, this, &HubClient::pollThumbStatus);
+
+    // Coalesce back-to-back sortBy/sortAsc changes within the same event turn into a single RPC (P2-02)
+    m_sortRefreshTimer = new QTimer(this);
+    m_sortRefreshTimer->setSingleShot(true);
+    m_sortRefreshTimer->setInterval(0);
+    connect(m_sortRefreshTimer, &QTimer::timeout, this, [this]() {
+        if (!m_connected) return;
+        refreshCurrentLibrary();
+    });
 
     m_reconnectTimer = new QTimer(this);
     m_reconnectTimer->setSingleShot(true);
     connect(m_reconnectTimer, &QTimer::timeout, this, [this]() {
-        if (!m_connected) {
+        if (m_connState != ConnState::Ready) {
             ping();
         }
+    });
+
+    m_watchdogTimer = new QTimer(this);
+    m_watchdogTimer->setInterval(m_watchdogIntervalMs);
+    connect(m_watchdogTimer, &QTimer::timeout, this, [this]() {
+        if (m_connState == ConnState::Ready && !m_pingInFlight) {
+            sendPing(true);
+        }
+    });
+
+    m_progressRetryTimer = new QTimer(this);
+    m_progressRetryTimer->setInterval(500);
+    connect(m_progressRetryTimer, &QTimer::timeout, this, [this]() {
+        dispatchDirtyProgress();
     });
 
     // Server-side sort order must reset the cursor window so every page is drawn from the same ordering.
     connect(m_libraryModel, &MediaLibraryModel::sortChanged, this, [this]() {
         if (!m_connected) return;
-        refreshCurrentLibrary();
+        if (m_sortRefreshTimer) {
+            m_sortRefreshTimer->start();
+        } else {
+            refreshCurrentLibrary();
+        }
     });
 }
 
 HubClient::~HubClient() {
     m_emitter->invalidate();
     if (m_reconnectTimer) m_reconnectTimer->stop();
+    if (m_watchdogTimer) m_watchdogTimer->stop();
+    if (m_progressRetryTimer) m_progressRetryTimer->stop();
     if (m_thumbPollTimer) m_thumbPollTimer->stop();
+    if (m_sortRefreshTimer) m_sortRefreshTimer->stop();
     if (m_sock) {
         m_sock->disconnect(this);
         m_sock->abort();
@@ -90,7 +122,10 @@ void HubClient::setSocketPath(const QString &path) {
     if (m_socketPath == path) return;
     m_socketPath = path;
     if (m_reconnectTimer) m_reconnectTimer->stop();
+    if (m_watchdogTimer) m_watchdogTimer->stop();
     m_reconnectBackoffMs = 1000;
+    m_pingInFlight = false;
+    m_connState = ConnState::Disconnected;
     if (m_sock) {
         m_sock->disconnect(this);
         m_sock->abort();
@@ -98,22 +133,72 @@ void HubClient::setSocketPath(const QString &path) {
         m_sock = nullptr;
     }
     m_readBuf.clear();
+    m_discardingOversizedLine = false;
     failAllPending();
     setConnectedState(false);
 }
 
-void HubClient::flushPending(int maxWaitMs) {
-    if (!m_sock) return;
-    flushPendingWrites();
-    if (m_sock->state() == QLocalSocket::ConnectedState && m_sock->bytesToWrite() > 0) {
-        m_sock->waitForBytesWritten(std::clamp(maxWaitMs, 50, 1500));
+void HubClient::setWatchdogIntervalForTest(int intervalMs) {
+    m_watchdogIntervalMs = std::max(50, intervalMs);
+    if (m_watchdogTimer) {
+        m_watchdogTimer->setInterval(m_watchdogIntervalMs);
     }
 }
 
-void HubClient::scheduleReconnect() {
-    if (!m_reconnectTimer || m_connected || m_reconnectTimer->isActive()) return;
-    m_reconnectTimer->start(m_reconnectBackoffMs);
-    m_reconnectBackoffMs = std::min(15000, m_reconnectBackoffMs * 2);
+void HubClient::setPingTimeoutForTest(int timeoutMs) {
+    m_pingTimeoutMs = std::max(50, timeoutMs);
+}
+
+void HubClient::setThumbPollIntervalForTest(int intervalMs) {
+    m_thumbPollBaseIntervalMs = std::max(20, intervalMs);
+    if (m_thumbPollTimer) {
+        m_thumbPollTimer->setInterval(m_thumbPollBaseIntervalMs);
+    }
+}
+
+void HubClient::flushPending(int maxWaitMs) {
+    if (!m_sock) return;
+    dispatchDirtyProgress();
+    flushPendingWrites();
+    const int budgetMs = std::clamp(maxWaitMs, 50, 1500);
+    QElapsedTimer waitTimer;
+    waitTimer.start();
+    while (m_sock && m_sock->state() == QLocalSocket::ConnectedState
+           && (!m_dirtyProgress.isEmpty() || m_sock->bytesToWrite() > 0)
+           && waitTimer.elapsed() < budgetMs) {
+        if (m_sock->bytesToWrite() > 0) {
+            m_sock->waitForBytesWritten(50);
+        }
+        if (!m_dirtyProgress.isEmpty()) {
+            m_sock->waitForReadyRead(50);
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 50);
+        }
+    }
+}
+
+void HubClient::scheduleReconnect(int overrideDelayMs) {
+    if (!m_reconnectTimer || m_connState == ConnState::Ready || m_reconnectTimer->isActive()) return;
+    const int delay = (overrideDelayMs >= 0) ? overrideDelayMs : m_reconnectBackoffMs;
+    m_reconnectTimer->start(delay);
+    if (overrideDelayMs < 0) {
+        m_reconnectBackoffMs = std::min(15000, m_reconnectBackoffMs * 2);
+    }
+}
+
+void HubClient::abortSocketAndReconnect(int overrideDelayMs) {
+    if (m_watchdogTimer) m_watchdogTimer->stop();
+    m_connState = ConnState::Disconnected;
+    m_pingInFlight = false;
+    setConnectedState(false);
+    if (m_sock && m_sock->state() != QLocalSocket::UnconnectedState) {
+        m_abortingSocket = true;
+        m_sock->abort();
+        m_abortingSocket = false;
+    }
+    m_readBuf.clear();
+    m_discardingOversizedLine = false;
+    failAllPending();
+    scheduleReconnect(overrideDelayMs);
 }
 
 void HubClient::setConnectedState(bool connected) {
@@ -158,33 +243,176 @@ void HubClient::flushPendingWrites() {
 void HubClient::onSocketConnected() {
     const bool reconnected = m_hadConnectedOnce;
     m_hadConnectedOnce = true;
-    m_reconnectBackoffMs = 1000;
     if (m_reconnectTimer) m_reconnectTimer->stop();
-    setConnectedState(true);
+    // Three-state handshake (P1-04): stay in TransportConnecting until application-level
+    // hub.ping succeeds — never optimistically mark connected=true before verifying RPC health!
+    m_connState = ConnState::TransportConnecting;
+    if (m_statusMessage != QStringLiteral("正在连接 luma-hub…")) {
+        m_statusMessage = QStringLiteral("正在连接 luma-hub…");
+        emit statusChanged();
+    }
     flushPendingWrites();
-    if (reconnected) {
-        ping();
+    if (reconnected && !m_pingInFlight) {
+        sendPing(false);
     }
 }
 
+void HubClient::failOversizedRequestFromPrefix(const QByteArray &prefix) {
+    static const QRegularExpression idRe(QStringLiteral(R"("id"\s*:\s*(\d+))"));
+    const QString sample = QString::fromUtf8(prefix.left(4096));
+    const auto match = idRe.match(sample);
+    if (!match.hasMatch()) return;
+    const int reqId = match.captured(1).toInt();
+    if (reqId <= 0) return;
+    auto it = m_pending.find(reqId);
+    if (it == m_pending.end()) return;
+    PendingRpc entry = std::move(*it);
+    m_pending.erase(it);
+    if (entry.timer) {
+        entry.timer->stop();
+        entry.timer->deleteLater();
+    }
+    if (entry.cb) {
+        entry.cb(false, {{QStringLiteral("error"), QStringLiteral("Response exceeded 16 MiB limit")}});
+    }
+}
+
+namespace {
+// Lightweight pre-parse JSON-RPC top-level "id" extractor (P2-02):
+// Allows dropping superseded large responses BEFORE QJsonDocument::fromJson() / toVariantMap()!
+int extractFastJsonRpcId(const QByteArray &line) {
+    auto scanSlice = [](const QByteArray &slice) -> int {
+        int pos = 0;
+        while ((pos = slice.indexOf("\"id\"", pos)) >= 0) {
+            // Confirm it's a JSON key followed by ':' and a positive integer (not inside a deeper field)
+            int i = pos + 4;
+            while (i < slice.size() && (slice[i] == ' ' || slice[i] == '\t')) ++i;
+            if (i < slice.size() && slice[i] == ':') {
+                ++i;
+                while (i < slice.size() && (slice[i] == ' ' || slice[i] == '\t')) ++i;
+                int val = 0;
+                int digits = 0;
+                while (i < slice.size() && slice[i] >= '0' && slice[i] <= '9') {
+                    val = val * 10 + (slice[i] - '0');
+                    ++digits;
+                    ++i;
+                }
+                if (digits > 0 && val > 0 && (i == slice.size() || slice[i] == ',' || slice[i] == '}' || slice[i] == ' ')) {
+                    return val;
+                }
+            }
+            pos += 4;
+        }
+        return 0;
+    };
+    // Hub always emits {"jsonrpc":"2.0","id":N,"result":{...}}, so top-level id sits in the first 96 bytes
+    // before "result". Restrict prefix scan to bytes preceding "\"result\"" / "\"error\"" so nested item ids
+    // can NEVER masquerade as the top-level JSON-RPC id!
+    const int resPos = line.indexOf("\"result\"");
+    const int errPos = line.indexOf("\"error\"");
+    int headerEnd = std::min(static_cast<int>(line.size()), 128);
+    if (resPos >= 0) headerEnd = std::min(headerEnd, resPos);
+    if (errPos >= 0) headerEnd = std::min(headerEnd, errPos);
+    if (headerEnd > 0) {
+        const int id = scanSlice(line.left(headerEnd));
+        if (id > 0) return id;
+    }
+    return 0;
+}
+} // namespace
+
 void HubClient::onSocketReadyRead() {
     if (!m_sock) return;
-    constexpr qint64 kMaxHubReadBufBytes = 16 * 1024 * 1024; // 16 MiB cap (QUAL-07)
-    m_readBuf.append(m_sock->readAll());
-    if (m_readBuf.size() > kMaxHubReadBufBytes) {
-        m_readBuf.clear();
-        m_sock->abort();
-        return;
+    constexpr qsizetype kMaxHubReadBufBytes = 16 * 1024 * 1024; // 16 MiB single-line cap (P1-11)
+    if (m_discardingOversizedLine) {
+        const QByteArray chunk = m_sock->readAll();
+        const qsizetype nl = chunk.indexOf('\n');
+        if (nl < 0) {
+            return;
+        }
+        m_discardingOversizedLine = false;
+        m_readBuf = chunk.mid(nl + 1);
+    } else {
+        m_readBuf.append(m_sock->readAll());
     }
-    while (true) {
-        const int nl = m_readBuf.indexOf('\n');
-        if (nl < 0) break;
-        const QByteArray line = m_readBuf.left(nl).trimmed();
-        m_readBuf.remove(0, nl + 1);
-        if (line.isEmpty()) continue;
+
+    // P3-06: O(n) read-cursor scan + single post-loop compaction eliminates O(n^2) per-line
+    // remove(0, nl + 1) memmoves and avoids .left()/.trimmed() heap copies. Callbacks are
+    // dispatched in FIFO order AFTER compacting m_readBuf so re-entrant handlers stay safe.
+    struct CompletedRpc {
+        Callback cb;
+        bool ok = false;
+        QVariantMap result;
+        bool promoteReady = false;
+    };
+    QVector<CompletedRpc> readyCallbacks;
+
+    qsizetype readPos = 0;
+    while (readPos < m_readBuf.size()) {
+        const qsizetype nl = m_readBuf.indexOf('\n', readPos);
+        if (nl < 0) {
+            const qsizetype remaining = m_readBuf.size() - readPos;
+            if (remaining > kMaxHubReadBufBytes) {
+                // Drain ONLY the oversized line without aborting the shared socket!
+                const QByteArray prefix = m_readBuf.mid(readPos, std::min<qsizetype>(remaining, 4096));
+                m_readBuf.clear();
+                readPos = 0;
+                m_discardingOversizedLine = true;
+                failOversizedRequestFromPrefix(prefix);
+            }
+            break;
+        }
+        const qsizetype rawLen = nl - readPos;
+        if (rawLen > kMaxHubReadBufBytes) {
+            const QByteArray prefix = m_readBuf.mid(readPos, 4096);
+            readPos = nl + 1;
+            failOversizedRequestFromPrefix(prefix);
+            if (m_readBuf.isEmpty()) {
+                readPos = 0;
+                break;
+            }
+            continue;
+        }
+
+        qsizetype lineStart = readPos;
+        qsizetype lineEnd = nl;
+        while (lineStart < lineEnd
+               && (m_readBuf[lineStart] == ' ' || m_readBuf[lineStart] == '\t' || m_readBuf[lineStart] == '\r')) {
+            ++lineStart;
+        }
+        while (lineEnd > lineStart
+               && (m_readBuf[lineEnd - 1] == ' ' || m_readBuf[lineEnd - 1] == '\t' || m_readBuf[lineEnd - 1] == '\r')) {
+            --lineEnd;
+        }
+        readPos = nl + 1;
+        if (lineStart >= lineEnd) continue;
+
+        // Zero-copy view into m_readBuf (safe: m_readBuf is not mutated until after the loop).
+        const QByteArray lineView = QByteArray::fromRawData(m_readBuf.constData() + lineStart, lineEnd - lineStart);
+
+        // Pre-parse stale drop (P2-02): skip full QJsonDocument::fromJson + QVariantMap conversion
+        // when the matching pending RPC has already been superseded by a newer generation!
+        const int fastId = extractFastJsonRpcId(lineView);
+        if (fastId > 0) {
+            auto fastIt = m_pending.find(fastId);
+            if (fastIt == m_pending.end()) {
+                ++m_staleDroppedPreParseCount;
+                continue;
+            }
+            if (fastIt->isStale && fastIt->isStale()) {
+                PendingRpc stale = std::move(*fastIt);
+                m_pending.erase(fastIt);
+                if (stale.timer) {
+                    stale.timer->stop();
+                    stale.timer->deleteLater();
+                }
+                ++m_staleDroppedPreParseCount;
+                continue;
+            }
+        }
 
         QJsonParseError err{};
-        const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
+        const QJsonDocument doc = QJsonDocument::fromJson(lineView, &err);
         if (err.error != QJsonParseError::NoError || !doc.isObject()) continue;
 
         const QJsonObject obj = doc.object();
@@ -199,6 +427,10 @@ void HubClient::onSocketReadyRead() {
             entry.timer->stop();
             entry.timer->deleteLater();
         }
+        if (entry.isStale && entry.isStale()) {
+            ++m_staleDroppedPreParseCount;
+            continue;
+        }
         const bool transportOk = !obj.contains(QStringLiteral("error"));
         const QVariantMap result = transportOk
                                        ? obj.value(QStringLiteral("result")).toObject().toVariantMap()
@@ -210,8 +442,30 @@ void HubClient::onSocketReadyRead() {
         if (ok && result.contains(QStringLiteral("ok")) && !result.value(QStringLiteral("ok")).toBool()) {
             ok = false;
         }
-        if (entry.cb) {
-            entry.cb(ok, result);
+        readyCallbacks.push_back(CompletedRpc{
+            std::move(entry.cb),
+            ok,
+            result,
+            ok,
+        });
+    }
+
+    if (readPos > 0) {
+        if (readPos >= m_readBuf.size()) {
+            m_readBuf.clear();
+        } else {
+            m_readBuf.remove(0, readPos);
+        }
+    }
+
+    for (auto &done : readyCallbacks) {
+        // Promote TransportConnecting -> Ready when a direct RPC succeeds outside an active probe ping
+        if (done.promoteReady && m_connState == ConnState::TransportConnecting && !m_pingInFlight) {
+            m_connState = ConnState::Ready;
+            setConnectedState(true);
+        }
+        if (done.cb) {
+            done.cb(done.ok, done.result);
         }
     }
 }
@@ -232,7 +486,12 @@ void HubClient::failAllPending() {
 }
 
 void HubClient::onSocketDisconnectedOrError() {
+    if (m_abortingSocket) return;
+    if (m_watchdogTimer) m_watchdogTimer->stop();
+    m_connState = ConnState::Disconnected;
+    m_pingInFlight = false;
     m_readBuf.clear();
+    m_discardingOversizedLine = false;
     setConnectedState(false);
     failAllPending();
     scheduleReconnect();
@@ -242,7 +501,11 @@ void HubClient::callRpcRawForTest(const QString &method, const QVariantMap &para
     callRpcAsync(method, params, timeoutMs, std::move(cb));
 }
 
-void HubClient::callRpcAsync(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb) {
+void HubClient::callRpcAsync(const QString &method,
+                             const QVariantMap &params,
+                             int timeoutMs,
+                             Callback cb,
+                             std::function<bool()> isStale) {
     const int reqId = m_nextId.fetch_add(1);
 
     QJsonObject req;
@@ -274,6 +537,7 @@ void HubClient::callRpcAsync(const QString &method, const QVariantMap &params, i
     entry.id = reqId;
     entry.payload = std::move(payload);
     entry.cb = std::move(cb);
+    entry.isStale = std::move(isStale);
     entry.timer = timer;
     m_pending.insert(reqId, std::move(entry));
     m_writeQueue.append(reqId);
@@ -286,8 +550,11 @@ void HubClient::callRpcAsync(const QString &method, const QVariantMap &params, i
 
 void HubClient::startThumbPolling(int initialPending) {
     m_pendingThumbs = initialPending;
+    m_thumbPollFailures = 0;
+    m_thumbPollResumeOnReconnect = false;
     emit thumbStatusChanged();
     if (initialPending > 0) {
+        m_thumbPollTimer->setInterval(m_thumbPollBaseIntervalMs);
         if (!m_thumbPollTimer->isActive()) {
             m_thumbPollTimer->start();
         }
@@ -296,22 +563,107 @@ void HubClient::startThumbPolling(int initialPending) {
     }
 }
 
+void HubClient::refreshLoadedLibraryArtwork() {
+    if (m_libraryItems.isEmpty()) {
+        refreshCurrentLibrary();
+        return;
+    }
+    QVariantList paths;
+    paths.reserve(m_libraryItems.size());
+    for (const QVariant &v : m_libraryItems) {
+        const QString p = v.toMap().value(QStringLiteral("path")).toString();
+        if (!p.isEmpty()) {
+            paths.append(p);
+        }
+    }
+    if (paths.isEmpty()) return;
+
+    const uint64_t expectedGen = m_libRequest.token();
+    callRpcAsync(
+        QStringLiteral("library.artwork_by_paths"),
+        {{QStringLiteral("paths"), paths}},
+        8000,
+        [this, expectedGen](bool ok, const QVariantMap &res) {
+            if (!ok || !m_libRequest.isCurrent(expectedGen)) return;
+            const QVariantList patches = res.value(QStringLiteral("items")).toList();
+            if (patches.isEmpty()) return;
+
+            QHash<QString, QVariantMap> byPath;
+            byPath.reserve(patches.size());
+            for (const QVariant &pv : patches) {
+                const QVariantMap pm = pv.toMap();
+                const QString p = pm.value(QStringLiteral("path")).toString();
+                if (!p.isEmpty()) byPath.insert(p, pm);
+            }
+            bool rawChanged = false;
+            for (int i = 0; i < m_libraryItems.size(); ++i) {
+                QVariantMap item = m_libraryItems[i].toMap();
+                const auto it = byPath.constFind(item.value(QStringLiteral("path")).toString());
+                if (it == byPath.constEnd()) continue;
+                bool touched = false;
+                for (const QString &k : {QStringLiteral("posterPath"), QStringLiteral("backdropPath"),
+                                         QStringLiteral("clearlogoPath"), QStringLiteral("accentColor")}) {
+                    const QString val = it->value(k).toString();
+                    if (!val.isEmpty() && item.value(k).toString() != val) {
+                        item[k] = val;
+                        touched = true;
+                    }
+                }
+                const QVariantList badges = it->value(QStringLiteral("badges")).toList();
+                if (!badges.isEmpty() && item.value(QStringLiteral("badges")).toList() != badges) {
+                    item[QStringLiteral("badges")] = badges;
+                    touched = true;
+                }
+                const double dur = it->value(QStringLiteral("durationSec")).toDouble();
+                if (dur > 0.5 && std::abs(item.value(QStringLiteral("durationSec")).toDouble() - dur) > 0.5) {
+                    item[QStringLiteral("durationSec")] = dur;
+                    touched = true;
+                }
+                if (touched) {
+                    m_libraryItems[i] = item;
+                    rawChanged = true;
+                }
+            }
+            const int rowsUpdated = m_libraryModel ? m_libraryModel->patchArtworkBatch(patches) : 0;
+            if (rawChanged || rowsUpdated > 0) {
+                emit libraryChanged();
+            }
+        },
+        [this, expectedGen]() { return !m_libRequest.isCurrent(expectedGen); });
+}
+
 void HubClient::pollThumbStatus() {
     callRpcAsync(QStringLiteral("library.thumb_status"), {}, 3000, [this](bool ok, const QVariantMap &res) {
         if (!ok) {
-            m_thumbPollTimer->stop();
+            // Bounded backoff retry (P2-01): NEVER stop permanently on a single transient timeout
+            // leaving m_pendingThumbs stuck non-zero!
+            ++m_thumbPollFailures;
+            if (m_thumbPollFailures >= 5) {
+                m_thumbPollTimer->stop();
+                m_thumbPollResumeOnReconnect = true;
+            } else {
+                const int backoff = std::min(10000, m_thumbPollBaseIntervalMs * (1 << std::min(m_thumbPollFailures, 4)));
+                m_thumbPollTimer->setInterval(backoff);
+                if (!m_thumbPollTimer->isActive()) {
+                    m_thumbPollTimer->start();
+                }
+            }
             return;
+        }
+        m_thumbPollFailures = 0;
+        m_thumbPollResumeOnReconnect = false;
+        if (m_thumbPollTimer->interval() != m_thumbPollBaseIntervalMs) {
+            m_thumbPollTimer->setInterval(m_thumbPollBaseIntervalMs);
         }
         const int pending = res.value(QStringLiteral("pending")).toInt();
         m_pendingThumbs = pending;
         emit thumbStatusChanged();
 
-        // Only reload the library window when the thumbnail queue drains. Intermediate polls
-        // used to reload the first page every 900 ms, discarding lazy-loaded pages and forcing
-        // the grid to rebuild while scanning was still in flight.
+        // P2-01: Patch artwork IN-PLACE on loaded rows when thumbnail queue drains!
+        // Never call refreshCurrentLibrary() here, which would discard pages 2..N and collapse scroll!
         if (pending == 0) {
             m_thumbPollTimer->stop();
-            refreshCurrentLibrary();
+            refreshLoadedLibraryArtwork();
         }
     });
 }
@@ -322,8 +674,9 @@ void HubClient::patchLibraryProgressInPlace(const QString &path, double resumeSe
         QVariantMap item = m_libraryItems[i].toMap();
         if (clearAll || item.value(QStringLiteral("path")).toString() == path) {
             const double dur = clearAll ? item.value(QStringLiteral("durationSec")).toDouble() : durationSec;
-            const bool finished = (!clearAll && (completed || (dur > 10.0 && (resumeSec >= dur * 0.95 || (dur - resumeSec) <= 2.0))));
-            const double storedPos = (clearAll || finished || (dur > 10.0 && (resumeSec >= dur * 0.98 || (dur - resumeSec) <= 2.0)))
+            const bool finished = (!clearAll && completed);
+            const bool nearEof = (!clearAll && dur > 1.0 && resumeSec >= dur * 0.99 && (dur - resumeSec) <= 1.0);
+            const double storedPos = (clearAll || finished || nearEof)
                                          ? 0.0
                                          : std::max(0.0, resumeSec);
             item[QStringLiteral("resumeSec")] = storedPos;
@@ -346,85 +699,431 @@ void HubClient::patchLibraryProgressInPlace(const QString &path, double resumeSe
 }
 
 void HubClient::ping() {
-    callRpcAsync(QStringLiteral("hub.ping"), {}, 3000, [this](bool ok, const QVariantMap &res) {
+    sendPing(false);
+}
+
+void HubClient::sendPing(bool isWatchdog) {
+    if (m_pingInFlight) return;
+    m_pingInFlight = true;
+    callRpcAsync(QStringLiteral("hub.ping"), {}, m_pingTimeoutMs, [this, isWatchdog](bool ok, const QVariantMap &res) {
+        m_pingInFlight = false;
         if (ok) {
+            const bool wasReady = (m_connState == ConnState::Ready);
+            m_connState = ConnState::Ready;
+            m_reconnectBackoffMs = 1000;
+            if (m_reconnectTimer) m_reconnectTimer->stop();
+            setConnectedState(true);
             m_statusMessage = QStringLiteral("luma-hub %1 · %2 部影片")
                                   .arg(res.value(QStringLiteral("version")).toString(),
                                        QString::number(res.value(QStringLiteral("itemCount")).toInt()));
             emit statusChanged();
+            if (m_watchdogTimer && !m_watchdogTimer->isActive()) {
+                m_watchdogTimer->start(m_watchdogIntervalMs);
+            }
             const int pending = res.value(QStringLiteral("pendingThumbs")).toInt();
-            if (pending > 0) startThumbPolling(pending);
-            refreshAll();
+            if (pending > 0) {
+                startThumbPolling(pending);
+            } else if (m_pendingThumbs > 0 || m_thumbPollResumeOnReconnect) {
+                m_pendingThumbs = 0;
+                m_thumbPollFailures = 0;
+                m_thumbPollResumeOnReconnect = false;
+                if (m_thumbPollTimer) m_thumbPollTimer->stop();
+                emit thumbStatusChanged();
+                refreshLoadedLibraryArtwork();
+            }
+            // Flush any offline/failed checkpoints immediately upon entering Ready
+            dispatchDirtyProgress();
+            // Refresh full home state on initial connect, reconnect, or explicit manual ping()
+            if (!isWatchdog || !wasReady) {
+                refreshAll();
+            }
+        } else {
+            // Application-level probe or watchdog ping failed/timed out (P1-04):
+            // NEVER stay in a zombie connected=true state — abort socket & schedule fast retry!
+            abortSocketAndReconnect(1000);
         }
     });
 }
 
 void HubClient::refreshAll() {
+    // Startup lazy loading (P1-11): fetch only what the initial home view needs.
+    // Favorites, scrapbook, remote sources, IPTV, MCP info, cache stats, and folder
+    // browser load on demand when the user navigates to those routes via syncRouteData().
     refreshSettings();
-    refreshMcpInfo();
     refreshCurrentLibrary();
-    refreshCatalog();
-    refreshHistory();
-    refreshFavorites();
     refreshFolders();
+    refreshHistory(m_lastHistQuery, m_lastHistStatus);
     refreshTickets();
-    refreshScrapbook();
-    refreshSources();
-    refreshIptv(m_lastIptvGroup, m_lastIptvQuery);
-    refreshCacheStats();
-    browseFolder(m_browsePath);
+}
+
+void HubClient::patchHistoryProgressInPlace(const QString &path,
+                                            const QString &title,
+                                            double resumeSec,
+                                            double durationSec,
+                                            int sourceId,
+                                            bool completed) {
+    const bool finished = completed;
+    const bool nearEof = (durationSec > 1.0 && resumeSec >= durationSec * 0.99 && (durationSec - resumeSec) <= 1.0);
+    const double storedPos = (finished || nearEof) ? 0.0 : std::max(0.0, resumeSec);
+    const double prog = (durationSec > 1.0) ? std::clamp(storedPos / durationSec, 0.0, 1.0) : 0.0;
+    const QString nowStr = QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+
+    int foundIdx = -1;
+    for (int i = 0; i < m_historyItems.size(); ++i) {
+        if (m_historyItems[i].toMap().value(QStringLiteral("path")).toString() == path) {
+            foundIdx = i;
+            break;
+        }
+    }
+
+    if (foundIdx >= 0) {
+        QVariantMap item = m_historyItems[foundIdx].toMap();
+        item[QStringLiteral("resumeSec")] = storedPos;
+        if (durationSec > 1.0) item[QStringLiteral("durationSec")] = durationSec;
+        item[QStringLiteral("progress")] = prog;
+        item[QStringLiteral("lastPlayedAt")] = nowStr;
+        if (finished) item[QStringLiteral("isWatched")] = true;
+        if (sourceId > 0) item[QStringLiteral("sourceId")] = sourceId;
+        if (!title.isEmpty() && item.value(QStringLiteral("title")).toString().isEmpty()) {
+            item[QStringLiteral("title")] = title;
+        }
+        const bool matchesStatus = (m_lastHistStatus == QStringLiteral("all"))
+                                   || (m_lastHistStatus == QStringLiteral("watching") && !item.value(QStringLiteral("isWatched")).toBool())
+                                   || (m_lastHistStatus == QStringLiteral("finished") && item.value(QStringLiteral("isWatched")).toBool());
+        if (!matchesStatus) {
+            m_historyItems.removeAt(foundIdx);
+            m_historyTotal = std::max(0, m_historyTotal - 1);
+        } else {
+            m_historyItems.removeAt(foundIdx);
+            m_historyItems.prepend(item);
+        }
+        emit historyChanged();
+        return;
+    }
+
+    // Only prepend a newly played entry when the active history filter matches it
+    if (!m_lastHistQuery.isEmpty()) return;
+    if (m_lastHistStatus == QStringLiteral("watching") && finished) return;
+    if (m_lastHistStatus == QStringLiteral("finished") && !finished) return;
+
+    QVariantMap item;
+    for (const QVariant &v : m_libraryItems) {
+        const QVariantMap libIt = v.toMap();
+        if (libIt.value(QStringLiteral("path")).toString() == path) {
+            item = libIt;
+            break;
+        }
+    }
+    item[QStringLiteral("path")] = path;
+    if (!title.isEmpty()) item[QStringLiteral("title")] = title;
+    else if (item.value(QStringLiteral("title")).toString().isEmpty()) {
+        item[QStringLiteral("title")] = QFileInfo(path).completeBaseName();
+    }
+    item[QStringLiteral("resumeSec")] = storedPos;
+    item[QStringLiteral("durationSec")] = durationSec;
+    item[QStringLiteral("progress")] = prog;
+    item[QStringLiteral("isWatched")] = finished;
+    item[QStringLiteral("lastPlayedAt")] = nowStr;
+    item[QStringLiteral("sourceId")] = sourceId;
+    m_historyItems.prepend(item);
+    ++m_historyTotal;
+    emit historyChanged();
 }
 
 void HubClient::saveProgress(const QString &path, const QString &title, double position, double duration, int sourceId, bool completed) {
     const QString cleanPath = UrlSanitizer::redact(path);
     if (cleanPath.isEmpty() || duration <= 1.0) return;
-    QVariantMap params;
-    params[QStringLiteral("path")] = cleanPath;
-    params[QStringLiteral("title")] = title;
-    params[QStringLiteral("position")] = position;
-    params[QStringLiteral("duration")] = duration;
-    params[QStringLiteral("sourceId")] = sourceId;
-    params[QStringLiteral("completed")] = completed;
-    callRpcAsync(QStringLiteral("history.save"), params, 5000, [this, cleanPath, position, duration, completed](bool ok, const QVariantMap &res) {
-        if (ok) {
-            patchLibraryProgressInPlace(cleanPath, position, duration, false, completed);
-            refreshHistory();
-            if (res.value(QStringLiteral("enrichmentStarted")).toBool()) {
-                m_pendingThumbs = std::max(m_pendingThumbs, 1);
-                emit thumbStatusChanged();
-                if (!m_thumbPollTimer->isActive()) {
-                    m_thumbPollTimer->start();
-                }
-            }
-        }
-    });
+
+    // P1-07: Skip redundant writes when the same position was already acknowledged by Hub
+    if (!completed && cleanPath == m_lastAckProgressPath && !m_lastAckProgressCompleted
+        && std::abs(position - m_lastAckProgressPos) < 0.25
+        && !m_dirtyProgress.contains(cleanPath)) {
+        return;
+    }
+
+    // Write-behind coalescing cache (P1-12): always retain the latest checkpoint per path
+    // until Hub acknowledges persistence; failed/timed-out saves retry with bounded backoff
+    // even after Player.setPaused(true) stops the periodic 5s timer!
+    auto &entry = m_dirtyProgress[cleanPath];
+    entry.path = cleanPath;
+    entry.title = title;
+    entry.position = position;
+    entry.duration = duration;
+    entry.sourceId = sourceId;
+    entry.completed = completed;
+    entry.generation = ++m_progressGen;
+    entry.retryCount = 0;
+    entry.nextRetryAtMs = 0;
+
+    dispatchDirtyProgress();
 }
 
-void HubClient::refreshHistory() {
-    const uint64_t seq = m_historyRequest.begin();
-    callRpcAsync(QStringLiteral("history.list"), {}, 5000, [this, seq](bool ok, const QVariantMap &res) {
-        if (ok && m_historyRequest.isCurrent(seq)) {
-            m_historyItems = res.value(QStringLiteral("items")).toList();
-            emit historyChanged();
+void HubClient::dispatchDirtyProgress() {
+    if (m_dirtyProgress.isEmpty()) {
+        if (m_progressRetryTimer && m_progressRetryTimer->isActive()) {
+            m_progressRetryTimer->stop();
         }
-    });
+        return;
+    }
+    if (m_progressRetryTimer && !m_progressRetryTimer->isActive()) {
+        m_progressRetryTimer->start();
+    }
+
+    // If we know a reconnect is already scheduled while disconnected, wait until Ready!
+    if (m_connState == ConnState::Disconnected && m_reconnectTimer && m_reconnectTimer->isActive()) {
+        return;
+    }
+
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const QList<QString> keys = m_dirtyProgress.keys();
+    for (const QString &cleanPath : keys) {
+        auto it = m_dirtyProgress.find(cleanPath);
+        if (it == m_dirtyProgress.end() || it->inFlight || nowMs < it->nextRetryAtMs) {
+            continue;
+        }
+        it->inFlight = true;
+        const uint64_t sentGen = it->generation;
+        const QString title = it->title;
+        const double position = it->position;
+        const double duration = it->duration;
+        const int sourceId = it->sourceId;
+        const bool completed = it->completed;
+
+        QVariantMap params;
+        params[QStringLiteral("path")] = cleanPath;
+        params[QStringLiteral("title")] = title;
+        params[QStringLiteral("position")] = position;
+        params[QStringLiteral("duration")] = duration;
+        params[QStringLiteral("sourceId")] = sourceId;
+        params[QStringLiteral("completed")] = completed;
+
+        callRpcAsync(QStringLiteral("history.save"), params, 5000,
+                     [this, cleanPath, sentGen, title, position, duration, sourceId, completed](bool ok, const QVariantMap &res) {
+                         auto dit = m_dirtyProgress.find(cleanPath);
+                         if (ok) {
+                             m_lastAckProgressPath = cleanPath;
+                             m_lastAckProgressPos = position;
+                             m_lastAckProgressCompleted = completed;
+                             patchLibraryProgressInPlace(cleanPath, position, duration, false, completed);
+                             patchHistoryProgressInPlace(cleanPath, title, position, duration, sourceId, completed);
+                             if (res.value(QStringLiteral("enrichmentStarted")).toBool()) {
+                                 m_pendingThumbs = std::max(m_pendingThumbs, 1);
+                                 emit thumbStatusChanged();
+                                 if (!m_thumbPollTimer->isActive()) {
+                                     m_thumbPollTimer->start();
+                                 }
+                             }
+                             if (dit != m_dirtyProgress.end()) {
+                                 if (dit->generation == sentGen) {
+                                     m_dirtyProgress.erase(dit);
+                                     emit progressFlushed(cleanPath, true);
+                                 } else {
+                                     // Newer position arrived while this RPC was in-flight -> flush immediately!
+                                     dit->inFlight = false;
+                                     dit->retryCount = 0;
+                                     dit->nextRetryAtMs = 0;
+                                 }
+                             }
+                             if (m_dirtyProgress.isEmpty()) {
+                                 if (m_progressRetryTimer && m_progressRetryTimer->isActive()) {
+                                     m_progressRetryTimer->stop();
+                                 }
+                             } else {
+                                 dispatchDirtyProgress();
+                             }
+                         } else {
+                             if (dit != m_dirtyProgress.end()) {
+                                 dit->inFlight = false;
+                                 dit->retryCount = std::min(dit->retryCount + 1, 10);
+                                 const int backoffMs = std::min(15000, 1000 * (1 << std::min(dit->retryCount - 1, 4)));
+                                 dit->nextRetryAtMs = QDateTime::currentMSecsSinceEpoch() + backoffMs;
+                                 if (dit->retryCount == 3) {
+                                     emit toastMessage(QStringLiteral("观看进度同步暂缓，将在连接恢复后自动补写"), true);
+                                 }
+                             }
+                             if (m_progressRetryTimer && !m_progressRetryTimer->isActive()) {
+                                 m_progressRetryTimer->start();
+                             }
+                             emit progressFlushed(cleanPath, false);
+                         }
+                     });
+    }
+}
+
+void HubClient::fetchHistoryPage(uint64_t seq, bool append) {
+    if (append && (m_historyLoading || !m_historyHasMore || m_historyNextCursor.isEmpty())) return;
+
+    QVariantMap params;
+    params[QStringLiteral("limit")] = kHistoryPageSize;
+    params[QStringLiteral("summary")] = true;
+    if (!m_lastHistQuery.isEmpty()) params[QStringLiteral("query")] = m_lastHistQuery;
+    if (!m_lastHistStatus.isEmpty() && m_lastHistStatus != QStringLiteral("all")) {
+        params[QStringLiteral("status")] = m_lastHistStatus;
+    }
+    if (append) params[QStringLiteral("cursor")] = m_historyNextCursor;
+
+    m_historyLoading = true;
+    emit historyChanged();
+
+    callRpcAsync(QStringLiteral("history.list"), params, 5000, [this, seq, append](bool ok, const QVariantMap &res) {
+        if (!m_historyRequest.isCurrent(seq)) return;
+        m_historyLoading = false;
+        if (!ok) {
+            emit historyChanged();
+            return;
+        }
+        const QVariantList page = res.value(QStringLiteral("items")).toList();
+        const int fallbackTotal = append ? static_cast<int>(m_historyItems.size() + page.size())
+                                         : static_cast<int>(page.size());
+        m_historyTotal = res.value(QStringLiteral("total"), fallbackTotal).toInt();
+        const QVariantMap nextCur = res.value(QStringLiteral("nextCursor")).toMap();
+        m_historyHasMore = res.value(QStringLiteral("hasMore"), false).toBool() && !nextCur.isEmpty() && !page.isEmpty();
+        m_historyNextCursor = nextCur;
+        if (append) {
+            m_historyItems.append(page);
+        } else {
+            m_historyItems = page;
+        }
+        emit historyChanged();
+    }, [this, seq]() { return !m_historyRequest.isCurrent(seq); });
+}
+
+void HubClient::refreshHistory(const QString &query, const QString &statusFilter) {
+    m_lastHistQuery = query.trimmed();
+    m_lastHistStatus = statusFilter.trimmed().isEmpty() ? QStringLiteral("all") : statusFilter.trimmed();
+    const uint64_t seq = m_historyRequest.begin();
+    m_historyHasMore = false;
+    m_historyNextCursor.clear();
+    m_historyLoading = false;
+    fetchHistoryPage(seq, false);
+}
+
+void HubClient::loadMoreHistory() {
+    if (m_historyLoading || !m_historyHasMore || m_historyNextCursor.isEmpty()) return;
+    fetchHistoryPage(m_historyRequest.token(), true);
 }
 
 void HubClient::removeHistory(const QString &path) {
-    callRpcAsync(QStringLiteral("history.remove"), {{QStringLiteral("path"), path}}, 5000, [this, path](bool ok, const QVariantMap &) {
-        if (ok) {
-            patchLibraryProgressInPlace(path, 0.0, 0.0, false);
-            refreshHistory();
+    const QString cleanPath = UrlSanitizer::redact(path);
+    if (cleanPath.isEmpty()) return;
+
+    QVariantMap localSnap;
+    for (const QVariant &v : m_historyItems) {
+        const QVariantMap it = v.toMap();
+        if (it.value(QStringLiteral("path")).toString() == cleanPath) {
+            localSnap = it;
+            break;
         }
-    });
+    }
+
+    callRpcAsync(QStringLiteral("history.remove"), {{QStringLiteral("path"), cleanPath}}, 5000,
+                 [this, cleanPath, localSnap](bool ok, const QVariantMap &res) {
+                     if (!ok) {
+                         // Never show a fake success toast or enable ghost undo on failure (P1-09)!
+                         emit toastMessage(QStringLiteral("删除观看记录失败：luma-hub 未响应，记录已保留"), true);
+                         return;
+                     }
+                     QVariantMap mergedSnap = localSnap;
+                     const QVariantMap serverSnap = res.value(QStringLiteral("snapshot")).toMap();
+                     for (auto it = serverSnap.constBegin(); it != serverSnap.constEnd(); ++it) {
+                         mergedSnap[it.key()] = it.value();
+                     }
+                     if (mergedSnap.value(QStringLiteral("path")).toString().isEmpty()) {
+                         mergedSnap[QStringLiteral("path")] = cleanPath;
+                     }
+
+                     // Remove in-place without triggering a 500-row history.list amplification!
+                     bool removedLocal = false;
+                     for (int i = m_historyItems.size() - 1; i >= 0; --i) {
+                         if (m_historyItems[i].toMap().value(QStringLiteral("path")).toString() == cleanPath) {
+                             m_historyItems.removeAt(i);
+                             removedLocal = true;
+                         }
+                     }
+                     if (removedLocal) {
+                         m_historyTotal = std::max(0, m_historyTotal - 1);
+                         emit historyChanged();
+                     }
+                     if (m_lastAckProgressPath == cleanPath) {
+                         m_lastAckProgressPath.clear();
+                     }
+                     patchLibraryProgressInPlace(cleanPath, 0.0, 0.0, false);
+                     emit historyRemoved(cleanPath, mergedSnap);
+                 });
+}
+
+void HubClient::restoreHistory(const QVariantMap &snapshot) {
+    const QString cleanPath = UrlSanitizer::redact(snapshot.value(QStringLiteral("path")).toString());
+    const QString lastPlayedAt = snapshot.value(QStringLiteral("lastPlayedAt")).toString().trimmed();
+    if (cleanPath.isEmpty() || lastPlayedAt.isEmpty()) {
+        emit toastMessage(QStringLiteral("恢复观看记录失败：缺少原始时间快照"), true);
+        return;
+    }
+    const double resumeSec = snapshot.value(QStringLiteral("resumeSec")).toDouble();
+    const double durationSec = snapshot.value(QStringLiteral("durationSec")).toDouble();
+    const bool isWatched = snapshot.value(QStringLiteral("isWatched")).toBool();
+    const int sourceId = snapshot.value(QStringLiteral("sourceId")).toInt();
+
+    QVariantMap params;
+    params[QStringLiteral("path")] = cleanPath;
+    params[QStringLiteral("lastPlayedAt")] = lastPlayedAt;
+    params[QStringLiteral("resumeSec")] = resumeSec;
+    params[QStringLiteral("durationSec")] = durationSec;
+    params[QStringLiteral("isWatched")] = isWatched;
+    params[QStringLiteral("sourceId")] = sourceId;
+
+    callRpcAsync(QStringLiteral("history.restore"), params, 5000,
+                 [this, snapshot, cleanPath, lastPlayedAt, resumeSec, durationSec, isWatched](bool ok, const QVariantMap &) {
+                     if (!ok) {
+                         emit toastMessage(QStringLiteral("恢复观看记录失败：luma-hub 未响应"), true);
+                         return;
+                     }
+                     // Re-insert in-place at its exact chronological (lastPlayedAt DESC, id DESC) position
+                     // with ZERO history.list RPCs!
+                     bool alreadyPresent = false;
+                     for (const QVariant &v : m_historyItems) {
+                         if (v.toMap().value(QStringLiteral("path")).toString() == cleanPath) {
+                             alreadyPresent = true;
+                             break;
+                         }
+                     }
+                     if (!alreadyPresent) {
+                         const qlonglong snapId = snapshot.value(QStringLiteral("id")).toLongLong();
+                         int insertAt = static_cast<int>(m_historyItems.size());
+                         for (int i = 0; i < m_historyItems.size(); ++i) {
+                             const QVariantMap cur = m_historyItems[i].toMap();
+                             const QString curTs = cur.value(QStringLiteral("lastPlayedAt")).toString();
+                             const qlonglong curId = cur.value(QStringLiteral("id")).toLongLong();
+                             if (lastPlayedAt > curTs || (lastPlayedAt == curTs && snapId > curId)) {
+                                 insertAt = i;
+                                 break;
+                             }
+                         }
+                         m_historyItems.insert(insertAt, snapshot);
+                         ++m_historyTotal;
+                         emit historyChanged();
+                     }
+                     patchLibraryProgressInPlace(cleanPath, resumeSec, durationSec, false, isWatched);
+                     const QString title = snapshot.value(QStringLiteral("title")).toString();
+                     emit toastMessage(QStringLiteral("已恢复「%1」的观看记录")
+                                           .arg(title.isEmpty() ? QStringLiteral("该条记录") : title),
+                                       false);
+                 });
 }
 
 void HubClient::clearHistory() {
     callRpcAsync(QStringLiteral("history.clear"), {}, 5000, [this](bool ok, const QVariantMap &) {
         if (ok) {
+            m_historyItems.clear();
+            m_historyTotal = 0;
+            m_historyHasMore = false;
+            m_historyNextCursor.clear();
+            m_lastAckProgressPath.clear();
+            emit historyChanged();
             patchLibraryProgressInPlace(QString(), 0.0, 0.0, true);
-            refreshHistory();
             emit toastMessage(QStringLiteral("播放记录已清空"), false);
+        } else {
+            emit toastMessage(QStringLiteral("清空播放记录失败：luma-hub 未响应"), true);
         }
     });
 }
@@ -603,12 +1302,15 @@ void HubClient::setWatchedBatch(const QStringList &paths, bool watched) {
 
 void HubClient::refreshFavorites() {
     const uint64_t seq = m_favoritesRequest.begin();
-    callRpcAsync(QStringLiteral("favorites.list"), {}, 5000, [this, seq](bool ok, const QVariantMap &res) {
-        if (ok && m_favoritesRequest.isCurrent(seq)) {
-            m_favoriteItems = res.value(QStringLiteral("items")).toList();
-            emit favoritesChanged();
-        }
-    });
+    callRpcAsync(QStringLiteral("favorites.list"),
+                 {{QStringLiteral("limit"), 500}, {QStringLiteral("summary"), true}},
+                 5000,
+                 [this, seq](bool ok, const QVariantMap &res) {
+                     if (ok && m_favoritesRequest.isCurrent(seq)) {
+                         m_favoriteItems = res.value(QStringLiteral("items")).toList();
+                         emit favoritesChanged();
+                     }
+                 });
 }
 
 void HubClient::generateTicket(const QString &path, const QString &title, int rating, const QString &note, const QString &specs, int sourceId, double timestampSec) {
@@ -945,11 +1647,20 @@ void HubClient::addRemoteSource(const QString &name, const QString &protocol, co
         const bool saved = ok && res.value(QStringLiteral("ok")).toBool();
         if (saved) {
             refreshSources();
-            const bool online = res.value(QStringLiteral("online")).toBool();
+            const bool online = res.value(QStringLiteral("probeOk"), res.value(QStringLiteral("online"))).toBool();
             const QString msg = res.value(QStringLiteral("message")).toString();
-            emit toastMessage(online ? (QStringLiteral("已保存并连通：") + msg) : (QStringLiteral("已保存（连接待检查）：") + msg), !online);
+            const QString warning = res.value(QStringLiteral("warning")).toString().trimmed();
+            const QString keyringWarning = res.value(QStringLiteral("keyringWarning")).toString().trimmed();
+            QString toast = online
+                                ? (QStringLiteral("已保存并连通：") + msg)
+                                : (!warning.isEmpty() ? warning : (QStringLiteral("已保存（连接待检查）：") + msg));
+            if (!keyringWarning.isEmpty()) {
+                toast += QStringLiteral(" · ") + keyringWarning;
+            }
+            emit toastMessage(toast, !online || !keyringWarning.isEmpty());
         } else {
-            emit toastMessage(QStringLiteral("保存远程源失败"), true);
+            const QString err = res.value(QStringLiteral("error")).toString().trimmed();
+            emit toastMessage(err.isEmpty() ? QStringLiteral("保存远程源失败") : (QStringLiteral("保存远程源失败：") + err), true);
         }
         emit sourceAdded(saved);
     });
@@ -1254,7 +1965,15 @@ void HubClient::requestFramePreview(const QString &path, double timestampSec) {
 void HubClient::searchDialogue(const QString &query, int limit) {
     const QString q = query.trimmed();
     const uint64_t seq = m_dialogueRequest.begin();
-    if (q.size() < 2) {
+    bool isPureAscii = true;
+    for (const QChar &ch : q) {
+        if (ch.unicode() > 0x7F) {
+            isPureAscii = false;
+            break;
+        }
+    }
+    const int minLen = isPureAscii ? 3 : 2;
+    if (q.size() < minLen) {
         if (!m_dialogueHits.isEmpty() || m_dialogueSearching) {
             m_dialogueHits.clear();
             m_dialogueSearching = false;
@@ -1584,29 +2303,44 @@ void HubClient::clearSimilarColorFilms() {
 }
 
 void HubClient::searchLibraryFts(const QString &query, int limit) {
-    const uint64_t seq = m_searchRequest.begin();
     const QString q = query.trimmed();
     if (q.isEmpty()) {
-        if (!m_searchResults.isEmpty()) {
+        m_searchRequest.invalidate();
+        m_lastSearchKey.clear();
+        if (!m_searchResults.isEmpty() || !m_searchResultsQuery.isEmpty()) {
             m_searchResults.clear();
+            m_searchResultsQuery.clear();
             emit searchResultsChanged();
         }
         return;
     }
+    const int clampedLimit = std::clamp(limit, 1, 100);
+    const QString key = QString::number(clampedLimit) + QLatin1Char('\n') + q;
+    if (m_lastSearchTimer.isValid() && m_lastSearchTimer.elapsed() < 500 && m_lastSearchKey == key) {
+        return;
+    }
+    m_lastSearchKey = key;
+    m_lastSearchTimer.restart();
+
+    const uint64_t seq = m_searchRequest.begin();
     QVariantMap params;
     params[QStringLiteral("query")] = q;
-    params[QStringLiteral("limit")] = std::clamp(limit, 1, 100);
-    callRpcAsync(QStringLiteral("library.list"), params, 5000, [this, seq](bool ok, const QVariantMap &res) {
+    params[QStringLiteral("limit")] = clampedLimit;
+    params[QStringLiteral("summary")] = true;
+    callRpcAsync(QStringLiteral("library.list"), params, 5000, [this, seq, q](bool ok, const QVariantMap &res) {
         if (!m_searchRequest.isCurrent(seq)) return;
         m_searchResults = ok ? res.value(QStringLiteral("items")).toList() : QVariantList{};
+        m_searchResultsQuery = ok ? q : QString();
         emit searchResultsChanged();
-    });
+    }, [this, seq]() { return !m_searchRequest.isCurrent(seq); });
 }
 
 void HubClient::clearSearchResults() {
     m_searchRequest.invalidate();
-    if (!m_searchResults.isEmpty()) {
+    m_lastSearchKey.clear();
+    if (!m_searchResults.isEmpty() || !m_searchResultsQuery.isEmpty()) {
         m_searchResults.clear();
+        m_searchResultsQuery.clear();
         emit searchResultsChanged();
     }
 }

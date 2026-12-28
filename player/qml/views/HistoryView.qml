@@ -10,18 +10,30 @@ Item {
     id: histView
     property string statusFilter: "all" // all | watching | finished
     property string searchFilter: ""
+    property real initialScrollY: 0
+    property bool _restoringState: true
 
+    signal statusFilterUpdated(string status)
+    signal searchFilterUpdated(string query)
+    signal scrollPositionUpdated(real yVal)
     signal playMedia(string path, double resumeSec, bool directHdr, string title, int sourceId)
     signal deleteHistoryRequested(var item)
     signal confirmClearHistory()
 
+    Component.onCompleted: {
+        histSearch.text = searchFilter
+        _restoringState = false
+        if (initialScrollY > 0) {
+            Qt.callLater(function() {
+                if (histList.contentHeight > histList.height) {
+                    histList.contentY = Math.min(initialScrollY, Math.max(0, histList.contentHeight - histList.height))
+                }
+            })
+        }
+    }
+
     function isItemFinished(it) {
-        if (!it) return false
-        if (it.isWatched) return true
-        var dur = it.durationSec || 0
-        var pos = it.resumeSec || 0
-        if (dur > 0 && (pos / dur) >= 0.95) return true
-        return false
+        return !!(it && it.isWatched)
     }
 
     function bucketFor(tsStr) {
@@ -38,8 +50,46 @@ Item {
         return "更早"
     }
 
+    // P3-03: Format raw SQL timestamp (YYYY-MM-DD HH:MM:SS) into a scannable relative/short date;
+    // safely returns "" on empty or malformed timestamps (never "Invalid Date").
+    function formatPlayedTimestamp(tsStr) {
+        if (!tsStr || tsStr.length < 10) return ""
+        var d = new Date(tsStr.replace(" ", "T"))
+        if (isNaN(d.getTime())) return ""
+        var now = new Date()
+        var startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+        var t = d.getTime()
+        var dayMs = 86400000
+        var hh = ("0" + d.getHours()).slice(-2)
+        var mm = ("0" + d.getMinutes()).slice(-2)
+        if (t >= startToday) return "今天 " + hh + ":" + mm
+        if (t >= startToday - dayMs) return "昨天 " + hh + ":" + mm
+        if (d.getFullYear() === now.getFullYear()) {
+            return (d.getMonth() + 1) + "月" + d.getDate() + "日 " + hh + ":" + mm
+        }
+        return d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2)
+    }
+
+    Timer {
+        id: histSearchDebounce
+        interval: 220
+        onTriggered: Hub.refreshHistory(histView.searchFilter, histView.statusFilter)
+    }
+
+    onStatusFilterChanged: {
+        if (_restoringState) return
+        statusFilterUpdated(statusFilter)
+        histSearchDebounce.stop()
+        Hub.refreshHistory(histView.searchFilter, histView.statusFilter)
+    }
+
+    readonly property bool hasActiveFilter: searchFilter.trim().length > 0 || statusFilter !== "all"
+    readonly property int serverTotal: Math.max(Hub.historyTotal, (Hub.historyItems || []).length)
+    readonly property bool queryInSync: Hub.historyQuery === searchFilter.trim() && Hub.historyStatusFilter === statusFilter
+
     readonly property var filteredItems: {
         var src = Hub.historyItems || []
+        if (queryInSync) return src
         var q = searchFilter.trim().toLowerCase()
         var out = []
         for (let i = 0; i < src.length; ++i) {
@@ -47,7 +97,10 @@ Item {
             let fin = isItemFinished(it)
             if (statusFilter === "watching" && fin) continue
             if (statusFilter === "finished" && !fin) continue
-            if (q.length > 0 && String(it.title || "").toLowerCase().indexOf(q) < 0) continue
+            if (q.length > 0) {
+                let hay = (String(it.title || "") + " " + String(it.path || "")).toLowerCase()
+                if (hay.indexOf(q) < 0) continue
+            }
             out.push(it)
         }
         return out
@@ -85,15 +138,27 @@ Item {
             Layout.fillWidth: true
             eyebrow: ""
             title: "播放记录"
-            subtitle: Hub.historyItems.length > 0
-                      ? ("共 " + histView.filteredItems.length + " 条记录，自动保存断点时间码")
-                      : "播放本地或远程影片后自动记录断点时间码"
+            subtitle: {
+                if (Hub.historyLoading && histView.filteredItems.length === 0) {
+                    return "正在检索播放记录…"
+                }
+                if (histView.queryInSync && histView.serverTotal > 0) {
+                    if (Hub.historyHasMore) {
+                        return "已加载 " + histView.filteredItems.length + " / 共 " + histView.serverTotal + " 条记录，自动保存断点时间码"
+                    }
+                    return "共 " + histView.serverTotal + " 条记录，自动保存断点时间码"
+                }
+                if (histView.hasActiveFilter && histView.queryInSync && !Hub.historyLoading) {
+                    return "共 0 条匹配记录"
+                }
+                return "播放本地或远程影片后自动记录断点时间码"
+            }
             accentTint: "#3f4c63"
             backdropUrl: histView.latestHistBackdrop
             sidePadding: 28
 
             IconButton {
-                visible: Hub.historyItems.length > 0
+                visible: histView.serverTotal > 0 || histView.hasActiveFilter
                 iconName: "trash"; label: "清空记录"; compact: true; onDarkSurface: Theme.darkMode; outlined: true
                 onClicked: histView.confirmClearHistory()
             }
@@ -112,7 +177,7 @@ Item {
                     onSelected: function(v) { histView.statusFilter = v }
                 },
                 Rectangle {
-                    visible: Hub.historyItems.length > 0
+                    visible: histView.serverTotal > 0 || histView.hasActiveFilter
                     width: 200; height: 32; radius: 16
                     color: Theme.darkMode ? "#22ffffff" : "#ffffff"; border.width: 1
                     border.color: histSearch.activeFocus
@@ -128,7 +193,18 @@ Item {
                             activeFocusOnTab: true
                             Accessible.role: Accessible.EditableText
                             Accessible.name: "筛选播放记录"
-                            onTextChanged: histView.searchFilter = text
+                            onTextChanged: {
+                                if (histView._restoringState) return
+                                if (histView.searchFilter !== text) {
+                                    histView.searchFilter = text
+                                    histView.searchFilterUpdated(text)
+                                    histSearchDebounce.restart()
+                                }
+                            }
+                            onAccepted: {
+                                histSearchDebounce.stop()
+                                Hub.refreshHistory(histView.searchFilter, histView.statusFilter)
+                            }
                             Text { visible: histSearch.text.length === 0; text: "筛选记录"; color: Theme.darkMode ? "#9ba3b2" : Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                         }
                     }
@@ -145,7 +221,7 @@ Item {
             Layout.bottomMargin: 20
 
             Rectangle {
-                visible: histView.filteredItems.length === 0
+                visible: histView.filteredItems.length === 0 && (histView.queryInSync || !Hub.historyLoading)
                 anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                 height: 172; radius: 14
                 color: Theme.darkMode ? "#8812151b" : Theme.bgRaised
@@ -155,18 +231,25 @@ Item {
                     VectorIcon { anchors.horizontalCenter: parent.horizontalCenter; name: "clock"; size: 28; color: Theme.ink3 }
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: Hub.historyItems.length === 0 ? "暂无播放记录" : "当前筛选下无匹配记录"
+                        text: Hub.historyLoading
+                              ? "正在全库检索播放记录…"
+                              : (histView.hasActiveFilter ? "未找到匹配的播放记录" : "暂无播放记录")
                         color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
                     }
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: "播放任意本地或远程影片后，将自动记录断点时间码。"
+                        text: Hub.historyLoading
+                              ? "请稍候，正在匹配全部历史记录。"
+                              : (histView.hasActiveFilter
+                                 ? "已检索全部历史记录，尝试更换关键词（支持中英文片名与文件名）或切换状态。"
+                                 : "播放任意本地或远程影片后，将自动记录断点时间码。")
                         color: Theme.ink3; font.pixelSize: 12
                     }
                 }
             }
 
             ListView {
+                id: histList
                 visible: histView.filteredItems.length > 0
                 anchors.fill: parent
                 spacing: 8
@@ -176,6 +259,33 @@ Item {
                 highlightMoveDuration: 0
                 boundsBehavior: Flickable.StopAtBounds
                 model: histView.flatModel
+
+                onContentYChanged: {
+                    if (!histView._restoringState) {
+                        histView.scrollPositionUpdated(contentY)
+                    }
+                    if (Hub.historyHasMore && !Hub.historyLoading
+                        && contentHeight > height
+                        && (contentY + height) >= (contentHeight - 360)) {
+                        Hub.loadMoreHistory()
+                    }
+                }
+
+                footer: Item {
+                    width: histList.width
+                    height: (Hub.historyHasMore || Hub.historyLoading) ? 56 : 0
+                    visible: height > 0
+                    IconButton {
+                        anchors.centerIn: parent
+                        label: Hub.historyLoading
+                               ? "正在加载更多记录…"
+                               : ("加载更多历史记录（已加载 " + histView.filteredItems.length + " / 共 " + histView.serverTotal + "）")
+                        compact: true
+                        outlined: true
+                        enabled: !Hub.historyLoading
+                        onClicked: Hub.loadMoreHistory()
+                    }
+                }
 
                 delegate: Item {
                     id: itemObj187
@@ -303,14 +413,49 @@ Item {
                             Row {
                                 spacing: 12
                                 Text {
-                                    readonly property string endClock: !histCard.finished ? Theme.formatEndsAt(histCard.it.durationSec || 0, histCard.it.resumeSec || 0) : ""
                                     text: histCard.finished
-                                          ? ("总长 " + Theme.formatTime(histCard.it.durationSec))
-                                          : ("看到 " + Theme.formatTime(histCard.it.resumeSec) + " / " + Theme.formatTime(histCard.it.durationSec)
-                                             + (endClock.length > 0 ? (" · " + endClock + " 播完") : ""))
+                                          ? ("已看完 · " + Theme.formatTime(histCard.it.durationSec))
+                                          : ("看到 " + Theme.formatTime(histCard.it.resumeSec) + " / " + Theme.formatTime(histCard.it.durationSec))
                                     color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11
                                 }
-                                Text { text: histCard.it.lastPlayedAt || ""; color: Theme.ink4; font.family: Theme.fontMono; font.pixelSize: 11 }
+                                Item {
+                                    id: tsWrap
+                                    readonly property string rawTs: histCard.it.lastPlayedAt || ""
+                                    readonly property string friendlyTs: histView.formatPlayedTimestamp(rawTs)
+                                    visible: friendlyTs.length > 0
+                                    width: tsLbl.implicitWidth
+                                    height: tsLbl.implicitHeight
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    Text {
+                                        id: tsLbl
+                                        text: tsWrap.friendlyTs
+                                        color: Theme.ink4; font.family: Theme.fontMono; font.pixelSize: 11
+                                    }
+                                    MouseArea {
+                                        id: tsMa
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        acceptedButtons: Qt.NoButton
+                                    }
+                                    Rectangle {
+                                        visible: tsMa.containsMouse && tsWrap.rawTs.length > 0
+                                        z: 60
+                                        y: -height - 6
+                                        x: Math.round((parent.width - width) * 0.5)
+                                        width: exactTsTxt.implicitWidth + 14
+                                        height: 22
+                                        radius: 6
+                                        color: "#f4111319"
+                                        border.width: 1; border.color: "#38ffffff"
+                                        Text {
+                                            id: exactTsTxt
+                                            anchors.centerIn: parent
+                                            text: tsWrap.rawTs
+                                            color: "#f3f5f8"
+                                            font.family: Theme.fontMono; font.pixelSize: 10
+                                        }
+                                    }
+                                }
                             }
                         }
 

@@ -6,6 +6,7 @@
 #include "core/SafeDispatch.hpp"
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QLocalSocket>
 #include <QObject>
@@ -52,6 +53,11 @@ class HubClient : public QObject {
     Q_PROPERTY(QVariantList allLibraryItems READ allLibraryItems NOTIFY allLibraryChanged)
     Q_PROPERTY(luma::MediaLibraryModel *libraryModel READ libraryModel CONSTANT)
     Q_PROPERTY(QVariantList historyItems READ historyItems NOTIFY historyChanged)
+    Q_PROPERTY(int historyTotal READ historyTotal NOTIFY historyChanged)
+    Q_PROPERTY(bool historyHasMore READ historyHasMore NOTIFY historyChanged)
+    Q_PROPERTY(bool historyLoading READ historyLoading NOTIFY historyChanged)
+    Q_PROPERTY(QString historyQuery READ historyQuery NOTIFY historyChanged)
+    Q_PROPERTY(QString historyStatusFilter READ historyStatusFilter NOTIFY historyChanged)
     Q_PROPERTY(QVariantList favoriteItems READ favoriteItems NOTIFY favoritesChanged)
     Q_PROPERTY(QVariantList folderBookmarks READ folderBookmarks NOTIFY foldersChanged)
     Q_PROPERTY(QVariantList tickets READ tickets NOTIFY ticketsChanged)
@@ -66,6 +72,7 @@ class HubClient : public QObject {
     Q_PROPERTY(bool capturingScrapbook READ capturingScrapbook NOTIFY scrapbookChanged)
     Q_PROPERTY(QVariantList similarColorItems READ similarColorItems NOTIFY similarColorChanged)
     Q_PROPERTY(QVariantList searchResults READ searchResults NOTIFY searchResultsChanged)
+    Q_PROPERTY(QString searchResultsQuery READ searchResultsQuery NOTIFY searchResultsChanged)
     Q_PROPERTY(QVariantMap cacheStats READ cacheStats NOTIFY cacheStatsChanged)
     Q_PROPERTY(int libraryTotal READ libraryTotal NOTIFY libraryChanged)
     Q_PROPERTY(bool libraryHasMore READ libraryHasMore NOTIFY libraryPageStateChanged)
@@ -100,7 +107,12 @@ public:
     ~HubClient() override;
 
     void setSocketPath(const QString &path);
+    void setWatchdogIntervalForTest(int intervalMs);
+    void setPingTimeoutForTest(int timeoutMs);
     void callRpcRawForTest(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
+    int pendingDirtyProgressCount() const { return static_cast<int>(m_dirtyProgress.size()); }
+    int staleDroppedPreParseCountForTest() const { return m_staleDroppedPreParseCount; }
+    void setThumbPollIntervalForTest(int intervalMs);
 
     bool connected() const { return m_connected; }
     QString socketPath() const { return m_socketPath; }
@@ -108,6 +120,11 @@ public:
     QVariantList allLibraryItems() const { return m_allLibraryItems; }
     MediaLibraryModel *libraryModel() const { return m_libraryModel; }
     QVariantList historyItems() const { return m_historyItems; }
+    int historyTotal() const { return m_historyTotal; }
+    bool historyHasMore() const { return m_historyHasMore; }
+    bool historyLoading() const { return m_historyLoading; }
+    QString historyQuery() const { return m_lastHistQuery; }
+    QString historyStatusFilter() const { return m_lastHistStatus; }
     QVariantList favoriteItems() const { return m_favoriteItems; }
     QVariantList folderBookmarks() const { return m_folderBookmarks; }
     QVariantList tickets() const { return m_tickets; }
@@ -122,6 +139,7 @@ public:
     bool capturingScrapbook() const { return m_capturingScrapbook; }
     QVariantList similarColorItems() const { return m_similarColorItems; }
     QVariantList searchResults() const { return m_searchResults; }
+    QString searchResultsQuery() const { return m_searchResultsQuery; }
     QVariantMap cacheStats() const { return m_cacheStats; }
     int libraryTotal() const { return m_libraryTotal > 0 ? m_libraryTotal : static_cast<int>(m_libraryItems.size()); }
     bool libraryHasMore() const { return m_libraryHasMore; }
@@ -149,7 +167,7 @@ public:
     QString defaultVideosDir() const { return m_defaultVideosDir; }
 
     Q_INVOKABLE void ping();
-    Q_INVOKABLE void flushPending(int maxWaitMs = 350);
+    Q_INVOKABLE void flushPending(int maxWaitMs = 800);
     Q_INVOKABLE void refreshAll();
     Q_INVOKABLE void refreshLibrary(const QString &query = QString(),
                                     const QString &filter = QStringLiteral("all"),
@@ -165,8 +183,10 @@ public:
     Q_INVOKABLE void refreshFolders();
 
     Q_INVOKABLE void saveProgress(const QString &path, const QString &title, double position, double duration, int sourceId = 0, bool completed = false);
-    Q_INVOKABLE void refreshHistory();
+    Q_INVOKABLE void refreshHistory(const QString &query = QString(), const QString &statusFilter = QStringLiteral("all"));
+    Q_INVOKABLE void loadMoreHistory();
     Q_INVOKABLE void removeHistory(const QString &path);
+    Q_INVOKABLE void restoreHistory(const QVariantMap &snapshot);
     Q_INVOKABLE void clearHistory();
 
     Q_INVOKABLE void toggleFavorite(const QString &path, int sourceId = 0);
@@ -254,6 +274,8 @@ signals:
     void mediaDetailsReady(const QString &path, const QVariantMap &details);
     void allLibraryChanged();
     void historyChanged();
+    void historyRemoved(const QString &path, const QVariantMap &snapshot);
+    void progressFlushed(const QString &path, bool ok);
     void favoritesChanged();
     void foldersChanged();
     void ticketsChanged();
@@ -298,50 +320,94 @@ signals:
     void framePreviewReady(const QString &imagePath, double timestampSec);
 
 private:
+    enum class ConnState {
+        Disconnected,
+        TransportConnecting,
+        Ready,
+    };
+
     struct PendingRpc {
         int id = 0;
         QByteArray payload;
         Callback cb;
+        std::function<bool()> isStale;
         QTimer *timer = nullptr;
         bool sent = false;
     };
 
+    struct DirtyProgressEntry {
+        QString path;
+        QString title;
+        double position = 0.0;
+        double duration = 0.0;
+        int sourceId = 0;
+        bool completed = false;
+        uint64_t generation = 0;
+        bool inFlight = false;
+        int retryCount = 0;
+        qint64 nextRetryAtMs = 0;
+    };
+
     void ensureSocket();
     void refreshCatalog();
-    void scheduleReconnect();
+    void sendPing(bool isWatchdog);
+    void scheduleReconnect(int overrideDelayMs = -1);
+    void abortSocketAndReconnect(int overrideDelayMs = -1);
     void flushPendingWrites();
     void onSocketConnected();
     void onSocketReadyRead();
     void onSocketDisconnectedOrError();
     void failAllPending();
-    void callRpcAsync(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
+    void callRpcAsync(const QString &method,
+                      const QVariantMap &params,
+                      int timeoutMs,
+                      Callback cb,
+                      std::function<bool()> isStale = {});
     void setConnectedState(bool connected);
     void startThumbPolling(int initialPending);
     void pollThumbStatus();
+    void refreshLoadedLibraryArtwork();
     void fetchLibraryPage(uint64_t seq, bool append);
+    void fetchHistoryPage(uint64_t seq, bool append);
+    void dispatchDirtyProgress();
     void fetchIptvPage(uint64_t seq, int offset, QVariantList accum);
     void patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll = false, bool completed = false);
+    void patchHistoryProgressInPlace(const QString &path, const QString &title, double resumeSec, double durationSec, int sourceId, bool completed);
     void patchHistoryFavoritesInPlace(const QSet<QString> &paths, bool favorite);
+    void failOversizedRequestFromPrefix(const QByteArray &prefix);
 
     QString m_socketPath;
     QLocalSocket *m_sock = nullptr;
     QByteArray m_readBuf;
+    bool m_discardingOversizedLine = false;
+    bool m_abortingSocket = false;
     QHash<int, PendingRpc> m_pending;
     QList<int> m_writeQueue;
     QTimer *m_reconnectTimer = nullptr;
+    QTimer *m_watchdogTimer = nullptr;
+    QTimer *m_progressRetryTimer = nullptr;
     int m_reconnectBackoffMs = 1000;
+    int m_watchdogIntervalMs = 25000;
+    int m_pingTimeoutMs = 3000;
     bool m_hadConnectedOnce = false;
+    bool m_pingInFlight = false;
+    ConnState m_connState = ConnState::Disconnected;
     QString m_defaultVideosDir;
     bool m_connected = false;
     bool m_scanning = false;
     bool m_generatingTicket = false;
     int m_pendingThumbs = 0;
+    int m_thumbPollFailures = 0;
+    bool m_thumbPollResumeOnReconnect = false;
     QTimer *m_thumbPollTimer = nullptr;
+    QTimer *m_sortRefreshTimer = nullptr;
     QString m_statusMessage = QStringLiteral("独立模式（luma-hub 未连接）");
 
     QString m_lastLibQuery;
     QString m_lastLibFilter = QStringLiteral("all");
     QString m_lastLibFolder;
+    QString m_lastHistQuery;
+    QString m_lastHistStatus = QStringLiteral("all");
     QString m_lastIptvGroup;
     QString m_lastIptvQuery;
 
@@ -349,6 +415,15 @@ private:
     QVariantList m_allLibraryItems;
     MediaLibraryModel *m_libraryModel = nullptr;
     QVariantList m_historyItems;
+    int m_historyTotal = 0;
+    bool m_historyHasMore = false;
+    bool m_historyLoading = false;
+    QVariantMap m_historyNextCursor;
+    QHash<QString, DirtyProgressEntry> m_dirtyProgress;
+    uint64_t m_progressGen = 0;
+    QString m_lastAckProgressPath;
+    double m_lastAckProgressPos = -1.0;
+    bool m_lastAckProgressCompleted = false;
     QVariantList m_favoriteItems;
     QVariantList m_folderBookmarks;
     QVariantList m_tickets;
@@ -363,6 +438,9 @@ private:
     bool m_capturingScrapbook = false;
     QVariantList m_similarColorItems;
     QVariantList m_searchResults;
+    QString m_searchResultsQuery;
+    QString m_lastSearchKey;
+    QElapsedTimer m_lastSearchTimer;
     QVariantMap m_cacheStats;
     int m_libraryTotal = 0;
     bool m_libraryHasMore = false;
@@ -411,6 +489,8 @@ private:
     LatestRequest m_singleFrameRequest;
     uint64_t m_forgeSession = 0;
     LatestRequest m_ticketAudioRequest;
+    int m_staleDroppedPreParseCount = 0;
+    int m_thumbPollBaseIntervalMs = 900;
     std::shared_ptr<SafeEmitter<HubClient>> m_emitter;
 };
 

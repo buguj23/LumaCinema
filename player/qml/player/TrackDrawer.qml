@@ -491,7 +491,13 @@ GlassIsland {
 
                 Item {
                     width: parent.width; height: 28
-                    Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "硬件解码 (" + (Player.hwdecActive || "software") + ")"; color: "#cfd5e0"; font.pixelSize: 12 }
+                    Text {
+                        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                        text: Player.hwdecUsingHardware
+                              ? ("硬件解码 (" + Player.hwdecDisplayLabel + ")")
+                              : "解码方式（软件解码）"
+                        color: "#cfd5e0"; font.pixelSize: 12
+                    }
                     ToggleSwitch {
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; onDarkSurface: true
                         checked: Player.hwdecEnabled

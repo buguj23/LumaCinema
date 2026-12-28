@@ -5,6 +5,7 @@
 # - Per-pixel bidirectional warp + scene-cut guard; preserves H.273 color frame properties
 # - Auto-bypasses >1080p, >=48fps, Dolby Vision RPU, or missing NVIDIA OFA hardware
 
+import glob
 import os
 import sys
 import vapoursynth as vs
@@ -45,29 +46,49 @@ def _target_fps_pair(fps_num, fps_den, src_fps):
 
 def _find_nvof_plugin():
     here = os.path.dirname(os.path.abspath(__file__))
+    # Resolve install prefix from <prefix>/share/lumacinema/shaders -> <prefix> (LNX-11)
+    prefix = os.path.abspath(os.path.join(here, "..", "..", ".."))
     candidates = []
     env = os.environ.get("LUMA_NVOF_PLUGIN", "").strip()
     if env:
         candidates.append(env)
+    # Same-prefix candidates FIRST so stale /usr/local libs never hijack ~/.local or /usr installs!
     candidates += [
         os.path.join(here, "libluma_nvof.so"),
         os.path.join(os.path.dirname(here), "libluma_nvof.so"),
-        os.path.join(here, "..", "libluma_nvof.so"),
-        "/usr/local/lib/lumacinema/libluma_nvof.so",
+        os.path.join(prefix, "lib", "lumacinema", "libluma_nvof.so"),
+        os.path.join(prefix, "lib64", "lumacinema", "libluma_nvof.so"),
+    ]
+    candidates += sorted(
+        glob.glob(os.path.join(prefix, "lib", "*-linux-*", "lumacinema", "libluma_nvof.so"))
+    )
+    # System multiarch & standard fallbacks
+    candidates += sorted(
+        glob.glob("/usr/lib/*-linux-*/lumacinema/libluma_nvof.so")
+    )
+    candidates += [
         "/usr/lib/lumacinema/libluma_nvof.so",
         "/usr/lib64/lumacinema/libluma_nvof.so",
-        "/usr/local/lib/vapoursynth/libluma_nvof.so",
+        "/usr/local/lib/lumacinema/libluma_nvof.so",
         "/usr/lib/vapoursynth/libluma_nvof.so",
         "/usr/lib64/vapoursynth/libluma_nvof.so",
+        "/usr/local/lib/vapoursynth/libluma_nvof.so",
     ]
     try:
         pkg_dir = os.path.dirname(os.path.abspath(vs.__file__))
         candidates.append(os.path.join(pkg_dir, "plugins", "libluma_nvof.so"))
     except Exception:
         pass
+    seen = set()
     for c in candidates:
-        if c and os.path.isfile(c):
-            return c
+        if not c:
+            continue
+        norm = os.path.abspath(c)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if os.path.isfile(norm):
+            return norm
     return ""
 
 

@@ -31,6 +31,7 @@ public:
     ~VerificationServer() override;
 
     void setWindow(QQuickWindow *window);
+    void startListening();
     bool isEnabled() const { return m_enabled; }
     QString socketPath() const { return m_socketPath; }
 

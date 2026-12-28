@@ -51,7 +51,7 @@ Item {
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
-                text: "支持本地 4K HDR/DV 视频、蓝光 ISO、无损 FLAC/WAV 音乐，以及外挂字幕 (.srt / .ass / .sup)"
+                text: "支持本地 4K HDR/DV 视频、无损 FLAC/WAV 音乐，以及外挂字幕 (.srt / .ass / .sup)"
                 color: "#b4bac6"
                 font.family: Theme.fontSans; font.pixelSize: 12; lineHeight: 1.4
             }

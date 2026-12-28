@@ -7,6 +7,7 @@ Item {
     implicitWidth: 40
     implicitHeight: 22
 
+    readonly property bool isInteractiveControl: true
     property bool checked: false
     property bool onDarkSurface: false
     signal toggled(bool value)
@@ -14,9 +15,24 @@ Item {
     activeFocusOnTab: enabled
     Accessible.role: Accessible.CheckBox
     Accessible.checked: checked
-    Keys.onSpacePressed: if (sw.enabled) sw.toggled(!sw.checked)
-    Keys.onReturnPressed: if (sw.enabled) sw.toggled(!sw.checked)
-    Keys.onEnterPressed: if (sw.enabled) sw.toggled(!sw.checked)
+    Keys.onSpacePressed: function(event) {
+        if (sw.enabled) {
+            sw.toggled(!sw.checked)
+            event.accepted = true
+        }
+    }
+    Keys.onReturnPressed: function(event) {
+        if (sw.enabled) {
+            sw.toggled(!sw.checked)
+            event.accepted = true
+        }
+    }
+    Keys.onEnterPressed: function(event) {
+        if (sw.enabled) {
+            sw.toggled(!sw.checked)
+            event.accepted = true
+        }
+    }
 
     Rectangle {
         anchors.fill: parent

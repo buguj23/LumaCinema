@@ -134,19 +134,25 @@ protected:
         }
         m_isVulkan = (m_rhi->backend() == QRhi::Vulkan);
         const int backendKind = m_isVulkan ? 1 : ((m_rhi->backend() == QRhi::OpenGLES2) ? 2 : 3);
-        if (m_bridge && m_bridge->emitter) {
-            m_bridge->emitter->post([backendKind](MpvVideoItem *item) {
-                item->notifyRenderBackendKind(backendKind);
-            });
-        }
         if (!m_shadersLoaded) {
             m_vertShader = loadQsb(QStringLiteral(":/luma/mpv_present.vert.qsb"));
             m_fragShader = loadQsb(QStringLiteral(":/luma/mpv_present.frag.qsb"));
             m_shadersLoaded = m_vertShader.isValid() && m_fragShader.isValid();
         }
-        qInfo().noquote() << "[LumaCinema] MpvVideoItem RHI backend:"
-                          << QString::fromLatin1(m_rhi->backendName())
-                          << "(QQuickRhiItem RGBA16F present pipeline)";
+        // LNX-18: QQuickRhiItemRenderer::initialize() is invoked on every scene-graph sync (video fps)!
+        // Deduplicate both the cross-thread post AND the startup banner so it fires ONCE per backend,
+        // eliminating the 24–60 lines/sec (216k lines/hr) log & GUI event-queue storm!
+        if (m_lastNotifiedBackendKind != backendKind) {
+            m_lastNotifiedBackendKind = backendKind;
+            if (m_bridge && m_bridge->emitter) {
+                m_bridge->emitter->post([backendKind](MpvVideoItem *item) {
+                    item->notifyRenderBackendKind(backendKind);
+                });
+            }
+            qInfo().noquote() << "[LumaCinema] MpvVideoItem RHI backend:"
+                              << QString::fromLatin1(m_rhi->backendName())
+                              << "(QQuickRhiItem RGBA16F present pipeline)";
+        }
     }
 
     void synchronize(QQuickRhiItem *item) override {
@@ -600,6 +606,7 @@ private:
     std::shared_ptr<MpvRenderBridge> m_bridge;
     QRhi *m_rhi = nullptr;
     bool m_isVulkan = false;
+    int m_lastNotifiedBackendKind = -1;
     bool m_shadersLoaded = false;
     QShader m_vertShader;
     QShader m_fragShader;

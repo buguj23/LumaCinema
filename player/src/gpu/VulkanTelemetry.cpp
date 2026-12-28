@@ -4,6 +4,8 @@
 
 #include <QDir>
 #include <QFile>
+#include <QProcess>
+#include <QStandardPaths>
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -194,6 +196,12 @@ void VulkanTelemetry::ensureInitialized() {
                 int score = 0;
                 if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
                 else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 500;
+                // LNX-14: Prefer the exact GPU Qt Quick's scene graph selected on dual-GPU laptops!
+                if (m_preferredVendorId != 0
+                    && p.vendorID == m_preferredVendorId
+                    && (m_preferredDeviceId == 0 || p.deviceID == m_preferredDeviceId)) {
+                    score += 5000;
+                }
 
                 uint32_t extCount = 0;
                 vkEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, nullptr);
@@ -284,6 +292,7 @@ void VulkanTelemetry::ensureInitialized() {
                 if (score > bestScore) {
                     bestScore = score;
                     bestDevice = dev;
+                    m_primaryVendorId = p.vendorID;
                     m_primaryGpuName = QString::fromUtf8(p.deviceName);
                     m_driverInfo = entry[QStringLiteral("driver")].toString();
                     m_vulkanApiVersion = apiStr;
@@ -305,7 +314,57 @@ void VulkanTelemetry::ensureInitialized() {
         m_primaryGpuName = QStringLiteral("Vulkan Unavailable");
     }
 
+    // LNX-14: Detect Intel free VA-API driver missing AV1 media kernels via lightweight vainfo check
+    if (isIntelPrimary() && m_vaapiDriverHint.isEmpty()) {
+        const QString vainfo = QStandardPaths::findExecutable(QStringLiteral("vainfo"));
+        if (!vainfo.isEmpty()) {
+            QProcess vp;
+            vp.start(vainfo, {});
+            if (vp.waitForFinished(1200) && vp.exitStatus() == QProcess::NormalExit && vp.exitCode() == 0) {
+                const QString out = QString::fromUtf8(vp.readAllStandardOutput());
+                if (out.contains(QStringLiteral("iHD"), Qt::CaseInsensitive)
+                    && !out.contains(QStringLiteral("VAProfileAV1"), Qt::CaseInsensitive)) {
+                    m_vaapiDriverHint = QStringLiteral("检测到 Intel iHD 驱动未暴露 AV1 硬解（Debian/Ubuntu 需安装 intel-media-va-driver-non-free）");
+                }
+            }
+        }
+    }
+
     refresh();
+}
+
+void VulkanTelemetry::syncActiveSceneGraphDevice(uint32_t vendorId, uint32_t deviceId, const QString &deviceName) {
+    if (vendorId == 0 && deviceName.isEmpty()) return;
+    m_preferredVendorId = vendorId;
+    m_preferredDeviceId = deviceId;
+    m_preferredDeviceName = deviceName;
+    if (!m_initialized) {
+        m_primaryVendorId = vendorId;
+        if (!deviceName.isEmpty()) {
+            m_primaryGpuName = deviceName;
+        }
+        emit telemetryChanged();
+        return;
+    }
+    // If already initialized and a different GPU was picked on a hybrid laptop, align to Qt's active device
+    if (m_primaryVendorId != vendorId && m_impl && m_impl->instance != VK_NULL_HANDLE) {
+        uint32_t count = 0;
+        if (vkEnumeratePhysicalDevices(m_impl->instance, &count, nullptr) == VK_SUCCESS && count > 0) {
+            std::vector<VkPhysicalDevice> devs(count);
+            vkEnumeratePhysicalDevices(m_impl->instance, &count, devs.data());
+            for (VkPhysicalDevice d : devs) {
+                VkPhysicalDeviceProperties props{};
+                vkGetPhysicalDeviceProperties(d, &props);
+                if (props.vendorID == vendorId && (deviceId == 0 || props.deviceID == deviceId)) {
+                    m_impl->primaryDevice = d;
+                    m_primaryVendorId = props.vendorID;
+                    m_primaryGpuName = QString::fromUtf8(props.deviceName);
+                    refresh();
+                    return;
+                }
+            }
+        }
+    }
 }
 
 void VulkanTelemetry::refresh() {

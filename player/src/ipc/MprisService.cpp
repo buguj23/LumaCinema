@@ -4,9 +4,14 @@
 
 #include <QCoreApplication>
 #include <QDBusConnection>
+#include <QDBusError>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QDebug>
+#include <QGuiApplication>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QUrl>
 
 namespace luma {
@@ -145,15 +150,92 @@ private:
     MprisService *m_svc = nullptr;
 };
 
+QVector<MprisService::InhibitTarget> MprisService::buildInhibitChain(const QString &xdgCurrentDesktop) {
+    const InhibitTarget freedesktop{
+        QStringLiteral("freedesktop"),
+        QStringLiteral("org.freedesktop.ScreenSaver"),
+        QStringLiteral("/org/freedesktop/ScreenSaver"),
+        QStringLiteral("org.freedesktop.ScreenSaver"),
+        QStringLiteral("Inhibit"),
+        QStringLiteral("UnInhibit"),
+        false,
+    };
+    const InhibitTarget kdeLegacy{
+        QStringLiteral("kde-legacy"),
+        QStringLiteral("org.freedesktop.ScreenSaver"),
+        QStringLiteral("/ScreenSaver"),
+        QStringLiteral("org.freedesktop.ScreenSaver"),
+        QStringLiteral("Inhibit"),
+        QStringLiteral("UnInhibit"),
+        false,
+    };
+    const InhibitTarget xfce{
+        QStringLiteral("xfce"),
+        QStringLiteral("org.xfce.ScreenSaver"),
+        QStringLiteral("/org/xfce/ScreenSaver"),
+        QStringLiteral("org.xfce.ScreenSaver"),
+        QStringLiteral("Inhibit"),
+        QStringLiteral("UnInhibit"),
+        false,
+    };
+    const InhibitTarget gnome{
+        QStringLiteral("gnome"),
+        QStringLiteral("org.gnome.SessionManager"),
+        QStringLiteral("/org/gnome/SessionManager"),
+        QStringLiteral("org.gnome.SessionManager"),
+        QStringLiteral("Inhibit"),
+        QStringLiteral("Uninhibit"),
+        true,
+    };
+
+    const QString desktop = xdgCurrentDesktop.toUpper();
+    if (desktop.contains(QStringLiteral("XFCE"))) {
+        return {xfce, freedesktop, kdeLegacy, gnome};
+    }
+    if (desktop.contains(QStringLiteral("GNOME"))
+        || desktop.contains(QStringLiteral("UNITY"))
+        || desktop.contains(QStringLiteral("CINNAMON"))
+        || desktop.contains(QStringLiteral("BUDGIE"))
+        || desktop.contains(QStringLiteral("COSMIC"))) {
+        return {freedesktop, gnome, kdeLegacy, xfce};
+    }
+    // Canonical freedesktop v0.1 path FIRST (works on KDE Plasma, GNOME, MATE, Cinnamon, Sway/Hyprland/Niri proxies),
+    // followed by legacy KDE <4.11.8 path, XFCE native, and GNOME SessionManager.
+    return {freedesktop, kdeLegacy, xfce, gnome};
+}
+
 MprisService::MprisService(MpvPlayerController *player, QObject *parent)
-    : QObject(parent), m_player(player) {
+    : QObject(parent)
+    , m_player(player)
+    , m_inhibitChain(buildInhibitChain(qEnvironmentVariable("XDG_CURRENT_DESKTOP"))) {
     new MprisRootAdaptor(this);
     new MprisPlayerAdaptor(player, this);
 
+    m_xdgResetTimer.setInterval(45000);
+    m_xdgResetTimer.setSingleShot(false);
+    connect(&m_xdgResetTimer, &QTimer::timeout, this, &MprisService::onXdgScreensaverTick);
+
     auto bus = QDBusConnection::sessionBus();
     if (bus.isConnected()) {
-        if (bus.registerService(QStringLiteral("org.mpris.MediaPlayer2.lumacinema"))) {
-            m_registered = bus.registerObject(QStringLiteral("/org/mpris/MediaPlayer2"), this);
+        // LNX-17: ALWAYS register the /org/mpris/MediaPlayer2 object FIRST regardless of well-known
+        // name contention, then claim org.mpris.MediaPlayer2.lumacinema (primary) or
+        // org.mpris.MediaPlayer2.lumacinema.instance<pid> (MPRIS v2 multi-instance spec) so
+        // --new-instance windows stay controllable even after the primary window exits!
+        m_registered = bus.registerObject(QStringLiteral("/org/mpris/MediaPlayer2"), this);
+        if (m_registered) {
+            const QString primaryName = QStringLiteral("org.mpris.MediaPlayer2.lumacinema");
+            if (bus.registerService(primaryName)) {
+                m_serviceName = primaryName;
+            } else {
+                const QString instName = QStringLiteral("org.mpris.MediaPlayer2.lumacinema.instance%1")
+                                             .arg(QCoreApplication::applicationPid());
+                if (bus.registerService(instName)) {
+                    m_serviceName = instName;
+                } else {
+                    qWarning() << "[LumaCinema][MPRIS] Failed to claim D-Bus service name:"
+                               << primaryName << "or" << instName;
+                }
+            }
         }
     }
 
@@ -169,14 +251,18 @@ MprisService::MprisService(MpvPlayerController *player, QObject *parent)
 
 MprisService::~MprisService() {
     m_wantInhibit = false;
-    if (m_inhibitCookie != 0) {
-        sendUnInhibit(m_inhibitCookie);
+    stopXdgScreensaverFallback();
+    if (m_inhibitCookie != 0 && m_activeInhibitTarget >= 0) {
+        sendUnInhibit(m_activeInhibitTarget, m_inhibitCookie, true);
         m_inhibitCookie = 0;
+        m_activeInhibitTarget = -1;
     }
     if (m_registered) {
         auto bus = QDBusConnection::sessionBus();
         bus.unregisterObject(QStringLiteral("/org/mpris/MediaPlayer2"));
-        bus.unregisterService(QStringLiteral("org.mpris.MediaPlayer2.lumacinema"));
+        if (!m_serviceName.isEmpty()) {
+            bus.unregisterService(m_serviceName);
+        }
     }
 }
 
@@ -258,57 +344,165 @@ void MprisService::onAudioChanged() {
     emitPropertiesChanged(QStringLiteral("org.mpris.MediaPlayer2.Player"), changed);
 }
 
-void MprisService::sendUnInhibit(uint32_t cookie) {
-    if (cookie == 0) return;
+void MprisService::setInhibitState(const QString &state) {
+    if (m_inhibitState != state) {
+        m_inhibitState = state;
+        emit screenInhibitStateChanged();
+    }
+}
+
+void MprisService::sendUnInhibit(int targetIndex, uint32_t cookie, bool blocking) {
+    if (cookie == 0 || targetIndex < 0 || targetIndex >= m_inhibitChain.size()) return;
     auto bus = QDBusConnection::sessionBus();
     if (!bus.isConnected()) return;
+    const InhibitTarget &target = m_inhibitChain.at(targetIndex);
     QDBusMessage call = QDBusMessage::createMethodCall(
-        QStringLiteral("org.freedesktop.ScreenSaver"),
-        QStringLiteral("/ScreenSaver"),
-        QStringLiteral("org.freedesktop.ScreenSaver"),
-        QStringLiteral("UnInhibit"));
+        target.service, target.path, target.interface, target.uninhibitMethod);
     call << cookie;
-    bus.asyncCall(call);
+    if (blocking) {
+        bus.call(call, QDBus::Block, 300);
+    } else {
+        bus.asyncCall(call);
+    }
+}
+
+void MprisService::onXdgScreensaverTick() {
+    if (!m_wantInhibit) {
+        stopXdgScreensaverFallback();
+        return;
+    }
+    const QString exe = QStandardPaths::findExecutable(QStringLiteral("xdg-screensaver"));
+    if (exe.isEmpty()) {
+        stopXdgScreensaverFallback();
+        setInhibitState(QStringLiteral("unavailable"));
+        return;
+    }
+    QProcess::startDetached(exe, {QStringLiteral("reset")});
+}
+
+void MprisService::startXdgScreensaverFallback() {
+    const QString platform = QGuiApplication::platformName();
+    const bool isX11 = platform == QStringLiteral("xcb")
+        || (!qEnvironmentVariableIsEmpty("DISPLAY") && qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY"));
+    if (!isX11) {
+        setInhibitState(QStringLiteral("unavailable"));
+        return;
+    }
+    const QString exe = QStandardPaths::findExecutable(QStringLiteral("xdg-screensaver"));
+    if (exe.isEmpty()) {
+        setInhibitState(QStringLiteral("unavailable"));
+        return;
+    }
+    if (!m_xdgResetTimer.isActive()) {
+        QProcess::startDetached(exe, {QStringLiteral("reset")});
+        m_xdgResetTimer.start();
+    }
+    setInhibitState(QStringLiteral("inhibited:xdg-screensaver"));
+}
+
+void MprisService::stopXdgScreensaverFallback() {
+    if (m_xdgResetTimer.isActive()) {
+        m_xdgResetTimer.stop();
+    }
+}
+
+void MprisService::tryNextInhibitTarget(int targetIndex) {
+    if (!m_wantInhibit) {
+        m_inhibitInFlight = false;
+        setInhibitState(QStringLiteral("idle"));
+        return;
+    }
+    auto bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected() || targetIndex < 0 || targetIndex >= m_inhibitChain.size()) {
+        m_inhibitInFlight = false;
+        if (!m_loggedAllTargetsFailed) {
+            m_loggedAllTargetsFailed = true;
+            qWarning() << "[LumaCinema][IdleInhibit] All D-Bus ScreenSaver inhibit targets failed;"
+                       << "trying X11 xdg-screensaver fallback (Wayland relies on zwp_idle_inhibit_manager_v1).";
+        }
+        startXdgScreensaverFallback();
+        return;
+    }
+
+    m_inhibitInFlight = true;
+    const InhibitTarget &target = m_inhibitChain.at(targetIndex);
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        target.service, target.path, target.interface, target.inhibitMethod);
+    if (target.gnomeSignature) {
+        // org.gnome.SessionManager.Inhibit(app_id, toplevel_xid, reason, flags=8 [GSM_INHIBITOR_FLAG_IDLE])
+        const uint32_t xid = m_window ? static_cast<uint32_t>(m_window->winId()) : 0u;
+        call << QStringLiteral("io.lumacinema.LumaCinema")
+             << xid
+             << QStringLiteral("Playing video")
+             << static_cast<uint32_t>(8u);
+    } else {
+        call << QStringLiteral("LumaCinema") << QStringLiteral("Playing video");
+    }
+
+    QDBusPendingCall pending = bus.asyncCall(call);
+    auto *watcher = new QDBusPendingCallWatcher(pending, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, targetIndex](QDBusPendingCallWatcher *w) {
+        QDBusPendingReply<uint32_t> reply = *w;
+        w->deleteLater();
+
+        if (reply.isValid()) {
+            const uint32_t cookie = reply.value();
+            m_inhibitInFlight = false;
+            if (m_wantInhibit && cookie != 0) {
+                m_inhibitCookie = cookie;
+                m_activeInhibitTarget = targetIndex;
+                m_loggedAllTargetsFailed = false;
+                stopXdgScreensaverFallback();
+                setInhibitState(QStringLiteral("inhibited:") + m_inhibitChain.at(targetIndex).name);
+            } else if (cookie != 0) {
+                // User already paused/stopped while Inhibit was in-flight -> release on the EXACT target that issued it!
+                sendUnInhibit(targetIndex, cookie);
+                setInhibitState(QStringLiteral("idle"));
+            } else {
+                tryNextInhibitTarget(targetIndex + 1);
+            }
+            return;
+        }
+
+        const QDBusError err = reply.error();
+        if (!m_loggedAllTargetsFailed) {
+            qWarning() << "[LumaCinema][IdleInhibit] D-Bus inhibit failed on"
+                       << m_inhibitChain.at(targetIndex).name
+                       << "(" << m_inhibitChain.at(targetIndex).service
+                       << m_inhibitChain.at(targetIndex).path << "):"
+                       << err.name() << err.message();
+        }
+        tryNextInhibitTarget(targetIndex + 1);
+    });
 }
 
 void MprisService::updateScreenSaverInhibit(bool playing) {
     m_wantInhibit = playing;
-    auto bus = QDBusConnection::sessionBus();
-    if (!bus.isConnected()) return;
 
-    // Proper in-flight state machine: NEVER issues duplicate concurrent Inhibit calls
-    // and immediately UnInhibits if paused before the async reply arrives!
+    // Proper in-flight state machine: NEVER issues duplicate concurrent Inhibit calls,
+    // walks the multi-DE D-Bus chain (standard freedesktop -> KDE legacy -> XFCE -> GNOME),
+    // falls back to X11 xdg-screensaver reset timer if all D-Bus targets fail,
+    // and immediately UnInhibits on the exact issuing target if paused before reply arrives.
     if (playing) {
-        if (m_inhibitCookie != 0 || m_inhibitInFlight) {
+        if (m_inhibitCookie != 0 || m_inhibitInFlight || m_xdgResetTimer.isActive()) {
             return;
         }
-        m_inhibitInFlight = true;
-        QDBusMessage call = QDBusMessage::createMethodCall(
-            QStringLiteral("org.freedesktop.ScreenSaver"),
-            QStringLiteral("/ScreenSaver"),
-            QStringLiteral("org.freedesktop.ScreenSaver"),
-            QStringLiteral("Inhibit"));
-        call << QStringLiteral("LumaCinema") << QStringLiteral("Playing video");
-        QDBusPendingCall pending = bus.asyncCall(call);
-        auto *watcher = new QDBusPendingCallWatcher(pending, this);
-        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
-            m_inhibitInFlight = false;
-            QDBusPendingReply<uint32_t> reply = *w;
-            if (reply.isValid()) {
-                const uint32_t cookie = reply.value();
-                if (m_wantInhibit) {
-                    m_inhibitCookie = cookie;
-                } else {
-                    // User already paused/stopped while Inhibit was in-flight -> release immediately!
-                    sendUnInhibit(cookie);
-                }
-            }
-            w->deleteLater();
-        });
-    } else if (m_inhibitCookie != 0) {
-        const uint32_t cookie = m_inhibitCookie;
-        m_inhibitCookie = 0;
-        sendUnInhibit(cookie);
+        auto bus = QDBusConnection::sessionBus();
+        if (!bus.isConnected()) {
+            startXdgScreensaverFallback();
+            return;
+        }
+        tryNextInhibitTarget(0);
+    } else {
+        stopXdgScreensaverFallback();
+        if (m_inhibitCookie != 0 && m_activeInhibitTarget >= 0) {
+            const uint32_t cookie = m_inhibitCookie;
+            const int targetIdx = m_activeInhibitTarget;
+            m_inhibitCookie = 0;
+            m_activeInhibitTarget = -1;
+            sendUnInhibit(targetIdx, cookie);
+        }
+        setInhibitState(QStringLiteral("idle"));
     }
 }
 

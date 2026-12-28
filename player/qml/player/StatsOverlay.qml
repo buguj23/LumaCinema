@@ -13,18 +13,19 @@ Rectangle {
     border.color: viewfinderMode ? "#40e8b44c" : "#34ffffff"
     Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
 
+    property bool foreground: true
     property bool viewfinderMode: false
     property string aspectGuide: "off" // off | 2.39 | 1.85 | 4:3
 
     signal closeRequested()
     signal aspectGuidePicked(string guide)
 
-    readonly property bool wantAudioMeter: visible && viewfinderMode && Player.hasMedia && !Player.paused
+    readonly property bool wantAudioMeter: foreground && visible && viewfinderMode && Player.hasMedia && !Player.paused && PipeWire && PipeWire.spectrumEnabled
 
     function syncAudioMeter() {
         if (!PipeWire) return
         if (wantAudioMeter) PipeWire.setSpectrumActive(true)
-        else if (!Player.isAudioOnly) PipeWire.setSpectrumActive(false)
+        else if (!Player.isAudioOnly || !foreground) PipeWire.setSpectrumActive(false)
     }
 
     onWantAudioMeterChanged: syncAudioMeter()
@@ -214,7 +215,7 @@ Rectangle {
                    : (((Player.mediaInfo.videoCodec || "-").toUpperCase())
                       + ((Player.mediaInfo.bitDepth || 0) >= 10 ? (" " + Player.mediaInfo.bitDepth + "-bit") : "")
                       + " · " + (Player.mediaInfo.width || 0) + "×" + (Player.mediaInfo.height || 0)
-                      + " · " + (Player.hwdecActive || "sw")
+                      + " · " + Player.hwdecDisplayLabel
                       + (Player.mediaInfo.pixelFormat ? (" (" + Player.mediaInfo.pixelFormat + ")") : ""))
             }
             StatRow {
@@ -363,7 +364,7 @@ Rectangle {
             }
             StatRow {
                 k: "渲染 / 显存"
-                v: (Player.directHdrActive ? "Vulkan Direct HDR" : ("libmpv " + (Player.hwdecActive || "sw")))
+                v: (Player.directHdrActive ? "Vulkan Direct HDR" : ("libmpv · " + Player.hwdecDisplayLabel))
                    + (Vulkan.vramTotalMB > 0 ? (" · " + Math.round(Vulkan.vramUsedMB) + " MB") : "")
             }
 

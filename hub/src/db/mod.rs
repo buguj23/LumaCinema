@@ -1,14 +1,19 @@
-use crate::keyring::{KEYRING_SENTINEL_PREFIX, SecretStore, default_store, make_source_key};
+use crate::keyring::{
+    KEYRING_SENTINEL_PREFIX, MEMORY_SECRET_SENTINEL_PREFIX, SecretStore, default_store,
+    make_source_key,
+};
 mod cursor;
 use cursor::MEDIA_SELECT_COLUMNS;
-pub use cursor::{MediaCursor, MediaPageRequest, MediaSort};
-use rusqlite::{Connection, OpenFlags, params};
+pub use cursor::{HistoryCursor, HistoryPageRequest, MediaCursor, MediaPageRequest, MediaSort};
+use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+pub const MAX_LIBRARY_PAGE_LIMIT: usize = 2000;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,8 +86,6 @@ pub struct MediaSummary {
     #[serde(default)]
     pub is_extra: bool,
     #[serde(default)]
-    pub overview: String,
-    #[serde(default)]
     pub rating: f64,
     #[serde(default)]
     pub clearlogo_path: String,
@@ -114,7 +117,6 @@ impl From<&MediaItem> for MediaSummary {
             backdrop_path: item.backdrop_path.clone(),
             source_id: item.source_id,
             is_extra: item.is_extra,
-            overview: item.overview.clone(),
             rating: item.rating,
             clearlogo_path: item.clearlogo_path.clone(),
             accent_color: item.accent_color.clone(),
@@ -161,6 +163,18 @@ pub struct TicketItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ArtworkPatch {
+    pub path: String,
+    pub poster_path: String,
+    pub backdrop_path: String,
+    pub clearlogo_path: String,
+    pub accent_color: String,
+    pub badges: Vec<String>,
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteSource {
     pub id: i64,
     pub name: String,
@@ -170,8 +184,17 @@ pub struct RemoteSource {
     #[serde(skip_serializing)]
     pub secret: String,
     pub has_secret: bool,
+    /// Where the secret is stored: `"none"`, `"keyring"`, `"memory"` (session-only RAM, never written to SQLite), or `"plaintext_fallback"`.
+    pub secret_storage: String,
     pub online: bool,
     pub last_error: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceAddOutcome {
+    pub id: i64,
+    pub secret_storage: String,
+    pub keyring_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,7 +340,52 @@ fn is_bitdepth_badge(s: &str) -> bool {
 }
 
 const READ_POOL_SIZE: usize = 4;
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
+
+/// Deterministic perceptual Oklab Hue sorting key matching `MediaLibraryModel::oklabSpectrumKey`:
+/// - Valid chromatic `#RRGGBB`: hue in `[0.0, 360.0)` (red -> amber -> green -> cyan -> blue -> violet)
+/// - Low-chroma / monochrome (`C < 0.028`): `400.0 + (1.0 - L) * 100.0`
+/// - Missing / invalid color: `1000.0` (sorted gracefully at the tail)
+pub fn oklab_spectrum_key(hex: &str) -> f64 {
+    let h = hex.trim();
+    if h.len() < 7 || !h.starts_with('#') {
+        return 1000.0;
+    }
+    let Ok(r8) = u8::from_str_radix(&h[1..3], 16) else {
+        return 1000.0;
+    };
+    let Ok(g8) = u8::from_str_radix(&h[3..5], 16) else {
+        return 1000.0;
+    };
+    let Ok(b8) = u8::from_str_radix(&h[5..7], 16) else {
+        return 1000.0;
+    };
+    let to_lin = |c: f64| -> f64 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let r = to_lin(f64::from(r8) / 255.0);
+    let g = to_lin(f64::from(g8) / 255.0);
+    let b = to_lin(f64::from(b8) / 255.0);
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    let l_ok = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+    let a_ok = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+    let b_ok = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+    let chroma = a_ok.hypot(b_ok);
+    if chroma < 0.028 {
+        return 400.0 + (1.0 - l_ok) * 100.0;
+    }
+    let mut hue_deg = b_ok.atan2(a_ok).to_degrees();
+    if hue_deg < 0.0 {
+        hue_deg += 360.0;
+    }
+    hue_deg
+}
 
 fn compute_is_uhd_hdr(spec_flags: i64) -> i64 {
     if (spec_flags & (SPEC_4K | SPEC_HDR | SPEC_DV)) != 0 {
@@ -362,9 +430,26 @@ pub fn is_forbidden_scan_root(norm_root: &str) -> bool {
 pub struct LibraryDb {
     conn: Arc<Mutex<Connection>>,
     read_pool: Arc<Vec<Mutex<Connection>>>,
+    slow_reader: Arc<Option<Mutex<Connection>>>,
     read_rr: Arc<AtomicUsize>,
+    cached_item_count: Arc<AtomicI64>,
     has_trigram_fts: bool,
     secret_store: Arc<dyn SecretStore>,
+    /// Session-only RAM credentials used when Secret Service / `secret-tool` is unavailable (LNX-07).
+    /// Prevents silently persisting plaintext passwords into SQLite!
+    memory_secrets: Arc<Mutex<HashMap<String, String>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySnapshot {
+    pub path: String,
+    pub title: String,
+    pub last_played_at: String,
+    pub resume_sec: f64,
+    pub duration_sec: f64,
+    pub is_watched: bool,
+    pub source_id: i64,
 }
 
 #[derive(Debug, Default)]
@@ -409,6 +494,39 @@ impl LibraryDb {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    fn lock_slow_reader(&self) -> MutexGuard<'_, Connection> {
+        if let Some(sr) = self.slow_reader.as_ref() {
+            return sr.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        self.lock_reader()
+    }
+
+    fn refresh_cached_item_count_with(&self, conn: &Connection) -> i64 {
+        let count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        self.cached_item_count.store(count, Ordering::Relaxed);
+        count
+    }
+
+    pub(super) fn should_fallback_to_like(&self, query: Option<&str>) -> bool {
+        let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if !self.has_trigram_fts {
+            return true;
+        }
+        // With trigram FTS5, clean alphanumeric >=3 char queries already perform exact substring
+        // matching; only fall back to LIKE if punctuation separators (e.g. '-', '.', '_') could
+        // differ between the query and normalized title.
+        q.chars()
+            .any(|c| !c.is_alphanumeric() && !c.is_whitespace())
+    }
+
     pub fn checkpoint_wal(&self) -> rusqlite::Result<()> {
         let conn = self.lock_conn();
         conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);")
@@ -420,9 +538,28 @@ impl LibraryDb {
         self
     }
 
+    fn classify_secret_storage(stored: &str) -> String {
+        if stored.is_empty() {
+            "none".to_string()
+        } else if stored.starts_with(KEYRING_SENTINEL_PREFIX) {
+            "keyring".to_string()
+        } else if stored.starts_with(MEMORY_SECRET_SENTINEL_PREFIX) {
+            "memory".to_string()
+        } else {
+            "plaintext_fallback".to_string()
+        }
+    }
+
     fn resolve_stored_secret(&self, stored: &str) -> String {
         if let Some(key) = stored.strip_prefix(KEYRING_SENTINEL_PREFIX) {
             self.secret_store.lookup(key).unwrap_or_default()
+        } else if let Some(key) = stored.strip_prefix(MEMORY_SECRET_SENTINEL_PREFIX) {
+            self.memory_secrets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .cloned()
+                .unwrap_or_default()
         } else {
             stored.to_string()
         }
@@ -496,6 +633,7 @@ impl LibraryDb {
                 rating REAL NOT NULL DEFAULT 0.0,
                 clearlogo_path TEXT NOT NULL DEFAULT '',
                 accent_color TEXT NOT NULL DEFAULT '',
+                oklab_hue REAL NOT NULL DEFAULT 1000.0,
                 genres_json TEXT NOT NULL DEFAULT '[]',
                 director TEXT NOT NULL DEFAULT '',
                 studio TEXT NOT NULL DEFAULT '',
@@ -603,6 +741,7 @@ impl LibraryDb {
                 "ALTER TABLE media_items ADD COLUMN rating REAL NOT NULL DEFAULT 0.0",
                 "ALTER TABLE media_items ADD COLUMN clearlogo_path TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE media_items ADD COLUMN accent_color TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE media_items ADD COLUMN oklab_hue REAL NOT NULL DEFAULT 1000.0",
                 "ALTER TABLE media_items ADD COLUMN spec_flags INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE media_items ADD COLUMN is_uhd_hdr INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE media_items ADD COLUMN mtime_sec INTEGER NOT NULL DEFAULT 0",
@@ -689,6 +828,29 @@ impl LibraryDb {
                     upd.execute(params![id, fname])?;
                 }
             }
+            // Backfill oklab_hue for migrated rows with existing accent_color (P2-03)
+            let mut missing_hue: Vec<(i64, f64)> = Vec::new();
+            if let Ok(mut stmt) = tx.prepare(
+                "SELECT id, accent_color FROM media_items WHERE accent_color != '' AND oklab_hue >= 999.5",
+            ) && let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (id, ac) in rows.flatten() {
+                    let hue = oklab_spectrum_key(&ac);
+                    if hue < 999.5 {
+                        missing_hue.push((id, hue));
+                    }
+                }
+            }
+            if !missing_hue.is_empty()
+                && let Ok(mut upd) =
+                    tx.prepare("UPDATE media_items SET oklab_hue = ?2 WHERE id = ?1")
+            {
+                for (id, hue) in missing_hue {
+                    upd.execute(params![id, hue])?;
+                }
+            }
+
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -702,6 +864,7 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_media_updated ON media_items(updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_media_spec_flags ON media_items(spec_flags);
             CREATE INDEX IF NOT EXISTS idx_media_uhd_hdr ON media_items(is_uhd_hdr);
+            CREATE INDEX IF NOT EXISTS idx_media_oklab_hue ON media_items(is_extra ASC, oklab_hue ASC, id ASC);
             CREATE INDEX IF NOT EXISTS idx_media_list_order ON media_items(is_extra ASC, updated_at DESC, size_bytes DESC);
             "#,
         )?;
@@ -756,14 +919,24 @@ impl LibraryDb {
             let _ = conn.execute("INSERT INTO media_fts(media_fts) VALUES('rebuild')", []);
         }
 
-        // Secondary trigram FTS5 index for O(log N) CJK / substring search (e.g. "超时空", "かぐや")
-        let tri_existed = conn
-            .prepare("SELECT title FROM media_fts_trigram LIMIT 0")
+        // Secondary trigram FTS5 index for O(log N) CJK & ASCII substring search (e.g. "超时空", "nter", "S03E09")
+        let tri_ok = conn
+            .prepare("SELECT season_episode FROM media_fts_trigram LIMIT 0")
             .is_ok();
+        if !tri_ok {
+            let _ = conn.execute_batch(
+                r#"
+                DROP TRIGGER IF EXISTS media_tri_ai;
+                DROP TRIGGER IF EXISTS media_tri_au;
+                DROP TRIGGER IF EXISTS media_tri_ad;
+                DROP TABLE IF EXISTS media_fts_trigram;
+                "#,
+            );
+        }
         let tri_setup_ok = conn.execute_batch(
             r#"
             CREATE VIRTUAL TABLE IF NOT EXISTS media_fts_trigram USING fts5(
-                title, file_name, badges_json, content='media_items', content_rowid='id', tokenize='trigram'
+                title, file_name, badges_json, season_episode, content='media_items', content_rowid='id', tokenize='trigram'
             );
 
             DROP TRIGGER IF EXISTS media_tri_ai;
@@ -771,28 +944,28 @@ impl LibraryDb {
             DROP TRIGGER IF EXISTS media_tri_ad;
 
             CREATE TRIGGER media_tri_ai AFTER INSERT ON media_items BEGIN
-                INSERT INTO media_fts_trigram(rowid, title, file_name, badges_json)
-                VALUES (new.id, new.title, new.file_name, new.badges_json);
+                INSERT INTO media_fts_trigram(rowid, title, file_name, badges_json, season_episode)
+                VALUES (new.id, new.title, new.file_name, new.badges_json, COALESCE(new.season_episode, ''));
             END;
 
-            CREATE TRIGGER media_tri_au AFTER UPDATE OF title, file_name, badges_json ON media_items BEGIN
-                INSERT INTO media_fts_trigram(media_fts_trigram, rowid, title, file_name, badges_json)
-                VALUES('delete', old.id, old.title, old.file_name, old.badges_json);
-                INSERT INTO media_fts_trigram(rowid, title, file_name, badges_json)
-                VALUES (new.id, new.title, new.file_name, new.badges_json);
+            CREATE TRIGGER media_tri_au AFTER UPDATE OF title, file_name, badges_json, season_episode ON media_items BEGIN
+                INSERT INTO media_fts_trigram(media_fts_trigram, rowid, title, file_name, badges_json, season_episode)
+                VALUES('delete', old.id, old.title, old.file_name, old.badges_json, COALESCE(old.season_episode, ''));
+                INSERT INTO media_fts_trigram(rowid, title, file_name, badges_json, season_episode)
+                VALUES (new.id, new.title, new.file_name, new.badges_json, COALESCE(new.season_episode, ''));
             END;
 
             CREATE TRIGGER media_tri_ad AFTER DELETE ON media_items BEGIN
-                INSERT INTO media_fts_trigram(media_fts_trigram, rowid, title, file_name, badges_json)
-                VALUES('delete', old.id, old.title, old.file_name, old.badges_json);
+                INSERT INTO media_fts_trigram(media_fts_trigram, rowid, title, file_name, badges_json, season_episode)
+                VALUES('delete', old.id, old.title, old.file_name, old.badges_json, COALESCE(old.season_episode, ''));
             END;
             "#,
         ).is_ok();
         let has_trigram_fts = tri_setup_ok
             && conn
-                .prepare("SELECT title FROM media_fts_trigram LIMIT 0")
+                .prepare("SELECT season_episode FROM media_fts_trigram LIMIT 0")
                 .is_ok();
-        if has_trigram_fts && !tri_existed {
+        if has_trigram_fts && !tri_ok {
             let _ = conn.execute(
                 "INSERT INTO media_fts_trigram(media_fts_trigram) VALUES('rebuild')",
                 [],
@@ -888,28 +1061,48 @@ impl LibraryDb {
         }
 
         // Open dedicated WAL read-only connection pool so concurrent UI/MCP reads never block
-        // behind background scan writes or progress updates.
+        // behind background scan writes or progress updates, plus one isolated slow_reader for
+        // bounded LIKE fallback queries so they can never starve fast list/history reads.
         let mut readers = Vec::with_capacity(READ_POOL_SIZE);
+        let mut slow_reader = None;
         if db_path != Path::new(":memory:") {
             let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let configure_reader = |rconn: &Connection| {
+                let _ = rconn.pragma_update(None, "query_only", "ON");
+                let _ = rconn.pragma_update(None, "busy_timeout", 5000);
+                let _ = rconn.pragma_update(None, "temp_store", "MEMORY");
+                let _ = rconn.pragma_update(None, "cache_size", -16000);
+                let _ = rconn.pragma_update(None, "mmap_size", 134217728i64);
+            };
             for _ in 0..READ_POOL_SIZE {
                 if let Ok(rconn) = Connection::open_with_flags(db_path, ro_flags) {
-                    let _ = rconn.pragma_update(None, "query_only", "ON");
-                    let _ = rconn.pragma_update(None, "busy_timeout", 5000);
-                    let _ = rconn.pragma_update(None, "temp_store", "MEMORY");
-                    let _ = rconn.pragma_update(None, "cache_size", -16000);
-                    let _ = rconn.pragma_update(None, "mmap_size", 134217728i64);
+                    configure_reader(&rconn);
                     readers.push(Mutex::new(rconn));
                 }
             }
+            if let Ok(sconn) = Connection::open_with_flags(db_path, ro_flags) {
+                configure_reader(&sconn);
+                slow_reader = Some(Mutex::new(sconn));
+            }
         }
+
+        let initial_item_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             read_pool: Arc::new(readers),
+            slow_reader: Arc::new(slow_reader),
             read_rr: Arc::new(AtomicUsize::new(0)),
+            cached_item_count: Arc::new(AtomicI64::new(initial_item_count)),
             has_trigram_fts,
             secret_store: default_store(),
+            memory_secrets: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -989,10 +1182,9 @@ impl LibraryDb {
             source_id: row.get(15)?,
             is_watched: row.get::<_, i64>(16)? != 0,
             is_extra: row.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0,
-            overview: row.get::<_, Option<String>>(18)?.unwrap_or_default(),
-            rating: row.get::<_, Option<f64>>(19)?.unwrap_or(0.0),
-            clearlogo_path: row.get::<_, Option<String>>(20)?.unwrap_or_default(),
-            accent_color: row.get::<_, Option<String>>(21)?.unwrap_or_default(),
+            rating: row.get::<_, Option<f64>>(18)?.unwrap_or(0.0),
+            clearlogo_path: row.get::<_, Option<String>>(19)?.unwrap_or_default(),
+            accent_color: row.get::<_, Option<String>>(20)?.unwrap_or_default(),
             details_loaded: false,
         })
     }
@@ -1034,14 +1226,14 @@ impl LibraryDb {
                 INSERT INTO media_items (
                     path, title, year, season_episode, container, badges_json, spec_flags, is_uhd_hdr,
                     size_bytes, mtime_sec, folder_root, poster_path, backdrop_path, is_extra, file_name,
-                    overview, rating, clearlogo_path, accent_color,
+                    overview, rating, clearlogo_path, accent_color, oklab_hue,
                     genres_json, director, studio, actors_json, tmdb_id, imdb_id,
                     enrichment_done, updated_at
                 )
                 VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                     ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                    ?16, ?17, ?18, ?19,
+                    ?16, ?17, ?18, ?19, ?28,
                     ?20, ?21, ?22, ?23, ?24, ?25,
                     0, ?26
                 )
@@ -1066,6 +1258,7 @@ impl LibraryDb {
                     rating = CASE WHEN excluded.rating > 0.0 THEN excluded.rating ELSE media_items.rating END,
                     clearlogo_path = CASE WHEN excluded.clearlogo_path != '' THEN excluded.clearlogo_path ELSE media_items.clearlogo_path END,
                     accent_color = CASE WHEN ?27 = 1 THEN excluded.accent_color WHEN excluded.accent_color != '' THEN excluded.accent_color ELSE media_items.accent_color END,
+                    oklab_hue = CASE WHEN ?27 = 1 THEN excluded.oklab_hue WHEN excluded.accent_color != '' THEN excluded.oklab_hue ELSE media_items.oklab_hue END,
                     genres_json = CASE WHEN excluded.genres_json != '[]' THEN excluded.genres_json ELSE media_items.genres_json END,
                     director = CASE WHEN excluded.director != '' THEN excluded.director ELSE media_items.director END,
                     studio = CASE WHEN excluded.studio != '' THEN excluded.studio ELSE media_items.studio END,
@@ -1133,6 +1326,7 @@ impl LibraryDb {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_string();
+                let oklab_hue = oklab_spectrum_key(&item.accent_color);
                 stmt.execute(params![
                     item.path,
                     item.title,
@@ -1160,7 +1354,8 @@ impl LibraryDb {
                     item.tmdb_id,
                     item.imdb_id,
                     now,
-                    if file_replaced { 1 } else { 0 }
+                    if file_replaced { 1 } else { 0 },
+                    oklab_hue
                 ])?;
                 seen.insert(item.path.clone());
             }
@@ -1234,6 +1429,7 @@ impl LibraryDb {
         }
 
         tx.commit()?;
+        self.refresh_cached_item_count_with(&conn);
         Ok((items.len(), pruned))
     }
 
@@ -1354,10 +1550,12 @@ impl LibraryDb {
         if clean.is_empty() || still_path.is_empty() {
             return Ok(());
         }
+        let ac_str = accent_color.unwrap_or("");
+        let hue = oklab_spectrum_key(ac_str);
         let conn = self.lock_conn();
         let affected = conn.execute(
-            "UPDATE media_items SET poster_path = ?2, backdrop_path = ?2, accent_color = CASE WHEN ?3 != '' THEN ?3 ELSE accent_color END WHERE path = ?1",
-            params![&clean, still_path, accent_color.unwrap_or("")],
+            "UPDATE media_items SET poster_path = ?2, backdrop_path = ?2, accent_color = CASE WHEN ?3 != '' THEN ?3 ELSE accent_color END, oklab_hue = CASE WHEN ?3 != '' THEN ?4 ELSE oklab_hue END WHERE path = ?1",
+            params![&clean, still_path, ac_str, hue],
         )?;
         if affected == 0 && Path::new(&clean).is_file() {
             let title = Path::new(&clean)
@@ -1379,11 +1577,50 @@ impl LibraryDb {
                 .unwrap_or(0);
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
             conn.execute(
-                "INSERT INTO media_items (path, title, container, badges_json, size_bytes, folder_root, poster_path, backdrop_path, accent_color, source_id, is_extra, file_name, updated_at) VALUES (?1, ?2, ?3, '[]', ?4, '', ?5, ?5, ?6, 0, 0, ?7, ?8)",
-                params![&clean, title, ext, size_bytes, still_path, accent_color.unwrap_or(""), fname, now],
+                "INSERT INTO media_items (path, title, container, badges_json, size_bytes, folder_root, poster_path, backdrop_path, accent_color, oklab_hue, source_id, is_extra, file_name, updated_at) VALUES (?1, ?2, ?3, '[]', ?4, '', ?5, ?5, ?6, ?9, 0, 0, ?7, ?8)",
+                params![&clean, title, ext, size_bytes, still_path, ac_str, fname, now, hue],
             )?;
         }
         Ok(())
+    }
+
+    /// Lightweight batch lookup of artwork/metadata fields by path (P2-01):
+    /// lets clients patch newly generated thumbnails in-place without collapsing paged scroll windows!
+    pub fn get_artwork_by_paths(&self, paths: &[String]) -> rusqlite::Result<Vec<ArtworkPatch>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_reader();
+        let mut out = Vec::with_capacity(paths.len().min(4000));
+        for chunk in paths.chunks(400) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT path, poster_path, backdrop_path, clearlogo_path, accent_color, badges_json, duration_sec \
+                 FROM media_items WHERE path IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(params_vec.as_slice(), |row| {
+                let badges_json: String = row.get(5)?;
+                let badges: Vec<String> = serde_json::from_str(&badges_json).unwrap_or_default();
+                Ok(ArtworkPatch {
+                    path: row.get(0)?,
+                    poster_path: row.get(1)?,
+                    backdrop_path: row.get(2)?,
+                    clearlogo_path: row.get(3)?,
+                    accent_color: row.get(4)?,
+                    badges,
+                    duration_sec: row.get(6)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn update_probed_metadata(
@@ -1434,9 +1671,10 @@ impl LibraryDb {
             );
         }
         if let Some(ac) = accent_color.filter(|s| !s.is_empty()) {
+            let hue = oklab_spectrum_key(ac);
             tx.execute(
-                "UPDATE media_items SET accent_color = ?2 WHERE path = ?1",
-                params![&clean, ac],
+                "UPDATE media_items SET accent_color = ?2, oklab_hue = ?3 WHERE path = ?1",
+                params![&clean, ac, hue],
             )?;
         }
         if let Some(dur) = duration_sec.filter(|d| d.is_finite() && *d > 0.5) {
@@ -1572,7 +1810,7 @@ impl LibraryDb {
         }
 
         if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-            // Split on ANY non-alphanumeric separator (e.g. '-', '.', '_') to match SQLite FTS5 unicode61 tokenization!
+            // Split on whitespace for trigram/LIKE tokens, and on non-alphanumeric for legacy unicode61 FTS5.
             let fts_tokens: Vec<String> = q
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|w| !w.is_empty())
@@ -1584,29 +1822,47 @@ impl LibraryDb {
                 .map(|w| w.replace('"', ""))
                 .filter(|w| !w.is_empty())
                 .collect();
-            let has_short_non_ascii = !q.is_ascii()
-                && raw_tokens
-                    .iter()
-                    .any(|w| !w.is_ascii() && w.chars().count() < 3);
+            let long_tokens: Vec<&String> = raw_tokens
+                .iter()
+                .filter(|w| w.chars().count() >= 3)
+                .collect();
+            let short_tokens: Vec<&String> = raw_tokens
+                .iter()
+                .filter(|w| w.chars().count() < 3)
+                .collect();
 
-            // For 1-2 char non-ASCII/CJK substrings (e.g. "地球", "辉夜"), use multi-token LIKE directly
-            // so mid-word CJK hits are NEVER masked when unicode61 hits a single unrelated prefix!
-            if !force_like_fallback && !fts_tokens.is_empty() && !has_short_non_ascii {
-                let use_trigram = self.has_trigram_fts
-                    && !q.is_ascii()
-                    && !raw_tokens.is_empty()
-                    && raw_tokens.iter().all(|w| w.chars().count() >= 3);
-                if use_trigram {
-                    from_join.push_str(" INNER JOIN media_fts_trigram ft ON ft.rowid = m.id");
-                    where_clauses.push("media_fts_trigram MATCH ?".into());
-                    let tri_expr: Vec<String> =
-                        raw_tokens.iter().map(|w| format!("\"{w}\"")).collect();
-                    bind_vals.push(tri_expr.join(" AND "));
-                } else {
-                    from_join.push_str(" INNER JOIN media_fts f ON f.rowid = m.id");
-                    where_clauses.push("media_fts MATCH ?".into());
-                    bind_vals.push(fts_tokens.join(" AND "));
+            // Hybrid trigram + short-token LIKE strategy (P1-01):
+            // - When trigram FTS5 is available and at least one token has >= 3 chars, anchor on
+            //   media_fts_trigram (O(log N) exact substring match for BOTH ASCII and CJK: "nter",
+            //   "ste", "kaguya", "Spider-Man", "S03E09", "超时空") and filter any remaining 1-2 char
+            //   tokens (e.g. "4K", "地球") via LIKE on the tiny FTS candidate set.
+            // - When all tokens are 1-2 chars (e.g. "ar", "地球"), use multi-token LIKE directly
+            //   so mid-word substrings are never masked by prefix-only unicode61 hits.
+            if !force_like_fallback && self.has_trigram_fts && !long_tokens.is_empty() {
+                from_join.push_str(" INNER JOIN media_fts_trigram ft ON ft.rowid = m.id");
+                where_clauses.push("media_fts_trigram MATCH ?".into());
+                let tri_expr: Vec<String> =
+                    long_tokens.iter().map(|w| format!("\"{w}\"")).collect();
+                bind_vals.push(tri_expr.join(" AND "));
+                for tok in short_tokens {
+                    let like = format!("%{}%", escape_like(tok));
+                    where_clauses.push(
+                        "(m.title LIKE ? ESCAPE '\\' OR m.file_name LIKE ? ESCAPE '\\' OR m.badges_json LIKE ? ESCAPE '\\' OR m.season_episode LIKE ? ESCAPE '\\')".into(),
+                    );
+                    bind_vals.push(like.clone());
+                    bind_vals.push(like.clone());
+                    bind_vals.push(like.clone());
+                    bind_vals.push(like);
                 }
+                used_fts = true;
+            } else if !force_like_fallback
+                && !self.has_trigram_fts
+                && !fts_tokens.is_empty()
+                && short_tokens.is_empty()
+            {
+                from_join.push_str(" INNER JOIN media_fts f ON f.rowid = m.id");
+                where_clauses.push("media_fts MATCH ?".into());
+                bind_vals.push(fts_tokens.join(" AND "));
                 used_fts = true;
             } else {
                 // Multi-token AND LIKE fallback on title/file_name/badges/season_episode (NOT full parent path!)
@@ -1669,11 +1925,7 @@ impl LibraryDb {
             ..
         } = opts;
         let (from_join, where_sql, bind_vals, used_fts) = self.build_media_query_parts(opts);
-        let eff_limit = if limit == 0 {
-            10_000
-        } else {
-            limit.min(10_000)
-        };
+        let eff_limit = limit.min(MAX_LIBRARY_PAGE_LIMIT);
         // Fetch one extra row as a cheap exact "has more" probe (fixes false hasMore on exact-tail pages).
         let probe_limit = eff_limit + 1;
         let order_clause = if after_id.is_some_and(|v| v > 0) {
@@ -1712,11 +1964,6 @@ impl LibraryDb {
         after_id: Option<i64>,
     ) -> rusqlite::Result<(Vec<MediaItem>, i64, bool)> {
         let conn = self.lock_reader();
-        let eff_limit = if limit == 0 {
-            10_000
-        } else {
-            limit.min(10_000)
-        };
         let opts = MediaQueryOpts {
             query,
             filter,
@@ -1724,7 +1971,32 @@ impl LibraryDb {
             after_id,
             force_like_fallback: false,
         };
-        let (sql, count_sql, bind_vals, used_fts) = self.build_media_query(opts, limit, offset);
+        if limit == 0 {
+            let (_, count_sql, bind_vals, used_fts) = self.build_media_query(opts, 0, 0);
+            let params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals
+                .iter()
+                .map(|s| s as &dyn rusqlite::ToSql)
+                .collect();
+            let mut total: i64 =
+                conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?;
+            if total == 0 && used_fts && self.should_fallback_to_like(query) {
+                let (_, fb_count_sql, fb_vals, _) = self.build_media_query(
+                    MediaQueryOpts {
+                        force_like_fallback: true,
+                        ..opts
+                    },
+                    0,
+                    0,
+                );
+                let fb_refs: Vec<&dyn rusqlite::ToSql> =
+                    fb_vals.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                total = conn.query_row(&fb_count_sql, fb_refs.as_slice(), |r| r.get(0))?;
+            }
+            return Ok((Vec::new(), total, total > 0));
+        }
+
+        let eff_limit = limit.min(MAX_LIBRARY_PAGE_LIMIT);
+        let (sql, count_sql, bind_vals, used_fts) = self.build_media_query(opts, eff_limit, offset);
         let params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals
             .iter()
             .map(|s| s as &dyn rusqlite::ToSql)
@@ -1734,21 +2006,14 @@ impl LibraryDb {
             .query_map(params_refs.as_slice(), Self::map_media_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        // Fall back to multi-token LIKE when a non-ASCII/CJK mid-word or punctuated query matched 0 FTS5 tokens
-        if items.is_empty()
-            && used_fts
-            && query.is_some_and(|q| {
-                !q.is_ascii()
-                    || q.chars()
-                        .any(|c| !c.is_alphanumeric() && !c.is_whitespace())
-            })
-        {
+        // Fall back to multi-token LIKE only when FTS tokenization could miss punctuation or non-trigram substrings
+        if items.is_empty() && used_fts && self.should_fallback_to_like(query) {
             let (fb_sql, fb_count_sql, fb_vals, _) = self.build_media_query(
                 MediaQueryOpts {
                     force_like_fallback: true,
                     ..opts
                 },
-                limit,
+                eff_limit,
                 offset,
             );
             let fb_refs: Vec<&dyn rusqlite::ToSql> =
@@ -1879,6 +2144,7 @@ impl LibraryDb {
         let clean = redact_url_credentials(path);
         let conn = self.lock_conn();
         conn.execute("DELETE FROM media_items WHERE path = ?1", params![&clean])?;
+        self.refresh_cached_item_count_with(&conn);
         Ok(())
     }
 
@@ -1887,12 +2153,16 @@ impl LibraryDb {
         self.list_history_paged(500, 0)
     }
 
+    #[cfg(test)]
     pub fn list_history_paged(
         &self,
         limit: usize,
         offset: usize,
     ) -> rusqlite::Result<Vec<MediaItem>> {
-        let eff_limit = if limit == 0 { 5000 } else { limit.min(5000) } as i64;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let eff_limit = limit.min(MAX_LIBRARY_PAGE_LIMIT) as i64;
         let conn = self.lock_reader();
         let mut stmt = conn.prepare(
             r#"
@@ -1938,12 +2208,13 @@ impl LibraryDb {
             return Ok(());
         }
 
-        // Clamp completed/EOF playback to resume_sec = 0.0 and mark watched!
-        let finished = completed
-            || (duration > 10.0 && (position >= duration * 0.95 || (duration - position) <= 2.0));
-        let stored_pos = if finished
-            || (duration > 10.0 && (position >= duration * 0.98 || (duration - position) <= 2.0))
-        {
+        // Periodic progress saves never auto-mark watched; only real EOF (completed=true)
+        // or explicit watched actions flip is_watched. Clamp resume_sec to 0.0 only at
+        // completed EOF or within the final 1% AND final 1.0s of playback.
+        let finished = completed;
+        let near_eof =
+            duration > 1.0 && position >= duration * 0.99 && (duration - position) <= 1.0;
+        let stored_pos = if finished || near_eof {
             0.0
         } else {
             position.max(0.0)
@@ -2028,6 +2299,9 @@ impl LibraryDb {
                     fname
                 ],
             )?;
+            if !is_remote {
+                self.cached_item_count.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -2105,14 +2379,79 @@ impl LibraryDb {
         Ok(updated)
     }
 
-    pub fn remove_history_item(&self, path: &str) -> rusqlite::Result<()> {
+    pub fn remove_history_item_with_snapshot(
+        &self,
+        path: &str,
+    ) -> rusqlite::Result<Option<HistorySnapshot>> {
         let clean = redact_url_credentials(path);
+        if clean.is_empty() {
+            return Ok(None);
+        }
         let conn = self.lock_conn();
+        let snapshot = match conn.query_row(
+            "SELECT path, title, last_played_at, resume_sec, duration_sec, is_watched, source_id \
+             FROM media_items WHERE path = ?1 AND last_played_at IS NOT NULL",
+            params![&clean],
+            |r| {
+                Ok(HistorySnapshot {
+                    path: r.get(0)?,
+                    title: r.get(1)?,
+                    last_played_at: r.get(2)?,
+                    resume_sec: r.get(3)?,
+                    duration_sec: r.get(4)?,
+                    is_watched: r.get::<_, i64>(5)? != 0,
+                    source_id: r.get(6)?,
+                })
+            },
+        ) {
+            Ok(snap) => Some(snap),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e),
+        };
         conn.execute(
             "UPDATE media_items SET last_played_at = NULL, resume_sec = 0.0 WHERE path = ?1",
             params![&clean],
         )?;
-        Ok(())
+        Ok(snapshot)
+    }
+
+    /// Restores a previously removed history record with its EXACT original `last_played_at`,
+    /// `resume_sec`, `duration_sec`, `is_watched`, and `source_id` (P1-09: never overwrites
+    /// timestamp with `now` or distorts timeline rank!).
+    pub fn restore_history_item(
+        &self,
+        path: &str,
+        last_played_at: &str,
+        resume_sec: f64,
+        duration_sec: f64,
+        is_watched: bool,
+        source_id: i64,
+    ) -> rusqlite::Result<bool> {
+        let clean = redact_url_credentials(path);
+        let ts = last_played_at.trim();
+        if clean.is_empty() || ts.is_empty() || !resume_sec.is_finite() || !duration_sec.is_finite()
+        {
+            return Ok(false);
+        }
+        let conn = self.lock_conn();
+        let affected = conn.execute(
+            "UPDATE media_items \
+             SET last_played_at = ?2, \
+                 resume_sec = ?3, \
+                 duration_sec = CASE WHEN ?4 > 1.0 THEN ?4 ELSE duration_sec END, \
+                 is_watched = ?5, \
+                 source_id = CASE WHEN ?6 > 0 THEN ?6 ELSE source_id END \
+             WHERE path = ?1",
+            params![
+                &clean,
+                ts,
+                resume_sec.max(0.0),
+                duration_sec,
+                if is_watched { 1 } else { 0 },
+                source_id
+            ],
+        )?;
+        Ok(affected > 0)
     }
 
     pub fn clear_history(&self) -> rusqlite::Result<()> {
@@ -2188,22 +2527,57 @@ impl LibraryDb {
         limit: usize,
         offset: usize,
     ) -> rusqlite::Result<Vec<MediaItem>> {
-        let eff = if limit == 0 {
-            10_000
-        } else {
-            limit.min(10_000)
-        };
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let eff = limit.min(MAX_LIBRARY_PAGE_LIMIT);
         self.list_media(None, Some("favorites"), None, eff, offset)
+    }
+
+    pub fn list_favorites_summary_paged(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> rusqlite::Result<Vec<MediaSummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let eff = limit.min(MAX_LIBRARY_PAGE_LIMIT);
+        let (items, _, _, _) = self.list_media_summary_page_cursor(MediaPageRequest {
+            query: None,
+            filter: Some("favorites"),
+            folder: None,
+            limit: eff,
+            offset,
+            sort: MediaSort::Recent,
+            ascending: false,
+            cursor: None,
+        })?;
+        Ok(items)
     }
 
     pub fn item_count(&self) -> i64 {
         let conn = self.lock_reader();
-        conn.query_row(
-            "SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
+        self.refresh_cached_item_count_with(&conn)
+    }
+
+    /// Non-blocking health-check item count: uses an immediately free read_pool connection
+    /// when idle, otherwise returns the cached atomic count without contending on SQLite locks.
+    pub fn item_count_fast(&self) -> i64 {
+        if !self.read_pool.is_empty() {
+            let n = self.read_pool.len();
+            let start = self.read_rr.fetch_add(1, Ordering::Relaxed) % n;
+            for step in 0..n {
+                if let Ok(guard) = self.read_pool[(start + step) % n].try_lock() {
+                    return self.refresh_cached_item_count_with(&guard);
+                }
+            }
+            return self.cached_item_count.load(Ordering::Relaxed);
+        }
+        if let Ok(guard) = self.conn.try_lock() {
+            return self.refresh_cached_item_count_with(&guard);
+        }
+        self.cached_item_count.load(Ordering::Relaxed)
     }
 
     pub fn library_stats(&self) -> serde_json::Value {
@@ -2610,35 +2984,20 @@ impl LibraryDb {
 
     pub fn search_dialogue(&self, query: &str, limit: usize) -> rusqlite::Result<Vec<DialogueHit>> {
         let q = query.trim();
-        if q.chars().count() < 2 {
+        let char_len = q.chars().count();
+        if char_len < 2 {
             return Ok(Vec::new());
         }
         let lim = limit.clamp(1, 60) as i64;
-        let conn = self.lock_reader();
 
-        // Use FTS5 trigram MATCH for queries >= 3 chars (O(log N) across 500k+ subtitle lines),
-        // or unicode61 FTS5 token prefix MATCH when trigram tokenizer is unavailable,
-        // falling back to escaped LIKE for 2-char CJK substrings.
-        let fts_query_opt: Option<String> = if self.has_trigram_fts && q.chars().count() >= 3 {
+        // 1. Trigram FTS5 for >= 3-char queries (O(log N) across 1M+ subtitle lines).
+        //    Trigram FTS5 is exact case-insensitive substring matching, so 0 hits is authoritative
+        //    and MUST NOT fall through to a 1M-row full-table LIKE scan!
+        if self.has_trigram_fts && char_len >= 3 {
+            let conn = self.lock_reader();
             let escaped = q.replace('"', "\"\"");
-            Some(format!("\"{escaped}\""))
-        } else if !self.has_trigram_fts {
-            let tokens: Vec<String> = q
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| !w.is_empty())
-                .map(|w| format!("\"{w}\"*"))
-                .collect();
-            if tokens.is_empty() {
-                None
-            } else {
-                Some(tokens.join(" AND "))
-            }
-        } else {
-            None
-        };
-
-        if let Some(fts_expr) = fts_query_opt
-            && let Ok(mut stmt) = conn.prepare(
+            let fts_expr = format!("\"{escaped}\"");
+            let mut stmt = conn.prepare(
                 "SELECT c.media_path, COALESCE(m.title, c.media_path), c.start_sec, c.end_sec, c.text, \
                  COALESCE(m.poster_path, ''), COALESCE(m.source_id, 0) \
                  FROM subtitle_cues_fts f \
@@ -2646,8 +3005,7 @@ impl LibraryDb {
                  LEFT JOIN media_items m ON m.path = c.media_path \
                  WHERE subtitle_cues_fts MATCH ?1 \
                  LIMIT ?2",
-            )
-        {
+            )?;
             let rows = stmt.query_map(params![fts_expr, lim], |row| {
                 Ok(DialogueHit {
                     media_path: row.get(0)?,
@@ -2659,38 +3017,98 @@ impl LibraryDb {
                     source_id: row.get(6)?,
                 })
             })?;
-            let out: Vec<DialogueHit> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            if !out.is_empty() {
-                return Ok(out);
+            return rows.collect::<rusqlite::Result<Vec<_>>>();
+        }
+
+        // 2. Legacy unicode61 FTS5 fallback when SQLite lacks trigram tokenizer.
+        if !self.has_trigram_fts {
+            let tokens: Vec<String> = q
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(|w| format!("\"{w}\"*"))
+                .collect();
+            if !tokens.is_empty() {
+                let conn = self.lock_reader();
+                let fts_expr = tokens.join(" AND ");
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT c.media_path, COALESCE(m.title, c.media_path), c.start_sec, c.end_sec, c.text, \
+                     COALESCE(m.poster_path, ''), COALESCE(m.source_id, 0) \
+                     FROM subtitle_cues_fts f \
+                     JOIN subtitle_cues c ON c.id = f.rowid \
+                     LEFT JOIN media_items m ON m.path = c.media_path \
+                     WHERE subtitle_cues_fts MATCH ?1 \
+                     LIMIT ?2",
+                ) {
+                    let rows = stmt.query_map(params![fts_expr, lim], |row| {
+                        Ok(DialogueHit {
+                            media_path: row.get(0)?,
+                            title: row.get(1)?,
+                            start_sec: row.get(2)?,
+                            end_sec: row.get(3)?,
+                            text: row.get(4)?,
+                            poster_path: row.get(5)?,
+                            source_id: row.get(6)?,
+                        })
+                    })?;
+                    let out: Vec<DialogueHit> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
+                }
             }
         }
 
+        // 3. 2-char pure-ASCII queries (e.g. "In", "to") have negligible signal and should never
+        //    trigger a full-table subtitle scan while typing.
+        if char_len < 3 && q.is_ascii() {
+            return Ok(Vec::new());
+        }
+
+        // 4. Isolated, time-bounded LIKE scan for 2-char CJK/non-ASCII queries:
+        //    runs on the dedicated `slow_reader` connection (never occupying the 4-connection
+        //    fast read_pool) with a 150ms SQLite progress_handler budget.
+        let conn = self.lock_slow_reader();
+        let deadline = Instant::now() + Duration::from_millis(150);
+        conn.progress_handler(4096, Some(move || Instant::now() >= deadline));
         let like_pat = format!(
             "%{}%",
             q.replace('\\', "\\\\")
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         );
-        let mut stmt = conn.prepare(
-            "SELECT c.media_path, COALESCE(m.title, c.media_path), c.start_sec, c.end_sec, c.text, \
-             COALESCE(m.poster_path, ''), COALESCE(m.source_id, 0) \
-             FROM subtitle_cues c \
-             LEFT JOIN media_items m ON m.path = c.media_path \
-             WHERE c.text LIKE ?1 ESCAPE '\\' \
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![like_pat, lim], |row| {
-            Ok(DialogueHit {
-                media_path: row.get(0)?,
-                title: row.get(1)?,
-                start_sec: row.get(2)?,
-                end_sec: row.get(3)?,
-                text: row.get(4)?,
-                poster_path: row.get(5)?,
-                source_id: row.get(6)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
+        let res = (|| -> rusqlite::Result<Vec<DialogueHit>> {
+            let mut stmt = conn.prepare(
+                "SELECT c.media_path, COALESCE(m.title, c.media_path), c.start_sec, c.end_sec, c.text, \
+                 COALESCE(m.poster_path, ''), COALESCE(m.source_id, 0) \
+                 FROM subtitle_cues c \
+                 LEFT JOIN media_items m ON m.path = c.media_path \
+                 WHERE c.text LIKE ?1 ESCAPE '\\' \
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![like_pat, lim], |row| {
+                Ok(DialogueHit {
+                    media_path: row.get(0)?,
+                    title: row.get(1)?,
+                    start_sec: row.get(2)?,
+                    end_sec: row.get(3)?,
+                    text: row.get(4)?,
+                    poster_path: row.get(5)?,
+                    source_id: row.get(6)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })();
+        conn.progress_handler(0, None::<fn() -> bool>);
+
+        match res {
+            Ok(hits) => Ok(hits),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == ErrorCode::OperationInterrupted =>
+            {
+                Ok(Vec::new())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     // =========================================================================
@@ -2879,24 +3297,56 @@ impl LibraryDb {
         (0, Vec::new())
     }
 
-    // Remote sources (Linux Secret Service keyring with transparent SQLite fallback in headless sandboxes)
-    pub fn add_source(
+    // Remote sources (Linux Secret Service keyring with safe session-only RAM fallback — NEVER
+    // silently writes plaintext passwords to SQLite when keyring is unavailable; LNX-07)
+    pub fn add_source_ex(
         &self,
         name: &str,
         protocol: &str,
         url: &str,
         username: &str,
         secret: &str,
-    ) -> rusqlite::Result<i64> {
+        allow_plaintext_fallback: bool,
+    ) -> rusqlite::Result<SourceAddOutcome> {
+        let mut secret_storage = "none".to_string();
+        let mut keyring_warning: Option<String> = None;
         let db_secret = if secret.is_empty() {
             String::new()
         } else {
             let key = make_source_key(url);
-            if self.secret_store.store(&key, secret).is_ok() {
-                format!("{KEYRING_SENTINEL_PREFIX}{key}")
-            } else {
-                // Transparent fallback when Secret Service daemon is unavailable (e.g. headless CI)
-                secret.to_string()
+            match self.secret_store.store(&key, secret) {
+                Ok(()) => {
+                    self.memory_secrets
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                    secret_storage = "keyring".to_string();
+                    format!("{KEYRING_SENTINEL_PREFIX}{key}")
+                }
+                Err(reason) => {
+                    if allow_plaintext_fallback {
+                        self.memory_secrets
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                        secret_storage = "plaintext_fallback".to_string();
+                        keyring_warning = Some(format!(
+                            "系统钥匙串不可用（{reason}），已按用户显式授权回退至本地数据库存储"
+                        ));
+                        secret.to_string()
+                    } else {
+                        // Safe default (LNX-07): keep credential ONLY in session RAM, store opaque sentinel in SQLite
+                        self.memory_secrets
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key.clone(), secret.to_string());
+                        secret_storage = "memory".to_string();
+                        keyring_warning = Some(format!(
+                            "系统钥匙串不可用（{reason}）：凭据仅在当前会话内存中保留，未明文写入磁盘；重启后需重新输入"
+                        ));
+                        format!("{MEMORY_SECRET_SENTINEL_PREFIX}{key}")
+                    }
+                }
             }
         };
         let conn = self.lock_conn();
@@ -2912,12 +3362,32 @@ impl LibraryDb {
             "#,
             params![name, protocol, url, username, db_secret],
         )?;
-        let id: i64 = conn.query_row(
-            "SELECT id FROM remote_sources WHERE url = ?1",
+        let (id, persisted_secret): (i64, String) = conn.query_row(
+            "SELECT id, secret FROM remote_sources WHERE url = ?1",
             params![url],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(id)
+        if secret.is_empty() {
+            secret_storage = Self::classify_secret_storage(&persisted_secret);
+        }
+        Ok(SourceAddOutcome {
+            id,
+            secret_storage,
+            keyring_warning,
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn add_source(
+        &self,
+        name: &str,
+        protocol: &str,
+        url: &str,
+        username: &str,
+        secret: &str,
+    ) -> rusqlite::Result<i64> {
+        self.add_source_ex(name, protocol, url, username, secret, false)
+            .map(|o| o.id)
     }
 
     pub fn set_source_status(
@@ -2954,14 +3424,18 @@ impl LibraryDb {
                 },
             )?
         };
+        let storage = Self::classify_secret_storage(&raw_row.5);
         let resolved = self.resolve_stored_secret(&raw_row.5);
+        let has_secret = !raw_row.5.is_empty()
+            && (!raw_row.5.starts_with(MEMORY_SECRET_SENTINEL_PREFIX) || !resolved.is_empty());
         Ok(RemoteSource {
             id: raw_row.0,
             name: raw_row.1,
             protocol: raw_row.2,
             url: raw_row.3,
             username: raw_row.4,
-            has_secret: !raw_row.5.is_empty(),
+            has_secret,
+            secret_storage: storage,
             secret: resolved,
             online: raw_row.6,
             last_error: raw_row.7,
@@ -2981,10 +3455,15 @@ impl LibraryDb {
             conn.execute("DELETE FROM remote_sources WHERE id = ?1", params![id])?;
             sec
         };
-        if let Some(sec) = stored_sec
-            && let Some(key) = sec.strip_prefix(KEYRING_SENTINEL_PREFIX)
-        {
-            let _ = self.secret_store.delete(key);
+        if let Some(sec) = stored_sec {
+            if let Some(key) = sec.strip_prefix(KEYRING_SENTINEL_PREFIX) {
+                let _ = self.secret_store.delete(key);
+            } else if let Some(key) = sec.strip_prefix(MEMORY_SECRET_SENTINEL_PREFIX) {
+                self.memory_secrets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(key);
+            }
         }
         Ok(())
     }
@@ -3013,14 +3492,18 @@ impl LibraryDb {
         Ok(raw_rows
             .into_iter()
             .map(|r| {
+                let storage = Self::classify_secret_storage(&r.5);
                 let resolved = self.resolve_stored_secret(&r.5);
+                let has_secret = !r.5.is_empty()
+                    && (!r.5.starts_with(MEMORY_SECRET_SENTINEL_PREFIX) || !resolved.is_empty());
                 RemoteSource {
                     id: r.0,
                     name: r.1,
                     protocol: r.2,
                     url: r.3,
                     username: r.4,
-                    has_secret: !r.5.is_empty(),
+                    has_secret,
+                    secret_storage: storage,
                     secret: resolved,
                     online: r.6,
                     last_error: r.7,
@@ -4668,6 +5151,286 @@ mod tests {
             like_sub_err.is_err(),
             "Expected decode error on LIKE search_dialogue, got: {like_sub_err:?}"
         );
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn save_progress_thresholds_preserve_resume_and_require_eof_for_watched() {
+        let (db, path) = temp_db("progress_thresholds");
+
+        // Parameterized matrix: periodic progress saves (completed=false) at 50%..96%
+        // across short clips (11s) to 2-hour features (7200s) must preserve exact resume_sec
+        // and NEVER prematurely flip is_watched = true.
+        let durations = [11.0_f64, 15.0, 30.0, 120.0, 1500.0, 7200.0];
+        let ratios = [0.50_f64, 0.80, 0.85, 0.90, 0.94, 0.95, 0.96];
+        for (di, &dur) in durations.iter().enumerate() {
+            for (ri, &ratio) in ratios.iter().enumerate() {
+                let p = format!("/media/matrix_{di}_{ri}.mkv");
+                let pos = dur * ratio;
+                db.save_progress(&p, "Matrix Clip", pos, dur, 0, false)
+                    .unwrap();
+                let item = db.get_media_by_path(&p).unwrap().expect("saved item");
+                assert!(
+                    !item.is_watched,
+                    "Periodic save dur={dur} ratio={ratio} (pos={pos}) must NOT mark watched!"
+                );
+                assert!(
+                    (item.resume_sec - pos).abs() < 1e-6,
+                    "Periodic save dur={dur} ratio={ratio} lost resume_sec: expected {pos}, got {}",
+                    item.resume_sec
+                );
+            }
+        }
+
+        // Regression 1: 12s short clip paused at 10.1s (84.2%) must NOT be wiped by a <=2s rule.
+        db.save_progress("/media/short12.mkv", "Short 12s", 10.1, 12.0, 0, false)
+            .unwrap();
+        let short12 = db.get_media_by_path("/media/short12.mkv").unwrap().unwrap();
+        assert!(!short12.is_watched);
+        assert!((short12.resume_sec - 10.1).abs() < 1e-6);
+
+        // Regression 2: 2h feature paused at 95.83% (credits / post-credits scene) stays resumable.
+        db.save_progress("/media/epic2h.mkv", "Epic 2h", 6900.0, 7200.0, 0, false)
+            .unwrap();
+        let epic = db.get_media_by_path("/media/epic2h.mkv").unwrap().unwrap();
+        assert!(!epic.is_watched);
+        assert!((epic.resume_sec - 6900.0).abs() < 1e-6);
+
+        // Near-EOF clamp (>=99% AND <=1.0s remaining): resets resume_sec to 0 without auto-watching.
+        db.save_progress("/media/neareof.mkv", "Near EOF", 7199.2, 7200.0, 0, false)
+            .unwrap();
+        let near = db.get_media_by_path("/media/neareof.mkv").unwrap().unwrap();
+        assert!(!near.is_watched);
+        assert_eq!(near.resume_sec, 0.0);
+
+        // Real EOF (completed=true): marks watched and resets resume_sec to 0.
+        db.save_progress("/media/epic2h.mkv", "Epic 2h", 7200.0, 7200.0, 0, true)
+            .unwrap();
+        let epic_done = db.get_media_by_path("/media/epic2h.mkv").unwrap().unwrap();
+        assert!(epic_done.is_watched);
+        assert_eq!(epic_done.resume_sec, 0.0);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn p1_01_ascii_midword_substring_recall_and_trigram_plan() {
+        let (db, path) = temp_db("p1_01_midword");
+        let mut items = Vec::with_capacity(610);
+        for i in 0..100 {
+            items.push(MediaItem {
+                path: format!("/movies/Interstellar_{i:04}.mkv"),
+                title: format!("Interstellar {i:04}"),
+                year: Some(2014),
+                container: "mkv".into(),
+                badges: vec!["4K".into(), "HDR".into()],
+                size_bytes: 10_000 + i as i64,
+                folder_root: "/movies".into(),
+                ..Default::default()
+            });
+        }
+        for i in 0..500 {
+            items.push(MediaItem {
+                path: format!("/movies/Generic_{i:04}.mkv"),
+                title: format!("Generic Film {i:04}"),
+                year: Some(2020),
+                container: "mkv".into(),
+                badges: vec!["1080P".into()],
+                size_bytes: 5_000 + i as i64,
+                folder_root: "/movies".into(),
+                ..Default::default()
+            });
+        }
+        items.push(MediaItem {
+            path: "/movies/ChouKaguya.mkv".into(),
+            title: "ChouKaguya".into(),
+            year: Some(2025),
+            container: "mkv".into(),
+            badges: vec!["1080P".into()],
+            folder_root: "/movies".into(),
+            ..Default::default()
+        });
+        items.push(MediaItem {
+            path: "/movies/Film0042.mkv".into(),
+            title: "Film0042".into(),
+            year: Some(2021),
+            container: "mkv".into(),
+            badges: vec!["1080P".into()],
+            folder_root: "/movies".into(),
+            ..Default::default()
+        });
+        items.push(MediaItem {
+            path: "/movies/Starlight_S01E02.mkv".into(),
+            title: "Starlight".into(),
+            year: Some(2024),
+            season_episode: Some("S01E02".into()),
+            container: "mkv".into(),
+            badges: vec!["4K".into()],
+            folder_root: "/movies".into(),
+            ..Default::default()
+        });
+        items.push(MediaItem {
+            path: "/movies/流浪地球2.mkv".into(),
+            title: "流浪地球2".into(),
+            year: Some(2023),
+            container: "mkv".into(),
+            badges: vec!["4K".into(), "HDR".into()],
+            folder_root: "/movies".into(),
+            ..Default::default()
+        });
+
+        db.batch_sync_folder("/movies", &items).unwrap();
+
+        // >= 3-char Latin mid-word substrings use trigram FTS5 virtual table index (NO SCAN m)
+        let plan_nter = db.explain_search_plan("nter").unwrap().join(" | ");
+        assert!(
+            plan_nter.contains("VIRTUAL TABLE INDEX") && !plan_nter.contains("SCAN m"),
+            "Expected trigram FTS index for mid-word 'nter', got: {plan_nter}"
+        );
+
+        let (_, total_nter, _, _) = db
+            .list_media_summary_page_cursor(MediaPageRequest {
+                query: Some("nter"),
+                filter: None,
+                folder: None,
+                limit: 300,
+                offset: 0,
+                sort: MediaSort::Recent,
+                ascending: false,
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(
+            total_nter, 100,
+            "'nter' must recall all 100 Interstellar rows"
+        );
+
+        let (_, total_ste, _, _) = db
+            .list_media_summary_page_cursor(MediaPageRequest {
+                query: Some("ste"),
+                filter: None,
+                folder: None,
+                limit: 300,
+                offset: 0,
+                sort: MediaSort::Recent,
+                ascending: false,
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(
+            total_ste, 100,
+            "'ste' must recall all 100 Interstellar rows"
+        );
+
+        assert_eq!(
+            db.list_media(Some("kaguya"), None, None, 50, 0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_media(Some("0042"), None, None, 50, 0)
+                .unwrap()
+                .len(),
+            3
+        ); // Interstellar_0042, Generic_0042, Film0042
+        assert_eq!(
+            db.list_media(Some("S01E02"), None, None, 50, 0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_media(Some("地球 HDR"), None, None, 50, 0)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2-char Latin mid-word query "ar" recalls all 100 Interstellar + Starlight with exact cursor pagination
+        let mut cursor: Option<MediaCursor> = None;
+        let mut seen = HashSet::new();
+        let mut expected_total;
+        loop {
+            let (page, total, has_more, next_cur) = db
+                .list_media_summary_page_cursor(MediaPageRequest {
+                    query: Some("ar"),
+                    filter: None,
+                    folder: None,
+                    limit: 30,
+                    offset: 0,
+                    sort: MediaSort::Title,
+                    ascending: true,
+                    cursor: cursor.as_ref(),
+                })
+                .unwrap();
+            expected_total = total;
+            for item in page {
+                assert!(
+                    seen.insert(item.id),
+                    "duplicate id {} in 'ar' cursor pagination",
+                    item.id
+                );
+            }
+            if !has_more {
+                break;
+            }
+            cursor = next_cur;
+        }
+        assert!(
+            expected_total >= 101,
+            "'ar' expected >=101 matches, got {expected_total}"
+        );
+        assert_eq!(seen.len() as i64, expected_total);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn p1_03_dialogue_trigram_zero_hit_and_2char_ascii_guard() {
+        let (db, path) = temp_db("p1_03_dialogue");
+        db.batch_sync_folder(
+            "/subs",
+            &[MediaItem {
+                path: "/subs/movie.mkv".into(),
+                title: "Sub Movie".into(),
+                container: "mkv".into(),
+                folder_root: "/subs".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        db.replace_subtitle_cues(
+            "/subs/movie.mkv",
+            &[
+                SubtitleCue {
+                    start_sec: 10.0,
+                    end_sec: 12.0,
+                    text: "In the beginning there was only interstellar dust".into(),
+                },
+                SubtitleCue {
+                    start_sec: 20.0,
+                    end_sec: 22.0,
+                    text: "满天星尘与灰尘一起落下".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+        // 2-char pure ASCII must be skipped without scanning
+        assert!(db.search_dialogue("In", 10).unwrap().is_empty());
+        // 3+ char ASCII/CJK hits via trigram FTS
+        assert_eq!(db.search_dialogue("interstellar", 10).unwrap().len(), 1);
+        assert_eq!(db.search_dialogue("星尘与", 10).unwrap().len(), 1);
+        // 3+ char 0-hit returns empty directly via FTS without fallback
+        assert!(db.search_dialogue("月亮船", 10).unwrap().is_empty());
+        assert!(db.search_dialogue("海边放映", 10).unwrap().is_empty());
+        // 2-char CJK still hits via isolated slow_reader
+        assert_eq!(db.search_dialogue("灰尘", 10).unwrap().len(), 1);
 
         drop(db);
         cleanup_db(&path);

@@ -25,6 +25,12 @@ public slots:
                                  "LumaCinema", 1, 0, "Theme");
         qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/GlassIsland.qml")),
                         "LumaCinema", 1, 0, "GlassIsland");
+        qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/IconButton.qml")),
+                        "LumaCinema", 1, 0, "IconButton");
+        qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/ToggleSwitch.qml")),
+                        "LumaCinema", 1, 0, "ToggleSwitch");
+        qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/SegmentedControl.qml")),
+                        "LumaCinema", 1, 0, "SegmentedControl");
         QString vectorIconPath = root + QStringLiteral("/components/VectorIcon.qml");
 #ifdef LUMA_GENERATED_QML_DIR
         const QString generatedIconPath = QStringLiteral(LUMA_GENERATED_QML_DIR) + QStringLiteral("/components/VectorIcon.qml");

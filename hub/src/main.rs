@@ -139,8 +139,18 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(4);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     sandbox::raise_nofile_limit();
 
     let args: Vec<String> = std::env::args().collect();
@@ -168,10 +178,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(target_os = "linux")]
     if !stdio_mcp {
-        let abi = sandbox::landlock_abi_version();
-        if abi >= 1 {
+        let st = sandbox::landlock_status();
+        if st.enforced {
             eprintln!(
-                "[luma-hub] Landlock LSM ABI v{abi} enabled for FFmpeg/ffprobe child sandboxing"
+                "[luma-hub] Landlock LSM ABI v{} ENFORCED for FFmpeg/ffprobe (fs=restricted, tcp_net={}, ipc_scope={})",
+                st.abi,
+                if st.net_blocked {
+                    "blocked"
+                } else {
+                    "unrestricted"
+                },
+                if st.scoped {
+                    "isolated"
+                } else {
+                    "unrestricted"
+                },
+            );
+        } else if st.abi >= 1 {
+            eprintln!(
+                "[luma-hub] WARNING: Landlock LSM ABI v{} NOT enforced ({}); FFmpeg/ffprobe child sandboxing degraded!",
+                st.abi, st.reason
             );
         }
     }

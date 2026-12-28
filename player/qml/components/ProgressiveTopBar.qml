@@ -65,6 +65,26 @@ Item {
         searchDropOpen = true
     }
 
+    function closeSearch() {
+        searchDebounce.stop()
+        searchDropOpen = false
+        searchInput.focus = false
+    }
+
+    function clearSearch() {
+        searchDebounce.stop()
+        if (searchInput.text.length > 0) {
+            searchInput.text = ""
+        } else {
+            bar.searchText = ""
+            Hub.clearSearchResults()
+            Hub.clearDialogueHits()
+            bar.searchSubmitted("")
+        }
+        searchDropOpen = false
+        searchInput.focus = false
+    }
+
     function recordSearchQuery(q) {
         var t = (q || "").trim()
         if (t.length < 2) return
@@ -78,8 +98,16 @@ Item {
 
     Timer {
         id: searchDebounce
-        interval: 160
-        onTriggered: bar.searchSubmitted(searchInput.text)
+        interval: 280
+        onTriggered: {
+            var q = searchInput.text
+            if (bar.searchDropOpen) {
+                searchDropdown.runServerSearch(q)
+            }
+            if (bar.currentRoute === "library" || bar.currentRoute === "iptv") {
+                bar.searchSubmitted(q)
+            }
+        }
     }
 
     // Full-window invisible dismiss backdrop while SearchDropdown is open
@@ -333,7 +361,7 @@ Item {
 
                     TextInput {
                         id: searchInput
-                        width: parent.width - (shortcutChip.visible ? 64 : 20)
+                        width: parent.width - (clearSearchBtn.visible ? 42 : (shortcutChip.visible ? 64 : 20))
                         anchors.verticalCenter: parent.verticalCenter
                         color: bar.navInk1
                         font.family: Theme.fontSans
@@ -348,7 +376,16 @@ Item {
                         onTextChanged: {
                             bar.searchText = text
                             searchDropdown.resetSelection()
-                            searchDebounce.restart()
+                            if (text.trim().length === 0) {
+                                searchDebounce.stop()
+                                Hub.clearSearchResults()
+                                Hub.clearDialogueHits()
+                                if (bar.currentRoute === "library" || bar.currentRoute === "iptv") {
+                                    bar.searchSubmitted("")
+                                }
+                            } else {
+                                searchDebounce.restart()
+                            }
                         }
                         onAccepted: {
                             searchDebounce.stop()
@@ -373,9 +410,16 @@ Item {
                             }
                             searchDropdown.moveSelection(-1)
                         }
-                        Keys.onEscapePressed: {
-                            bar.searchDropOpen = false
-                            searchInput.focus = false
+                        Keys.onEscapePressed: function(ev) {
+                            ev.accepted = true
+                            if (bar.searchDropOpen) {
+                                bar.searchDropOpen = false
+                                searchInput.focus = false
+                            } else if (searchInput.text.length > 0) {
+                                bar.clearSearch()
+                            } else {
+                                searchInput.focus = false
+                            }
                         }
 
                         Text {
@@ -390,9 +434,31 @@ Item {
                         }
                     }
 
+                    Item {
+                        id: clearSearchBtn
+                        visible: searchInput.text.length > 0
+                        width: 18; height: 18
+                        anchors.verticalCenter: parent.verticalCenter
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: 9
+                            color: clearSearchMa.containsMouse
+                                   ? (bar.overDarkHero ? "#38ffffff" : Theme.bgControlHover)
+                                   : "transparent"
+                        }
+                        VectorIcon { anchors.centerIn: parent; name: "close"; size: 10; color: bar.navInk2 }
+                        MouseArea {
+                            id: clearSearchMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: bar.clearSearch()
+                        }
+                    }
+
                     Rectangle {
                         id: shortcutChip
-                        visible: searchAnchor.width >= 180
+                        visible: !clearSearchBtn.visible && searchAnchor.width >= 180
                         height: 18; width: 38; radius: 4
                         color: bar.overDarkHero ? "#22ffffff" : Theme.bgSunken
                         border.width: 1; border.color: bar.overDarkHero ? "#28ffffff" : Theme.borderSubtle
@@ -420,8 +486,12 @@ Item {
                 onFilterPicked: function(f) { bar.filterPicked(f) }
                 onCommandTriggered: function(cmdId) { bar.commandTriggered(cmdId) }
                 onQueryPicked: function(q) {
+                    searchDebounce.stop()
                     searchInput.text = q
+                    bar.recordSearchQuery(q)
                     bar.searchSubmitted(q)
+                    bar.searchDropOpen = false
+                    searchInput.focus = false
                 }
             }
         }

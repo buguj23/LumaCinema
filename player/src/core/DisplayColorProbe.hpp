@@ -88,6 +88,16 @@ public:
     static QString gamutDisplayLabel(const QString &gamutId);
     static int gamutToShaderIndex(const QString &gamutId);
 
+    // LNX-13: Pure testable session & compositor color management gate:
+    // - waylandSession checks ONLY actual Qt QPA platform (NEVER stray WAYLAND_DISPLAY on X11/xcb!)
+    // - KWin config is consulted ONLY on KDE Wayland (NEVER leaks stale kwinoutputconfig.json into GNOME/Hyprland/Niri!)
+    struct SessionColorGate {
+        bool waylandSession = false;
+        bool useKwinConfig = false;
+    };
+    static SessionColorGate evaluateSessionColorGate(const QString &platformName,
+                                                     const QString &xdgCurrentDesktop);
+
     void attachWindow(QWindow *window);
     Q_INVOKABLE void refreshForScreenName(const QString &connectorName);
     Q_INVOKABLE void refresh();
@@ -116,6 +126,7 @@ signals:
 
 private:
     static ChromaticityTriangle readDrmEdidForConnector(const QString &connectorName);
+    static QString readColordIccForConnector(const QString &connectorName);
     static void readKwinOutputConfig(const QString &connectorName,
                                      QString *iccPathOut,
                                      QString *colorProfileSourceOut,

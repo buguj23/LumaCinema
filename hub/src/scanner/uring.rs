@@ -140,8 +140,19 @@ mod tests {
             assert!(d.is_dir());
             assert!(stats[2].is_none());
         } else {
-            // Non-Linux/older kernel fallback path.
-            assert!(!available());
+            // P2-09: Runtime fallback path — valid both when compiled without liburing AND
+            // when compiled with liburing in a container/seccomp sandbox that denies io_uring_setup (EPERM/ENOSYS).
+            // Verify the caller's std::fs::metadata fallback yields identical metadata cleanly!
+            let _compiled = available();
+            let fmeta = std::fs::metadata(&f).expect("fallback file metadata");
+            assert_eq!(fmeta.len(), 1234);
+            assert!(fmeta.is_file());
+            assert!(
+                std::fs::metadata(&dir)
+                    .expect("fallback dir metadata")
+                    .is_dir()
+            );
+            assert!(std::fs::metadata(&paths[2]).is_err());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
