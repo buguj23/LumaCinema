@@ -508,3 +508,19 @@ not production instrumentation or performance measurements.
 The pending-resolution phase also rejects old embedded file/end/pause phase
 notifications. A held real upstream HEAD request exercises the launch guard
 before admission completes; the fixture then releases the response normally.
+
+f7e958a's Fast 52622818676 still fails pixel checks; Cross-Distro 52622818623
+and Headless 52622818743 pass. Diagnostic apitrace attempts to load mpv program
+binaries (for example call 3267), rejects them with GL_INVALID_ENUM/link false,
+then source-compiles and obtains valid calibration pixels. This is evidence for
+isolating persistent program caching, not proof of a specific Mesa defect.
+Embedded libmpv now disables its disk program cache while retaining in-memory
+compiled passes; the same production option is exercised by the real surface
+test. No user's cache files are deleted. Cold shader-creation cost is unmeasured.
+
+The trace also exposed a test race: the reuse baseline was read after requesting
+a repaint, so a fast render could finish before the baseline was sampled. Read
+the baseline first. The production renderer now uses MPV_RENDER_UPDATE_FRAME,
+not the mere arrival of an update callback, to identify frame work. Callback
+wakeups still service mpv update work; resize/first-surface rendering remains
+mandatory. Existing pixel and exact paused-render-count assertions remain.

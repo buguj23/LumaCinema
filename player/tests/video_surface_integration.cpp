@@ -115,8 +115,8 @@ void verifySurface(QQuickWindow &window, PollutedVideoViewport &surface, const Q
         }), "Post-material transition corrupted the paused frame");
         const auto before = surface.stats();
         for (int repaint = 0; repaint < 10; ++repaint) {
-            surface.requestFrameUpdate();
             const auto reuseBefore = surface.stats().reusedRenderFrames;
+            surface.requestFrameUpdate();
             require(waitUntil([&] {
                 capture = window.grabWindow();
                 return surface.stats().reusedRenderFrames > reuseBefore;
@@ -169,6 +169,7 @@ int main(int argc, char **argv) {
         for (const auto &[name, value] : {
                  std::pair{"config", "no"}, {"vo", "libmpv"}, {"ao", "null"},
                  {"hwdec", "no"}, {"pause", "yes"}, {"keep-open", "yes"},
+                 {"gpu-shader-cache", "no"},
                  {"idle", "yes"}, {"terminal", "no"}, {"osd-level", "0"}}) {
             requireMpv(mpv_set_option_string(mpv.get(), name, value));
         }

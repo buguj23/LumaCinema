@@ -56,7 +56,6 @@ void onMpvRenderUpdate(void *ctx) {
     if (!cb) return;
     if (auto br = cb->bridge.lock()) {
         if (!br->alive.load(std::memory_order_acquire)) return;
-        br->hasNewFrame.store(true, std::memory_order_release);
         if (br->emitter && !br->updateQueued.exchange(true, std::memory_order_acq_rel)) {
             br->emitter->post([](VideoViewportItem *item) { item->onMpvUpdateRequested(); });
         }
@@ -497,9 +496,8 @@ private:
             m_swImage.fill(Qt::black);
         }
 
-        const bool hadCallback = m_bridge->hasNewFrame.exchange(false, std::memory_order_acq_rel);
         const uint64_t flags = mpv_render_context_update(m_renderCtx);
-        const bool isFreshFrame = hadCallback || ((flags & MPV_RENDER_UPDATE_FRAME) != 0);
+        const bool isFreshFrame = (flags & MPV_RENDER_UPDATE_FRAME) != 0;
         if (!isFreshFrame && m_swQsgTexture && m_lastRenderedSize == size) {
             ++m_reusedRenderFrames;
             return true;
@@ -546,9 +544,10 @@ private:
             return -1;
         }
         if (m_isVulkan && (!m_vkRing || !m_vkRing->makeCurrent())) return -1;
-        const bool hadCallback = m_bridge->hasNewFrame.exchange(false, std::memory_order_acq_rel);
         const uint64_t flags = mpv_render_context_update(m_renderCtx);
-        const bool isFreshFrame = hadCallback || ((flags & MPV_RENDER_UPDATE_FRAME) != 0);
+        // The callback only requests update(); only UPDATE_FRAME authorizes a
+        // new frame. Administrative wakeups must not rerender paused textures.
+        const bool isFreshFrame = (flags & MPV_RENDER_UPDATE_FRAME) != 0;
         if (!isFreshFrame && m_activeReadSlot >= 0 && m_lastRenderedSize == size) {
             ++m_reusedRenderFrames;
             if (m_isVulkan) m_vkRing->doneCurrent();

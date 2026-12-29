@@ -659,6 +659,10 @@ void MpvPlayerController::initMpv() {
     mpv_set_option_string(m_mpv, "terminal", "no");
     mpv_set_option_string(m_mpv, "msg-level", "all=warn");
     mpv_set_option_string(m_mpv, "vo", "libmpv");
+    // Keep libmpv's in-process compiled passes, but compile from source when
+    // creating this embedded GL renderer. Persisted driver program binaries
+    // are not part of our validated cross-context/cross-driver cache contract.
+    mpv_set_option_string(m_mpv, "gpu-shader-cache", "no");
     mpv_set_option_string(m_mpv, "ao", "pipewire,pulse,alsa");
     mpv_set_option_string(m_mpv, "audio-client-name", "LumaCinema");
     mpv_set_option_string(m_mpv, "keep-open", "yes");

@@ -26,7 +26,6 @@ struct VideoRenderBridge {
     std::atomic<mpv_handle *> mpv{nullptr};
     std::atomic<bool> alive{true};
     std::atomic<bool> paused{true};
-    std::atomic<bool> hasNewFrame{false};
     std::atomic<bool> updateQueued{false};
     std::shared_ptr<SafeEmitter<class VideoViewportItem>> emitter;
 
