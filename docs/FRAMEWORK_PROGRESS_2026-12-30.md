@@ -495,3 +495,16 @@ src/quick/util/qquickopenglutils.cpp). The external render boundary now restores
 the full culling baseline on entry and exit. Resize failure captures and bounded
 FBO trace are retained so an unsuccessful fix remains diagnosable. Pixel/reuse/
 resize assertions are unchanged.
+
+92c1284 built and passed CTest/sanitizers on both Qt versions, but Fast
+52621474988 still fails. Qt 6.12's independent surface regression passes;
+Qt 6.7's resized FBO itself reads black with no GL error, and both full-player
+pixel gates fail before the transport regression is reached. Culling restoration
+alone is therefore not a demonstrated fix. A failed independent surface run now
+records an additional apitrace and compressed call dump, preserving the original
+exit status even if diagnostic capture succeeds. Trace files are CI artifacts,
+not production instrumentation or performance measurements.
+
+The pending-resolution phase also rejects old embedded file/end/pause phase
+notifications. A held real upstream HEAD request exercises the launch guard
+before admission completes; the fixture then releases the response normally.

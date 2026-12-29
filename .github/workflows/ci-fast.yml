@@ -249,7 +249,7 @@ jobs:
             libmpv2 mpv libpipewire-0.3-0 pipewire wireplumber libasound2t64 libvulkan1 \
             libxcb-cursor0 libxcb-xinerama0 libxkbcommon0 libfontconfig1 libfreetype6 \
             liburing2 libturbojpeg libpng16-16t64 libwebp7 \
-            xvfb x11-xserver-utils dbus-daemon mesa-vulkan-drivers libgl1-mesa-dri ffmpeg python3
+            xvfb x11-xserver-utils dbus-daemon mesa-vulkan-drivers libgl1-mesa-dri ffmpeg python3 apitrace
       - name: Real video surface regression with inherited GL state pollution
         id: surface-regression
         env:
@@ -259,8 +259,18 @@ jobs:
           QT_QPA_PLATFORM: xcb
           QT_SCALE_FACTOR: '1'
         run: |
+          set +e
           timeout 90s xvfb-run -a -s "-screen 0 1280x800x24" \
             build/player/luma_video_surface_integration tests/artifacts/e2e/surface
+          surface_status=$?
+          if [[ "$surface_status" -ne 0 ]]; then
+            timeout 90s xvfb-run -a -s "-screen 0 1280x800x24" \
+              apitrace trace --api gl --output tests/artifacts/e2e/surface/gl.trace \
+              build/player/luma_video_surface_integration tests/artifacts/e2e/surface/traced
+            apitrace dump --color=never tests/artifacts/e2e/surface/gl.trace \
+              | gzip > tests/artifacts/e2e/surface/gl-calls.txt.gz
+          fi
+          exit "$surface_status"
       - name: Run Headless E2E Verification (Xvfb + PipeWire null sink + D-Bus + llvmpipe)
         if: success() || steps.surface-regression.outcome == 'failure'
         env:
