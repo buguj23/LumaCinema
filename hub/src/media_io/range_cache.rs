@@ -9,6 +9,7 @@
 
 use crate::media_io::{MediaByteSource, StreamMetadata};
 use std::collections::HashMap;
+use std::ops::{Deref, Range};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, Semaphore, watch};
@@ -70,6 +71,29 @@ struct CachedChunk {
 
 type ChunkResult = Result<Arc<Vec<u8>>, String>;
 
+#[derive(Clone, Debug)]
+pub struct CachedChunkSlice {
+    data: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl CachedChunkSlice {
+    fn empty() -> Self {
+        Self {
+            data: Arc::new(Vec::new()),
+            range: 0..0,
+        }
+    }
+}
+
+impl Deref for CachedChunkSlice {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.data[self.range.clone()]
+    }
+}
+
 struct InFlightChunk {
     rx: watch::Receiver<Option<ChunkResult>>,
     is_prefetch: bool,
@@ -109,8 +133,11 @@ impl ConcurrentRangeCache {
         cfg: RangeCacheConfig,
     ) -> Arc<Self> {
         let mut cfg = cfg;
-        cfg.chunk_size = cfg.chunk_size.max(4096);
-        cfg.max_cached_bytes = cfg.max_cached_bytes.max(cfg.chunk_size * 2);
+        cfg.chunk_size = cfg.chunk_size.clamp(4096, 4 * 1024 * 1024);
+        cfg.max_cached_bytes = cfg
+            .max_cached_bytes
+            .clamp(cfg.chunk_size * 2, 256 * 1024 * 1024);
+        cfg.readahead_chunks = cfg.readahead_chunks.min(8);
         cfg.max_concurrent_fetches = cfg.max_concurrent_fetches.clamp(1, 8);
         let permits = cfg.max_concurrent_fetches;
 
@@ -229,12 +256,28 @@ impl ConcurrentRangeCache {
                 let _ = tx.send(Some(Err("范围缓存已关闭".into())));
                 return;
             };
+            if cache.closed.load(Ordering::Acquire) {
+                let _ = tx.send(Some(Err("范围缓存已关闭".into())));
+                return;
+            }
             cache.upstream_fetches.fetch_add(1, Ordering::Relaxed);
-            let res = cache.source.read_range(offset, len).await.map(Arc::new);
+            let res = cache
+                .source
+                .read_range(offset, len)
+                .await
+                .and_then(|bytes| {
+                    if bytes.len() > len {
+                        Err("上游范围读取超出请求长度".into())
+                    } else {
+                        Ok(Arc::new(bytes))
+                    }
+                });
 
             {
                 let mut inner = cache.inner.lock().await;
-                if let Ok(ref bytes) = res {
+                if let Ok(ref bytes) = res
+                    && !cache.closed.load(Ordering::Acquire)
+                {
                     inner.access_tick = inner.access_tick.wrapping_add(1);
                     let tick = inner.access_tick;
                     if let Some(old) = inner.entries.insert(
@@ -268,6 +311,9 @@ impl ConcurrentRangeCache {
         is_prefetch: bool,
         generation: u64,
     ) -> ChunkResult {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("范围缓存已关闭".into());
+        }
         if let Some(tc) = self.total_chunks()
             && chunk_idx >= tc
         {
@@ -276,6 +322,9 @@ impl ConcurrentRangeCache {
 
         let mut rx = {
             let mut inner = self.inner.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err("范围缓存已关闭".into());
+            }
             if inner.entries.contains_key(&chunk_idx) {
                 let tick = inner.access_tick.wrapping_add(1);
                 inner.access_tick = tick;
@@ -307,16 +356,25 @@ impl ConcurrentRangeCache {
         };
 
         loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err("范围缓存已关闭".into());
+            }
             if let Some(res) = rx.borrow().clone() {
                 return res;
             }
             if rx.changed().await.is_err() {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err("范围缓存已关闭".into());
+                }
                 // Task was aborted/dropped before sending result -> retry cleanly if foreground
                 if is_prefetch {
                     return Err("prefetch cancelled".into());
                 }
                 let retry_gen = self.seek_generation.load(Ordering::Acquire);
                 let mut inner = self.inner.lock().await;
+                if self.closed.load(Ordering::Acquire) {
+                    return Err("范围缓存已关闭".into());
+                }
                 if let Some(hit) = inner.entries.get(&chunk_idx) {
                     return Ok(Arc::clone(&hit.data));
                 }
@@ -333,11 +391,17 @@ impl ConcurrentRangeCache {
     }
 
     async fn schedule_readahead(self: &Arc<Self>, current_chunk: u64, generation: u64) {
-        if self.cfg.readahead_chunks == 0 || !self.meta.supports_ranges {
+        if self.closed.load(Ordering::Acquire)
+            || self.cfg.readahead_chunks == 0
+            || !self.meta.supports_ranges
+        {
             return;
         }
         let max_chunk = self.total_chunks();
         let mut inner = self.inner.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         for step in 1..=(self.cfg.readahead_chunks as u64) {
             let next_idx = current_chunk.saturating_add(step);
             if let Some(tc) = max_chunk
@@ -397,14 +461,17 @@ impl ConcurrentRangeCache {
         self: &Arc<Self>,
         offset: u64,
         max_len: usize,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<CachedChunkSlice, String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("范围缓存已关闭".into());
+        }
         if max_len == 0 {
-            return Ok(Vec::new());
+            return Ok(CachedChunkSlice::empty());
         }
         if let Some(total) = self.meta.total_size
             && offset >= total
         {
-            return Ok(Vec::new());
+            return Ok(CachedChunkSlice::empty());
         }
 
         let chunk_sz = self.cfg.chunk_size as u64;
@@ -421,11 +488,14 @@ impl ConcurrentRangeCache {
         self.schedule_readahead(chunk_idx, seek_gen).await;
 
         if in_chunk_off >= chunk_data.len() {
-            return Ok(Vec::new());
+            return Ok(CachedChunkSlice::empty());
         }
         let avail = chunk_data.len() - in_chunk_off;
         let take = avail.min(max_len);
-        Ok(chunk_data[in_chunk_off..in_chunk_off + take].to_vec())
+        Ok(CachedChunkSlice {
+            data: chunk_data,
+            range: in_chunk_off..in_chunk_off + take,
+        })
     }
 
     /// Reads `[offset .. offset + len)` across as many aligned chunks as needed.
@@ -435,6 +505,9 @@ impl ConcurrentRangeCache {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>, String> {
+        if len > 4 * 1024 * 1024 {
+            return Err("范围读取超过 4 MiB 上限；请按块流式读取".into());
+        }
         let mut out = Vec::with_capacity(len.min(4 * 1024 * 1024));
         let mut cursor = offset;
         while out.len() < len {
@@ -449,22 +522,18 @@ impl ConcurrentRangeCache {
         Ok(out)
     }
 
-    /// Cancels all in-flight background prefetches and stops any active audio preload loop.
+    /// Closes the cache, releases retained chunks and cancels all in-flight reads.
     pub async fn cancel_all_prefetches(&self) {
         self.closed.store(true, Ordering::Release);
         let mut inner = self.inner.lock().await;
-        let keys: Vec<u64> = inner
-            .inflight
-            .iter()
-            .filter(|(_, e)| e.is_prefetch)
-            .map(|(&k, _)| k)
-            .collect();
-        for k in keys {
-            if let Some(removed) = inner.inflight.remove(&k) {
-                removed.abort_handle.abort();
+        for (_, removed) in inner.inflight.drain() {
+            removed.abort_handle.abort();
+            if removed.is_prefetch {
                 self.cancelled_prefetches.fetch_add(1, Ordering::Relaxed);
             }
         }
+        inner.entries.clear();
+        inner.cached_bytes = 0;
     }
 
     pub async fn stats(&self) -> RangeCacheStats {
@@ -658,5 +727,142 @@ mod tests {
         let tail = cache.read_exact_range(12 * 1024 + 50, 2000).await.unwrap();
         assert_eq!(tail, &payload[12 * 1024 + 50..12 * 1024 + 50 + 2000]);
         assert_eq!(calls.load(Ordering::SeqCst), before);
+    }
+
+    #[tokio::test]
+    async fn chunk_slices_share_storage_and_survive_cache_release() {
+        let payload: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(MockByteSource {
+            data: payload.clone(),
+            is_audio: false,
+            delay: Duration::ZERO,
+            calls: calls.clone(),
+        });
+        let metadata = source.metadata().await.unwrap();
+        let cache = ConcurrentRangeCache::new(
+            source,
+            metadata,
+            RangeCacheConfig {
+                chunk_size: 4096,
+                max_cached_bytes: 8192,
+                readahead_chunks: 0,
+                max_concurrent_fetches: 1,
+                audio_ram_preload_cap_bytes: 0,
+            },
+        );
+        let first = cache.read_chunk_slice(10, 200).await.unwrap();
+        let second = cache.read_chunk_slice(20, 200).await.unwrap();
+        assert!(Arc::ptr_eq(&first.data, &second.data));
+        assert_eq!(&*first, &payload[10..210]);
+        assert_eq!(&*second, &payload[20..220]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            cache
+                .read_exact_range(0, 4 * 1024 * 1024 + 1)
+                .await
+                .is_err()
+        );
+        cache.cancel_all_prefetches().await;
+        assert_eq!(cache.stats().await.cached_bytes, 0);
+        assert_eq!(&*first, &payload[10..210]);
+        assert!(cache.read_chunk_slice(10, 200).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn closing_cache_cancels_foreground_without_restart() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(MockByteSource {
+            data: vec![7; 8192],
+            is_audio: false,
+            delay: Duration::from_secs(30),
+            calls: calls.clone(),
+        });
+        let metadata = source.metadata().await.unwrap();
+        let cache = ConcurrentRangeCache::new(
+            source,
+            metadata,
+            RangeCacheConfig {
+                chunk_size: 4096,
+                max_cached_bytes: 8192,
+                readahead_chunks: 0,
+                max_concurrent_fetches: 1,
+                audio_ram_preload_cap_bytes: 0,
+            },
+        );
+        let reader_cache = cache.clone();
+        let reader = tokio::spawn(async move { reader_cache.read_chunk_slice(0, 4096).await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        cache.cancel_all_prefetches().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), reader)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(cache.inner.lock().await.inflight.is_empty());
+    }
+
+    #[tokio::test]
+    async fn streaming_cache_reuses_payload_storage() {
+        let chunk_size = 2 * 1024 * 1024;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(MockByteSource {
+            data: vec![19; chunk_size * 3],
+            is_audio: false,
+            delay: Duration::ZERO,
+            calls: calls.clone(),
+        });
+        let metadata = source.metadata().await.unwrap();
+        let cache = ConcurrentRangeCache::new(
+            source,
+            metadata,
+            RangeCacheConfig {
+                chunk_size,
+                max_cached_bytes: chunk_size * 2,
+                readahead_chunks: 0,
+                max_concurrent_fetches: 1,
+                audio_ram_preload_cap_bytes: 0,
+            },
+        );
+        let first = cache.read_chunk_slice(0, chunk_size).await.unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..256 {
+            let piece = cache.read_chunk_slice(0, chunk_size).await.unwrap();
+            assert!(Arc::ptr_eq(&first.data, &piece.data));
+            std::hint::black_box(&*piece);
+        }
+        let shared_us = started.elapsed().as_micros();
+        let started = std::time::Instant::now();
+        for _ in 0..256 {
+            std::hint::black_box(first.to_vec());
+        }
+        let copied_us = started.elapsed().as_micros();
+        println!(
+            "range-cache: 256 x {chunk_size} bytes; shared_us={shared_us}; copied_us={copied_us}; payload_copies=0; avoided_copy_bytes={}",
+            256 * chunk_size
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        cache
+            .read_chunk_slice(chunk_size as u64, chunk_size)
+            .await
+            .unwrap();
+        cache
+            .read_chunk_slice((chunk_size * 2) as u64, chunk_size)
+            .await
+            .unwrap();
+        assert!(cache.stats().await.cached_bytes <= chunk_size * 2);
+        assert_eq!(&*first, vec![19; chunk_size]);
+        cache.cancel_all_prefetches().await;
+        assert_eq!(cache.stats().await.cached_bytes, 0);
     }
 }

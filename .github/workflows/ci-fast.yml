@@ -41,6 +41,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Unit tests
         run: cargo test
+      - name: Range-cache shared storage and copy baseline
+        run: cargo test streaming_cache_reuses_payload_storage -- --nocapture
       - name: Verify portable bundled-sqlite feature compiles
         run: cargo check --features bundled-sqlite --bin luma-hub
       - name: Build release luma-hub
