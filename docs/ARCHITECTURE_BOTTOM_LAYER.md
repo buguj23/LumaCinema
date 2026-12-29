@@ -1,6 +1,7 @@
 # ADR-001 & ADR-002: LumaCinema Bottom-Layer Architecture (v2)
 
 - **Status**: Locked (`ADR-001` + `ADR-002`, 2026-12-29)
+- **Current implementation amendment**: Section 9 (2026-12-30) supersedes historical engine/NVK/API status claims below.
 - **Branch**: `refactor/bottom-layer-v2` (baseline `28601fc`, `v0.7.0`)
 - **Scope**: Video decode & zero-copy presentation, Wayland/X11/Headless display adaptation, runtime capability probing, audiophile audio & DSP, deterministic A/V sync, Linux platform integration (Portals / MPRIS2 / Idle-Inhibit), Rust `luma-hub` Media-IO / Range proxy / native keyring / Landlock sandbox, canonical `--self-test --dump-pipeline-json` contract, and GitHub Cloud headless verification & cross-distro packaging.
 - **Explicit Non-Goals (Scope Boundary)**: Preserve existing QML visual redesign / Figma Home shell (`LibraryHomeView`, `views/home/*`, `LibraryView`, `TicketWalletView`, `RhineArchiveItem`, `Theme.qml`, `svgtoqml` icons), `hub/src/db/*`, `hub/src/scanner/*`, `hub/src/mcp/*`, `MediaLibraryModel`, `TicketAudioPlayer`, `shaders/presets/*`, and optional `player/src/nvof/*`.
@@ -35,7 +36,7 @@ An audit of `HEAD = 28601fc` identified structural bottom-layer bottlenecks that
 
 ## 3. Five-Layer Capability-Probing Video & Display Architecture
 
-All distro/DE hardcoding is replaced by live runtime probing across five decoupled layers (`Qt 6.7–6.12`, C++23, optional `LUMA_HAS_WL_*` / `LUMA_HAS_X11` / `LUMA_HAS_ALSA` compile guards):
+Capability-driven decisions span five layers (`Qt 6.7–6.12`, C++23, optional `LUMA_HAS_WL_*` / `LUMA_HAS_X11` / `LUMA_HAS_ALSA` guards). Runtime driver quirks remain explicit and testable; this is not a claim that every historical heuristic has disappeared:
 
 1. **Layer 1 — Unified Capability Probe (`player/src/platform/CapabilityProbe.{hpp,cpp}`)**:
    - Single source of truth for `SandboxKind` (`None`, `Flatpak`, `AppImage`, `Snap`), `DisplayServerKind` (`Wayland`, `X11`, `Headless`), `PortalCapabilities`, `EnvironmentCapabilities`, `WaylandCapabilities`, `GpuCapabilities`, and `SystemCapabilities`.
@@ -50,7 +51,7 @@ All distro/DE hardcoding is replaced by live runtime probing across five decoupl
      * **AMD RADV (RDNA1+)**: prefer Vulkan Video for AV1/VP9 (avoids Mesa 26.2/26.3 RX 7900 XTX VA-API color-shift bug).
      * **Intel ANV/iHD**: keep VA-API Tier 1 first-class for VVC (H.266); expose SDR tone-map escape toggle while Intel Wayland HDR remains experimental.
      * **NVIDIA Turing–Blackwell (590–620+) & Legacy Pascal (`580xx`)**: Vulkan Video (580+) + NVDEC/CUDA (never depend on `nvidia-vaapi-driver`); Gamescope HDR SDR escape toggle.
-     * **Mesa NVK**: strictly per-codec probe (H.264-only Vulkan Video today; clean SW fallback for HEVC/AV1/VP9).
+     * **Mesa NVK**: runtime per-codec/bit-depth profiles, enabling verified profiles and falling back for missing profiles; no permanent H.264-only restriction.
      * **ARM / Apple Silicon / Headless CI**: V4L2-stateless DMABUF (RPi5/Qualcomm) and clean SW fallback (Asahi M3, `lavapipe`/`llvmpipe`).
    - `ShaderChainManager`: single source of truth for neural `.glsl` chains, active-renderer DP4a probe, `SSimDownscaler` `linear-downscaling=no` rule, and custom user shaders.
 4. **Layer 4 — Color Management & Frame Pacing (`player/src/video/{ColorPipelineController,FramePacer}.*`)**:
@@ -155,3 +156,33 @@ Because local developer hardware is a single rolling distro (CachyOS/Arch, 15 Gi
 ADR-002 supersedes two specific priorities in ADR-001 at explicit user direction while preserving all Phase 1–2 interfaces and invariants:
 1. **Primary Distribution Flip**: Native distro packages (`.deb`, `.rpm`, `.pkg.tar.zst`) are promoted from Track C to **Track 1 (Primary)** so users receive unrestricted ALSA exclusive, `ReserveDevice1`, PipeWire Pro Audio, host Vulkan/VA-API/NVDEC, VapourSynth, and D-Bus Secret Service out of the box. Flatpak and AppImage remain supported as **Track 2 (Optional Secondary)** with full Landlock (`/app`, `$APPDIR`, `/run/user/$UID/doc`) and XDG Portal (`Inhibit`, `OpenURI`, `Secret`) hygiene.
 2. **Built-in Managed CamillaDSP**: `CamillaDspManager` is elevated from an external-only hook to a first-class bundled companion sidecar (`/usr/libexec/lumacinema/luma-camilladsp` with `$PATH` fallback), strictly governed by `AvSyncArbiter` latency compensation and `AudioOutputArbiter` atomic passthrough/bit-perfect bypass, with seamless fallback to in-graph `lavfi` DSP whenever the sidecar is unavailable.
+
+## 9. Framework-First Amendment (2026-12-30)
+
+The latest user direction prioritizes capability grades, engine/surface ownership,
+frame scheduling and power, bounded cache/memory, configuration/extensions, then
+diagnostics and the experience layer. Preserve completed audio work; further
+audio tuning is deferred, not silently claimed complete.
+
+- `MpvPlayerController` is the implemented `IVideoEngine`; `VideoViewportItem`
+  is the implemented `IVideoSurfaceHost`. `MpvVideoEngine`,
+  `PlaceboCinemaEngine` and `SubsurfaceDirectHost` above describe design names,
+  not three independently implemented classes. Native in-process Vulkan
+  decoding/rendering, Dolby Vision P7 FEL and automatic output-mode switching
+  require further implementation and HIL verification.
+- [mpv #18343](https://github.com/mpv-player/mpv/issues/18343) is closed
+  `not_planned`; [PR #16818](https://github.com/mpv-player/mpv/pull/16818)
+  is **closed unmerged** as of 2026-11-22. Stock caller-owned libmpv render API
+  still provides no Vulkan API. External `gpu-next` is the implemented
+  libplacebo route; engine identity uses observed `current-vo`.
+- Replace external full-state polling with property observations and reconnect
+  subscriptions. Frame statistics have no query-time heap allocation. Protocol
+  feedback is not equivalent to the hardware-clock flag.
+- Diagnostic schema v1 adds `capabilities` with available/selected/active/reason.
+  Shared DMA-BUF frames, compositor direct scanout, HDR output transfer and WSI
+  explicit sync are separate facts. Native Placebo is explicitly unavailable.
+- Reference designs/licenses are recorded in
+  [REFERENCES_BOTTOM_LAYER.md](REFERENCES_BOTTOM_LAYER.md); actual benchmark
+  scope and cloud status are in
+  [FRAMEWORK_PROGRESS_2026-12-30.md](FRAMEWORK_PROGRESS_2026-12-30.md). Historical
+  GPU/workstation measurements do not certify this constrained cloud host.

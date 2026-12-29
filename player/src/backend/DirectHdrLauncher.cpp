@@ -1,4 +1,5 @@
 #include "backend/DirectHdrLauncher.hpp"
+#include "backend/MpvIpcProtocol.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/UrlSanitizer.hpp"
 
@@ -74,10 +75,6 @@ QString probeMpvCandidatesSync(QString *diagOut, DirectHdrLauncher::MpvVersion *
 
 DirectHdrLauncher::DirectHdrLauncher(QObject *parent)
     : QObject(parent), m_emitter(std::make_shared<SafeEmitter<DirectHdrLauncher>>(this)) {
-    m_pollTimer = new QTimer(this);
-    m_pollTimer->setInterval(1000);
-    connect(m_pollTimer, &QTimer::timeout, this, &DirectHdrLauncher::pollStateAsync);
-
     m_ipcConnectTimer = new QTimer(this);
     m_ipcConnectTimer->setInterval(120);
     connect(m_ipcConnectTimer, &QTimer::timeout, this, &DirectHdrLauncher::ensureIpcConnected);
@@ -361,7 +358,6 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     m_proc->setProcessChannelMode(QProcess::SeparateChannels);
 
     connect(m_proc, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
-        m_pollTimer->stop();
         m_ipcConnectTimer->stop();
         resetIpcSocket();
         QString stderrText;
@@ -410,7 +406,6 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
 
     connect(m_proc, &QProcess::errorOccurred, this, [this, mpvBin](QProcess::ProcessError err) {
         if (err == QProcess::FailedToStart) {
-            m_pollTimer->stop();
             m_ipcConnectTimer->stop();
             resetIpcSocket();
             cleanupTempFiles();
@@ -445,13 +440,15 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     m_proc->start(mpvBin, args);
     m_active = true;
     m_ipcConnectTimer->start();
-    m_pollTimer->start();
     return true;
 }
 
 void DirectHdrLauncher::resetIpcSocket() {
     m_ipcQueue.clear();
     m_ipcReadBuf.clear();
+    m_activeVideoOutput.clear();
+    m_estimatedFrameNumber = 0;
+    m_droppedFrames = 0;
     if (m_ipcSock) {
         m_ipcSock->disconnect(this);
         m_ipcSock->abort();
@@ -482,7 +479,7 @@ void DirectHdrLauncher::ensureIpcConnected() {
                 emit pausedChanged(false);
             }
             flushIpcQueue();
-            pollStateAsync();
+            subscribeStateAsync();
         });
         connect(m_ipcSock, &QLocalSocket::readyRead, this, &DirectHdrLauncher::onIpcReadyRead);
         connect(m_ipcSock, &QLocalSocket::disconnected, this, [this]() {
@@ -528,10 +525,8 @@ void DirectHdrLauncher::onIpcReadyRead() {
         if (line.isEmpty()) continue;
 
         const QJsonObject obj = QJsonDocument::fromJson(line).object();
-        if (obj.value(QStringLiteral("error")).toString() != QStringLiteral("success")) {
-            continue;
-        }
-        const int rid = obj.value(QStringLiteral("request_id")).toInt(0);
+        const int rid = MpvIpcProtocol::propertyId(obj);
+        if (rid == 0) continue;
         const QJsonValue data = obj.value(QStringLiteral("data"));
         switch (rid) {
         case 1:
@@ -545,9 +540,6 @@ void DirectHdrLauncher::onIpcReadyRead() {
                 const bool p = data.toBool();
                 if (m_paused != p) {
                     m_paused = p;
-                    if (m_pollTimer) {
-                        m_pollTimer->setInterval(m_paused ? 2000 : 1000);
-                    }
                     emit pausedChanged(p);
                 }
             }
@@ -612,6 +604,15 @@ void DirectHdrLauncher::onIpcReadyRead() {
         case 22:
             if (data.isString()) telemetry[QStringLiteral("audioCodec")] = data.toString();
             break;
+        case 23:
+            m_activeVideoOutput = data.toString();
+            break;
+        case 24:
+            if (data.isDouble()) m_estimatedFrameNumber = static_cast<uint64_t>(std::max<qint64>(0, data.toInteger()));
+            break;
+        case 25:
+            if (data.isDouble()) m_droppedFrames = static_cast<uint64_t>(std::max<qint64>(0, data.toInteger()));
+            break;
         default:
             break;
         }
@@ -630,7 +631,6 @@ void DirectHdrLauncher::onIpcReadyRead() {
 }
 
 void DirectHdrLauncher::stop(bool waitSynchronously) {
-    m_pollTimer->stop();
     m_ipcConnectTimer->stop();
     if (m_proc) {
         if (waitSynchronously) {
@@ -702,35 +702,13 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
     }
 }
 
-void DirectHdrLauncher::pollStateAsync() {
+void DirectHdrLauncher::subscribeStateAsync() {
     if (!m_active || m_ipcPath.isEmpty()) return;
     ensureIpcConnected();
     if (!m_ipcSock || m_ipcSock->state() != QLocalSocket::ConnectedState) return;
 
-    static const QByteArray kPollBatch =
-        "{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n"
-        "{\"command\":[\"get_property\",\"pause\"],\"request_id\":2}\n"
-        "{\"command\":[\"get_property\",\"duration\"],\"request_id\":3}\n"
-        "{\"command\":[\"get_property\",\"volume\"],\"request_id\":4}\n"
-        "{\"command\":[\"get_property\",\"mute\"],\"request_id\":5}\n"
-        "{\"command\":[\"get_property\",\"speed\"],\"request_id\":6}\n"
-        "{\"command\":[\"get_property\",\"eof-reached\"],\"request_id\":7}\n"
-        "{\"command\":[\"get_property\",\"video-out-params/gamma\"],\"request_id\":8}\n"
-        "{\"command\":[\"get_property\",\"video-out-params/primaries\"],\"request_id\":9}\n"
-        "{\"command\":[\"get_property\",\"video-out-params/max-luma\"],\"request_id\":10}\n"
-        "{\"command\":[\"get_property\",\"osd-dimensions\"],\"request_id\":11}\n"
-        "{\"command\":[\"get_property\",\"hwdec-current\"],\"request_id\":12}\n"
-        "{\"command\":[\"get_property\",\"video-format\"],\"request_id\":13}\n"
-        "{\"command\":[\"get_property\",\"video-params/w\"],\"request_id\":14}\n"
-        "{\"command\":[\"get_property\",\"video-params/h\"],\"request_id\":15}\n"
-        "{\"command\":[\"get_property\",\"video-params/gamma\"],\"request_id\":16}\n"
-        "{\"command\":[\"get_property\",\"video-params/primaries\"],\"request_id\":17}\n"
-        "{\"command\":[\"get_property\",\"video-params/hw-pixelformat\"],\"request_id\":18}\n"
-        "{\"command\":[\"get_property\",\"video-params/pixelformat\"],\"request_id\":19}\n"
-        "{\"command\":[\"get_property\",\"container-fps\"],\"request_id\":20}\n"
-        "{\"command\":[\"get_property\",\"video-bitrate\"],\"request_id\":21}\n"
-        "{\"command\":[\"get_property\",\"audio-codec-name\"],\"request_id\":22}\n";
-    m_ipcSock->write(kPollBatch);
+    static const QByteArray observations = MpvIpcProtocol::observationBatch();
+    m_ipcSock->write(observations);
     m_ipcSock->flush();
 }
 

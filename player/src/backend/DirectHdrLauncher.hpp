@@ -97,6 +97,9 @@ public:
 
     bool isActive() const { return m_active; }
     bool isPaused() const { return m_paused; }
+    QString activeVideoOutput() const { return m_activeVideoOutput; }
+    uint64_t estimatedFrameNumber() const { return m_estimatedFrameNumber; }
+    uint64_t droppedFrames() const { return m_droppedFrames; }
     QString lastHwdecReason() const { return m_hwdecReason; }
 
     // VapourSynth interpolation filters operate on the whole filter graph and, on
@@ -310,18 +313,20 @@ private:
     void resetIpcSocket();
     void flushIpcQueue();
     void onIpcReadyRead();
-    void pollStateAsync();
+    void subscribeStateAsync();
     void cleanupTempFiles();
 
     QProcess *m_proc = nullptr;
     QLocalSocket *m_ipcSock = nullptr;
     QByteArray m_ipcReadBuf;
     QList<QByteArray> m_ipcQueue;
-    QTimer *m_pollTimer = nullptr;
     QTimer *m_ipcConnectTimer = nullptr;
     QString m_ipcPath;
     QString m_headerCfgPath;
     QString m_hwdecReason;
+    QString m_activeVideoOutput;
+    uint64_t m_estimatedFrameNumber = 0;
+    uint64_t m_droppedFrames = 0;
     double m_lastSyncedPos = -1.0;
     uint64_t m_launchGen = 0;
     bool m_active = false;

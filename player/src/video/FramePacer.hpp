@@ -32,6 +32,7 @@ struct FramePacingStats {
     uint64_t presentationRefreshNs = 16666667ULL;
     double presentationRefreshHz = 60.0;
     bool hasHardwarePresentation = false;
+    bool hasPresentationFeedback = false;
     bool zeroCopyScanout = false;
     uint64_t presentedCount = 0;
     uint64_t discardedCount = 0;

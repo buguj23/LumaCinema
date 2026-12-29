@@ -1,9 +1,25 @@
 # LumaCinema (v0.7.0)
 
 **Linux-First Darkroom HDR Cinema Player & Personal Film Archive**  
-C++23 · Qt 6 Quick · `libmpv` (`gpu-next` + `libplacebo`) · Vulkan · PipeWire · VapourSynth (16-bit MVTools & Practical-RIFE 4.26/4.25) · Rust Tokio (`luma-hub`)
+C++23 · Qt 6 Quick · `libmpv` (embedded OpenGL; external `gpu-next`/`libplacebo`) · Vulkan interop · PipeWire · VapourSynth · Rust Tokio (`luma-hub`)
 
 LumaCinema pairs a darkroom and ivory gallery interface (**「光影暗房 · Cinema Atelier」**) with Linux Wayland HDR playback, Oklab perceptual color processing, neural GLSL upscaling, optical-flow interpolation, and a local SQLite WAL / MCP media hub.
+
+## Bottom-Layer Refactor Branch
+
+The current branch prioritizes the capability-driven framework, real engine/surface
+interfaces, bounded frame/cache processing and evidence-based diagnostics.
+`VideoViewportItem` uses a direct Qt scene-graph node and a two-slot interop ring;
+stock embedded libmpv is still an OpenGL renderer, not a native Vulkan/libplacebo
+engine. External mpv remains the real HDR alternative. Native libplacebo/subsurface
+playback, extended audio tuning and lyric animation are future milestones, not
+implemented placeholders. Native packages bundle a separately licensed managed
+CamillaDSP companion; Flatpak and AppImage are secondary tracks. See the
+[ADR](docs/ARCHITECTURE_BOTTOM_LAYER.md),
+[reference/license matrix](docs/REFERENCES_BOTTOM_LAYER.md) and
+[current measurements and verification](docs/FRAMEWORK_PROGRESS_2026-12-30.md).
+The v0.7.0 highlights below describe historical functionality, not cloud/HIL
+certification for the current branch.
 
 ## Highlights in v0.7.0
 
@@ -20,7 +36,7 @@ LumaCinema pairs a darkroom and ivory gallery interface (**「光影暗房 · Ci
 
 3. **C++23 / Qt 6 Player & Accessible Cinema UI**
    - **Direct HDR Parity**: Ordered persistent IPC queue (`DirectHdrLauncher`), live telemetry sync, `stretch`/`1:1` aspect parity, and subtitle vertical positioning (`10%–100%`).
-   - **Embedded `QQuickRhiItem` Video Presenter**: Default Vulkan backend renders mpv into an `RGBA16F` dma-buf/DRM-modifier `VkImage`, imports it as an `EGLImage` for zero-copy GPU sampling inside Qt Quick, and falls back to a `QOpenGLFramebufferObject` GL path (`QSG_RHI_BACKEND=opengl`) with software decode to preserve pixel-correct output.
+   - **Embedded Scene-Graph Video Presenter**: `VideoViewportItem` samples a two-slot DMA-BUF interop ring directly, with a GL/software fallback when sharing is unavailable. Shared GPU buffers and zero intermediate UI FBOs do not by themselves prove decoder zero-copy or compositor direct scanout.
    - **svgtoqml Precompiled Vector Icons**: `tools/gen_vector_icons.py` converts the 68 SVGs in `player/icons/` at build time into themeable QtQuick.Shapes curve components (`VectorIcon.qml`), removing runtime SVG rasterization.
    - **UI Craft & Keyboard Accessibility**: Discrete-bucket `RoundedImage` caching, Cinema Atelier ticket stubs / 3D ticket deck / dialogue jump / frame scrapbook, clean compact secondary page headers, undoable history removal, keyboard navigation and accessibility semantics across modals, drawers, and views, and uninterrupted background Hi-Res audio with a floating mini-bar. QML is lint-clean module-wide with Qt 6.12 `qmllint` (zero unqualified accesses, zero block-scope `var` declarations, zero missing properties).
 
@@ -100,7 +116,7 @@ ctest --test-dir build --output-on-failure
 ### Runtime Notes (All Hardware & Desktops)
 
 - **Desktops & Compositors**: First-class support for KDE Plasma, GNOME, **Hyprland**, **Niri**, Sway, and X11/XFCE (idle inhibition chains Wayland `zwp_idle_inhibit_manager_v1`, freedesktop/GNOME/XFCE D-Bus ScreenSaver, and X11 `xdg-screensaver`).
-- **Keyring / Credentials**: Install `libsecret-tools` (`secret-tool`) plus a Secret Service daemon (`gnome-keyring` / `kwallet` / `keepassxc`) for persistent encrypted remote-server credentials. On minimal Wayland setups without a keyring daemon, credentials are kept in session RAM only and are **never** written as plaintext into SQLite.
+- **Keyring / Credentials**: A Secret Service daemon (`gnome-keyring` / `kwallet` / `keepassxc`) or supported Secret Portal provides persistent encrypted remote-server credentials. The Rust hub uses native D-Bus/FD transfer, not a required `secret-tool` subprocess. Without either service it degrades to session RAM; credentials are never stored as plaintext in SQLite.
 - **Hardware Video Decode (Intel / AMD / NVIDIA)**: Install `mesa-va-drivers` / `libva-mesa-driver` (AMD) or `intel-media-va-driver-non-free` (Debian/Ubuntu Intel AV1 VA-API decode; the free driver omits AV1 on Intel Gen12+/Arc).
 - **Optional Motion Interpolation**: Install `vapoursynth` plus `mvtools` (`mvtools.so` / `libmvtools.so`), `vs-mlrt` / RIFE, or NVIDIA `VK_NV_optical_flow` (`libluma_nvof.so`).
 

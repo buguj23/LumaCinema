@@ -97,6 +97,8 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }} -j"$(nproc)"
       - name: Run CTest (C++ unit tests + QtQuickTest QML suite)
         run: ctest --preset ${{ matrix.preset }}
+      - name: Report allocation-free frame statistics measurement
+        run: ctest --test-dir ${{ matrix.build_dir }} -R luma_frame_pacer_benchmark --verbose
       - name: Run qmllint module check (Qt >= 6.8)
         if: matrix.qt != '6.7.3'
         run: |
@@ -169,13 +171,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             desktop-file-utils appstream shellcheck \
             python3 python3-yaml python3-gi gir1.2-glib-2.0 \
-            dbus-daemon ffmpeg
+            dbus-daemon ffmpeg mpv
       - name: Color math & shader matrix verification
         run: python3 tests/test_color_math.py
       - name: Vector icon geometry compiler regression tests
         run: python3 tests/test_vector_icons.py
       - name: PipeWire snapshot and update decoder regression tests
         run: python3 tests/test_pipewire_snapshot.py
+      - name: Real mpv property observation, pause, seek and reconnect
+        run: python3 tests/test_mpv_observation.py
       - name: Python & VapourSynth syntax check
         run: python3 -m py_compile shaders/*.vpy tests/*.py
       - name: Shell script lint (shellcheck + bash -n)

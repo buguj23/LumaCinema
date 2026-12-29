@@ -90,7 +90,7 @@ private:
     bool m_hasLast = false;
 };
 
-class MpvPlayerController : public QObject {
+class MpvPlayerController : public QObject, public IVideoEngine {
     Q_OBJECT
     QML_SINGLETON
     QML_NAMED_ELEMENT(Player)
@@ -427,10 +427,20 @@ public:
     Q_INVOKABLE bool playPrevInQueue();
     Q_INVOKABLE bool playQueueIndex(int index);
     Q_INVOKABLE void togglePause();
-    Q_INVOKABLE void setPaused(bool pause);
+    Q_INVOKABLE void setPaused(bool pause) override;
     Q_INVOKABLE void replayFromStart();
-    Q_INVOKABLE void stop();
-    Q_INVOKABLE void seekAbsolute(double seconds);
+    Q_INVOKABLE void stop() override;
+    Q_INVOKABLE void seekAbsolute(double seconds) override;
+    VideoEngineKind engineKind() const override;
+    bool supportsLibplacebo() const override {
+        return m_directHdrActive && m_directLauncher->activeVideoOutput() == QLatin1String("gpu-next");
+    }
+    bool supportsDolbyVisionP7() const override { return false; }
+    bool supportsVulkanDirectSurface() const override { return supportsLibplacebo(); }
+    bool openMedia(const MediaOpenRequest &request) override;
+    void applyHwdecOption(const QString &hwdecOption) override;
+    void applyShaderChain(const QStringList &shaderPaths, bool linearDownscaling) override;
+    VideoStreamSpec currentStreamSpec() const override { return buildCurrentVideoStreamSpec(); }
     Q_INVOKABLE void seekRelative(double deltaSeconds);
     Q_INVOKABLE void seekFraction(double frac);
     Q_INVOKABLE void frameStep();

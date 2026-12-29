@@ -9,6 +9,7 @@ namespace luma {
 enum class VideoEngineKind {
     MpvGlInterop,       // Stage 1 embedded: libmpv vo=libmpv -> VulkanRingInterop / OpenGL ring
     MpvExternalGpuNext, // Isolated external mpv --vo=gpu-next (DirectHdrLauncher fallback)
+    MpvExternalLegacyGpu,
     PlaceboVulkanNative // Phase D flagship: FFmpeg + libplacebo 7.387+ + libass (Route A & B)
 };
 
@@ -16,6 +17,7 @@ inline QString videoEngineKindToString(VideoEngineKind kind) {
     switch (kind) {
     case VideoEngineKind::MpvGlInterop: return QStringLiteral("libmpv_gl_interop");
     case VideoEngineKind::MpvExternalGpuNext: return QStringLiteral("mpv_external_gpu_next");
+    case VideoEngineKind::MpvExternalLegacyGpu: return QStringLiteral("mpv_external");
     case VideoEngineKind::PlaceboVulkanNative: return QStringLiteral("libplacebo_native");
     }
     return QStringLiteral("unknown");

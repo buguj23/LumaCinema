@@ -770,7 +770,11 @@ int main(int argc, char *argv[]) {
             pumpTimer->start();
 
             QTimer::singleShot(100, &player, [&player, firstMedia]() {
-                player.loadMedia(firstMedia);
+                luma::MediaOpenRequest request;
+                request.targetUri = firstMedia;
+                request.muted = player.muted();
+                luma::IVideoEngine &videoEngine = player;
+                videoEngine.openMedia(request);
             });
             QTimer::singleShot(selfTestDurationMs + 600, &app, [finishSelfTest]() {
                 finishSelfTest(-1);

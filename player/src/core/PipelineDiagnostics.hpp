@@ -27,11 +27,16 @@ struct VideoPipelineTelemetry {
     QString interopSyncMode = QStringLiteral("none");
     QString codec;
     QString pixFmt;
+    int bitDepth = 8;
     QString hdrFormat;
     uint64_t decodedFrames = 0;
     uint64_t droppedFrames = 0;
     uint64_t presentationRefreshNs = 16666667ULL;
     bool zeroCopyScanout = false;
+    bool presentationFeedbackActive = false;
+    bool surfaceReady = false;
+    bool sharedGpuFrames = false;
+    QString outputTransfer;
     double p50FrameMs = 0.0;
     double p99FrameMs = 0.0;
     bool zeroGlFinishStall = true;
@@ -95,6 +100,7 @@ public:
     static QJsonObject defaultAudioSection();
     static QJsonObject defaultSyncSection();
     static QJsonObject defaultDesktopSection(const PortalCapabilities &portals);
+    static QJsonObject capabilityLevels(const PipelineDiagnosticReport &report);
 
     static PipelineInvariants evaluateInvariants(const PipelineDiagnosticReport &report);
 

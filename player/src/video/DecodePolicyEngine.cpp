@@ -97,7 +97,6 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
     const int bitDepth = std::max(8, req.stream.bitDepth);
     const QString drv = gpu.driverIdName.toLower();
     const bool isNvidia = (gpu.vendorId == 0x10DEu) || (drv == QLatin1String("nvidia_proprietary"));
-    const bool isNvk = (drv == QLatin1String("nvk"));
     const bool isRadv = (drv == QLatin1String("radv"));
     const bool isIntel = (gpu.vendorId == 0x8086u) || (drv == QLatin1String("anv")) || (drv == QLatin1String("hasvk"));
     const bool isArmSoc = (drv == QLatin1String("turnip") || drv == QLatin1String("panvk")
@@ -171,10 +170,6 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
         out.requestedTier = DecodeTier::Tier2HwCopyBack;
         if (isNvidia && gpu.nvdecAvailable) {
             pushUnique(QStringLiteral("nvdec-copy"));
-        } else if (isNvk) {
-            if (codec == QLatin1String("h264") && bitDepth == 8 && gpu.vulkanVideo.h264) {
-                pushUnique(QStringLiteral("vulkan-copy"));
-            }
         } else {
             if (vaCodecOk) pushUnique(QStringLiteral("vaapi-copy"));
             if (vkCodecOk) pushUnique(QStringLiteral("vulkan-copy"));
@@ -185,24 +180,10 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
         out.reason = req.filterNeedsCpuFrames
                          ? QStringLiteral("CPU filter graph active (VapourSynth): copy-back HW decode required")
                          : QStringLiteral("OpenGL RHI fallback: safe copy-back HW decode");
-    } else if (isNvk) {
-        // Quirk: Mesa NVK 26.3 exposes initial H.264 Vulkan Video only; demote HEVC/AV1/VP9 cleanly to SW
-        out.quirkApplied = true;
-        out.quirkId = QStringLiteral("nvk-h264-only");
-        if (codec == QLatin1String("h264") && bitDepth == 8 && gpu.vulkanVideo.h264
-            && req.renderApi == RenderApiTarget::VulkanNative) {
-            pushUnique(QStringLiteral("vulkan"));
-            pushUnique(QStringLiteral("vulkan-copy"));
-            out.reason = QStringLiteral("Mesa NVK verified H.264 Vulkan Video decode");
-        } else {
-            out.reason = QStringLiteral("Mesa NVK lacks %1 %2-bit HW decode; falling back to SW decode")
-                             .arg(codec.isEmpty() ? QStringLiteral("stream") : codec.toUpper())
-                             .arg(bitDepth);
-        }
     } else if (isNvidia) {
         // NVIDIA: never depend on community nvidia-vaapi-driver; use NVDEC and verified Vulkan Video
         if (req.renderApi == RenderApiTarget::VulkanNative) {
-            if (codec == QLatin1String("h264")) {
+            if (codec == QLatin1String("h264") && gpu.nvdecAvailable) {
                 out.quirkApplied = true;
                 out.quirkId = QStringLiteral("nvidia-vk-h264");
                 pushUnique(QStringLiteral("nvdec"));
@@ -222,10 +203,13 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
             }
         } else {
             // OpenGL interop path: CUDA->GL (`nvdec`) is true same-API zero-copy!
-            if (gpu.nvdecAvailable || gpu.vendorId == 0x10DEu) {
+            if (gpu.nvdecAvailable) {
                 pushUnique(QStringLiteral("nvdec"));
                 pushUnique(QStringLiteral("nvdec-copy"));
                 out.reason = QStringLiteral("NVIDIA NVDEC/CUDA zero-copy OpenGL interop");
+            } else if (vkCodecOk) {
+                pushUnique(QStringLiteral("vulkan-copy"));
+                out.reason = QStringLiteral("Verified Vulkan Video copy-back; NVDEC runtime unavailable");
             }
         }
     } else if (isArmSoc) {

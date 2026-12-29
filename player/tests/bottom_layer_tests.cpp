@@ -4,6 +4,8 @@
 #include "audio/dsp/AudioDspPipeline.hpp"
 #include "audio/dsp/CamillaDspManager.hpp"
 #include "audio/dsp/DspConfig.hpp"
+#include "backend/MpvPlayerController.hpp"
+#include "backend/MpvIpcProtocol.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/PipelineDiagnostics.hpp"
@@ -32,6 +34,12 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <limits>
+#include <type_traits>
+
+static_assert(std::is_base_of_v<luma::IVideoEngine, luma::MpvPlayerController>);
+static_assert(!std::is_abstract_v<luma::MpvPlayerController>);
+static_assert(std::is_base_of_v<luma::IVideoSurfaceHost, luma::VideoViewportItem>);
 
 namespace {
 
@@ -129,13 +137,18 @@ void testDecodePolicyEngineAndQuirks() {
     req.stream.codec = QStringLiteral("h264");
     req.stream.bitDepth = 8;
     const DecodePlan nvkH264 = DecodePolicyEngine::plan(nvk, req);
-    expect(nvkH264.primaryBackend == QLatin1String("vulkan") && nvkH264.quirkId == QLatin1String("nvk-h264-only"),
+    expect(nvkH264.primaryBackend == QLatin1String("vulkan") && !nvkH264.quirkApplied,
            "Mesa NVK allows verified H.264 Vulkan Video");
     req.stream.codec = QStringLiteral("hevc");
     req.stream.bitDepth = 10;
     const DecodePlan nvkHevc = DecodePolicyEngine::plan(nvk, req);
     expect(nvkHevc.activeTier == DecodeTier::Tier3Software && nvkHevc.mpvHwdecOption == QLatin1String("no"),
            "Mesa NVK demotes unsupported HEVC cleanly to SW decode");
+    nvk.vulkanVideo.hevc10 = true;
+    expect(DecodePolicyEngine::plan(nvk, req).primaryBackend == QLatin1String("vulkan"),
+           "NVK enables new HEVC profiles based on runtime evidence, not a driver-name restriction");
+    expect(!nvk.vulkanVideo.supports(QStringLiteral("hevc"), 12),
+           "10-bit profile evidence cannot enable unprobed 12-bit decode");
 
     // 4. NVIDIA proprietary: H.264 -> NVDEC, never VA-API, OpenGL fallback -> SW
     GpuCapabilities nv;
@@ -254,6 +267,10 @@ void testColorPipelineController() {
 }
 
 void testFramePacerAndShaders() {
+    expect(!FramePacer::isExactIntegerCadence(std::numeric_limits<double>::quiet_NaN(), 60.0)
+               && !FramePacer::isExactIntegerCadence(24.0, std::numeric_limits<double>::infinity())
+               && !FramePacer::recommendCadence(0.0, 60.0, true).enableInterpolation,
+           "FramePacer rejects invalid rates without integer-conversion undefined behavior");
     // 1. Exact integer cadence (24 fps @ 120 Hz -> 5x exact, bypasses oversample)
     int mult = 0;
     expect(FramePacer::isExactIntegerCadence(24.0, 120.0, &mult) && mult == 5,
@@ -287,6 +304,18 @@ void testFramePacerAndShaders() {
     expect(st.sampleCount == 9 && st.zeroCopyScanout && st.discardedCount == 1
                && std::abs(st.p50FrameMs - 8.333) < 0.05 && std::abs(st.p99FrameMs - 8.333) < 0.05,
            "FramePacer computes exact p50/p99 hardware presentation cadence and ZERO_COPY status");
+    expect(st.hasPresentationFeedback && !st.hasHardwarePresentation,
+           "Presentation feedback does not invent a hardware-clock flag");
+    PresentationFeedbackEvent delayed;
+    delayed.presentedNs = 8333333ULL;
+    pacer.recordPresentationFeedback(delayed);
+    delayed.presentedNs = 11 * 8333333ULL;
+    delayed.hwClock = true;
+    pacer.recordPresentationFeedback(delayed);
+    const auto delayedStats = pacer.stats();
+    expect(delayedStats.sampleCount == 10 && delayedStats.hasHardwarePresentation
+               && delayedStats.maxFrameMs < 9.0,
+           "Out-of-order presentation feedback cannot move the timing baseline backwards");
 
     // 3. ShaderChainManager: active DP4a selection + SSimDownscaler linear-downscaling=no + path safety
     ShaderChainRequest sreq;
@@ -539,6 +568,20 @@ void testAudioArbiterDspCamillaSyncAndInhibit() {
 }
 
 void testPipelineDiagnosticsSchemaV1() {
+    int observationCount = 0;
+    for (const QByteArray &line : luma::MpvIpcProtocol::observationBatch().split('\n')) {
+        if (line.isEmpty()) continue;
+        const auto command = QJsonDocument::fromJson(line).object().value(QStringLiteral("command")).toArray();
+        ++observationCount;
+        expect(command.size() == 3 && command[0].toString() == QLatin1String("observe_property")
+                   && command[1].toInt() == observationCount && !command[2].toString().isEmpty(),
+               "External engine subscribes to distinct real mpv properties without polling");
+    }
+    expect(observationCount == luma::MpvIpcProtocol::kPropertyCount && luma::MpvIpcProtocol::propertyId(
+        QJsonObject{{QStringLiteral("event"), QStringLiteral("property-change")}, {QStringLiteral("id"), 2}}) == 2
+        && luma::MpvIpcProtocol::propertyId(QJsonObject{{QStringLiteral("request_id"), 2},
+            {QStringLiteral("error"), QStringLiteral("success")}}) == 0,
+        "Property events are distinct from command acknowledgments");
     PipelineDiagnosticReport rep;
     rep.system.env = CapabilityProbe::probeEnvironment(QStringLiteral("offscreen"), false);
     rep.system.gpu = CapabilityProbe::probeGpu();
@@ -556,6 +599,33 @@ void testPipelineDiagnosticsSchemaV1() {
                "PipelineDiagnostics contains all required ADR-001 top-level object keys");
     }
     const QJsonObject inv = root.value(QStringLiteral("invariants")).toObject();
+    const QJsonObject levels = root.value(QStringLiteral("capabilities")).toObject();
+    expect(!levels.value(QStringLiteral("nativePlaceboEngine")).toObject().value(QStringLiteral("available")).toBool()
+               && !levels.value(QStringLiteral("waylandExplicitSync")).toObject().value(QStringLiteral("active")).toBool(),
+           "Capability grading distinguishes reserved interfaces and advertised protocols from active features");
+    PipelineDiagnosticReport sharing = rep;
+    sharing.system.gpu.dmabufZeroCopy = true;
+    sharing.system.gpu.rhiBackend = QStringLiteral("vulkan");
+    expect(!PipelineDiagnostics::capabilityLevels(sharing).value(QStringLiteral("dmabufInterop")).toObject()
+                .value(QStringLiteral("active")).toBool(),
+           "Advertised DMA-BUF support alone cannot report active zero-copy");
+    sharing.video.surfaceReady = true;
+    sharing.video.decodedFrames = 5;
+    sharing.video.sharedGpuFrames = true;
+    sharing.video.interopSyncMode = QStringLiteral("external_semaphore_fd");
+    expect(PipelineDiagnostics::capabilityLevels(sharing).value(QStringLiteral("dmabufInterop")).toObject()
+                .value(QStringLiteral("active")).toBool(),
+           "Measured sharing state activates interop without claiming direct scanout");
+    sharing.system.gpu.dmabufZeroCopy = false;
+    sharing.system.gpu.vulkanVideo.hevc10 = true;
+    sharing.system.gpu.vaapiAvailable = false;
+    sharing.system.gpu.nvdecAvailable = false;
+    sharing.system.gpu.v4l2DecodeAvailable = false;
+    sharing.video.codec = QStringLiteral("hevc");
+    sharing.video.bitDepth = 12;
+    expect(!PipelineDiagnostics::capabilityLevels(sharing).value(QStringLiteral("hardwareDecode")).toObject()
+                .value(QStringLiteral("available")).toBool(),
+           "Capability grading uses the stream bit depth, not a default 8-bit profile");
     expect(inv.value(QStringLiteral("noDoubleInhibit")).toBool()
                && inv.value(QStringLiteral("noDoubleIcc")).toBool()
                && inv.value(QStringLiteral("bitPerfectNoResample")).toBool()

@@ -26,6 +26,11 @@ QJsonObject VideoPipelineTelemetry::toJson() const {
         {QStringLiteral("droppedFrames"), static_cast<qint64>(droppedFrames)},
         {QStringLiteral("presentationRefreshNs"), static_cast<qint64>(presentationRefreshNs)},
         {QStringLiteral("zeroCopyScanout"), zeroCopyScanout},
+        {QStringLiteral("presentationFeedbackActive"), presentationFeedbackActive},
+        {QStringLiteral("surfaceReady"), surfaceReady},
+        {QStringLiteral("sharedGpuFrames"), sharedGpuFrames},
+        {QStringLiteral("bitDepth"), bitDepth},
+        {QStringLiteral("outputTransfer"), outputTransfer},
         {QStringLiteral("p50FrameMs"), p50FrameMs},
         {QStringLiteral("p99FrameMs"), p99FrameMs},
     };
@@ -174,6 +179,52 @@ PipelineInvariants PipelineDiagnostics::evaluateInvariants(const PipelineDiagnos
     return inv;
 }
 
+QJsonObject PipelineDiagnostics::capabilityLevels(const PipelineDiagnosticReport &report) {
+    auto level = [](bool available, bool selected, bool active, const QString &reason) {
+        const QString state = active ? QStringLiteral("active") : selected ? QStringLiteral("selected")
+            : available ? QStringLiteral("available") : QStringLiteral("unavailable");
+        return QJsonObject{{QStringLiteral("available"), available},
+            {QStringLiteral("selected"), selected}, {QStringLiteral("active"), active},
+            {QStringLiteral("state"), state}, {QStringLiteral("reason"), reason}};
+    };
+    const auto &gpu = report.system.gpu;
+    const auto &wayland = report.system.wayland;
+    const auto &video = report.video;
+    const bool external = video.surfaceHost == QLatin1String("external_window");
+    const bool hardware = DecodePolicyEngine::isHardwareBackend(video.hwdecActive);
+    const bool decodeAvailable = hardware || gpu.vulkanVideo.supports(video.codec, video.bitDepth) || gpu.vaapiAvailable
+        || gpu.nvdecAvailable || gpu.v4l2DecodeAvailable;
+    const bool dmaSelected = !external && gpu.rhiBackend == QLatin1String("vulkan") && gpu.dmabufZeroCopy;
+    const bool dmaActive = dmaSelected && video.surfaceReady && video.sharedGpuFrames
+        && video.interopSyncMode != QLatin1String("none");
+    const bool hdrAvailable = wayland.hasColorManagement && wayland.primaryColorOutput.valid
+        && wayland.primaryColorOutput.hdrCapable;
+    const bool hdrSelected = external && report.displayColor.hdrPassThroughActive;
+    const bool hdrActive = hdrSelected && video.decodedFrames > 0
+        && (video.outputTransfer == QLatin1String("pq") || video.outputTransfer == QLatin1String("hlg"));
+    return QJsonObject{
+        {QStringLiteral("hardwareDecode"), level(decodeAvailable, !video.hwdecSelected.isEmpty() && video.hwdecSelected != QLatin1String("no"),
+            hardware, video.fallbackReason)},
+        {QStringLiteral("dmabufInterop"), level(gpu.dmabufZeroCopy, dmaSelected, dmaActive,
+            dmaActive ? QStringLiteral("Shared GPU image with measured interop synchronization; not scanout evidence")
+                      : QStringLiteral("DMA-BUF capability alone does not prove active frame sharing"))},
+        {QStringLiteral("directScanout"), level(wayland.hasLinuxDmabuf, false, video.zeroCopyScanout,
+            QStringLiteral("Only compositor ZERO_COPY feedback is activation evidence"))},
+        {QStringLiteral("hdrOutput"), level(hdrAvailable, hdrSelected, hdrActive,
+            QStringLiteral("Requires output-transfer telemetry; physical HDR accuracy remains a HIL gate"))},
+        {QStringLiteral("presentationFeedback"), level(wayland.hasPresentationTime, wayland.hasPresentationTime,
+            video.presentationFeedbackActive, QStringLiteral("Compositor presentation feedback, distinct from hardware-clock flags"))},
+        {QStringLiteral("waylandExplicitSync"), level(wayland.hasLinuxDrmSyncobj, false, false,
+            QStringLiteral("Qt/WSI owns the surface; protocol advertisement is not activation evidence"))},
+        {QStringLiteral("idleInhibit"), level(wayland.hasIdleInhibit || report.system.env.portals.inhibitVersion > 0
+            || report.desktopSection.value(QStringLiteral("idleInhibitActive")).toBool(),
+            report.desktopSection.value(QStringLiteral("idleInhibitActive")).toBool(),
+            report.desktopSection.value(QStringLiteral("idleInhibitActive")).toBool(),
+            report.desktopSection.value(QStringLiteral("idleInhibitBackend")).toString())},
+        {QStringLiteral("nativePlaceboEngine"), level(false, false, false,
+            QStringLiteral("Reserved engine seam; no native libplacebo engine is implemented"))}};
+}
+
 QJsonObject PipelineDiagnostics::serialize(const PipelineDiagnosticReport &report) {
     const QJsonObject audio = report.audioSection.isEmpty() ? defaultAudioSection() : report.audioSection;
     const QJsonObject sync = report.syncSection.isEmpty() ? defaultSyncSection() : report.syncSection;
@@ -193,6 +244,7 @@ QJsonObject PipelineDiagnostics::serialize(const PipelineDiagnosticReport &repor
         {QStringLiteral("sync"), sync},
         {QStringLiteral("desktop"), desktop},
         {QStringLiteral("process"), report.process.toJson()},
+        {QStringLiteral("capabilities"), capabilityLevels(report)},
         {QStringLiteral("invariants"), evaluated.toJson()},
     };
 }

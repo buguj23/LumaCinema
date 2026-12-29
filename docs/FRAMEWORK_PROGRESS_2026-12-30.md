@@ -41,4 +41,66 @@ Clippy, portable SQLite and release build are cloud gates. The dedicated
 and an equal-size `to_vec` baseline, prints measured elapsed times, asserts
 storage identity, one upstream fetch, LRU budget and release behavior. Its
 timing is diagnostic, not a flaky relative-speed assertion or a claimed
-whole-player RSS/zero-copy benchmark. Results are pending cloud execution.
+whole-player RSS/zero-copy benchmark. Fast run [52580650341](https://github.com/buguj23/LumaCinema/actions/runs/52580650341)
+passed all seven jobs. Its debug-build cache sample measured shared reads at
+386 us and the copying baseline at 13,139 us for 256 x 2 MiB. Storage identity
+assertions established zero payload copies, avoiding 536,870,912 copied bytes
+in this microbenchmark. This is not a network-throughput or RSS measurement.
+
+## Engine, capability and frame framework
+
+`MpvPlayerController` now implements `IVideoEngine` rather than leaving a
+disconnected declaration. Self-test video playback exercises the interface.
+Hardware-decode and shader applications use the real embedded/external transports;
+the external engine identity waits for observed `current-vo`, rather than
+unconditionally claiming libplacebo. Native Placebo/subsurface playback remains
+unimplemented. Runtime NVK profiles are no longer vetoed by a historical
+H.264-only driver rule, and an unprobed 12-bit profile cannot inherit 10-bit
+capability.
+
+Direct HDR subscribes to mpv property changes, including output identity and
+frame estimates, instead of issuing periodic full-state IPC polls. The real
+mpv integration gate verifies initial events, pause, seek, idle event silence
+and reconnect. No fake binary stands in for this gate.
+
+Schema v1 gains additive capability grades with available/selected/active/reason.
+DMA-BUF sharing, compositor ZERO_COPY, HDR transfer, presentation feedback and
+Qt-owned WSI explicit sync remain separate facts. Protocol advertisement never
+counts as successful activation. Physical HDR/color accuracy is still a HIL
+gate.
+
+Frame statistics use bounded stack scratch space instead of allocating per
+query; cadence snapshots do not sort full statistics. Hardware-clock flags
+are separate from protocol feedback. Invalid rates and out-of-order timestamps
+cannot cause undefined numeric conversions or reverse the timing baseline.
+
+Local controlled microbenchmark: GCC C++23 `-O2`, the same harness and Qt 6.4.2
+Core runtime, 10,000 statistics queries over a 240-sample window. Baseline is
+`61ff2be` FramePacer, not the historical workstation measurements. Five
+interleaved baseline/current timings (us):
+
+| Sample | Baseline | Current | Baseline allocations | Current allocations |
+|---|---:|---:|---:|---:|
+| 1 | 14,212 | 12,559 | 10,000 | 0 |
+| 2 | 13,096 | 11,754 | 10,000 | 0 |
+| 3 | 13,566 | 11,952 | 10,000 | 0 |
+| 4 | 13,211 | 11,984 | 10,000 | 0 |
+| 5 | 13,376 | 11,821 | 10,000 | 0 |
+
+Both paths produced checksum 83,633.3. The allocation reduction is deterministic
+and is a CTest assertion; timing is descriptive, with no speed-ratio CI gate.
+These numbers do not measure player RSS, GPU latency, energy use or long-run
+stability. Full Qt 6.7/6.12 builds and sanitizers remain cloud validation gates.
+
+## Cloud dependency failures
+
+Cross-Distro run 52580650323 failed before project compilation on Fedora/Arch
+because Cargo still used the runner-owned shared home after DAC capabilities
+were dropped. Use a dedicated test-owned CARGO_HOME and explicitly verify its
+writability under the same capability restrictions, retaining every test.
+openSUSE failed dependency downloads with HTTP 403/404; switch repository
+transport to HTTPS, retaining signed metadata and every build/test dependency.
+The same SHA's Packaging run 52580650327 passed all eight build/package jobs,
+including both DEBs, both RPMs, Arch, Flatpak and AppImage; release publication
+jobs are intentionally not triggered on this non-tag branch. Headless run
+52580650350 also succeeded. New SHA verification must not inherit these results.
