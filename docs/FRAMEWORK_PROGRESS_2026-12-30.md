@@ -162,3 +162,30 @@ handle device loss and bounded retry, and pass real GPU validation. Cloud
 software-renderer tests do not exercise DMA-BUF hardware interop.
 `zeroGlFinishStall` means no `glFinish` calls, not zero fence waits or certified
 GPU resource safety. Native zero-copy/HDR hardware certification remains open.
+
+## Aggregate hub memory and backpressure
+
+Per-stream LRU bounds did not bound the sum of 64 registered caches. The proxy
+now reserves each normalized cache's limit under the registry write lock. Its
+aggregate ceiling is one eighth of startup `MemAvailable`, clamped to 8–256 MiB
+(256 MiB when the metric is unavailable). Admission exceeding the byte or
+stream limit returns an explicit capacity error; it no longer evicts an
+unexpired playing stream to make space. Release and expired-entry pruning
+return reservations and close the old cache before starting new audio preload.
+
+Each cache limits distinct pending fetch tasks to 64, retaining singleflight
+promotion and seek cancellation. Readahead stops at that limit; foreground
+overflow reports backpressure instead of spawning another task. Concurrent
+upstream fetches cannot exceed the cache's chunk capacity. `sources.proxy_stats`
+adds real aggregate reserved/budget bytes, per-cache budget and pending counts.
+These are cache reservations, not measured RSS or a cap on all process memory;
+in-flight HTTP buffers, consumer-held slices, SQLite and decoded frames are
+separate allocations. Cgroup-specific budgeting and idle TTL reclamation without
+new registration remain later improvements.
+
+The real authenticated loopback HTTP test races 16 registrations against a
+64 KiB aggregate budget, requires exactly eight admissions, checks an existing
+206 response after rejection, then releases and reuses the reservation. A
+cache pressure test verifies 64 pending reads, explicit overflow and close
+cancellation of every waiter. Rustfmt parses the implementation locally; full
+Rust/Clippy/runtime gates run in cloud CI. No mock provider is shipped.

@@ -20,6 +20,7 @@ pub const DEFAULT_AUDIO_CHUNK_BYTES: usize = 512 * 1024; // 512 KiB
 pub const DEFAULT_VIDEO_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 pub const DEFAULT_AUDIO_CACHE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
 pub const DEFAULT_AUDIO_RAM_PRELOAD_CAP: u64 = 32 * 1024 * 1024; // 32 MiB
+const MAX_PENDING_CHUNKS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct RangeCacheConfig {
@@ -61,6 +62,8 @@ pub struct RangeCacheStats {
     pub cancelled_prefetches: u64,
     pub cached_bytes: usize,
     pub cached_chunks: usize,
+    pub cache_budget_bytes: usize,
+    pub inflight_chunks: usize,
     pub audio_preloaded: bool,
 }
 
@@ -138,7 +141,10 @@ impl ConcurrentRangeCache {
             .max_cached_bytes
             .clamp(cfg.chunk_size * 2, 256 * 1024 * 1024);
         cfg.readahead_chunks = cfg.readahead_chunks.min(8);
-        cfg.max_concurrent_fetches = cfg.max_concurrent_fetches.clamp(1, 8);
+        cfg.max_concurrent_fetches = cfg
+            .max_concurrent_fetches
+            .clamp(1, 8)
+            .min(cfg.max_cached_bytes / cfg.chunk_size);
         let permits = cfg.max_concurrent_fetches;
 
         Arc::new(Self {
@@ -173,6 +179,10 @@ impl ConcurrentRangeCache {
         self.cfg.chunk_size
     }
 
+    pub fn cache_budget_bytes(&self) -> usize {
+        self.cfg.max_cached_bytes
+    }
+
     pub fn is_audio_preload_eligible(&self) -> bool {
         self.meta.is_audio
             && self.meta.supports_ranges
@@ -187,7 +197,7 @@ impl ConcurrentRangeCache {
     /// Starts background bounded RAM preloading for small/medium pure-audio tracks
     /// so every seek is 0 ms and NAS drives never spin up mid-track.
     pub fn maybe_start_audio_preload(self: &Arc<Self>) {
-        if !self.is_audio_preload_eligible() {
+        if self.closed.load(Ordering::Acquire) || !self.is_audio_preload_eligible() {
             return;
         }
         if self.audio_preload_started.swap(true, Ordering::AcqRel) {
@@ -345,6 +355,9 @@ impl ConcurrentRangeCache {
                 }
                 existing.rx.clone()
             } else {
+                if inner.inflight.len() >= MAX_PENDING_CHUNKS {
+                    return Err("范围缓存待处理读取已达上限".into());
+                }
                 if !is_prefetch {
                     self.cache_misses.fetch_add(1, Ordering::Relaxed);
                 }
@@ -382,6 +395,9 @@ impl ConcurrentRangeCache {
                     existing.is_prefetch = false;
                     rx = existing.rx.clone();
                 } else {
+                    if inner.inflight.len() >= MAX_PENDING_CHUNKS {
+                        return Err("范围缓存待处理读取已达上限".into());
+                    }
                     let entry = self.spawn_chunk_fetch(chunk_idx, false, retry_gen);
                     rx = entry.rx.clone();
                     inner.inflight.insert(chunk_idx, entry);
@@ -403,6 +419,9 @@ impl ConcurrentRangeCache {
             return;
         }
         for step in 1..=(self.cfg.readahead_chunks as u64) {
+            if inner.inflight.len() >= MAX_PENDING_CHUNKS {
+                break;
+            }
             let next_idx = current_chunk.saturating_add(step);
             if let Some(tc) = max_chunk
                 && next_idx >= tc
@@ -546,6 +565,8 @@ impl ConcurrentRangeCache {
             cancelled_prefetches: self.cancelled_prefetches.load(Ordering::Relaxed),
             cached_bytes: inner.cached_bytes,
             cached_chunks: inner.entries.len(),
+            cache_budget_bytes: self.cfg.max_cached_bytes,
+            inflight_chunks: inner.inflight.len(),
             audio_preloaded: self.audio_preloaded.load(Ordering::Acquire),
         }
     }
@@ -563,6 +584,59 @@ mod tests {
         is_audio: bool,
         delay: Duration,
         calls: Arc<AtomicUsize>,
+    }
+
+    #[tokio::test]
+    async fn pending_reads_are_bounded_and_close_cancels_every_waiter() {
+        let source = Arc::new(MockByteSource {
+            data: vec![29; 128 * 4096],
+            is_audio: false,
+            delay: Duration::from_secs(60),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let metadata = source.metadata().await.unwrap();
+        let cache = ConcurrentRangeCache::new(
+            source,
+            metadata,
+            RangeCacheConfig {
+                chunk_size: 4096,
+                max_cached_bytes: 8192,
+                readahead_chunks: 0,
+                max_concurrent_fetches: 8,
+                audio_ram_preload_cap_bytes: 0,
+            },
+        );
+        assert_eq!(cache.cfg.max_concurrent_fetches, 2);
+        let mut readers = Vec::new();
+        for index in 0..MAX_PENDING_CHUNKS + 6 {
+            let cache = Arc::clone(&cache);
+            readers.push(tokio::spawn(async move {
+                cache.read_chunk_slice(index as u64 * 4096, 128).await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cache.stats().await.inflight_chunks < MAX_PENDING_CHUNKS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let overflow = cache.read_chunk_slice(100 * 4096, 128).await.unwrap_err();
+        assert!(overflow.contains("上限"), "{overflow}");
+        assert_eq!(cache.stats().await.inflight_chunks, MAX_PENDING_CHUNKS);
+        cache.cancel_all_prefetches().await;
+        for reader in readers {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), reader)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        let stats = cache.stats().await;
+        assert_eq!(stats.inflight_chunks, 0);
+        assert_eq!(stats.cached_bytes, 0);
     }
 
     impl MediaByteSource for MockByteSource {

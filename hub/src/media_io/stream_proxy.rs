@@ -21,6 +21,26 @@ const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const MAX_KEEPALIVE_REQUESTS: usize = 512;
 const DEFAULT_STREAM_TTL: Duration = Duration::from_secs(6 * 3600);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PROXY_CACHE_BYTES: usize = 256 * 1024 * 1024;
+const MIN_PROXY_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+fn cache_budget_from_meminfo(meminfo: &str) -> usize {
+    meminfo
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? != "MemAvailable:" {
+                return None;
+            }
+            let available_kib = fields.next()?.parse::<u64>().ok()?;
+            if fields.next()? != "kB" || fields.next().is_some() {
+                return None;
+            }
+            usize::try_from(available_kib.saturating_mul(1024) / 8).ok()
+        })
+        .unwrap_or(MAX_PROXY_CACHE_BYTES)
+        .clamp(MIN_PROXY_CACHE_BYTES, MAX_PROXY_CACHE_BYTES)
+}
 
 #[derive(Clone)]
 struct StreamEntry {
@@ -42,6 +62,7 @@ pub struct MediaStreamProxy {
     port: u16,
     streams: Arc<RwLock<HashMap<String, StreamEntry>>>,
     ttl: Duration,
+    cache_budget_bytes: usize,
     accept_handle: tokio::task::AbortHandle,
 }
 
@@ -154,6 +175,16 @@ impl MediaStreamProxy {
     }
 
     pub async fn start_with_ttl(ttl: Duration) -> std::io::Result<Arc<Self>> {
+        let meminfo = tokio::fs::read_to_string("/proc/meminfo")
+            .await
+            .unwrap_or_default();
+        Self::start_with_limits(ttl, cache_budget_from_meminfo(&meminfo)).await
+    }
+
+    async fn start_with_limits(
+        ttl: Duration,
+        cache_budget_bytes: usize,
+    ) -> std::io::Result<Arc<Self>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let streams: Arc<RwLock<HashMap<String, StreamEntry>>> =
@@ -191,6 +222,7 @@ impl MediaStreamProxy {
             port,
             streams,
             ttl,
+            cache_budget_bytes,
             accept_handle: handle.abort_handle(),
         }))
     }
@@ -216,7 +248,6 @@ impl MediaStreamProxy {
         });
         let cache = ConcurrentRangeCache::new(source, meta.clone(), eff_cfg);
         let cache_profile = if cache.is_audio_preload_eligible() {
-            cache.maybe_start_audio_preload();
             "audio-ram-preload".to_string()
         } else if meta.is_audio {
             "audio-range".to_string()
@@ -227,6 +258,8 @@ impl MediaStreamProxy {
         let token = generate_csprng_token()?;
         let now = Instant::now();
         let mut evicted: Vec<Arc<ConcurrentRangeCache>> = Vec::new();
+        let accepted;
+        let reserved_bytes;
         {
             let mut map = self.streams.write().await;
             // Prune expired streams first
@@ -240,33 +273,35 @@ impl MediaStreamProxy {
                     evicted.push(rem.cache);
                 }
             }
-            // Enforce max stream registry size by evicting least-recently-touched entry
-            while map.len() >= MAX_REGISTERED_STREAMS {
-                if let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_touched)
-                    .map(|(k, _)| k.clone())
-                {
-                    if let Some(rem) = map.remove(&oldest_key) {
-                        evicted.push(rem.cache);
-                    }
-                } else {
-                    break;
-                }
+            reserved_bytes = map
+                .values()
+                .map(|entry| entry.cache.cache_budget_bytes())
+                .sum::<usize>();
+            accepted = map.len() < MAX_REGISTERED_STREAMS
+                && cache.cache_budget_bytes()
+                    <= self.cache_budget_bytes.saturating_sub(reserved_bytes);
+            if accepted {
+                map.insert(
+                    token.clone(),
+                    StreamEntry {
+                        token: token.clone(),
+                        cache: Arc::clone(&cache),
+                        cache_profile: cache_profile.clone(),
+                        last_touched: now,
+                    },
+                );
             }
-            map.insert(
-                token.clone(),
-                StreamEntry {
-                    token: token.clone(),
-                    cache,
-                    cache_profile: cache_profile.clone(),
-                    last_touched: now,
-                },
-            );
         }
         for old in evicted {
             old.cancel_all_prefetches().await;
         }
+        if !accepted {
+            return Err(format!(
+                "流代理缓存容量已满（预留 {reserved_bytes} / {} 字节）；请释放闲置流",
+                self.cache_budget_bytes
+            ));
+        }
+        cache.maybe_start_audio_preload();
 
         let url = match filename_hint.filter(|s| !s.is_empty()) {
             Some(name) => format!("http://127.0.0.1:{}/s/{token}/{name}", self.port),
@@ -296,6 +331,15 @@ impl MediaStreamProxy {
 
     pub async fn active_stream_count(&self) -> usize {
         self.streams.read().await.len()
+    }
+
+    pub async fn cache_budget_stats(&self) -> (usize, usize) {
+        let map = self.streams.read().await;
+        let reserved = map
+            .values()
+            .map(|entry| entry.cache.cache_budget_bytes())
+            .sum();
+        (reserved, self.cache_budget_bytes)
     }
 
     pub async fn stream_stats(&self, token: &str) -> Option<(String, RangeCacheStats)> {
@@ -659,6 +703,31 @@ mod tests {
     use crate::media_io::http_source::HttpByteSource;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn aggregate_cache_budget_uses_available_memory_with_safe_bounds() {
+        assert_eq!(
+            cache_budget_from_meminfo("MemAvailable: 1048576 kB\n"),
+            128 * 1024 * 1024
+        );
+        assert_eq!(
+            cache_budget_from_meminfo("MemAvailable: 0 kB\n"),
+            MIN_PROXY_CACHE_BYTES
+        );
+        assert_eq!(
+            cache_budget_from_meminfo("MemAvailable: 16777216 kB\n"),
+            MAX_PROXY_CACHE_BYTES
+        );
+        for invalid in [
+            "",
+            "MemAvailable: nope kB",
+            "MemAvailable: 8192 MB",
+            "MemAvailable: 8192 kB garbage",
+            "MemAvailable: -1 kB",
+        ] {
+            assert_eq!(cache_budget_from_meminfo(invalid), MAX_PROXY_CACHE_BYTES);
+        }
+    }
+
     async fn spawn_authenticated_upstream_server(
         payload: Vec<u8>,
         required_auth: &'static str,
@@ -888,6 +957,74 @@ mod tests {
             .unwrap();
         assert_eq!(bad.status().as_u16(), 404);
 
+        up_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn aggregate_admission_is_atomic_and_preserves_existing_streams() {
+        let payload = vec![37u8; 16 * 1024];
+        let (up_port, _, up_srv) =
+            spawn_authenticated_upstream_server(payload.clone(), "Basic YTpz", "video/x-matroska")
+                .await;
+        let source = Arc::new(HttpByteSource::new(
+            format!("http://127.0.0.1:{up_port}/film.mkv"),
+            &["Authorization: Basic YTpz".into()],
+            false,
+        ));
+        let proxy = MediaStreamProxy::start_with_limits(DEFAULT_STREAM_TTL, 64 * 1024)
+            .await
+            .unwrap();
+        let config = RangeCacheConfig {
+            chunk_size: 4096,
+            max_cached_bytes: 8192,
+            readahead_chunks: 0,
+            max_concurrent_fetches: 2,
+            audio_ram_preload_cap_bytes: 0,
+        };
+        let mut registrations = Vec::new();
+        for _ in 0..16 {
+            let proxy = Arc::clone(&proxy);
+            let source = Arc::clone(&source);
+            let config = config.clone();
+            registrations.push(tokio::spawn(async move {
+                proxy.register_source(source, Some(config), None).await
+            }));
+        }
+        let mut accepted = Vec::new();
+        let mut rejected = 0;
+        for registration in registrations {
+            match registration.await.unwrap() {
+                Ok(stream) => accepted.push(stream),
+                Err(error) => {
+                    assert!(error.contains("容量已满"), "{error}");
+                    rejected += 1;
+                }
+            }
+        }
+        assert_eq!(accepted.len(), 8);
+        assert_eq!(rejected, 8);
+        assert_eq!(proxy.active_stream_count().await, 8);
+        assert_eq!(proxy.cache_budget_stats().await, (64 * 1024, 64 * 1024));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(&accepted[0].url)
+            .header("Range", "bytes=0-127")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 206);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), &payload[..128]);
+        assert!(proxy.unregister(&accepted[0].token).await);
+        assert_eq!(proxy.cache_budget_stats().await, (56 * 1024, 64 * 1024));
+        let replacement = proxy
+            .register_source(source, Some(config), None)
+            .await
+            .unwrap();
+        assert_eq!(proxy.cache_budget_stats().await, (64 * 1024, 64 * 1024));
+        proxy.unregister(&replacement.token).await;
+        for stream in accepted {
+            proxy.unregister(&stream.token).await;
+        }
         up_srv.abort();
     }
 

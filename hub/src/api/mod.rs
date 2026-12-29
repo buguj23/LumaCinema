@@ -2127,12 +2127,15 @@ async fn dispatch_rpc_value(
             match crate::media_io::stream_proxy::shared_stream_proxy().await {
                 Ok(proxy) => {
                     let active = proxy.active_stream_count().await;
+                    let (reserved_bytes, budget_bytes) = proxy.cache_budget_stats().await;
                     if !token.is_empty()
                         && let Some((profile, st)) = proxy.stream_stats(&token).await
                     {
                         json!({
                             "ok": true,
                             "activeStreams": active,
+                            "reservedCacheBytes": reserved_bytes,
+                            "proxyCacheBudgetBytes": budget_bytes,
                             "cacheProfile": profile,
                             "cacheHits": st.cache_hits,
                             "cacheMisses": st.cache_misses,
@@ -2141,10 +2144,13 @@ async fn dispatch_rpc_value(
                             "cancelledPrefetches": st.cancelled_prefetches,
                             "cachedBytes": st.cached_bytes,
                             "cachedChunks": st.cached_chunks,
+                            "cacheBudgetBytes": st.cache_budget_bytes,
+                            "inflightChunks": st.inflight_chunks,
                             "audioPreloaded": st.audio_preloaded
                         })
                     } else {
-                        json!({ "ok": true, "activeStreams": active })
+                        json!({ "ok": true, "activeStreams": active,
+                            "reservedCacheBytes": reserved_bytes, "proxyCacheBudgetBytes": budget_bytes })
                     }
                 }
                 Err(e) => json!({ "ok": false, "error": e }),
