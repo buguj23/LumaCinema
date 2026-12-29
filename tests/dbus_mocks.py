@@ -305,21 +305,17 @@ class MockDBusDaemon:
             self._register_request_object(handle, is_inhibit=False)
             msg = invocation.get_message()
             fd_list = msg.get_unix_fd_list() if msg is not None else None
-            if fd_list is not None and fd_list.get_length() > 0:
+            if fd_list is not None:
                 fd_idx = int(unpacked[0])
-                raw_fd = -1
+                owned_fds = fd_list.steal_fds()
                 try:
-                    raw_fd = fd_list.get(fd_idx)
-                    os.write(raw_fd, b"LUMA_CI_MOCK_PORTAL_SECRET_KEY_0123456789ABCDEF0123456789ABCDEF!")
+                    if 0 <= fd_idx < len(owned_fds):
+                        os.write(owned_fds[fd_idx], b"LUMA_CI_MOCK_PORTAL_SECRET_KEY_0123456789ABCDEF0123456789ABCDEF!")
                 except OSError:
                     pass
                 finally:
-                    if raw_fd >= 0:
-                        try:
-                            os.close(raw_fd)
-                        except OSError:
-                            pass
-            del fd_list, msg
+                    for owned_fd in owned_fds:
+                        os.close(owned_fd)
             self._flush_state()
             invocation.return_value(GLib.Variant("(o)", (handle,)))
             GLib.idle_add(lambda: (self._emit_portal_response(handle, 0, {}), False)[1])
@@ -624,8 +620,8 @@ def _run_self_test() -> int:
                     None,
                 )
                 assert sec_res.unpack()[0] == f"/org/freedesktop/portal/desktop/request/{expected_sender}/ci_secret_tok"
-                # Drop client-side UnixFDList so only the mock daemon could still hold w_fd
-                del fd_list
+                for owned_fd in fd_list.steal_fds():
+                    os.close(owned_fd)
                 import select
 
                 chunks: list[bytes] = []

@@ -14,7 +14,6 @@ Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
 ExclusiveArch:  x86_64 aarch64
 
 BuildRequires:  cmake >= 3.24
-BuildRequires:  ninja-build
 BuildRequires:  gcc-c++ >= 13
 BuildRequires:  pkgconfig
 BuildRequires:  cargo >= 1.85
@@ -31,11 +30,14 @@ BuildRequires:  desktop-file-utils
 BuildRequires:  systemd-rpm-macros
 
 %if 0%{?suse_version}
+BuildRequires:  ninja
 BuildRequires:  python3-base
 BuildRequires:  vulkan-devel
 BuildRequires:  qt6-base-devel >= 6.7
 BuildRequires:  qt6-base-private-devel >= 6.7
 BuildRequires:  qt6-declarative-devel >= 6.7
+BuildRequires:  qt6-declarative-tools >= 6.7
+BuildRequires:  libQt6Svg6
 BuildRequires:  qt6-multimedia-devel >= 6.7
 BuildRequires:  qt6-shadertools-devel >= 6.7
 BuildRequires:  alsa-devel
@@ -44,11 +46,13 @@ BuildRequires:  Mesa-libEGL-devel
 BuildRequires:  sqlite3-devel
 BuildRequires:  dbus-1-devel
 Requires:       qt6-wayland
+Requires:       qt6-declarative-imports
 Requires:       hicolor-icon-theme
 Recommends:     pipewire
 Recommends:     ffmpeg
 Recommends:     libsecret-tools
 %else
+BuildRequires:  ninja-build
 BuildRequires:  python3
 BuildRequires:  vulkan-headers
 BuildRequires:  vulkan-loader-devel
@@ -125,5 +129,5 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/io.lumacinema.LumaCin
 %endif
 
 %changelog
-* Mon Dec 29 2026 LumaCinema Contributors - 0.7.0-1
+* Tue Dec 29 2026 LumaCinema Contributors - 0.7.0-1
 - Native Fedora 42+ & openSUSE Tumbleweed RPM spec with systemd user service and optional bundled CamillaDSP

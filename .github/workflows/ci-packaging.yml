@@ -203,6 +203,7 @@ jobs:
             rust cargo python3-base systemd-rpm-macros desktop-file-utils \
             qt6-base-devel qt6-base-private-devel qt6-declarative-devel \
             qt6-multimedia-devel qt6-shadertools-devel \
+            qt6-declarative-tools qt6-declarative-imports libQt6Svg6 \
             mpv-devel pipewire-devel alsa-devel vulkan-devel \
             Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
@@ -259,7 +260,7 @@ jobs:
           chmod +x /tmp/camilladsp-dist/luma-camilladsp
           pacman -Syu --noconfirm --needed \
             base-devel namcap cmake ninja pkgconf rust python \
-            qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-wayland \
+            qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-wayland qt6-svg \
             mpv pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
             wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
             liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp libsecret vapoursynth
@@ -358,7 +359,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config g++ curl file fuse3 \
+            cmake ninja-build pkg-config g++ curl file fuse3 librsvg2-bin \
             libmpv-dev libpipewire-0.3-dev libasound2-dev liburing-dev libdbus-1-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
@@ -381,8 +382,7 @@ jobs:
           install -m0644 /tmp/camilladsp-dist/LICENSE_GLPv3.txt /tmp/camilladsp-dist/SOURCE.txt AppDir/usr/share/doc/lumacinema/camilladsp/
           install -Dm0755 packaging/appimage/AppRun AppDir/AppRun
           cp packaging/io.lumacinema.LumaCinema.desktop AppDir/io.lumacinema.LumaCinema.desktop
-          cp packaging/io.lumacinema.LumaCinema.svg AppDir/io.lumacinema.LumaCinema.svg
-          ln -sf io.lumacinema.LumaCinema.svg AppDir/.DirIcon
+          rsvg-convert -w 256 -h 256 packaging/io.lumacinema.LumaCinema.svg -o /tmp/io.lumacinema.LumaCinema.png
 
           QT_PREFIX="${QT_ROOT_DIR}"
           mkdir -p AppDir/usr/lib AppDir/usr/plugins AppDir/usr/qml
@@ -402,7 +402,11 @@ jobs:
             --executable AppDir/usr/bin/luma-cinema \
             --executable AppDir/usr/bin/luma-hub \
             --desktop-file AppDir/io.lumacinema.LumaCinema.desktop \
-            --icon-file AppDir/io.lumacinema.LumaCinema.svg
+            --icon-file /tmp/io.lumacinema.LumaCinema.png
+          install -m0644 /tmp/io.lumacinema.LumaCinema.png AppDir/io.lumacinema.LumaCinema.png
+          ln -sfn io.lumacinema.LumaCinema.png AppDir/.DirIcon
+
+          packaging/appimage/bundle-media-libs.sh AppDir/usr/lib
 
           # Re-enforce our custom AppRun and ensure host-ABI graphics/audio/core libs stay excluded
           install -Dm0755 packaging/appimage/AppRun AppDir/AppRun

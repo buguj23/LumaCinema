@@ -39,6 +39,7 @@ makedepends=(
   'libx11'
   'libxrandr'
   'python'
+  'qt6-svg'
 )
 optdepends=(
   'camilladsp: Managed high-tap FIR/PEQ/crossfeed audiophile DSP engine (or bundled luma-camilladsp)'

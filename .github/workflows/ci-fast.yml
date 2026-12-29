@@ -233,18 +233,20 @@ jobs:
           chmod +x hub/target/release/luma-hub build/player/luma-cinema
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libmpv2 libpipewire-0.3-0 pipewire libasound2t64 libvulkan1 \
+            libmpv2 libpipewire-0.3-0 pipewire wireplumber libasound2t64 libvulkan1 \
             libxcb-cursor0 libxcb-xinerama0 libxkbcommon0 libfontconfig1 libfreetype6 \
             liburing2 libturbojpeg libpng16-16t64 libwebp7 \
-            xvfb dbus-daemon mesa-vulkan-drivers libgl1-mesa-dri ffmpeg python3
+            xvfb x11-xserver-utils dbus-daemon mesa-vulkan-drivers libgl1-mesa-dri ffmpeg python3
       - name: Run Headless E2E Verification (Xvfb + PipeWire null sink + D-Bus + llvmpipe)
         env:
           LUMA_E2E_MAX_P50_FRAME_MS: '250'
           LUMA_PLAYER_BIN: '${{ github.workspace }}/build/player/luma-cinema'
         run: |
-          mkdir -p /tmp/luma-e2e-run ~/.config/pipewire/pipewire.conf.d
-          chmod 0700 /tmp/luma-e2e-run
-          cat > ~/.config/pipewire/pipewire.conf.d/99-ci-null.conf <<'EOF'
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          trap 'rm -rf -- "$XDG_RUNTIME_DIR"' EXIT
+          export XDG_CONFIG_HOME="$XDG_RUNTIME_DIR/config"
+          mkdir -p "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d"
+          cat > "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/99-ci-null.conf" <<'EOF'
           context.objects = [
             {
               factory = adapter
@@ -261,14 +263,35 @@ jobs:
             }
           ]
           EOF
-          export XDG_RUNTIME_DIR=/tmp/luma-e2e-run
-          pipewire >/tmp/pipewire-e2e.log 2>&1 &
-          PW_PID=$!
-          trap 'kill "$PW_PID" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 40); do
-            [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
+          dbus-run-session -- bash -euo pipefail <<'SESSION'
+          pipewire >"$XDG_RUNTIME_DIR/pipewire.log" 2>&1 &
+          pw_pid=$!
+          wp_pid=
+          cleanup() {
+            if (( $? != 0 )); then
+              tail -n 60 "$XDG_RUNTIME_DIR/pipewire.log" "$XDG_RUNTIME_DIR/wireplumber.log" >&2 || true
+            fi
+            if [[ -n $wp_pid ]]; then
+              kill "$wp_pid" 2>/dev/null || true
+              wait "$wp_pid" || true
+            fi
+            kill "$pw_pid" 2>/dev/null || true
+            wait "$pw_pid" || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 50); do
+            [[ -S $XDG_RUNTIME_DIR/pipewire-0 ]] && break
             sleep 0.1
           done
-          dbus-run-session -- env \
-            LIBGL_ALWAYS_SOFTWARE=1 QSG_RHI_BACKEND=opengl QT_QPA_PLATFORM=xcb \
+          test -S "$XDG_RUNTIME_DIR/pipewire-0"
+          wireplumber >"$XDG_RUNTIME_DIR/wireplumber.log" 2>&1 &
+          wp_pid=$!
+          for _ in $(seq 1 80); do
+            default_sink=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null) || default_sink=
+            [[ $default_sink == *'node.name = "ci-stereo-48k"'* ]] && break
+            sleep 0.1
+          done
+          [[ $default_sink == *'node.name = "ci-stereo-48k"'* ]]
+          LIBGL_ALWAYS_SOFTWARE=1 QSG_RHI_BACKEND=opengl QT_QPA_PLATFORM=xcb \
             xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/verify_e2e.py
+          SESSION

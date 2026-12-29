@@ -43,35 +43,30 @@ endif()
 
 # Qt svgtoqml (6.7+): precompile VectorIcon SVGs into native QtQuick.Shapes curve-renderer components at build time
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-find_program(SVGTOQML_EXECUTABLE svgtoqml
-    HINTS "${Qt6_DIR}/../../../bin" /usr/lib/qt6/bin /usr/lib/x86_64-linux-gnu/qt6/bin)
-if(SVGTOQML_EXECUTABLE)
-    set(LUMA_VECTOR_ICON_QML "${CMAKE_CURRENT_BINARY_DIR}/generated/components/VectorIcon.qml")
-    file(GLOB LUMA_VECTOR_ICON_SVGS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/icons/*.svg")
-    add_custom_command(
-        OUTPUT "${LUMA_VECTOR_ICON_QML}"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_vector_icons.py"
-            --svgtoqml "${SVGTOQML_EXECUTABLE}"
-            --icons-dir "${CMAKE_CURRENT_SOURCE_DIR}/icons"
-            --output "${LUMA_VECTOR_ICON_QML}"
-            --tmp-dir "${CMAKE_CURRENT_BINARY_DIR}/generated/vector_icon_tmp"
-        DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_vector_icons.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/icons/icons.json"
-            ${LUMA_VECTOR_ICON_SVGS}
-        COMMENT "Precompiling VectorIcon SVGs with svgtoqml"
-        VERBATIM
-    )
-    set_source_files_properties("${LUMA_VECTOR_ICON_QML}" PROPERTIES
-        QT_RESOURCE_ALIAS "components/VectorIcon.qml"
-        GENERATED TRUE
-    )
-    set(LUMA_VECTOR_ICON_QML_FILES "${LUMA_VECTOR_ICON_QML}")
-    add_custom_target(luma_vector_icons DEPENDS "${LUMA_VECTOR_ICON_QML}")
-else()
-    message(WARNING "svgtoqml not found: falling back to in-tree VectorIcon.qml")
-    set(LUMA_VECTOR_ICON_QML_FILES qml/components/VectorIcon.qml)
-endif()
+find_program(SVGTOQML_EXECUTABLE NAMES svgtoqml svgtoqml6
+    HINTS "${Qt6_DIR}/../../../bin" "${Qt6_DIR}/../../../libexec" /usr/lib/qt6/bin /usr/lib64/qt6/bin
+    REQUIRED)
+set(LUMA_VECTOR_ICON_QML "${CMAKE_CURRENT_BINARY_DIR}/generated/components/VectorIcon.qml")
+file(GLOB LUMA_VECTOR_ICON_SVGS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/icons/*.svg")
+add_custom_command(
+    OUTPUT "${LUMA_VECTOR_ICON_QML}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_vector_icons.py"
+        --svgtoqml "${SVGTOQML_EXECUTABLE}"
+        --icons-dir "${CMAKE_CURRENT_SOURCE_DIR}/icons"
+        --output "${LUMA_VECTOR_ICON_QML}"
+        --tmp-dir "${CMAKE_CURRENT_BINARY_DIR}/generated/vector_icon_tmp"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_vector_icons.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/icons/icons.json"
+        ${LUMA_VECTOR_ICON_SVGS}
+    COMMENT "Precompiling VectorIcon SVGs with svgtoqml"
+    VERBATIM
+)
+set_source_files_properties("${LUMA_VECTOR_ICON_QML}" PROPERTIES
+    QT_RESOURCE_ALIAS "components/VectorIcon.qml"
+    GENERATED TRUE
+)
+add_custom_target(luma_vector_icons DEPENDS "${LUMA_VECTOR_ICON_QML}")
 
 set(LUMA_WL_PROTO_SRCS "")
 set(LUMA_WL_PROTO_DEFS "")
@@ -272,9 +267,7 @@ qt_add_executable(luma-cinema
 )
 
 set_source_files_properties(qml/theme/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
-if(TARGET luma_vector_icons)
-    add_dependencies(luma-cinema luma_vector_icons)
-endif()
+add_dependencies(luma-cinema luma_vector_icons)
 
 qt_add_qml_module(luma-cinema
     URI LumaCinema
@@ -297,7 +290,7 @@ qt_add_qml_module(luma-cinema
     QML_FILES
         qml/Main.qml
         qml/theme/Theme.qml
-        ${LUMA_VECTOR_ICON_QML_FILES}
+        ${LUMA_VECTOR_ICON_QML}
         qml/components/RoundedImage.qml
         qml/components/GlassIsland.qml
         qml/components/IconButton.qml

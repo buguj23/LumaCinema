@@ -53,6 +53,9 @@ jobs:
             python3 file \
             qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-declarative-dev-tools \
             qt6-multimedia-dev qt6-shadertools-dev \
+            qml6-module-qtqml-workerscript qml6-module-qtquick qml6-module-qtquick-window \
+            qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-templates \
+            qml6-module-qtquick-shapes qml6-module-qtquick-effects qml6-module-qtquick-dialogs qml6-module-qttest \
             libmpv-dev mpv libpipewire-0.3-dev libasound2-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
@@ -81,7 +84,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             base-devel cmake ninja pkgconf ccache rust python file \
-            qt6-base qt6-declarative qt6-multimedia qt6-shadertools \
+            qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-svg \
             mpv pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
             wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
             liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp vapoursynth
@@ -95,6 +98,7 @@ jobs:
             rust cargo python3-base file \
             qt6-base-devel qt6-base-private-devel qt6-declarative-devel \
             qt6-multimedia-devel qt6-shadertools-devel \
+            qt6-declarative-tools qt6-declarative-imports libQt6Svg6 \
             mpv mpv-devel pipewire-devel alsa-devel \
             vulkan-devel Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
@@ -108,6 +112,7 @@ jobs:
           max-size: 1G
 
       - name: Build & test Rust luma-hub
+        shell: bash
         working-directory: hub
         run: |
           rustc --version
