@@ -65,7 +65,7 @@ namespace {
 struct VulkanProbeResult {
     bool anyPhysicalDevice = false;
     bool hardwareExternalMem = false;
-    QByteArrayList supportedInteropExtensions;
+    QByteArrayList candidateInteropExtensions;
 };
 
 VulkanProbeResult probeVulkanDevices() {
@@ -96,7 +96,6 @@ VulkanProbeResult probeVulkanDevices() {
         std::vector<VkPhysicalDevice> devs(count);
         if (vkEnumeratePhysicalDevices(instance, &count, devs.data()) == VK_SUCCESS && count > 0) {
             out.anyPhysicalDevice = true;
-            int bestScore = -1;
             for (uint32_t i = 0; i < count; ++i) {
                 VkPhysicalDeviceProperties props{};
                 vkGetPhysicalDeviceProperties(devs[i], &props);
@@ -124,11 +123,10 @@ VulkanProbeResult probeVulkanDevices() {
                     out.hardwareExternalMem = true;
                 }
 
-                int score = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 1000
-                            : ((props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 500 : 10);
-                if (score > bestScore) {
-                    bestScore = score;
-                    out.supportedInteropExtensions = found;
+                for (const QByteArray &extension : found) {
+                    if (!out.candidateInteropExtensions.contains(extension)) {
+                        out.candidateInteropExtensions.append(extension);
+                    }
                 }
             }
         }
@@ -592,11 +590,9 @@ int main(int argc, char *argv[]) {
         if (auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first())) {
             mainWindow = win;
             if (rhiChoice == RhiChoice::Vulkan) {
-                // Only request Vulkan device extensions verified supported on the active physical device
-                // (prevents VK_ERROR_EXTENSION_NOT_PRESENT crashes under Mesa lavapipe!)
                 QQuickGraphicsConfiguration gfxCfg = win->graphicsConfiguration();
                 QByteArrayList exts = gfxCfg.deviceExtensions();
-                for (const QByteArray &ext : vkProbe.supportedInteropExtensions) {
+                for (const QByteArray &ext : vkProbe.candidateInteropExtensions) {
                     if (!exts.contains(ext)) {
                         exts.append(ext);
                     }

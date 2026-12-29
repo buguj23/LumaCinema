@@ -370,3 +370,18 @@ when one Azure artifact-storage endpoint times out. E2E now also emits bounded
 player/render/process evidence in failure logs, retains the fixture player's
 stderr, and enables existing mpv/Qt/Mesa diagnostics in CI. It requires observed
 video dimensions as well as loaded/paused status; pixel thresholds are unchanged.
+
+## Multi-adapter extension negotiation
+
+Startup no longer assumes a scored discrete GPU is the device Qt chooses. Qt
+honors QT_VK_PHYSICAL_DEVICE_INDEX/software preference and otherwise may select
+another enumerated adapter. Candidate interop extensions are now the union of
+the desired extensions observed across enumerated devices. Qt filters them
+against its actual selected device before creation; the ring still requires
+real functions, matching devices and successful resources. Availability is not
+reported as activation. This avoids hiding an integrated adapter's supported
+features merely because a different discrete adapter scored higher.
+
+Source review: [Qt 6.7 Vulkan device selection and extension filtering](https://github.com/qt/qtbase/blob/v6.7.3/src/gui/rhi/qrhivulkan.cpp).
+No Qt implementation was copied. Cloud Vulkan/software fallbacks exercise this
+configuration path; a real hybrid-GPU validation remains a hardware gate.
