@@ -303,3 +303,14 @@ single 10-second deadline for the entire header, so trickled bytes cannot reset
 the allowance. A delimiter arriving past the 16 KiB limit is rejected as well.
 Duplex backpressure/slow-header tests and a real TCP proxy-destruction test cover
 these bounds without requiring a 30-second test sleep.
+
+### Machine-readable E2E evidence
+
+E2E artifacts now include measurements.json on success and failure, with the
+commit SHA, rendering environment, observed memory/thread/timing measurements,
+paused-render counters, calibration metrics and a best-effort pipeline snapshot.
+Only measured stages are included; a failed early test cannot look like a
+completed performance run. No process environment dump or credential is stored.
+The calibration decoder has independent RGB/RGBA round-trip, differing-panel
+and black-comb corruption tests in the Fast lint job. Existing visual and
+resource thresholds remain unchanged.

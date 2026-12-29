@@ -104,16 +104,20 @@ def read_png_pixels(png_path: Path) -> tuple[int, int, int, bytearray]:
 
 def assert_flat_calibration_frame(png_path: Path) -> None:
     width, height, bytes_per_pixel, pixels = read_png_pixels(png_path)
+    pixel_view = memoryview(pixels)
     for panel_left, panel_right in ((0.10, 0.35), (0.65, 0.90)):
         channel_min = [255, 255, 255]
         channel_max = [0, 0, 0]
-        for row in range(int(height * 0.20), int(height * 0.65), 4):
-            for column in range(int(width * panel_left), int(width * panel_right), 4):
-                offset = (row * width + column) * bytes_per_pixel
-                for channel in range(3):
-                    value = pixels[offset + channel]
-                    channel_min[channel] = min(channel_min[channel], value)
-                    channel_max[channel] = max(channel_max[channel], value)
+        left, right = int(width * panel_left), int(width * panel_right)
+        top, bottom = int(height * 0.20), int(height * 0.65)
+        assert left < right and top < bottom, "Calibration image is too small"
+        for row in range(top, bottom):
+            row_start = (row * width + left) * bytes_per_pixel
+            row_end = (row * width + right) * bytes_per_pixel
+            for channel in range(3):
+                values = pixel_view[row_start + channel:row_end:bytes_per_pixel]
+                channel_min[channel] = min(channel_min[channel], min(values))
+                channel_max[channel] = max(channel_max[channel], max(values))
         assert max(high - low for low, high in zip(channel_min, channel_max)) <= 4, (
             f"Nonuniform calibration panel {panel_left}..{panel_right}: "
             f"min={channel_min}, max={channel_max}, image={png_path}"
@@ -398,6 +402,15 @@ def main() -> int:
     for d in (data_home, runtime_dir, verify_out, media_dir):
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(runtime_dir, 0o700)
+    evidence = {
+        "schemaVersion": 1,
+        "revision": os.environ.get("GITHUB_SHA", "unknown"),
+        "outcome": "running",
+        "environment": {name: os.environ.get(name) for name in (
+            "QT_QPA_PLATFORM", "QSG_RHI_BACKEND", "LIBGL_ALWAYS_SOFTWARE",
+        )},
+        "measurements": {},
+    }
 
     mcp_port = pick_free_port()
     hub_sock = runtime_dir / "lumacinema-hub.sock"
@@ -456,6 +469,7 @@ def main() -> int:
         mcp_token = token_file.read_text(encoding="utf-8").strip()
 
         hub_threads = read_proc_threads(hub_proc.pid)
+        evidence["measurements"]["hubIdleThreads"] = hub_threads
         print(f"      luma-hub idle OS threads: {hub_threads} (was 42 in v0.2.1!)")
         assert 1 <= hub_threads <= 12, f"Expected <=12 idle threads in luma-hub, got {hub_threads}"
 
@@ -494,6 +508,7 @@ def main() -> int:
             stderr=open_log(player_stderr_path),
         )
         empty_stats = wait_for_verify_ready(player_proc, verify_sock, player_stderr_path, timeout=15.0)
+        evidence["measurements"]["emptyLibrary"] = empty_stats
         print(f"      Empty-library idle stats: engineActive={empty_stats['engineActive']}, RSS={empty_stats['rssMB']:.1f} MB")
         assert empty_stats["engineActive"] is False
 
@@ -501,6 +516,7 @@ def main() -> int:
         t0 = time.monotonic()
         scan_res = unix_rpc(str(hub_sock), "library.scan", {"path": str(media_dir)})["result"]
         scan_ms = (time.monotonic() - t0) * 1000.0
+        evidence["measurements"]["metadataScanMs"] = scan_ms
         assert scan_res["indexed"] == 15, f"Expected 15 indexed, got {scan_res}"
         print(f"      15-file pure-metadata scan committed in {scan_ms:.1f} ms (pending thumbs: {scan_res['pendingThumbs']})")
 
@@ -617,6 +633,12 @@ def main() -> int:
         poster_stats = unix_rpc(str(verify_sock), "dump_process_stats")["result"]
         rss_delta = poster_stats["rssMB"] - empty_stats["rssMB"]
         scale_delta = poster_stats["rssMB"] - fav_stats["rssMB"]
+        evidence["measurements"].update({
+            "fourFavorites": fav_stats,
+            "fifteenPosters": poster_stats,
+            "posterRssDeltaMB": rss_delta,
+            "favoriteToLibraryRssDeltaMB": scale_delta,
+        })
         print(f"      4-poster Favorites RSS: {fav_stats['rssMB']:.1f} MB | 15-poster Library RSS: {poster_stats['rssMB']:.1f} MB")
         print(f"      Empty->15-poster delta: +{rss_delta:.1f} MB (was +167 MB for 8 posters in v0.2.1) | 4->15 scaling delta: {scale_delta:+.1f} MB")
         assert rss_delta < 140.0, f"Poster RSS bloat regressed: +{rss_delta:.1f} MB!"
@@ -689,6 +711,7 @@ def main() -> int:
         time.sleep(0.5)
         m3_cap = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "07_mode3_smpte_rec709.png"})["result"]
         crimson_ratio = read_png_crimson_ratio(Path(m3_cap["path"]))
+        evidence["measurements"]["rec709CrimsonRatio"] = crimson_ratio
         print(f"      Pure.Rec709 Mode 3 crimson alarm ratio: {crimson_ratio*100:.2f}% (must be <1%!)")
         assert crimson_ratio < 0.01, f"Mode 3 falsely flagged legal Rec.709 SMPTE bars crimson ({crimson_ratio*100:.1f}%)!"
         unix_rpc(str(verify_sock), "player_command", {"action": "hdr_analysis", "mode": 0})
@@ -712,6 +735,7 @@ def main() -> int:
         stable_standard_frames = 0
         for _ in range(20):
             cap_std = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_std.png"})["result"]
+            evidence["measurements"]["standardCalibration"] = cap_std
             if cap_std["ok"] and cap_std["nonBlackRatio"] > 0.7 and abs(cap_std["rightMeanLuminance"] - cap_std["leftMeanLuminance"]) < 0.015:
                 stable_standard_frames += 1
                 if stable_standard_frames == 2:
@@ -733,6 +757,9 @@ def main() -> int:
         after_repaint = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]["video"]
         rendered_delta = after_repaint["renderedFrames"] - before_repaint["renderedFrames"]
         reused_delta = after_repaint["reusedRenderFrames"] - before_repaint["reusedRenderFrames"]
+        evidence["measurements"]["pausedRepaints"] = {
+            "renderedFrames": rendered_delta, "reusedFrames": reused_delta,
+        }
         assert reused_delta >= 4 and rendered_delta <= 2, (before_repaint, after_repaint)
         print(f"      Paused six UI repaints: reused={reused_delta}, mpv renders={rendered_delta}")
 
@@ -770,6 +797,7 @@ def main() -> int:
         unix_rpc(str(verify_sock), "player_command", {"action": "ui_overlay", "overlay": "hdr", "visible": True})
         time.sleep(1.2)
         timings = unix_rpc(str(verify_sock), "dump_frame_timings")["result"]
+        evidence["measurements"]["renderTimings"] = timings
         assert timings["sampleCount"] >= 5, f"Expected at least five render frame timing samples: {timings}"
         print(f"      Render-thread timings: samples={timings['sampleCount']}, p50={timings['p50FrameMs']:.1f}ms, p99={timings['p99FrameMs']:.1f}ms")
         max_p50_ms = float(os.environ.get("LUMA_E2E_MAX_P50_FRAME_MS", "80"))
@@ -819,6 +847,7 @@ def main() -> int:
                 shutil.copy2(verify_out / fname, ARTIFACTS_DIR / fname)
 
         print("[8/9] Checking ZERO QML runtime errors/warnings (TypeError / ReferenceError / ShaderEffect / Row anchors / Window) on stderr ...")
+        evidence["pipeline"] = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]
         player_proc.terminate()
         player_proc.wait(timeout=5)
         assert not verify_sock.exists(), "luma-cinema leaked lumacinema-verify.sock on SIGTERM!"
@@ -840,9 +869,21 @@ def main() -> int:
         hub_proc.wait(timeout=5)
         assert not hub_sock.exists(), "luma-hub leaked lumacinema-hub.sock on SIGTERM!"
 
+        evidence["outcome"] = "passed"
         print("\n✅ ALL v0.7.0 E2E, SECURITY, MEMORY, THREAD-COUNT, FTS5, VFS, IPTV, MODE-3 & ZERO-QML-ERROR ASSERTIONS PASSED!")
         return 0
     finally:
+        if evidence["outcome"] != "passed":
+            evidence["outcome"] = "failed"
+            if player_proc is not None and player_proc.poll() is None and verify_sock.exists():
+                try:
+                    evidence["pipeline"] = unix_rpc(str(verify_sock), "pipeline_json", {}, timeout=2.0)["result"]
+                except (OSError, ValueError, KeyError) as error:
+                    evidence["pipelineCaptureError"] = type(error).__name__
+        if ARTIFACTS_DIR is not None:
+            (ARTIFACTS_DIR / "measurements.json").write_text(
+                json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+            )
         if sys.exc_info()[0] is not None and player_stderr_path.exists():
             tail_lines = player_stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
             if tail_lines:
