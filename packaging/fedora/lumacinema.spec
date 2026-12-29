@@ -45,6 +45,11 @@ BuildRequires:  Mesa-libGL-devel
 BuildRequires:  Mesa-libEGL-devel
 BuildRequires:  sqlite3-devel
 BuildRequires:  dbus-1-devel
+%if %{with bundled_camilladsp}
+BuildRequires:  dbus-1
+BuildRequires:  pipewire-tools
+BuildRequires:  wireplumber
+%endif
 Requires:       qt6-wayland
 Requires:       qt6-declarative-imports
 Requires:       hicolor-icon-theme
@@ -66,6 +71,12 @@ BuildRequires:  mesa-libGL-devel
 BuildRequires:  mesa-libEGL-devel
 BuildRequires:  sqlite-devel
 BuildRequires:  dbus-devel
+%if %{with bundled_camilladsp}
+BuildRequires:  dbus-daemon
+BuildRequires:  dbus-tools
+BuildRequires:  pipewire-utils
+BuildRequires:  wireplumber
+%endif
 BuildRequires:  libappstream-glib
 Requires:       qt6-qtwayland
 Requires:       hicolor-icon-theme

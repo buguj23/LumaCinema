@@ -207,7 +207,7 @@ jobs:
             mpv-devel pipewire-devel alsa-lib-devel vulkan-headers vulkan-loader-devel \
             mesa-libGL-devel mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
-            liburing-devel sqlite-devel dbus-devel pipewire-utils wireplumber
+            liburing-devel sqlite-devel dbus-devel pipewire-utils wireplumber dbus-daemon dbus-tools
       - name: Install openSUSE Tumbleweed RPM build deps
         if: matrix.distro == 'opensuse-tumbleweed'
         run: |
@@ -285,7 +285,7 @@ jobs:
             qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-wayland qt6-svg \
             mpv pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
             wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
-            liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp libsecret vapoursynth wireplumber
+            liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp libsecret vapoursynth wireplumber pipewire-audio
           useradd -m builder
           mkdir -p /tmp/arch-build dist-arch
           cp packaging/arch/PKGBUILD /tmp/arch-build/PKGBUILD

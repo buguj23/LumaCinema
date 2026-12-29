@@ -244,6 +244,7 @@ jobs:
       - name: Run Headless E2E Verification (Xvfb + PipeWire null sink + D-Bus + llvmpipe)
         env:
           LUMA_E2E_MAX_P50_FRAME_MS: '250'
+          LUMA_E2E_ARTIFACTS_DIR: tests/artifacts/e2e
           LUMA_PLAYER_BIN: '${{ github.workspace }}/build/player/luma-cinema'
         run: |
           export XDG_RUNTIME_DIR="$(mktemp -d)"
@@ -299,3 +300,10 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE=1 QSG_RHI_BACKEND=opengl QT_QPA_PLATFORM=xcb \
             xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/verify_e2e.py
           SESSION
+      - name: Upload E2E evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-qt-${{ matrix.qt }}
+          path: tests/artifacts/e2e/
+          retention-days: 14

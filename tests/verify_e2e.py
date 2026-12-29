@@ -675,13 +675,29 @@ def main() -> int:
         unix_rpc(str(verify_sock), "player_command", {"action": "load", "path": str(fixtures["ab"])})
         time.sleep(1.4)
         unix_rpc(str(verify_sock), "player_command", {"action": "pause"})
-        time.sleep(0.25)
+        status = None
+        for _ in range(30):
+            status = unix_rpc(str(verify_sock), "player_command", {"action": "status"})["result"]
+            if status["hasMedia"] and status["paused"] and status["duration"] > 0 and status["currentPath"] == str(fixtures["ab"]):
+                break
+            time.sleep(0.1)
+        assert status["hasMedia"] and status["paused"] and status["duration"] > 0 and status["currentPath"] == str(fixtures["ab"]), status
 
         unix_rpc(str(verify_sock), "player_command", {"action": "tone_mode", "mode": "standard"})
         unix_rpc(str(verify_sock), "player_command", {"action": "ab_split", "enabled": True, "pos": 0.5})
-        time.sleep(0.35)
-        cap_std = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_std.png"})["result"]
-        assert abs(cap_std["rightMeanLuminance"] - cap_std["leftMeanLuminance"]) < 0.015
+        cap_std = None
+        stable_standard_frames = 0
+        for _ in range(20):
+            cap_std = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_ab_std.png"})["result"]
+            if cap_std["ok"] and cap_std["nonBlackRatio"] > 0.7 and abs(cap_std["rightMeanLuminance"] - cap_std["leftMeanLuminance"]) < 0.015:
+                stable_standard_frames += 1
+                if stable_standard_frames == 2:
+                    break
+            else:
+                stable_standard_frames = 0
+            time.sleep(0.35)
+        assert stable_standard_frames == 2, f"Standard A/B did not settle: {cap_std}"
+        assert abs(cap_std["rightMeanLuminance"] - cap_std["leftMeanLuminance"]) < 0.015, cap_std
 
         unix_rpc(str(verify_sock), "player_command", {"action": "tone_mode", "mode": "bright"})
         time.sleep(0.35)

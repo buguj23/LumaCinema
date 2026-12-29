@@ -74,3 +74,24 @@ was not claimed as a production leak or ignored. Keeping sanitizer quarantine
 bounded preserves the memory assertion and all instrumentation. Testing also
 uncovered pw-dump emitting multiple snapshot/update JSON documents; the harness
 now merges updates/removals by object ID with dedicated regression tests.
+
+## CI verification corrections after 3c6bde7
+
+- Headless matrix and Cross-Distro pass. Packaging Flatpak and AppImage pass;
+  Ubuntu native DEB also passes the real signal/cleanup/cycle tests.
+- Debian and openSUSE real audio tests reveal pw-cat no longer infers raw stdin
+  as PCM. Use real WAV input/output with validated channels, rate and bit depth.
+  This preserves the -12 dB peak assertion rather than skipping the tests.
+- Arch splits pw-cat into pipewire-audio; Fedora lacked dbus-run-session.
+  Add explicit validation dependencies and conditional RPM BuildRequires.
+- Qt 6.7 E2E captures standard A/B once after a fixed sleep while other modes
+  already poll. Wait for the actual loaded/paused media and two converged standard
+  images, retaining the original <0.015 tolerance and adding a nonblack check.
+  Failure screenshots are now uploaded for both Qt versions.
+- Restore the four Cross-Distro tests skipped in cfcdef8. Synthetic media uses
+  real lossless FFV1 (available in patent-restricted FFmpeg builds). Root tests
+  drop only DAC override/read-search capabilities with setpriv so unreadable
+  directories remain genuinely unreadable. No test is removed or relaxed.
+- Local checks: FFV1 fixture codec/duration (60s), denied unreadable-directory
+  traversal with dropped DAC capabilities, Python syntax/YAML/diff checks,
+  all six real WAV audio scenarios under bounded ASan/UBSan/LSan pass.

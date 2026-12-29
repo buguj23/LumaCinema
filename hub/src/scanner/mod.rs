@@ -3296,9 +3296,7 @@ mod tests {
                 "-map",
                 "[v]",
                 "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
+                "ffv1",
                 &tmp.to_string_lossy(),
             ])
             .status()
@@ -3556,9 +3554,7 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=48000:duration=12",
                 "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
+                "ffv1",
                 "-c:a",
                 "flac",
                 &mkv.to_string_lossy(),
@@ -3736,9 +3732,7 @@ mod tests {
                 "-filter_complex",
                 "concat=n=2:v=1:a=0,format=yuv420p",
                 "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
+                "ffv1",
                 &mkv.to_string_lossy(),
             ])
             .status()

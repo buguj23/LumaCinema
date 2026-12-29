@@ -446,7 +446,7 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             QWheelEvent ev(pos, m_window->mapToGlobal(pos), pixelDelta, angleDelta,
                            Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
             QCoreApplication::sendEvent(m_window, &ev);
-        } else {
+        } else if (action != QStringLiteral("status")) {
             recognized = false;
         }
 
@@ -465,6 +465,7 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             {QStringLiteral("position"), m_player->position()},
             {QStringLiteral("duration"), m_player->duration()},
             {QStringLiteral("title"), m_player->mediaTitle()},
+            {QStringLiteral("currentPath"), UrlSanitizer::redact(m_player->currentPath())},
             {QStringLiteral("activeSubtitleTrack"), m_player->activeSubtitleTrack()},
             {QStringLiteral("toneMode"), m_player->toneMode()},
             {QStringLiteral("toneLiftFactor"), m_player->toneLiftFactor()},

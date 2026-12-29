@@ -11,6 +11,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import wave
 
 
 def decode_graph(raw):
@@ -126,8 +127,12 @@ def main():
             create_sink("luma-test-output")
             samples = array.array("h", [int(10000 * math.sin(2 * math.pi * 1000 * index / 48000))
                                         for index in range(48000 * 2) for _ in range(2)])
-            signal_path = runtime / "signal.raw"
-            signal_path.write_bytes(samples.tobytes())
+            signal_path = runtime / "signal.wav"
+            with wave.open(str(signal_path), "wb") as source:
+                source.setnchannels(2)
+                source.setsampwidth(2)
+                source.setframerate(48000)
+                source.writeframes(samples.tobytes())
             for case in ["auto-bypass", "explicit-disable", "restart-cycles", "process-crash", "source-loss", "target-loss"]:
                 stderr = (output / f"{case}.log").open("wb")
                 logs.append(stderr)
@@ -152,23 +157,24 @@ def main():
                     process.stdin.write(b"disable\n")
                     wait_status(process, lambda item: not item["active"] and not item["running"])
                 elif case in ["auto-bypass", "explicit-disable"]:
-                    capture_path = runtime / f"{case}.raw"
-                    with capture_path.open("wb") as capture, signal_path.open("rb") as source:
-                        recorder_log = (runtime / f"recorder-{case}.log").open("wb")
-                        logs.append(recorder_log)
+                    capture_path = runtime / f"{case}.wav"
+                    with (runtime / f"recorder-{case}.log").open("wb") as recorder_log:
                         recorder = subprocess.Popen(["pw-cat", "--record", "--target", "luma-test-output",
                             "--properties", "{ stream.capture.sink = true }", "--rate", "48000", "--channels", "2",
-                            "--format", "s16", "-"], env=env, stdout=capture, stderr=recorder_log)
+                            "--format", "s16", str(capture_path)], env=env, stdout=recorder_log, stderr=recorder_log)
                         processes.append(recorder)
                         time.sleep(0.2)
                         player = spawn(["pw-cat", "--playback", "--target", status["captureNodeName"],
-                            "--rate", "48000", "--channels", "2", "--format", "s16", "-"], stdin=source)
+                            str(signal_path)])
                         assert player.wait(timeout=8) == 0
                         time.sleep(0.2)
                         recorder.terminate()
                         recorder.wait(timeout=3)
                     captured = array.array("h")
-                    captured.frombytes(capture_path.read_bytes())
+                    with wave.open(str(capture_path), "rb") as capture:
+                        assert capture.getnchannels() == 2 and capture.getsampwidth() == 2
+                        assert capture.getframerate() == 48000
+                        captured.frombytes(capture.readframes(capture.getnframes()))
                     peak = max(map(abs, captured), default=0)
                     assert 2505 <= peak <= 2518, (case, peak)
                     results.append({"case": case, "inputPeak": 10000, "outputPeak": peak, "gainDb": -12})
