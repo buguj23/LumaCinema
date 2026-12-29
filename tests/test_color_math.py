@@ -137,8 +137,11 @@ def test_shader_structure_guards():
     assert "applyCASPerceptual" in dsrc
     psrc = POST_FRAG.read_text(encoding="utf-8")
     assert "bt1886ToLinear" in psrc and "outPrimaries" in psrc
-    assert "oklabToGamutLinRgb" in psrc and "tpdfDither" in psrc
-    print("[PASS] Shader structural invariants verified (4-Gamut Oklab, PQ/HLG/BT1886, Soft Gamut Clip, Perceptual CAS, TPDF Dither)")
+    assert "oklabToGamutLinRgb" in psrc and "applyCASPerceptual" in psrc and "applyToneAndColorLinear" in psrc
+    # luma_post.frag must NOT call tpdfDither: TPDF hash arithmetic triggers an LLVM NaN codegen bug
+    # on Qt 6.7 software OpenGL (llvmpipe) producing a pure-black right half of the screen.
+    assert "tpdfDither(" not in psrc
+    print("[PASS] Shader structural invariants verified (4-Gamut Oklab, PQ/HLG/BT1886, Soft Gamut Clip, Perceptual CAS, llvmpipe-safe post chain)")
 
 
 if __name__ == "__main__":
