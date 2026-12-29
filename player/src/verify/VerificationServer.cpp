@@ -255,6 +255,12 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
     if (method == QStringLiteral("inspect_color_pipeline")) {
         return m_player ? QJsonObject::fromVariantMap(m_player->inspectColorPipeline()) : QJsonObject{};
     }
+    if (method == QStringLiteral("pipeline_json") || method == QStringLiteral("get_pipeline_json")) {
+        if (m_pipelineProvider) {
+            return m_pipelineProvider();
+        }
+        return m_player ? PipelineDiagnostics::serialize(m_player->collectDiagnosticsReport()) : QJsonObject{};
+    }
     if (method == QStringLiteral("dump_process_stats")) {
         const ProcStats st = readProcessStats();
         QJsonObject out{

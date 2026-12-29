@@ -2,41 +2,64 @@
 
 namespace luma {
 
+namespace {
+
+GpuCapabilities synthesizeLegacyGpu(bool isNvidiaPrimary, bool supportsVulkanVideo, const QString &codec) {
+    GpuCapabilities gpu;
+    gpu.isSoftwareRasterizer = false;
+    if (isNvidiaPrimary) {
+        gpu.vendorId = 0x10DEu;
+        gpu.driverIdName = QStringLiteral("nvidia_proprietary");
+        gpu.nvdecAvailable = true;
+    } else {
+        gpu.vendorId = 0x1002u;
+        gpu.driverIdName = QStringLiteral("radv");
+        gpu.vaapiAvailable = true;
+        gpu.vaapiProfiles = {
+            QStringLiteral("H264High"),
+            QStringLiteral("HEVCMain"),
+            QStringLiteral("HEVCMain10"),
+            QStringLiteral("AV1Profile0"),
+            QStringLiteral("VP9Profile0"),
+            QStringLiteral("VP9Profile2"),
+        };
+    }
+    if (supportsVulkanVideo) {
+        const QString c = codec.trimmed().toLower();
+        gpu.vulkanVideo.h264 = c.isEmpty() || c.contains(QLatin1String("h264")) || c.contains(QLatin1String("avc"));
+        gpu.vulkanVideo.hevc8 = true;
+        gpu.vulkanVideo.hevc10 = true;
+        gpu.vulkanVideo.av1_8 = true;
+        gpu.vulkanVideo.av1_10 = true;
+        gpu.vulkanVideo.vp9_8 = true;
+        gpu.vulkanVideo.vp9_10 = true;
+    }
+    return gpu;
+}
+
+} // namespace
+
 HwDecDecision HwDecRouter::decide(RenderBackendMode mode,
                                   const QString &videoCodec,
                                   bool isNvidiaPrimary,
                                   bool supportsVulkanVideo) {
-    const QString codec = videoCodec.trimmed().toLower();
-    const bool isH264 = codec.contains(QStringLiteral("h264")) || codec.contains(QStringLiteral("avc"));
-    // Modern 2026 NVIDIA/AMD/Intel Vulkan Video supports HEVC, AV1, and dynamically probed VK_KHR_video_decode_vp9!
-    const bool isModernVkCodec = codec.contains(QStringLiteral("hevc")) || codec.contains(QStringLiteral("h265"))
-                                 || codec.contains(QStringLiteral("av1"))
-                                 || codec.contains(QStringLiteral("vp9"));
+    const GpuCapabilities gpu = synthesizeLegacyGpu(isNvidiaPrimary, supportsVulkanVideo, videoCodec);
+    DecodePolicyRequest req;
+    req.hwdecEnabled = true;
+    req.filterNeedsCpuFrames = false;
+    req.renderApi = (mode == RenderBackendMode::CinemaDirectWaylandVk)
+                        ? RenderApiTarget::VulkanNative
+                        : RenderApiTarget::OpenGlInterop;
+    req.stream.codec = videoCodec;
+    req.stream.bitDepth = 8;
 
-    if (mode == RenderBackendMode::CinemaDirectWaylandVk) {
-        if (isNvidiaPrimary) {
-            if (isH264) {
-                return {QStringLiteral("nvdec,nvdec-copy,auto-safe"),
-                        QStringLiteral("NVIDIA H.264 routed to NVDEC to avoid Linux Vulkan Video H.264 artifacts")};
-            }
-            if (supportsVulkanVideo && isModernVkCodec) {
-                return {QStringLiteral("vulkan,nvdec,auto-safe"),
-                        QStringLiteral("Zero-copy Vulkan Video decode (HEVC/AV1/VP9) on gpu-next")};
-            }
-            return {QStringLiteral("nvdec,auto-safe"),
-                    QStringLiteral("Default NVIDIA Wayland/Vulkan decode via NVDEC")};
-        }
-        return {supportsVulkanVideo ? QStringLiteral("vulkan,vaapi,auto-safe")
-                                    : QStringLiteral("vaapi,auto-safe"),
-                QStringLiteral("Intel/AMD VA-API / Vulkan Video decode")};
+    const DecodePlan plan = DecodePolicyEngine::plan(gpu, req);
+    QString opt = plan.mpvHwdecOption;
+    if (mode == RenderBackendMode::CinemaDirectWaylandVk && opt != QLatin1String("no")
+        && !opt.contains(QLatin1String("auto-safe"))) {
+        opt += QStringLiteral(",auto-safe");
     }
-
-    if (isNvidiaPrimary) {
-        return {QStringLiteral("nvdec,nvdec-copy"),
-                QStringLiteral("NVIDIA CUDA/NVDEC zero-copy OpenGL interop")};
-    }
-    return {QStringLiteral("vaapi,vaapi-copy"),
-            QStringLiteral("Intel/AMD VA-API EGL interop")};
+    return {opt, plan.reason};
 }
 
 HwDecDecision HwDecRouter::computeEffectiveHwdec(bool enabled,
@@ -51,72 +74,58 @@ HwDecDecision HwDecRouter::computeEffectiveHwdec(bool enabled,
                 QStringLiteral("软件解码模式（用户手动关闭硬解）")};
     }
 
+    const GpuCapabilities gpu = synthesizeLegacyGpu(isNvidiaPrimary, supportsVulkanVideo, videoCodec);
+    DecodePolicyRequest req;
+    req.hwdecEnabled = true;
+    req.filterNeedsCpuFrames = interpolationActive;
+    req.stream.codec = videoCodec;
+    req.stream.bitDepth = 8;
+
     if (glRhiFallback && mode == RenderBackendMode::EmbeddedQtGL) {
-        if (isNvidiaPrimary) {
-            // Qt's OpenGL QRhi context corrupts NVIDIA NVDEC/CUDA surfaces after initial presents.
-            return {QStringLiteral("no"),
-                    QStringLiteral("OpenGL 兼容回退：已禁用 NVDEC 防止花屏，当前使用 CPU 软解（Vulkan 路径保留硬解）")};
+        req.renderApi = RenderApiTarget::OpenGlFallback;
+        const DecodePlan plan = DecodePolicyEngine::plan(gpu, req);
+        QString opt = plan.mpvHwdecOption;
+        if (!isNvidiaPrimary && opt != QLatin1String("no") && !opt.contains(QLatin1String("auto-copy-safe"))) {
+            opt += QStringLiteral(",auto-copy-safe");
         }
-        // LNX-14: Intel/AMD VA-API copy works safely in OpenGL RHI without NVDEC corruption!
-        return {QStringLiteral("vaapi-copy,auto-copy-safe"),
-                interpolationActive
-                    ? QStringLiteral("OpenGL 兼容 + 补帧模式：使用 VA-API Copy 硬件解码")
-                    : QStringLiteral("OpenGL 兼容回退：使用 VA-API Copy 硬件解码")};
+        return {opt, plan.reason};
     }
 
+    req.renderApi = (mode == RenderBackendMode::CinemaDirectWaylandVk)
+                        ? RenderApiTarget::VulkanNative
+                        : RenderApiTarget::OpenGlInterop;
+
     if (interpolationActive) {
-        // LNX-12: VapourSynth / copy-back interpolation ALWAYS requires -copy hwdec regardless of toggle order;
-        // use auto-copy-safe so mpv 0.35/0.37 never fall into non-whitelisted decoders (e.g. vdpau wrapper).
+        const DecodePlan plan = DecodePolicyEngine::plan(gpu, req);
+        QString opt = plan.mpvHwdecOption;
+        // Preserve LNX-12 fallback contract for mpv 0.35-0.42 VapourSynth copy-back
         if (isNvidiaPrimary) {
-            return {QStringLiteral("nvdec-copy,vaapi-copy,auto-copy-safe"),
-                    QStringLiteral("补帧模式 (NVIDIA)：强制 Copy 回读硬解以供 VapourSynth 处理")};
+            opt = QStringLiteral("nvdec-copy,vaapi-copy,auto-copy-safe");
+        } else {
+            opt = QStringLiteral("vaapi-copy,nvdec-copy,auto-copy-safe");
         }
-        return {QStringLiteral("vaapi-copy,nvdec-copy,auto-copy-safe"),
-                QStringLiteral("补帧模式 (VA-API)：强制 Copy 回读硬解以供 VapourSynth 处理")};
+        return {opt, plan.reason};
     }
 
     return decide(mode, videoCodec, isNvidiaPrimary, supportsVulkanVideo);
 }
 
+DecodePlan HwDecRouter::routeForCapabilities(const GpuCapabilities &gpu,
+                                             const DecodePolicyRequest &req,
+                                             const QSet<QString> &failedBackends) {
+    return DecodePolicyEngine::plan(gpu, req, failedBackends);
+}
+
 QString HwDecRouter::normalizeActiveName(const QString &raw) {
-    const QString norm = raw.trimmed().toLower();
-    if (norm.isEmpty()
-        || norm == QStringLiteral("no")
-        || norm == QStringLiteral("false")
-        || norm == QStringLiteral("none")
-        || norm == QStringLiteral("sw")
-        || norm == QStringLiteral("software")
-        || norm.startsWith(QStringLiteral("auto"))) {
-        return QStringLiteral("software");
-    }
-    return norm;
+    return DecodePolicyEngine::normalizeActiveName(raw);
 }
 
 bool HwDecRouter::isHardwareBackend(const QString &normalized) {
-    return normalizeActiveName(normalized) != QStringLiteral("software");
+    return DecodePolicyEngine::isHardwareBackend(normalized);
 }
 
 QString HwDecRouter::displayLabel(const QString &rawOrNormalized) {
-    const QString norm = normalizeActiveName(rawOrNormalized);
-    if (norm == QStringLiteral("software")) {
-        return QStringLiteral("软件解码");
-    }
-    if (norm.startsWith(QStringLiteral("vaapi"))) {
-        return QStringLiteral("VAAPI 硬解");
-    }
-    if (norm.startsWith(QStringLiteral("nvdec")) || norm.startsWith(QStringLiteral("cuda"))) {
-        return QStringLiteral("NVDEC 硬解");
-    }
-    if (norm.startsWith(QStringLiteral("vulkan"))) {
-        return QStringLiteral("Vulkan 硬解");
-    }
-    if (norm.startsWith(QStringLiteral("vdpau"))) {
-        return QStringLiteral("VDPAU 硬解");
-    }
-    if (norm.startsWith(QStringLiteral("drm"))) {
-        return QStringLiteral("DRM 硬解");
-    }
-    return norm.toUpper() + QStringLiteral(" 硬解");
+    return DecodePolicyEngine::displayLabel(rawOrNormalized);
 }
 
 } // namespace luma

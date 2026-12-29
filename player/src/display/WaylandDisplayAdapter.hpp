@@ -1,0 +1,60 @@
+#pragma once
+
+#include "display/IDisplayAdapter.hpp"
+
+#include <QPointer>
+#include <memory>
+
+namespace luma {
+
+// Native Wayland Display Adapter built around a single wl_registry listener with full
+// global_remove cleanup and strict surface protocol ownership compliance:
+//  - Always records ALL advertised Wayland globals + versions (even if build-time XML absent).
+//  - Read-only probing via wp_color_management_output_v1 (NEVER calls get_surface on Qt's
+//    wl_surface, preventing fatal protocol error `already_exists` on Qt 6.10+!).
+//  - Real hardware VBlank + ZERO_COPY Direct Scanout feedback via wp_presentation.
+//  - Scanout format/modifier tranche feedback via zwp_linux_dmabuf_v1 v4+.
+//  - Native zwp_idle_inhibit_v1 (for IdleInhibitCoordinator), wp_content_type_v1, and
+//    ext_background_effect_v1 / org_kde_kwin_blur_manager.
+class WaylandDisplayAdapter final : public IDisplayAdapter {
+    Q_OBJECT
+
+public:
+    explicit WaylandDisplayAdapter(QObject *parent = nullptr);
+    ~WaylandDisplayAdapter() override;
+
+    DisplayServerKind kind() const override { return DisplayServerKind::Wayland; }
+    bool isConnected() const override { return m_connected; }
+    void attachWindow(QQuickWindow *window) override;
+
+    bool setIdleInhibit(bool active) override;
+    void setVideoContentType(bool isVideo) override;
+    void setBlurRegions(const QVariantList &rects) override;
+    void requestPresentationFeedback() override;
+
+    DisplayOutputMetrics outputMetrics() const override { return m_metrics; }
+    WaylandCapabilities waylandCapabilities() const override { return m_caps; }
+
+    bool nativeBlurAvailable() const { return m_nativeBlurAvailable; }
+    bool nativeBlurActive() const { return m_nativeBlurActive; }
+    bool idleInhibitAvailable() const { return m_caps.hasIdleInhibit; }
+    bool contentTypeAvailable() const { return m_caps.hasContentType; }
+
+private:
+    void recomputeCapabilities(bool emitSignal = true);
+    void syncOutputMetricsFromActiveScreen();
+
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+
+    WaylandCapabilities m_caps;
+    DisplayOutputMetrics m_metrics;
+    bool m_connected = false;
+    bool m_nativeBlurAvailable = false;
+    bool m_nativeBlurActive = false;
+    bool m_idleInhibitActive = false;
+    bool m_videoContentActive = false;
+    bool m_hasPresentationRefresh = false;
+};
+
+} // namespace luma

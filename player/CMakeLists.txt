@@ -14,7 +14,7 @@ find_package(Qt6 6.7 REQUIRED COMPONENTS
 )
 find_package(Qt6 6.7 OPTIONAL_COMPONENTS GuiPrivate)
 if(NOT TARGET Qt6::GuiPrivate)
-    message(FATAL_ERROR "Qt6 GuiPrivate headers (rhi/qrhi.h) are required for the QQuickRhiItem video pipeline")
+    message(FATAL_ERROR "Qt6 GuiPrivate headers (rhi/qrhi.h) are required for the embedded video pipeline")
 endif()
 find_package(PkgConfig REQUIRED)
 find_library(LUMA_EGL_LIBRARY NAMES EGL REQUIRED)
@@ -29,8 +29,17 @@ if(MPV_VERSION VERSION_LESS "2.2")
     message(STATUS "LumaCinema notice: libmpv API ${MPV_VERSION} (<2.2 / mpv 0.37) detected; Direct HDR & newer subtitle/HDR options will adapt at runtime")
 endif()
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
+pkg_check_modules(ALSA QUIET IMPORTED_TARGET alsa)
+pkg_check_modules(X11_RANDR QUIET IMPORTED_TARGET x11 xrandr)
 pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
 find_program(WAYLAND_SCANNER_EXECUTABLE wayland-scanner)
+
+option(ENABLE_SANITIZERS "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+set(LUMA_SANITIZER_FLAGS "")
+if(ENABLE_SANITIZERS)
+    set(LUMA_SANITIZER_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
+    message(STATUS "LumaCinema sanitizers enabled: ASan + UBSan")
+endif()
 
 # Qt svgtoqml (6.7+): precompile VectorIcon SVGs into native QtQuick.Shapes curve-renderer components at build time
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -79,6 +88,9 @@ if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivat
         set(_plasma_wl_datadir "/usr/share/plasma-wayland-protocols")
     endif()
 
+    set(_wl_cm_xml "${_wl_proto_datadir}/staging/color-management/color-management-v1.xml")
+    set(_wl_pres_xml "${_wl_proto_datadir}/stable/presentation-time/presentation-time.xml")
+    set(_wl_dmabuf_xml "${_wl_proto_datadir}/stable/linux-dmabuf/linux-dmabuf-v1.xml")
     set(_wl_bg_xml "${_wl_proto_datadir}/staging/ext-background-effect/ext-background-effect-v1.xml")
     set(_wl_idle_xml "${_wl_proto_datadir}/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml")
     set(_wl_ct_xml "${_wl_proto_datadir}/staging/content-type/content-type-v1.xml")
@@ -101,17 +113,21 @@ if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivat
         )
         list(APPEND LUMA_WL_PROTO_SRCS "${_hdr}" "${_src}")
         list(APPEND LUMA_WL_PROTO_DEFS "${DEF_MACRO}=1")
+        foreach(_extra ${ARGN})
+            list(APPEND LUMA_WL_PROTO_DEFS "${_extra}=1")
+        endforeach()
         set(LUMA_WL_PROTO_SRCS "${LUMA_WL_PROTO_SRCS}" PARENT_SCOPE)
         set(LUMA_WL_PROTO_DEFS "${LUMA_WL_PROTO_DEFS}" PARENT_SCOPE)
     endfunction()
 
-    # Probe each Wayland protocol XML independently (LNX-08 / LNX-09):
-    # Hyprland / Niri / Sway / GNOME / Debian / Ubuntu / NixOS keep native idle-inhibit
-    # & content-type even when KDE's plasma-wayland-protocols or ext-background-effect are absent!
+    # Probe all 7 Wayland protocol XMLs independently (graceful skip on older LTS distros!)
+    luma_gen_wl_proto("${_wl_cm_xml}" "color-management-v1" "LUMA_HAS_WL_COLOR_MANAGEMENT")
+    luma_gen_wl_proto("${_wl_pres_xml}" "presentation-time" "LUMA_HAS_WL_PRESENTATION_TIME" "LUMA_HAS_WL_PRESENTATION")
+    luma_gen_wl_proto("${_wl_dmabuf_xml}" "linux-dmabuf-v1" "LUMA_HAS_WL_LINUX_DMABUF" "LUMA_HAS_WL_DMABUF")
     luma_gen_wl_proto("${_wl_idle_xml}" "idle-inhibit-unstable-v1" "LUMA_HAS_WL_IDLE_INHIBIT")
     luma_gen_wl_proto("${_wl_ct_xml}" "content-type-v1" "LUMA_HAS_WL_CONTENT_TYPE")
-    luma_gen_wl_proto("${_wl_bg_xml}" "ext-background-effect-v1" "LUMA_HAS_WL_BG_EFFECT")
-    luma_gen_wl_proto("${_wl_kblur_xml}" "kwin-blur" "LUMA_HAS_WL_KWIN_BLUR")
+    luma_gen_wl_proto("${_wl_bg_xml}" "ext-background-effect-v1" "LUMA_HAS_WL_BG_EFFECT" "LUMA_HAS_WL_EXT_BACKGROUND_EFFECT")
+    luma_gen_wl_proto("${_wl_kblur_xml}" "kwin-blur" "LUMA_HAS_WL_KWIN_BLUR" "LUMA_HAS_WL_KDE_BLUR")
 
     if(LUMA_WL_PROTO_SRCS)
         set(LUMA_HAS_WAYLAND_NATIVE TRUE)
@@ -121,27 +137,101 @@ endif()
 
 qt_standard_project_setup(REQUIRES 6.7)
 
-# Shared core library so both luma-cinema and CTest unit tests link cleanly
+# Shared bottom-layer core library (compiled ONCE and linked by luma-cinema & all CTest binaries —
+# zero duplicate compilation and zero duplicate QML-singleton MOC symbols!)
 add_library(luma-core STATIC
-    src/core/DisplayColorProbe.hpp
-    src/core/DisplayColorProbe.cpp
+    src/platform/CapabilityProbe.hpp
+    src/platform/CapabilityProbe.cpp
+    src/platform/PortalAdapter.hpp
+    src/platform/PortalAdapter.cpp
+    src/platform/IdleInhibitCoordinator.hpp
+    src/platform/IdleInhibitCoordinator.cpp
+    src/platform/Mpris2Adapter.hpp
+    src/platform/Mpris2Adapter.cpp
+    src/display/IDisplayAdapter.hpp
+    src/display/IVideoSurfaceHost.hpp
+    src/display/HeadlessDisplayAdapter.hpp
+    src/display/HeadlessDisplayAdapter.cpp
+    src/display/X11DisplayAdapter.hpp
+    src/display/X11DisplayAdapter.cpp
+    src/display/WaylandDisplayAdapter.hpp
+    src/display/WaylandDisplayAdapter.cpp
+    ${LUMA_WL_PROTO_SRCS}
+    src/video/IVideoEngine.hpp
+    src/video/DecodePolicyEngine.hpp
+    src/video/DecodePolicyEngine.cpp
+    src/video/ColorPipelineController.hpp
+    src/video/ColorPipelineController.cpp
+    src/video/FramePacer.hpp
+    src/video/FramePacer.cpp
+    src/video/ShaderChainManager.hpp
+    src/video/ShaderChainManager.cpp
+    src/audio/AudioTypes.hpp
+    src/audio/AudioCapabilityProbe.hpp
+    src/audio/AudioCapabilityProbe.cpp
+    src/audio/AlsaDeviceReserver.hpp
+    src/audio/AlsaDeviceReserver.cpp
+    src/audio/AudioMeterTap.hpp
+    src/audio/AudioMeterTap.cpp
+    src/audio/AudioOutputArbiter.hpp
+    src/audio/AudioOutputArbiter.cpp
+    src/audio/dsp/DspConfig.hpp
+    src/audio/dsp/AudioDspPipeline.hpp
+    src/audio/dsp/AudioDspPipeline.cpp
+    src/audio/dsp/CamillaDspManager.hpp
+    src/audio/dsp/CamillaDspManager.cpp
+    src/sync/AvSyncArbiter.hpp
+    src/sync/AvSyncArbiter.cpp
+    src/sync/CacheBudgetPolicy.hpp
+    src/sync/CacheBudgetPolicy.cpp
     src/core/HwDecRouter.hpp
     src/core/HwDecRouter.cpp
     src/core/MediaHelpers.hpp
     src/core/MediaLibraryModel.hpp
     src/core/MediaLibraryModel.cpp
+    src/core/PipelineDiagnostics.hpp
+    src/core/PipelineDiagnostics.cpp
     src/core/SafeDispatch.hpp
     src/core/SingleInstanceGuard.hpp
     src/core/SingleInstanceGuard.cpp
     src/core/UrlSanitizer.hpp
     src/core/UrlSanitizer.cpp
-    src/ipc/HubClient.hpp
-    src/ipc/HubClient.cpp
-    src/ipc/HubClientLibrary.cpp
 )
 target_include_directories(luma-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(luma-core PUBLIC Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml)
-target_compile_options(luma-core PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(luma-core PUBLIC
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Quick
+    Qt6::Network
+    Qt6::DBus
+    Qt6::Qml
+    Vulkan::Vulkan
+    PkgConfig::PIPEWIRE
+    PkgConfig::MPV
+)
+if(LUMA_HAS_WAYLAND_NATIVE)
+    target_include_directories(luma-core PUBLIC "${LUMA_WL_PROTO_DIR}")
+    target_compile_definitions(luma-core PUBLIC LUMA_HAS_WAYLAND_NATIVE=1 ${LUMA_WL_PROTO_DEFS})
+    target_link_libraries(luma-core PUBLIC PkgConfig::WAYLAND_CLIENT Qt6::GuiPrivate)
+endif()
+if(ALSA_FOUND)
+    target_compile_definitions(luma-core PUBLIC LUMA_HAS_ALSA=1)
+    target_link_libraries(luma-core PUBLIC PkgConfig::ALSA)
+    message(STATUS "LumaCinema ALSA exclusive backend enabled (${ALSA_VERSION})")
+else()
+    message(STATUS "LumaCinema ALSA dev headers not found: using /proc/asound/pcm fallback")
+endif()
+if(X11_RANDR_FOUND)
+    target_compile_definitions(luma-core PUBLIC LUMA_HAS_X11=1)
+    target_link_libraries(luma-core PUBLIC PkgConfig::X11_RANDR)
+    message(STATUS "LumaCinema isolated X11DisplayAdapter enabled")
+else()
+    message(STATUS "LumaCinema X11/XRandR headers not found: X11DisplayAdapter using Qt screen fallback")
+endif()
+target_compile_options(luma-core PRIVATE -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+if(LUMA_SANITIZER_FLAGS)
+    target_link_options(luma-core PUBLIC ${LUMA_SANITIZER_FLAGS})
+endif()
 
 qt_add_executable(luma-cinema
     src/main.cpp
@@ -149,26 +239,22 @@ qt_add_executable(luma-cinema
     src/core/DesktopBridge.hpp
     src/core/DisplayColorProbe.hpp
     src/core/DisplayColorProbe.cpp
-    src/core/HwDecRouter.hpp
-    src/core/HwDecRouter.cpp
-    src/core/MediaLibraryModel.hpp
-    src/core/MediaLibraryModel.cpp
-    src/core/SafeDispatch.hpp
-    src/core/SingleInstanceGuard.hpp
-    src/core/SingleInstanceGuard.cpp
-    src/core/UrlSanitizer.hpp
-    src/core/UrlSanitizer.cpp
-    src/ipc/HubClient.hpp
-    src/ipc/HubClient.cpp
-    src/ipc/HubClientLibrary.cpp
     src/core/RoundedImageProvider.hpp
     src/core/WaylandNativeBridge.hpp
     src/core/WaylandNativeBridge.cpp
-    ${LUMA_WL_PROTO_SRCS}
+    src/ipc/HubClient.hpp
+    src/ipc/HubClient.cpp
+    src/ipc/HubClientLibrary.cpp
+    src/ipc/MprisService.hpp
+    src/ipc/MprisService.cpp
     src/gpu/VulkanTelemetry.hpp
     src/gpu/VulkanTelemetry.cpp
     src/gpu/VulkanExternalVideo.hpp
     src/gpu/VulkanExternalVideo.cpp
+    src/gpu/VulkanRingInterop.hpp
+    src/gpu/VulkanRingInterop.cpp
+    src/display/VideoViewportItem.hpp
+    src/display/VideoViewportItem.cpp
     src/backend/DirectHdrLauncher.hpp
     src/backend/DirectHdrLauncher.cpp
     src/backend/MpvVideoItem.hpp
@@ -181,8 +267,6 @@ qt_add_executable(luma-cinema
     src/audio/PipeWireController.cpp
     src/audio/TicketAudioPlayer.hpp
     src/audio/TicketAudioPlayer.cpp
-    src/ipc/MprisService.hpp
-    src/ipc/MprisService.cpp
     src/verify/VerificationServer.hpp
     src/verify/VerificationServer.cpp
 )
@@ -195,6 +279,7 @@ endif()
 qt_add_qml_module(luma-cinema
     URI LumaCinema
     VERSION 1.0
+    DEPENDENCIES QtQuick
     SOURCES
         src/core/AppFonts.hpp
         src/core/DisplayColorProbe.hpp
@@ -206,6 +291,7 @@ qt_add_qml_module(luma-cinema
         src/ipc/HubClient.hpp
         src/backend/MpvPlayerController.hpp
         src/backend/MpvVideoItem.hpp
+        src/display/VideoViewportItem.hpp
         src/ui/RhineArchiveItem.hpp
         src/verify/VerificationServer.hpp
     QML_FILES
@@ -260,9 +346,19 @@ qt_add_qml_module(luma-cinema
 )
 
 # Pre-compile real-time Qt RHI post-processing & Cinema Atelier material shaders (ZERO runtime GLSL compiles!)
+# Bake SPIR-V + Desktop GLSL (120/150) + OpenGL ES (100es/300es) so Vulkan, Desktop GL, and Wayland/ARM GLES3 all succeed!
+qt_add_shaders(luma-cinema "luma_post_vert_shader"
+    PREFIX "/luma"
+    BASE "shaders"
+    BATCHABLE
+    GLSL "100es,300es,120,150"
+    FILES
+        shaders/luma_post.vert
+)
 qt_add_shaders(luma-cinema "luma_shaders"
     PREFIX "/luma"
     BASE "shaders"
+    GLSL "100es,300es,120,150"
     FILES
         shaders/luma_post.frag
         shaders/ui_grain.frag
@@ -296,6 +392,10 @@ add_custom_command(TARGET luma-cinema POST_BUILD
 target_include_directories(luma-cinema PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/platform
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/display
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/video
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/sync
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu
     ${CMAKE_CURRENT_SOURCE_DIR}/src/audio
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend
@@ -303,32 +403,22 @@ target_include_directories(luma-cinema PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
     ${CMAKE_CURRENT_SOURCE_DIR}/src/verify
 )
-if(LUMA_HAS_WAYLAND_NATIVE)
-    target_include_directories(luma-cinema PRIVATE "${LUMA_WL_PROTO_DIR}")
-    target_compile_definitions(luma-cinema PRIVATE LUMA_HAS_WAYLAND_NATIVE=1 ${LUMA_WL_PROTO_DEFS})
-    target_link_libraries(luma-cinema PRIVATE PkgConfig::WAYLAND_CLIENT Qt6::GuiPrivate)
-endif()
 target_compile_definitions(luma-cinema PRIVATE LUMA_APP_VERSION="${PROJECT_VERSION}")
 
 target_link_libraries(luma-cinema PRIVATE
-    Qt6::Core
-    Qt6::Gui
-    Qt6::Qml
-    Qt6::Quick
+    luma-core
     Qt6::QuickControls2
     Qt6::OpenGL
     Qt6::GuiPrivate
     ${LUMA_EGL_LIBRARY}
     ${LUMA_GL_LIBRARY}
-    Qt6::Network
-    Qt6::DBus
     Qt6::Multimedia
-    Vulkan::Vulkan
-    PkgConfig::MPV
-    PkgConfig::PIPEWIRE
 )
 
-target_compile_options(luma-cinema PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_compile_options(luma-cinema PRIVATE -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+if(LUMA_SANITIZER_FLAGS)
+    target_link_options(luma-cinema PRIVATE ${LUMA_SANITIZER_FLAGS})
+endif()
 
 # Optional VK_NV_optical_flow VapourSynth plugin (LNX-02):
 # Gracefully skipped on distros/hardware without VapourSynth4 headers (e.g. Debian/Ubuntu official repos,
@@ -353,7 +443,10 @@ if(ENABLE_NVOF_PLUGIN)
         if(OpenMP_CXX_FOUND)
             target_link_libraries(luma_nvof PRIVATE OpenMP::OpenMP_CXX)
         endif()
-        target_compile_options(luma_nvof PRIVATE -Wall -Wextra -Wno-unused-parameter)
+        target_compile_options(luma_nvof PRIVATE -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+        if(LUMA_SANITIZER_FLAGS)
+            target_link_options(luma_nvof PRIVATE ${LUMA_SANITIZER_FLAGS})
+        endif()
         set_target_properties(luma_nvof PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN OFF)
         add_custom_command(TARGET luma-cinema POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -393,14 +486,38 @@ install(FILES
 if(BUILD_TESTING)
     add_executable(luma_unit_tests
         tests/unit_tests.cpp
+        src/core/DisplayColorProbe.hpp
+        src/core/DisplayColorProbe.cpp
+        src/ipc/HubClient.hpp
+        src/ipc/HubClient.cpp
+        src/ipc/HubClientLibrary.cpp
         src/gpu/VulkanTelemetry.hpp
         src/gpu/VulkanTelemetry.cpp
         src/audio/PipeWireController.hpp
         src/audio/PipeWireController.cpp
     )
-    target_link_libraries(luma_unit_tests PRIVATE luma-core Qt6::Quick Vulkan::Vulkan PkgConfig::PIPEWIRE)
-    target_compile_options(luma_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(luma_unit_tests PRIVATE luma-core)
+    target_compile_options(luma_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+    if(LUMA_SANITIZER_FLAGS)
+        target_link_options(luma_unit_tests PRIVATE ${LUMA_SANITIZER_FLAGS})
+    endif()
     add_test(NAME luma_unit_tests COMMAND luma_unit_tests)
+
+    add_executable(luma_bottom_layer_tests
+        tests/bottom_layer_tests.cpp
+        src/core/DisplayColorProbe.hpp
+        src/core/DisplayColorProbe.cpp
+        src/core/WaylandNativeBridge.hpp
+        src/core/WaylandNativeBridge.cpp
+        src/gpu/VulkanTelemetry.hpp
+        src/gpu/VulkanTelemetry.cpp
+    )
+    target_link_libraries(luma_bottom_layer_tests PRIVATE luma-core)
+    target_compile_options(luma_bottom_layer_tests PRIVATE -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+    if(LUMA_SANITIZER_FLAGS)
+        target_link_options(luma_bottom_layer_tests PRIVATE ${LUMA_SANITIZER_FLAGS})
+    endif()
+    add_test(NAME luma_bottom_layer_tests COMMAND luma_bottom_layer_tests)
 
     find_package(Qt6 6.7 QUIET COMPONENTS QuickTest)
     if(Qt6QuickTest_FOUND)

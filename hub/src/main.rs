@@ -2,6 +2,8 @@ mod api;
 mod db;
 mod keyring;
 mod mcp;
+mod media_io;
+mod providers;
 mod sandbox;
 mod scanner;
 mod vfs;

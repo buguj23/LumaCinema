@@ -1,11 +1,13 @@
 #pragma once
 
 #include "core/QmlSingletonSupport.hpp"
+#include "display/IDisplayAdapter.hpp"
+#include "video/ColorPipelineController.hpp"
 
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QVariantMap>
-#include <array>
 
 class QScreen;
 class QWindow;
@@ -28,7 +30,7 @@ struct ParsedIccProfile {
 
 struct DisplayColorReport {
     QString connectorName;       // e.g. "eDP-1", "DP-1"
-    QString sourceKind;          // "icc" | "edid" | "fallback"
+    QString sourceKind;          // "wayland_cm_v1" | "icc" | "edid" | "fallback"
     QString iccPath;             // active compositor or detected ICC file path
     QString iccDescription;      // human-readable ICC description or filename
     QString detectedGamut;       // "bt.709" | "display-p3" | "adobe" | "bt.2020"
@@ -37,17 +39,22 @@ struct DisplayColorReport {
     double p3CoveragePct = 72.0;
     double adobeCoveragePct = 70.0;
     double bt2020CoveragePct = 36.0;
+    double maxLuminanceNits = 203.0;
     bool waylandSession = false;
-    bool compositorManagesColor = false; // e.g. KDE Plasma 6 Wayland ICC/WCG color management active
+    bool compositorManagesColor = false;
     bool hdrEnabled = false;
     bool wcgEnabled = false;
     ChromaticityTriangle primaries;
 };
 
-// Pure C++ zero-external-dependency Linux Display Color Gamut & ICC/EDID Probe.
-// Works across KDE Plasma 6 (kwinoutputconfig.json), Wayland/X11, and raw DRM hardware EDID
-// (/sys/class/drm/*/edid) so distributed builds automatically recognize sRGB, Display P3,
-// Adobe RGB, and BT.2020 panels on any Linux desktop without external CLI or LCMS dependencies.
+// Zero-fork Linux Display Color Gamut & ICC/EDID Probe facade:
+// Priority chain:
+//   1. Wayland `wp_color_management_output_v1` (via attached WaylandDisplayAdapter)
+//   2. X11 `_ICC_PROFILE` root atom (via attached X11DisplayAdapter)
+//   3. Direct zero-fork D-Bus `org.freedesktop.ColorManager` (colord)
+//   4. Legacy KDE Plasma <6.3 `kwinoutputconfig.json` (ONLY when wp_color_management_v1 absent)
+//   5. Raw DRM hardware EDID (`/sys/class/drm/*/edid`)
+//   6. Safe Rec.709 fallback
 class DisplayColorProbe : public QObject {
     Q_OBJECT
     QML_SINGLETON
@@ -88,9 +95,6 @@ public:
     static QString gamutDisplayLabel(const QString &gamutId);
     static int gamutToShaderIndex(const QString &gamutId);
 
-    // LNX-13: Pure testable session & compositor color management gate:
-    // - waylandSession checks ONLY actual Qt QPA platform (NEVER stray WAYLAND_DISPLAY on X11/xcb!)
-    // - KWin config is consulted ONLY on KDE Wayland (NEVER leaks stale kwinoutputconfig.json into GNOME/Hyprland/Niri!)
     struct SessionColorGate {
         bool waylandSession = false;
         bool useKwinConfig = false;
@@ -98,9 +102,13 @@ public:
     static SessionColorGate evaluateSessionColorGate(const QString &platformName,
                                                      const QString &xdgCurrentDesktop);
 
+    // Wire native Wayland/X11 display adapter for wp_color_management_output_v1 & _ICC_PROFILE
+    void setDisplayAdapter(IDisplayAdapter *adapter);
     void attachWindow(QWindow *window);
     Q_INVOKABLE void refreshForScreenName(const QString &connectorName);
     Q_INVOKABLE void refresh();
+
+    ColorDisplayInput toColorDisplayInput() const;
 
     QString connectorName() const { return m_report.connectorName; }
     QString sourceKind() const { return m_report.sourceKind; }
@@ -112,6 +120,7 @@ public:
     double p3CoveragePct() const { return m_report.p3CoveragePct; }
     double adobeCoveragePct() const { return m_report.adobeCoveragePct; }
     double bt2020CoveragePct() const { return m_report.bt2020CoveragePct; }
+    double maxLuminanceNits() const { return m_report.maxLuminanceNits; }
     bool waylandSession() const { return m_report.waylandSession; }
     bool compositorManagesColor() const { return m_report.compositorManagesColor; }
     bool hdrEnabled() const { return m_report.hdrEnabled; }
@@ -126,13 +135,14 @@ signals:
 
 private:
     static ChromaticityTriangle readDrmEdidForConnector(const QString &connectorName);
-    static QString readColordIccForConnector(const QString &connectorName);
-    static void readKwinOutputConfig(const QString &connectorName,
-                                     QString *iccPathOut,
-                                     QString *colorProfileSourceOut,
-                                     bool *hdrOut,
-                                     bool *wcgOut);
+    static QString readColordIccViaDbus(const QString &connectorName, int timeoutMs = 120);
+    static void readLegacyKwinOutputConfig(const QString &connectorName,
+                                           QString *iccPathOut,
+                                           QString *colorProfileSourceOut,
+                                           bool *hdrOut,
+                                           bool *wcgOut);
 
+    QPointer<IDisplayAdapter> m_displayAdapter;
     DisplayColorReport m_report;
     QString m_activeConnector;
 };

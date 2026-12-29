@@ -1,42 +1,54 @@
 #pragma once
 
-#include <QDBusAbstractAdaptor>
-#include <QDBusObjectPath>
+#include "platform/IdleInhibitCoordinator.hpp"
+#include "platform/Mpris2Adapter.hpp"
+
+#include <QJsonObject>
 #include <QObject>
 #include <QPointer>
 #include <QQuickWindow>
 #include <QString>
-#include <QTimer>
-#include <QVariantMap>
 #include <QVector>
+#include <cstdint>
 
 namespace luma {
 
 class MpvPlayerController;
+class PortalAdapter;
 
+// Thin facade bridging MpvPlayerController to the decoupled pure Mpris2Adapter and
+// single-owner IdleInhibitCoordinator (eliminates legacy Wayland+D-Bus double inhibition,
+// enforcing ADR-001 `noDoubleInhibit`!).
 class MprisService : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString screenInhibitState READ screenInhibitState NOTIFY screenInhibitStateChanged)
 
 public:
-    struct InhibitTarget {
-        QString name;
-        QString service;
-        QString path;
-        QString interface;
-        QString inhibitMethod;
-        QString uninhibitMethod;
-        bool gnomeSignature = false;
-    };
+    using InhibitTarget = IdleInhibitCoordinator::DbusInhibitTarget;
 
     explicit MprisService(MpvPlayerController *player, QObject *parent = nullptr);
     ~MprisService() override;
 
-    static QVector<InhibitTarget> buildInhibitChain(const QString &xdgCurrentDesktop);
+    // Preserved static compatibility helper forwarding to IdleInhibitCoordinator
+    static QVector<InhibitTarget> buildInhibitChain(const QString &xdgCurrentDesktop) {
+        return IdleInhibitCoordinator::buildDbusInhibitChain(xdgCurrentDesktop);
+    }
+
+    // Wire the application-wide single-owner IdleInhibitCoordinator (Wave 2B in main.cpp).
+    void setIdleInhibitCoordinator(IdleInhibitCoordinator *coordinator);
+    IdleInhibitCoordinator *idleInhibitCoordinator() const { return m_idleCoordinator; }
+
+    Mpris2Adapter *adapter() { return &m_adapter; }
+    const Mpris2Adapter *adapter() const { return &m_adapter; }
 
     QString screenInhibitState() const { return m_inhibitState; }
-    uint32_t activeInhibitCookie() const { return m_inhibitCookie; }
-    QString registeredServiceName() const { return m_serviceName; }
+    uint32_t activeInhibitCookie() const { return 0; }
+    QString registeredServiceName() const { return m_adapter.registeredServiceName(); }
+    bool isRegistered() const { return m_adapter.isRegistered(); }
+
+    QJsonObject toDesktopJson(const PortalAdapter *portal = nullptr, int landlockAbi = -1) const {
+        return m_adapter.toDesktopJson(m_idleCoordinator, portal, landlockAbi);
+    }
 
     void setWindow(QQuickWindow *window);
     void raiseWindow();
@@ -47,32 +59,19 @@ signals:
     void screenInhibitStateChanged();
 
 private slots:
-    void onPlaybackChanged();
-    void onMediaChanged();
-    void onAudioChanged();
-    void onXdgScreensaverTick();
+    void syncMprisState();
+    void onSeekPendingChanged();
 
 private:
-    void updateScreenSaverInhibit(bool playing);
-    void tryNextInhibitTarget(int targetIndex);
-    void sendUnInhibit(int targetIndex, uint32_t cookie, bool blocking = false);
-    void startXdgScreensaverFallback();
-    void stopXdgScreensaverFallback();
+    MprisPlaybackState snapshotPlayerState() const;
     void setInhibitState(const QString &state);
-    void emitPropertiesChanged(const QString &iface, const QVariantMap &changed);
 
     MpvPlayerController *m_player = nullptr;
     QPointer<QQuickWindow> m_window;
-    QVector<InhibitTarget> m_inhibitChain;
-    int m_activeInhibitTarget = -1;
-    uint32_t m_inhibitCookie = 0;
-    bool m_inhibitInFlight = false;
-    bool m_wantInhibit = false;
-    bool m_registered = false;
-    QString m_serviceName;
-    bool m_loggedAllTargetsFailed = false;
+    QPointer<IdleInhibitCoordinator> m_idleCoordinator;
+    Mpris2Adapter m_adapter;
+    bool m_wasSeekPending = false;
     QString m_inhibitState = QStringLiteral("idle");
-    QTimer m_xdgResetTimer;
 };
 
 } // namespace luma

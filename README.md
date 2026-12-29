@@ -36,7 +36,7 @@ LumaCinema pairs a darkroom and ivory gallery interface (**「光影暗房 · Ci
 | Component | Minimum Version | Notes |
 |---|---|---|
 | C++ compiler | GCC 13+ / Clang 17+ (C++23) | With CMake >= 3.24 and Ninja |
-| Rust toolchain | Rust stable (edition 2021) | Builds `luma-hub` daemon |
+| Rust toolchain | Rust >= 1.85 (edition 2024) | Builds `luma-hub` daemon (optional `--features bundled-sqlite` for portable builds) |
 | Qt 6 | **>= 6.7** (`Base` + private Gui headers, `Quick`, `Multimedia`, `ShaderTools`, `DBus`, `QuickTest`) | Ubuntu 24.04 ships Qt 6.4 (below minimum); use Qt >= 6.7 via `aqtinstall` or Qt Online Installer on 24.04 |
 | `libmpv` | `mpv.pc >= 2.0` (`mpv >= 0.35`) | Direct HDR adapts CLI flags automatically across mpv 0.35–0.42+ |
 | PipeWire & Vulkan | `libpipewire-0.3`, Vulkan 1.1 headers & ICD | Automatic OpenGL / Mesa llvmpipe fallback when no hardware Vulkan GPU is present |

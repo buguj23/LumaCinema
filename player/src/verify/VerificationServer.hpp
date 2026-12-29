@@ -10,6 +10,8 @@
 
 #include "core/QmlSingletonSupport.hpp"
 
+#include <functional>
+
 namespace luma {
 
 class MpvPlayerController;
@@ -31,6 +33,9 @@ public:
     ~VerificationServer() override;
 
     void setWindow(QQuickWindow *window);
+    void setPipelineReportProvider(std::function<QJsonObject()> provider) {
+        m_pipelineProvider = std::move(provider);
+    }
     void startListening();
     bool isEnabled() const { return m_enabled; }
     QString socketPath() const { return m_socketPath; }
@@ -49,6 +54,7 @@ private:
 
     MpvPlayerController *m_player = nullptr;
     QPointer<QQuickWindow> m_window;
+    std::function<QJsonObject()> m_pipelineProvider;
     QLocalServer m_server;
     QString m_socketPath;
     QString m_sandboxDir;

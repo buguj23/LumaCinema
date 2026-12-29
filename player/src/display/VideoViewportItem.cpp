@@ -1,0 +1,961 @@
+#define GL_GLEXT_PROTOTYPES 1
+#include "display/VideoViewportItem.hpp"
+#include "gpu/VulkanRingInterop.hpp"
+
+#include <mpv/client.h>
+#include <mpv/render.h>
+#include <mpv/render_gl.h>
+
+#include <QDebug>
+#include <QFile>
+#include <QImage>
+#include <QOpenGLContext>
+#include <QOpenGLFramebufferObject>
+#include <QOpenGLFramebufferObjectFormat>
+#include <QQuickOpenGLUtils>
+#include <QQuickWindow>
+#include <QSGGeometry>
+#include <QSGGeometryNode>
+#include <QSGImageNode>
+#include <QSGMaterial>
+#include <QSGMaterialShader>
+#include <QSGTexture>
+#include <QVulkanInstance>
+#include <GL/gl.h>
+
+#include <rhi/qrhi.h>
+#include <rhi/qrhi_platform.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <tuple>
+
+namespace luma {
+
+namespace {
+
+struct CallbackContext {
+    std::weak_ptr<VideoRenderBridge> bridge;
+};
+
+void *getQtGlProcAddress(void *, const char *name) {
+    QOpenGLContext *glctx = QOpenGLContext::currentContext();
+    if (!glctx) return nullptr;
+    return reinterpret_cast<void *>(glctx->getProcAddress(QByteArray(name)));
+}
+
+void *getEglGlProcAddress(void *, const char *name) {
+    return VulkanRingInterop::glProcAddress(name);
+}
+
+void onMpvRenderUpdate(void *ctx) {
+    auto *cb = static_cast<CallbackContext *>(ctx);
+    if (!cb) return;
+    if (auto br = cb->bridge.lock()) {
+        if (!br->alive.load(std::memory_order_acquire)) return;
+        br->hasNewFrame.store(true, std::memory_order_release);
+        if (br->emitter) {
+            br->emitter->post([](VideoViewportItem *item) { item->onMpvUpdateRequested(); });
+        }
+    }
+}
+
+// Exact std140 layout matching player/shaders/luma_post.frag (128 bytes total)
+struct alignas(16) LumaPostUniforms {
+    float qt_Matrix[16];     // offset 0   (64 bytes)
+    float qt_Opacity;        // offset 64  (4 bytes)
+    float abActive;          // offset 68  (4 bytes)
+    float abSplitX;          // offset 72  (4 bytes)
+    float toneLift;          // offset 76  (4 bytes)
+    float casStrength;       // offset 80  (4 bytes)
+    float sdrBoost;          // offset 84  (4 bytes)
+    float hdrSat;            // offset 88  (4 bytes)
+    float hdrAnalysisMode;   // offset 92  (4 bytes)
+    float outPrimaries;      // offset 96  (4 bytes)
+    float _pad0;             // offset 100 (4 bytes, std140 vec2 align -> 104)
+    float texSize[2];        // offset 104 (8 bytes)
+    float vidRect[4];        // offset 112 (16 bytes)
+};
+static_assert(sizeof(LumaPostUniforms) == 128, "LumaPostUniforms must match std140 layout (128 bytes)");
+
+class VideoPostMaterial;
+
+class VideoPostMaterialShader final : public QSGMaterialShader {
+public:
+    VideoPostMaterialShader() {
+        setShaderFileName(VertexStage, QStringLiteral(":/luma/luma_post.vert.qsb"));
+        setShaderFileName(FragmentStage, QStringLiteral(":/luma/luma_post.frag.qsb"));
+    }
+
+    bool updateUniformData(RenderState &state, QSGMaterial *newMaterial, QSGMaterial *oldMaterial) override;
+    void updateSampledImage(RenderState &state, int binding, QSGTexture **texture,
+                            QSGMaterial *newMaterial, QSGMaterial *oldMaterial) override;
+};
+
+class VideoPostMaterial final : public QSGMaterial {
+public:
+    VideoPostMaterial() {
+        setFlag(Blending, false);
+    }
+
+    QSGMaterialType *type() const override {
+        static QSGMaterialType kType;
+        return &kType;
+    }
+
+    QSGMaterialShader *createShader(QSGRendererInterface::RenderMode) const override {
+        return new VideoPostMaterialShader();
+    }
+
+    int compare(const QSGMaterial *other) const override {
+        const auto *o = static_cast<const VideoPostMaterial *>(other);
+        const auto key = [](const VideoPostMaterial *m) {
+            return std::make_tuple(
+                m->texture,
+                m->pixelSize.width(),
+                m->pixelSize.height(),
+                m->params.enabled,
+                m->params.abSplitEnabled,
+                m->params.abSplitPos,
+                m->params.toneLift,
+                m->params.casStrength,
+                m->params.sdrBoost,
+                m->params.hdrSat,
+                m->params.hdrAnalysisMode,
+                m->params.outPrimaries,
+                m->params.videoRect.x(),
+                m->params.videoRect.y(),
+                m->params.videoRect.width(),
+                m->params.videoRect.height());
+        };
+        const auto a = key(this);
+        const auto b = key(o);
+        if (a < b) return -1;
+        if (b < a) return 1;
+        return 0;
+    }
+
+    QSGTexture *texture = nullptr;
+    QSize pixelSize{1, 1};
+    VideoPostParams params;
+};
+
+bool VideoPostMaterialShader::updateUniformData(RenderState &state,
+                                                QSGMaterial *newMaterial,
+                                                QSGMaterial * /*oldMaterial*/) {
+    auto *mat = static_cast<VideoPostMaterial *>(newMaterial);
+    QByteArray *buf = state.uniformData();
+    if (!mat || !buf || buf->size() < static_cast<qsizetype>(sizeof(LumaPostUniforms))) {
+        return false;
+    }
+
+    LumaPostUniforms u{};
+    const QMatrix4x4 m = state.combinedMatrix();
+    std::memcpy(u.qt_Matrix, m.constData(), sizeof(u.qt_Matrix));
+    u.qt_Opacity = state.opacity();
+    u.abActive = mat->params.abSplitEnabled ? 1.0f : 0.0f;
+    u.abSplitX = mat->params.abSplitPos;
+    u.toneLift = mat->params.toneLift;
+    u.casStrength = mat->params.casStrength;
+    u.sdrBoost = mat->params.sdrBoost;
+    u.hdrSat = mat->params.hdrSat;
+    u.hdrAnalysisMode = static_cast<float>(mat->params.hdrAnalysisMode);
+    u.outPrimaries = static_cast<float>(mat->params.outPrimaries);
+    u._pad0 = 0.0f;
+    u.texSize[0] = static_cast<float>(std::max(1, mat->pixelSize.width()));
+    u.texSize[1] = static_cast<float>(std::max(1, mat->pixelSize.height()));
+    u.vidRect[0] = static_cast<float>(mat->params.videoRect.x());
+    u.vidRect[1] = static_cast<float>(mat->params.videoRect.y());
+    u.vidRect[2] = static_cast<float>(std::max(0.01, mat->params.videoRect.width()));
+    u.vidRect[3] = static_cast<float>(std::max(0.01, mat->params.videoRect.height()));
+
+    std::memcpy(buf->data(), &u, sizeof(u));
+    return true;
+}
+
+void VideoPostMaterialShader::updateSampledImage(RenderState & /*state*/,
+                                                 int binding,
+                                                 QSGTexture **texture,
+                                                 QSGMaterial *newMaterial,
+                                                 QSGMaterial * /*oldMaterial*/) {
+    if (binding != 1 || !texture) return;
+    auto *mat = static_cast<VideoPostMaterial *>(newMaterial);
+    *texture = mat ? mat->texture : nullptr;
+}
+
+QRhiTexture::Format ringFormatToRhi(VulkanRingInterop::SurfaceFormat f) {
+    switch (f) {
+    case VulkanRingInterop::SurfaceFormat::RGBA16F: return QRhiTexture::RGBA16F;
+    case VulkanRingInterop::SurfaceFormat::RGB10A2: return QRhiTexture::RGB10A2;
+    case VulkanRingInterop::SurfaceFormat::RGBA8: return QRhiTexture::RGBA8;
+    }
+    return QRhiTexture::RGBA8;
+}
+
+// Root scenegraph node owned by Qt Quick's render thread.
+// Manages either 2-slot VulkanRingInterop OR 2-slot OpenGL FBO ring + direct QSGImageNode
+// (passthrough) or fused QSGGeometryNode + VideoPostMaterial (post-processing) — 0 extra FBOs!
+class VideoStageNode final : public QSGNode {
+public:
+    static constexpr int kRingSlots = VulkanRingInterop::kSlotCount;
+
+    explicit VideoStageNode(std::shared_ptr<VideoRenderBridge> bridge)
+        : m_bridge(std::move(bridge)) {}
+
+    ~VideoStageNode() override {
+        cleanupAll();
+    }
+
+    void syncAndRender(QQuickWindow *win,
+                       const QSizeF &logicalSize,
+                       qreal dpr,
+                       const VideoPostParams &post) {
+        if (!win) return;
+        QRhi *rhi = win->rhi();
+        if (!rhi) return;
+
+        m_rhi = rhi;
+        m_isVulkan = (rhi->backend() == QRhi::Vulkan);
+        const int backendKind = m_isVulkan ? 1 : ((rhi->backend() == QRhi::OpenGLES2) ? 2 : 3);
+        if (m_lastBackendKind != backendKind) {
+            m_lastBackendKind = backendKind;
+            if (m_bridge && m_bridge->emitter) {
+                m_bridge->emitter->post([backendKind](VideoViewportItem *item) {
+                    item->notifyRenderBackendKind(backendKind);
+                });
+            }
+        }
+
+        attachWindowSwapHook(win);
+
+        const QSize pxSize(std::max(1, qRound(logicalSize.width() * dpr)),
+                           std::max(1, qRound(logicalSize.height() * dpr)));
+
+        const bool surfaceOk = m_isVulkan ? ensureVulkanRing(pxSize) : ensureGlRing(pxSize);
+        if (!surfaceOk) {
+            // Software Vulkan (lavapipe / Asahi M3 / headless CI) lacks hardware DMA-BUF interop:
+            // fall back cleanly to MPV_RENDER_API_TYPE_SW -> QSGTexture upload so Vulkan shaders &
+            // frame decoding still work 100% end-to-end with zero stalls!
+            m_useSwFallback = true;
+            if (!renderMpvSwFrame(win, pxSize) || !m_swQsgTexture) return;
+            const bool usePost = post.enabled
+                                 && QFile::exists(QStringLiteral(":/luma/luma_post.vert.qsb"))
+                                 && QFile::exists(QStringLiteral(":/luma/luma_post.frag.qsb"));
+            if (!usePost) ensurePassthroughNode(win, m_swQsgTexture, logicalSize);
+            else ensurePostNode(m_swQsgTexture, logicalSize, pxSize, post);
+            publishStats(pxSize);
+            return;
+        }
+
+        const int renderedSlot = renderMpvFrame(pxSize);
+        const int displaySlot = (renderedSlot >= 0) ? renderedSlot : m_activeReadSlot;
+        if (displaySlot < 0 || displaySlot >= kRingSlots) return;
+        m_activeReadSlot = displaySlot;
+
+        QSGTexture *tex = ensureSlotQsgTexture(win, displaySlot, pxSize);
+        if (!tex) return;
+
+        // Inform QRhi of external GL write so QRhi emits exact layout/memory barrier on main swapchain pass!
+        if (m_isVulkan && m_slotRhiTextures[static_cast<size_t>(displaySlot)]) {
+            m_slotRhiTextures[static_cast<size_t>(displaySlot)]->setNativeLayout(VK_IMAGE_LAYOUT_GENERAL);
+        }
+
+        const bool usePost = post.enabled
+                             && QFile::exists(QStringLiteral(":/luma/luma_post.vert.qsb"))
+                             && QFile::exists(QStringLiteral(":/luma/luma_post.frag.qsb"));
+        if (!usePost) {
+            ensurePassthroughNode(win, tex, logicalSize);
+        } else {
+            ensurePostNode(tex, logicalSize, pxSize, post);
+        }
+
+        publishStats(pxSize);
+    }
+
+private:
+    void attachWindowSwapHook(QQuickWindow *win) {
+        if (win == m_attachedWindow) return;
+        if (m_swapConn) {
+            QObject::disconnect(m_swapConn);
+            m_swapConn = {};
+        }
+        m_attachedWindow = win;
+        if (win) {
+            m_swapConn = QObject::connect(win, &QQuickWindow::frameSwapped, win, [this]() {
+                if (m_renderCtx && m_pendingSwapReport.exchange(false, std::memory_order_acq_rel)) {
+                    mpv_render_context_report_swap(m_renderCtx);
+                }
+            }, Qt::DirectConnection);
+        }
+    }
+
+    void dropQsgTextures() {
+        // Clear child node references before deleting QSGTextures
+        if (m_imageNode) {
+            removeChildNode(m_imageNode);
+            delete m_imageNode;
+            m_imageNode = nullptr;
+        }
+        if (m_postNode) {
+            removeChildNode(m_postNode);
+            delete m_postNode;
+            m_postNode = nullptr;
+            m_postMat = nullptr;
+        }
+        for (int i = 0; i < kRingSlots; ++i) {
+            // QQuickWindow::createTextureFromRhiTexture() transfers ownership of QRhiTexture
+            // to QSGTexture! Deleting m_slotQsgTextures[i] frees its QRhiTexture automatically.
+            delete m_slotQsgTextures[static_cast<size_t>(i)];
+            m_slotQsgTextures[static_cast<size_t>(i)] = nullptr;
+            m_slotRhiTextures[static_cast<size_t>(i)] = nullptr; // non-owning observer
+        }
+        delete m_swQsgTexture;
+        m_swQsgTexture = nullptr;
+    }
+
+    bool ensureVulkanRing(const QSize &size) {
+        if (m_vkFailed) return false;
+        if (!m_vkRing) {
+            auto *nh = const_cast<QRhiVulkanNativeHandles *>(
+                static_cast<const QRhiVulkanNativeHandles *>(m_rhi->nativeHandles()));
+            if (!nh || nh->dev == VK_NULL_HANDLE || nh->physDev == VK_NULL_HANDLE || !nh->inst) {
+                m_vkFailed = true;
+                return false;
+            }
+            m_vkRing = std::make_unique<VulkanRingInterop>();
+            const auto hints = m_bridge ? m_bridge->scanoutFormatHints() : QVector<WaylandDmabufFormat>{};
+            QString err;
+            if (!m_vkRing->initialize(nh->inst->vkInstance(), nh->physDev, nh->dev,
+                                      nh->gfxQueueFamilyIdx, nh->gfxQueueIdx, size, hints, &err)) {
+                m_vkFailed = true;
+                m_vkRing.reset();
+                return false;
+            }
+            m_ringGeneration = m_vkRing->generation();
+            return true;
+        }
+        if (m_vkRing->size() != size) {
+            dropQsgTextures();
+            QString err;
+            if (!m_vkRing->resize(size, &err)) {
+                m_vkFailed = true;
+                return false;
+            }
+            m_ringGeneration = m_vkRing->generation();
+        }
+        return true;
+    }
+
+    bool ensureGlRing(const QSize &size) {
+        if (m_glFbos[0] && m_glFbos[0]->size() == size) {
+            return true;
+        }
+        dropQsgTextures();
+        for (auto &fbo : m_glFbos) {
+            if (fbo && QOpenGLContext::currentContext()) {
+                delete fbo;
+            }
+            fbo = nullptr;
+        }
+        if (!QOpenGLContext::currentContext()) return false;
+
+        QOpenGLFramebufferObjectFormat fmt;
+        fmt.setAttachment(QOpenGLFramebufferObject::NoAttachment);
+        fmt.setInternalTextureFormat(GL_RGBA16F);
+        m_glInternalFmt = GL_RGBA16F;
+
+        for (int i = 0; i < kRingSlots; ++i) {
+            auto *fbo = new QOpenGLFramebufferObject(size, fmt);
+            if (!fbo->isValid()) {
+                delete fbo;
+                if (i == 0 && m_glInternalFmt == GL_RGBA16F) {
+                    fmt.setInternalTextureFormat(GL_RGBA8);
+                    m_glInternalFmt = GL_RGBA8;
+                    fbo = new QOpenGLFramebufferObject(size, fmt);
+                } else {
+                    fbo = nullptr;
+                }
+            }
+            if (!fbo || !fbo->isValid()) {
+                delete fbo;
+                for (auto &prev : m_glFbos) {
+                    delete prev;
+                    prev = nullptr;
+                }
+                return false;
+            }
+            m_glFbos[static_cast<size_t>(i)] = fbo;
+        }
+        ++m_ringGeneration;
+        m_glNextWrite = 0;
+        return true;
+    }
+
+    bool ensureMpvContext() {
+        if (m_renderCtx) return true;
+        if (m_mpvFailed || !m_bridge) return false;
+        mpv_handle *mpv = m_bridge->mpv.load(std::memory_order_acquire);
+        if (!mpv) return false;
+
+        if (m_isVulkan) {
+            if (!m_vkRing || !m_vkRing->makeCurrent()) {
+                m_mpvFailed = true;
+                return false;
+            }
+        } else if (!QOpenGLContext::currentContext()) {
+            return false;
+        }
+
+        mpv_opengl_init_params glParams{
+            m_isVulkan ? getEglGlProcAddress : getQtGlProcAddress,
+            nullptr,
+        };
+        int advanced = 0; // Keep ADVANCED_CONTROL=0 to guarantee zero 3-thread deadlock
+        mpv_render_param params[] = {
+            {MPV_RENDER_PARAM_API_TYPE, const_cast<char *>(MPV_RENDER_API_TYPE_OPENGL)},
+            {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &glParams},
+            {MPV_RENDER_PARAM_ADVANCED_CONTROL, &advanced},
+            {MPV_RENDER_PARAM_INVALID, nullptr},
+        };
+        const int rc = mpv_render_context_create(&m_renderCtx, mpv, params);
+        if (m_isVulkan && m_vkRing) {
+            m_vkRing->doneCurrent();
+        }
+        if (rc >= 0) {
+            m_cbCtx = new CallbackContext{m_bridge};
+            mpv_render_context_set_update_callback(m_renderCtx, onMpvRenderUpdate, m_cbCtx);
+            if (m_bridge->emitter) {
+                m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyRenderReady(); });
+            }
+            return true;
+        }
+        m_mpvFailed = true;
+        qWarning() << "[LumaCinema] VideoViewportItem mpv_render_context_create failed:"
+                   << rc << mpv_error_string(rc);
+        return false;
+    }
+
+    bool ensureMpvSwContext() {
+        if (m_renderCtx) return true;
+        if (m_mpvFailed || !m_bridge) return false;
+        mpv_handle *mpv = m_bridge->mpv.load(std::memory_order_acquire);
+        if (!mpv) return false;
+        int advanced = 0;
+        mpv_render_param params[] = {
+            {MPV_RENDER_PARAM_API_TYPE, const_cast<char *>(MPV_RENDER_API_TYPE_SW)},
+            {MPV_RENDER_PARAM_ADVANCED_CONTROL, &advanced},
+            {MPV_RENDER_PARAM_INVALID, nullptr},
+        };
+        const int rc = mpv_render_context_create(&m_renderCtx, mpv, params);
+        if (rc >= 0) {
+            m_cbCtx = new CallbackContext{m_bridge};
+            mpv_render_context_set_update_callback(m_renderCtx, onMpvRenderUpdate, m_cbCtx);
+            if (m_bridge->emitter) {
+                m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyRenderReady(); });
+            }
+            return true;
+        }
+        m_mpvFailed = true;
+        qWarning() << "[LumaCinema] VideoViewportItem SW render context failed:"
+                   << rc << mpv_error_string(rc);
+        return false;
+    }
+
+    bool renderMpvSwFrame(QQuickWindow *win, const QSize &size) {
+        if (!ensureMpvSwContext() || !m_renderCtx || !m_bridge
+            || !m_bridge->alive.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (m_swImage.size() != size || m_swImage.format() != QImage::Format_RGBA8888) {
+            m_swImage = QImage(size, QImage::Format_RGBA8888);
+            m_swImage.fill(Qt::black);
+        }
+
+        const bool hadCallback = m_bridge->hasNewFrame.exchange(false, std::memory_order_acq_rel);
+        const uint64_t flags = mpv_render_context_update(m_renderCtx);
+        const bool isFreshFrame = hadCallback || ((flags & MPV_RENDER_UPDATE_FRAME) != 0);
+
+        int swSize[2] = {size.width(), size.height()};
+        size_t stride = static_cast<size_t>(m_swImage.bytesPerLine());
+        mpv_render_param params[] = {
+            {MPV_RENDER_PARAM_SW_SIZE, swSize},
+            {MPV_RENDER_PARAM_SW_FORMAT, const_cast<char *>("rgba")},
+            {MPV_RENDER_PARAM_SW_STRIDE, &stride},
+            {MPV_RENDER_PARAM_SW_POINTER, m_swImage.bits()},
+            {MPV_RENDER_PARAM_INVALID, nullptr},
+        };
+        mpv_render_context_render(m_renderCtx, params);
+
+        if (m_swapConn) {
+            m_pendingSwapReport.store(true, std::memory_order_release);
+        } else {
+            mpv_render_context_report_swap(m_renderCtx);
+        }
+
+        QSGTexture *nextTex = win->createTextureFromImage(m_swImage, QQuickWindow::TextureIsOpaque);
+        if (!nextTex) return false;
+        nextTex->setFiltering(QSGTexture::Linear);
+        nextTex->setHorizontalWrapMode(QSGTexture::ClampToEdge);
+        nextTex->setVerticalWrapMode(QSGTexture::ClampToEdge);
+        if (m_imageNode) m_imageNode->setTexture(nextTex);
+        if (m_postMat) m_postMat->texture = nextTex;
+        delete m_swQsgTexture;
+        m_swQsgTexture = nextTex;
+
+        ++m_presentedFrames;
+        if (!m_bridge->paused.load(std::memory_order_relaxed)) {
+            m_bridge->notifyFramePresented(isFreshFrame);
+        }
+        return true;
+    }
+
+    int renderMpvFrame(const QSize &size) {
+        if (!ensureMpvContext() || !m_renderCtx || !m_bridge
+            || !m_bridge->alive.load(std::memory_order_acquire)) {
+            return -1;
+        }
+
+        int slotIdx = -1;
+        unsigned int glFbo = 0;
+        int glInternalFmt = m_glInternalFmt;
+        int depth = 8;
+
+        if (m_isVulkan) {
+            if (!m_vkRing || !m_vkRing->makeCurrent()) return -1;
+            const auto slot = m_vkRing->acquireWriteSlot();
+            if (slot.index < 0 || slot.glFramebuffer == 0) {
+                m_vkRing->doneCurrent();
+                return -1;
+            }
+            slotIdx = slot.index;
+            glFbo = slot.glFramebuffer;
+            glInternalFmt = slot.glInternalFormat;
+            depth = slot.bitDepth;
+        } else {
+            slotIdx = m_glNextWrite;
+            m_glNextWrite = (m_glNextWrite + 1) % kRingSlots;
+            auto *fbo = m_glFbos[static_cast<size_t>(slotIdx)];
+            if (!fbo) return -1;
+            glFbo = fbo->handle();
+            glInternalFmt = m_glInternalFmt;
+            depth = (glInternalFmt == GL_RGBA16F) ? 16 : 8;
+        }
+
+        const bool hadCallback = m_bridge->hasNewFrame.exchange(false, std::memory_order_acq_rel);
+        const uint64_t flags = mpv_render_context_update(m_renderCtx);
+        const bool isFreshFrame = hadCallback || ((flags & MPV_RENDER_UPDATE_FRAME) != 0);
+
+        mpv_opengl_fbo mpvFbo{
+            .fbo = static_cast<int>(glFbo),
+            .w = size.width(),
+            .h = size.height(),
+            .internal_format = glInternalFmt,
+        };
+        // Render top-down (flipY = 1) into memory row 0..H-1 so BOTH QSGImageNode AND
+        // luma_post.frag receive upright top-down qt_TexCoord0.y (0.0=top .. 1.0=bottom)!
+        int flipY = 1;
+        mpv_render_param params[] = {
+            {MPV_RENDER_PARAM_OPENGL_FBO, &mpvFbo},
+            {MPV_RENDER_PARAM_FLIP_Y, &flipY},
+            {MPV_RENDER_PARAM_DEPTH, &depth},
+            {MPV_RENDER_PARAM_INVALID, nullptr},
+        };
+
+        mpv_render_context_render(m_renderCtx, params);
+
+        if (m_isVulkan) {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            // Zero-glFinish explicit GPU sync commit + non-blocking GPU queue wait!
+            m_vkRing->commitWriteSlot(slotIdx);
+            m_vkRing->doneCurrent();
+            m_vkRing->submitGpuWaitForSlot(slotIdx);
+        } else {
+            // Zero glFinish(): same GL context / ring FBO flush + Qt state reset
+            glFlush();
+            QQuickOpenGLUtils::resetOpenGLState();
+        }
+
+        if (m_swapConn) {
+            m_pendingSwapReport.store(true, std::memory_order_release);
+        } else {
+            mpv_render_context_report_swap(m_renderCtx);
+        }
+
+        ++m_presentedFrames;
+        if (!m_bridge->paused.load(std::memory_order_relaxed)) {
+            m_bridge->notifyFramePresented(isFreshFrame);
+        }
+        return slotIdx;
+    }
+
+    QSGTexture *ensureSlotQsgTexture(QQuickWindow *win, int slotIdx, const QSize &size) {
+        const auto idx = static_cast<size_t>(slotIdx);
+        if (m_slotQsgTextures[idx] && m_slotGen[idx] == m_ringGeneration) {
+            return m_slotQsgTextures[idx];
+        }
+        // QSGTexture owns the wrapped QRhiTexture; never double-delete m_slotRhiTextures[idx]!
+        delete m_slotQsgTextures[idx];
+        m_slotQsgTextures[idx] = nullptr;
+        m_slotRhiTextures[idx] = nullptr;
+
+        QRhiTexture::Format rhiFmt = QRhiTexture::RGBA8;
+        quint64 nativeHandle = 0;
+        int nativeLayout = 0;
+
+        if (m_isVulkan && m_vkRing) {
+            const auto slot = m_vkRing->latestReadSlot();
+            if (slot.index != slotIdx || slot.vkImage == VK_NULL_HANDLE) return nullptr;
+            rhiFmt = ringFormatToRhi(m_vkRing->surfaceFormat());
+            nativeHandle = quint64(slot.vkImage);
+            nativeLayout = int(VK_IMAGE_LAYOUT_GENERAL);
+        } else if (!m_isVulkan && m_glFbos[idx]) {
+            rhiFmt = (m_glInternalFmt == GL_RGBA16F) ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
+            nativeHandle = quint64(m_glFbos[idx]->texture());
+            nativeLayout = 0;
+        } else {
+            return nullptr;
+        }
+
+        QRhiTexture *rhiTex = m_rhi->newTexture(rhiFmt, size, 1, {});
+        rhiTex->setPixelSize(size);
+        if (!rhiTex->createFrom({nativeHandle, nativeLayout})) {
+            delete rhiTex;
+            return nullptr;
+        }
+
+        QSGTexture *qsgTex = win->createTextureFromRhiTexture(rhiTex, QQuickWindow::TextureIsOpaque);
+        if (!qsgTex) {
+            delete rhiTex;
+            return nullptr;
+        }
+        qsgTex->setFiltering(QSGTexture::Linear);
+        qsgTex->setHorizontalWrapMode(QSGTexture::ClampToEdge);
+        qsgTex->setVerticalWrapMode(QSGTexture::ClampToEdge);
+
+        m_slotRhiTextures[idx] = rhiTex;
+        m_slotQsgTextures[idx] = qsgTex;
+        m_slotGen[idx] = m_ringGeneration;
+        return qsgTex;
+    }
+
+    void ensurePassthroughNode(QQuickWindow *win, QSGTexture *tex, const QSizeF &logicalSize) {
+        if (m_postNode) {
+            removeChildNode(m_postNode);
+            delete m_postNode;
+            m_postNode = nullptr;
+            m_postMat = nullptr;
+        }
+        if (!m_imageNode) {
+            m_imageNode = win->createImageNode();
+            m_imageNode->setOwnsTexture(false);
+            m_imageNode->setFiltering(QSGTexture::Linear);
+            // libmpv renders top-down (flipY = 1), matching standard top-down QSG UVs (0..1)
+            m_imageNode->setTextureCoordinatesTransform(QSGImageNode::NoTransform);
+            appendChildNode(m_imageNode);
+        }
+        m_imageNode->setTexture(tex);
+        m_imageNode->setRect(0.0, 0.0, logicalSize.width(), logicalSize.height());
+        m_imageNode->markDirty(QSGNode::DirtyMaterial | QSGNode::DirtyGeometry);
+    }
+
+    void ensurePostNode(QSGTexture *tex, const QSizeF &logicalSize,
+                        const QSize &pxSize, const VideoPostParams &post) {
+        if (m_imageNode) {
+            removeChildNode(m_imageNode);
+            delete m_imageNode;
+            m_imageNode = nullptr;
+        }
+        if (!m_postNode) {
+            m_postNode = new QSGGeometryNode();
+            auto *geom = new QSGGeometry(QSGGeometry::defaultAttributes_TexturedPoint2D(), 4);
+            geom->setDrawingMode(QSGGeometry::DrawTriangleStrip);
+            m_postNode->setGeometry(geom);
+            m_postNode->setFlag(QSGNode::OwnsGeometry, true);
+
+            m_postMat = new VideoPostMaterial();
+            m_postNode->setMaterial(m_postMat);
+            m_postNode->setFlag(QSGNode::OwnsMaterial, true);
+            appendChildNode(m_postNode);
+        }
+
+        // Standard top-down UVs (0.0=top .. 1.0=bottom) matching flipY=1 & luma_post.frag vidRect/scopes!
+        auto *v = m_postNode->geometry()->vertexDataAsTexturedPoint2D();
+        const float w = static_cast<float>(logicalSize.width());
+        const float h = static_cast<float>(logicalSize.height());
+        v[0].set(0.0f, 0.0f, 0.0f, 0.0f);
+        v[1].set(0.0f, h,    0.0f, 1.0f);
+        v[2].set(w,    0.0f, 1.0f, 0.0f);
+        v[3].set(w,    h,    1.0f, 1.0f);
+
+        m_postMat->texture = tex;
+        m_postMat->pixelSize = pxSize;
+        m_postMat->params = post;
+        m_postNode->markDirty(QSGNode::DirtyGeometry | QSGNode::DirtyMaterial);
+    }
+
+    void publishStats(const QSize &pxSize) {
+        if (!m_bridge) return;
+        SurfaceHostStats s;
+        s.hostKind = SurfaceHostKind::UnifiedSceneGraph;
+        s.syncMode = m_useSwFallback
+                         ? InteropSyncMode::None
+                         : ((m_isVulkan && m_vkRing) ? m_vkRing->syncMode() : InteropSyncMode::GlFenceRing);
+        s.fboCopiesPerFrame = 0; // Direct QSGImageNode / fused QSGMaterialShader!
+        s.ringSlotCount = m_useSwFallback ? 1 : kRingSlots;
+        s.surfacePixelSize = pxSize;
+        s.pixelFormatName = m_useSwFallback
+                                ? QStringLiteral("RGBA8-SW")
+                                : ((m_isVulkan && m_vkRing)
+                                       ? m_vkRing->surfaceFormatName()
+                                       : ((m_glInternalFmt == GL_RGBA16F) ? QStringLiteral("RGBA16F") : QStringLiteral("RGBA8")));
+        s.modifierInfo = m_useSwFallback
+                             ? QStringLiteral("sw-vulkan-upload")
+                             : ((m_isVulkan && m_vkRing) ? m_vkRing->modifierInfo() : QStringLiteral("gl-ring-fbo"));
+        s.zeroGlFinishStall = true;
+        s.presentedFrames = m_presentedFrames;
+        m_bridge->updateStats(s);
+
+        if (!m_notifiedInitialStats && m_bridge->emitter) {
+            m_notifiedInitialStats = true;
+            m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyStatsUpdated(); });
+        }
+    }
+
+    void cleanupAll() {
+        if (m_swapConn) {
+            QObject::disconnect(m_swapConn);
+            m_swapConn = {};
+        }
+        dropQsgTextures();
+        if (m_renderCtx) {
+            mpv_render_context_set_update_callback(m_renderCtx, nullptr, nullptr);
+            if (m_isVulkan && m_vkRing) {
+                m_vkRing->makeCurrent();
+            }
+            mpv_render_context_free(m_renderCtx);
+            m_renderCtx = nullptr;
+        }
+        if (m_vkRing) {
+            m_vkRing->doneCurrent();
+            m_vkRing.reset();
+        }
+        for (auto &fbo : m_glFbos) {
+            if (fbo && QOpenGLContext::currentContext()) {
+                delete fbo;
+            }
+            fbo = nullptr;
+        }
+        delete m_cbCtx;
+        m_cbCtx = nullptr;
+    }
+
+    std::shared_ptr<VideoRenderBridge> m_bridge;
+    QRhi *m_rhi = nullptr;
+    bool m_isVulkan = false;
+    int m_lastBackendKind = -1;
+    bool m_notifiedInitialStats = false;
+
+    std::unique_ptr<VulkanRingInterop> m_vkRing;
+    bool m_vkFailed = false;
+    bool m_useSwFallback = false;
+    QImage m_swImage;
+    QSGTexture *m_swQsgTexture = nullptr;
+    std::array<QOpenGLFramebufferObject *, kRingSlots> m_glFbos{};
+    int m_glInternalFmt = GL_RGBA16F;
+    int m_glNextWrite = 0;
+
+    std::array<QRhiTexture *, kRingSlots> m_slotRhiTextures{};
+    std::array<QSGTexture *, kRingSlots> m_slotQsgTextures{};
+    std::array<quint64, kRingSlots> m_slotGen{};
+    quint64 m_ringGeneration = 0;
+    int m_activeReadSlot = -1;
+
+    QSGImageNode *m_imageNode = nullptr;
+    QSGGeometryNode *m_postNode = nullptr;
+    VideoPostMaterial *m_postMat = nullptr;
+
+    mpv_render_context *m_renderCtx = nullptr;
+    bool m_mpvFailed = false;
+    CallbackContext *m_cbCtx = nullptr;
+    QQuickWindow *m_attachedWindow = nullptr;
+    QMetaObject::Connection m_swapConn;
+    std::atomic<bool> m_pendingSwapReport{false};
+    uint64_t m_presentedFrames = 0;
+};
+
+} // namespace
+
+VideoViewportItem::VideoViewportItem(QQuickItem *parent)
+    : QQuickItem(parent), m_bridge(std::make_shared<VideoRenderBridge>()) {
+    m_bridge->emitter = std::make_shared<SafeEmitter<VideoViewportItem>>(this);
+    setFlag(ItemHasContents, true);
+}
+
+VideoViewportItem::~VideoViewportItem() {
+    m_bridge->alive.store(false, std::memory_order_release);
+    if (m_bridge->emitter) {
+        m_bridge->emitter->invalidate();
+    }
+}
+
+void VideoViewportItem::attachMpvHandle(mpv_handle *mpv) {
+    m_bridge->mpv.store(mpv, std::memory_order_release);
+    update();
+}
+
+void VideoViewportItem::setPausedState(bool paused) {
+    m_bridge->paused.store(paused, std::memory_order_relaxed);
+}
+
+void VideoViewportItem::setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints) {
+    m_bridge->setScanoutFormatHints(hints);
+}
+
+void VideoViewportItem::setFramePresentedCallback(std::function<void(bool freshFrame)> cb) {
+    m_bridge->setFramePresentedCallback(std::move(cb));
+}
+
+void VideoViewportItem::requestFrameUpdate() {
+    if (isVisible()) {
+        update();
+    }
+}
+
+void VideoViewportItem::setPostParams(const VideoPostParams &params) {
+    if (m_postParams == params) return;
+    m_postParams = params;
+    emit postParamsChanged();
+    update();
+}
+
+SurfaceHostStats VideoViewportItem::stats() const {
+    return m_bridge->stats();
+}
+
+QString VideoViewportItem::interopSyncMode() const {
+    return interopSyncModeToString(m_bridge->stats().syncMode);
+}
+
+int VideoViewportItem::fboCopiesPerFrame() const {
+    return m_bridge->stats().fboCopiesPerFrame;
+}
+
+void VideoViewportItem::setPostEnabled(bool v) {
+    if (m_postParams.enabled == v) return;
+    m_postParams.enabled = v;
+    emit postParamsChanged();
+    update();
+}
+
+void VideoViewportItem::setAbSplitEnabled(bool v) {
+    if (m_postParams.abSplitEnabled == v) return;
+    m_postParams.abSplitEnabled = v;
+    emit postParamsChanged();
+    update();
+}
+
+void VideoViewportItem::setAbSplitPos(double v) {
+    const float clamped = static_cast<float>(std::clamp(v, 0.05, 0.95));
+    if (std::abs(m_postParams.abSplitPos - clamped) < 1e-4f) return;
+    m_postParams.abSplitPos = clamped;
+    emit postParamsChanged();
+    update();
+}
+
+void VideoViewportItem::setToneLift(double v) {
+    const float f = static_cast<float>(v);
+    if (std::abs(m_postParams.toneLift - f) < 1e-4f) return;
+    m_postParams.toneLift = f;
+    emit postParamsChanged();
+    update();
+}
+
+void VideoViewportItem::setCasStrength(double v) {
+    const float f = static_cast<float>(std::clamp(v, 0.0, 1.0));
+    if (std::abs(m_postParams.casStrength - f) < 1e-4f) return;
+    m_postParams.casStrength = f;
+    emit postParamsChanged();
+    update();
+}
+
+void VideoViewportItem::setSdrBoost(double v) {
+    const float f = static_cast<float>(std::clamp(v, 0.0, 1.0));
+    if (std::abs(m_postParams.sdrBoost - f) < 1e-4f) return;
+    m_postParams.sdrBoost = f;
+    emit postParamsChanged();
+    update();
+}
+
+void VideoViewportItem::setHdrSat(double v) {
+    const float f = static_cast<float>(std::clamp(v, 0.0, 0.35));
+    if (std::abs(m_postParams.hdrSat - f) < 1e-4f) return;
+    m_postParams.hdrSat = f;
+    emit postParamsChanged();
+    update();
+}
+
+void VideoViewportItem::setHdrAnalysisMode(int v) {
+    if (m_postParams.hdrAnalysisMode == v) return;
+    m_postParams.hdrAnalysisMode = v;
+    emit postParamsChanged();
+    update();
+}
+
+void VideoViewportItem::setOutPrimaries(int v) {
+    if (m_postParams.outPrimaries == v) return;
+    m_postParams.outPrimaries = v;
+    emit postParamsChanged();
+    update();
+}
+
+void VideoViewportItem::setVideoRect(const QRectF &r) {
+    if (m_postParams.videoRect == r) return;
+    m_postParams.videoRect = r;
+    emit postParamsChanged();
+    update();
+}
+
+void VideoViewportItem::notifyRenderReady() {
+    if (!m_renderReady) {
+        m_renderReady = true;
+        emit renderReadyChanged();
+    }
+}
+
+void VideoViewportItem::notifyRenderBackendKind(int kind) {
+    emit renderBackendKindChanged(kind);
+}
+
+void VideoViewportItem::notifyStatsUpdated() {
+    emit statsChanged();
+}
+
+void VideoViewportItem::onMpvUpdateRequested() {
+    if (isVisible()) {
+        update();
+    }
+    emit frameReady();
+}
+
+QSGNode *VideoViewportItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
+    QQuickWindow *win = window();
+    if (!win || width() <= 0.0 || height() <= 0.0) {
+        delete oldNode;
+        return nullptr;
+    }
+
+    auto *stageNode = static_cast<VideoStageNode *>(oldNode);
+    if (!stageNode) {
+        stageNode = new VideoStageNode(m_bridge);
+    }
+    stageNode->syncAndRender(win, QSizeF(width(), height()), win->effectiveDevicePixelRatio(), m_postParams);
+    return stageNode;
+}
+
+void VideoViewportItem::releaseResources() {
+    // Qt Quick destroys VideoStageNode automatically on the render thread when resources release.
+}
+
+} // namespace luma

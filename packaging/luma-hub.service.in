@@ -1,0 +1,20 @@
+[Unit]
+Description=LumaCinema Media Hub Daemon
+Documentation=https://github.com/buguj23/LumaCinema
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=notify
+ExecStart=@BINDIR@/luma-hub
+Restart=on-failure
+RestartSec=2
+MemoryHigh=384M
+MemoryMax=768M
+ProtectSystem=strict
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=-%h/.local/share/lumacinema -%h/.config/lumacinema -%h/.cache/lumacinema %t
+
+[Install]
+WantedBy=graphical-session.target

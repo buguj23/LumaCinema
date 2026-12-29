@@ -25,10 +25,10 @@ Item {
     readonly property int topSafeMargin: effectiveChromeVisible ? 56 : 16
     readonly property int bottomSafeMargin: effectiveChromeVisible ? 114 : 20
 
-    // Live backdrop for real in-app frosted glass (video frame or post-processed output).
+    // Live backdrop for real in-app frosted glass (direct zero-copy VideoViewportItem).
     // Null when no video frame is on screen so GlassIsland falls back to acrylic cleanly.
     readonly property var glassBackdrop: (Player.hasVideoFrame && !Player.isAudioOnly && !Player.directHdrActive)
-                                         ? (postEffect.visible ? postEffect : videoLoader.item)
+                                         ? videoLoader.item
                                          : null
 
     // Root pointer-leave detector: when cursor slides outside the player window during playback,
@@ -561,51 +561,27 @@ Item {
         anchors.fill: parent
         clip: true
 
-        // LAZY MpvVideoItem Loader: avoids allocating libmpv & GL_RGBA16F FBO until first media plays!
+        // LAZY Route B VideoViewportItem Loader: direct QSGImageNode / fused QSGMaterialShader
+        // over 2-slot VulkanRingInterop (0 glFinish stalls, 0 intermediate QQuickRhiItem/ShaderEffectSource FBOs!)
         Loader {
             id: videoLoader
             anchors.fill: parent
             active: Player.engineActive && !Player.directHdrActive
-            sourceComponent: MpvVideoItem {
-                controller: Player
+            sourceComponent: VideoViewportItem {
+                id: viewport
+                postEnabled: Player.hasMedia && !Player.directHdrActive && Player.postShaderNeeded
+                abSplitEnabled: Player.abSplitEnabled
+                abSplitPos: Player.abSplitPos
+                toneLift: Player.toneLiftFactor
+                casStrength: Player.effectiveEnhanceStrength
+                sdrBoost: Player.sdrToHdrEnabled ? (Player.sdrToHdrPeak / 1000.0) : 0.0
+                hdrSat: Player.hdrSaturation / 100.0
+                hdrAnalysisMode: Player.hdrAnalysisMode
+                outPrimaries: Player.shaderOutPrimaries
+                videoRect: Player.videoRect
+                Component.onCompleted: Player.attachViewport(viewport)
+                Component.onDestruction: Player.attachViewport(null)
             }
-        }
-
-        // Only engages offscreen FBO + ShaderEffect when enhancement, A/B split, or HDR scope is active!
-        ShaderEffectSource {
-            id: videoSrc
-            sourceItem: videoLoader.item as Item
-            live: postEffect.visible && videoLoader.item !== null
-            hideSource: postEffect.visible && videoLoader.item !== null
-            visible: false
-            smooth: true
-        }
-
-        ShaderEffect {
-            id: postEffect
-            anchors.fill: parent
-            visible: Player.hasMedia && !Player.directHdrActive && Player.postShaderNeeded && videoLoader.item !== null
-            fragmentShader: "qrc:/luma/luma_post.frag.qsb"
-
-            property variant source: videoSrc
-            property real abActive: Player.abSplitEnabled ? 1.0 : 0.0
-            property real abSplitX: Player.abSplitPos
-            property real toneLift: Player.toneLiftFactor
-            property real casStrength: Player.effectiveEnhanceStrength
-            property real sdrBoost: Player.sdrToHdrEnabled ? (Player.sdrToHdrPeak / 1000.0) : 0.0
-            property real hdrSat: Player.hdrSaturation / 100.0
-            property real hdrAnalysisMode: Player.hdrAnalysisMode
-            property real outPrimaries: Player.shaderOutPrimaries
-            property vector2d texSize: Qt.vector2d(
-                Math.max(1, width * (playerRoot.Window.window ? playerRoot.Window.window.devicePixelRatio : 1.0)),
-                Math.max(1, height * (playerRoot.Window.window ? playerRoot.Window.window.devicePixelRatio : 1.0))
-            )
-            property vector4d vidRect: Qt.vector4d(
-                Player.videoRect.x,
-                Player.videoRect.y,
-                Math.max(0.01, Player.videoRect.width),
-                Math.max(0.01, Player.videoRect.height)
-            )
         }
 
         // Stale-frame blackout curtain: never show a previous video's last frame while loading or on 404/error!

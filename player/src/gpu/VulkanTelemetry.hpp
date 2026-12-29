@@ -1,17 +1,23 @@
 #pragma once
 
 #include "core/QmlSingletonSupport.hpp"
+#include "platform/CapabilityProbe.hpp"
 
+#include <QByteArray>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
+#include <algorithm>
+#include <cstdint>
 
 namespace luma {
 
-// Lazy-initialized Vulkan telemetry:
-// Does NOT load the Vulkan ICD or wake laptop dGPUs during idle library browsing!
-// Initializes on first explicit refresh() (e.g. opening Hardware Settings or starting playback).
+// Lazy-initialized Vulkan & GPU Telemetry facade delegating static capability discovery
+// to CapabilityProbe (deviceUUID, DRM render node, real vkGetPhysicalDeviceVideoCapabilitiesKHR,
+// zero-fork dlopen("libva.so.2") VA-API profile probe) while retaining live NVML /
+// VK_EXT_memory_budget / DRM sysfs VRAM monitoring.
 class VulkanTelemetry : public QObject {
     Q_OBJECT
     QML_SINGLETON
@@ -74,29 +80,44 @@ public:
     bool supportsNvOpticalFlow() const { return m_supportsNvOpticalFlow; }
     bool supportsPresentTiming() const { return m_supportsPresentTiming; }
     bool dp4aSupported() const { return m_dp4aSupported; }
-    bool supportsVulkanVideoCodec(const QString &codec) const;
+    bool supportsVulkanVideoCodec(const QString &codec, int bitDepth = 8) const;
     static double computeAvailableVramMB(double totalMB, double budgetMB, double usedMB, bool usedIsSystemWide);
     bool heavyAiAllowed() const { return m_heavyAiAllowed; }
     bool initialized() const { return m_initialized; }
     QVariantList gpuList() const { return m_gpuList; }
 
+    // Unified Wave 1 capability snapshot accessors
+    const GpuCapabilities &gpuCapabilities() const { return m_gpuCaps; }
+    QString renderNode() const { return m_gpuCaps.renderNode; }
+    QString deviceUuidHex() const { return m_gpuCaps.deviceUuidHex(); }
+    QString driverIdName() const { return m_gpuCaps.driverIdName; }
+    QStringList vaapiProfiles() const { return m_gpuCaps.vaapiProfiles; }
+    bool isSoftwareRasterizer() const { return m_gpuCaps.isSoftwareRasterizer; }
+
     Q_INVOKABLE void ensureInitialized();
     Q_INVOKABLE void refresh();
     Q_INVOKABLE QVariantMap snapshot() const;
-    // LNX-14: Align telemetry & HwDecRouter vendor choice with Qt Quick's actual scene-graph GPU
-    void syncActiveSceneGraphDevice(uint32_t vendorId, uint32_t deviceId, const QString &deviceName);
+    void syncActiveSceneGraphDevice(uint32_t vendorId,
+                                    uint32_t deviceId,
+                                    const QString &deviceName,
+                                    const QByteArray &deviceUuid = QByteArray());
 
 signals:
     void telemetryChanged();
 
 private:
+    void applyProbedCapabilities(const GpuCapabilities &caps);
+    void populateLiveVulkanHandle();
+
     struct Impl;
     Impl *m_impl = nullptr;
 
+    GpuCapabilities m_gpuCaps;
     bool m_initialized = false;
     uint32_t m_primaryVendorId = 0;
     uint32_t m_preferredVendorId = 0;
     uint32_t m_preferredDeviceId = 0;
+    QByteArray m_preferredUuid;
     QString m_preferredDeviceName;
     QString m_primaryGpuName = QStringLiteral("GPU 按需探测（待机节能中）");
     QString m_vaapiDriverHint;
@@ -109,9 +130,6 @@ private:
     bool m_usedIsSystemWide = false;
     QString m_budgetTier = QStringLiteral("idle");
     bool m_supportsVulkanVideo = false;
-    bool m_supportsVkH264 = false;
-    bool m_supportsVkH265 = false;
-    bool m_supportsVkAv1 = false;
     bool m_supportsVkVp9 = false;
     bool m_supportsNvOpticalFlow = false;
     bool m_supportsPresentTiming = false;

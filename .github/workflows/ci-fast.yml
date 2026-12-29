@@ -1,0 +1,274 @@
+name: CI Fast (Build, Unit/QML Tests, Static Checks & E2E)
+
+on:
+  push:
+    branches: [main, 'refactor/**', 'feat/**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-fast-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust-hub:
+    name: Rust Hub (fmt, clippy, test, release)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: hub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hub
+      - name: Install hub build & runtime dependencies (sqlite3, io_uring, dbus, image decoders)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libsqlite3-dev liburing-dev libdbus-1-dev \
+            ffmpeg libturbojpeg libpng16-16t64 libwebp7
+          pkg-config --exists sqlite3 liburing
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings, with liburing FFI compiled)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test
+      - name: Verify portable bundled-sqlite feature compiles
+        run: cargo check --features bundled-sqlite --bin luma-hub
+      - name: Build release luma-hub
+        run: cargo build --release --bin luma-hub
+      - name: Upload luma-hub artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luma-hub-ubuntu2404
+          path: hub/target/release/luma-hub
+          retention-days: 1
+
+  cpp-build-test:
+    name: C++23 / Qt ${{ matrix.qt }} (ccache, CTest, qmllint)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - qt: '6.7.3'
+            preset: 'ci-qt67'
+            build_dir: 'build-ci-qt67'
+          - qt: '6.12.1'
+            preset: 'ci-qt612'
+            build_dir: 'build-ci-qt612'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt ${{ matrix.qt }} (with GuiPrivate, Multimedia, ShaderTools)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ matrix.qt }}
+          cache: true
+          modules: 'qtmultimedia qtshadertools'
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: cpp-ubuntu2404-qt-${{ matrix.qt }}
+          max-size: 1G
+      - name: Install C++ build, mpv, PipeWire, ALSA, Wayland, X11 & Vulkan dev deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config g++ ccache \
+            libmpv-dev libpipewire-0.3-dev libasound2-dev \
+            libvulkan-dev libgl-dev libegl-dev libdrm-dev \
+            libwayland-dev wayland-protocols \
+            libx11-dev libxrandr-dev \
+            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 \
+            python3
+      - name: Configure (${{ matrix.preset }})
+        run: cmake --preset ${{ matrix.preset }}
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} -j"$(nproc)"
+      - name: Run CTest (C++ unit tests + QtQuickTest QML suite)
+        run: ctest --preset ${{ matrix.preset }}
+      - name: Run qmllint module check (Qt >= 6.8)
+        if: matrix.qt != '6.7.3'
+        run: |
+          QMLLINT="$(command -v qmllint || echo "${Qt6_DIR}/../../../bin/qmllint")"
+          if "$QMLLINT" --help 2>&1 | grep -q -- ' -M'; then
+            "$QMLLINT" -M -I "${{ matrix.build_dir }}/player" LumaCinema
+          else
+            echo "[INFO] qmllint -M not supported in Qt ${{ matrix.qt }}; skipping module check"
+          fi
+      - name: Upload luma-cinema build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luma-cinema-ubuntu2404-qt-${{ matrix.qt }}
+          path: |
+            ${{ matrix.build_dir }}/player/luma-cinema
+            ${{ matrix.build_dir }}/player/shaders/**
+          retention-days: 1
+
+  cpp-nvof-asan:
+    name: C++ NVOF Plugin + ASan/UBSan Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt 6.12.1
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.12.1'
+          cache: true
+          modules: 'qtmultimedia qtshadertools'
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: cpp-ubuntu2404-nvof-asan
+          max-size: 1G
+      - name: Install build deps & pinned VapourSynth4 headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config g++ ccache curl \
+            libmpv-dev libpipewire-0.3-dev libasound2-dev \
+            libvulkan-dev libgl-dev libegl-dev libdrm-dev \
+            libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
+            libxkbcommon-dev libfontconfig1 libfreetype6 python3
+          sudo mkdir -p /usr/local/include/vapoursynth
+          sudo curl -fsSL https://raw.githubusercontent.com/vapoursynth/vapoursynth/R70/include/VapourSynth4.h \
+            -o /usr/local/include/vapoursynth/VapourSynth4.h
+          sudo curl -fsSL https://raw.githubusercontent.com/vapoursynth/vapoursynth/R70/include/VSHelper4.h \
+            -o /usr/local/include/vapoursynth/VSHelper4.h
+      - name: Configure with NVOF + ASan/UBSan
+        run: |
+          cmake --preset asan-ubsan \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build luma_nvof and luma_unit_tests
+        run: cmake --build --preset asan-ubsan --target luma_nvof luma_unit_tests -j"$(nproc)"
+      - name: Run unit tests under ASan/UBSan
+        env:
+          ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1'
+          UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
+        run: ctest --test-dir build-asan -R luma_unit_tests --output-on-failure
+
+  lint-static:
+    name: Color Math, Scripts, D-Bus Mocks & Packaging Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            desktop-file-utils appstream shellcheck \
+            python3 python3-yaml python3-gi gir1.2-glib-2.0 \
+            dbus-daemon ffmpeg
+      - name: Color math & shader matrix verification
+        run: python3 tests/test_color_math.py
+      - name: Python & VapourSynth syntax check
+        run: python3 -m py_compile shaders/*.vpy tests/*.py
+      - name: Shell script lint (shellcheck + bash -n)
+        run: |
+          bash -n scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
+            packaging/appimage/AppRun packaging/debian/build-deb.sh
+          shellcheck -S warning scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
+            packaging/appimage/AppRun packaging/debian/build-deb.sh
+      - name: Validate Freedesktop desktop & AppStream metainfo
+        run: |
+          desktop-file-validate packaging/io.lumacinema.LumaCinema.desktop
+          appstreamcli validate --pedantic --no-net packaging/io.lumacinema.LumaCinema.metainfo.xml
+      - name: Validate YAML workflows & Flatpak manifest
+        run: |
+          python3 -c '
+          import glob, yaml
+          files = sorted(glob.glob(".github/workflows/*.yml") + ["packaging/flatpak/io.lumacinema.LumaCinema.yml"])
+          for f in files:
+              with open(f, "r", encoding="utf-8") as fh:
+                  data = yaml.safe_load(fh)
+              assert isinstance(data, dict) and data, f"Invalid YAML mapping in {f}"
+              print(f"[OK] {f}")
+          '
+      - name: Self-test synthetic FFmpeg fixtures & D-Bus mock daemon
+        run: |
+          python3 tests/fixtures.py --check
+          python3 tests/dbus_mocks.py --self-test
+
+  e2e-ubuntu-lts:
+    name: Headless E2E (Qt ${{ matrix.qt }}, Xvfb + PipeWire + D-Bus)
+    needs: [rust-hub, cpp-build-test]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - qt: '6.7.3'
+            build_dir: 'build-ci-qt67'
+          - qt: '6.12.1'
+            build_dir: 'build-ci-qt612'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore Qt ${{ matrix.qt }} runtime (cached)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ matrix.qt }}
+          cache: true
+          modules: 'qtmultimedia qtshadertools'
+      - name: Download luma-hub & luma-cinema artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: luma-hub-ubuntu2404
+          path: hub/target/release
+      - name: Download luma-cinema artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: luma-cinema-ubuntu2404-qt-${{ matrix.qt }}
+          path: build/player
+      - name: Install headless runtime dependencies (Xvfb, Mesa, PipeWire, D-Bus, FFmpeg)
+        run: |
+          chmod +x hub/target/release/luma-hub build/player/luma-cinema
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libmpv2 libpipewire-0.3-0 pipewire libasound2t64 libvulkan1 \
+            libxcb-cursor0 libxcb-xinerama0 libxkbcommon0 libfontconfig1 libfreetype6 \
+            liburing2 libturbojpeg libpng16-16t64 libwebp7 \
+            xvfb dbus-daemon mesa-vulkan-drivers libgl1-mesa-dri ffmpeg python3
+      - name: Run Headless E2E Verification (Xvfb + PipeWire null sink + D-Bus + llvmpipe)
+        env:
+          LUMA_E2E_MAX_P50_FRAME_MS: '250'
+          LUMA_PLAYER_BIN: '${{ github.workspace }}/build/player/luma-cinema'
+        run: |
+          mkdir -p /tmp/luma-e2e-run ~/.config/pipewire/pipewire.conf.d
+          chmod 0700 /tmp/luma-e2e-run
+          cat > ~/.config/pipewire/pipewire.conf.d/99-ci-null.conf <<'EOF'
+          context.objects = [
+            {
+              factory = adapter
+              args = {
+                factory.name     = support.null-audio-sink
+                node.name        = "ci-stereo-48k"
+                node.description = "CI Headless Null Sink"
+                media.class      = "Audio/Sink"
+                audio.position   = [ FL FR ]
+                audio.rate       = 48000
+                object.linger    = true
+                node.driver      = true
+              }
+            }
+          ]
+          EOF
+          export XDG_RUNTIME_DIR=/tmp/luma-e2e-run
+          pipewire >/tmp/pipewire-e2e.log 2>&1 &
+          PW_PID=$!
+          trap 'kill "$PW_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
+            sleep 0.1
+          done
+          dbus-run-session -- env \
+            LIBGL_ALWAYS_SOFTWARE=1 QSG_RHI_BACKEND=opengl QT_QPA_PLATFORM=xcb \
+            xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/verify_e2e.py

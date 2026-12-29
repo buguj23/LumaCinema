@@ -1,0 +1,85 @@
+# Pre-baked GitHub Actions CI Container for Modern Wayland Compositor Matrix & Fedora 42 Builds
+# Image: ghcr.io/buguj23/lumacinema-ci:fedora42 (rebuilt weekly via .github/workflows/ci-images.yml)
+# Includes: Qt 6.8/6.9 + GuiPrivate, mpv-devel, PipeWire, ALSA, Vulkan + Mesa lavapipe/llvmpipe,
+#           Labwc (wlroots 0.18+), Weston 14+ (color-management-v1), KWin 6 (virtual), Mutter 48+ (headless),
+#           Xvfb, D-Bus + PyGObject mocks, Rust/Cargo, ccache, and full FFmpeg (via RPM Fusion Free)
+#           so headless CI decodes real H.264, HEVC 10-bit HDR10, AV1 10-bit, and FLAC 192kHz streams.
+FROM fedora:42
+
+LABEL org.opencontainers.image.source="https://github.com/buguj23/LumaCinema"
+LABEL org.opencontainers.image.description="LumaCinema headless multi-compositor CI environment (Fedora 42)"
+LABEL org.opencontainers.image.licenses="MIT"
+
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    QT_QUICK_CONTROLS_STYLE=Basic
+
+RUN set -eux; \
+    dnf -y install dnf-plugins-core; \
+    dnf -y install \
+        "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"; \
+    dnf -y swap --allowerasing ffmpeg-free ffmpeg; \
+    dnf -y install --setopt=install_weak_deps=False \
+        git \
+        curl \
+        ca-certificates \
+        cmake \
+        ninja-build \
+        gcc \
+        gcc-c++ \
+        pkgconf-pkg-config \
+        ccache \
+        rust \
+        cargo \
+        python3 \
+        python3-gobject \
+        python3-pyyaml \
+        qt6-qtbase-devel \
+        qt6-qtbase-private-devel \
+        qt6-qtdeclarative-devel \
+        qt6-qtmultimedia-devel \
+        qt6-qtshadertools-devel \
+        qt6-qtwayland \
+        mpv \
+        mpv-devel \
+        pipewire \
+        pipewire-devel \
+        pipewire-utils \
+        alsa-lib-devel \
+        vulkan-headers \
+        vulkan-loader-devel \
+        vulkan-tools \
+        mesa-libGL-devel \
+        mesa-libEGL-devel \
+        mesa-dri-drivers \
+        mesa-vulkan-drivers \
+        libdrm-devel \
+        wayland-devel \
+        wayland-protocols-devel \
+        plasma-wayland-protocols-devel \
+        libX11-devel \
+        libXrandr-devel \
+        liburing-devel \
+        sqlite-devel \
+        dbus-devel \
+        dbus-daemon \
+        dbus-tools \
+        glib2 \
+        libjpeg-turbo \
+        libpng \
+        libwebp \
+        labwc \
+        weston \
+        kwin-wayland \
+        mutter \
+        gsettings-desktop-schemas \
+        xorg-x11-server-Xvfb \
+        fontconfig \
+        dejavu-sans-fonts \
+        dejavu-sans-mono-fonts \
+        desktop-file-utils \
+        appstream; \
+    dnf -y clean all; \
+    rm -rf /var/cache/dnf
+
+WORKDIR /workspace

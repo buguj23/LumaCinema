@@ -1,0 +1,920 @@
+//! Ephemeral CSPRNG-token loopback HTTP/1.1 streaming proxy (`MediaStreamProxy`).
+//!
+//! Serves registered `ConcurrentRangeCache` instances over `http://127.0.0.1:<ephemeral>/s/<token>`
+//! with full `HEAD`, `GET`, `Range` / `206 Partial Content` / `416`, HTTP/1.1 `keep-alive`,
+//! strict loopback `Host` & `Origin` validation, sliding TTL expiry, and zero credential exposure
+//! outside `luma-hub`.
+
+use crate::media_io::range_cache::{ConcurrentRangeCache, RangeCacheConfig, RangeCacheStats};
+use crate::media_io::{MediaByteSource, StreamMetadata};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OnceCell, RwLock, Semaphore};
+
+const MAX_REGISTERED_STREAMS: usize = 64;
+const MAX_CONCURRENT_PROXY_CONNS: usize = 64;
+const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
+const MAX_KEEPALIVE_REQUESTS: usize = 512;
+const DEFAULT_STREAM_TTL: Duration = Duration::from_secs(6 * 3600);
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+struct StreamEntry {
+    token: String,
+    cache: Arc<ConcurrentRangeCache>,
+    cache_profile: String,
+    last_touched: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegisteredStream {
+    pub url: String,
+    pub token: String,
+    pub metadata: StreamMetadata,
+    pub cache_profile: String,
+}
+
+pub struct MediaStreamProxy {
+    port: u16,
+    streams: Arc<RwLock<HashMap<String, StreamEntry>>>,
+    ttl: Duration,
+    accept_handle: tokio::task::AbortHandle,
+}
+
+impl Drop for MediaStreamProxy {
+    fn drop(&mut self) {
+        self.accept_handle.abort();
+    }
+}
+
+/// Process-wide lazily-started loopback streaming proxy shared by `api/mod.rs` RPC handlers.
+pub async fn shared_stream_proxy() -> Result<Arc<MediaStreamProxy>, String> {
+    static SHARED: OnceCell<Arc<MediaStreamProxy>> = OnceCell::const_new();
+    SHARED
+        .get_or_try_init(|| async {
+            MediaStreamProxy::start()
+                .await
+                .map_err(|e| format!("启动本地流代理失败: {e}"))
+        })
+        .await
+        .map(Arc::clone)
+}
+
+fn generate_csprng_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("OS CSPRNG 生成流令牌失败: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn is_valid_loopback_host(host_header: &str, bound_port: u16) -> bool {
+    let h = host_header.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    h == format!("127.0.0.1:{bound_port}")
+        || h == format!("localhost:{bound_port}")
+        || h == format!("[::1]:{bound_port}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRangeSpec {
+    /// `bytes=start-end` (inclusive)
+    Bounded(u64, u64),
+    /// `bytes=start-`
+    FromStart(u64),
+    /// `bytes=-suffix_len`
+    Suffix(u64),
+}
+
+pub fn parse_single_byte_range(header: &str) -> Result<ByteRangeSpec, ()> {
+    let trimmed = header.trim();
+    let rest = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))
+        .ok_or(())?
+        .trim();
+    if rest.is_empty() || rest.contains(',') {
+        // Multi-range requests are rejected cleanly (media players always issue single ranges)
+        return Err(());
+    }
+    let (left, right) = rest.split_once('-').ok_or(())?;
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() {
+        let suffix: u64 = right.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        Ok(ByteRangeSpec::Suffix(suffix))
+    } else if right.is_empty() {
+        let start: u64 = left.parse().map_err(|_| ())?;
+        Ok(ByteRangeSpec::FromStart(start))
+    } else {
+        let start: u64 = left.parse().map_err(|_| ())?;
+        let end: u64 = right.parse().map_err(|_| ())?;
+        if start > end {
+            return Err(());
+        }
+        Ok(ByteRangeSpec::Bounded(start, end))
+    }
+}
+
+fn resolve_range(spec: ByteRangeSpec, total_size: u64) -> Option<(u64, u64)> {
+    if total_size == 0 {
+        return None;
+    }
+    let last_byte = total_size - 1;
+    match spec {
+        ByteRangeSpec::Bounded(start, end) => {
+            if start >= total_size {
+                return None;
+            }
+            Some((start, end.min(last_byte)))
+        }
+        ByteRangeSpec::FromStart(start) => {
+            if start >= total_size {
+                return None;
+            }
+            Some((start, last_byte))
+        }
+        ByteRangeSpec::Suffix(suffix) => {
+            let len = suffix.min(total_size);
+            Some((total_size - len, last_byte))
+        }
+    }
+}
+
+impl MediaStreamProxy {
+    pub async fn start() -> std::io::Result<Arc<Self>> {
+        Self::start_with_ttl(DEFAULT_STREAM_TTL).await
+    }
+
+    pub async fn start_with_ttl(ttl: Duration) -> std::io::Result<Arc<Self>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let streams: Arc<RwLock<HashMap<String, StreamEntry>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
+
+        let streams_bg = Arc::clone(&streams);
+        let handle = tokio::spawn(async move {
+            loop {
+                let (stream, peer) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                };
+                if !peer.ip().is_loopback() {
+                    drop(stream);
+                    continue;
+                }
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let _ = stream.set_nodelay(true);
+                let st = Arc::clone(&streams_bg);
+                tokio::spawn(async move {
+                    let _ = handle_proxy_connection(stream, port, st, ttl).await;
+                    drop(permit);
+                });
+            }
+        });
+
+        Ok(Arc::new(Self {
+            port,
+            streams,
+            ttl,
+            accept_handle: handle.abort_handle(),
+        }))
+    }
+
+    #[allow(dead_code)]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub async fn register_source(
+        &self,
+        source: Arc<dyn MediaByteSource>,
+        cfg: Option<RangeCacheConfig>,
+        filename_hint: Option<&str>,
+    ) -> Result<RegisteredStream, String> {
+        let meta = source.metadata().await?;
+        let eff_cfg = cfg.unwrap_or_else(|| {
+            if meta.is_audio {
+                RangeCacheConfig::for_audio()
+            } else {
+                RangeCacheConfig::for_video()
+            }
+        });
+        let cache = ConcurrentRangeCache::new(source, meta.clone(), eff_cfg);
+        let cache_profile = if cache.is_audio_preload_eligible() {
+            cache.maybe_start_audio_preload();
+            "audio-ram-preload".to_string()
+        } else if meta.is_audio {
+            "audio-range".to_string()
+        } else {
+            "video-range".to_string()
+        };
+
+        let token = generate_csprng_token()?;
+        let now = Instant::now();
+        let mut evicted: Vec<Arc<ConcurrentRangeCache>> = Vec::new();
+        {
+            let mut map = self.streams.write().await;
+            // Prune expired streams first
+            let expired: Vec<String> = map
+                .iter()
+                .filter(|(_, e)| now.duration_since(e.last_touched) > self.ttl)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired {
+                if let Some(rem) = map.remove(&k) {
+                    evicted.push(rem.cache);
+                }
+            }
+            // Enforce max stream registry size by evicting least-recently-touched entry
+            while map.len() >= MAX_REGISTERED_STREAMS {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_touched)
+                    .map(|(k, _)| k.clone())
+                {
+                    if let Some(rem) = map.remove(&oldest_key) {
+                        evicted.push(rem.cache);
+                    }
+                } else {
+                    break;
+                }
+            }
+            map.insert(
+                token.clone(),
+                StreamEntry {
+                    token: token.clone(),
+                    cache,
+                    cache_profile: cache_profile.clone(),
+                    last_touched: now,
+                },
+            );
+        }
+        for old in evicted {
+            old.cancel_all_prefetches().await;
+        }
+
+        let url = match filename_hint.filter(|s| !s.is_empty()) {
+            Some(name) => format!("http://127.0.0.1:{}/s/{token}/{name}", self.port),
+            None => format!("http://127.0.0.1:{}/s/{token}", self.port),
+        };
+
+        Ok(RegisteredStream {
+            url,
+            token,
+            metadata: meta,
+            cache_profile,
+        })
+    }
+
+    pub async fn unregister(&self, token: &str) -> bool {
+        let removed = {
+            let mut map = self.streams.write().await;
+            map.remove(token)
+        };
+        if let Some(entry) = removed {
+            entry.cache.cancel_all_prefetches().await;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn active_stream_count(&self) -> usize {
+        self.streams.read().await.len()
+    }
+
+    pub async fn stream_stats(&self, token: &str) -> Option<(String, RangeCacheStats)> {
+        let entry = {
+            let map = self.streams.read().await;
+            map.get(token).cloned()
+        }?;
+        Some((entry.cache_profile, entry.cache.stats().await))
+    }
+}
+
+async fn lookup_stream_constant_time(
+    streams: &RwLock<HashMap<String, StreamEntry>>,
+    presented_token: &str,
+    ttl: Duration,
+) -> Option<Arc<ConcurrentRangeCache>> {
+    if presented_token.len() != 64 || !presented_token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let now = Instant::now();
+    let mut matched_key: Option<String> = None;
+    {
+        let map = streams.read().await;
+        let p_bytes = presented_token.as_bytes();
+        for (k, entry) in map.iter() {
+            if k.len() == p_bytes.len()
+                && k.as_bytes().ct_eq(p_bytes).unwrap_u8() == 1
+                && now.duration_since(entry.last_touched) <= ttl
+            {
+                matched_key = Some(entry.token.clone());
+            }
+        }
+    }
+    let key = matched_key?;
+    let mut map = streams.write().await;
+    if let Some(entry) = map.get_mut(&key) {
+        if now.duration_since(entry.last_touched) <= ttl {
+            entry.last_touched = now;
+            return Some(Arc::clone(&entry.cache));
+        }
+        map.remove(&key);
+    }
+    None
+}
+
+async fn send_simple_response(
+    sock: &mut TcpStream,
+    status: &str,
+    extra_headers: &str,
+    body: &str,
+    close: bool,
+) -> std::io::Result<()> {
+    let conn = if close { "close" } else { "keep-alive" };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: {conn}\r\n{extra_headers}\r\n{body}",
+        body.len()
+    );
+    sock.write_all(resp.as_bytes()).await?;
+    sock.flush().await
+}
+
+async fn read_http_head(
+    sock: &mut TcpStream,
+    pending: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    loop {
+        if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head_end = pos + 4;
+            let head = pending[..head_end].to_vec();
+            pending.drain(..head_end);
+            return Ok(Some(head));
+        }
+        if pending.len() >= MAX_REQUEST_HEADER_BYTES {
+            return Err("header_too_large");
+        }
+        let mut tmp = [0u8; 2048];
+        let n = match tokio::time::timeout(REQUEST_READ_TIMEOUT, sock.read(&mut tmp)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => return Err("io_error"),
+            Err(_) => return Err("timeout"),
+        };
+        if n == 0 {
+            if pending.is_empty() {
+                return Ok(None);
+            }
+            return Err("eof");
+        }
+        pending.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn handle_proxy_connection(
+    mut sock: TcpStream,
+    port: u16,
+    streams: Arc<RwLock<HashMap<String, StreamEntry>>>,
+    ttl: Duration,
+) -> std::io::Result<()> {
+    let mut pending = Vec::with_capacity(2048);
+
+    for _ in 0..MAX_KEEPALIVE_REQUESTS {
+        let head = match read_http_head(&mut sock, &mut pending).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return Ok(()),
+            Err("header_too_large") => {
+                let _ = send_simple_response(
+                    &mut sock,
+                    "431 Request Header Fields Too Large",
+                    "",
+                    "Header too large",
+                    true,
+                )
+                .await;
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
+        };
+
+        let head_str = match std::str::from_utf8(&head) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ =
+                    send_simple_response(&mut sock, "400 Bad Request", "", "Bad UTF-8", true).await;
+                return Ok(());
+            }
+        };
+
+        let mut lines = head_str.split("\r\n");
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let version = parts.next().unwrap_or("");
+        if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/1.") {
+            let _ =
+                send_simple_response(&mut sock, "400 Bad Request", "", "Malformed request", true)
+                    .await;
+            return Ok(());
+        }
+
+        let mut host_hdr: Option<String> = None;
+        let mut duplicate_host = false;
+        let mut origin_present = false;
+        let mut range_hdr: Option<String> = None;
+        let mut wants_close = version == "HTTP/1.0";
+
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            let Some((raw_k, raw_v)) = line.split_once(':') else {
+                continue;
+            };
+            let k = raw_k.trim();
+            let v = raw_v.trim();
+            if k.eq_ignore_ascii_case("host") {
+                if host_hdr.is_some() {
+                    duplicate_host = true;
+                }
+                host_hdr = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_present = true;
+            } else if k.eq_ignore_ascii_case("range") {
+                range_hdr = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("connection") {
+                if v.to_ascii_lowercase().contains("close") {
+                    wants_close = true;
+                } else if v.to_ascii_lowercase().contains("keep-alive") {
+                    wants_close = false;
+                }
+            }
+        }
+
+        // Strict loopback security checks (defeats DNS rebinding & cross-origin browser reads)
+        if duplicate_host
+            || origin_present
+            || !host_hdr
+                .as_deref()
+                .is_some_and(|h| is_valid_loopback_host(h, port))
+        {
+            let _ = send_simple_response(
+                &mut sock,
+                "403 Forbidden",
+                "",
+                "Forbidden host or origin",
+                true,
+            )
+            .await;
+            return Ok(());
+        }
+
+        if method != "GET" && method != "HEAD" {
+            let _ = send_simple_response(
+                &mut sock,
+                "405 Method Not Allowed",
+                "Allow: GET, HEAD\r\n",
+                "Method not allowed",
+                wants_close,
+            )
+            .await;
+            if wants_close {
+                return Ok(());
+            }
+            continue;
+        }
+
+        // Parse `/s/<token>` or `/s/<token>/<filename>`
+        let path_only = target.split('?').next().unwrap_or(target);
+        let token_opt = path_only
+            .strip_prefix("/s/")
+            .map(|rest| rest.split('/').next().unwrap_or(""));
+        let Some(token) = token_opt else {
+            let _ = send_simple_response(&mut sock, "404 Not Found", "", "Not found", wants_close)
+                .await;
+            if wants_close {
+                return Ok(());
+            }
+            continue;
+        };
+
+        let Some(cache) = lookup_stream_constant_time(&streams, token, ttl).await else {
+            let _ = send_simple_response(
+                &mut sock,
+                "404 Not Found",
+                "",
+                "Unknown or expired stream token",
+                wants_close,
+            )
+            .await;
+            if wants_close {
+                return Ok(());
+            }
+            continue;
+        };
+
+        let meta = cache.metadata();
+        let Some(total_size) = meta.total_size else {
+            let _ = send_simple_response(
+                &mut sock,
+                "502 Bad Gateway",
+                "",
+                "Stream length unavailable",
+                true,
+            )
+            .await;
+            return Ok(());
+        };
+
+        let conn_hdr = if wants_close { "close" } else { "keep-alive" };
+        let etag_line = meta
+            .etag
+            .as_deref()
+            .filter(|e| !e.contains('\r') && !e.contains('\n'))
+            .map(|e| format!("ETag: {e}\r\n"))
+            .unwrap_or_default();
+
+        let (status_line, start, end_inclusive, content_range_line) = if let Some(ref rh) =
+            range_hdr
+        {
+            let Ok(spec) = parse_single_byte_range(rh) else {
+                let _ = send_simple_response(
+                    &mut sock,
+                    "416 Range Not Satisfiable",
+                    &format!("Content-Range: bytes */{total_size}\r\n"),
+                    "Invalid Range",
+                    wants_close,
+                )
+                .await;
+                if wants_close {
+                    return Ok(());
+                }
+                continue;
+            };
+            let Some((s, e)) = resolve_range(spec, total_size) else {
+                let _ = send_simple_response(
+                    &mut sock,
+                    "416 Range Not Satisfiable",
+                    &format!("Content-Range: bytes */{total_size}\r\n"),
+                    "Range out of bounds",
+                    wants_close,
+                )
+                .await;
+                if wants_close {
+                    return Ok(());
+                }
+                continue;
+            };
+            (
+                "206 Partial Content",
+                s,
+                e,
+                format!("Content-Range: bytes {s}-{e}/{total_size}\r\n"),
+            )
+        } else {
+            if total_size == 0 {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\n{etag_line}Connection: {conn_hdr}\r\n\r\n",
+                    meta.content_type
+                );
+                sock.write_all(resp.as_bytes()).await?;
+                sock.flush().await?;
+                if wants_close {
+                    return Ok(());
+                }
+                continue;
+            }
+            ("200 OK", 0, total_size - 1, String::new())
+        };
+
+        let body_len = end_inclusive - start + 1;
+        let resp_head = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: {}\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\n{content_range_line}{etag_line}Cache-Control: no-store\r\nConnection: {conn_hdr}\r\n\r\n",
+            meta.content_type
+        );
+        sock.write_all(resp_head.as_bytes()).await?;
+
+        if method == "HEAD" {
+            sock.flush().await?;
+            if wants_close {
+                return Ok(());
+            }
+            continue;
+        }
+
+        // Stream chunk-by-chunk directly from ConcurrentRangeCache with O(chunk_size) memory
+        let mut cursor = start;
+        let mut remaining = body_len;
+        while remaining > 0 {
+            let ask = (remaining as usize).min(cache.chunk_size());
+            match cache.read_chunk_slice(cursor, ask).await {
+                Ok(piece) if !piece.is_empty() => {
+                    let take = piece.len().min(remaining as usize);
+                    if sock.write_all(&piece[..take]).await.is_err() {
+                        // Client aborted seek/closed socket cleanly
+                        return Ok(());
+                    }
+                    cursor += take as u64;
+                    remaining -= take as u64;
+                }
+                Ok(_) => {
+                    // Unexpected short upstream EOF -> close connection so framing stays honest
+                    return Ok(());
+                }
+                Err(_) => {
+                    return Ok(());
+                }
+            }
+        }
+        sock.flush().await?;
+
+        if wants_close {
+            return Ok(());
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_io::http_source::HttpByteSource;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn spawn_authenticated_upstream_server(
+        payload: Vec<u8>,
+        required_auth: &'static str,
+        content_type: &'static str,
+    ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let range_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&range_hits);
+        let data = Arc::new(payload);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let data_c = Arc::clone(&data);
+                let hits_c = Arc::clone(&hits_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = s.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    let first = text.lines().next().unwrap_or("");
+                    let method = first.split_whitespace().next().unwrap_or("GET");
+                    let mut auth_ok = false;
+                    let mut range_val: Option<String> = None;
+                    for line in text.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("authorization") && v.trim() == required_auth
+                            {
+                                auth_ok = true;
+                            } else if k.eq_ignore_ascii_case("range") {
+                                range_val = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+                    if !auth_ok {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+
+                    let total = data_c.len() as u64;
+                    if method == "HEAD" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"up-1\"\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    if let Some(rv) = range_val
+                        && let Ok(spec) = parse_single_byte_range(&rv)
+                        && let Some((st, en)) = resolve_range(spec, total)
+                    {
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        let slice = &data_c[st as usize..=en as usize];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Range: bytes {st}-{en}/{total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(slice).await;
+                        return;
+                    }
+
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&data_c).await;
+                });
+            }
+        });
+        (port, range_hits, srv)
+    }
+
+    #[tokio::test]
+    async fn proxy_serves_head_206_416_hides_auth_and_blocks_evil_host_and_origin() {
+        let payload: Vec<u8> = (0..(40 * 1024))
+            .map(|i| ((i * 13 + 5) % 256) as u8)
+            .collect();
+        let (up_port, range_hits, up_srv) = spawn_authenticated_upstream_server(
+            payload.clone(),
+            "Basic dXNlcjpzZWNyZXQ=",
+            "video/x-matroska",
+        )
+        .await;
+
+        let upstream_url = format!("http://127.0.0.1:{up_port}/dav/Cinema.mkv");
+        let auth_headers = vec!["Authorization: Basic dXNlcjpzZWNyZXQ=".to_string()];
+        let src = Arc::new(HttpByteSource::new(upstream_url, &auth_headers, false));
+
+        let proxy = MediaStreamProxy::start().await.unwrap();
+        let reg = proxy
+            .register_source(
+                src,
+                Some(RangeCacheConfig {
+                    chunk_size: 8192,
+                    max_cached_bytes: 64 * 1024,
+                    readahead_chunks: 1,
+                    max_concurrent_fetches: 2,
+                    audio_ram_preload_cap_bytes: 0,
+                }),
+                Some("Cinema.mkv"),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            reg.url
+                .starts_with(&format!("http://127.0.0.1:{}/s/", proxy.port()))
+        );
+        assert!(reg.url.ends_with("/Cinema.mkv"));
+        assert!(!reg.url.contains("dXNlcjpzZWNyZXQ"));
+        assert_eq!(reg.metadata.total_size, Some(payload.len() as u64));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. HEAD returns metadata without needing any auth header from the player!
+        let head = client.head(&reg.url).send().await.unwrap();
+        assert_eq!(head.status().as_u16(), 200);
+        assert_eq!(
+            head.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some("40960")
+        );
+        assert_eq!(
+            head.headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+
+        // 2. Range 206 across chunk boundary
+        let r1 = client
+            .get(&reg.url)
+            .header("Range", "bytes=6000-14999")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status().as_u16(), 206);
+        assert_eq!(
+            r1.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 6000-14999/40960")
+        );
+        let b1 = r1.bytes().await.unwrap();
+        assert_eq!(&b1[..], &payload[6000..=14999]);
+
+        // Re-read overlapping range (chunks 0 & 1) -> MUST hit cache with ZERO new misses!
+        let (_, st_before) = proxy.stream_stats(&reg.token).await.unwrap();
+        let r2 = client
+            .get(&reg.url)
+            .header("Range", "bytes=6000-10000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status().as_u16(), 206);
+        assert_eq!(&r2.bytes().await.unwrap()[..], &payload[6000..=10000]);
+        let (_, st_after) = proxy.stream_stats(&reg.token).await.unwrap();
+        assert_eq!(
+            st_after.cache_misses, st_before.cache_misses,
+            "Re-reading cached chunks must not incur any cache miss! before={st_before:?} after={st_after:?}"
+        );
+        assert!(
+            st_after.cache_hits >= st_before.cache_hits + 2,
+            "Expected >=2 cache hits for chunks 0 & 1, before={st_before:?} after={st_after:?}"
+        );
+        // Upstream fetches stay strictly bounded (chunks 0, 1 + at most 1 read-ahead chunk 2)
+        assert!(range_hits.load(Ordering::SeqCst) <= 3);
+
+        // 3. Out-of-bounds Range -> 416
+        let r416 = client
+            .get(&reg.url)
+            .header("Range", "bytes=999999-1000000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r416.status().as_u16(), 416);
+
+        // 4. Cross-origin Origin header -> 403 Forbidden
+        let r_origin = client
+            .get(&reg.url)
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_origin.status().as_u16(), 403);
+
+        // 5. DNS rebinding Host header -> 403 Forbidden (raw TCP check)
+        {
+            let mut raw = TcpStream::connect(format!("127.0.0.1:{}", proxy.port()))
+                .await
+                .unwrap();
+            let req = format!(
+                "GET /s/{} HTTP/1.1\r\nHost: evil.rebind.example:{}\r\nConnection: close\r\n\r\n",
+                reg.token,
+                proxy.port()
+            );
+            raw.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            raw.read_to_string(&mut resp).await.unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "DNS rebinding Host MUST be rejected! Got: {resp}"
+            );
+        }
+
+        // 6. Invalid token -> 404
+        let bad = client
+            .get(format!(
+                "http://127.0.0.1:{}/s/{}",
+                proxy.port(),
+                "a".repeat(64)
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status().as_u16(), 404);
+
+        up_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_token_expires_after_ttl() {
+        let payload = vec![42u8; 8192];
+        let (up_port, _, up_srv) =
+            spawn_authenticated_upstream_server(payload, "Basic YTpz", "audio/flac").await;
+        let src = Arc::new(HttpByteSource::new(
+            format!("http://127.0.0.1:{up_port}/track.flac"),
+            &["Authorization: Basic YTpz".into()],
+            true,
+        ));
+        let proxy = MediaStreamProxy::start_with_ttl(Duration::from_millis(60))
+            .await
+            .unwrap();
+        let reg = proxy
+            .register_source(src, None, Some("track.flac"))
+            .await
+            .unwrap();
+        assert_eq!(reg.cache_profile, "audio-ram-preload");
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.head(&reg.url).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 404);
+
+        up_srv.abort();
+    }
+}

@@ -301,17 +301,224 @@ mod landlock_linux {
         CString::new(p.as_os_str().as_bytes()).ok()
     }
 
-    fn is_broad_home_or_root(p: &Path) -> bool {
+    fn has_parent_dir_component(p: &Path) -> bool {
+        p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    }
+
+    fn is_broad_home_or_root_with_home(p: &Path, home: Option<&Path>) -> bool {
+        if has_parent_dir_component(p) {
+            return true;
+        }
         if p == Path::new("/") || p == Path::new("/home") || p == Path::new("/root") {
             return true;
         }
-        if let Ok(home) = std::env::var("HOME")
-            && !home.is_empty()
-            && p == Path::new(&home)
+        if let Some(h) = home
+            && !h.as_os_str().is_empty()
+            && p == h
         {
             return true;
         }
         false
+    }
+
+    fn is_broad_appdir_with_home(p: &Path, home: Option<&Path>) -> bool {
+        if is_broad_home_or_root_with_home(p, home) {
+            return true;
+        }
+        matches!(
+            p.to_str(),
+            Some("/tmp" | "/var/tmp" | "/var" | "/run" | "/run/user")
+        )
+    }
+
+    fn is_broad_home_or_root(p: &Path) -> bool {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        is_broad_home_or_root_with_home(p, home.as_deref())
+    }
+
+    pub(super) fn collect_gpu_shader_cache_dirs(
+        xdg_cache_home: Option<&Path>,
+        home_dir: Option<&Path>,
+        is_dir: impl Fn(&Path) -> bool,
+        canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+    ) -> Vec<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
+        if let Some(xdg) = xdg_cache_home
+            && xdg.is_absolute()
+            && !has_parent_dir_component(xdg)
+        {
+            for sub in [
+                "mesa_shader_cache",
+                "mesa_shader_cache_db",
+                "nvidia",
+                "radv_builtin_shaders64",
+            ] {
+                candidates.push(xdg.join(sub));
+            }
+        } else if let Some(home) = home_dir
+            && home.is_absolute()
+            && !has_parent_dir_component(home)
+        {
+            for sub in [
+                ".cache/mesa_shader_cache",
+                ".cache/mesa_shader_cache_db",
+                ".cache/nvidia",
+                ".nv",
+            ] {
+                candidates.push(home.join(sub));
+            }
+        }
+        let mut out = Vec::new();
+        for cand in candidates {
+            let resolved = match canonicalize(&cand) {
+                Some(c) => c,
+                None if !has_parent_dir_component(&cand) => cand,
+                None => continue,
+            };
+            if resolved.is_absolute()
+                && !is_broad_home_or_root_with_home(&resolved, home_dir)
+                && is_dir(&resolved)
+            {
+                push_unique_path(&mut out, resolved);
+            }
+        }
+        out
+    }
+
+    #[derive(Clone, Debug)]
+    pub(super) struct SandboxPathEnv {
+        pub appdir: Option<PathBuf>,
+        pub flatpak_id: Option<String>,
+        pub flatpak_info_exists: bool,
+        pub xdg_runtime_dir: Option<PathBuf>,
+        pub home_dir: Option<PathBuf>,
+        pub uid: u32,
+    }
+
+    impl SandboxPathEnv {
+        fn detect() -> Self {
+            // SAFETY: geteuid() is always safe on Linux and returns the effective UID.
+            let uid = unsafe { libc::geteuid() };
+            Self {
+                appdir: std::env::var_os("APPDIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from),
+                flatpak_id: std::env::var("FLATPAK_ID")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                flatpak_info_exists: Path::new("/.flatpak-info").exists(),
+                xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from),
+                home_dir: std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from),
+                uid,
+            }
+        }
+
+        pub(super) fn is_flatpak(&self) -> bool {
+            self.flatpak_info_exists || self.flatpak_id.is_some()
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(super) struct SandboxRoAllowlist {
+        /// Read + list + execute directories (system libs, Flatpak `/app`, AppImage `$APPDIR`).
+        pub exec_dirs: Vec<PathBuf>,
+        /// Read + list ONLY directories (Flatpak XDG Document Portal `/run/user/$UID/doc`).
+        pub data_dirs: Vec<PathBuf>,
+    }
+
+    fn push_unique_path(list: &mut Vec<PathBuf>, p: PathBuf) {
+        if !list.iter().any(|x| x == &p) {
+            list.push(p);
+        }
+    }
+
+    /// Pure, unit-testable builder for Landlock read-only runtime directories covering:
+    /// - Standard Linux system hierarchies (`/usr`, `/lib*`, `/bin`, `/sbin`, `/etc`, `/proc`, `/sys`, `/opt`, `/run/opengl-driver`)
+    /// - Flatpak `/app` (when present) so `/app/bin/ffmpeg` and `/app/lib` run under nested Landlock
+    /// - AppImage `$APPDIR` (when set to a valid absolute non-root/non-home directory)
+    /// - Flatpak XDG Document Portal `$XDG_RUNTIME_DIR/doc` & `/run/user/<uid>/doc` (read-only, NO exec)
+    ///   strictly when running inside a Flatpak sandbox (`/.flatpak-info` or `FLATPAK_ID`)
+    pub(super) fn build_ro_allowlist(
+        env: &SandboxPathEnv,
+        is_dir: impl Fn(&Path) -> bool,
+        canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+    ) -> SandboxRoAllowlist {
+        let mut out = SandboxRoAllowlist::default();
+
+        for sys_dir in [
+            "/usr",
+            "/lib",
+            "/lib64",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/proc",
+            "/sys",
+            "/opt",
+            "/run/opengl-driver",
+            "/app",
+        ] {
+            let p = Path::new(sys_dir);
+            if is_dir(p) {
+                push_unique_path(&mut out.exec_dirs, p.to_path_buf());
+            }
+        }
+
+        if let Some(ref appdir) = env.appdir
+            && appdir.is_absolute()
+            && !has_parent_dir_component(appdir)
+        {
+            // Canonicalize FIRST so symlinks (e.g. /tmp/sym -> $HOME) or `..` cannot bypass broad-path checks!
+            let resolved = match canonicalize(appdir) {
+                Some(c) => Some(c),
+                None if !is_broad_appdir_with_home(appdir, env.home_dir.as_deref()) => {
+                    Some(appdir.clone())
+                }
+                None => None,
+            };
+            if let Some(valid) = resolved
+                && valid.is_absolute()
+                && !is_broad_appdir_with_home(&valid, env.home_dir.as_deref())
+                && is_dir(&valid)
+            {
+                push_unique_path(&mut out.exec_dirs, valid);
+            }
+        }
+
+        if env.is_flatpak() {
+            let mut portal_candidates: Vec<PathBuf> = Vec::with_capacity(2);
+            if let Some(ref rdir) = env.xdg_runtime_dir
+                && rdir.is_absolute()
+                && !has_parent_dir_component(rdir)
+            {
+                portal_candidates.push(rdir.join("doc"));
+            }
+            portal_candidates.push(PathBuf::from(format!("/run/user/{}/doc", env.uid)));
+
+            for cand in portal_candidates {
+                if !cand.is_absolute() || has_parent_dir_component(&cand) {
+                    continue;
+                }
+                let resolved = match canonicalize(&cand) {
+                    Some(c) => c,
+                    None => cand,
+                };
+                if resolved.is_absolute()
+                    && !is_broad_home_or_root_with_home(&resolved, env.home_dir.as_deref())
+                    && is_dir(&resolved)
+                {
+                    push_unique_path(&mut out.data_dirs, resolved);
+                }
+            }
+        }
+
+        out
     }
 
     fn add_rule_raw(ruleset_fd: i32, path_cstr: &CString, allowed_access: u64) {
@@ -357,26 +564,18 @@ mod landlock_linux {
             .iter()
             .any(|p| p.to_string_lossy().contains("://"));
 
-        let mut ro_dirs: Vec<CString> = Vec::with_capacity(12);
-        for sys_dir in [
-            "/usr",
-            "/lib",
-            "/lib64",
-            "/bin",
-            "/sbin",
-            "/etc",
-            "/proc",
-            "/sys",
-            "/opt",
-            "/run/opengl-driver",
-        ] {
-            let p = Path::new(sys_dir);
-            if p.exists()
-                && let Some(cs) = to_cstring(p)
-            {
-                ro_dirs.push(cs);
-            }
-        }
+        let env = SandboxPathEnv::detect();
+        let allowlist = build_ro_allowlist(&env, |p| p.is_dir(), |p| std::fs::canonicalize(p).ok());
+        let ro_dirs: Vec<CString> = allowlist
+            .exec_dirs
+            .iter()
+            .filter_map(|p| to_cstring(p))
+            .collect();
+        let ro_data_dirs: Vec<CString> = allowlist
+            .data_dirs
+            .iter()
+            .filter_map(|p| to_cstring(p))
+            .collect();
 
         let mut dev_dirs: Vec<CString> = Vec::new();
         if Path::new("/dev").exists()
@@ -408,62 +607,57 @@ mod landlock_linux {
             }
         }
 
-        let mut rw_dirs: Vec<CString> = Vec::with_capacity(write_dirs.len() + 2);
+        let mut rw_dirs: Vec<CString> = Vec::with_capacity(write_dirs.len() + 4);
         let mut seen_rw: Vec<PathBuf> = Vec::new();
         for &wd in write_dirs {
-            if wd.is_dir() && !is_broad_home_or_root(wd) {
-                if !seen_rw.iter().any(|x| x == wd)
-                    && let Some(cs) = to_cstring(wd)
-                {
-                    seen_rw.push(wd.to_path_buf());
-                    rw_dirs.push(cs);
-                }
-                if let Ok(canon) = std::fs::canonicalize(wd)
-                    && canon.is_dir()
-                    && !is_broad_home_or_root(&canon)
-                    && !seen_rw.iter().any(|x| x == &canon)
-                    && let Some(cs) = to_cstring(&canon)
-                {
-                    seen_rw.push(canon);
-                    rw_dirs.push(cs);
-                }
+            if let Ok(canon) = std::fs::canonicalize(wd)
+                && canon.is_dir()
+                && !is_broad_home_or_root(&canon)
+                && !seen_rw.iter().any(|x| x == &canon)
+                && let Some(cs) = to_cstring(&canon)
+            {
+                seen_rw.push(canon);
+                rw_dirs.push(cs);
             }
         }
         // Only grant /tmp if no write_dirs already covers it (and never if temp_dir is somehow /)
         let tmp = std::env::temp_dir();
-        if tmp.is_dir()
-            && !is_broad_home_or_root(&tmp)
-            && write_dirs.is_empty()
-            && let Some(cs) = to_cstring(&tmp)
+        if write_dirs.is_empty()
+            && let Ok(canon_tmp) = std::fs::canonicalize(&tmp)
+            && canon_tmp.is_dir()
+            && !is_broad_home_or_root(&canon_tmp)
+            && !seen_rw.iter().any(|x| x == &canon_tmp)
+            && let Some(cs) = to_cstring(&canon_tmp)
         {
+            seen_rw.push(canon_tmp);
             rw_dirs.push(cs);
         }
 
-        // Also allow GPU shader cache dir (if exists) for Vulkan/NVIDIA libplacebo without exposing $HOME
-        if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME") {
-            let cp = PathBuf::from(xdg_cache);
-            if cp.is_dir()
-                && !is_broad_home_or_root(&cp)
-                && !seen_rw.iter().any(|x| x == &cp)
+        // Scope GPU shader cache strictly to driver subdirs (NEVER expose all of $XDG_CACHE_HOME!)
+        let xdg_cache = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let home_dir = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        for cp in collect_gpu_shader_cache_dirs(
+            xdg_cache.as_deref(),
+            home_dir.as_deref(),
+            |p| p.is_dir(),
+            |p| std::fs::canonicalize(p).ok(),
+        ) {
+            if !seen_rw.iter().any(|x| x == &cp)
                 && let Some(cs) = to_cstring(&cp)
             {
+                seen_rw.push(cp);
                 rw_dirs.push(cs);
-            }
-        } else if let Ok(home) = std::env::var("HOME") {
-            for sub in [".cache/mesa_shader_cache", ".cache/nvidia", ".nv"] {
-                let cp = PathBuf::from(&home).join(sub);
-                if cp.is_dir()
-                    && !seen_rw.iter().any(|x| x == &cp)
-                    && let Some(cs) = to_cstring(&cp)
-                {
-                    rw_dirs.push(cs);
-                }
             }
         }
 
         let (attr, attr_size) = ruleset_attr_for_abi(abi, allow_network);
         let ro_dir_access =
             LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_EXECUTE;
+        let ro_data_dir_access = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
         let ro_file_access = LANDLOCK_ACCESS_FS_READ_FILE;
         let dev_access = LANDLOCK_ACCESS_FS_READ_FILE
             | LANDLOCK_ACCESS_FS_WRITE_FILE
@@ -507,6 +701,9 @@ mod landlock_linux {
                 let rfd = ruleset_fd as i32;
                 for p in &ro_dirs {
                     add_rule_raw(rfd, p, ro_dir_access);
+                }
+                for p in &ro_data_dirs {
+                    add_rule_raw(rfd, p, ro_data_dir_access);
                 }
                 for p in &dev_dirs {
                     add_rule_raw(rfd, p, dev_access);
@@ -659,5 +856,191 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_allowlist_handles_flatpak_appimage_and_portal_doc_dirs() {
+        use std::path::PathBuf;
+
+        let make_existing = |paths: &[&str]| {
+            let set: std::collections::HashSet<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            move |p: &Path| set.contains(p)
+        };
+
+        // 1. Native host: standard dirs only; no /app (absent) and no /run/user/<uid>/doc
+        let native_env = landlock_linux::SandboxPathEnv {
+            appdir: None,
+            flatpak_id: None,
+            flatpak_info_exists: false,
+            xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            home_dir: Some(PathBuf::from("/home/alice")),
+            uid: 1000,
+        };
+        let native = landlock_linux::build_ro_allowlist(
+            &native_env,
+            make_existing(&["/usr", "/lib64", "/etc", "/run/user/1000/doc"]),
+            |_| None,
+        );
+        assert!(native.exec_dirs.contains(&PathBuf::from("/usr")));
+        assert!(!native.exec_dirs.contains(&PathBuf::from("/app")));
+        assert!(
+            native.data_dirs.is_empty(),
+            "Non-Flatpak host should NOT auto-grant /run/user/1000/doc: {:?}",
+            native.data_dirs
+        );
+
+        // 2. Flatpak via /.flatpak-info: grants /app (exec) AND $XDG_RUNTIME_DIR/doc (read-only data)
+        let flatpak_env = landlock_linux::SandboxPathEnv {
+            appdir: None,
+            flatpak_id: None,
+            flatpak_info_exists: true,
+            xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            home_dir: Some(PathBuf::from("/home/alice")),
+            uid: 1000,
+        };
+        let flatpak = landlock_linux::build_ro_allowlist(
+            &flatpak_env,
+            make_existing(&["/usr", "/app", "/run/user/1000/doc"]),
+            |_| None,
+        );
+        assert!(flatpak.exec_dirs.contains(&PathBuf::from("/app")));
+        assert_eq!(flatpak.data_dirs, vec![PathBuf::from("/run/user/1000/doc")]);
+
+        // 3. Flatpak via FLATPAK_ID without XDG_RUNTIME_DIR: falls back to /run/user/<uid>/doc
+        let flatpak_fallback_env = landlock_linux::SandboxPathEnv {
+            appdir: None,
+            flatpak_id: Some("io.lumacinema.LumaCinema".into()),
+            flatpak_info_exists: false,
+            xdg_runtime_dir: None,
+            home_dir: Some(PathBuf::from("/home/alice")),
+            uid: 1042,
+        };
+        let flatpak_fb = landlock_linux::build_ro_allowlist(
+            &flatpak_fallback_env,
+            make_existing(&["/usr", "/app", "/run/user/1042/doc"]),
+            |_| None,
+        );
+        assert!(flatpak_fb.exec_dirs.contains(&PathBuf::from("/app")));
+        assert_eq!(
+            flatpak_fb.data_dirs,
+            vec![PathBuf::from("/run/user/1042/doc")]
+        );
+
+        // 4. AppImage with valid $APPDIR (canonicalized path ONLY, never pushing raw symlink)
+        let appimage_env = landlock_linux::SandboxPathEnv {
+            appdir: Some(PathBuf::from("/tmp/.mount_LumaABC")),
+            flatpak_id: None,
+            flatpak_info_exists: false,
+            xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            home_dir: Some(PathBuf::from("/home/alice")),
+            uid: 1000,
+        };
+        let appimage = landlock_linux::build_ro_allowlist(
+            &appimage_env,
+            make_existing(&["/usr", "/tmp/.mount_LumaABC", "/var/tmp/real_appdir"]),
+            |p| {
+                if p == Path::new("/tmp/.mount_LumaABC") {
+                    Some(PathBuf::from("/var/tmp/real_appdir"))
+                } else {
+                    None
+                }
+            },
+        );
+        assert!(
+            appimage
+                .exec_dirs
+                .contains(&PathBuf::from("/var/tmp/real_appdir"))
+        );
+        assert!(
+            !appimage
+                .exec_dirs
+                .contains(&PathBuf::from("/tmp/.mount_LumaABC")),
+            "Only canonical target should be added when canonicalize resolves symlink"
+        );
+        assert!(appimage.data_dirs.is_empty());
+
+        // 5. Security: reject broad, /tmp, traversal (`..`), symlink-to-$HOME, or relative $APPDIR values
+        for bad in [
+            "/",
+            "/home",
+            "/root",
+            "/home/alice",
+            "/home/alice/..",
+            "/tmp",
+            "/var/tmp",
+            "relative/appdir",
+        ] {
+            let bad_env = landlock_linux::SandboxPathEnv {
+                appdir: Some(PathBuf::from(bad)),
+                flatpak_id: None,
+                flatpak_info_exists: false,
+                xdg_runtime_dir: None,
+                home_dir: Some(PathBuf::from("/home/alice")),
+                uid: 1000,
+            };
+            let res = landlock_linux::build_ro_allowlist(
+                &bad_env,
+                make_existing(&[
+                    "/usr",
+                    "/",
+                    "/home",
+                    "/root",
+                    "/home/alice",
+                    "/home/alice/..",
+                    "/tmp",
+                    "/var/tmp",
+                    "relative/appdir",
+                ]),
+                |_| None,
+            );
+            assert!(
+                !res.exec_dirs.contains(&PathBuf::from(bad)),
+                "Broad/traversal/relative APPDIR '{bad}' MUST be rejected!"
+            );
+        }
+
+        // 5b. Symlink APPDIR pointing to $HOME MUST be rejected (neither raw nor target added!)
+        let sym_env = landlock_linux::SandboxPathEnv {
+            appdir: Some(PathBuf::from("/tmp/evil_symlink")),
+            flatpak_id: None,
+            flatpak_info_exists: false,
+            xdg_runtime_dir: None,
+            home_dir: Some(PathBuf::from("/home/alice")),
+            uid: 1000,
+        };
+        let sym_res = landlock_linux::build_ro_allowlist(
+            &sym_env,
+            make_existing(&["/usr", "/tmp/evil_symlink", "/home/alice"]),
+            |p| {
+                if p == Path::new("/tmp/evil_symlink") {
+                    Some(PathBuf::from("/home/alice"))
+                } else {
+                    None
+                }
+            },
+        );
+        assert!(
+            !sym_res
+                .exec_dirs
+                .contains(&PathBuf::from("/tmp/evil_symlink"))
+        );
+        assert!(!sym_res.exec_dirs.contains(&PathBuf::from("/home/alice")));
+
+        // 6. Security: $XDG_CACHE_HOME scopes strictly to GPU shader subdirs, never all of ~/.cache
+        let cache_dirs = landlock_linux::collect_gpu_shader_cache_dirs(
+            Some(Path::new("/home/alice/.cache")),
+            Some(Path::new("/home/alice")),
+            make_existing(&[
+                "/home/alice/.cache",
+                "/home/alice/.cache/mesa_shader_cache",
+                "/home/alice/.cache/nvidia",
+                "/home/alice/.cache/unrelated_browser_tokens",
+            ]),
+            |p| Some(p.to_path_buf()),
+        );
+        assert!(!cache_dirs.contains(&PathBuf::from("/home/alice/.cache")));
+        assert!(cache_dirs.contains(&PathBuf::from("/home/alice/.cache/mesa_shader_cache")));
+        assert!(cache_dirs.contains(&PathBuf::from("/home/alice/.cache/nvidia")));
     }
 }

@@ -240,10 +240,20 @@ Rectangle {
                    + (Player.enhanceEnabled ? (" + CAS " + Math.round(Player.effectiveEnhanceStrength * 100) + "%") : "")
             }
             StatRow {
+                k: "渲染管线"
+                v: "T" + Player.activeDecodeTier
+                   + " · " + Player.interopSyncMode
+                   + " · FBO=" + Player.fboCopiesPerFrame
+                   + (Player.zeroCopyScanout ? " · DirectScanout" : "")
+                   + " · " + Math.round(Player.presentationRefreshHz) + "Hz"
+            }
+            StatRow {
                 k: "音频 / 显存"
                 v: ((Player.mediaInfo.audioCodec || "-").toUpperCase())
                    + ((Player.mediaInfo.audioBitDepth || 0) >= 24 ? (" " + Player.mediaInfo.audioBitDepth + "b") : "")
                    + " " + (Player.mediaInfo.audioChannels || "")
+                   + (PipeWire && PipeWire.bitPerfectActive ? " · Bit-Perfect" : "")
+                   + (PipeWire && PipeWire.camillaDspActive ? (" · Camilla " + Math.round(PipeWire.camillaDspLatencyMs) + "ms") : "")
                    + (Vulkan.vramTotalMB > 0 ? (" · VRAM " + Math.round(Vulkan.vramUsedMB) + "/" + Math.round(Vulkan.vramTotalMB) + " MB") : "")
             }
         }

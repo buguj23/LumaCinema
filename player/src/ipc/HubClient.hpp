@@ -23,6 +23,38 @@ class QTimer;
 
 namespace luma {
 
+struct ResolvedStreamInfo {
+    bool ok = false;
+    bool proxied = false;
+    int sourceId = 0;
+    QString originalUrl;
+    QString playUrl;
+    QStringList httpHeaders;
+    QString cacheProfile;
+    QString contentType;
+    qint64 totalSize = -1;
+    bool supportsRanges = false;
+    QString proxyToken;
+    QString error;
+
+    QVariantMap toVariantMap() const {
+        return QVariantMap{
+            {QStringLiteral("ok"), ok},
+            {QStringLiteral("proxied"), proxied},
+            {QStringLiteral("sourceId"), sourceId},
+            {QStringLiteral("originalUrl"), originalUrl},
+            {QStringLiteral("playUrl"), playUrl},
+            {QStringLiteral("httpHeaders"), httpHeaders},
+            {QStringLiteral("cacheProfile"), cacheProfile},
+            {QStringLiteral("contentType"), contentType},
+            {QStringLiteral("totalSize"), totalSize},
+            {QStringLiteral("supportsRanges"), supportsRanges},
+            {QStringLiteral("proxyToken"), proxyToken},
+            {QStringLiteral("error"), error},
+        };
+    }
+};
+
 // Unified monotonic request gate for one RPC domain. Every async response carries the
 // generation token issued by begin(); stale or invalidated responses are rejected before
 // they can overwrite newer UI state.
@@ -254,6 +286,18 @@ public:
     Q_INVOKABLE void deleteRemoteSource(int id);
     Q_INVOKABLE void refreshSources();
     Q_INVOKABLE void resolveAndPlay(const QString &path, double resumeSec = 0.0, const QString &title = QString(), int sourceId = 0, bool directHdr = false);
+    Q_INVOKABLE void resolveStream(const QString &path,
+                                   int sourceId = 0,
+                                   bool preferProxy = true,
+                                   bool liveStream = false,
+                                   bool isAudio = false);
+    void resolveStreamAsync(const QString &path,
+                            int sourceId,
+                            bool preferProxy,
+                            bool liveStream,
+                            bool isAudio,
+                            std::function<void(const ResolvedStreamInfo &)> cb);
+    Q_INVOKABLE void releaseStream(const QString &proxyToken);
 
     Q_INVOKABLE void importIptv(const QString &sourceOrContent);
     Q_INVOKABLE void refreshIptv(const QString &group = QString(), const QString &query = QString());
@@ -317,6 +361,7 @@ signals:
     void statusChanged();
     void toastMessage(const QString &msg, bool isError);
     void resolvedStreamReady(const QString &path, double resumeSec, const QString &title, const QStringList &httpHeaders, int sourceId, bool directHdr);
+    void streamProxyResolved(const QVariantMap &streamInfo);
     void framePreviewReady(const QString &imagePath, double timestampSec);
 
 private:
@@ -478,6 +523,7 @@ private:
     LatestRequest m_mcpInfoRequest;
     LatestRequest m_cacheStatsRequest;
     LatestRequest m_resolveRequest;
+    LatestRequest m_resolveStreamRequest;
     LatestRequest m_remoteBrowseRequest;
     LatestRequest m_iptvRequest;
     LatestRequest m_localBrowseRequest;

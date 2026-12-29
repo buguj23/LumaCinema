@@ -70,6 +70,11 @@ struct DirectHdrLaunchParams {
     int activeSubtitleTrack = 0;
     bool subtitleExplicitlyDisabled = false;
     QString audioDevice;
+    QString audioOutDriver;
+    bool audioExclusive = false;
+    bool gaplessAudio = false;
+    QString videoSync;
+    bool sdrEscapeOverride = false;
     QString spdifOption;
     QString audioFilter;
     QString shaderFile;

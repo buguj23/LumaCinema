@@ -1,26 +1,27 @@
 #pragma once
 
+#include "audio/AudioOutputArbiter.hpp"
+#include "audio/AudioTypes.hpp"
+#include "audio/dsp/AudioDspPipeline.hpp"
+#include "audio/dsp/CamillaDspManager.hpp"
 #include "core/QmlSingletonSupport.hpp"
-
 #include "core/SafeDispatch.hpp"
+#include "platform/CapabilityProbe.hpp"
 
+#include <QJsonObject>
 #include <QObject>
 #include <QString>
 #include <QVariantList>
-#include <array>
-#include <atomic>
 #include <memory>
 
 class QTimer;
 
 namespace luma {
 
-// Persistent PipeWire 1.6 audio controller:
-// - Maintains a lightweight background pw_thread_loop with registry global / global_remove
-//   hot-plug listeners so plugging/unplugging headphones or HDMI sinks updates live!
-// - On-demand zero-allocation RT PipeWire monitor stream for genuine 16-band audio spectrum,
-//   per-channel active topology meters, and momentary LUFS readout (0% overhead when idle!).
-// - Automatically reconnects if the PipeWire daemon restarts.
+// Thin QML-backward-compatible audio facade (`PipeWire`) delegating all routing,
+// Dual-Track PipeWire/ALSA Exclusive (`ReserveDevice1`), Atomic Bypass Invariants,
+// wait-free DSP (`AudioDspPipeline`), managed CamillaDSP (`CamillaDspManager`), and
+// RT ITU-R BS.1770-4 metering (`AudioMeterTap`) to the modular Wave 1 audio layer.
 class PipeWireController : public QObject {
     Q_OBJECT
     QML_SINGLETON
@@ -28,7 +29,11 @@ class PipeWireController : public QObject {
     Q_PROPERTY(bool available READ available NOTIFY stateChanged)
     Q_PROPERTY(QString runtimeVersion READ runtimeVersion NOTIFY stateChanged)
     Q_PROPERTY(QVariantList audioSinks READ audioSinks NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList alsaDevices READ alsaDevices NOTIFY stateChanged)
     Q_PROPERTY(bool passthroughEnabled READ passthroughEnabled WRITE setPassthroughEnabled NOTIFY stateChanged)
+    Q_PROPERTY(QString sessionMode READ sessionMode WRITE setSessionMode NOTIFY stateChanged)
+    Q_PROPERTY(bool bitPerfectActive READ bitPerfectActive NOTIFY stateChanged)
+    Q_PROPERTY(QString reserveDeviceState READ reserveDeviceState NOTIFY stateChanged)
     Q_PROPERTY(bool nightModeEnabled READ nightModeEnabled WRITE setNightModeEnabled NOTIFY stateChanged)
     Q_PROPERTY(double dialogueBoostDb READ dialogueBoostDb WRITE setDialogueBoostDb NOTIFY stateChanged)
     Q_PROPERTY(QString spatialProfile READ spatialProfile WRITE setSpatialProfile NOTIFY stateChanged)
@@ -37,7 +42,13 @@ class PipeWireController : public QObject {
     Q_PROPERTY(QString selectedSink READ selectedSink WRITE setSelectedSink NOTIFY stateChanged)
     Q_PROPERTY(bool sofaHrtfAvailable READ sofaHrtfAvailable CONSTANT)
 
-    // Live PipeWire monitor telemetry (on-demand for MusicStage turntable & Cinema Viewfinder HUD)
+    // ADR-002: Managed CamillaDSP sidecar QML status & control
+    Q_PROPERTY(bool camillaDspAvailable READ camillaDspAvailable NOTIFY stateChanged)
+    Q_PROPERTY(bool camillaDspEnabled READ camillaDspEnabled WRITE setCamillaDspEnabled NOTIFY stateChanged)
+    Q_PROPERTY(bool camillaDspActive READ camillaDspActive NOTIFY stateChanged)
+    Q_PROPERTY(double camillaDspLatencyMs READ camillaDspLatencyMs NOTIFY stateChanged)
+
+    // Live PipeWire monitor telemetry (delegated to AudioMeterTap; 0% overhead when idle/hidden/bypassed)
     Q_PROPERTY(bool spectrumEnabled READ spectrumEnabled WRITE setSpectrumEnabled NOTIFY spectrumEnabledChanged)
     Q_PROPERTY(bool spectrumActive READ spectrumActive WRITE setSpectrumActive NOTIFY spectrumActiveChanged)
     Q_PROPERTY(QVariantList spectrumBands READ spectrumBands NOTIFY meterUpdated)
@@ -47,16 +58,21 @@ class PipeWireController : public QObject {
 
 public:
     LUMA_QML_SINGLETON_INSTANCE(PipeWireController)
-    static constexpr int kSpectrumBands = 16;
-    static constexpr int kMaxMeterChannels = 6;
+    static constexpr int kSpectrumBands = AudioMeterTap::kSpectrumBands;
+    static constexpr int kMaxMeterChannels = AudioMeterTap::kMaxMeterChannels;
 
     explicit PipeWireController(QObject *parent);
     ~PipeWireController() override;
 
+    // --- Existing QML/C++ getters (100% backward compatible) ---
     bool available() const { return m_available; }
     QString runtimeVersion() const { return m_runtimeVersion; }
     QVariantList audioSinks() const { return m_audioSinks; }
+    QVariantList alsaDevices() const { return m_alsaDevices; }
     bool passthroughEnabled() const { return m_passthroughEnabled; }
+    QString sessionMode() const { return audioSessionModeToString(m_arbiter.requestedSessionMode()); }
+    bool bitPerfectActive() const;
+    QString reserveDeviceState() const;
     bool nightModeEnabled() const { return m_nightModeEnabled; }
     double dialogueBoostDb() const { return m_dialogueBoostDb; }
     QString spatialProfile() const { return m_spatialProfile; }
@@ -66,28 +82,58 @@ public:
     bool sofaHrtfAvailable() const;
     static bool hasLavfiFilter(const char *filterName);
 
-    bool spectrumEnabled() const { return m_spectrumEnabled; }
-    bool spectrumActive() const { return m_spectrumActive; }
-    QVariantList spectrumBands() const { return m_spectrumBands; }
-    QVariantList channelLevels() const { return m_channelLevels; }
-    double momentaryLufs() const { return m_momentaryLufs; }
-    double peakDbfs() const { return m_peakDbfs; }
+    bool camillaDspAvailable() const { return m_arbiter.camillaDsp()->isAvailable(); }
+    bool camillaDspEnabled() const { return m_arbiter.camillaDsp()->isEnabled(); }
+    bool camillaDspActive() const { return m_arbiter.camillaDsp()->isActive(); }
+    double camillaDspLatencyMs() const { return m_arbiter.camillaDsp()->reportedLatencyMs(); }
 
+    bool spectrumEnabled() const { return m_arbiter.meterTap()->enabled(); }
+    bool spectrumActive() const { return m_spectrumActive; }
+    QVariantList spectrumBands() const { return m_arbiter.meterTap()->spectrumBands(); }
+    QVariantList channelLevels() const { return m_arbiter.meterTap()->channelLevels(); }
+    double momentaryLufs() const { return m_arbiter.meterTap()->momentaryLufs(); }
+    double peakDbfs() const { return m_arbiter.meterTap()->peakDbfs(); }
+
+    // --- QML/C++ mutators ---
     void setPassthroughEnabled(bool enabled);
+    void setSessionMode(const QString &modeStr);
     void setNightModeEnabled(bool enabled);
     void setDialogueBoostDb(double db);
     void setSpatialProfile(const QString &profile);
     void setLoudnormEnabled(bool enabled);
     void setSoxrEnabled(bool enabled);
+    void setCamillaDspEnabled(bool enabled);
     void setSelectedSink(const QString &sinkName);
     Q_INVOKABLE void setPlaybackActive(bool active);
     Q_INVOKABLE void setSpectrumEnabled(bool enabled);
     Q_INVOKABLE void setSpectrumActive(bool active);
     Q_INVOKABLE void refreshSinks();
+    Q_INVOKABLE bool loadAutoEqText(const QString &autoEqText);
+    Q_INVOKABLE bool loadFirImpulseFile(const QString &wavPath);
+    Q_INVOKABLE void clearCustomDsp();
 
+    // --- Backward-compatible mpv option builders (now backed by AudioDspPipeline + AudioOutputArbiter) ---
     QString buildMpvAudioFilter() const;
     QString buildMpvSpdifOption() const;
     QString buildMpvResamplerOption() const;
+
+    // --- Modular Wave 1/2B bottom-layer accessors ---
+    AudioOutputArbiter *outputArbiter() { return &m_arbiter; }
+    const AudioOutputArbiter *outputArbiter() const { return &m_arbiter; }
+    AudioDspPipeline *dspPipeline() { return m_arbiter.dspPipeline(); }
+    const AudioDspPipeline *dspPipeline() const { return m_arbiter.dspPipeline(); }
+    CamillaDspManager *camillaManager() { return m_arbiter.camillaDsp(); }
+    const CamillaDspManager *camillaManager() const { return m_arbiter.camillaDsp(); }
+    AudioMeterTap *meterTap() { return m_arbiter.meterTap(); }
+    const AudioMeterTap *meterTap() const { return m_arbiter.meterTap(); }
+
+    void applyEnvironment(const EnvironmentCapabilities &env);
+    void setCurrentStreamSpec(const StreamAudioSpec &spec);
+    const StreamAudioSpec &currentStreamSpec() const { return m_streamSpec; }
+    AudioRoutePlan planCurrentRoute() const;
+    AudioRoutePlan activateCurrentRoute();
+    DspCompileResult compileCurrentDsp() const;
+    QJsonObject audioTelemetryJson() const;
 
     // Pure ITU-R BS.1770-4 K-weighted momentary loudness reference (exposed for CTest unit verification)
     static double computeBs1770Lufs(const float *interleaved, int frames, int channels, double sampleRate);
@@ -104,18 +150,24 @@ private:
     struct HotplugImpl;
     void startHotplugLoop();
     void stopHotplugLoop();
-    void startMeterStreamLocked();
-    void stopMeterStreamLocked();
     void scheduleReconnect();
-    void publishMeterFrame();
+    void scheduleHotplugRefresh();
+    void publishDspSnapshot();
+    void syncDeviceListsFromArbiter();
+
+    AudioOutputArbiter m_arbiter;
+    LavfiCapabilities m_lavfiCaps;
+    StreamAudioSpec m_streamSpec;
 
     std::unique_ptr<HotplugImpl> m_hotplug;
     QTimer *m_reconnectTimer = nullptr;
-    QTimer *m_meterTimer = nullptr;
+    QTimer *m_hotplugDebounceTimer = nullptr;
 
     bool m_available = false;
     QString m_runtimeVersion;
     QVariantList m_audioSinks;
+    QVariantList m_alsaDevices;
+
     bool m_passthroughEnabled = false;
     bool m_nightModeEnabled = false;
     double m_dialogueBoostDb = 0.0;
@@ -124,16 +176,15 @@ private:
     bool m_soxrEnabled = false;
     QString m_selectedSink = QStringLiteral("auto");
     QString m_sofaPath;
-    bool m_playbackActive = false;
 
-    bool m_spectrumEnabled = true;
+    // Custom audiophile DSP overlays (AutoEQ PEQ + REW FIR)
+    bool m_peqEnabled = false;
+    QVector<PeqBand> m_peqBands;
+    double m_peqPreampDb = 0.0;
+    FirConvolutionSpec m_firSpec;
+
+    bool m_playbackActive = false;
     bool m_spectrumActive = false;
-    QVariantList m_spectrumBands;
-    QVariantList m_channelLevels;
-    std::array<float, kSpectrumBands> m_smoothBands{};
-    std::array<float, kMaxMeterChannels> m_smoothChannels{};
-    double m_momentaryLufs = -72.0;
-    double m_peakDbfs = -72.0;
 
     std::shared_ptr<SafeEmitter<PipeWireController>> m_emitter;
 };

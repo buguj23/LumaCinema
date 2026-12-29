@@ -1,0 +1,460 @@
+name: CI Packaging & Release (Primary Native Packages + Secondary Flatpak/AppImage)
+
+on:
+  push:
+    branches: [main, 'refactor/**']
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-packaging-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CAMILLADSP_TAG: 'v4.1.0'
+
+jobs:
+  # ============================================================================
+  # Shared Optional Companion: Pinned CamillaDSP v4 (PipeWire + ALSA backend)
+  # Built on Ubuntu 24.04 (glibc 2.39 floor) and cached so native packages get
+  # built-in managed CamillaDSP without slowing down fast PR CI.
+  # ============================================================================
+  build-camilladsp:
+    name: Build Bundled CamillaDSP (PipeWire + ALSA)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache built luma-camilladsp binary
+        id: cdsp-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/camilladsp-dist
+          key: camilladsp-x86_64-ubuntu2404-${{ env.CAMILLADSP_TAG }}-pipewire-alsa-v2
+      - name: Compile CamillaDSP if cache miss
+        if: steps.cdsp-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git pkg-config libasound2-dev libpipewire-0.3-dev libclang-dev clang
+          git clone --depth 1 --branch "${CAMILLADSP_TAG}" \
+            https://github.com/HEnquist/camilladsp.git /tmp/camilladsp-src
+          cargo build --manifest-path /tmp/camilladsp-src/Cargo.toml \
+            --release --features pipewire-backend
+          mkdir -p /tmp/camilladsp-dist
+          install -Dm0755 /tmp/camilladsp-src/target/release/camilladsp \
+            /tmp/camilladsp-dist/luma-camilladsp
+          install -m0644 /tmp/camilladsp-src/LICENSE_MPL2.0.txt /tmp/camilladsp-src/LICENSE_GLPv3.txt /tmp/camilladsp-dist/
+          printf 'CamillaDSP %s source: https://github.com/HEnquist/camilladsp/tree/%s\n' \
+            "$CAMILLADSP_TAG" "$CAMILLADSP_TAG" > /tmp/camilladsp-dist/SOURCE.txt
+          /tmp/camilladsp-dist/luma-camilladsp --help > /tmp/camilladsp-help.txt
+          grep -q 'Capture: .*Alsa' /tmp/camilladsp-help.txt
+          grep -q 'Capture: .*PipeWire' /tmp/camilladsp-help.txt
+      - name: Upload luma-camilladsp companion artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luma-camilladsp-x86_64
+          path: /tmp/camilladsp-dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # ============================================================================
+  # TRACK 1 (PRIMARY): Native Distro Packages (.deb, .rpm, .pkg.tar.zst)
+  # Unrestricted host ALSA Exclusive, ReserveDevice1, PipeWire Pro Audio,
+  # Vulkan/VA-API/NVDEC, VapourSynth, D-Bus, and bundled CamillaDSP.
+  # ============================================================================
+  pkg-deb:
+    name: Native DEB (${{ matrix.distro_tag }})
+    needs: [build-camilladsp]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro_tag: debian13
+          - distro_tag: ubuntu2404
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download bundled luma-camilladsp
+        uses: actions/download-artifact@v4
+        with:
+          name: luma-camilladsp-x86_64
+          path: /tmp/camilladsp-dist
+      - name: Make luma-camilladsp executable
+        run: chmod +x /tmp/camilladsp-dist/luma-camilladsp
+
+      # Ubuntu 24.04 native .deb (bundles private Qt 6.7.3 runtime under /usr/lib/lumacinema/qt6)
+      - name: Setup Rust & Qt 6.7.3 (Ubuntu 24.04)
+        if: matrix.distro_tag == 'ubuntu2404'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Qt 6.7.3 (Ubuntu 24.04)
+        if: matrix.distro_tag == 'ubuntu2404'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.7.3'
+          cache: true
+          modules: 'qtmultimedia qtshadertools'
+      - name: Build & verify Ubuntu 24.04 .deb
+        if: matrix.distro_tag == 'ubuntu2404'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config g++ dpkg-dev lintian file \
+            libmpv-dev libpipewire-0.3-dev libasound2-dev libsqlite3-dev liburing-dev libdbus-1-dev \
+            libvulkan-dev libgl-dev libegl-dev libdrm-dev \
+            libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
+            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 python3
+          cargo build --manifest-path hub/Cargo.toml --release --bin luma-hub
+          cmake -S . -B build-deb -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF -DENABLE_NVOF_PLUGIN=OFF
+          cmake --build build-deb -j"$(nproc)"
+          ./packaging/debian/build-deb.sh \
+            --build-dir build-deb \
+            --hub-bin hub/target/release/luma-hub \
+            --camilladsp-bin /tmp/camilladsp-dist/luma-camilladsp \
+            --bundle-qt-dir "${QT_ROOT_DIR}" \
+            --distro-tag ubuntu2404 \
+            --out-dir dist-deb
+          sudo apt-get install -y ./dist-deb/lumacinema_*_amd64.deb
+          QT_QPA_PLATFORM=offscreen luma-cinema --version
+          /usr/libexec/lumacinema/luma-camilladsp --version
+
+      # Debian 13 (trixie) native .deb built cleanly inside official debian:trixie container
+      - name: Build & verify Debian 13 (trixie) .deb
+        if: matrix.distro_tag == 'debian13'
+        run: |
+          mkdir -p dist-deb
+          docker run --rm \
+            -v "${PWD}:/src" \
+            -v "/tmp/camilladsp-dist:/cdsp:ro" \
+            -w /src \
+            debian:trixie bash -euxo pipefail -c '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                ca-certificates cmake ninja-build pkg-config g++ dpkg-dev lintian file \
+                rustc cargo python3 \
+                qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-declarative-dev-tools qt6-multimedia-dev qt6-shadertools-dev \
+                libmpv-dev libpipewire-0.3-dev libasound2-dev libsqlite3-dev liburing-dev libdbus-1-dev \
+                libvulkan-dev libgl-dev libegl-dev libdrm-dev \
+                libwayland-dev wayland-protocols libx11-dev libxrandr-dev
+              cargo build --manifest-path hub/Cargo.toml --release --bin luma-hub
+              cmake -S . -B build-deb-trixie -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF -DENABLE_NVOF_PLUGIN=OFF
+              cmake --build build-deb-trixie -j"$(nproc)"
+              ./packaging/debian/build-deb.sh \
+                --build-dir build-deb-trixie \
+                --hub-bin hub/target/release/luma-hub \
+                --camilladsp-bin /cdsp/luma-camilladsp \
+                --distro-tag debian13 \
+                --out-dir dist-deb
+              DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist-deb/lumacinema_*_amd64.deb
+              QT_QPA_PLATFORM=offscreen luma-cinema --version
+              /usr/libexec/lumacinema/luma-camilladsp --version
+            '
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-deb-${{ matrix.distro_tag }}
+          path: dist-deb/*.deb
+          if-no-files-found: error
+          retention-days: 14
+
+  pkg-rpm:
+    name: Native RPM (${{ matrix.distro }})
+    needs: [build-camilladsp]
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: fedora42
+            image: fedora:42
+          - distro: opensuse-tumbleweed
+            image: opensuse/tumbleweed:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download bundled luma-camilladsp
+        uses: actions/download-artifact@v4
+        with:
+          name: luma-camilladsp-x86_64
+          path: /tmp/camilladsp-dist
+      - name: Install Fedora 42 RPM build deps
+        if: matrix.distro == 'fedora42'
+        run: |
+          dnf -y install --setopt=install_weak_deps=False \
+            git rpm-build rpmlint tar gzip cmake ninja-build gcc-c++ pkgconf-pkg-config \
+            rust cargo python3 systemd-rpm-macros desktop-file-utils libappstream-glib \
+            qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
+            qt6-qtmultimedia-devel qt6-qtshadertools-devel \
+            mpv-devel pipewire-devel alsa-lib-devel vulkan-headers vulkan-loader-devel \
+            mesa-libGL-devel mesa-libEGL-devel libdrm-devel \
+            wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
+            liburing-devel sqlite-devel dbus-devel
+      - name: Install openSUSE Tumbleweed RPM build deps
+        if: matrix.distro == 'opensuse-tumbleweed'
+        run: |
+          zypper --non-interactive refresh
+          zypper --non-interactive install --no-recommends \
+            git rpm-build rpmlint tar gzip cmake ninja gcc-c++ pkgconf-pkg-config \
+            rust cargo python3 systemd-rpm-macros desktop-file-utils \
+            qt6-base-devel qt6-base-private-devel qt6-declarative-devel \
+            qt6-multimedia-devel qt6-shadertools-devel \
+            mpv-devel pipewire-devel alsa-devel vulkan-headers vulkan-loader-devel \
+            Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
+            wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
+            liburing-devel sqlite3-devel dbus-1-devel
+      - name: Build & lint RPM package
+        run: |
+          chmod +x /tmp/camilladsp-dist/luma-camilladsp
+          VER="$(sed -n 's/^project(LumaCinema VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          mkdir -p ~/rpmbuild/{SOURCES,SPECS,RPMS,SRPMS} dist-rpm
+          # actions/checkout inside fresh containers uses REST tarball (no .git dir), so archive via tar directly
+          tar --exclude=.git --exclude=dist-rpm --exclude='build*' --exclude='hub/target' --exclude='tests/artifacts' \
+            --transform="s,^\.,LumaCinema-${VER}," \
+            -czf "${HOME}/rpmbuild/SOURCES/lumacinema-${VER}.tar.gz" .
+          cp packaging/fedora/lumacinema.spec ~/rpmbuild/SPECS/
+          LUMA_CAMILLADSP_BIN=/tmp/camilladsp-dist/luma-camilladsp \
+            rpmbuild -ba ~/rpmbuild/SPECS/lumacinema.spec --with bundled_camilladsp
+          cp ~/rpmbuild/RPMS/*/lumacinema-"$VER"-*.rpm dist-rpm/
+          rpmlint dist-rpm/*.rpm || true
+          rpm -qp --requires dist-rpm/*.rpm
+          rpm -Uvh dist-rpm/lumacinema-"$VER"-*.rpm
+          QT_QPA_PLATFORM=offscreen luma-cinema --version
+          "$(rpm -ql lumacinema | awk '/\/luma-camilladsp$/ {print; exit}')" --version
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-rpm-${{ matrix.distro }}
+          path: dist-rpm/*.rpm
+          if-no-files-found: error
+          retention-days: 14
+
+  pkg-arch:
+    name: Native Arch / CachyOS (.pkg.tar.zst + namcap)
+    needs: [build-camilladsp]
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download bundled luma-camilladsp
+        uses: actions/download-artifact@v4
+        with:
+          name: luma-camilladsp-x86_64
+          path: /tmp/camilladsp-dist
+      - name: Build .pkg.tar.zst via makepkg & lint with namcap
+        run: |
+          chmod +x /tmp/camilladsp-dist/luma-camilladsp
+          pacman -Syu --noconfirm --needed \
+            base-devel namcap cmake ninja pkgconf rust python \
+            qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-wayland \
+            mpv pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
+            wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
+            liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp libsecret vapoursynth
+          useradd -m builder
+          mkdir -p /tmp/arch-build dist-arch
+          cp packaging/arch/PKGBUILD /tmp/arch-build/PKGBUILD
+          chown -R builder:builder /tmp/arch-build
+          chmod -R a+rX "${PWD}" /tmp/camilladsp-dist
+          su - builder -c "cd /tmp/arch-build && \
+            cargo fetch --locked --manifest-path '${PWD}/hub/Cargo.toml' && \
+            LUMA_LOCAL_SRC='${PWD}' \
+            LUMA_CAMILLADSP_BIN='/tmp/camilladsp-dist/luma-camilladsp' \
+            makepkg --noconfirm --nodeps --noextract"
+          cp /tmp/arch-build/lumacinema-[0-9]*.pkg.tar.zst dist-arch/
+          namcap /tmp/arch-build/PKGBUILD || true
+          namcap dist-arch/*.pkg.tar.zst || true
+          pacman -U --noconfirm dist-arch/lumacinema-[0-9]*.pkg.tar.zst
+          QT_QPA_PLATFORM=offscreen luma-cinema --version
+          /usr/lib/lumacinema/luma-camilladsp --version
+      - name: Upload Arch package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-arch-x86_64
+          path: dist-arch/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 14
+
+  # ============================================================================
+  # TRACK 2 (SECONDARY): Optional Flatpak & Portable AppImage
+  # ============================================================================
+  pkg-flatpak:
+    name: Secondary Track — Flatpak (KDE 6.9 + ffmpeg-full + lint + sandbox self-test)
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.9
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vendor Rust crates offline for sandboxed Flatpak build
+        run: |
+          export PATH="/usr/lib/sdk/rust-stable/bin:${PATH}"
+          (cd hub && mkdir -p .cargo && cargo vendor vendor > .cargo/config.toml)
+      - name: Lint Flatpak manifest against Flathub rules
+        run: |
+          flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest \
+            packaging/flatpak/io.lumacinema.LumaCinema.yml || true
+      - name: Build Flatpak bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: packaging/flatpak/io.lumacinema.LumaCinema.yml
+          bundle: LumaCinema-x86_64.flatpak
+          repository-name: flathub
+          repository-url: https://dl.flathub.org/repo/flathub.flatpakrepo
+      - name: Lint built Flatpak repository
+        run: |
+          flatpak run --command=flatpak-builder-lint org.flatpak.Builder repo repo || true
+      - name: Smoke-test inside Flatpak sandbox (Landlock /app + shaders + probe-only self-test)
+        run: |
+          flatpak install --system -y --bundle LumaCinema-x86_64.flatpak
+          flatpak run --system --command=luma-cinema io.lumacinema.LumaCinema --version
+          QT_QPA_PLATFORM=offscreen flatpak run --system --command=luma-cinema \
+            io.lumacinema.LumaCinema --self-test --dump-pipeline-json - --self-test-profile probe-only || true
+      - name: Upload Flatpak bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-flatpak-x86_64
+          path: LumaCinema-x86_64.flatpak
+          if-no-files-found: error
+          retention-days: 14
+
+  pkg-appimage:
+    name: Secondary Track — Portable AppImage (Ubuntu 24.04 glibc 2.39 + cross-distro smoke)
+    needs: [build-camilladsp]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hub
+      - name: Install Qt 6.7.3 (portable floor)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.7.3'
+          cache: true
+          modules: 'qtmultimedia qtshadertools'
+      - name: Download bundled luma-camilladsp
+        uses: actions/download-artifact@v4
+        with:
+          name: luma-camilladsp-x86_64
+          path: /tmp/camilladsp-dist
+      - name: Build luma-hub (bundled-sqlite) & luma-cinema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config g++ curl file fuse3 \
+            libmpv-dev libpipewire-0.3-dev libasound2-dev liburing-dev libdbus-1-dev \
+            libvulkan-dev libgl-dev libegl-dev libdrm-dev \
+            libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
+            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 python3
+          cargo build --manifest-path hub/Cargo.toml --release --features bundled-sqlite --bin luma-hub
+          cmake -S . -B build-appimage -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DBUILD_TESTING=OFF \
+            -DENABLE_NVOF_PLUGIN=OFF
+          cmake --build build-appimage -j"$(nproc)"
+      - name: Assemble AppDir & package AppImage (excluding host GPU/Wayland/PipeWire/ALSA ABI)
+        run: |
+          chmod +x /tmp/camilladsp-dist/luma-camilladsp
+          mkdir -p AppDir dist-appimage
+          DESTDIR="${PWD}/AppDir" cmake --install build-appimage
+          install -Dm0755 hub/target/release/luma-hub AppDir/usr/bin/luma-hub
+          install -Dm0755 /tmp/camilladsp-dist/luma-camilladsp AppDir/usr/libexec/lumacinema/luma-camilladsp
+          install -Dm0644 /tmp/camilladsp-dist/LICENSE_MPL2.0.txt AppDir/usr/share/doc/lumacinema/camilladsp/LICENSE_MPL2.0.txt
+          install -m0644 /tmp/camilladsp-dist/LICENSE_GLPv3.txt /tmp/camilladsp-dist/SOURCE.txt AppDir/usr/share/doc/lumacinema/camilladsp/
+          install -Dm0755 packaging/appimage/AppRun AppDir/AppRun
+          cp packaging/io.lumacinema.LumaCinema.desktop AppDir/io.lumacinema.LumaCinema.desktop
+          cp packaging/io.lumacinema.LumaCinema.svg AppDir/io.lumacinema.LumaCinema.svg
+          ln -sf io.lumacinema.LumaCinema.svg AppDir/.DirIcon
+
+          QT_PREFIX="${QT_ROOT_DIR}"
+          mkdir -p AppDir/usr/lib AppDir/usr/plugins AppDir/usr/qml
+          cp -a "${QT_PREFIX}/lib"/libQt6*.so* AppDir/usr/lib/ 2>/dev/null || true
+          cp -a "${QT_PREFIX}/lib"/libicu*.so* AppDir/usr/lib/ 2>/dev/null || true
+          cp -a "${QT_PREFIX}/plugins"/* AppDir/usr/plugins/ 2>/dev/null || true
+          cp -a "${QT_PREFIX}/qml"/* AppDir/usr/qml/ 2>/dev/null || true
+
+          curl -fsSL https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage \
+            -o /tmp/linuxdeploy
+          chmod +x /tmp/linuxdeploy
+          NO_STRIP=1 LD_LIBRARY_PATH="${PWD}/AppDir/usr/lib:${QT_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            /tmp/linuxdeploy --appimage-extract-and-run \
+            --appdir AppDir \
+            --executable AppDir/usr/bin/luma-cinema \
+            --executable AppDir/usr/bin/luma-hub \
+            --desktop-file AppDir/io.lumacinema.LumaCinema.desktop \
+            --icon-file AppDir/io.lumacinema.LumaCinema.svg
+
+          # Re-enforce our custom AppRun and ensure host-ABI graphics/audio/core libs stay excluded
+          install -Dm0755 packaging/appimage/AppRun AppDir/AppRun
+          rm -f AppDir/usr/lib/libGL*.so* AppDir/usr/lib/libEGL*.so* AppDir/usr/lib/libvulkan*.so* \
+                AppDir/usr/lib/libdrm*.so* AppDir/usr/lib/libwayland-*.so* \
+                AppDir/usr/lib/libpipewire-*.so* AppDir/usr/lib/libasound*.so* \
+                AppDir/usr/lib/libc.so* AppDir/usr/lib/libm.so* AppDir/usr/lib/libpthread.so*
+
+          curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
+            -o /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+          ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run AppDir dist-appimage/LumaCinema-x86_64.AppImage
+          chmod +x dist-appimage/LumaCinema-x86_64.AppImage
+      - name: Cross-distro AppImage smoke test (Debian 13 & Fedora 42 containers)
+        run: |
+          docker run --rm -v "${PWD}/dist-appimage:/dist:ro" debian:trixie bash -euxo pipefail -c '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              libgl1 libegl1 libvulkan1 libpipewire-0.3-0 libasound2t64 libxkbcommon0 libfontconfig1 libfreetype6
+            QT_QPA_PLATFORM=offscreen /dist/LumaCinema-x86_64.AppImage --appimage-extract-and-run --version
+          '
+          docker run --rm -v "${PWD}/dist-appimage:/dist:ro" fedora:42 bash -euxo pipefail -c '
+            dnf -y install --setopt=install_weak_deps=False \
+              mesa-libGL mesa-libEGL vulkan-loader pipewire-libs alsa-lib libxkbcommon fontconfig freetype
+            QT_QPA_PLATFORM=offscreen /dist/LumaCinema-x86_64.AppImage --appimage-extract-and-run --version
+          '
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-appimage-x86_64
+          path: dist-appimage/LumaCinema-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 14
+
+  # ============================================================================
+  # Release Publishing & Supply-Chain Provenance Attestation (on v* tags)
+  # ============================================================================
+  release-publish:
+    name: Publish GitHub Release + SHA256SUMS + Provenance
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [pkg-deb, pkg-rpm, pkg-arch, pkg-flatpak, pkg-appimage]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all primary & secondary package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'release-assets/*'
+      - name: Create/update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" release-assets/* \
+            --title "LumaCinema ${TAG_NAME}" \
+            --generate-notes \
+            --verify-tag || gh release upload "$TAG_NAME" release-assets/* --clobber

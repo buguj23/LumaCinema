@@ -4,8 +4,6 @@
 
 #include <QDir>
 #include <QFile>
-#include <QProcess>
-#include <QStandardPaths>
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -18,8 +16,6 @@ namespace luma {
 
 namespace {
 
-// Lightweight dynamic NVML / DRM sysfs VRAM probe with clean RAII shutdown
-// so embedded Qt OpenGL + NVDEC reports REAL live GPU VRAM usage with zero leaks!
 struct NvmlSession {
     struct NvmlMemInfo {
         unsigned long long total;
@@ -41,12 +37,8 @@ struct NvmlSession {
 
     ~NvmlSession() {
 #ifdef Q_OS_UNIX
-        if (ok && fnShutdown) {
-            fnShutdown();
-        }
-        if (handle) {
-            ::dlclose(handle);
-        }
+        if (ok && fnShutdown) fnShutdown();
+        if (handle) ::dlclose(handle);
 #endif
     }
 
@@ -100,11 +92,8 @@ struct NvmlSession {
 };
 
 bool probeSystemGpuVramMB(NvmlSession &nvml, const QByteArray &pciBusId, double &usedMB, double &totalMB) {
-    if (nvml.query(pciBusId, usedMB, totalMB)) {
-        return true;
-    }
+    if (nvml.query(pciBusId, usedMB, totalMB)) return true;
 #ifdef Q_OS_UNIX
-    // Fallback: AMD/Intel DRM sysfs mem_info_vram_used
     QDir drmDir(QStringLiteral("/sys/class/drm"));
     const QStringList cards = drmDir.entryList({QStringLiteral("card*")}, QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QString &card : cards) {
@@ -137,8 +126,7 @@ struct VulkanTelemetry::Impl {
 
 VulkanTelemetry::VulkanTelemetry(QObject *parent)
     : QObject(parent), m_impl(new Impl) {
-    // Intentionally LAZY: do NOT create VkInstance on startup so idle library browsing
-    // avoids loading NVIDIA/Vulkan ICDs (~80-150MB RSS savings) and lets laptop dGPUs sleep!
+    // Intentionally lazy so idle library browsing avoids loading Vulkan ICDs or waking laptop dGPUs.
 }
 
 VulkanTelemetry::~VulkanTelemetry() {
@@ -150,11 +138,42 @@ VulkanTelemetry::~VulkanTelemetry() {
     }
 }
 
-void VulkanTelemetry::ensureInitialized() {
-    if (m_initialized) {
-        return;
+void VulkanTelemetry::applyProbedCapabilities(const GpuCapabilities &caps) {
+    m_gpuCaps = caps;
+    m_primaryVendorId = caps.vendorId;
+    m_primaryGpuName = caps.vulkanDevice.isEmpty() || caps.vulkanDevice == QLatin1String("none")
+                           ? QStringLiteral("Vulkan Unavailable")
+                           : caps.vulkanDevice;
+    m_driverInfo = caps.driverVersion;
+    m_vulkanApiVersion = caps.vulkanApiVersion.isEmpty()
+                             ? QStringLiteral("Vulkan")
+                             : (QStringLiteral("Vulkan ") + caps.vulkanApiVersion.section(QLatin1Char('.'), 0, 1));
+    m_supportsVulkanVideo = caps.vulkanVideo.h264 || caps.vulkanVideo.hevc8 || caps.vulkanVideo.hevc10
+                            || caps.vulkanVideo.av1_8 || caps.vulkanVideo.av1_10
+                            || caps.vulkanVideo.vp9_8 || caps.vulkanVideo.vp9_10;
+    m_supportsVkVp9 = caps.vulkanVideo.vp9_8 || caps.vulkanVideo.vp9_10;
+    m_supportsNvOpticalFlow = caps.nvOpticalFlowSupported;
+    m_supportsPresentTiming = caps.presentTiming;
+    m_dp4aSupported = caps.dp4aSupported;
+    m_vramTotalMB = caps.vramTotalMB;
+
+    // Zero-fork LNX-14 Intel iHD free-driver check using CapabilityProbe's dlopen(libva.so.2) results!
+    m_vaapiDriverHint.clear();
+    if (isIntelPrimary() && caps.vaapiAvailable
+        && caps.vaapiDriver.contains(QStringLiteral("iHD"), Qt::CaseInsensitive)
+        && !caps.vaapiProfiles.contains(QStringLiteral("AV1Profile0"))) {
+        m_vaapiDriverHint = QStringLiteral("检测到 Intel iHD 驱动未暴露 AV1 硬解（Debian/Ubuntu 需安装 intel-media-va-driver-non-free）");
     }
-    m_initialized = true;
+}
+
+void VulkanTelemetry::populateLiveVulkanHandle() {
+    if (!m_impl) return;
+    if (m_impl->instance != VK_NULL_HANDLE) {
+        vkDestroyInstance(m_impl->instance, nullptr);
+        m_impl->instance = VK_NULL_HANDLE;
+        m_impl->primaryDevice = VK_NULL_HANDLE;
+    }
+    m_gpuList.clear();
 
     uint32_t loaderApi = VK_API_VERSION_1_2;
     if (auto enumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
@@ -165,205 +184,146 @@ void VulkanTelemetry::ensureInitialized() {
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "LumaCinema";
-    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, 0, 7, 0);
-    appInfo.pEngineName = "LumaEngine";
-    appInfo.engineVersion = VK_MAKE_API_VERSION(0, 0, 7, 0);
     appInfo.apiVersion = loaderApi;
 
-    VkInstanceCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    createInfo.pApplicationInfo = &appInfo;
-
-    if (vkCreateInstance(&createInfo, nullptr, &m_impl->instance) == VK_SUCCESS) {
-        uint32_t deviceCount = 0;
-        vkEnumeratePhysicalDevices(m_impl->instance, &deviceCount, nullptr);
-        if (deviceCount > 0) {
-            std::vector<VkPhysicalDevice> devices(deviceCount);
-            vkEnumeratePhysicalDevices(m_impl->instance, &deviceCount, devices.data());
-
-            VkPhysicalDevice bestDevice = devices.front();
-            int bestScore = -1;
-
-            for (VkPhysicalDevice dev : devices) {
-                VkPhysicalDeviceProperties2 props2{};
-                props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-                VkPhysicalDeviceDriverProperties driverProps{};
-                driverProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
-                props2.pNext = &driverProps;
-                vkGetPhysicalDeviceProperties2(dev, &props2);
-
-                const auto &p = props2.properties;
-                int score = 0;
-                if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
-                else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 500;
-                // LNX-14: Prefer the exact GPU Qt Quick's scene graph selected on dual-GPU laptops!
-                if (m_preferredVendorId != 0
-                    && p.vendorID == m_preferredVendorId
-                    && (m_preferredDeviceId == 0 || p.deviceID == m_preferredDeviceId)) {
-                    score += 5000;
-                }
-
-                uint32_t extCount = 0;
-                vkEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, nullptr);
-                std::vector<VkExtensionProperties> exts(extCount);
-                vkEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, exts.data());
-
-                bool hasMemBudget = false;
-                bool hasVkVideo = false;
-                bool hasVkH264 = false;
-                bool hasVkH265 = false;
-                bool hasVkAv1 = false;
-                bool hasVkVp9 = false;
-                bool hasNvOpticalFlow = false;
-                bool hasPresentTiming = false;
-                bool hasDp4aExt = false;
-                bool hasPciBusInfo = false;
-                for (const auto &e : exts) {
-                    if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) hasMemBudget = true;
-                    if (std::strcmp(e.extensionName, "VK_KHR_video_decode_queue") == 0) hasVkVideo = true;
-                    if (std::strcmp(e.extensionName, "VK_KHR_video_decode_h264") == 0) hasVkH264 = true;
-                    if (std::strcmp(e.extensionName, "VK_KHR_video_decode_h265") == 0) hasVkH265 = true;
-                    if (std::strcmp(e.extensionName, "VK_KHR_video_decode_av1") == 0) hasVkAv1 = true;
-                    if (std::strcmp(e.extensionName, "VK_KHR_video_decode_vp9") == 0) hasVkVp9 = true;
-                    if (std::strcmp(e.extensionName, "VK_NV_optical_flow") == 0) hasNvOpticalFlow = true;
-                    if (std::strcmp(e.extensionName, "VK_EXT_present_timing") == 0) hasPresentTiming = true;
-                    if (std::strcmp(e.extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0) hasDp4aExt = true;
-                    if (std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0) hasPciBusInfo = true;
-                }
-
-                // Real hardware probe for Vulkan integer dot-product (DP4a): works on both Vulkan 1.3+ AND Vulkan 1.2 + KHR ext!
-                bool hasDp4a = false;
-                if (p.apiVersion >= VK_API_VERSION_1_3 || hasDp4aExt) {
-                    VkPhysicalDeviceFeatures2 feats2{};
-                    feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-                    VkPhysicalDeviceShaderIntegerDotProductFeatures dp4aFeats{};
-                    dp4aFeats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
-                    feats2.pNext = &dp4aFeats;
-                    vkGetPhysicalDeviceFeatures2(dev, &feats2);
-                    hasDp4a = (dp4aFeats.shaderIntegerDotProduct == VK_TRUE);
-                }
-
-                QByteArray pciBusId;
-                if (hasPciBusInfo) {
-                    VkPhysicalDeviceProperties2 pciProps2{};
-                    pciProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-                    VkPhysicalDevicePCIBusInfoPropertiesEXT pciInfo{};
-                    pciInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
-                    pciProps2.pNext = &pciInfo;
-                    vkGetPhysicalDeviceProperties2(dev, &pciProps2);
-                    pciBusId = QStringLiteral("%1:%2:%3.%4")
-                                   .arg(pciInfo.pciDomain, 4, 16, QLatin1Char('0'))
-                                   .arg(pciInfo.pciBus, 2, 16, QLatin1Char('0'))
-                                   .arg(pciInfo.pciDevice, 2, 16, QLatin1Char('0'))
-                                   .arg(pciInfo.pciFunction)
-                                   .toLatin1();
-                }
-
-                VkPhysicalDeviceMemoryProperties memProps{};
-                vkGetPhysicalDeviceMemoryProperties(dev, &memProps);
-                uint64_t devLocalBytes = 0;
-                for (uint32_t i = 0; i < memProps.memoryHeapCount; ++i) {
-                    if (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
-                        devLocalBytes += memProps.memoryHeaps[i].size;
-                    }
-                }
-
-                const QString apiStr = QStringLiteral("Vulkan %1.%2")
-                                           .arg(VK_API_VERSION_MAJOR(p.apiVersion))
-                                           .arg(VK_API_VERSION_MINOR(p.apiVersion));
-
-                QVariantMap entry;
-                entry[QStringLiteral("name")] = QString::fromUtf8(p.deviceName);
-                entry[QStringLiteral("driver")] = QStringLiteral("%1 %2")
-                                                      .arg(QString::fromUtf8(driverProps.driverName),
-                                                           QString::fromUtf8(driverProps.driverInfo))
-                                                      .trimmed();
-                entry[QStringLiteral("apiVersion")] = apiStr;
-                entry[QStringLiteral("discrete")] = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
-                entry[QStringLiteral("vramTotalMB")] = static_cast<double>(devLocalBytes) / (1024.0 * 1024.0);
-                entry[QStringLiteral("vulkanVideo")] = hasVkVideo;
-                entry[QStringLiteral("vkVp9")] = hasVkVp9;
-                entry[QStringLiteral("nvOpticalFlow")] = hasNvOpticalFlow;
-                entry[QStringLiteral("presentTiming")] = hasPresentTiming;
-                entry[QStringLiteral("dp4aSupported")] = hasDp4a;
-                entry[QStringLiteral("memoryBudget")] = hasMemBudget;
-                m_gpuList.append(entry);
-
-                if (score > bestScore) {
-                    bestScore = score;
-                    bestDevice = dev;
-                    m_primaryVendorId = p.vendorID;
-                    m_primaryGpuName = QString::fromUtf8(p.deviceName);
-                    m_driverInfo = entry[QStringLiteral("driver")].toString();
-                    m_vulkanApiVersion = apiStr;
-                    m_supportsVulkanVideo = hasVkVideo;
-                    m_supportsVkH264 = hasVkH264;
-                    m_supportsVkH265 = hasVkH265;
-                    m_supportsVkAv1 = hasVkAv1;
-                    m_supportsVkVp9 = hasVkVp9;
-                    m_supportsNvOpticalFlow = hasNvOpticalFlow;
-                    m_supportsPresentTiming = hasPresentTiming;
-                    m_dp4aSupported = hasDp4a;
-                    m_impl->hasMemoryBudgetExt = hasMemBudget;
-                    m_impl->primaryPciBusId = pciBusId;
-                }
-            }
-            m_impl->primaryDevice = bestDevice;
-        }
-    } else {
-        m_primaryGpuName = QStringLiteral("Vulkan Unavailable");
+    VkInstanceCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &appInfo;
+    if (vkCreateInstance(&ci, nullptr, &m_impl->instance) != VK_SUCCESS || m_impl->instance == VK_NULL_HANDLE) {
+        return;
     }
 
-    // LNX-14: Detect Intel free VA-API driver missing AV1 media kernels via lightweight vainfo check
-    if (isIntelPrimary() && m_vaapiDriverHint.isEmpty()) {
-        const QString vainfo = QStandardPaths::findExecutable(QStringLiteral("vainfo"));
-        if (!vainfo.isEmpty()) {
-            QProcess vp;
-            vp.start(vainfo, {});
-            if (vp.waitForFinished(1200) && vp.exitStatus() == QProcess::NormalExit && vp.exitCode() == 0) {
-                const QString out = QString::fromUtf8(vp.readAllStandardOutput());
-                if (out.contains(QStringLiteral("iHD"), Qt::CaseInsensitive)
-                    && !out.contains(QStringLiteral("VAProfileAV1"), Qt::CaseInsensitive)) {
-                    m_vaapiDriverHint = QStringLiteral("检测到 Intel iHD 驱动未暴露 AV1 硬解（Debian/Ubuntu 需安装 intel-media-va-driver-non-free）");
-                }
+    uint32_t count = 0;
+    vkEnumeratePhysicalDevices(m_impl->instance, &count, nullptr);
+    if (count == 0) return;
+
+    std::vector<VkPhysicalDevice> devs(count);
+    vkEnumeratePhysicalDevices(m_impl->instance, &count, devs.data());
+
+    int bestScore = -1;
+    for (VkPhysicalDevice dev : devs) {
+        uint32_t extCount = 0;
+        vkEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> exts(extCount);
+        if (extCount > 0) {
+            vkEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, exts.data());
+        }
+        bool hasMemBudget = false;
+        bool hasPciBus = false;
+        for (const auto &e : exts) {
+            if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) hasMemBudget = true;
+            if (std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0) hasPciBus = true;
+        }
+
+        VkPhysicalDeviceIDProperties idProps{};
+        idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        VkPhysicalDeviceDriverProperties driverProps{};
+        driverProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        driverProps.pNext = &idProps;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &driverProps;
+        vkGetPhysicalDeviceProperties2(dev, &props2);
+
+        const auto &p = props2.properties;
+        const QByteArray uuid(reinterpret_cast<const char *>(idProps.deviceUUID), VK_UUID_SIZE);
+
+        VkPhysicalDeviceMemoryProperties memProps{};
+        vkGetPhysicalDeviceMemoryProperties(dev, &memProps);
+        uint64_t devLocalBytes = 0;
+        for (uint32_t i = 0; i < memProps.memoryHeapCount; ++i) {
+            if (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                devLocalBytes += memProps.memoryHeaps[i].size;
+            }
+        }
+
+        QVariantMap entry;
+        entry[QStringLiteral("name")] = QString::fromUtf8(p.deviceName);
+        entry[QStringLiteral("driver")] = QStringLiteral("%1 %2")
+                                              .arg(QString::fromUtf8(driverProps.driverName),
+                                                   QString::fromUtf8(driverProps.driverInfo))
+                                              .trimmed();
+        entry[QStringLiteral("apiVersion")] = QStringLiteral("Vulkan %1.%2")
+                                                  .arg(VK_API_VERSION_MAJOR(p.apiVersion))
+                                                  .arg(VK_API_VERSION_MINOR(p.apiVersion));
+        entry[QStringLiteral("discrete")] = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+        entry[QStringLiteral("vramTotalMB")] = static_cast<double>(devLocalBytes) / (1024.0 * 1024.0);
+        entry[QStringLiteral("memoryBudget")] = hasMemBudget;
+        entry[QStringLiteral("deviceUuid")] = QString::fromLatin1(uuid.toHex());
+        m_gpuList.append(entry);
+
+        int score = 0;
+        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
+        else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 700;
+        if (!m_gpuCaps.deviceUuid.isEmpty() && uuid == m_gpuCaps.deviceUuid) {
+            score += 20000;
+        } else if (m_gpuCaps.vendorId != 0 && p.vendorID == m_gpuCaps.vendorId
+                   && (m_gpuCaps.deviceId == 0 || p.deviceID == m_gpuCaps.deviceId)) {
+            score += 10000;
+        }
+
+        if (score > bestScore) {
+            bestScore = score;
+            m_impl->primaryDevice = dev;
+            m_impl->hasMemoryBudgetExt = hasMemBudget;
+            m_impl->primaryPciBusId.clear();
+            if (hasPciBus) {
+                VkPhysicalDeviceProperties2 pciProps2{};
+                pciProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                VkPhysicalDevicePCIBusInfoPropertiesEXT pciInfo{};
+                pciInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+                pciProps2.pNext = &pciInfo;
+                vkGetPhysicalDeviceProperties2(dev, &pciProps2);
+                m_impl->primaryPciBusId = QStringLiteral("%1:%2:%3.%4")
+                                              .arg(pciInfo.pciDomain, 4, 16, QLatin1Char('0'))
+                                              .arg(pciInfo.pciBus, 2, 16, QLatin1Char('0'))
+                                              .arg(pciInfo.pciDevice, 2, 16, QLatin1Char('0'))
+                                              .arg(pciInfo.pciFunction)
+                                              .toLatin1();
             }
         }
     }
+}
 
+void VulkanTelemetry::ensureInitialized() {
+    if (m_initialized) return;
+    m_initialized = true;
+
+    const GpuCapabilities probed = CapabilityProbe::probeGpu(
+        m_preferredVendorId, m_preferredDeviceId, m_preferredUuid);
+    applyProbedCapabilities(probed);
+    populateLiveVulkanHandle();
     refresh();
 }
 
-void VulkanTelemetry::syncActiveSceneGraphDevice(uint32_t vendorId, uint32_t deviceId, const QString &deviceName) {
-    if (vendorId == 0 && deviceName.isEmpty()) return;
+void VulkanTelemetry::syncActiveSceneGraphDevice(uint32_t vendorId,
+                                                 uint32_t deviceId,
+                                                 const QString &deviceName,
+                                                 const QByteArray &deviceUuid) {
+    if (vendorId == 0 && deviceName.isEmpty() && deviceUuid.isEmpty()) return;
     m_preferredVendorId = vendorId;
     m_preferredDeviceId = deviceId;
     m_preferredDeviceName = deviceName;
+    if (!deviceUuid.isEmpty()) {
+        m_preferredUuid = deviceUuid;
+    }
+
     if (!m_initialized) {
         m_primaryVendorId = vendorId;
-        if (!deviceName.isEmpty()) {
-            m_primaryGpuName = deviceName;
-        }
+        if (!deviceName.isEmpty()) m_primaryGpuName = deviceName;
         emit telemetryChanged();
         return;
     }
-    // If already initialized and a different GPU was picked on a hybrid laptop, align to Qt's active device
-    if (m_primaryVendorId != vendorId && m_impl && m_impl->instance != VK_NULL_HANDLE) {
-        uint32_t count = 0;
-        if (vkEnumeratePhysicalDevices(m_impl->instance, &count, nullptr) == VK_SUCCESS && count > 0) {
-            std::vector<VkPhysicalDevice> devs(count);
-            vkEnumeratePhysicalDevices(m_impl->instance, &count, devs.data());
-            for (VkPhysicalDevice d : devs) {
-                VkPhysicalDeviceProperties props{};
-                vkGetPhysicalDeviceProperties(d, &props);
-                if (props.vendorID == vendorId && (deviceId == 0 || props.deviceID == deviceId)) {
-                    m_impl->primaryDevice = d;
-                    m_primaryVendorId = props.vendorID;
-                    m_primaryGpuName = QString::fromUtf8(props.deviceName);
-                    refresh();
-                    return;
-                }
-            }
-        }
+
+    const bool uuidMismatch = (!deviceUuid.isEmpty() && m_gpuCaps.deviceUuid != deviceUuid);
+    const bool vendorMismatch = (vendorId != 0 && m_primaryVendorId != vendorId);
+    if (uuidMismatch || vendorMismatch) {
+        const GpuCapabilities probed = CapabilityProbe::probeGpu(
+            m_preferredVendorId, m_preferredDeviceId, m_preferredUuid,
+            m_gpuCaps.rhiBackend, m_gpuCaps.renderPath);
+        applyProbedCapabilities(probed);
+        populateLiveVulkanHandle();
+        refresh();
     }
 }
 
@@ -379,19 +339,16 @@ void VulkanTelemetry::refresh() {
 
     VkPhysicalDeviceMemoryProperties2 memProps2{};
     memProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
-
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budgetProps{};
     budgetProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
     if (m_impl->hasMemoryBudgetExt) {
         memProps2.pNext = &budgetProps;
     }
-
     vkGetPhysicalDeviceMemoryProperties2(m_impl->primaryDevice, &memProps2);
 
     uint64_t totalBytes = 0;
     uint64_t budgetBytes = 0;
     uint64_t usageBytes = 0;
-
     const auto &heaps = memProps2.memoryProperties;
     for (uint32_t i = 0; i < heaps.memoryHeapCount; ++i) {
         if (heaps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
@@ -412,10 +369,6 @@ void VulkanTelemetry::refresh() {
         m_vramUsedMB = 0.0;
     }
 
-    // VK_EXT_memory_budget heapBudget is ALREADY the remaining available budget for THIS process
-    // (already subtracting other processes' VRAM), while heapUsage is THIS process's Vulkan usage.
-    // When heapUsage < 1 MB (OpenGL + NVDEC/VAAPI playback), probe NVML / DRM sysfs for system-wide
-    // VRAM used and compute availableMB from totalMB - sysUsedMB (NEVER double-subtract from heapBudget!).
     m_usedIsSystemWide = false;
     if (m_vramUsedMB < 1.0) {
         double sysUsed = 0.0;
@@ -449,18 +402,11 @@ double VulkanTelemetry::computeAvailableVramMB(double totalMB, double budgetMB, 
         const double sysFree = std::max(0.0, totalMB - usedMB);
         return (budgetMB > 0.0) ? std::min(budgetMB, sysFree) : sysFree;
     }
-    // heapBudget is already available headroom (other processes already deducted), only deduct this process's heapUsage
     return std::max(0.0, budgetMB - usedMB);
 }
 
-bool VulkanTelemetry::supportsVulkanVideoCodec(const QString &codec) const {
-    if (!m_supportsVulkanVideo) return false;
-    const QString c = codec.trimmed().toLower();
-    if (c.contains(QStringLiteral("hevc")) || c.contains(QStringLiteral("h265"))) return m_supportsVkH265;
-    if (c.contains(QStringLiteral("av1"))) return m_supportsVkAv1;
-    if (c.contains(QStringLiteral("vp9"))) return m_supportsVkVp9;
-    if (c.contains(QStringLiteral("h264")) || c.contains(QStringLiteral("avc"))) return m_supportsVkH264;
-    return false;
+bool VulkanTelemetry::supportsVulkanVideoCodec(const QString &codec, int bitDepth) const {
+    return m_gpuCaps.vulkanVideo.supports(codec, bitDepth);
 }
 
 QVariantMap VulkanTelemetry::snapshot() const {
@@ -468,6 +414,9 @@ QVariantMap VulkanTelemetry::snapshot() const {
     out[QStringLiteral("initialized")] = m_initialized;
     out[QStringLiteral("primaryGpu")] = m_primaryGpuName;
     out[QStringLiteral("driver")] = m_driverInfo;
+    out[QStringLiteral("driverId")] = m_gpuCaps.driverIdName;
+    out[QStringLiteral("deviceUuid")] = m_gpuCaps.deviceUuidHex();
+    out[QStringLiteral("renderNode")] = m_gpuCaps.renderNode;
     out[QStringLiteral("apiVersion")] = m_vulkanApiVersion;
     out[QStringLiteral("vramUsedMB")] = m_vramUsedMB;
     out[QStringLiteral("vramBudgetMB")] = m_vramBudgetMB;
@@ -476,10 +425,13 @@ QVariantMap VulkanTelemetry::snapshot() const {
     out[QStringLiteral("vramUsageRatio")] = vramUsageRatio();
     out[QStringLiteral("budgetTier")] = m_budgetTier;
     out[QStringLiteral("supportsVulkanVideo")] = m_supportsVulkanVideo;
+    out[QStringLiteral("vulkanVideoCodecs")] = m_gpuCaps.vulkanVideo.toCodecList();
+    out[QStringLiteral("vaapiProfiles")] = m_gpuCaps.vaapiProfiles;
     out[QStringLiteral("supportsVkVp9")] = m_supportsVkVp9;
     out[QStringLiteral("supportsNvOpticalFlow")] = m_supportsNvOpticalFlow;
     out[QStringLiteral("supportsPresentTiming")] = m_supportsPresentTiming;
     out[QStringLiteral("dp4aSupported")] = m_dp4aSupported;
+    out[QStringLiteral("isSoftwareRasterizer")] = m_gpuCaps.isSoftwareRasterizer;
     out[QStringLiteral("heavyAiAllowed")] = m_heavyAiAllowed;
     out[QStringLiteral("gpus")] = m_gpuList;
     return out;

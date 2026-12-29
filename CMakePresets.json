@@ -1,0 +1,160 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base-ninja",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "base-ci",
+      "hidden": true,
+      "inherits": "base-ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUILD_TESTING": "ON",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+      }
+    },
+    {
+      "name": "dev",
+      "displayName": "Local Development (RelWithDebInfo + Tests)",
+      "inherits": "base-ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUILD_TESTING": "ON",
+        "ENABLE_NVOF_PLUGIN": "ON"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "Release Build (Optimized)",
+      "inherits": "base-ninja",
+      "binaryDir": "${sourceDir}/build-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "OFF",
+        "ENABLE_NVOF_PLUGIN": "ON"
+      }
+    },
+    {
+      "name": "asan-ubsan",
+      "displayName": "Debug + ASan/UBSan + NVOF Plugin",
+      "inherits": "base-ninja",
+      "binaryDir": "${sourceDir}/build-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BUILD_TESTING": "ON",
+        "ENABLE_NVOF_PLUGIN": "ON",
+        "ENABLE_SANITIZERS": "ON"
+      }
+    },
+    {
+      "name": "ci-qt67",
+      "displayName": "CI Qt 6.7 Floor (ccache + Tests)",
+      "inherits": "base-ci",
+      "binaryDir": "${sourceDir}/build-ci-qt67",
+      "cacheVariables": {
+        "ENABLE_NVOF_PLUGIN": "OFF"
+      }
+    },
+    {
+      "name": "ci-qt612",
+      "displayName": "CI Qt 6.12 Latest (ccache + Tests)",
+      "inherits": "base-ci",
+      "binaryDir": "${sourceDir}/build-ci-qt612",
+      "cacheVariables": {
+        "ENABLE_NVOF_PLUGIN": "OFF"
+      }
+    },
+    {
+      "name": "ci-headless",
+      "displayName": "CI Headless Matrix Build (ccache + Tests)",
+      "inherits": "base-ci",
+      "binaryDir": "${sourceDir}/build-ci-headless",
+      "cacheVariables": {
+        "ENABLE_NVOF_PLUGIN": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "asan-ubsan",
+      "configurePreset": "asan-ubsan"
+    },
+    {
+      "name": "ci-qt67",
+      "configurePreset": "ci-qt67"
+    },
+    {
+      "name": "ci-qt612",
+      "configurePreset": "ci-qt612"
+    },
+    {
+      "name": "ci-headless",
+      "configurePreset": "ci-headless"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "asan-ubsan",
+      "configurePreset": "asan-ubsan",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "ci-qt67",
+      "configurePreset": "ci-qt67",
+      "output": {
+        "outputOnFailure": true,
+        "outputJUnitFile": "${sourceDir}/build-ci-qt67/ctest-junit.xml"
+      }
+    },
+    {
+      "name": "ci-qt612",
+      "configurePreset": "ci-qt612",
+      "output": {
+        "outputOnFailure": true,
+        "outputJUnitFile": "${sourceDir}/build-ci-qt612/ctest-junit.xml"
+      }
+    },
+    {
+      "name": "ci-headless",
+      "configurePreset": "ci-headless",
+      "output": {
+        "outputOnFailure": true,
+        "outputJUnitFile": "${sourceDir}/build-ci-headless/ctest-junit.xml"
+      }
+    }
+  ]
+}

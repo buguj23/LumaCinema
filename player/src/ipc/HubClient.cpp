@@ -1798,6 +1798,111 @@ void HubClient::resolveAndPlay(const QString &path, double resumeSec, const QStr
                  });
 }
 
+void HubClient::resolveStream(const QString &path,
+                              int sourceId,
+                              bool preferProxy,
+                              bool liveStream,
+                              bool isAudio) {
+    const uint64_t seq = m_resolveStreamRequest.begin();
+    resolveStreamAsync(path, sourceId, preferProxy, liveStream, isAudio,
+                       [this, seq](const ResolvedStreamInfo &info) {
+                           if (!m_resolveStreamRequest.isCurrent(seq)) return;
+                           emit streamProxyResolved(info.toVariantMap());
+                       });
+}
+
+void HubClient::resolveStreamAsync(const QString &path,
+                                   int sourceId,
+                                   bool preferProxy,
+                                   bool liveStream,
+                                   bool isAudio,
+                                   std::function<void(const ResolvedStreamInfo &)> cb) {
+    if (!cb) return;
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) {
+        ResolvedStreamInfo info;
+        info.ok = false;
+        info.sourceId = sourceId;
+        info.error = QStringLiteral("Empty media path");
+        cb(info);
+        return;
+    }
+
+    const bool isHttp = trimmed.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)
+                        || trimmed.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive);
+    if (!isHttp) {
+        ResolvedStreamInfo info;
+        info.ok = true;
+        info.proxied = false;
+        info.sourceId = sourceId;
+        info.originalUrl = trimmed;
+        info.playUrl = trimmed;
+        info.cacheProfile = QStringLiteral("direct");
+        cb(info);
+        return;
+    }
+
+    const QVariantMap params{
+        {QStringLiteral("path"), trimmed},
+        {QStringLiteral("sourceId"), sourceId},
+        {QStringLiteral("preferProxy"), preferProxy},
+        {QStringLiteral("liveStream"), liveStream},
+        {QStringLiteral("isAudio"), isAudio},
+    };
+    callRpcAsync(QStringLiteral("sources.resolve_stream"), params, 8000,
+                 [this, trimmed, sourceId, cb = std::move(cb)](bool ok, const QVariantMap &res) mutable {
+                     if (ok && res.value(QStringLiteral("ok")).toBool()) {
+                         ResolvedStreamInfo info;
+                         info.ok = true;
+                         info.proxied = res.value(QStringLiteral("proxied")).toBool();
+                         info.sourceId = res.value(QStringLiteral("sourceId"), sourceId).toInt();
+                         info.originalUrl = trimmed;
+                         info.playUrl = res.value(QStringLiteral("playUrl"), trimmed).toString();
+                         if (info.playUrl.isEmpty()) info.playUrl = trimmed;
+                         for (const QVariant &v : res.value(QStringLiteral("httpHeaders")).toList()) {
+                             info.httpHeaders << v.toString();
+                         }
+                         info.cacheProfile = res.value(QStringLiteral("cacheProfile")).toString();
+                         info.contentType = res.value(QStringLiteral("contentType")).toString();
+                         if (res.contains(QStringLiteral("totalSize")) && !res.value(QStringLiteral("totalSize")).isNull()) {
+                             info.totalSize = res.value(QStringLiteral("totalSize")).toLongLong();
+                         }
+                         info.supportsRanges = res.value(QStringLiteral("supportsRanges")).toBool();
+                         info.proxyToken = res.value(QStringLiteral("proxyToken")).toString();
+                         cb(info);
+                         return;
+                     }
+
+                     // Graceful fallback to legacy `sources.resolve_headers` if talking to an older hub
+                     // or if stream probe failed, so remote playback never breaks.
+                     callRpcAsync(QStringLiteral("sources.resolve_headers"),
+                                  {{QStringLiteral("path"), trimmed}, {QStringLiteral("sourceId"), sourceId}}, 4000,
+                                  [trimmed, sourceId, cb = std::move(cb)](bool hdrOk, const QVariantMap &hdrRes) {
+                                      ResolvedStreamInfo info;
+                                      info.ok = true;
+                                      info.proxied = false;
+                                      info.sourceId = hdrOk ? hdrRes.value(QStringLiteral("sourceId"), sourceId).toInt() : sourceId;
+                                      info.originalUrl = trimmed;
+                                      info.playUrl = trimmed;
+                                      info.cacheProfile = QStringLiteral("direct-fallback");
+                                      if (hdrOk) {
+                                          for (const QVariant &v : hdrRes.value(QStringLiteral("httpHeaders")).toList()) {
+                                              info.httpHeaders << v.toString();
+                                          }
+                                      }
+                                      cb(info);
+                                  });
+                 });
+}
+
+void HubClient::releaseStream(const QString &proxyToken) {
+    const QString clean = proxyToken.trimmed();
+    if (clean.isEmpty()) return;
+    callRpcAsync(QStringLiteral("sources.release_stream"),
+                 {{QStringLiteral("proxyToken"), clean}}, 3000,
+                 [](bool, const QVariantMap &) {});
+}
+
 void HubClient::importIptv(const QString &sourceOrContent) {
     if (sourceOrContent.trimmed().isEmpty()) return;
     callRpcAsync(QStringLiteral("iptv.import"), {{QStringLiteral("source"), sourceOrContent.trimmed()}}, 20000,

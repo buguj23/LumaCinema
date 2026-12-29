@@ -7,12 +7,22 @@
 #include "backend/PlaybackSession.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
+#include "core/PipelineDiagnostics.hpp"
 #include "core/SafeDispatch.hpp"
+#include "core/WaylandNativeBridge.hpp"
+#include "display/VideoViewportItem.hpp"
 #include "gpu/VulkanTelemetry.hpp"
+#include "sync/AvSyncArbiter.hpp"
+#include "sync/CacheBudgetPolicy.hpp"
+#include "video/ColorPipelineController.hpp"
+#include "video/DecodePolicyEngine.hpp"
+#include "video/FramePacer.hpp"
+#include "video/ShaderChainManager.hpp"
 
 #include <QElapsedTimer>
 #include <QHash>
 #include <QObject>
+#include <QPointer>
 #include <QRectF>
 #include <QString>
 #include <QStringList>
@@ -29,6 +39,8 @@ struct mpv_handle;
 class QTimer;
 
 namespace luma {
+
+class HubClient;
 
 // Lock-guarded render-thread frame-interval ring buffer shared with MpvRhiRenderer.
 // Records CPU clocks near the end of render(), keeps the last 300 intervals, and ignores
@@ -153,6 +165,12 @@ class MpvPlayerController : public QObject {
     Q_PROPERTY(bool hasActiveEnhancement READ hasActiveEnhancement NOTIFY enhanceChanged)
     Q_PROPERTY(bool postShaderNeeded READ postShaderNeeded NOTIFY enhanceChanged)
     Q_PROPERTY(bool hdrSubtitleDim READ hdrSubtitleDim WRITE setHdrSubtitleDim NOTIFY enhanceChanged)
+    Q_PROPERTY(bool sdrEscapeOverride READ sdrEscapeOverride WRITE setSdrEscapeOverride NOTIFY colorManagementChanged)
+    Q_PROPERTY(bool zeroCopyScanout READ zeroCopyScanout NOTIFY bitrateChanged)
+    Q_PROPERTY(QString interopSyncMode READ interopSyncMode NOTIFY backendChanged)
+    Q_PROPERTY(int fboCopiesPerFrame READ fboCopiesPerFrame NOTIFY backendChanged)
+    Q_PROPERTY(int activeDecodeTier READ activeDecodeTier NOTIFY mediaInfoChanged)
+    Q_PROPERTY(double presentationRefreshHz READ presentationRefreshHz NOTIFY bitrateChanged)
 
     // Picture geometry, full subtitle style panel, delays & queue
     Q_PROPERTY(QRectF videoRect READ videoRect NOTIFY videoRectChanged)
@@ -312,6 +330,12 @@ public:
     bool hasActiveEnhancement() const;
     bool postShaderNeeded() const;
     bool hdrSubtitleDim() const { return m_hdrSubtitleDim; }
+    bool sdrEscapeOverride() const { return m_sdrEscapeOverride; }
+    bool zeroCopyScanout() const { return m_framePacer.stats().zeroCopyScanout; }
+    QString interopSyncMode() const;
+    int fboCopiesPerFrame() const;
+    int activeDecodeTier() const { return static_cast<int>(m_decodePolicy.lastPlan().activeTier); }
+    double presentationRefreshHz() const { return m_framePacer.stats().presentationRefreshHz; }
 
     QRectF videoRect() const { return m_videoRect; }
     QString aspectMode() const { return m_aspectMode; }
@@ -495,6 +519,22 @@ public:
     Q_INVOKABLE void setSdrToHdrPeak(int nits);
     Q_INVOKABLE void setHdrSaturation(int pct);
     Q_INVOKABLE void setHdrSubtitleDim(bool enabled);
+    Q_INVOKABLE void setSdrEscapeOverride(bool enabled);
+    Q_INVOKABLE void attachViewport(QObject *viewportObj);
+
+    // Bottom-layer Wave 2B integration hooks
+    void setHubClient(HubClient *hub) { m_hubClient = hub; }
+    void setWaylandBridge(WaylandNativeBridge *bridge);
+    void setEnvironmentCapabilities(const EnvironmentCapabilities &env) { m_envCaps = env; }
+    FramePacer *framePacer() { return &m_framePacer; }
+    AvSyncArbiter *syncArbiter() { return &m_syncArbiter; }
+    DecodePolicyEngine *decodePolicy() { return &m_decodePolicy; }
+    uint64_t decodedFrameCount() const;
+    PipelineDiagnosticReport collectDiagnosticsReport(const QJsonObject &desktopSection = QJsonObject{},
+                                                      int64_t startupMs = 0,
+                                                      int64_t firstFrameMs = -1,
+                                                      int qmlErrorCount = 0) const;
+    Q_INVOKABLE QVariantMap inspectPipeline() const;
 
     // Custom GLSL Shader Manager & A-B Loop
     Q_INVOKABLE void refreshCustomShaders();
@@ -548,6 +588,7 @@ signals:
     void playbackFinished(const QString &path, double position, double duration, int sourceId);
     void queueRemoteItemRequested(const QString &path, const QString &title, int sourceId);
     void closePlayerRequested();
+    void firstFrameRendered();
 
 private slots:
     void drainMpvEvents();
@@ -579,6 +620,10 @@ private:
     void refreshTracksAndChapters();
     void refreshVideoRect();
     void applyHwDecRouting(const QString &codec);
+    void loadMediaDirectToMpv(const PlaybackSession::Request &req);
+    StreamAudioSpec buildCurrentStreamAudioSpec() const;
+    VideoStreamSpec buildCurrentVideoStreamSpec() const;
+    ColorPipelineDecision computeColorDecision(bool surfaceSupportsHdr) const;
     QString buildDirectShaderOpts() const;
     static bool isAudioPath(const QString &path);
     static bool detectLiveUrl(const QString &path);
@@ -596,9 +641,25 @@ private:
     VulkanTelemetry *m_vulkan = nullptr;
     PipeWireController *m_pipewire = nullptr;
     DisplayColorProbe *m_displayColor = nullptr;
+    HubClient *m_hubClient = nullptr;
+    QPointer<WaylandNativeBridge> m_waylandBridge;
+    QPointer<VideoViewportItem> m_viewportItem;
     DirectHdrLauncher *m_directLauncher = nullptr;
     std::shared_ptr<SafeEmitter<MpvPlayerController>> m_emitter;
     std::shared_ptr<FrameTimingBuffer> m_timingBuf;
+    DecodePolicyEngine m_decodePolicy;
+    FramePacer m_framePacer;
+    AvSyncArbiter m_syncArbiter;
+    EnvironmentCapabilities m_envCaps;
+    AudioRoutePlan m_lastAudioRoute;
+    DspCompileResult m_lastDspCompile;
+    SyncDecision m_lastSyncDecision;
+    ColorPipelineDecision m_lastColorDecision;
+    int m_lastCacheBudgetMB = 64;
+    QString m_activeProxyToken;
+    std::atomic<uint64_t> m_presentedFrames{0};
+    bool m_firstFrameEmittedForLoad = false;
+    bool m_sdrEscapeOverride = false;
     std::atomic<int> m_embeddedBackendKind{0}; // 0 pending, 1 Vulkan dma-buf, 2 OpenGL FBO, 3 other
 
     bool m_engineActive = false;

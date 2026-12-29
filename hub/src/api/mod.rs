@@ -2044,6 +2044,112 @@ async fn dispatch_rpc_value(
                     .unwrap_or((0, Vec::new()));
             json!({ "ok": true, "sourceId": resolved_sid, "httpHeaders": headers })
         }
+        "sources.resolve_stream" => {
+            let path = params
+                .get("path")
+                .or_else(|| params.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let source_id = params.get("sourceId").and_then(Value::as_i64).unwrap_or(0);
+            let prefer_proxy = params
+                .get("preferProxy")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let live_hint = params
+                .get("liveStream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let audio_hint = params
+                .get("isAudio")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let db_c = db.clone();
+            let path_for_hdrs = path.clone();
+            let (resolved_sid, headers) = tokio::task::spawn_blocking(move || {
+                db_c.resolve_headers_for_url(&path_for_hdrs, source_id)
+            })
+            .await
+            .unwrap_or((source_id, Vec::new()));
+
+            match vfs::resolve_playback_stream(
+                &path,
+                resolved_sid,
+                headers,
+                prefer_proxy,
+                live_hint,
+                audio_hint,
+            )
+            .await
+            {
+                Ok(handle) => json!({
+                    "ok": true,
+                    "sourceId": handle.source_id,
+                    "playUrl": handle.play_url,
+                    "httpHeaders": handle.http_headers,
+                    "proxied": handle.proxied,
+                    "cacheProfile": handle.cache_profile,
+                    "contentType": handle.content_type,
+                    "totalSize": handle.total_size,
+                    "supportsRanges": handle.supports_ranges,
+                    "proxyToken": handle.proxy_token
+                }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
+        "sources.release_stream" => {
+            let token = params
+                .get("proxyToken")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if token.is_empty() {
+                json!({ "ok": false, "released": false, "error": "Missing proxyToken" })
+            } else {
+                match crate::media_io::stream_proxy::shared_stream_proxy().await {
+                    Ok(proxy) => {
+                        let released = proxy.unregister(&token).await;
+                        json!({ "ok": true, "released": released })
+                    }
+                    Err(e) => json!({ "ok": false, "released": false, "error": e }),
+                }
+            }
+        }
+        "sources.proxy_stats" => {
+            let token = params
+                .get("proxyToken")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            match crate::media_io::stream_proxy::shared_stream_proxy().await {
+                Ok(proxy) => {
+                    let active = proxy.active_stream_count().await;
+                    if !token.is_empty()
+                        && let Some((profile, st)) = proxy.stream_stats(&token).await
+                    {
+                        json!({
+                            "ok": true,
+                            "activeStreams": active,
+                            "cacheProfile": profile,
+                            "cacheHits": st.cache_hits,
+                            "cacheMisses": st.cache_misses,
+                            "dedupedWaits": st.deduped_waits,
+                            "upstreamFetches": st.upstream_fetches,
+                            "cancelledPrefetches": st.cancelled_prefetches,
+                            "cachedBytes": st.cached_bytes,
+                            "cachedChunks": st.cached_chunks,
+                            "audioPreloaded": st.audio_preloaded
+                        })
+                    } else {
+                        json!({ "ok": true, "activeStreams": active })
+                    }
+                }
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        }
         "iptv.list" => {
             let group = params
                 .get("group")
@@ -3553,6 +3659,232 @@ mod tests {
         assert_eq!(hit["posterPath"], "/thumbs/film_011.jpg");
         assert_eq!(hit["accentColor"], "#22c55e");
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sources_resolve_stream_proxies_authenticated_range_and_bypasses_hls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "luma_api_resolve_stream_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
+        let td = dir.join("thumbs");
+        let mcp = McpRuntimeInfo {
+            endpoint: "http://127.0.0.1:0/mcp".into(),
+            token_path: dir.join("tok").to_string_lossy().into(),
+            token: "tok".into(),
+            read_only: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Start a mock WebDAV/HTTP server requiring Basic auth (alice:StreamSecret42 -> Basic YWxpY2U6U3RyZWFtU2VjcmV0NDI=)
+        let payload: Vec<u8> = (0..(24 * 1024))
+            .map(|i| ((i * 5 + 3) % 256) as u8)
+            .collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = listener.local_addr().unwrap().port();
+        let data_bg = Arc::new(payload.clone());
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let data_c = Arc::clone(&data_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = s.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let method = first.split_whitespace().next().unwrap_or("GET");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    let expected_auth = "Basic YWxpY2U6U3RyZWFtU2VjcmV0NDI=";
+                    let has_auth = req.lines().any(|l| {
+                        l.split_once(':').is_some_and(|(k, v)| {
+                            k.eq_ignore_ascii_case("authorization") && v.trim() == expected_auth
+                        })
+                    });
+                    if method == "PROPFIND" {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if !has_auth {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let ct = if path.ends_with(".flac") {
+                        "audio/flac"
+                    } else {
+                        "video/x-matroska"
+                    };
+                    let total = data_c.len();
+                    if method == "HEAD" {
+                        let r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(r.as_bytes()).await;
+                        return;
+                    }
+                    let range_hdr = req.lines().find_map(|l| {
+                        l.split_once(':').and_then(|(k, v)| {
+                            k.eq_ignore_ascii_case("range")
+                                .then(|| v.trim().to_string())
+                        })
+                    });
+                    if let Some(rh) = range_hdr
+                        && let Ok(spec) =
+                            crate::media_io::stream_proxy::parse_single_byte_range(&rh)
+                    {
+                        let (st, en) = match spec {
+                            crate::media_io::stream_proxy::ByteRangeSpec::Bounded(a, b) => {
+                                (a as usize, (b as usize).min(total - 1))
+                            }
+                            crate::media_io::stream_proxy::ByteRangeSpec::FromStart(a) => {
+                                (a as usize, total - 1)
+                            }
+                            crate::media_io::stream_proxy::ByteRangeSpec::Suffix(n) => {
+                                (total.saturating_sub(n as usize), total - 1)
+                            }
+                        };
+                        let slice = &data_c[st..=en];
+                        let r = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nContent-Range: bytes {st}-{en}/{total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = s.write_all(r.as_bytes()).await;
+                        let _ = s.write_all(slice).await;
+                    }
+                });
+            }
+        });
+
+        let add = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "sources.add",
+                "params": {
+                    "name": "Proxy Test NAS",
+                    "protocol": "webdav",
+                    "url": format!("http://127.0.0.1:{up_port}/dav"),
+                    "username": "alice",
+                    "secret": "StreamSecret42"
+                }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(add["result"]["ok"], true);
+        let sid = add["result"]["id"].as_i64().unwrap();
+
+        // 1. Seekable video stream -> proxied over loopback with ZERO auth headers exposed!
+        let vid = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "sources.resolve_stream",
+                "params": {
+                    "path": format!("http://127.0.0.1:{up_port}/dav/Movie.mkv"),
+                    "sourceId": sid
+                }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(vid["result"]["ok"], true);
+        assert_eq!(vid["result"]["proxied"], true);
+        assert_eq!(vid["result"]["cacheProfile"], "video-range");
+        assert_eq!(vid["result"]["httpHeaders"].as_array().unwrap().len(), 0);
+        let play_url = vid["result"]["playUrl"].as_str().unwrap();
+        assert!(play_url.starts_with("http://127.0.0.1:"));
+        assert!(play_url.ends_with("/Movie.mkv"));
+
+        // Fetch Range directly from loopback proxy with NO Authorization header -> succeeds!
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(play_url)
+            .header("Range", "bytes=1024-3071")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(&resp.bytes().await.unwrap()[..], &payload[1024..=3071]);
+
+        // 2. Pure-audio FLAC stream -> selects bounded audio-ram-preload profile!
+        let aud = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "sources.resolve_stream",
+                "params": {
+                    "path": format!("http://127.0.0.1:{up_port}/dav/HiRes.flac"),
+                    "sourceId": sid
+                }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(aud["result"]["ok"], true);
+        assert_eq!(aud["result"]["proxied"], true);
+        assert_eq!(aud["result"]["cacheProfile"], "audio-ram-preload");
+
+        // 3. HLS manifest (.m3u8) -> bypasses proxy cleanly (`proxied: false`)
+        let hls = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "sources.resolve_stream",
+                "params": {
+                    "path": format!("http://127.0.0.1:{up_port}/dav/live/master.m3u8"),
+                    "sourceId": sid
+                }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(hls["result"]["ok"], true);
+        assert_eq!(hls["result"]["proxied"], false);
+        assert_eq!(hls["result"]["cacheProfile"], "direct-live");
+
+        // Cleanup registered proxy tokens
+        if let Ok(proxy) = crate::media_io::stream_proxy::shared_stream_proxy().await {
+            if let Some(t) = vid["result"]["proxyToken"].as_str() {
+                proxy.unregister(t).await;
+            }
+            if let Some(t) = aud["result"]["proxyToken"].as_str() {
+                proxy.unregister(t).await;
+            }
+        }
+        srv.abort();
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

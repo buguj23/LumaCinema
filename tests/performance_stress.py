@@ -171,6 +171,39 @@ def ffmpeg(args):
     subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args], check=True, timeout=120, stdin=subprocess.DEVNULL)
 
 
+def detect_qt_version():
+    candidates = []
+    for env_key in ("QT_DIR", "Qt6_DIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            p = Path(raw)
+            for base in (p, p.parent.parent.parent):
+                candidates.extend([base / "bin" / "qmake6", base / "bin" / "qmake"])
+    for raw_prefix in os.environ.get("CMAKE_PREFIX_PATH", "").split(os.pathsep):
+        raw_prefix = raw_prefix.strip()
+        if raw_prefix:
+            p = Path(raw_prefix)
+            candidates.extend([p / "bin" / "qmake6", p / "bin" / "qmake"])
+    for name in ("qmake6", "qmake"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+    candidates.extend([Path("/usr/lib/qt6/bin/qmake"), Path("/usr/lib/x86_64-linux-gnu/qt6/bin/qmake")])
+    seen = set()
+    for cand in candidates:
+        s = str(cand)
+        if s in seen or not cand.is_file() or not os.access(cand, os.X_OK):
+            continue
+        seen.add(s)
+        try:
+            ver = subprocess.check_output([s, "-query", "QT_VERSION"], text=True, timeout=5).strip()
+            if ver:
+                return ver
+        except Exception:
+            continue
+    return "unknown"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "tests/artifacts/performance")
@@ -184,7 +217,7 @@ def main():
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    report = {"started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(), "environment": {"platform": platform.platform(), "logical_cpus": os.cpu_count(), "qt": subprocess.check_output(["qmake6", "-query", "QT_VERSION"], text=True).strip()}, "method": "closed-loop persistent Unix RPC; client JSON decode included; synthetic catalog; shared poster; real ffmpeg scan/playback", "scenarios": [], "checks": []}
+    report = {"started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(), "environment": {"platform": platform.platform(), "logical_cpus": os.cpu_count(), "qt": detect_qt_version()}, "method": "closed-loop persistent Unix RPC; client JSON decode included; synthetic catalog; shared poster; real ffmpeg scan/playback", "scenarios": [], "checks": []}
     sandbox = Path(tempfile.mkdtemp(prefix="luma_perf_"))
     processes = []
     logs = []

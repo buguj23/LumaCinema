@@ -1,0 +1,570 @@
+#include "audio/AudioCapabilityProbe.hpp"
+#include "audio/AudioOutputArbiter.hpp"
+#include "audio/AudioTypes.hpp"
+#include "audio/dsp/AudioDspPipeline.hpp"
+#include "audio/dsp/CamillaDspManager.hpp"
+#include "audio/dsp/DspConfig.hpp"
+#include "core/DisplayColorProbe.hpp"
+#include "core/HwDecRouter.hpp"
+#include "core/PipelineDiagnostics.hpp"
+#include "core/WaylandNativeBridge.hpp"
+#include "display/HeadlessDisplayAdapter.hpp"
+#include "gpu/VulkanTelemetry.hpp"
+#include "platform/CapabilityProbe.hpp"
+#include "platform/IdleInhibitCoordinator.hpp"
+#include "sync/AvSyncArbiter.hpp"
+#include "sync/CacheBudgetPolicy.hpp"
+#include "video/ColorPipelineController.hpp"
+#include "video/DecodePolicyEngine.hpp"
+#include "video/FramePacer.hpp"
+#include "video/ShaderChainManager.hpp"
+
+#include <QCoreApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+
+#include <cmath>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+void expect(bool cond, const char *desc) {
+    if (cond) {
+        ++g_passed;
+    } else {
+        ++g_failed;
+        std::cerr << "[FAIL] " << desc << std::endl;
+    }
+}
+
+using namespace luma;
+
+void testCapabilityProbeAndJson() {
+    const EnvironmentCapabilities env = CapabilityProbe::probeEnvironment(QStringLiteral("offscreen"), false);
+    expect(!env.kernel.isEmpty(), "CapabilityProbe::probeEnvironment detects kernel version");
+    expect(env.displayServer == DisplayServerKind::Offscreen && env.isOffscreen(),
+           "CapabilityProbe classifies explicit offscreen QPA platform");
+    const QJsonObject envJson = env.toJson();
+    expect(envJson.contains(QStringLiteral("distro"))
+               && envJson.contains(QStringLiteral("kernel"))
+               && envJson.contains(QStringLiteral("sandboxKind"))
+               && envJson.contains(QStringLiteral("qpaPlatform"))
+               && envJson.contains(QStringLiteral("displayServer"))
+               && envJson.contains(QStringLiteral("desktop")),
+           "EnvironmentCapabilities::toJson exposes all ADR-001 env keys");
+
+    VulkanVideoCodecCaps vkCaps;
+    vkCaps.h264 = true;
+    vkCaps.hevc10 = true;
+    vkCaps.av1_10 = true;
+    vkCaps.vp9_8 = true;
+    expect(vkCaps.supports(QStringLiteral("h264"), 8) && !vkCaps.supports(QStringLiteral("h264"), 10),
+           "VulkanVideoCodecCaps distinguishes H.264 8-bit vs Hi10P");
+    expect(vkCaps.supports(QStringLiteral("hevc"), 10) && vkCaps.supports(QStringLiteral("av1"), 10),
+           "VulkanVideoCodecCaps reports HEVC 10-bit and AV1 10-bit");
+    expect(vkCaps.supports(QStringLiteral("vp9"), 8) && !vkCaps.supports(QStringLiteral("vp9"), 10),
+           "VulkanVideoCodecCaps distinguishes VP9 8-bit vs 10-bit");
+
+    const GpuCapabilities gpu = CapabilityProbe::probeGpu();
+    const QJsonObject gpuJson = gpu.toJson();
+    expect(gpuJson.contains(QStringLiteral("vulkanDevice"))
+               && gpuJson.contains(QStringLiteral("driverId"))
+               && gpuJson.contains(QStringLiteral("deviceUuid"))
+               && gpuJson.contains(QStringLiteral("renderNode"))
+               && gpuJson.contains(QStringLiteral("vulkanVideoCodecs"))
+               && gpuJson.contains(QStringLiteral("vaapiProfiles"))
+               && gpuJson.contains(QStringLiteral("isSoftwareRasterizer")),
+           "GpuCapabilities::toJson exposes all ADR-001 gpu keys");
+}
+
+void testDecodePolicyEngineAndQuirks() {
+    // 1. AMD RADV AV1/VP9 prefers Tier 0 Vulkan Video (sidesteps Mesa 26.2/26.3 VA-API color shift)
+    GpuCapabilities radv;
+    radv.vendorId = 0x1002u;
+    radv.driverIdName = QStringLiteral("radv");
+    radv.vulkanVideo.av1_10 = true;
+    radv.vulkanVideo.vp9_8 = true;
+    radv.vaapiAvailable = true;
+    radv.vaapiProfiles = {QStringLiteral("AV1Profile0"), QStringLiteral("VP9Profile0"), QStringLiteral("HEVCMain10")};
+
+    DecodePolicyRequest req;
+    req.hwdecEnabled = true;
+    req.renderApi = RenderApiTarget::VulkanNative;
+    req.stream.codec = QStringLiteral("av1");
+    req.stream.bitDepth = 10;
+    const DecodePlan radvAv1 = DecodePolicyEngine::plan(radv, req);
+    expect(radvAv1.activeTier == DecodeTier::Tier0ZeroCopySameApi
+               && radvAv1.primaryBackend == QLatin1String("vulkan")
+               && radvAv1.quirkId == QLatin1String("radv-prefer-vkvideo-av1-vp9"),
+           "RADV AV1 10-bit prefers Tier 0 Vulkan Video over VA-API");
+
+    // 2. Intel Xe2/Xe3 VVC (H.266) routes to VA-API iHD VVCMain10
+    GpuCapabilities intel;
+    intel.vendorId = 0x8086u;
+    intel.driverIdName = QStringLiteral("anv");
+    intel.vaapiAvailable = true;
+    intel.vaapiProfiles = {QStringLiteral("H264High"), QStringLiteral("HEVCMain10"), QStringLiteral("VVCMain10")};
+    req.stream.codec = QStringLiteral("vvc");
+    req.stream.bitDepth = 10;
+    const DecodePlan intelVvc = DecodePolicyEngine::plan(intel, req);
+    expect(intelVvc.primaryBackend == QLatin1String("vaapi")
+               && intelVvc.quirkId == QLatin1String("intel-vvc-vaapi"),
+           "Intel VVC (H.266) routes cleanly to verified VA-API iHD VVCMain10");
+
+    // 3. Mesa NVK: H.264 8-bit Vulkan Video allowed; HEVC/AV1/VP9 demoted cleanly to SW
+    GpuCapabilities nvk;
+    nvk.vendorId = 0x10DEu;
+    nvk.driverIdName = QStringLiteral("nvk");
+    nvk.vulkanVideo.h264 = true;
+    req.stream.codec = QStringLiteral("h264");
+    req.stream.bitDepth = 8;
+    const DecodePlan nvkH264 = DecodePolicyEngine::plan(nvk, req);
+    expect(nvkH264.primaryBackend == QLatin1String("vulkan") && nvkH264.quirkId == QLatin1String("nvk-h264-only"),
+           "Mesa NVK allows verified H.264 Vulkan Video");
+    req.stream.codec = QStringLiteral("hevc");
+    req.stream.bitDepth = 10;
+    const DecodePlan nvkHevc = DecodePolicyEngine::plan(nvk, req);
+    expect(nvkHevc.activeTier == DecodeTier::Tier3Software && nvkHevc.mpvHwdecOption == QLatin1String("no"),
+           "Mesa NVK demotes unsupported HEVC cleanly to SW decode");
+
+    // 4. NVIDIA proprietary: H.264 -> NVDEC, never VA-API, OpenGL fallback -> SW
+    GpuCapabilities nv;
+    nv.vendorId = 0x10DEu;
+    nv.driverIdName = QStringLiteral("nvidia_proprietary");
+    nv.nvdecAvailable = true;
+    nv.vulkanVideo.h264 = true;
+    nv.vulkanVideo.hevc10 = true;
+    req.stream.codec = QStringLiteral("h264");
+    req.stream.bitDepth = 8;
+    const DecodePlan nvH264 = DecodePolicyEngine::plan(nv, req);
+    expect(nvH264.primaryBackend == QLatin1String("nvdec")
+               && !nvH264.mpvHwdecOption.contains(QStringLiteral("vaapi"))
+               && nvH264.quirkId == QLatin1String("nvidia-vk-h264"),
+           "NVIDIA H.264 routes to NVDEC and never emits vaapi");
+
+    req.renderApi = RenderApiTarget::OpenGlFallback;
+    req.stream.codec = QStringLiteral("hevc");
+    const DecodePlan nvGlFallback = DecodePolicyEngine::plan(nv, req);
+    expect(nvGlFallback.activeTier == DecodeTier::Tier3Software && nvGlFallback.mpvHwdecOption == QLatin1String("no"),
+           "NVIDIA under OpenGL QRhi fallback disables NVDEC to avoid corruption");
+
+    // 5. ARM SoC (Turnip/PanVK/V3DV) V4L2-stateless DMABUF
+    GpuCapabilities arm;
+    arm.driverIdName = QStringLiteral("turnip");
+    arm.v4l2DecodeAvailable = true;
+    req.renderApi = RenderApiTarget::VulkanNative;
+    req.stream.codec = QStringLiteral("h264");
+    const DecodePlan armPlan = DecodePolicyEngine::plan(arm, req);
+    expect(armPlan.primaryBackend == QLatin1String("drm")
+               && armPlan.mpvHwdecOption.contains(QStringLiteral("v4l2m2m")),
+           "ARM SoC prefers V4L2-stateless / DRM DMABUF decode");
+
+    // 6. Software rasterizer (lavapipe / Asahi M3 / CI) -> clean Tier 3 SW
+    GpuCapabilities lava;
+    lava.driverIdName = QStringLiteral("lavapipe");
+    lava.isSoftwareRasterizer = true;
+    const DecodePlan lavaPlan = DecodePolicyEngine::plan(lava, req);
+    expect(lavaPlan.activeTier == DecodeTier::Tier3Software && lavaPlan.mpvHwdecOption == QLatin1String("no"),
+           "Software rasterizer (lavapipe) plans Tier 3 SW cleanly");
+
+    // 7. Runtime DecodeFallbackWatchdog multi-step demotion Tier 0 -> 1 -> 2 -> 3
+    DecodePolicyEngine watchdog;
+    req.renderApi = RenderApiTarget::VulkanNative;
+    req.stream.codec = QStringLiteral("av1");
+    req.stream.bitDepth = 10;
+    const DecodePlan p0 = watchdog.selectForStream(radv, req);
+    expect(p0.primaryBackend == QLatin1String("vulkan"), "Watchdog starts at Tier 0 vulkan");
+    const DecodePlan p1 = watchdog.demoteOnFailure(radv, req, p0.primaryBackend, QStringLiteral("vk_decode_init_err"));
+    expect(p1.primaryBackend == QLatin1String("vaapi"), "Watchdog demotes vulkan -> Tier 1 vaapi");
+    const DecodePlan p2 = watchdog.demoteOnFailure(radv, req, p1.primaryBackend, QStringLiteral("vaapi_dmabuf_err"));
+    expect(p2.activeTier == DecodeTier::Tier2HwCopyBack, "Watchdog demotes vaapi -> Tier 2 copy-back");
+    const DecodePlan p3 = watchdog.demoteOnFailure(radv, req, p2.primaryBackend, QStringLiteral("copy_err"));
+    const DecodePlan p4 = (p3.activeTier == DecodeTier::Tier3Software)
+                              ? p3
+                              : watchdog.demoteOnFailure(radv, req, p3.primaryBackend, QStringLiteral("copy2_err"));
+    expect(p4.activeTier == DecodeTier::Tier3Software && p4.mpvHwdecOption == QLatin1String("no"),
+           "Watchdog ultimately demotes cleanly to Tier 3 SW decode");
+    expect(watchdog.fallbackEvents().size() >= 3 && watchdog.fallbackEventsJson().size() >= 3,
+           "Watchdog records complete fallback event ledger for telemetry JSON");
+
+    // 8. HwDecRouter backward-compat facade
+    expect(HwDecRouter::normalizeActiveName(QStringLiteral("no")) == QLatin1String("software")
+               && HwDecRouter::displayLabel(QStringLiteral("no")) == QStringLiteral("软件解码")
+               && HwDecRouter::displayLabel(QStringLiteral("vulkan")) == QStringLiteral("Vulkan 硬解"),
+           "HwDecRouter facade delegates P2-08 normalizers to DecodePolicyEngine");
+}
+
+void testColorPipelineController() {
+    ColorDisplayInput disp;
+    disp.isWayland = true;
+    disp.compositorManagesColor = true;
+    disp.displayHdrCapable = true;
+    disp.sourceKind = QStringLiteral("wayland_cm_v1");
+    disp.detectedGamut = QStringLiteral("display-p3");
+    disp.maxLuminanceNits = 1000.0;
+
+    VideoStreamSpec hdr;
+    hdr.isHdr = true;
+    hdr.gamma = QStringLiteral("pq");
+    hdr.hdrFormat = QStringLiteral("HDR10");
+
+    ColorUserSettings user;
+    user.displayColorMode = QStringLiteral("auto");
+    user.toneMapping = QStringLiteral("spline");
+    user.gamutMapping = QStringLiteral("perceptual");
+    user.hdrSubtitleDim = true;
+
+    // 1. Native Wayland HDR passthrough
+    const ColorPipelineDecision hdrPass = ColorPipelineController::resolve(disp, hdr, user, true, true);
+    expect(hdrPass.hdrPassThroughActive && hdrPass.noDoubleIccInvariant && hdrPass.iccProfilePath.isEmpty()
+               && hdrPass.subHdrPeak == QLatin1String("sdr") && hdrPass.transfer == QLatin1String("pq"),
+           "ColorPipelineController enables Wayland HDR passthrough with zero double-ICC and SDR subtitle cap");
+
+    // 2. SDR escape override (Intel experimental HDR / NVIDIA Gamescope HDR guard)
+    user.sdrEscapeOverride = true;
+    const ColorPipelineDecision escaped = ColorPipelineController::resolve(disp, hdr, user, true, true);
+    expect(!escaped.hdrPassThroughActive && escaped.noDoubleIccInvariant
+               && escaped.targetColorspaceHint == QLatin1String("no"),
+           "ColorPipelineController honors sdrEscapeOverride even when compositor advertises HDR");
+
+    // 3. Embedded legacy vo_gpu tone/gamut normalization + single-pass SDR->HDR guard
+    user.sdrEscapeOverride = false;
+    user.sdrToHdrEnabled = true;
+    VideoStreamSpec sdr;
+    sdr.isHdr = false;
+    const ColorPipelineDecision voGpuSdr = ColorPipelineController::resolve(disp, sdr, user, false, false);
+    expect(voGpuSdr.effectiveToneMapping == QLatin1String("bt.2390")
+               && voGpuSdr.effectiveGamutMapping == QLatin1String("desaturate")
+               && !voGpuSdr.inverseToneMappingInEngine && voGpuSdr.applyShaderSdrBoost,
+           "ColorPipelineController normalizes spline/perceptual for vo_gpu and avoids double SDR->HDR boost");
+
+    const ColorPipelineDecision lpHdrBoost = ColorPipelineController::resolve(disp, sdr, user, true, true);
+    expect(lpHdrBoost.inverseToneMappingInEngine && !lpHdrBoost.applyShaderSdrBoost,
+           "ColorPipelineController uses engine inverse-tone-mapping without stacking shader sdrBoost");
+}
+
+void testFramePacerAndShaders() {
+    // 1. Exact integer cadence (24 fps @ 120 Hz -> 5x exact, bypasses oversample)
+    int mult = 0;
+    expect(FramePacer::isExactIntegerCadence(24.0, 120.0, &mult) && mult == 5,
+           "FramePacer detects exact 5x cadence for 24 fps @ 120 Hz");
+    expect(!FramePacer::isExactIntegerCadence(23.976, 60.0, &mult),
+           "FramePacer detects non-integer 3:2 pulldown for 23.976 fps @ 60 Hz");
+
+    const auto rec120 = FramePacer::recommendCadence(24.0, 120.0, true);
+    expect(rec120.integerCadenceMatch && !rec120.enableInterpolation && rec120.recommendedVideoSync == QLatin1String("audio"),
+           "FramePacer bypasses redundant oversample on exact integer cadence");
+
+    const auto rec60 = FramePacer::recommendCadence(23.976, 60.0, true);
+    expect(!rec60.integerCadenceMatch && rec60.enableInterpolation
+               && rec60.recommendedVideoSync == QLatin1String("display-resample"),
+           "FramePacer recommends display-resample + oversample on non-integer 60 Hz cadence");
+
+    // 2. wp_presentation timing ring & ZERO_COPY detection
+    FramePacer pacer;
+    for (int i = 0; i < 10; ++i) {
+        PresentationFeedbackEvent ev;
+        ev.presentedNs = static_cast<uint64_t>(i + 1) * 8333333ULL;
+        ev.refreshNs = 8333333ULL;
+        ev.zeroCopy = true;
+        pacer.recordPresentationFeedback(ev);
+    }
+    PresentationFeedbackEvent disc;
+    disc.discarded = true;
+    pacer.recordPresentationFeedback(disc);
+
+    const FramePacingStats st = pacer.stats();
+    expect(st.sampleCount == 9 && st.zeroCopyScanout && st.discardedCount == 1
+               && std::abs(st.p50FrameMs - 8.333) < 0.05 && std::abs(st.p99FrameMs - 8.333) < 0.05,
+           "FramePacer computes exact p50/p99 hardware presentation cadence and ZERO_COPY status");
+
+    // 3. ShaderChainManager: active DP4a selection + SSimDownscaler linear-downscaling=no + path safety
+    ShaderChainRequest sreq;
+    sreq.preset = QStringLiteral("cunny");
+    sreq.searchDirs = {QStringLiteral("/home/buguj/projects/LumaCinema/shaders")};
+    sreq.rendererSupportsDp4a = true;
+    const ResolvedShaderChain dp4aChain = ShaderChainManager::resolve(sreq);
+    expect(dp4aChain.usedDp4aVariant && !dp4aChain.linearDownscaling && dp4aChain.neuralScalerActive,
+           "ShaderChainManager selects CuNNy-dp4a when active renderer supports DP4a and disables linear-downscaling for SSim");
+
+    sreq.rendererSupportsDp4a = false;
+    const ResolvedShaderChain noDp4aChain = ShaderChainManager::resolve(sreq);
+    expect(!noDp4aChain.usedDp4aVariant && !noDp4aChain.linearDownscaling,
+           "ShaderChainManager falls back to non-DP4a CuNNy when renderer lacks DP4a");
+
+    expect(!ShaderChainManager::isSafeShaderFilename(QStringLiteral("../etc/passwd.glsl"))
+               && !ShaderChainManager::isSafeShaderFilename(QStringLiteral("/abs/shader.glsl"))
+               && ShaderChainManager::isSafeShaderFilename(QStringLiteral("my_custom_lut.glsl")),
+           "ShaderChainManager rejects path traversal shader filenames");
+}
+
+void testDisplayAndVulkanFacades() {
+    HeadlessDisplayAdapter headless(120.0);
+    DisplayColorProbe probe(nullptr);
+    probe.setDisplayAdapter(&headless);
+    expect(probe.connectorName() == QLatin1String("headless-0"),
+           "DisplayColorProbe consumes attached IDisplayAdapter connector metadata");
+    expect(probe.toColorDisplayInput().sourceKind == probe.sourceKind(),
+           "DisplayColorProbe::toColorDisplayInput mirrors active report cleanly");
+
+    expect(std::abs(VulkanTelemetry::computeAvailableVramMB(8192.0, 5824.0, 2364.0, true) - 5824.0) < 0.5,
+           "VulkanTelemetry::computeAvailableVramMB preserves zero double-subtraction invariant");
+}
+
+void testAudioArbiterDspCamillaSyncAndInhibit() {
+    // 1. AudioOutputArbiter: Dual-Track HBR -> ALSA Exclusive + Flatpak sandbox gate + Atomic Bypass
+    AudioCapabilitySnapshot caps;
+    caps.pipewireAvailable = true;
+    caps.alsaAvailable = true;
+
+    AudioDeviceDescriptor pwHdmi;
+    pwHdmi.uri = QStringLiteral("pipewire/alsa_output.pci-hdmi");
+    pwHdmi.backend = AudioBackendKind::PipeWire;
+    pwHdmi.nodeName = QStringLiteral("alsa_output.pci-hdmi");
+    pwHdmi.alsaCardIndex = 1;
+    pwHdmi.isHdmi = true;
+    pwHdmi.isDefault = true;
+    pwHdmi.maxChannels = 2;
+    pwHdmi.hbr2chRiskDetected = true;
+    caps.pipewireSinks.append(pwHdmi);
+
+    AudioDeviceDescriptor alsaHdmi;
+    alsaHdmi.uri = QStringLiteral("alsa/hdmi:CARD=NVidia,DEV=0");
+    alsaHdmi.backend = AudioBackendKind::AlsaExclusive;
+    alsaHdmi.nodeName = QStringLiteral("hdmi:CARD=NVidia,DEV=0");
+    alsaHdmi.alsaCardIndex = 1;
+    alsaHdmi.isHdmi = true;
+    alsaHdmi.supportsExclusive = true;
+    alsaHdmi.maxChannels = 8;
+    alsaHdmi.supportedCodecs = {QStringLiteral("pcm"), QStringLiteral("ac3"), QStringLiteral("eac3"),
+                                QStringLiteral("dts"), QStringLiteral("dts-hd"), QStringLiteral("truehd")};
+    caps.alsaDevices.append(alsaHdmi);
+
+    AudioOutputArbiter arbiter;
+    arbiter.setCapabilities(caps);
+    arbiter.setMpvClientApiVersion((2u << 16) | 6u);
+    arbiter.setRequestedSessionMode(AudioSessionMode::BitstreamPassthrough);
+
+    StreamAudioSpec truehd;
+    truehd.codec = QStringLiteral("truehd");
+    truehd.sampleRateHz = 192000;
+    truehd.bitDepth = 24;
+    truehd.channels = 8;
+    truehd.isHbrBitstream = true;
+
+    const AudioRoutePlan nativeHbr = arbiter.planRoute(truehd);
+    expect(nativeHbr.backend == AudioBackendKind::AlsaExclusive
+               && nativeHbr.requiresAlsaReservation
+               && nativeHbr.bypassDsp && nativeHbr.lockUnityVolume
+               && nativeHbr.lockSpeedUnity && nativeHbr.suppressMeterTap
+               && nativeHbr.forbidDisplayResample,
+           "AudioOutputArbiter auto-routes HBR TrueHD on 2ch-risk PipeWire sink to ALSA Exclusive with full atomic bypass");
+
+    arbiter.setSandboxed(true, QStringLiteral("flatpak"));
+    const AudioRoutePlan flatpakHbr = arbiter.planRoute(truehd);
+    expect(flatpakHbr.backend != AudioBackendKind::AlsaExclusive && !flatpakHbr.requiresAlsaReservation,
+           "AudioOutputArbiter gates ALSA Exclusive safely inside Flatpak sandbox");
+
+    // 2. AudioDspPipeline: AutoEQ + Native-rate loudnorm (192 kHz preserved!) + RT F64 processing
+    double preamp = 0.0;
+    const QVector<PeqBand> bands = DspConfigSnapshot::parseAutoEqText(
+        QStringLiteral("Preamp: -4.5 dB\nFilter 1: ON PK Fc 105 Hz Gain 3.5 dB Q 0.71\nFilter 2: ON HSC Fc 8000 Hz Gain -1.5 dB Q 0.71\n"),
+        &preamp);
+    expect(bands.size() == 2 && std::abs(preamp - (-4.5)) < 1e-3,
+           "DspConfigSnapshot::parseAutoEqText parses Preamp and PEQ bands");
+
+    AudioDspPipeline dsp;
+    auto cfg = std::make_shared<DspConfigSnapshot>();
+    cfg->peqEnabled = true;
+    cfg->peqBands = bands;
+    cfg->preampDb = preamp;
+    cfg->loudness = LoudnessMode::EbuR128Live;
+    cfg->resampler.mode = ResamplerMode::SoXR;
+    cfg->resampler.precision = 28;
+    dsp.publishConfig(cfg);
+
+    StreamAudioSpec flac192;
+    flac192.codec = QStringLiteral("flac");
+    flac192.sampleRateHz = 192000;
+    flac192.bitDepth = 24;
+    flac192.channels = 2;
+    flac192.isAudioOnly = true;
+    flac192.isLossless = true;
+
+    LavfiCapabilities lavfi;
+    lavfi.hasLoudnorm = true;
+    lavfi.hasSoxr = true;
+    const DspCompileResult compiled = dsp.compileForMpv(flac192, lavfi);
+    expect(compiled.mpvAf.contains(QStringLiteral("aresample=192000"))
+               && !compiled.mpvAf.contains(QStringLiteral("aresample=48000")),
+           "AudioDspPipeline preserves native 192 kHz sample rate after loudnorm (fixes hardcoded 48000)");
+    expect(compiled.mpvResamplerOpts.contains(QStringLiteral("resampler=soxr,precision=28")),
+           "AudioDspPipeline emits comma-separated SoXR options (LNX-04)");
+
+    std::vector<double> buf(128 * 2, 0.25);
+    dsp.processInterleavedF64(buf.data(), 128, 2, 48000);
+    expect(std::isfinite(buf[255]) && std::abs(buf[255]) < 0.25,
+           "AudioDspPipeline RT 64-bit float path executes lock-free with finite attenuated output");
+
+    // 3. CamillaDspManager (ADR-002): YAML + 65k FIR group delay + RFC 6455 WS framing + bypass suspend
+    DspConfigSnapshot camCfg = *cfg;
+    camCfg.fir.enabled = true;
+    camCfg.fir.impulsePath = QStringLiteral("/tmp/room_65k.wav");
+    camCfg.fir.measuredTaps = 65536;
+    camCfg.fir.measuredPeakSample = 32768;
+    camCfg.fir.measuredSampleRate = 48000;
+    camCfg.spatial = SpatialMode::Bs2b;
+
+    CamillaBackendConfig backendCfg;
+    backendCfg.sampleRateHz = 48000;
+    backendCfg.chunkSize = 1024;
+    backendCfg.queueLimit = 2;
+    const QString yaml = CamillaDspManager::generateConfigYaml(camCfg, backendCfg);
+    expect(yaml.contains(QStringLiteral("type: PipeWire"))
+               && yaml.contains(QStringLiteral("type: Biquad"))
+               && yaml.contains(QStringLiteral("type: Conv"))
+               && yaml.contains(QStringLiteral("type: Limiter")),
+           "CamillaDspManager generates valid v3/v4 YAML with PipeWire, Biquad, Conv FIR, and Limiter");
+
+    const double camDelay = CamillaDspManager::computeGroupDelayMs(camCfg, backendCfg);
+    expect(camDelay > 700.0 && camDelay < 800.0,
+           "CamillaDspManager computes accurate chunk+queue+FIR group delay (~725ms for 65k linear-phase IR)");
+
+    const uint8_t mask[4] = {0x12, 0x34, 0x56, 0x78};
+    const QByteArray payload = QByteArrayLiteral("\"GetState\"");
+    QByteArray frame = CamillaDspManager::buildWebSocketTextFrame(payload, mask);
+    uint8_t op = 0;
+    QByteArray decoded;
+    expect(CamillaDspManager::tryParseWebSocketFrame(frame, &op, &decoded)
+               && op == 0x1u && decoded == payload,
+           "CamillaDspManager RFC 6455 WebSocket frame build & parse roundtrips cleanly");
+
+    // 4. AvSyncArbiter: forbids display-resample on passthrough & honors external CamillaDSP latency
+    AvSyncArbiter sync;
+    sync.setDeviceOffsetMs(alsaHdmi.uri, 35.0);
+    FramePacingInput videoIn;
+    videoIn.displayRefreshHz = 60.0;
+    videoIn.videoFps = 23.976;
+    videoIn.displaySyncRequested = true;
+
+    const SyncDecision passthroughSync = sync.decide(videoIn, nativeHbr, 0.0, true, 5.0);
+    expect(passthroughSync.mpvVideoSync == QLatin1String("audio")
+               && passthroughSync.passthroughNoDisplayResampleInvariant
+               && std::abs(passthroughSync.effectiveAudioDelayMs - 40.0) < 0.01,
+           "AvSyncArbiter forbids display-resample during HBR passthrough and applies per-device offset");
+
+    AudioRoutePlan stdPcm;
+    stdPcm.deviceUri = pwHdmi.uri;
+    const SyncDecision camSync = sync.decide(videoIn, stdPcm, camDelay, false, 0.0);
+    expect(std::abs(camSync.effectiveAudioDelayMs - (-camDelay)) < 0.5,
+           "AvSyncArbiter shifts audio negatively by external out-of-graph CamillaDSP latency");
+    const SyncDecision inGraphSync = sync.decide(videoIn, stdPcm, camDelay, true, 0.0);
+    expect(std::abs(inGraphSync.effectiveAudioDelayMs) < 0.01,
+           "AvSyncArbiter does not double-compensate in-graph lavfi DSP latency");
+
+    FramePacingInput audioOnlyIn;
+    audioOnlyIn.isAudioOnly = true;
+    const SyncDecision musicSync = sync.decide(audioOnlyIn, stdPcm);
+    expect(musicSync.clockMaster == ClockMasterMode::PureAudioFreeRun
+               && musicSync.gaplessActive && musicSync.usePlaylistPreQueue,
+           "AvSyncArbiter enables PureAudioFreeRun and gapless playlist pre-queue for audio");
+
+    // 5. CacheBudgetPolicy: Idle 1 MiB shrink & bounded pure-audio RAM preload
+    CacheBudgetRequest idleReq;
+    idleReq.profile = MediaCacheProfile::Idle;
+    idleReq.availableRamMBOverride = 4096;
+    const CacheBudgetDecision idleCache = CacheBudgetPolicy::compute(idleReq);
+    expect(idleCache.demuxerMaxBytesMB == 1 && idleCache.demuxerMaxBackBytesMB == 1,
+           "CacheBudgetPolicy preserves P2-05 1 MiB idle shrink");
+
+    CacheBudgetRequest audioReq;
+    audioReq.profile = MediaCacheProfile::PureAudioRemote;
+    audioReq.fileSizeBytes = 64LL * 1024 * 1024;
+    audioReq.userAudioRamCapMB = 256;
+    audioReq.availableRamMBOverride = 8192;
+    const CacheBudgetDecision audioCache = CacheBudgetPolicy::compute(audioReq);
+    expect(audioCache.audioRamPreloadEnabled && audioCache.audioRamPreloadCapMB >= 64,
+           "CacheBudgetPolicy enables bounded full-track RAM preload for 64 MiB Hi-Res FLAC");
+
+    // 6. IdleInhibitCoordinator: single-owner noDoubleInhibit invariant
+    IdleInhibitCoordinator inhibit;
+    bool wlState = false;
+    IdleEnvironmentFlags flags;
+    flags.isWayland = true;
+    inhibit.configure(flags, [&](bool active) {
+        wlState = active;
+        return true;
+    });
+    inhibit.setInhibitRequested(true, QStringLiteral("Unit test"));
+    expect(wlState && inhibit.isActive() && inhibit.activeBackendCount() == 1
+               && inhibit.noDoubleInhibitInvariant()
+               && inhibit.activeBackend().contains(QStringLiteral("wayland"), Qt::CaseInsensitive),
+           "IdleInhibitCoordinator activates Wayland single-owner inhibitor with noDoubleInhibit=true");
+    inhibit.setInhibitRequested(false);
+    expect(!wlState && !inhibit.isActive() && inhibit.activeBackendCount() == 0,
+           "IdleInhibitCoordinator cleanly releases inhibitor on pause/stop");
+}
+
+void testPipelineDiagnosticsSchemaV1() {
+    PipelineDiagnosticReport rep;
+    rep.system.env = CapabilityProbe::probeEnvironment(QStringLiteral("offscreen"), false);
+    rep.system.gpu = CapabilityProbe::probeGpu();
+    rep.video.fboCopiesPerFrame = 0;
+    rep.video.interopSyncMode = QStringLiteral("dmabuf_sync_file");
+    rep.video.zeroGlFinishStall = true;
+    rep.process = PipelineDiagnostics::readCurrentProcessTelemetry(15, 32, 0);
+
+    const QJsonObject root = PipelineDiagnostics::serialize(rep);
+    expect(root.value(QStringLiteral("schemaVersion")).toInt() == 1,
+           "PipelineDiagnostics emits schemaVersion == 1");
+    for (const char *k : {"env", "wayland", "gpu", "displayColor", "video",
+                          "audio", "sync", "desktop", "process", "invariants"}) {
+        expect(root.contains(QLatin1String(k)) && root.value(QLatin1String(k)).isObject(),
+               "PipelineDiagnostics contains all required ADR-001 top-level object keys");
+    }
+    const QJsonObject inv = root.value(QStringLiteral("invariants")).toObject();
+    expect(inv.value(QStringLiteral("noDoubleInhibit")).toBool()
+               && inv.value(QStringLiteral("noDoubleIcc")).toBool()
+               && inv.value(QStringLiteral("bitPerfectNoResample")).toBool()
+               && inv.value(QStringLiteral("passthroughNoDisplayResample")).toBool()
+               && inv.value(QStringLiteral("zeroGlFinishStall")).toBool()
+               && inv.value(QStringLiteral("zeroCrash")).toBool(),
+           "PipelineDiagnostics invariants evaluate all true on valid report");
+
+    // Negative invariant test: passthrough + display-resample MUST fail passthroughNoDisplayResample!
+    PipelineDiagnosticReport broken = rep;
+    broken.audioSection = PipelineDiagnostics::defaultAudioSection();
+    broken.audioSection[QStringLiteral("sessionMode")] = QStringLiteral("bitstream-passthrough");
+    broken.audioSection[QStringLiteral("bitPerfectActive")] = true;
+    broken.audioSection[QStringLiteral("sampleRateSrcHz")] = 192000;
+    broken.audioSection[QStringLiteral("sampleRateOutHz")] = 48000;
+    broken.syncSection = PipelineDiagnostics::defaultSyncSection();
+    broken.syncSection[QStringLiteral("mpvVideoSync")] = QStringLiteral("display-resample");
+    const PipelineInvariants badInv = PipelineDiagnostics::evaluateInvariants(broken);
+    expect(!badInv.passthroughNoDisplayResample && !badInv.bitPerfectNoResample && !badInv.allPassed(),
+           "PipelineDiagnostics detects passthrough/display-resample and bit-perfect resample violations");
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    QCoreApplication app(argc, argv);
+
+    testCapabilityProbeAndJson();
+    testDecodePolicyEngineAndQuirks();
+    testColorPipelineController();
+    testFramePacerAndShaders();
+    testDisplayAndVulkanFacades();
+    testAudioArbiterDspCamillaSyncAndInhibit();
+    testPipelineDiagnosticsSchemaV1();
+
+    std::cout << "[luma_bottom_layer_tests] passed=" << g_passed
+              << " failed=" << g_failed << std::endl;
+    return (g_failed == 0) ? 0 : 1;
+}

@@ -260,8 +260,23 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     else if (p.subtitleExplicitlyDisabled) args << QStringLiteral("--sid=no");
     else args << QStringLiteral("--sid=auto");
 
+    if (!p.audioOutDriver.isEmpty()) {
+        args << QStringLiteral("--ao=%1").arg(p.audioOutDriver);
+    }
     if (!p.audioDevice.isEmpty() && p.audioDevice != QStringLiteral("auto")) {
-        args << QStringLiteral("--audio-device=pipewire/%1").arg(p.audioDevice);
+        const QString devSpec = p.audioDevice.contains(QLatin1Char('/'))
+                                    ? p.audioDevice
+                                    : (QStringLiteral("pipewire/") + p.audioDevice);
+        args << QStringLiteral("--audio-device=%1").arg(devSpec);
+    }
+    if (p.audioExclusive) {
+        args << QStringLiteral("--audio-exclusive=yes");
+    }
+    if (p.gaplessAudio) {
+        args << QStringLiteral("--gapless-audio=yes");
+    }
+    if (p.sdrEscapeOverride) {
+        args << QStringLiteral("--target-colorspace-hint=no");
     }
     if (!p.spdifOption.isEmpty()) args << QStringLiteral("--audio-spdif=%1").arg(p.spdifOption);
     if (!p.audioFilter.isEmpty()) args << QStringLiteral("--af=%1").arg(p.audioFilter);
@@ -304,11 +319,12 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     if (!p.sourcePrimariesOverride.isEmpty() && p.sourcePrimariesOverride != QStringLiteral("auto")) {
         vfChain << QStringLiteral("format=primaries=%1").arg(p.sourcePrimariesOverride);
     }
-    if (p.interpolationMode == QStringLiteral("oversample")) {
+    if (p.interpolationMode == QStringLiteral("oversample") && p.videoSync != QStringLiteral("audio")) {
         args << QStringLiteral("--video-sync=display-resample")
              << QStringLiteral("--interpolation=yes")
              << QStringLiteral("--tscale=oversample");
     } else if (useVsInterp) {
+        args << QStringLiteral("--video-sync=audio");
         const bool singleThreadedVs = (p.interpolationMode == QStringLiteral("rife")
                                        || p.interpolationMode == QStringLiteral("nvof"));
         const QString vsFilter = singleThreadedVs
@@ -319,6 +335,8 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
             fullVs += QStringLiteral(":user-data=%1").arg(p.interpColorUserData);
         }
         vfChain << fullVs;
+    } else if (!p.videoSync.isEmpty()) {
+        args << QStringLiteral("--video-sync=%1").arg(p.videoSync);
     }
     if (!vfChain.isEmpty()) {
         args << QStringLiteral("--vf=%1").arg(vfChain.join(QLatin1Char(',')));

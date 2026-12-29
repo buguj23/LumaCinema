@@ -1,5 +1,10 @@
 #include "core/DisplayColorProbe.hpp"
 
+#include <QDBusArgument>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusObjectPath>
+#include <QDBusVariant>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -8,11 +13,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointF>
-#include <QProcess>
 #include <QScreen>
-#include <QStandardPaths>
 #include <QWindow>
 #include <QtEndian>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -22,14 +26,11 @@ namespace luma {
 
 namespace {
 
-// Reference CIE 1931 xy primary triangles (D65 white point)
 constexpr ChromaticityTriangle kRec709{0.6400, 0.3300, 0.3000, 0.6000, 0.1500, 0.0600, 0.3127, 0.3290, true};
 constexpr ChromaticityTriangle kDisplayP3{0.6800, 0.3200, 0.2650, 0.6900, 0.1500, 0.0600, 0.3127, 0.3290, true};
 constexpr ChromaticityTriangle kAdobeRgb{0.6400, 0.3300, 0.2100, 0.7100, 0.1500, 0.0600, 0.3127, 0.3290, true};
 constexpr ChromaticityTriangle kBt2020{0.7080, 0.2920, 0.1700, 0.7970, 0.1310, 0.0460, 0.3127, 0.3290, true};
 
-// Exact Bradford chromatic adaptation matrix from ICC PCS D50 (0.96422, 1.0, 0.82521)
-// to standard display D65 (0.95047, 1.0, 1.08883).
 void bradfordD50ToD65(double x, double y, double z, double &ox, double &oy, double &oz) {
     ox =  0.9555766 * x - 0.0230393 * y + 0.0631636 * z;
     oy = -0.0282895 * x + 1.0099416 * y + 0.0210077 * z;
@@ -37,13 +38,9 @@ void bradfordD50ToD65(double x, double y, double z, double &ox, double &oy, doub
 }
 
 bool readIccXyzTag(const QByteArray &data, quint32 offset, quint32 size, double &X, double &Y, double &Z) {
-    if (size < 20 || static_cast<qsizetype>(offset + 20) > data.size()) {
-        return false;
-    }
+    if (size < 20 || static_cast<qsizetype>(offset + 20) > data.size()) return false;
     const auto *raw = reinterpret_cast<const uchar *>(data.constData() + offset);
-    if (raw[0] != 'X' || raw[1] != 'Y' || raw[2] != 'Z' || raw[3] != ' ') {
-        return false;
-    }
+    if (raw[0] != 'X' || raw[1] != 'Y' || raw[2] != 'Z' || raw[3] != ' ') return false;
     const qint32 rx = qFromBigEndian<qint32>(raw + 8);
     const qint32 ry = qFromBigEndian<qint32>(raw + 12);
     const qint32 rz = qFromBigEndian<qint32>(raw + 16);
@@ -54,11 +51,8 @@ bool readIccXyzTag(const QByteArray &data, quint32 offset, quint32 size, double 
 }
 
 QString readIccDescTag(const QByteArray &data, quint32 offset, quint32 size) {
-    if (size < 12 || static_cast<qsizetype>(offset + size) > data.size()) {
-        return {};
-    }
+    if (size < 12 || static_cast<qsizetype>(offset + size) > data.size()) return {};
     const auto *raw = reinterpret_cast<const uchar *>(data.constData() + offset);
-    // ICC v2 'desc'
     if (raw[0] == 'd' && raw[1] == 'e' && raw[2] == 's' && raw[3] == 'c' && size >= 12) {
         const quint32 asciiLen = qFromBigEndian<quint32>(raw + 8);
         if (asciiLen > 1 && 12u + asciiLen <= size) {
@@ -66,7 +60,6 @@ QString readIccDescTag(const QByteArray &data, quint32 offset, quint32 size) {
             return QString::fromLatin1(bytes).trimmed();
         }
     }
-    // ICC v4 'mluc'
     if (raw[0] == 'm' && raw[1] == 'l' && raw[2] == 'u' && raw[3] == 'c' && size >= 28) {
         const quint32 count = qFromBigEndian<quint32>(raw + 8);
         if (count >= 1) {
@@ -109,7 +102,6 @@ std::vector<QPointF> ensureCcw(std::vector<QPointF> poly) {
     return poly;
 }
 
-// Sutherland-Hodgman convex polygon clipping in CIE 1931 xy chromaticity plane
 std::vector<QPointF> clipPolygonByConvex(std::vector<QPointF> subject,
                                          const std::vector<QPointF> &clip) {
     for (size_t i = 0; i < clip.size() && !subject.empty(); ++i) {
@@ -154,6 +146,54 @@ bool saneTriangle(const ChromaticityTriangle &t) {
     return area > 0.02 && area < 0.40;
 }
 
+ChromaticityTriangle triangleForNamedPrimaries(const QString &primariesName) {
+    const QString p = primariesName.trimmed().toLower();
+    if (p == QLatin1String("display-p3") || p == QLatin1String("dci-p3")) return kDisplayP3;
+    if (p == QLatin1String("bt.2020")) return kBt2020;
+    if (p == QLatin1String("adobe")) return kAdobeRgb;
+    if (p == QLatin1String("bt.709") || p == QLatin1String("srgb")) return kRec709;
+    return {};
+}
+
+QVariant dbusGetProp(QDBusConnection &bus,
+                     const QString &service,
+                     const QString &path,
+                     const QString &iface,
+                     const QString &prop,
+                     int timeoutMs) {
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        service, path, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
+    call << iface << prop;
+    const QDBusMessage reply = bus.call(call, QDBus::Block, timeoutMs);
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) return {};
+    const QVariant v = reply.arguments().first();
+    if (v.canConvert<QDBusVariant>()) return v.value<QDBusVariant>().variant();
+    return v;
+}
+
+QStringList extractObjectPathList(const QVariant &v) {
+    QStringList out;
+    if (v.canConvert<QList<QDBusObjectPath>>()) {
+        for (const auto &p : v.value<QList<QDBusObjectPath>>()) {
+            out << p.path();
+        }
+        return out;
+    }
+    if (v.canConvert<QDBusArgument>()) {
+        const QDBusArgument arg = v.value<QDBusArgument>();
+        if (arg.currentType() == QDBusArgument::ArrayType) {
+            arg.beginArray();
+            while (!arg.atEnd()) {
+                QDBusObjectPath p;
+                arg >> p;
+                if (!p.path().isEmpty()) out << p.path();
+            }
+            arg.endArray();
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 DisplayColorProbe::DisplayColorProbe(QObject *parent) : QObject(parent) {
@@ -164,7 +204,6 @@ ParsedIccProfile DisplayColorProbe::parseIccFile(const QString &filePath) {
     if (filePath.trimmed().isEmpty()) return {};
     QFile f(filePath);
     if (!f.open(QIODevice::ReadOnly)) return {};
-    // Guard against absurd non-ICC files (> 32 MiB)
     if (f.size() < 132 || f.size() > 32 * 1024 * 1024) return {};
     return parseIccBytes(f.readAll());
 }
@@ -172,7 +211,6 @@ ParsedIccProfile DisplayColorProbe::parseIccFile(const QString &filePath) {
 ParsedIccProfile DisplayColorProbe::parseIccBytes(const QByteArray &data) {
     ParsedIccProfile out;
     if (data.size() < 132) return out;
-    // ICC magic signature 'acsp' at byte offset 36
     if (data.mid(36, 4) != QByteArray("acsp")) return out;
 
     const quint32 tagCount = qFromBigEndian<quint32>(reinterpret_cast<const uchar *>(data.constData() + 128));
@@ -199,8 +237,6 @@ ParsedIccProfile DisplayColorProbe::parseIccBytes(const QByteArray &data) {
 
     if (!hasR || !hasG || !hasB) return out;
 
-    // ICC RGB matrix tags are encoded in D50 PCS. Adapt via Bradford D50->D65
-    // when profile white point is close to D65 so chromaticities match CIE D65 primaries!
     const double wSum = wX + wY + wZ;
     const double wx = (hasW && wSum > 1e-5) ? (wX / wSum) : 0.3127;
     const double wy = (hasW && wSum > 1e-5) ? (wY / wSum) : 0.3290;
@@ -250,9 +286,7 @@ ChromaticityTriangle DisplayColorProbe::parseEdidBytes(const QByteArray &edid) {
     tri.wx = ((static_cast<unsigned>(b[33]) << 2) | ((b26 >> 2) & 3u)) / 1024.0;
     tri.wy = ((static_cast<unsigned>(b[34]) << 2) | (b26 & 3u)) / 1024.0;
     tri.valid = true;
-    if (!saneTriangle(tri)) {
-        tri.valid = false;
-    }
+    if (!saneTriangle(tri)) tri.valid = false;
     return tri;
 }
 
@@ -264,8 +298,7 @@ double DisplayColorProbe::computeGamutCoveragePct(const ChromaticityTriangle &pa
     const double refArea = polygonArea(rPoly);
     if (refArea <= 1e-9) return 0.0;
     const auto inter = clipPolygonByConvex(pPoly, rPoly);
-    const double pct = (polygonArea(inter) / refArea) * 100.0;
-    return std::clamp(pct, 0.0, 100.0);
+    return std::clamp((polygonArea(inter) / refArea) * 100.0, 0.0, 100.0);
 }
 
 QString DisplayColorProbe::classifyGamut(const ChromaticityTriangle &panel,
@@ -282,41 +315,26 @@ QString DisplayColorProbe::classifyGamut(const ChromaticityTriangle &panel,
     if (adobePctOut) *adobePctOut = adobePct;
     if (bt2020PctOut) *bt2020PctOut = bt2020Pct;
 
-    if (!saneTriangle(panel)) {
-        return QStringLiteral("bt.709");
-    }
-    if (bt2020Pct >= 86.0) {
-        return QStringLiteral("bt.2020");
-    }
-    // Distinguish Display P3 (deep red rx ~ 0.68, gy ~ 0.69) from Adobe RGB (deep green gx ~ 0.21, rx ~ 0.64)
-    if (p3Pct >= 86.0 && (p3Pct >= adobePct - 1.5 || panel.rx >= 0.660)) {
-        return QStringLiteral("display-p3");
-    }
-    if (adobePct >= 88.0 && panel.gx <= 0.245) {
-        return QStringLiteral("adobe");
-    }
-    if (p3Pct >= 84.0) {
-        return QStringLiteral("display-p3");
-    }
+    if (!saneTriangle(panel)) return QStringLiteral("bt.709");
+    if (bt2020Pct >= 86.0) return QStringLiteral("bt.2020");
+    if (p3Pct >= 86.0 && (p3Pct >= adobePct - 1.5 || panel.rx >= 0.660)) return QStringLiteral("display-p3");
+    if (adobePct >= 88.0 && panel.gx <= 0.245) return QStringLiteral("adobe");
+    if (p3Pct >= 84.0) return QStringLiteral("display-p3");
     return QStringLiteral("bt.709");
 }
 
 QString DisplayColorProbe::gamutDisplayLabel(const QString &gamutId) {
     const QString g = gamutId.trimmed().toLower();
-    if (g == QStringLiteral("display-p3")) return QStringLiteral("Display P3");
-    if (g == QStringLiteral("dci-p3")) return QStringLiteral("DCI-P3");
-    if (g == QStringLiteral("bt.2020")) return QStringLiteral("BT.2020");
-    if (g == QStringLiteral("adobe")) return QStringLiteral("Adobe RGB");
-    if (g == QStringLiteral("bt.709") || g == QStringLiteral("srgb")) return QStringLiteral("sRGB / Rec.709");
+    if (g == QLatin1String("display-p3")) return QStringLiteral("Display P3");
+    if (g == QLatin1String("dci-p3")) return QStringLiteral("DCI-P3");
+    if (g == QLatin1String("bt.2020")) return QStringLiteral("BT.2020");
+    if (g == QLatin1String("adobe")) return QStringLiteral("Adobe RGB");
+    if (g == QLatin1String("bt.709") || g == QLatin1String("srgb")) return QStringLiteral("sRGB / Rec.709");
     return QStringLiteral("自动");
 }
 
 int DisplayColorProbe::gamutToShaderIndex(const QString &gamutId) {
-    const QString g = gamutId.trimmed().toLower();
-    if (g.contains(QStringLiteral("p3"))) return 1;
-    if (g.contains(QStringLiteral("2020"))) return 2;
-    if (g.contains(QStringLiteral("adobe"))) return 3;
-    return 0;
+    return ColorPipelineController::primariesToShaderIndex(gamutId);
 }
 
 ChromaticityTriangle DisplayColorProbe::readDrmEdidForConnector(const QString &connectorName) {
@@ -339,8 +357,7 @@ ChromaticityTriangle DisplayColorProbe::readDrmEdidForConnector(const QString &c
             }
         }
     }
-    // LNX-13: Only fall back to an unmatched connected output when there is a SINGLE connected monitor
-    // (avoids grabbing laptop eDP-1's EDID when displaying on an external wide-gamut DP-1 monitor!).
+
     QStringList connectedEntries;
     for (const QString &entry : entries) {
         QFile st(drmDir.filePath(entry + QStringLiteral("/status")));
@@ -364,66 +381,79 @@ DisplayColorProbe::SessionColorGate DisplayColorProbe::evaluateSessionColorGate(
     const QString &platformName,
     const QString &xdgCurrentDesktop) {
     SessionColorGate gate;
-    // LNX-13: Strictly trust Qt's active QPA platform — NEVER `|| !WAYLAND_DISPLAY.isEmpty()`
-    // which misclassifies QT_QPA_PLATFORM=xcb / X11 sessions as Wayland!
     gate.waylandSession = platformName.contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
     const QString de = xdgCurrentDesktop.toUpper();
     gate.useKwinConfig = gate.waylandSession && de.contains(QStringLiteral("KDE"));
     return gate;
 }
 
-QString DisplayColorProbe::readColordIccForConnector(const QString &connectorName) {
-    // LNX-13: Non-KDE desktops (GNOME, XFCE, Cinnamon, Sway/Hyprland/Niri with colord) store
-    // active display ICC profiles in freedesktop colord (`colormgr`).
-    const QString colormgr = QStandardPaths::findExecutable(QStringLiteral("colormgr"));
-    if (colormgr.isEmpty()) return {};
-    QProcess p;
-    p.start(colormgr, {QStringLiteral("get-devices-by-kind"), QStringLiteral("display")});
-    if (!p.waitForFinished(700) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+QString DisplayColorProbe::readColordIccViaDbus(const QString &connectorName, int timeoutMs) {
+    // Zero-fork direct D-Bus query to freedesktop colord (replaces blocking 700ms `colormgr` QProcess!)
+    QDBusConnection sysBus = QDBusConnection::systemBus();
+    if (!sysBus.isConnected()) return {};
+
+    const QString svc = QStringLiteral("org.freedesktop.ColorManager");
+    QDBusMessage hasOwner = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("/org/freedesktop/DBus"),
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("NameHasOwner"));
+    hasOwner << svc;
+    const QDBusMessage ownerRep = sysBus.call(hasOwner, QDBus::Block, timeoutMs);
+    if (ownerRep.type() != QDBusMessage::ReplyMessage || ownerRep.arguments().isEmpty()
+        || !ownerRep.arguments().first().toBool()) {
         return {};
     }
-    const QString out = QString::fromUtf8(p.readAllStandardOutput());
-    const QStringList blocks = out.split(QStringLiteral("\n\n"), Qt::SkipEmptyParts);
+
+    QDBusMessage getDevs = QDBusMessage::createMethodCall(
+        svc, QStringLiteral("/org/freedesktop/ColorManager"), svc, QStringLiteral("GetDevicesByKind"));
+    getDevs << QStringLiteral("display");
+    const QDBusMessage devsRep = sysBus.call(getDevs, QDBus::Block, timeoutMs);
+    if (devsRep.type() != QDBusMessage::ReplyMessage || devsRep.arguments().isEmpty()) {
+        return {};
+    }
+
+    const QStringList devPaths = extractObjectPathList(devsRep.arguments().first());
     QString fallbackIcc;
-    for (const QString &block : blocks) {
-        QString devId;
-        QString iccPath;
-        for (const QString &line : block.split(QLatin1Char('\n'))) {
-            const QString t = line.trimmed();
-            if (t.startsWith(QStringLiteral("Device ID:"))) {
-                devId = t.mid(10).trimmed();
-            } else if (t.startsWith(QStringLiteral("Filename:")) && iccPath.isEmpty()) {
-                const QString cand = t.mid(9).trimmed();
-                if (QFileInfo(cand).isFile()) iccPath = cand;
-            }
-        }
-        if (iccPath.isEmpty()) continue;
-        if (fallbackIcc.isEmpty()) fallbackIcc = iccPath;
+    for (const QString &devPath : devPaths) {
+        const QString devId = dbusGetProp(sysBus, svc, devPath,
+                                          QStringLiteral("org.freedesktop.ColorManager.Device"),
+                                          QStringLiteral("DeviceId"), timeoutMs).toString();
+        const QStringList profPaths = extractObjectPathList(
+            dbusGetProp(sysBus, svc, devPath,
+                        QStringLiteral("org.freedesktop.ColorManager.Device"),
+                        QStringLiteral("Profiles"), timeoutMs));
+        if (profPaths.isEmpty()) continue;
+
+        const QString filename = dbusGetProp(sysBus, svc, profPaths.first(),
+                                             QStringLiteral("org.freedesktop.ColorManager.Profile"),
+                                             QStringLiteral("Filename"), timeoutMs).toString();
+        if (filename.isEmpty() || !QFileInfo(filename).isFile()) continue;
+
+        if (fallbackIcc.isEmpty()) fallbackIcc = filename;
         if (!connectorName.isEmpty() && devId.contains(connectorName, Qt::CaseInsensitive)) {
-            return iccPath;
+            return filename;
         }
     }
-    return blocks.size() == 1 ? fallbackIcc : QString();
+    return (devPaths.size() == 1) ? fallbackIcc : QString();
 }
 
-void DisplayColorProbe::readKwinOutputConfig(const QString &connectorName,
-                                             QString *iccPathOut,
-                                             QString *colorProfileSourceOut,
-                                             bool *hdrOut,
-                                             bool *wcgOut) {
+void DisplayColorProbe::readLegacyKwinOutputConfig(const QString &connectorName,
+                                                   QString *iccPathOut,
+                                                   QString *colorProfileSourceOut,
+                                                   bool *hdrOut,
+                                                   bool *wcgOut) {
     const QString cfgPath = QDir::homePath() + QStringLiteral("/.config/kwinoutputconfig.json");
     QFile f(cfgPath);
     if (!f.open(QIODevice::ReadOnly)) return;
     const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
     if (!doc.isArray()) return;
 
-    const QJsonArray root = doc.array();
-    for (const QJsonValue &sectionVal : root) {
+    for (const QJsonValue &sectionVal : doc.array()) {
         const QJsonObject sec = sectionVal.toObject();
-        if (sec.value(QStringLiteral("name")).toString() != QStringLiteral("outputs")) continue;
-        const QJsonArray outputs = sec.value(QStringLiteral("data")).toArray();
+        if (sec.value(QStringLiteral("name")).toString() != QLatin1String("outputs")) continue;
         QJsonObject fallbackObj;
-        for (const QJsonValue &ov : outputs) {
+        for (const QJsonValue &ov : sec.value(QStringLiteral("data")).toArray()) {
             const QJsonObject obj = ov.toObject();
             const QString cname = obj.value(QStringLiteral("connectorName")).toString();
             if (cname.isEmpty()) continue;
@@ -441,6 +471,21 @@ void DisplayColorProbe::readKwinOutputConfig(const QString &connectorName,
         }
         break;
     }
+}
+
+void DisplayColorProbe::setDisplayAdapter(IDisplayAdapter *adapter) {
+    if (m_displayAdapter == adapter) return;
+    if (m_displayAdapter) {
+        disconnect(m_displayAdapter, nullptr, this, nullptr);
+    }
+    m_displayAdapter = adapter;
+    if (m_displayAdapter) {
+        connect(m_displayAdapter, &IDisplayAdapter::outputMetricsChanged,
+                this, &DisplayColorProbe::refresh);
+        connect(m_displayAdapter, &IDisplayAdapter::capabilitiesChanged,
+                this, &DisplayColorProbe::refresh);
+    }
+    refresh();
 }
 
 void DisplayColorProbe::attachWindow(QWindow *window) {
@@ -461,6 +506,18 @@ void DisplayColorProbe::refreshForScreenName(const QString &connectorName) {
     refresh();
 }
 
+ColorDisplayInput DisplayColorProbe::toColorDisplayInput() const {
+    ColorDisplayInput in;
+    in.isWayland = m_report.waylandSession;
+    in.compositorManagesColor = m_report.compositorManagesColor;
+    in.displayHdrCapable = m_report.hdrEnabled;
+    in.sourceKind = m_report.sourceKind;
+    in.detectedGamut = m_report.detectedGamut;
+    in.systemIccPath = m_report.iccPath;
+    in.maxLuminanceNits = m_report.maxLuminanceNits;
+    return in;
+}
+
 void DisplayColorProbe::refresh() {
     DisplayColorReport rep;
     const bool hasGuiApp = (qobject_cast<QGuiApplication *>(QCoreApplication::instance()) != nullptr);
@@ -474,44 +531,84 @@ void DisplayColorProbe::refresh() {
     }
     rep.connectorName = connector.isEmpty() ? QStringLiteral("Display") : connector;
 
-    // 1. Query KDE Plasma 6 KWin output config ONLY on verified KDE Wayland sessions (LNX-13)
-    QString activeIcc;
-    if (gate.useKwinConfig) {
-        QString kwinIcc;
-        QString kwinSource;
-        bool kwinHdr = false;
-        bool kwinWcg = false;
-        readKwinOutputConfig(connector, &kwinIcc, &kwinSource, &kwinHdr, &kwinWcg);
+    ParsedIccProfile icc;
+    ChromaticityTriangle wlCmTri;
+    bool hasWaylandCm = false;
 
-        rep.hdrEnabled = kwinHdr;
-        rep.wcgEnabled = kwinWcg;
-        const bool kwinUsesIcc = (kwinSource.compare(QStringLiteral("ICC"), Qt::CaseInsensitive) == 0)
-                                 && !kwinIcc.isEmpty() && QFileInfo::exists(kwinIcc);
-        rep.compositorManagesColor = kwinUsesIcc || kwinHdr || kwinWcg;
-        if (!kwinIcc.isEmpty() && QFileInfo::exists(kwinIcc)) {
-            activeIcc = kwinIcc;
+    // 1. Primary truth: Attached IDisplayAdapter (Wayland wp_color_management_output_v1 OR X11 _ICC_PROFILE)
+    if (m_displayAdapter) {
+        const DisplayOutputMetrics m = m_displayAdapter->outputMetrics();
+        if (!m.connectorName.isEmpty() && m_activeConnector.isEmpty()) {
+            rep.connectorName = m.connectorName;
+            connector = m.connectorName;
         }
-    } else {
-        // Non-KDE desktop (GNOME / Hyprland / Niri / Sway / XFCE / X11):
-        // Never leak stale kwinoutputconfig.json! Consult freedesktop colord for ICC profile.
-        rep.hdrEnabled = false;
-        rep.wcgEnabled = false;
-        rep.compositorManagesColor = false;
-        activeIcc = readColordIccForConnector(connector);
+        if (m.waylandColor.valid) {
+            hasWaylandCm = true;
+            rep.compositorManagesColor = true;
+            rep.hdrEnabled = m.waylandColor.hdrCapable;
+            rep.wcgEnabled = m.waylandColor.wideColorGamut;
+            if (m.waylandColor.maxLuminanceNits > 10.0) {
+                rep.maxLuminanceNits = m.waylandColor.maxLuminanceNits;
+            }
+            ChromaticityTriangle cand{
+                m.waylandColor.rx, m.waylandColor.ry,
+                m.waylandColor.gx, m.waylandColor.gy,
+                m.waylandColor.bx, m.waylandColor.by,
+                m.waylandColor.wx, m.waylandColor.wy,
+                true
+            };
+            if (saneTriangle(cand)) {
+                wlCmTri = cand;
+            } else {
+                wlCmTri = triangleForNamedPrimaries(m.waylandColor.primariesName);
+            }
+        }
+        if (!m.iccProfileBytes.isEmpty()) {
+            icc = parseIccBytes(m.iccProfileBytes);
+            if (icc.valid) {
+                rep.iccDescription = !icc.description.isEmpty()
+                                         ? icc.description
+                                         : (hasWaylandCm ? QStringLiteral("Wayland Compositor ICC")
+                                                         : QStringLiteral("X11 _ICC_PROFILE"));
+            }
+        }
     }
 
-    // 2. Parse active ICC profile if present, and ALSO read hardware EDID
-    ParsedIccProfile icc;
-    if (!activeIcc.isEmpty() && QFileInfo::exists(activeIcc)) {
-        icc = parseIccFile(activeIcc);
-        rep.iccPath = activeIcc;
-        rep.iccDescription = !icc.description.isEmpty() ? icc.description : QFileInfo(activeIcc).completeBaseName();
+    // 2. If Wayland wp_color_management_output_v1 was NOT available, check zero-fork D-Bus colord
+    //    and (on legacy KDE Plasma <6.3 Wayland only) kwinoutputconfig.json.
+    QString activeIccPath;
+    if (!hasWaylandCm) {
+        if (gate.useKwinConfig) {
+            QString kwinIcc;
+            QString kwinSource;
+            bool kwinHdr = false;
+            bool kwinWcg = false;
+            readLegacyKwinOutputConfig(connector, &kwinIcc, &kwinSource, &kwinHdr, &kwinWcg);
+            rep.hdrEnabled = kwinHdr;
+            rep.wcgEnabled = kwinWcg;
+            const bool kwinUsesIcc = (kwinSource.compare(QStringLiteral("ICC"), Qt::CaseInsensitive) == 0)
+                                     && !kwinIcc.isEmpty() && QFileInfo::exists(kwinIcc);
+            rep.compositorManagesColor = kwinUsesIcc || kwinHdr || kwinWcg;
+            if (!kwinIcc.isEmpty() && QFileInfo::exists(kwinIcc)) {
+                activeIccPath = kwinIcc;
+            }
+        } else if (!icc.valid) {
+            activeIccPath = readColordIccViaDbus(connector, 120);
+        }
+    }
+
+    if (!icc.valid && !activeIccPath.isEmpty() && QFileInfo::exists(activeIccPath)) {
+        icc = parseIccFile(activeIccPath);
+        rep.iccPath = activeIccPath;
+        rep.iccDescription = !icc.description.isEmpty() ? icc.description : QFileInfo(activeIccPath).completeBaseName();
     }
 
     const ChromaticityTriangle edidTri = readDrmEdidForConnector(connector);
 
-    // Prefer calibrated ICC primaries if valid; fall back to hardware EDID primaries; else safe Rec.709
-    if (icc.valid) {
+    if (hasWaylandCm && wlCmTri.valid) {
+        rep.primaries = wlCmTri;
+        rep.sourceKind = QStringLiteral("wayland_cm_v1");
+    } else if (icc.valid) {
         rep.primaries = icc.primaries;
         rep.sourceKind = QStringLiteral("icc");
     } else if (edidTri.valid) {
@@ -534,14 +631,17 @@ void DisplayColorProbe::refresh() {
 }
 
 QString DisplayColorProbe::summaryTag() const {
-    const QString g = (m_report.detectedGamut == QStringLiteral("display-p3"))
+    const QString g = (m_report.detectedGamut == QLatin1String("display-p3"))
                           ? QStringLiteral("DP3")
-                          : (m_report.detectedGamut == QStringLiteral("bt.2020")
+                          : (m_report.detectedGamut == QLatin1String("bt.2020")
                                  ? QStringLiteral("BT.2020")
-                                 : (m_report.detectedGamut == QStringLiteral("adobe")
+                                 : (m_report.detectedGamut == QLatin1String("adobe")
                                         ? QStringLiteral("AdobeRGB")
                                         : QStringLiteral("sRGB")));
-    if (!m_report.iccPath.isEmpty()) {
+    if (m_report.sourceKind == QLatin1String("wayland_cm_v1")) {
+        return QStringLiteral("%1 · CMv1").arg(g);
+    }
+    if (!m_report.iccPath.isEmpty() || !m_report.iccDescription.isEmpty()) {
         return QStringLiteral("%1 · ICC").arg(g);
     }
     return g;
@@ -550,22 +650,24 @@ QString DisplayColorProbe::summaryTag() const {
 QString DisplayColorProbe::detailLine() const {
     QStringList parts;
     parts << m_report.connectorName;
-    if (m_report.detectedGamut == QStringLiteral("display-p3")) {
+    if (m_report.detectedGamut == QLatin1String("display-p3")) {
         parts << QStringLiteral("Display P3 (%1%)").arg(qRound(m_report.p3CoveragePct));
-    } else if (m_report.detectedGamut == QStringLiteral("bt.2020")) {
+    } else if (m_report.detectedGamut == QLatin1String("bt.2020")) {
         parts << QStringLiteral("BT.2020 (%1%)").arg(qRound(m_report.bt2020CoveragePct));
-    } else if (m_report.detectedGamut == QStringLiteral("adobe")) {
+    } else if (m_report.detectedGamut == QLatin1String("adobe")) {
         parts << QStringLiteral("Adobe RGB (%1%)").arg(qRound(m_report.adobeCoveragePct));
     } else {
         parts << QStringLiteral("sRGB (%1%)").arg(qRound(m_report.srgbCoveragePct));
     }
-    if (!m_report.iccDescription.isEmpty()) {
+    if (m_report.sourceKind == QLatin1String("wayland_cm_v1")) {
+        parts << QStringLiteral("Wayland color-management-v1");
+    } else if (!m_report.iccDescription.isEmpty()) {
         parts << QStringLiteral("ICC: %1").arg(m_report.iccDescription);
-    } else if (m_report.sourceKind == QStringLiteral("edid")) {
+    } else if (m_report.sourceKind == QLatin1String("edid")) {
         parts << QStringLiteral("硬件 EDID 原色");
     }
     if (m_report.compositorManagesColor) {
-        parts << QStringLiteral("Wayland 合成器色管已启用");
+        parts << QStringLiteral("合成器色管已启用");
     }
     return parts.join(QStringLiteral(" · "));
 }
@@ -582,6 +684,7 @@ QVariantMap DisplayColorProbe::telemetry() const {
         {QStringLiteral("p3CoveragePct"), m_report.p3CoveragePct},
         {QStringLiteral("adobeCoveragePct"), m_report.adobeCoveragePct},
         {QStringLiteral("bt2020CoveragePct"), m_report.bt2020CoveragePct},
+        {QStringLiteral("maxLuminanceNits"), m_report.maxLuminanceNits},
         {QStringLiteral("waylandSession"), m_report.waylandSession},
         {QStringLiteral("compositorManagesColor"), m_report.compositorManagesColor},
         {QStringLiteral("hdrEnabled"), m_report.hdrEnabled},

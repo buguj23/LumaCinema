@@ -1,0 +1,126 @@
+# Flathub-ready Flatpak Manifest for LumaCinema
+# Runtime: org.kde.Platform//6.9 (Freedesktop 24.08 base + Qt 6.9 + GuiPrivate + PipeWire + Wayland)
+# Note: When upgrading to org.kde.Platform//6.10 (Freedesktop 25.08), replace
+# `org.freedesktop.Platform.ffmpeg-full` with auto-downloaded `org.freedesktop.Platform.codecs-extra`.
+#
+# Offline Cargo build:
+#   In CI / Flathub submission, generate offline vendor crates beforehand (`cargo vendor` -> `.cargo/config.toml`,
+#   or `flatpak-cargo-generator hub/Cargo.lock -o cargo-sources.json`) so build-options require ZERO network access.
+app-id: io.lumacinema.LumaCinema
+runtime: org.kde.Platform
+runtime-version: "6.9"
+sdk: org.kde.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: luma-cinema
+
+add-extensions:
+  org.freedesktop.Platform.ffmpeg-full:
+    version: "24.08"
+    directory: lib/ffmpeg
+    add-ld-path: .
+    autodelete: false
+    no-autodownload: false
+
+cleanup-commands:
+  - mkdir -p /app/lib/ffmpeg
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --filesystem=xdg-run/pipewire-0:ro
+  - --device=dri
+  - --own-name=org.mpris.MediaPlayer2.LumaCinema
+  - --own-name=org.mpris.MediaPlayer2.LumaCinema.*
+  - --filesystem=xdg-videos:ro
+  - --filesystem=xdg-music:ro
+  - --env=QT_QUICK_CONTROLS_STYLE=Basic
+  - --env=LD_LIBRARY_PATH=/app/lib:/app/lib/ffmpeg
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /lib/cmake
+  - /share/man
+  - /share/doc
+  - "*.la"
+  - "*.a"
+
+modules:
+  - name: libplacebo
+    buildsystem: meson
+    config-opts:
+      - -Ddemos=false
+      - -Dtests=false
+      - -Dvulkan=enabled
+      - -Dopengl=enabled
+      - -Dlcms=enabled
+      - -Dshaderc=disabled
+      - -Dglslang=enabled
+      - -Dlibdovi=disabled
+    sources:
+      - type: git
+        url: https://code.videolan.org/videolan/libplacebo.git
+        tag: v7.351.0
+        commit: 3188549fba13bbdf3a5a98de2a38c2e71f04e21e
+
+  - name: libass
+    buildsystem: autotools
+    config-opts:
+      - --disable-static
+    sources:
+      - type: archive
+        url: https://github.com/libass/libass/releases/download/0.17.3/libass-0.17.3.tar.xz
+        sha256: eae425da50f0015c21f7b3a9c7262a910f0218af469e22e2931462fed3c50959
+
+  - name: mpv
+    buildsystem: meson
+    config-opts:
+      - -Dlibmpv=true
+      - -Dcplayer=true
+      - -Dwayland=enabled
+      - -Dx11=enabled
+      - -Dvulkan=enabled
+      - -Dvaapi=enabled
+      - -Degl=enabled
+      - -Degl-wayland=enabled
+      - -Degl-x11=enabled
+      - -Dpipewire=enabled
+      - -Dalsa=disabled
+      - -Dpulse=enabled
+      - -Dlua=disabled
+      - -Dmanpage-build=disabled
+      - -Dhtml-build=disabled
+      - -Dpdf-build=disabled
+      - -Dtests=false
+    sources:
+      - type: archive
+        url: https://github.com/mpv-player/mpv/archive/refs/tags/v0.40.0.tar.gz
+        sha256: 10a0f4654f62140a6dd4d380dcf0bbdbdcf6e697556863dc499c296182f081a3
+
+  # Note: Flatpak's default seccomp filter blocks io_uring_setup; hub/build.rs cleanly skips liburing.
+  - name: luma-hub
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/luma-hub/cargo
+    build-commands:
+      - cd hub && cargo build --release --offline --bin luma-hub
+      - install -Dm755 hub/target/release/luma-hub /app/bin/luma-hub
+    sources:
+      - type: dir
+        path: ../..
+
+  - name: luma-cinema
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - -DBUILD_TESTING=OFF
+      - -DENABLE_NVOF_PLUGIN=OFF
+    sources:
+      - type: dir
+        path: ../..

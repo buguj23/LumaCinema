@@ -1,0 +1,28 @@
+Source: lumacinema
+Section: video
+Priority: optional
+Maintainer: LumaCinema Contributors <maintainers@lumacinema.io>
+Standards-Version: 4.7.0
+Homepage: https://github.com/buguj23/LumaCinema
+Vcs-Git: https://github.com/buguj23/LumaCinema.git
+Vcs-Browser: https://github.com/buguj23/LumaCinema
+Rules-Requires-Root: no
+
+Package: lumacinema
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends:
+ pipewire,
+ libasound2t64 | libasound2,
+ ffmpeg,
+ libsecret-tools,
+ camilladsp,
+ mesa-vulkan-drivers
+Suggests:
+ vapoursynth,
+ intel-media-va-driver-non-free | mesa-va-drivers
+Description: Linux-first Wayland/Vulkan HDR cinema player and local media library
+ LumaCinema combines a Qt 6 Quick Cinema Atelier shell, libmpv/Vulkan HDR
+ playback, PipeWire + ALSA Exclusive audiophile output with managed CamillaDSP
+ support, formula-verified 4-gamut Oklab color processing, and a hardened Rust
+ SQLite WAL media hub daemon (luma-hub).

@@ -2,19 +2,27 @@
 #include "audio/TicketAudioPlayer.hpp"
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvVideoItem.hpp"
-#include "ui/RhineArchiveItem.hpp"
 #include "core/AppFonts.hpp"
 #include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
+#include "core/PipelineDiagnostics.hpp"
 #include "core/RoundedImageProvider.hpp"
 #include "core/SingleInstanceGuard.hpp"
 #include "core/WaylandNativeBridge.hpp"
+#include "display/HeadlessDisplayAdapter.hpp"
+#include "display/VideoViewportItem.hpp"
+#include "display/X11DisplayAdapter.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "ipc/HubClient.hpp"
 #include "ipc/MprisService.hpp"
+#include "platform/CapabilityProbe.hpp"
+#include "platform/IdleInhibitCoordinator.hpp"
+#include "platform/PortalAdapter.hpp"
+#include "ui/RhineArchiveItem.hpp"
 #include "verify/VerificationServer.hpp"
 
 #include <QCommandLineParser>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFont>
 #include <QFontDatabase>
@@ -22,8 +30,8 @@
 #include <QLocalSocket>
 #include <QProcess>
 #include <QQmlApplicationEngine>
-#include <qqml.h>
 #include <QQmlContext>
+#include <QQmlError>
 #include <QQuickGraphicsConfiguration>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -33,6 +41,9 @@
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QVariantMap>
+#include <qqml.h>
+
+#include <algorithm>
 #include <clocale>
 #include <cstring>
 #include <memory>
@@ -54,6 +65,7 @@ namespace {
 struct VulkanProbeResult {
     bool anyPhysicalDevice = false;
     bool hardwareExternalMem = false;
+    QByteArrayList supportedInteropExtensions;
 };
 
 VulkanProbeResult probeVulkanDevices() {
@@ -72,33 +84,52 @@ VulkanProbeResult probeVulkanDevices() {
         return out;
     }
 
+    static const char *kDesiredExts[] = {
+        "VK_KHR_external_memory_fd",
+        "VK_EXT_external_memory_dma_buf",
+        "VK_EXT_image_drm_format_modifier",
+        "VK_KHR_external_semaphore_fd",
+    };
+
     uint32_t count = 0;
     if (vkEnumeratePhysicalDevices(instance, &count, nullptr) == VK_SUCCESS && count > 0) {
         std::vector<VkPhysicalDevice> devs(count);
         if (vkEnumeratePhysicalDevices(instance, &count, devs.data()) == VK_SUCCESS && count > 0) {
             out.anyPhysicalDevice = true;
+            int bestScore = -1;
             for (uint32_t i = 0; i < count; ++i) {
                 VkPhysicalDeviceProperties props{};
                 vkGetPhysicalDeviceProperties(devs[i], &props);
-                if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
-                    continue;
-                }
                 uint32_t extCount = 0;
-                if (vkEnumerateDeviceExtensionProperties(devs[i], nullptr, &extCount, nullptr) != VK_SUCCESS
-                    || extCount == 0) {
+                if (vkEnumerateDeviceExtensionProperties(devs[i], nullptr, &extCount, nullptr) != VK_SUCCESS) {
                     continue;
                 }
                 std::vector<VkExtensionProperties> exts(extCount);
-                if (vkEnumerateDeviceExtensionProperties(devs[i], nullptr, &extCount, exts.data()) != VK_SUCCESS) {
-                    continue;
+                if (extCount > 0) {
+                    vkEnumerateDeviceExtensionProperties(devs[i], nullptr, &extCount, exts.data());
                 }
-                for (const auto &ext : exts) {
-                    if (std::strcmp(ext.extensionName, "VK_KHR_external_memory_fd") == 0) {
-                        out.hardwareExternalMem = true;
-                        break;
+
+                QByteArrayList found;
+                for (const char *want : kDesiredExts) {
+                    for (const auto &ext : exts) {
+                        if (std::strcmp(ext.extensionName, want) == 0) {
+                            found.append(QByteArray(want));
+                            break;
+                        }
                     }
                 }
-                if (out.hardwareExternalMem) break;
+
+                const bool isHw = (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU);
+                if (isHw && found.contains("VK_KHR_external_memory_fd")) {
+                    out.hardwareExternalMem = true;
+                }
+
+                int score = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 1000
+                            : ((props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 500 : 10);
+                if (score > bestScore) {
+                    bestScore = score;
+                    out.supportedInteropExtensions = found;
+                }
             }
         }
     }
@@ -180,7 +211,6 @@ void maybeAutoStartHub(const QString &hubSockPath) {
     if (qEnvironmentVariableIntValue("LUMA_NO_AUTOSPAWN_HUB") == 1) {
         return;
     }
-    // Check if luma-hub is already listening before trying to spawn
     if (QFileInfo::exists(hubSockPath)) {
         QLocalSocket probe;
         probe.connectToServer(hubSockPath);
@@ -212,16 +242,16 @@ void maybeAutoStartHub(const QString &hubSockPath) {
 } // namespace
 
 extern void qml_register_types_LumaCinema();
+
 int main(int argc, char *argv[]) {
+    QElapsedTimer startupTimer;
+    startupTimer.start();
+
 #ifdef __GLIBC__
-    // Bound glibc's per-thread arena cache and dynamic mmap threshold. libmpv creates
-    // short-lived decode/filter threads whose freed buffers otherwise leave dozens of
-    // 64 MiB arenas resident (observed ~1 GB RSS growth over 60 load/seek cycles).
     ::mallopt(M_ARENA_MAX, 4);
     ::mallopt(M_MMAP_THRESHOLD, 256 * 1024);
 #endif
 #ifdef Q_OS_UNIX
-    // Raise soft RLIMIT_NOFILE from legacy 1024 -> min(hard, 65536) to prevent Vulkan/ORT/large-library FD exhaustion
     struct rlimit rl{};
     if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 65536) {
         const rlim_t target = (rl.rlim_max == RLIM_INFINITY) ? static_cast<rlim_t>(65536)
@@ -232,12 +262,7 @@ int main(int argc, char *argv[]) {
         }
     }
 #endif
-    // Embedded video uses QQuickRhiItem with a real Vulkan QRhi backend by default when a usable
-    // Vulkan GPU is present; otherwise automatically falls back to Desktop OpenGL instead of aborting.
-    // Explicit overrides:
-    //   LUMA_RHI_BACKEND / QSG_RHI_BACKEND / QT_QUICK_BACKEND = software -> Qt Quick Software backend
-    //   LUMA_RHI_BACKEND / QSG_RHI_BACKEND = opengl|gl                  -> Desktop OpenGL 4.5 fallback
-    //   LUMA_RHI_BACKEND / QSG_RHI_BACKEND = vulkan                     -> Vulkan (still falls back if 0 devices)
+
     enum class RhiChoice { Vulkan, OpenGL, Software };
     const QString lumaReq = qEnvironmentVariable("LUMA_RHI_BACKEND").trimmed().toLower();
     const QByteArray qsgReq = qgetenv("QSG_RHI_BACKEND").trimmed().toLower();
@@ -245,24 +270,19 @@ int main(int argc, char *argv[]) {
 
     RhiChoice rhiChoice = RhiChoice::Vulkan;
     QString rhiReason = QStringLiteral("default Vulkan");
+    VulkanProbeResult vkProbe;
 
     if (lumaReq == QStringLiteral("software")
         || qsgReq == "software"
         || qtQuickReq == "software") {
-        // LNX-05: Qt's software scenegraph adaptation disables QQuickRhiItem (causing video
-        // playback to stall permanently at pos=0). Unless explicitly overridden with
-        // LUMA_FORCE_QT_SOFTWARE=1, route software requests cleanly to Mesa llvmpipe OpenGL RHI
-        // so both GPU-less machines AND MpvVideoItem video rendering work 100%!
         if (qEnvironmentVariableIntValue("LUMA_FORCE_QT_SOFTWARE") == 1) {
             rhiChoice = RhiChoice::Software;
             rhiReason = QStringLiteral("explicit LUMA_FORCE_QT_SOFTWARE=1");
         } else {
             rhiChoice = RhiChoice::OpenGL;
-            rhiReason = QStringLiteral("software OpenGL (llvmpipe) compatible with QQuickRhiItem");
+            rhiReason = QStringLiteral("software OpenGL (llvmpipe) compatible with VideoViewportItem");
             qputenv("LIBGL_ALWAYS_SOFTWARE", "1");
             qunsetenv("QT_QUICK_BACKEND");
-            qWarning().noquote()
-                << "[LumaCinema] Software backend requested; routing to Mesa llvmpipe OpenGL RHI so QQuickRhiItem video playback remains functional.";
         }
     } else if (lumaReq == QStringLiteral("opengl") || lumaReq == QStringLiteral("gl")
                || qsgReq == "opengl" || qsgReq == "gl") {
@@ -274,7 +294,7 @@ int main(int argc, char *argv[]) {
         }
     } else {
         const bool explicitVulkan = (lumaReq == QStringLiteral("vulkan") || qsgReq == "vulkan");
-        const VulkanProbeResult vkProbe = probeVulkanDevices();
+        vkProbe = probeVulkanDevices();
         const bool canUseVulkan = explicitVulkan ? vkProbe.anyPhysicalDevice : vkProbe.hardwareExternalMem;
         if (!canUseVulkan) {
             rhiChoice = RhiChoice::OpenGL;
@@ -291,13 +311,14 @@ int main(int argc, char *argv[]) {
         qunsetenv("QSG_RHI_BACKEND");
         qputenv("QT_QUICK_BACKEND", "software");
     } else if (rhiChoice == RhiChoice::OpenGL) {
-        // Desktop OpenGL (not OpenGL ES 3.2) so libmpv unlocks compute shaders and full GLSL.
         qputenv("QSG_RHI_BACKEND", "opengl");
-        QSurfaceFormat glFmt = QSurfaceFormat::defaultFormat();
-        glFmt.setRenderableType(QSurfaceFormat::OpenGL);
-        glFmt.setVersion(4, 5);
-        glFmt.setProfile(QSurfaceFormat::CompatibilityProfile);
-        QSurfaceFormat::setDefaultFormat(glFmt);
+        if (qEnvironmentVariableIntValue("LIBGL_ALWAYS_SOFTWARE") != 1) {
+            QSurfaceFormat glFmt = QSurfaceFormat::defaultFormat();
+            glFmt.setRenderableType(QSurfaceFormat::OpenGL);
+            glFmt.setVersion(4, 5);
+            glFmt.setProfile(QSurfaceFormat::CompatibilityProfile);
+            QSurfaceFormat::setDefaultFormat(glFmt);
+        }
     }
 
     QGuiApplication app(argc, argv);
@@ -311,8 +332,6 @@ int main(int argc, char *argv[]) {
     } else {
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
     }
-    // Use crisp FreeType native glyph rendering (same as KDE Plasma 6): sharper CJK UI text
-    // AND eliminates Qt Quick's massive 40-120 MB CJK DistanceField SDF glyph atlas bloat!
     QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
 
     app.setApplicationName(QStringLiteral("LumaCinema"));
@@ -320,7 +339,6 @@ int main(int argc, char *argv[]) {
     app.setDesktopFileName(QStringLiteral("io.lumacinema.LumaCinema"));
     app.setApplicationVersion(QStringLiteral(LUMA_APP_VERSION));
 
-    // Probe real modern sans-serif and monospace fonts so CJK Linux NEVER falls back to NSimSun (新宋体)!
     const QString sansFont = pickInstalledFont(
         {
             QStringLiteral("Noto Sans CJK SC"),
@@ -384,59 +402,137 @@ int main(int argc, char *argv[]) {
     QCommandLineOption verifySockOpt(QStringLiteral("verify-sock"),
                                      QStringLiteral("Custom Verification IPC socket path"),
                                      QStringLiteral("path"));
+    QCommandLineOption selfTestOpt(QStringLiteral("self-test"),
+                                   QStringLiteral("Run non-interactive bottom-layer pipeline self-test and exit"));
+    QCommandLineOption dumpPipelineJsonOpt(QStringLiteral("dump-pipeline-json"),
+                                           QStringLiteral("Write ADR-001 schemaVersion=1 pipeline diagnostics JSON to file or '-' for stdout"),
+                                           QStringLiteral("path"));
+    QCommandLineOption mediaOpt(QStringLiteral("media"),
+                                QStringLiteral("Media file or URL to test/open"),
+                                QStringLiteral("path"));
+    QCommandLineOption selfTestDurationOpt(QStringLiteral("self-test-duration-ms"),
+                                           QStringLiteral("Duration in milliseconds to run playback during --self-test"),
+                                           QStringLiteral("ms"),
+                                           QStringLiteral("2000"));
+    QCommandLineOption selfTestProfileOpt(QStringLiteral("self-test-profile"),
+                                          QStringLiteral("Self-test profile: probe-only | video | hdr | audio"),
+                                          QStringLiteral("profile"),
+                                          QStringLiteral("probe-only"));
+    QCommandLineOption unmuteOpt(QStringLiteral("unmute"),
+                                 QStringLiteral("Do not mute audio during --self-test"));
+
     parser.addOption(directHdrOpt);
     parser.addOption(newInstanceOpt);
     parser.addOption(enableVerifyOpt);
     parser.addOption(verifySockOpt);
+    parser.addOption(selfTestOpt);
+    parser.addOption(dumpPipelineJsonOpt);
+    parser.addOption(mediaOpt);
+    parser.addOption(selfTestDurationOpt);
+    parser.addOption(selfTestProfileOpt);
+    parser.addOption(unmuteOpt);
     parser.addPositionalArgument(QStringLiteral("media"), QStringLiteral("Optional media file or URL to play immediately"));
     parser.process(app);
 
-    const bool verifyEnabled = parser.isSet(enableVerifyOpt) || qEnvironmentVariableIntValue("LUMA_ENABLE_VERIFY") == 1;
+    const bool selfTestMode = parser.isSet(selfTestOpt);
+    const QString dumpJsonPath = parser.value(dumpPipelineJsonOpt);
+    const int selfTestDurationMs = std::clamp(parser.value(selfTestDurationOpt).toInt(), 200, 30000);
+    QString selfTestProfile = parser.value(selfTestProfileOpt).trimmed().toLower();
+    const bool selfTestUnmute = parser.isSet(unmuteOpt);
+
+    const bool verifyEnabled = !selfTestMode
+                               && (parser.isSet(enableVerifyOpt)
+                                   || qEnvironmentVariableIntValue("LUMA_ENABLE_VERIFY") == 1);
     const QStringList posArgs = parser.positionalArguments();
     QStringList normalizedMediaArgs;
-    normalizedMediaArgs.reserve(posArgs.size());
-    for (const QString &raw : posArgs) {
-        const QString norm = luma::SingleInstanceGuard::normalizeMediaArg(raw);
+    normalizedMediaArgs.reserve(posArgs.size() + 1);
+    if (!parser.value(mediaOpt).trimmed().isEmpty()) {
+        const QString norm = luma::SingleInstanceGuard::normalizeMediaArg(parser.value(mediaOpt));
         if (!norm.isEmpty()) normalizedMediaArgs << norm;
     }
+    for (const QString &raw : posArgs) {
+        const QString norm = luma::SingleInstanceGuard::normalizeMediaArg(raw);
+        if (!norm.isEmpty() && !normalizedMediaArgs.contains(norm)) normalizedMediaArgs << norm;
+    }
     const QString firstMedia = normalizedMediaArgs.isEmpty() ? QString() : normalizedMediaArgs.first();
-    const bool launchDirect = parser.isSet(directHdrOpt);
+    const bool launchDirect = parser.isSet(directHdrOpt) && !selfTestMode;
 
-    // Single-instance desktop handoff: double-clicking a video in Dolphin/Nautilus
-    // reuses & raises the existing LumaCinema window instead of spawning duplicate instances.
-    // Bypassed automatically in --enable-verify and --new-instance modes.
+    if (selfTestMode && !firstMedia.isEmpty() && selfTestProfile == QLatin1String("probe-only")
+        && !parser.isSet(selfTestProfileOpt)) {
+        selfTestProfile = QStringLiteral("video");
+    }
+
+    // Single-instance desktop handoff (always bypassed in --self-test, --enable-verify, --new-instance)
     luma::SingleInstanceGuard instanceGuard;
-    if (!verifyEnabled && !parser.isSet(newInstanceOpt)) {
+    if (!selfTestMode && !verifyEnabled && !parser.isSet(newInstanceOpt)) {
         if (instanceGuard.tryForwardToPrimary(firstMedia, launchDirect)) {
             return 0;
         }
         instanceGuard.startPrimary();
     }
 
-    // CRITICAL LIFETIME ORDER (LOG-01): declare `hub` BEFORE `player` so when main() exits,
-    // `~MpvPlayerController()` runs while `hub` is STILL alive to receive flushProgress()!
+    // Unified Runtime Environment Capability Probe (zero distro/DE hardcoding!)
+    const luma::EnvironmentCapabilities envCaps = luma::CapabilityProbe::probeEnvironment();
+
+    // CRITICAL LIFETIME ORDER (LOG-01): declare `hub` BEFORE `player` so ~MpvPlayerController() flushes cleanly.
+    luma::PortalAdapter portalAdapter(&app);
+    portalAdapter.seedFromCapabilities(envCaps.portals);
+
+    luma::WaylandNativeBridge waylandBridge(nullptr);
+    std::unique_ptr<luma::IDisplayAdapter> fallbackDisplayAdapter;
+    if (!waylandBridge.active()) {
+        if (envCaps.isX11()) {
+            fallbackDisplayAdapter = std::make_unique<luma::X11DisplayAdapter>(&app);
+        } else {
+            fallbackDisplayAdapter = std::make_unique<luma::HeadlessDisplayAdapter>(60.0, &app);
+        }
+    }
+
     luma::VulkanTelemetry vulkan(nullptr);
     luma::PipeWireController pipewire(nullptr);
+    pipewire.applyEnvironment(envCaps);
+
     luma::DisplayColorProbe displayColor(nullptr);
+    displayColor.setDisplayAdapter(waylandBridge.active()
+                                       ? static_cast<luma::IDisplayAdapter *>(waylandBridge.adapter())
+                                       : fallbackDisplayAdapter.get());
+
     luma::HubClient hub(nullptr);
     luma::MpvPlayerController player(&vulkan, &pipewire, &displayColor);
+    player.setHubClient(&hub);
+    player.setWaylandBridge(&waylandBridge);
+    player.setEnvironmentCapabilities(envCaps);
+
+    // Single-owner IdleInhibitCoordinator (enforces ADR-001 noDoubleInhibit invariant!)
+    luma::IdleInhibitCoordinator idleInhibit(&app);
+    waylandBridge.setExternalIdleCoordinatorActive(true);
+    idleInhibit.configure(
+        envCaps,
+        [&waylandBridge](bool active) { return waylandBridge.setIdleInhibit(active); },
+        &portalAdapter,
+        nullptr);
+
     luma::TicketAudioPlayer ticketAudio(nullptr);
     luma::MprisService mpris(&player);
+    mpris.setIdleInhibitCoordinator(&idleInhibit);
+
     luma::DesktopBridge desktop(nullptr);
-    luma::WaylandNativeBridge waylandBridge(nullptr);
+    desktop.setPortalAdapter(&portalAdapter, envCaps.isSandboxed());
+
     luma::VerificationServer verifyServer(&player, verifyEnabled, parser.value(verifySockOpt));
     luma::AppFonts appFontsSingleton(appFonts);
 
-    // Auto-start luma-hub daemon on demand when launched outside systemd/run.sh (E2E-01)
-    maybeAutoStartHub(hub.socketPath());
+    if (!selfTestMode) {
+        maybeAutoStartHub(hub.socketPath());
+    }
 
     QObject::connect(&player, &luma::MpvPlayerController::progressSnapshot,
-                     &hub, [&hub](const QString &path, const QString &title, double pos, double dur, int sourceId) {
-                         hub.saveProgress(path, title, pos, dur, sourceId);
+                     &hub, [&hub, selfTestMode](const QString &path, const QString &title, double pos, double dur, int sourceId) {
+                         if (!selfTestMode) hub.saveProgress(path, title, pos, dur, sourceId);
                      });
     QObject::connect(&player, &luma::MpvPlayerController::playbackFinished,
-                     &hub, [&hub, &player](const QString &path, double pos, double dur, int sourceId) {
-                         hub.saveProgress(path, player.mediaTitle(), pos, dur, sourceId, true);
+                     &hub, [&hub, &player, selfTestMode](const QString &path, double pos, double dur, int sourceId) {
+                         if (!selfTestMode) hub.saveProgress(path, player.mediaTitle(), pos, dur, sourceId, true);
                      });
     auto stopTicketAudioOnMoviePlay = [&player, &ticketAudio]() {
         if (player.hasMedia() && !player.paused() && ticketAudio.playing()) {
@@ -448,16 +544,22 @@ int main(int argc, char *argv[]) {
     QObject::connect(&player, &luma::MpvPlayerController::playbackStateChanged,
                      &ticketAudio, stopTicketAudioOnMoviePlay);
 
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio]() {
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, selfTestMode]() {
         ticketAudio.stop();
-        player.flushProgress();
-        hub.flushPending(800);
+        if (!selfTestMode) {
+            player.flushProgress();
+            hub.flushPending(800);
+        }
     });
 
     QQmlApplicationEngine engine;
+    int qmlErrorCount = 0;
+    QObject::connect(&engine, &QQmlApplicationEngine::warnings, &app, [&qmlErrorCount](const QList<QQmlError> &warns) {
+        qmlErrorCount += static_cast<int>(warns.size());
+    });
+
     auto *roundedProvider = new luma::RoundedImageProvider();
     auto syncArtworkColorSpace = [&displayColor, &player, roundedProvider, &desktop]() {
-        // Use Display P3 artwork conversion ONLY on unmanaged wide-gamut displays (never double-profile under Wayland ICC!)
         const bool unmanagedP3 = !displayColor.compositorManagesColor()
                                  && (player.effectiveTargetPrimaries().contains(QStringLiteral("p3"), Qt::CaseInsensitive));
         desktop.setArtworkColorTarget(unmanagedP3);
@@ -467,8 +569,7 @@ int main(int argc, char *argv[]) {
     QObject::connect(&displayColor, &luma::DisplayColorProbe::profileChanged, &app, syncArtworkColorSpace);
     QObject::connect(&player, &luma::MpvPlayerController::colorManagementChanged, &app, syncArtworkColorSpace);
     engine.addImageProvider(QStringLiteral("rounded"), roundedProvider);
-    // Statically-typed QML singletons (replaces legacy root-context properties so
-    // qmllint resolves every reference and QML has zero unqualified context lookups).
+
     appFontsSingleton.setQmlInstance(&appFontsSingleton);
     displayColor.setQmlInstance(&displayColor);
     player.setQmlInstance(&player);
@@ -481,9 +582,8 @@ int main(int argc, char *argv[]) {
     verifyServer.setQmlInstance(&verifyServer);
 
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed,
-                     &app, []() { QCoreApplication::exit(-1); }, Qt::QueuedConnection);
+                     &app, [selfTestMode]() { QCoreApplication::exit(selfTestMode ? 2 : -1); }, Qt::QueuedConnection);
 
-    // Ensure C++ singleton/type registrations from qmltyperegistrations.cpp are live before loadFromModule.
     qml_register_types_LumaCinema();
     engine.loadFromModule(QStringLiteral("LumaCinema"), QStringLiteral("Main"));
 
@@ -492,13 +592,12 @@ int main(int argc, char *argv[]) {
         if (auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first())) {
             mainWindow = win;
             if (rhiChoice == RhiChoice::Vulkan) {
-                // Enable opaque-fd export on Qt's Vulkan device for the libmpv GL<->Vulkan image.
+                // Only request Vulkan device extensions verified supported on the active physical device
+                // (prevents VK_ERROR_EXTENSION_NOT_PRESENT crashes under Mesa lavapipe!)
                 QQuickGraphicsConfiguration gfxCfg = win->graphicsConfiguration();
                 QByteArrayList exts = gfxCfg.deviceExtensions();
-                for (const char *ext : {"VK_KHR_external_memory_fd",
-                                        "VK_EXT_external_memory_dma_buf",
-                                        "VK_EXT_image_drm_format_modifier"}) {
-                    if (!exts.contains(QByteArray(ext))) {
+                for (const QByteArray &ext : vkProbe.supportedInteropExtensions) {
+                    if (!exts.contains(ext)) {
                         exts.append(ext);
                     }
                 }
@@ -511,12 +610,16 @@ int main(int argc, char *argv[]) {
             } else {
                 qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: Software (" << rhiReason << ")";
             }
+
             displayColor.attachWindow(win);
             waylandBridge.attachWindow(win);
+            if (fallbackDisplayAdapter) {
+                fallbackDisplayAdapter->attachWindow(win);
+            }
+            idleInhibit.setWindow(win);
             verifyServer.setWindow(win);
             mpris.setWindow(win);
 
-            // LNX-14: Align VulkanTelemetry & HwDecRouter vendor selection with Qt Quick's actual scene-graph GPU
             if (rhiChoice == RhiChoice::Vulkan) {
                 QObject::connect(win, &QQuickWindow::sceneGraphInitialized, win, [win, &vulkan]() {
                     auto *ri = win->rendererInterface();
@@ -524,16 +627,29 @@ int main(int argc, char *argv[]) {
                     auto *physPtr = static_cast<VkPhysicalDevice *>(
                         ri->getResource(win, QSGRendererInterface::PhysicalDeviceResource));
                     if (physPtr && *physPtr != VK_NULL_HANDLE) {
-                        VkPhysicalDeviceProperties props{};
-                        vkGetPhysicalDeviceProperties(*physPtr, &props);
-                        const uint32_t vid = props.vendorID;
-                        const uint32_t did = props.deviceID;
-                        const QString name = QString::fromUtf8(props.deviceName);
-                        QMetaObject::invokeMethod(&vulkan, [&vulkan, vid, did, name]() {
-                            vulkan.syncActiveSceneGraphDevice(vid, did, name);
+                        VkPhysicalDeviceIDProperties idProps{};
+                        idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+                        VkPhysicalDeviceProperties2 props2{};
+                        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                        props2.pNext = &idProps;
+                        vkGetPhysicalDeviceProperties2(*physPtr, &props2);
+                        const uint32_t vid = props2.properties.vendorID;
+                        const uint32_t did = props2.properties.deviceID;
+                        const QString name = QString::fromUtf8(props2.properties.deviceName);
+                        const QByteArray uuid(reinterpret_cast<const char *>(idProps.deviceUUID), VK_UUID_SIZE);
+                        QMetaObject::invokeMethod(&vulkan, [&vulkan, vid, did, name, uuid]() {
+                            vulkan.syncActiveSceneGraphDevice(vid, did, name, uuid);
                         }, Qt::QueuedConnection);
                     }
                 }, Qt::DirectConnection);
+            }
+
+            // In --self-test with video/hdr/audio media, mount PlayerView + VideoViewportItem BEFORE
+            // the first show() so slow headless Wayland compositors (kwin_wayland --virtual / mutter)
+            // initialize the render context on frame 1 instead of stalling on the Library view!
+            if (selfTestMode && selfTestProfile != QLatin1String("probe-only") && !firstMedia.isEmpty()) {
+                player.ensureInitialized();
+                win->setProperty("currentRoute", QStringLiteral("player"));
             }
 
             // LNX-19: Main.qml starts with visible: false so QQuickWindow::setGraphicsConfiguration()
@@ -542,6 +658,33 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    if (selfTestMode && !mainWindow) {
+        return 2;
+    }
+
+    // Build shared ADR-001 pipeline report lambda for both VerificationServer & --self-test
+    int64_t firstFrameMs = -1;
+    auto buildFullReport = [&]() -> luma::PipelineDiagnosticReport {
+        const QJsonObject desktopObj = mpris.toDesktopJson(&portalAdapter, -1);
+        auto rep = player.collectDiagnosticsReport(
+            desktopObj,
+            startupTimer.elapsed(),
+            firstFrameMs,
+            qmlErrorCount);
+        if (rhiChoice == RhiChoice::Vulkan) {
+            rep.system.gpu.rhiBackend = QStringLiteral("vulkan");
+        } else if (rhiChoice == RhiChoice::OpenGL) {
+            rep.system.gpu.rhiBackend = QStringLiteral("opengl");
+        } else {
+            rep.system.gpu.rhiBackend = QStringLiteral("software");
+        }
+        return rep;
+    };
+
+    verifyServer.setPipelineReportProvider([&buildFullReport]() {
+        return luma::PipelineDiagnostics::serialize(buildFullReport());
+    });
+
     auto syncWaylandPlaybackHints = [&player, &waylandBridge]() {
         const bool activeVideo = player.hasMedia() && !player.paused() && !player.isAudioOnly() && !player.directHdrActive();
         waylandBridge.setVideoPlaybackActive(activeVideo);
@@ -549,6 +692,93 @@ int main(int argc, char *argv[]) {
     QObject::connect(&player, &luma::MpvPlayerController::playbackStateChanged, &waylandBridge, syncWaylandPlaybackHints);
     QObject::connect(&player, &luma::MpvPlayerController::mediaStateChanged, &waylandBridge, syncWaylandPlaybackHints);
     QObject::connect(&player, &luma::MpvPlayerController::backendChanged, &waylandBridge, syncWaylandPlaybackHints);
+
+    // =========================================================================
+    // NON-INTERACTIVE HEADLESS / HIL SELF-TEST MODE (ADR-001 --self-test)
+    // =========================================================================
+    if (selfTestMode) {
+        vulkan.ensureInitialized();
+        pipewire.refreshSinks();
+        if (!selfTestUnmute) {
+            player.setMuted(true);
+            player.setVolume(0.0);
+        }
+
+        auto finalized = std::make_shared<bool>(false);
+        auto finishSelfTest = [&, finalized](int forcedExitCode) {
+            if (*finalized) return;
+            *finalized = true;
+
+            const auto rep = buildFullReport();
+            const auto evaluated = luma::PipelineDiagnostics::evaluateInvariants(rep);
+            QString writeErr;
+            if (!dumpJsonPath.isEmpty()) {
+                luma::PipelineDiagnostics::writeJsonToFileOrStdout(rep, dumpJsonPath, &writeErr);
+                if (!writeErr.isEmpty()) {
+                    qWarning().noquote() << "[LumaCinema self-test] JSON write error:" << writeErr;
+                }
+            }
+
+            int exitCode = forcedExitCode;
+            if (exitCode < 0) {
+                bool ok = evaluated.allPassed();
+                if (!player.lastError().isEmpty()) ok = false;
+                if ((selfTestProfile == QLatin1String("video") || selfTestProfile == QLatin1String("hdr"))
+                    && rep.video.decodedFrames == 0) {
+                    ok = false;
+                }
+                if (selfTestProfile == QLatin1String("hdr") && rep.video.hdrFormat.trimmed().isEmpty()) {
+                    ok = false;
+                }
+                exitCode = ok ? 0 : 1;
+            }
+            player.stop();
+            QCoreApplication::exit(exitCode);
+        };
+
+        // Safety watchdog timeout -> exit 3
+        QTimer::singleShot(selfTestDurationMs + 15000, &app, [finishSelfTest]() {
+            finishSelfTest(3);
+        });
+
+        QObject::connect(&player, &luma::MpvPlayerController::firstFrameRendered, &app, [&firstFrameMs, &startupTimer]() {
+            if (firstFrameMs < 0) firstFrameMs = startupTimer.elapsed();
+        });
+        QObject::connect(&player, &luma::MpvPlayerController::errorOccurred, &app, [finishSelfTest](const QString &msg) {
+            if (!msg.isEmpty()) {
+                // Corrupt stream or unplayable file: emit diagnostics JSON and exit cleanly with code 1!
+                QTimer::singleShot(100, [finishSelfTest]() { finishSelfTest(1); });
+            }
+        });
+
+        if (selfTestProfile == QLatin1String("probe-only") || firstMedia.isEmpty()) {
+            QTimer::singleShot(std::min(selfTestDurationMs, 400), &app, [finishSelfTest]() {
+                finishSelfTest(-1);
+            });
+        } else {
+            if (mainWindow) {
+                mainWindow->setProperty("currentRoute", QStringLiteral("player"));
+            }
+            // Keep headless compositors pumping frames until at least 1 video frame renders
+            auto *pumpTimer = new QTimer(&app);
+            pumpTimer->setInterval(120);
+            QObject::connect(pumpTimer, &QTimer::timeout, &app, [mainWindow, &player]() {
+                if (mainWindow && player.hasMedia() && !player.isAudioOnly()) {
+                    mainWindow->requestUpdate();
+                }
+            });
+            pumpTimer->start();
+
+            QTimer::singleShot(100, &player, [&player, firstMedia]() {
+                player.loadMedia(firstMedia);
+            });
+            QTimer::singleShot(selfTestDurationMs + 600, &app, [finishSelfTest]() {
+                finishSelfTest(-1);
+            });
+        }
+
+        return app.exec();
+    }
 
     QObject::connect(&instanceGuard, &luma::SingleInstanceGuard::activationRequested,
                      &player, [&player, mainWindow](const QString &media, bool directHdr) {

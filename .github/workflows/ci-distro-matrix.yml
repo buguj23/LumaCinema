@@ -1,0 +1,136 @@
+name: CI Cross-Distro Compatibility Matrix
+
+on:
+  push:
+    branches: [main, 'refactor/**']
+  pull_request:
+    types: [labeled, synchronize, reopened]
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-distro-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  distro-build:
+    name: Distro Compatibility (${{ matrix.distro }})
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'distro-matrix')
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: debian-trixie
+            image: debian:trixie
+            nvof: 'OFF'
+          - distro: fedora-42
+            image: fedora:42
+            nvof: 'OFF'
+          - distro: archlinux
+            image: archlinux:latest
+            nvof: 'ON'
+          - distro: opensuse-tumbleweed
+            image: opensuse/tumbleweed:latest
+            nvof: 'OFF'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Debian 13 (trixie) build & test deps
+        if: matrix.distro == 'debian-trixie'
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates cmake ninja-build pkg-config g++ ccache \
+            rustc cargo python3 file \
+            qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-declarative-dev-tools \
+            qt6-multimedia-dev qt6-shadertools-dev \
+            libmpv-dev mpv libpipewire-0.3-dev libasound2-dev \
+            libvulkan-dev libgl-dev libegl-dev libdrm-dev \
+            libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
+            liburing-dev libsqlite3-dev libdbus-1-dev \
+            ffmpeg libturbojpeg0 libpng16-16t64 libwebp7
+
+      - name: Install Fedora 42 build & test deps (stock ffmpeg-free)
+        if: matrix.distro == 'fedora-42'
+        run: |
+          dnf -y install --setopt=install_weak_deps=False \
+            cmake ninja-build gcc gcc-c++ pkgconf-pkg-config ccache \
+            rust cargo python3 file \
+            qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
+            qt6-qtmultimedia-devel qt6-qtshadertools-devel \
+            mpv mpv-devel pipewire-devel alsa-lib-devel \
+            vulkan-headers vulkan-loader-devel mesa-libGL-devel mesa-libEGL-devel libdrm-devel \
+            wayland-devel wayland-protocols-devel plasma-wayland-protocols-devel \
+            libX11-devel libXrandr-devel \
+            liburing-devel sqlite-devel dbus-devel \
+            ffmpeg-free libjpeg-turbo libpng libwebp
+
+      - name: Install Arch Linux build & test deps (with VapourSynth NVOF)
+        if: matrix.distro == 'archlinux'
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel cmake ninja pkgconf ccache rust python file \
+            qt6-base qt6-declarative qt6-multimedia qt6-shadertools \
+            mpv pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
+            wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
+            liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp vapoursynth
+
+      - name: Install openSUSE Tumbleweed build & test deps
+        if: matrix.distro == 'opensuse-tumbleweed'
+        run: |
+          zypper --non-interactive refresh
+          zypper --non-interactive install --no-recommends \
+            cmake ninja gcc-c++ pkgconf-pkg-config ccache \
+            rust cargo python3 file \
+            qt6-base-devel qt6-base-private-devel qt6-declarative-devel \
+            qt6-multimedia-devel qt6-shadertools-devel \
+            mpv mpv-devel pipewire-devel alsa-devel \
+            vulkan-headers vulkan-loader-devel Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
+            wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
+            liburing-devel sqlite3-devel dbus-1-devel \
+            ffmpeg-7 libjpeg8 libpng16-16 libwebp7
+
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: distro-ccache-${{ matrix.distro }}
+          max-size: 1G
+
+      - name: Build & test Rust luma-hub
+        working-directory: hub
+        run: |
+          rustc --version
+          cargo test
+          cargo build --release --bin luma-hub
+
+      - name: Configure, build, test & stage-install C++23 player
+        run: |
+          cmake -S . -B build-distro -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DBUILD_TESTING=ON \
+            -DENABLE_NVOF_PLUGIN=${{ matrix.nvof }}
+          cmake --build build-distro -j"$(nproc)"
+          ctest --test-dir build-distro --output-on-failure
+          cmake --install build-distro --prefix /tmp/luma-stage
+
+      - name: Verify ELF SONAME hygiene, relocatable install & mpv version compatibility
+        run: |
+          test -x /tmp/luma-stage/bin/luma-cinema
+          test -f /tmp/luma-stage/share/lumacinema/shaders/luma_direct_pipeline.glsl
+          test -f /tmp/luma-stage/share/applications/io.lumacinema.LumaCinema.desktop
+          ldd /tmp/luma-stage/bin/luma-cinema | tee /tmp/ldd.txt
+          ! grep -q "not found" /tmp/ldd.txt
+          echo "=== Distro glibc & mpv baseline (${{ matrix.distro }}) ==="
+          ldd --version | head -n 1
+          mpv --version | head -n 2 || true

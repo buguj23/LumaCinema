@@ -1,0 +1,93 @@
+# Maintainer: LumaCinema Contributors <https://github.com/buguj23/LumaCinema>
+pkgname=lumacinema
+pkgver=0.7.0
+pkgrel=1
+pkgdesc="Linux-first Wayland/Vulkan HDR cinema player and local media library"
+arch=('x86_64' 'aarch64')
+url="https://github.com/buguj23/LumaCinema"
+license=('MIT' 'LGPL-3.0-or-later')
+depends=(
+  'qt6-base'
+  'qt6-declarative'
+  'qt6-multimedia'
+  'qt6-shadertools'
+  'qt6-wayland'
+  'mpv'
+  'pipewire'
+  'alsa-lib'
+  'vulkan-icd-loader'
+  'libglvnd'
+  'wayland'
+  'liburing'
+  'sqlite'
+  'ffmpeg'
+  'libjpeg-turbo'
+  'libpng'
+  'libwebp'
+  'libsecret'
+)
+makedepends=(
+  'cmake'
+  'ninja'
+  'pkgconf'
+  'rust'
+  'cargo'
+  'vulkan-headers'
+  'wayland-protocols'
+  'plasma-wayland-protocols'
+  'libx11'
+  'libxrandr'
+  'python'
+)
+optdepends=(
+  'camilladsp: Managed high-tap FIR/PEQ/crossfeed audiophile DSP engine (or bundled luma-camilladsp)'
+  'vapoursynth: Optional optical-flow frame interpolation (MVTools / RIFE / NVOF)'
+  'vulkan-radeon: AMD Radeon Vulkan + Vulkan Video hardware acceleration'
+  'vulkan-intel: Intel Vulkan + Vulkan Video hardware acceleration'
+  'nvidia-utils: NVIDIA Vulkan + NVDEC + VK_NV_optical_flow hardware acceleration'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+_src_dir() {
+  if [[ -n "${LUMA_LOCAL_SRC:-}" && -d "${LUMA_LOCAL_SRC}" ]]; then
+    echo "${LUMA_LOCAL_SRC}"
+  else
+    echo "${srcdir}/LumaCinema-${pkgver}"
+  fi
+}
+
+prepare() {
+  cd "$(_src_dir)"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --manifest-path hub/Cargo.toml --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$(_src_dir)"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="${srcdir}/cargo-target"
+  if [[ -n "${LUMA_LOCAL_SRC:-}" ]]; then
+    cargo build --manifest-path hub/Cargo.toml --locked --release --bin luma-hub
+  else
+    cargo build --manifest-path hub/Cargo.toml --frozen --release --bin luma-hub
+  fi
+
+  cmake -S . -B "${srcdir}/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DBUILD_TESTING=OFF \
+    -DENABLE_NVOF_PLUGIN=ON
+  cmake --build "${srcdir}/build"
+}
+
+package() {
+  cd "$(_src_dir)"
+  DESTDIR="${pkgdir}" cmake --install "${srcdir}/build"
+  install -Dm755 "${srcdir}/cargo-target/release/luma-hub" "${pkgdir}/usr/bin/luma-hub"
+  sed 's|@BINDIR@|/usr/bin|g' packaging/luma-hub.service.in > "${srcdir}/luma-hub.service"
+  install -Dm644 "${srcdir}/luma-hub.service" "${pkgdir}/usr/lib/systemd/user/luma-hub.service"
+  if [[ -n "${LUMA_CAMILLADSP_BIN:-}" && -x "${LUMA_CAMILLADSP_BIN}" ]]; then
+    install -Dm755 "${LUMA_CAMILLADSP_BIN}" "${pkgdir}/usr/lib/lumacinema/luma-camilladsp"
+  fi
+}

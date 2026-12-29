@@ -14,6 +14,11 @@
   <url type="bugtracker">https://github.com/buguj23/LumaCinema/issues</url>
   <url type="vcs-browser">https://github.com/buguj23/LumaCinema</url>
 
+  <branding>
+    <color type="primary" scheme_preference="light">#f4f2ed</color>
+    <color type="primary" scheme_preference="dark">#1b1815</color>
+  </branding>
+
   <description>
     <p>
       LumaCinema is a high-performance Linux-first cinema player and media hub built with

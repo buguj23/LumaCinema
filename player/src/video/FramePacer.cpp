@@ -1,0 +1,190 @@
+#include "video/FramePacer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <vector>
+
+namespace luma {
+
+void FramePacer::pushIntervalLocked(double ms) {
+    if (ms > 0.2 && ms < 500.0) {
+        m_intervals[m_head] = ms;
+        m_head = (m_head + 1) % kWindow;
+        if (m_count < kWindow) ++m_count;
+    }
+}
+
+void FramePacer::recordPresentationFeedback(const PresentationFeedbackEvent &ev) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (ev.discarded) {
+        ++m_discardedCount;
+        return;
+    }
+    ++m_presentedCount;
+    m_hasHwPresentation = true;
+    m_recentZeroCopyMask = (m_recentZeroCopyMask << 1) | (ev.zeroCopy ? 1u : 0u);
+
+    if (ev.refreshNs > 1000000ULL && ev.refreshNs < 100000000ULL) {
+        m_refreshNs = ev.refreshNs;
+        m_refreshHz = 1e9 / static_cast<double>(ev.refreshNs);
+    }
+
+    if (m_hasPresTimestamp && ev.presentedNs > m_lastPresNs) {
+        const double deltaMs = static_cast<double>(ev.presentedNs - m_lastPresNs) / 1e6;
+        pushIntervalLocked(deltaMs);
+    }
+    m_lastPresNs = ev.presentedNs;
+    m_hasPresTimestamp = true;
+}
+
+void FramePacer::recordRenderFallbackSample() {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    // Once real wp_presentation events are flowing, do not pollute hardware timings with CPU clocks
+    if (m_hasHwPresentation) {
+        return;
+    }
+    if (m_hasFallbackTimestamp) {
+        const double ms = std::chrono::duration<double, std::milli>(now - m_lastFallback).count();
+        pushIntervalLocked(ms);
+    }
+    m_lastFallback = now;
+    m_hasFallbackTimestamp = true;
+}
+
+void FramePacer::setDisplayRefresh(double hz, uint64_t refreshNs) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (refreshNs > 1000000ULL && refreshNs < 100000000ULL) {
+        m_refreshNs = refreshNs;
+        m_refreshHz = 1e9 / static_cast<double>(refreshNs);
+    } else if (hz >= 23.0 && hz <= 360.0) {
+        m_refreshHz = hz;
+        m_refreshNs = static_cast<uint64_t>(std::llround(1e9 / hz));
+    }
+}
+
+void FramePacer::reset() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_head = 0;
+    m_count = 0;
+    m_hasPresTimestamp = false;
+    m_lastPresNs = 0;
+    m_hasHwPresentation = false;
+    m_presentedCount = 0;
+    m_discardedCount = 0;
+    m_recentZeroCopyMask = 0;
+    m_hasFallbackTimestamp = false;
+}
+
+FramePacingStats FramePacer::stats() const {
+    FramePacingStats out;
+    std::vector<double> samples;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        samples.reserve(m_count);
+        for (size_t i = 0; i < m_count; ++i) {
+            samples.push_back(m_intervals[i]);
+        }
+        out.presentationRefreshNs = m_refreshNs;
+        out.presentationRefreshHz = m_refreshHz;
+        out.hasHardwarePresentation = m_hasHwPresentation;
+        // Consider Direct Scanout active if at least half of last 8 presented frames had ZERO_COPY
+        const uint8_t last8 = static_cast<uint8_t>(m_recentZeroCopyMask & 0xFFu);
+        int zcBits = 0;
+        for (int b = 0; b < 8; ++b) {
+            if (last8 & (1u << b)) ++zcBits;
+        }
+        out.zeroCopyScanout = m_hasHwPresentation && (zcBits >= 4);
+        out.presentedCount = m_presentedCount;
+        out.discardedCount = m_discardedCount;
+    }
+
+    out.sampleCount = samples.size();
+    if (!samples.empty()) {
+        std::sort(samples.begin(), samples.end());
+        const double mean = std::accumulate(samples.begin(), samples.end(), 0.0)
+                            / static_cast<double>(samples.size());
+        auto pct = [&](double p) {
+            const size_t idx = std::min(samples.size() - 1,
+                                        static_cast<size_t>(p * static_cast<double>(samples.size())));
+            return samples[idx];
+        };
+        out.meanFrameMs = mean;
+        out.p50FrameMs = pct(0.50);
+        out.p95FrameMs = pct(0.95);
+        out.p99FrameMs = pct(0.99);
+        out.maxFrameMs = samples.back();
+        out.measuredFps = mean > 0.01 ? (1000.0 / mean) : 0.0;
+    }
+    return out;
+}
+
+bool FramePacer::isExactIntegerCadence(double videoFps, double displayRefreshHz, int *multiplierOut) {
+    if (videoFps < 10.0 || displayRefreshHz < 23.0) {
+        if (multiplierOut) *multiplierOut = 1;
+        return false;
+    }
+    const double ratio = displayRefreshHz / videoFps;
+    const int mult = std::max(1, static_cast<int>(std::llround(ratio)));
+    const double relError = std::abs(static_cast<double>(mult) * videoFps - displayRefreshHz) / displayRefreshHz;
+    if (multiplierOut) *multiplierOut = mult;
+    // Matches 24.0@48/72/96/120/144/240Hz and 23.976@47.952/119.88/239.76Hz within 0.5%
+    return relError <= 0.005;
+}
+
+CadenceRecommendation FramePacer::recommendCadence(double videoFps,
+                                                   double displayRefreshHz,
+                                                   bool interpolationRequested,
+                                                   bool allowHighHzOversample) {
+    CadenceRecommendation rec;
+    const double effRefresh = (displayRefreshHz >= 23.0 && displayRefreshHz <= 360.0) ? displayRefreshHz : 60.0;
+    rec.integerCadenceMatch = isExactIntegerCadence(videoFps, effRefresh, &rec.cadenceMultiplier);
+
+    if (!interpolationRequested) {
+        rec.recommendedVideoSync = QStringLiteral("audio");
+        rec.enableInterpolation = false;
+        rec.reason = rec.integerCadenceMatch
+                         ? QStringLiteral("Exact %1x integer cadence (%2 fps @ %3 Hz); zero-judder passthrough")
+                               .arg(rec.cadenceMultiplier)
+                               .arg(videoFps, 0, 'f', 3)
+                               .arg(effRefresh, 0, 'f', 2)
+                         : QStringLiteral("Standard audio-master clock sync");
+        return rec;
+    }
+
+    if (rec.integerCadenceMatch) {
+        // 24fps @ 120Hz/240Hz already has zero 3:2 pulldown judder; skip unnecessary oversample cost
+        rec.recommendedVideoSync = QStringLiteral("audio");
+        rec.enableInterpolation = false;
+        rec.reason = QStringLiteral("Exact %1x integer cadence detected; bypassing redundant oversample interpolation")
+                         .arg(rec.cadenceMultiplier);
+        return rec;
+    }
+
+    rec.recommendedVideoSync = QStringLiteral("display-resample");
+    rec.enableInterpolation = true;
+    rec.recommendedTscale = QStringLiteral("oversample");
+    rec.effectiveDisplayFpsOverride = (!allowHighHzOversample && effRefresh > 65.0) ? 60.0 : effRefresh;
+    rec.reason = QStringLiteral("Non-integer cadence (%1 fps @ %2 Hz): display-resample + oversample active")
+                     .arg(videoFps, 0, 'f', 3)
+                     .arg(effRefresh, 0, 'f', 2);
+    return rec;
+}
+
+FrameCadenceSnapshot FramePacer::buildCadenceSnapshot(double videoFps, bool interpolationRequested) const {
+    const FramePacingStats st = stats();
+    const CadenceRecommendation rec = recommendCadence(videoFps, st.presentationRefreshHz, interpolationRequested);
+
+    FrameCadenceSnapshot in;
+    in.videoFps = videoFps;
+    in.displayRefreshHz = st.presentationRefreshHz;
+    in.presentationRefreshNs = st.presentationRefreshNs;
+    in.hasPresentationFeedback = st.hasHardwarePresentation;
+    in.interpolationRequested = interpolationRequested;
+    in.integerCadenceMatch = rec.integerCadenceMatch;
+    in.recommendDisplayResample = rec.enableInterpolation;
+    return in;
+}
+
+} // namespace luma
