@@ -1733,10 +1733,18 @@ void testDirectHdrInterpolationFallback() {
     expect(!args37.contains(QStringLiteral("--gpu-sw=yes")), "Hardware routes retain mpv's software-device guard");
     auto softwareParams = hdrParams;
     softwareParams.softwareRenderer = true;
+    softwareParams.vulkanDevice = QStringLiteral("llvmpipe (LLVM 20.1.2, 256 bits)");
     const auto softwareArgs = L::buildVersionCompatibleCoreArgs(softwareParams, {0, 37}, false, QStringLiteral("no"), QStringLiteral("/tmp/ipc"));
     expect(softwareArgs.contains(QStringLiteral("--gpu-sw=yes"))
-               && softwareArgs.contains(QStringLiteral("--hwdec=no")),
+               && softwareArgs.contains(QStringLiteral("--hwdec=no"))
+               && softwareArgs.contains(QStringLiteral("--vulkan-device=llvmpipe (LLVM 20.1.2, 256 bits)")),
            "Detected software Vulkan remains a real external playback fallback");
+    softwareParams.vulkanDevice.clear();
+    const auto noVulkanArgs = L::buildVersionCompatibleCoreArgs(softwareParams, {0, 37}, false, QStringLiteral("no"), QStringLiteral("/tmp/ipc"));
+    expect(noVulkanArgs.contains(QStringLiteral("--gpu-api=opengl"))
+               && noVulkanArgs.contains(QStringLiteral("--gpu-context=auto"))
+               && noVulkanArgs.contains(QStringLiteral("--gpu-sw=yes")),
+           "Unavailable Vulkan retains the software OpenGL external route");
     expect(args37.contains(QStringLiteral("--wayland-content-type=video"))
                && args37.contains(QStringLiteral("--tone-mapping=spline"))
                && args37.contains(QStringLiteral("--target-colorspace-hint=yes"))

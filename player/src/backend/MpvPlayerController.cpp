@@ -2329,6 +2329,9 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     p.supportsVulkanVideo = m_vulkan && m_vulkan->supportsVulkanVideoCodec(vCodec);
     p.hwdecEnabled = m_hwdecEnabled;
     p.softwareRenderer = m_vulkan && m_vulkan->isSoftwareRasterizer();
+    if (m_vulkan && m_vulkan->gpuCapabilities().vulkanDeviceType != QLatin1String("none")) {
+        p.vulkanDevice = m_vulkan->gpuCapabilities().vulkanDevice;
+    }
     p.toneMapping = m_toneMapping;
     p.toneMode = m_toneMode;
     p.gamutMode = m_gamutMode;

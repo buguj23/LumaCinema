@@ -537,3 +537,29 @@ device unless gpu-sw is explicitly permitted. Carry actual software-renderer
 capability into launch parameters, enable that mpv fallback only for this case,
 and use CPU decoding. Hardware routes retain their existing device guard.
 This is capability-driven behavior, not a distro/CI-name special case.
+
+## Continued Fast failure audit at 223bcd7
+
+Actual takeover HEAD was 223bcd7, clean. Fast
+[52626102002](https://github.com/buguj23/LumaCinema/actions/runs/52626102002)
+passed Rust, both Qt CTest builds, static checks and ASan/UBSan, but failed the
+Qt 6.7 real surface regression and both authenticated transport scenarios.
+Packaging 52626102073, Cross-Distro 52626102097 and Headless 52626102034 succeeded.
+These results do not establish a reliable shared-GL implementation.
+
+The transport failure is independently explained by mpv 0.37's
+[Vulkan context implementation](https://github.com/mpv-player/mpv/blob/v0.37.0/video/out/vulkan/context.c):
+its pl_vulkan_params does not assign allow_software from gpu-sw. mpv 0.40
+[does pass it](https://github.com/mpv-player/mpv/blob/v0.40.0/video/out/vulkan/context.c).
+The libplacebo v6
+[public device selection contract](https://github.com/haasn/libplacebo/blob/v6.338.2/src/include/libplacebo/vulkan.h)
+explicitly says a device name/UUID overrides the software-device guard. Pass the
+actual probed Vulkan device name for the software route, keeping CPU decode;
+when Vulkan is absent, select external OpenGL with the software-device allowance.
+No vendor, distro or CI-name branch is involved. Source was inspected for API
+behavior only; no upstream implementation was copied.
+
+Local color/image tests, Python syntax and diff/credential review are the
+available lightweight gates. The existing real authenticated HTTP, hub, player
+and external mpv transport test remains the execution gate in both Qt E2E jobs;
+unit assertions alone cannot prove a successful external launch.

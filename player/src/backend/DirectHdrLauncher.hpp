@@ -30,6 +30,7 @@ struct DirectHdrLaunchParams {
     bool supportsVulkanVideo = false;
     bool hwdecEnabled = true;
     bool softwareRenderer = false;
+    QString vulkanDevice; // Actual probed device name; empty when Vulkan is unavailable.
     QString toneMapping;
     QString toneMode;
     QString gamutMode;
@@ -188,10 +189,20 @@ public:
         if (isWayland && v.atLeast(0, 36)) {
             args << QStringLiteral("--wayland-content-type=video");
         }
-        args << QStringLiteral("--vo=%1").arg(v.atLeast(0, 35) ? QStringLiteral("gpu-next") : QStringLiteral("gpu"))
-             << QStringLiteral("--gpu-api=vulkan")
-             << QStringLiteral("--gpu-context=%1").arg(isWayland ? QStringLiteral("waylandvk") : QStringLiteral("x11vk"));
-        if (p.softwareRenderer) args << QStringLiteral("--gpu-sw=yes");
+        args << QStringLiteral("--vo=%1").arg(v.atLeast(0, 35) ? QStringLiteral("gpu-next") : QStringLiteral("gpu"));
+        if (p.softwareRenderer && p.vulkanDevice.isEmpty()) {
+            args << QStringLiteral("--gpu-api=opengl") << QStringLiteral("--gpu-context=auto");
+        } else {
+            args << QStringLiteral("--gpu-api=vulkan")
+                 << QStringLiteral("--gpu-context=%1").arg(isWayland ? QStringLiteral("waylandvk") : QStringLiteral("x11vk"));
+        }
+        if (p.softwareRenderer) {
+            args << QStringLiteral("--gpu-sw=yes");
+            // mpv 0.35..0.39 does not forward allow_sw to pl_vulkan_create.
+            // An explicit, actually probed device overrides that default guard.
+            if (!p.vulkanDevice.isEmpty())
+                args << QStringLiteral("--vulkan-device=%1").arg(p.vulkanDevice);
+        }
 
         if (v.atLeast(0, 40)) {
             args << QStringLiteral("--target-colorspace-hint=%1").arg(rawCsHint);
