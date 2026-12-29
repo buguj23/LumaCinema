@@ -7,7 +7,8 @@
 namespace luma {
 
 void FramePacer::pushIntervalLocked(double ms) {
-    if (ms > 0.2 && ms < 500.0) {
+    if (std::isfinite(ms) && ms > 0.0) {
+        if (ms >= 500.0) ++m_longIntervalCount;
         m_intervals[m_head] = ms;
         m_head = (m_head + 1) % kWindow;
         if (m_count < kWindow) ++m_count;
@@ -21,9 +22,14 @@ void FramePacer::recordPresentationFeedback(const PresentationFeedbackEvent &ev)
         return;
     }
     if (ev.presentedNs == 0) return;
+    if (m_hasPresTimestamp && ev.presentedNs <= m_lastPresNs) {
+        ++m_outOfOrderFeedbackCount;
+        return;
+    }
     if (!m_hasPresTimestamp) {
         m_head = 0;
         m_count = 0;
+        m_longIntervalCount = 0;
     }
     ++m_presentedCount;
     m_hasHwPresentation = ev.hwClock;
@@ -77,6 +83,8 @@ void FramePacer::reset() {
     m_hasHwPresentation = false;
     m_presentedCount = 0;
     m_discardedCount = 0;
+    m_longIntervalCount = 0;
+    m_outOfOrderFeedbackCount = 0;
     m_recentZeroCopyMask = 0;
     m_hasFallbackTimestamp = false;
 }
@@ -95,15 +103,13 @@ FramePacingStats FramePacer::stats() const {
         out.presentationRefreshHz = m_refreshHz;
         out.hasHardwarePresentation = m_hasHwPresentation;
         out.hasPresentationFeedback = m_hasPresTimestamp;
-        // Consider Direct Scanout active if at least half of last 8 presented frames had ZERO_COPY
-        const uint8_t last8 = static_cast<uint8_t>(m_recentZeroCopyMask & 0xFFu);
-        int zcBits = 0;
-        for (int b = 0; b < 8; ++b) {
-            if (last8 & (1u << b)) ++zcBits;
-        }
-        out.zeroCopyScanout = m_hasPresTimestamp && (zcBits >= 4);
+        // Activation describes the latest accepted presentation, not a vote
+        // over previous frames which can conceal a lost direct-scanout path.
+        out.zeroCopyScanout = m_hasPresTimestamp && (m_recentZeroCopyMask & 1u);
         out.presentedCount = m_presentedCount;
         out.discardedCount = m_discardedCount;
+        out.longIntervalCount = m_longIntervalCount;
+        out.outOfOrderFeedbackCount = m_outOfOrderFeedbackCount;
     }
 
     out.sampleCount = sampleCount;

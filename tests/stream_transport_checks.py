@@ -146,6 +146,11 @@ def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_p
         command("direct_hdr", enabled=True)
         wait_for(lambda: is_playing(True), "Embedded-to-external proxy transfer failed")
         assert active_count() == 1, "Transport switch duplicated the proxy lease"
+        video = call(player_socket, "pipeline_json")["video"]
+        assert video["frameTimingSource"] == "none" and video["frameTimingSampleCount"] == 0
+        assert video["renderedFrames"] == 0 and video["reusedRenderFrames"] == 0
+        assert video["interopSyncMode"] == "none" and not video["zeroCopyScanout"]
+        assert video["presentationRefreshNs"] == 0 and not video["presentationFeedbackActive"]
         command("stop")
         wait_for(lambda: active_count() == 0, "Stop leaked a proxy lease")
         assert counts["rangeReads"] > 0 and counts["unauthenticated"] == 0, counts

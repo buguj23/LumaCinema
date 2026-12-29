@@ -47,6 +47,11 @@ struct VideoPipelineTelemetry {
     QString outputTransfer;
     double p50FrameMs = 0.0;
     double p99FrameMs = 0.0;
+    double maxFrameMs = 0.0;
+    uint64_t frameTimingSampleCount = 0;
+    uint64_t longFrameIntervalCount = 0;
+    uint64_t outOfOrderFeedbackCount = 0;
+    QString frameTimingSource = QStringLiteral("none");
     bool zeroGlFinishStall = true;
 
     QJsonObject toJson() const;

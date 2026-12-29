@@ -563,3 +563,31 @@ Local color/image tests, Python syntax and diff/credential review are the
 available lightweight gates. The existing real authenticated HTTP, hub, player
 and external mpv transport test remains the execution gate in both Qt E2E jobs;
 unit assertions alone cannot prove a successful external launch.
+
+## Presentation telemetry integrity (continued takeover)
+
+Actual resume HEAD is bcb012d with unfinished frame telemetry and diagnostic
+replay changes. Its Packaging 52629863503, Cross-Distro 52629863509 and Headless
+52629863464 pass. Fast 52629863557 passes the full E2E on both Qt versions,
+including the authenticated external/embedded proxy transitions; the independent
+Qt 6.7 surface test still captures black video. This failure remains open.
+
+FramePacer now retains every finite positive interval, including gaps >=500 ms,
+rather than silently dropping the largest stalls from p99/max. Stale/equal
+presentation timestamps are rejected before changing scanout/clock/refresh
+evidence. ZERO_COPY reflects the latest accepted presentation rather than a
+majority of old frames. Schema v1 adds maxFrameMs, frameTimingSampleCount,
+longFrameIntervalCount, outOfOrderFeedbackCount and frameTimingSource. The window
+remains bounded at 300 samples; gap/stale counters are cumulative until reset.
+Intervals may include intentional inactivity and are not GPU execution times.
+
+External playback clears embedded-only measurements in the report: the external
+process has no measured presentation timestamps/render counts/interop state here.
+Its real decoder/drop/output telemetry is retained. The authenticated transition
+test requires this separation after an embedded-to-external switch.
+
+Local GCC C++23 -O2 -Wall -Wextra -Werror with Qt Core 6.4.2 executes the production
+FramePacer and exact cadence/presentation regressions from bottom_layer_tests.cpp
+(including 800 ms gap, stale flag/refresh changes and reset): pass. Full Qt player,
+JSON and transport tests remain cloud gates for the next SHA. No frontend layout
+or configuration migration is involved.

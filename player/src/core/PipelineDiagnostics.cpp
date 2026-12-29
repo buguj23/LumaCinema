@@ -43,6 +43,11 @@ QJsonObject VideoPipelineTelemetry::toJson() const {
         {QStringLiteral("outputTransfer"), outputTransfer},
         {QStringLiteral("p50FrameMs"), p50FrameMs},
         {QStringLiteral("p99FrameMs"), p99FrameMs},
+        {QStringLiteral("maxFrameMs"), maxFrameMs},
+        {QStringLiteral("frameTimingSampleCount"), static_cast<qint64>(frameTimingSampleCount)},
+        {QStringLiteral("longFrameIntervalCount"), static_cast<qint64>(longFrameIntervalCount)},
+        {QStringLiteral("outOfOrderFeedbackCount"), static_cast<qint64>(outOfOrderFeedbackCount)},
+        {QStringLiteral("frameTimingSource"), frameTimingSource},
     };
 }
 

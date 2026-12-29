@@ -316,6 +316,30 @@ void testFramePacerAndShaders() {
     expect(delayedStats.sampleCount == 10 && delayedStats.hasHardwarePresentation
                && delayedStats.maxFrameMs < 9.0,
            "Out-of-order presentation feedback cannot move the timing baseline backwards");
+    PresentationFeedbackEvent longGap;
+    longGap.presentedNs = delayed.presentedNs + 800000000ULL;
+    longGap.hwClock = true;
+    longGap.zeroCopy = false;
+    pacer.recordPresentationFeedback(longGap);
+    const auto longGapStats = pacer.stats();
+    expect(longGapStats.sampleCount == 11 && longGapStats.longIntervalCount == 1
+               && longGapStats.maxFrameMs == 800.0 && longGapStats.p99FrameMs == 800.0
+               && !longGapStats.zeroCopyScanout,
+           "Long presentation gaps stay in quantiles and loss of ZERO_COPY is immediate");
+    delayed.zeroCopy = true;
+    delayed.hwClock = false;
+    delayed.refreshNs = 16666667ULL;
+    pacer.recordPresentationFeedback(delayed);
+    const auto staleStats = pacer.stats();
+    expect(staleStats.presentedCount == longGapStats.presentedCount
+               && staleStats.outOfOrderFeedbackCount == 2 && staleStats.hasHardwarePresentation
+               && !staleStats.zeroCopyScanout && staleStats.presentationRefreshNs == 8333333ULL,
+           "Stale feedback cannot overwrite current scanout, clock or refresh evidence");
+    pacer.reset();
+    const auto resetStats = pacer.stats();
+    expect(resetStats.sampleCount == 0 && resetStats.longIntervalCount == 0
+               && resetStats.outOfOrderFeedbackCount == 0 && !resetStats.zeroCopyScanout,
+           "A new pacing session clears cumulative gap and stale-feedback counters");
 
     // 3. ShaderChainManager: active DP4a selection + SSimDownscaler linear-downscaling=no + path safety
     ShaderChainRequest sreq;

@@ -4429,9 +4429,12 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
 
     rep.displayColor = computeColorDecision(/*surfaceSupportsHdr=*/m_directHdrActive);
 
-    const FramePacingStats fp = m_framePacer.stats();
+    // The embedded host cannot measure the external process's presentation.
+    // Do not reuse its previous samples, render counts or interop state.
+    const FramePacingStats fp = m_directHdrActive ? FramePacingStats{} : m_framePacer.stats();
     const DecodePlan &dp = m_decodePolicy.lastPlan();
-    const SurfaceHostStats hs = m_viewportItem ? m_viewportItem->stats() : SurfaceHostStats{};
+    const SurfaceHostStats hs = !m_directHdrActive && m_viewportItem
+        ? m_viewportItem->stats() : SurfaceHostStats{};
 
     rep.video.engine = engineName();
     rep.video.sessionPhase = m_session.phaseName();
@@ -4461,7 +4464,7 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.surfacePixelFormat = hs.pixelFormatName;
     rep.video.droppedFrames = m_directHdrActive ? m_directLauncher->droppedFrames()
         : static_cast<uint64_t>(std::max<int64_t>(0, mpvGetInt(m_mpv, "frame-drop-count")));
-    rep.video.presentationRefreshNs = fp.presentationRefreshNs;
+    rep.video.presentationRefreshNs = m_directHdrActive ? 0 : fp.presentationRefreshNs;
     rep.video.zeroCopyScanout = fp.zeroCopyScanout;
     rep.video.presentationFeedbackActive = fp.hasPresentationFeedback;
     rep.video.surfaceReady = m_directHdrActive ? !m_directLauncher->activeVideoOutput().isEmpty()
@@ -4471,6 +4474,12 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.outputTransfer = m_directHdrActive ? m_directOutGamma : mpvGetString(m_mpv, "video-out-params/gamma");
     rep.video.p50FrameMs = fp.p50FrameMs;
     rep.video.p99FrameMs = fp.p99FrameMs;
+    rep.video.maxFrameMs = fp.maxFrameMs;
+    rep.video.frameTimingSampleCount = fp.sampleCount;
+    rep.video.longFrameIntervalCount = fp.longIntervalCount;
+    rep.video.outOfOrderFeedbackCount = fp.outOfOrderFeedbackCount;
+    rep.video.frameTimingSource = fp.hasPresentationFeedback ? QStringLiteral("wp_presentation")
+        : (fp.sampleCount > 0 ? QStringLiteral("render_thread_clock") : QStringLiteral("none"));
     rep.video.zeroGlFinishStall = hs.zeroGlFinishStall;
 
     if (m_pipewire) {

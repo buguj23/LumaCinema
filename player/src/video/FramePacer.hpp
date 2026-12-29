@@ -36,6 +36,8 @@ struct FramePacingStats {
     bool zeroCopyScanout = false;
     uint64_t presentedCount = 0;
     uint64_t discardedCount = 0;
+    uint64_t longIntervalCount = 0;
+    uint64_t outOfOrderFeedbackCount = 0;
 };
 
 struct CadenceRecommendation {
@@ -96,6 +98,8 @@ private:
     bool m_hasHwPresentation = false;
     uint64_t m_presentedCount = 0;
     uint64_t m_discardedCount = 0;
+    uint64_t m_longIntervalCount = 0;
+    uint64_t m_outOfOrderFeedbackCount = 0;
     uint32_t m_recentZeroCopyMask = 0;
 
     bool m_hasFallbackTimestamp = false;
