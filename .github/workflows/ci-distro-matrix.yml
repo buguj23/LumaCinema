@@ -92,6 +92,7 @@ jobs:
       - name: Install openSUSE Tumbleweed build & test deps
         if: matrix.distro == 'opensuse-tumbleweed'
         run: |
+          sed -i 's|http://download.opensuse.org|https://download.opensuse.org|g; s|http://codecs.opensuse.org|https://codecs.opensuse.org|g' /etc/zypp/repos.d/*.repo
           zypper --non-interactive refresh
           zypper --non-interactive install --no-recommends \
             cmake ninja gcc-c++ pkgconf-pkg-config ccache \
@@ -116,12 +117,15 @@ jobs:
         working-directory: hub
         run: |
           rustc --version
+          export CARGO_HOME="${RUNNER_TEMP}/luma-cargo"
+          mkdir -p "$CARGO_HOME"
           if [ "$(id -u)" -eq 0 ]; then
-            for toolchain_dir in "${HOME}/.cargo" "${HOME}/.rustup"; do
+            for toolchain_dir in "$CARGO_HOME" "${HOME}/.rustup"; do
               if [ -d "$toolchain_dir" ]; then
                 chown -R "$(id -u):$(id -g)" "$toolchain_dir"
               fi
             done
+            setpriv --bounding-set=-dac_override,-dac_read_search test -w "$CARGO_HOME"
             setpriv --bounding-set=-dac_override,-dac_read_search cargo test
           else
             cargo test
