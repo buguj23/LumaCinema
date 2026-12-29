@@ -1219,16 +1219,32 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
                     }
                     return;
                 }
-                PlaybackSession::Request effReq = req;
-                if (resolved.ok && !resolved.playUrl.isEmpty()) {
-                    effReq.target = resolved.playUrl;
-                    effReq.httpHeaders = resolved.proxied ? QStringList{} : resolved.httpHeaders;
-                    if (resolved.proxied && !resolved.proxyToken.isEmpty()) {
-                        m_activeProxyToken = resolved.proxyToken;
-                    }
-                    m_session.request().target = effReq.target;
-                    m_session.request().httpHeaders = effReq.httpHeaders;
+                if (!resolved.ok || resolved.playUrl.isEmpty()) {
+                    stop();
+                    // Keep the failed request available to retry; stop() also clears
+                    // the old decoder, proxy lease and metadata. Never load the URL
+                    // directly after the hub rejected proxy admission/resolution.
+                    m_session.beginLoad(req, true, req.resumeSec);
+                    m_session.setPhase(PlaybackSession::Phase::Error);
+                    m_currentPath = req.safePath;
+                    m_currentSourceId = req.sourceId;
+                    m_mediaTitle = req.title;
+                    m_isAudioOnly = req.audioOnly;
+                    m_isLiveStream = req.liveStream;
+                    m_lastError = resolved.error.isEmpty() ? QStringLiteral("无法解析远程媒体流") : resolved.error;
+                    emit mediaStateChanged();
+                    emit errorOccurred(m_lastError);
+                    showOsd(m_lastError);
+                    return;
                 }
+                PlaybackSession::Request effReq = req;
+                effReq.target = resolved.playUrl;
+                effReq.httpHeaders = resolved.proxied ? QStringList{} : resolved.httpHeaders;
+                if (resolved.proxied && !resolved.proxyToken.isEmpty()) {
+                    m_activeProxyToken = resolved.proxyToken;
+                }
+                m_session.request().target = effReq.target;
+                m_session.request().httpHeaders = effReq.httpHeaders;
                 loadMediaDirectToMpv(effReq);
             });
         emit mediaStateChanged();

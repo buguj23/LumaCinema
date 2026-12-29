@@ -244,6 +244,106 @@ void testHubClientDelayedResponseAndStaleOrder() {
     QFile::remove(sockPath);
 }
 
+void testHubStreamResolutionFailures() {
+    QTemporaryDir directory;
+    expect(directory.isValid(), "Stream resolution test has an isolated runtime directory");
+    QLocalServer server;
+    const QString socketPath = directory.filePath(QStringLiteral("hub.sock"));
+    expect(server.listen(socketPath), "Stream resolution test listens on a real Unix socket");
+    QStringList headerRequests;
+    QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
+        while (QLocalSocket *connection = server.nextPendingConnection()) {
+            QObject::connect(connection, &QLocalSocket::readyRead, connection, [&, connection] {
+                while (connection->canReadLine()) {
+                    const QJsonObject request = QJsonDocument::fromJson(connection->readLine()).object();
+                    const QString method = request.value(QStringLiteral("method")).toString();
+                    const QString path = request.value(QStringLiteral("params")).toObject()
+                                             .value(QStringLiteral("path")).toString();
+                    QJsonObject response{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                                         {QStringLiteral("id"), request.value(QStringLiteral("id"))}};
+                    QJsonObject result{{QStringLiteral("ok"), true}};
+                    if (method == QStringLiteral("sources.resolve_stream")) {
+                        if (path.endsWith(QStringLiteral("/disconnect"))) {
+                            connection->abort();
+                            return;
+                        }
+                        if (path.contains(QStringLiteral("/legacy"))
+                            || path.endsWith(QStringLiteral("/invalid-request"))) {
+                            response.insert(QStringLiteral("error"), QJsonObject{
+                                {QStringLiteral("code"), path.contains(QStringLiteral("/legacy")) ? -32601 : -32602},
+                                {QStringLiteral("message"), QStringLiteral("RPC rejected")}});
+                        } else if (path.endsWith(QStringLiteral("/capacity"))) {
+                            result = QJsonObject{{QStringLiteral("ok"), false},
+                                                 {QStringLiteral("error"), QStringLiteral("proxy cache capacity exhausted")}};
+                        } else if (path.endsWith(QStringLiteral("/valid"))) {
+                            result.insert(QStringLiteral("proxied"), true);
+                            result.insert(QStringLiteral("sourceId"), 7);
+                            result.insert(QStringLiteral("playUrl"), QStringLiteral("http://127.0.0.1:9/s/test/movie.mkv"));
+                            result.insert(QStringLiteral("proxyToken"), QStringLiteral("test-token"));
+                            result.insert(QStringLiteral("httpHeaders"), QJsonArray{});
+                        }
+                    } else if (method == QStringLiteral("sources.resolve_headers")) {
+                        headerRequests.append(path);
+                        result.insert(QStringLiteral("ok"), !path.endsWith(QStringLiteral("/legacy-error")));
+                        result.insert(QStringLiteral("sourceId"), 7);
+                        result.insert(QStringLiteral("httpHeaders"), QJsonArray{QStringLiteral("X-Test: legacy")});
+                    }
+                    if (!response.contains(QStringLiteral("error"))) {
+                        response.insert(QStringLiteral("result"), result);
+                    }
+                    connection->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n');
+                    connection->flush();
+                }
+            });
+            QObject::connect(connection, &QLocalSocket::disconnected, connection, &QLocalSocket::deleteLater);
+        }
+    });
+
+    HubClient client(nullptr);
+    client.setSocketPath(socketPath);
+    for (const QString &scenario : {QStringLiteral("capacity"), QStringLiteral("invalid-request"),
+                                    QStringLiteral("malformed"), QStringLiteral("legacy"),
+                                    QStringLiteral("legacy-error"), QStringLiteral("valid"),
+                                    QStringLiteral("disconnect")}) {
+        struct Completion {
+            ResolvedStreamInfo received;
+            int callbackCount = 0;
+        };
+        const auto completion = std::make_shared<Completion>();
+        const QString path = QStringLiteral("https://nas.example.test/") + scenario;
+        client.resolveStreamAsync(path, 7, true, false, false,
+                                  [completion](const ResolvedStreamInfo &info) {
+            completion->received = info;
+            ++completion->callbackCount;
+        });
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (completion->callbackCount == 0 && elapsed.elapsed() < 3000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        expect(completion->callbackCount == 1, "Stream resolution completes exactly one callback");
+        const ResolvedStreamInfo &received = completion->received;
+        if (scenario == QStringLiteral("legacy")) {
+            expect(received.ok && !received.proxied && received.playUrl == path
+                       && received.cacheProfile == QStringLiteral("direct-legacy-hub")
+                       && received.httpHeaders == QStringList{QStringLiteral("X-Test: legacy")},
+                   "Only an explicit method-not-found reply permits legacy header resolution");
+        } else if (scenario == QStringLiteral("valid")) {
+            expect(received.ok && received.proxied && received.httpHeaders.isEmpty()
+                       && received.proxyToken == QStringLiteral("test-token"),
+                   "Successful proxy resolution preserves its credential-free transport");
+        } else {
+            expect(!received.ok && received.playUrl.isEmpty() && received.httpHeaders.isEmpty()
+                       && !received.error.isEmpty(),
+                   "Rejected, malformed and disconnected resolutions cannot become direct playback");
+        }
+    }
+    expect(headerRequests == QStringList{QStringLiteral("https://nas.example.test/legacy"),
+                                         QStringLiteral("https://nas.example.test/legacy-error")},
+           "Capacity and transport failures never request legacy credentials");
+}
+
 void testDesktopBridgeSanitize() {
     const QString trav = UrlSanitizer::sanitizeFileBaseName(QStringLiteral("../../etc/passwd"));
     expect(!trav.contains(QLatin1Char('/')) && !trav.contains(QStringLiteral("..")) && !trav.startsWith(QLatin1Char('.')),
@@ -2133,6 +2233,7 @@ int main(int argc, char *argv[]) {
     testMediaLibraryModel();
     testSingleInstanceGuard();
     testHubClientDelayedResponseAndStaleOrder();
+    testHubStreamResolutionFailures();
     testHubClientLibraryPagingAndDetails();
     testHubClientBatch2SearchAndOversizedFrame();
     testHubClientBatch3ReconnectHistoryAndProgressRetry();

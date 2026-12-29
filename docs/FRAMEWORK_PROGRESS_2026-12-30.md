@@ -439,3 +439,26 @@ The two Fast E2E jobs run this independently of the existing full-player test
 and retain screenshots. Neither pixel thresholds nor the original E2E assertions
 are relaxed. Compilation/execution of the new executable is a cloud gate;
 local checks cover YAML, image-fixture tests and diff/credential review.
+
+## Stream admission failure propagation
+
+Resume checkpoint: local HEAD 2ef8900 with three unfinished stream-resolution
+files; remote 493ed2f has **all four** primary workflows successful, including
+Fast 52612105352 and Packaging 52612105376. These results do not validate the
+new regression executable until it runs on the new SHA.
+
+HubClient now preserves JSON-RPC error codes, rejects malformed/empty stream
+results and propagates capacity, transport and business failures. Only an
+explicit method-not-found (-32601) response permits older-hub header resolution;
+that legacy request must itself succeed. The player stops the old decoder and
+keeps the failed request/error available for retry instead of directly loading
+the upstream URL after proxy admission failed. This preserves the hub's cache
+backpressure decision. Intentional direct HLS/live/non-range behavior remains
+the hub's responsibility; legacy header compatibility does not satisfy the
+modern credential-only-in-hub guarantee.
+
+Real Unix-socket regression covers rejected capacity, invalid RPC, malformed
+success, legacy success/failure, valid proxy and connection loss. Test callback
+state is owned so an unexpected timeout cannot create a dangling capture.
+Local YAML, image-fixture and diff checks pass; Qt compilation, runtime and
+sanitizers are cloud gates. No frontend or configuration migration is involved.

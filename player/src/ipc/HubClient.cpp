@@ -435,9 +435,14 @@ void HubClient::onSocketReadyRead() {
             continue;
         }
         const bool transportOk = !obj.contains(QStringLiteral("error"));
-        const QVariantMap result = transportOk
-                                       ? obj.value(QStringLiteral("result")).toObject().toVariantMap()
-                                       : QVariantMap{};
+        QVariantMap result;
+        if (transportOk) {
+            result = obj.value(QStringLiteral("result")).toObject().toVariantMap();
+        } else {
+            const QJsonObject error = obj.value(QStringLiteral("error")).toObject();
+            result.insert(QStringLiteral("rpcErrorCode"), error.value(QStringLiteral("code")).toVariant());
+            result.insert(QStringLiteral("error"), error.value(QStringLiteral("message")).toString());
+        }
         // JSON-RPC transport success is not business success: many hub methods return
         // {"ok":false,"error":...} in `result`. Treat that as a failed operation so no
         // caller shows a success toast or mutates local state on a rejected request.
@@ -1854,14 +1859,14 @@ void HubClient::resolveStreamAsync(const QString &path,
     };
     callRpcAsync(QStringLiteral("sources.resolve_stream"), params, 8000,
                  [this, trimmed, sourceId, cb = std::move(cb)](bool ok, const QVariantMap &res) mutable {
-                     if (ok && res.value(QStringLiteral("ok")).toBool()) {
+                     if (ok && res.value(QStringLiteral("ok")).toBool()
+                         && !res.value(QStringLiteral("playUrl")).toString().isEmpty()) {
                          ResolvedStreamInfo info;
                          info.ok = true;
                          info.proxied = res.value(QStringLiteral("proxied")).toBool();
                          info.sourceId = res.value(QStringLiteral("sourceId"), sourceId).toInt();
                          info.originalUrl = trimmed;
-                         info.playUrl = res.value(QStringLiteral("playUrl"), trimmed).toString();
-                         if (info.playUrl.isEmpty()) info.playUrl = trimmed;
+                         info.playUrl = res.value(QStringLiteral("playUrl")).toString();
                          for (const QVariant &v : res.value(QStringLiteral("httpHeaders")).toList()) {
                              info.httpHeaders << v.toString();
                          }
@@ -1876,22 +1881,33 @@ void HubClient::resolveStreamAsync(const QString &path,
                          return;
                      }
 
-                     // Graceful fallback to legacy `sources.resolve_headers` if talking to an older hub
-                     // or if stream probe failed, so remote playback never breaks.
+                     if (res.value(QStringLiteral("rpcErrorCode")).toInt() != -32601) {
+                         ResolvedStreamInfo info;
+                         info.sourceId = sourceId;
+                         info.originalUrl = trimmed;
+                         info.error = res.value(QStringLiteral("error")).toString();
+                         if (info.error.isEmpty()) info.error = QStringLiteral("无法解析媒体流：hub 请求失败");
+                         cb(info);
+                         return;
+                     }
+
                      callRpcAsync(QStringLiteral("sources.resolve_headers"),
                                   {{QStringLiteral("path"), trimmed}, {QStringLiteral("sourceId"), sourceId}}, 4000,
                                   [trimmed, sourceId, cb = std::move(cb)](bool hdrOk, const QVariantMap &hdrRes) {
                                       ResolvedStreamInfo info;
-                                      info.ok = true;
+                                      info.ok = hdrOk && hdrRes.value(QStringLiteral("ok")).toBool();
                                       info.proxied = false;
                                       info.sourceId = hdrOk ? hdrRes.value(QStringLiteral("sourceId"), sourceId).toInt() : sourceId;
                                       info.originalUrl = trimmed;
-                                      info.playUrl = trimmed;
-                                      info.cacheProfile = QStringLiteral("direct-fallback");
-                                      if (hdrOk) {
+                                      if (info.ok) {
+                                          info.playUrl = trimmed;
+                                          info.cacheProfile = QStringLiteral("direct-legacy-hub");
                                           for (const QVariant &v : hdrRes.value(QStringLiteral("httpHeaders")).toList()) {
                                               info.httpHeaders << v.toString();
                                           }
+                                      } else {
+                                          info.error = hdrRes.value(QStringLiteral("error")).toString();
+                                          if (info.error.isEmpty()) info.error = QStringLiteral("旧版 hub 无法解析媒体凭据");
                                       }
                                       cb(info);
                                   });
