@@ -664,6 +664,9 @@ int main(int argc, char *argv[]) {
 
     // Build shared ADR-001 pipeline report lambda for both VerificationServer & --self-test
     int64_t firstFrameMs = -1;
+    QObject::connect(&player, &luma::MpvPlayerController::firstFrameRendered, &app, [&firstFrameMs, &startupTimer]() {
+        if (firstFrameMs < 0) firstFrameMs = startupTimer.elapsed();
+    });
     auto buildFullReport = [&]() -> luma::PipelineDiagnosticReport {
         const QJsonObject desktopObj = mpris.toDesktopJson(&portalAdapter, -1);
         auto rep = player.collectDiagnosticsReport(
@@ -741,9 +744,6 @@ int main(int argc, char *argv[]) {
             finishSelfTest(3);
         });
 
-        QObject::connect(&player, &luma::MpvPlayerController::firstFrameRendered, &app, [&firstFrameMs, &startupTimer]() {
-            if (firstFrameMs < 0) firstFrameMs = startupTimer.elapsed();
-        });
         QObject::connect(&player, &luma::MpvPlayerController::errorOccurred, &app, [finishSelfTest](const QString &msg) {
             if (!msg.isEmpty()) {
                 // Corrupt stream or unplayable file: emit diagnostics JSON and exit cleanly with code 1!

@@ -348,3 +348,17 @@ black video, including the earlier SMPTE capture; zero crimson in a black image
 is not positive color evidence. The calibration nonblack gate correctly fails,
 and investigation continues. Hardware interop safety and physical HDR remain
 open; these diagnostics are not hardware certification.
+
+## Deterministic E2E assets and shared first-frame telemetry
+
+The E2E playlist no longer fetches a deliberately nonexistent example.com logo.
+Its existing loopback fixture server serves the actual in-tree SVG, with an HTTP
+regression checking MIME type, length and payload. The full E2E now asserts the
+canonical qmlErrorCount is zero rather than allowing network image warnings to
+hide among selected stderr markers. Four local image/fixture tests pass.
+
+First-frame timing previously connected its signal only inside --self-test,
+leaving the same diagnostic permanently -1 in normal verification mode. The
+shared report now subscribes independently of that mode, and full E2E requires
+an observed timestamp. This is startup-to-first-render telemetry, not measured
+display latency. Qt builds and runtime checks remain cloud gates.

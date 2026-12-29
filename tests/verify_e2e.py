@@ -194,6 +194,14 @@ def start_mock_remote_server() -> tuple[http.server.ThreadingHTTPServer, int]:
             pass
 
         def do_GET(self):
+            if self.path == "/channel.svg":
+                body = (ROOT / "packaging/io.lumacinema.LumaCinema.svg").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/playlist.m3u":
                 body = (
                     "#EXTM3U\n"
@@ -606,7 +614,7 @@ def main() -> int:
         # Verify IPTV M3U import with #EXTVLCOPT headers & #EXTGRP
         m3u_inline = (
             "#EXTM3U\n"
-            '#EXTINF:-1 tvg-logo="https://example.com/ch.png",Demo News HD\n'
+            f'#EXTINF:-1 tvg-logo="http://127.0.0.1:{mock_port}/channel.svg",Demo News HD\n'
             "#EXTGRP:News\n"
             "#EXTVLCOPT:http-user-agent=LumaTestUA/1.0\n"
             "#EXTVLCOPT:http-referrer=https://ref.example/\n"
@@ -850,6 +858,8 @@ def main() -> int:
 
         print("[8/9] Checking ZERO QML runtime errors/warnings (TypeError / ReferenceError / ShaderEffect / Row anchors / Window) on stderr ...")
         evidence["pipeline"] = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]
+        assert evidence["pipeline"]["process"]["qmlErrorCount"] == 0, evidence["pipeline"]["process"]
+        assert evidence["pipeline"]["process"]["firstFrameMs"] >= 0, evidence["pipeline"]["process"]
         player_proc.terminate()
         player_proc.wait(timeout=5)
         assert not verify_sock.exists(), "luma-cinema leaked lumacinema-verify.sock on SIGTERM!"

@@ -4,6 +4,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+import urllib.request
 import zlib
 
 SPEC = importlib.util.spec_from_file_location("verify_e2e", Path(__file__).with_name("verify_e2e.py"))
@@ -23,6 +24,19 @@ def write_png(path, width, height, channels, pixels):
 
 
 class CalibrationImageTests(unittest.TestCase):
+    def test_channel_logo_is_served_from_the_local_fixture(self):
+        server, port = E2E.start_mock_remote_server()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{port}/channel.svg", timeout=2) as response:
+                payload = response.read()
+                self.assertEqual(response.headers["Content-Type"], "image/svg+xml")
+                self.assertEqual(int(response.headers["Content-Length"]), len(payload))
+                self.assertEqual(payload, (E2E.ROOT / "packaging/io.lumacinema.LumaCinema.svg").read_bytes())
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_rgb_and_rgba_uniform_images_round_trip(self):
         for channels in (3, 4):
             with self.subTest(channels=channels), tempfile.TemporaryDirectory() as directory:
