@@ -292,3 +292,14 @@ Sources: [Qt public contract](https://doc.qt.io/qt-6/qquickwindow.html#beginExte
 and [Qt 6.7 RHI implementation](https://github.com/qt/qtbase/blob/v6.7.3/src/gui/rhi/qrhigles2.cpp).
 This remains subject to new-SHA pixel-level verification. Revert this isolated
 renderer commit to restore the preceding path; no UI/configuration migration.
+
+### Slow-client bounds
+
+Active leases deliberately protect real responses, but must not let a stopped
+reader pin a cache indefinitely. Loopback writes now have a 30-second progress
+deadline per chunk/response header. An incomplete write closes the connection;
+it is never reported as a successfully transmitted body. Header parsing uses a
+single 10-second deadline for the entire header, so trickled bytes cannot reset
+the allowance. A delimiter arriving past the 16 KiB limit is rejected as well.
+Duplex backpressure/slow-header tests and a real TCP proxy-destruction test cover
+these bounds without requiring a 30-second test sleep.

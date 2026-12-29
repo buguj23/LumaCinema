@@ -13,7 +13,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OnceCell, RwLock, Semaphore};
 
@@ -23,6 +23,7 @@ const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const MAX_KEEPALIVE_REQUESTS: usize = 512;
 const DEFAULT_STREAM_TTL: Duration = Duration::from_secs(6 * 3600);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct StreamEntry {
@@ -516,17 +517,31 @@ async fn send_simple_response(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: {conn}\r\n{extra_headers}\r\n{body}",
         body.len()
     );
-    sock.write_all(resp.as_bytes()).await?;
+    write_with_timeout(sock, resp.as_bytes(), RESPONSE_WRITE_TIMEOUT).await?;
     sock.flush().await
 }
 
+async fn write_with_timeout(
+    writer: &mut (impl AsyncWrite + Unpin),
+    payload: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    tokio::time::timeout(timeout, writer.write_all(payload))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Proxy response stalled"))?
+}
+
 async fn read_http_head(
-    sock: &mut TcpStream,
+    sock: &mut (impl AsyncRead + Unpin),
     pending: &mut Vec<u8>,
+    deadline: tokio::time::Instant,
 ) -> Result<Option<Vec<u8>>, &'static str> {
     loop {
         if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
             let head_end = pos + 4;
+            if head_end > MAX_REQUEST_HEADER_BYTES {
+                return Err("header_too_large");
+            }
             let head = pending[..head_end].to_vec();
             pending.drain(..head_end);
             return Ok(Some(head));
@@ -535,7 +550,7 @@ async fn read_http_head(
             return Err("header_too_large");
         }
         let mut tmp = [0u8; 2048];
-        let n = match tokio::time::timeout(REQUEST_READ_TIMEOUT, sock.read(&mut tmp)).await {
+        let n = match tokio::time::timeout_at(deadline, sock.read(&mut tmp)).await {
             Ok(Ok(n)) => n,
             Ok(Err(_)) => return Err("io_error"),
             Err(_) => return Err("timeout"),
@@ -560,7 +575,8 @@ async fn handle_proxy_connection(
     let mut pending = Vec::with_capacity(2048);
 
     for _ in 0..MAX_KEEPALIVE_REQUESTS {
-        let head = match read_http_head(&mut sock, &mut pending).await {
+        let deadline = tokio::time::Instant::now() + REQUEST_READ_TIMEOUT;
+        let head = match read_http_head(&mut sock, &mut pending, deadline).await {
             Ok(Some(h)) => h,
             Ok(None) => return Ok(()),
             Err("header_too_large") => {
@@ -759,7 +775,7 @@ async fn handle_proxy_connection(
                     "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\n{etag_line}Connection: {conn_hdr}\r\n\r\n",
                     meta.content_type
                 );
-                sock.write_all(resp.as_bytes()).await?;
+                write_with_timeout(&mut sock, resp.as_bytes(), RESPONSE_WRITE_TIMEOUT).await?;
                 sock.flush().await?;
                 if wants_close {
                     return Ok(());
@@ -774,7 +790,7 @@ async fn handle_proxy_connection(
             "HTTP/1.1 {status_line}\r\nContent-Type: {}\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\n{content_range_line}{etag_line}Cache-Control: no-store\r\nConnection: {conn_hdr}\r\n\r\n",
             meta.content_type
         );
-        sock.write_all(resp_head.as_bytes()).await?;
+        write_with_timeout(&mut sock, resp_head.as_bytes(), RESPONSE_WRITE_TIMEOUT).await?;
 
         if method == "HEAD" {
             sock.flush().await?;
@@ -792,7 +808,10 @@ async fn handle_proxy_connection(
             match cache.read_chunk_slice(cursor, ask).await {
                 Ok(piece) if !piece.is_empty() => {
                     let take = piece.len().min(remaining as usize);
-                    if sock.write_all(&piece[..take]).await.is_err() {
+                    if write_with_timeout(&mut sock, &piece[..take], RESPONSE_WRITE_TIMEOUT)
+                        .await
+                        .is_err()
+                    {
                         // Client aborted seek/closed socket cleanly
                         return Ok(());
                     }
@@ -823,6 +842,72 @@ mod tests {
     use super::*;
     use crate::media_io::http_source::HttpByteSource;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn response_backpressure_has_a_bounded_deadline() {
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        let error = write_with_timeout(&mut writer, &[7; 64], Duration::from_millis(30))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        drop(writer);
+        let mut written = Vec::new();
+        reader.read_to_end(&mut written).await.unwrap();
+        assert_eq!(written, vec![7; 16]);
+    }
+
+    #[tokio::test]
+    async fn trickling_headers_do_not_extend_the_request_deadline() {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let sender = tokio::spawn(async move {
+            loop {
+                if writer.write_all(b"x").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let mut pending = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(30);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_http_head(&mut reader, &mut pending, deadline),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Err("timeout"));
+        assert!(!pending.is_empty());
+        sender.abort();
+    }
+
+    #[tokio::test]
+    async fn header_delimiter_does_not_bypass_the_size_limit() {
+        let (_, mut reader) = tokio::io::duplex(64);
+        let mut pending = vec![b'x'; MAX_REQUEST_HEADER_BYTES];
+        pending.extend_from_slice(b"\r\n\r\n");
+        let deadline = tokio::time::Instant::now() + REQUEST_READ_TIMEOUT;
+        assert_eq!(
+            read_http_head(&mut reader, &mut pending, deadline).await,
+            Err("header_too_large")
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_proxy_closes_idle_connections() {
+        let proxy = MediaStreamProxy::start_with_limits(DEFAULT_STREAM_TTL, 8192)
+            .await
+            .unwrap();
+        let mut connection = TcpStream::connect(("127.0.0.1", proxy.port()))
+            .await
+            .unwrap();
+        connection.write_all(b"GET ").await.unwrap();
+        drop(proxy);
+        let mut byte = [0u8; 1];
+        let result = tokio::time::timeout(Duration::from_secs(3), connection.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(matches!(result, Ok(0) | Err(_)));
+    }
 
     async fn spawn_authenticated_upstream_server(
         payload: Vec<u8>,
