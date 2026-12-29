@@ -591,3 +591,32 @@ FramePacer and exact cadence/presentation regressions from bottom_layer_tests.cp
 (including 800 ms gap, stale flag/refresh changes and reset): pass. Full Qt player,
 JSON and transport tests remain cloud gates for the next SHA. No frontend layout
 or configuration migration is involved.
+
+## Embedded scaler memory initialization evidence
+
+Resume HEAD is 92f6e98 with an unfinished embedded scaling policy and diagnostic
+replay. Fast [52632364572](https://github.com/buguj23/LumaCinema/actions/runs/52632364572)
+fails the independent surface regressions; Cross-Distro 52632364710 and Headless
+52632364647 pass. The old green runs do not supersede the current pixel failures.
+
+The retained Qt 6.7 trace from 28797ed contains a concrete upstream input defect:
+call 3514 uploads a 2 x 256 RGBA16F scaler LUT, with 2048 source floats, including
+162 nonfinite values. Each row has six initialized taps and two padding floats;
+the first rows have NaN in the seventh channel. mpv 0.37's
+[LUT allocation](https://github.com/mpv-player/mpv/blob/v0.37.0/video/out/gpu/video.c)
+uses uninitialized storage rounded to RGBA rows, while its
+[weight generator](https://github.com/mpv-player/mpv/blob/v0.37.0/video/out/filter_kernels.c)
+writes only the actual taps. Linear sampling can mix adjacent packed texels and
+propagate NaN into used channels. This is stronger evidence than the previous
+program-cache hypothesis, but still needs new-SHA runtime confirmation.
+
+Embedded libmpv now uses ewa_lanczos for scale, cscale and dscale. Its scalar
+radial LUT avoids the separable RGBA padding while preserving antialiased
+scaling. The independent real-decoder test uses the same policy and requires
+valid pixels through paused upscaling, downscaling and return to native size.
+External gpu-next has its own scaler implementation. No upstream code is copied.
+The CI surface test uses MALLOC_PERTURB_=1 to stop depending on zeroed allocator
+reuse; failure replay retains raster-state/framebuffer evidence and the original
+test exit status. All existing pixel, paused-reuse and full E2E gates remain.
+No frontend layout or configuration migration; revert the isolated commit to
+restore the preceding scaling policy. EWA cold/steady GPU cost is unmeasured.

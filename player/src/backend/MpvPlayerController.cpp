@@ -2,6 +2,7 @@
 #include "core/MediaHelpers.hpp"
 #include "core/UrlSanitizer.hpp"
 #include "ipc/HubClient.hpp"
+#include "video/MpvRenderPolicy.hpp"
 
 #include <mpv/client.h>
 
@@ -2815,8 +2816,8 @@ void MpvPlayerController::applyShaderPreset() {
         return;
     }
     if (!m_mpv) return;
-    // 2026 SOTA mpv/libplacebo neural shader + perceptual downscaler pipeline
-    mpv_set_property_string(m_mpv, "dscale", "mitchell");
+    // Polar LUTs avoid undefined padding in stock libmpv's separable scalers.
+    mpv_set_property_string(m_mpv, "dscale", kEmbeddedScalingKernel);
     mpv_set_property_string(m_mpv, "correct-downscaling", "yes");
     mpv_set_property_string(m_mpv, "scale-antiring", "0.6");
     mpv_set_property_string(m_mpv, "cscale-antiring", "0.6");
@@ -2825,8 +2826,8 @@ void MpvPlayerController::applyShaderPreset() {
     mpv_set_property_string(m_mpv, "dither", "fruit");
     mpv_set_property_string(m_mpv, "sharpen", "0");
 
-    mpv_set_property_string(m_mpv, "scale", neuralScale ? "ewa_lanczos" : "spline36");
-    mpv_set_property_string(m_mpv, "cscale", "spline36");
+    mpv_set_property_string(m_mpv, "scale", kEmbeddedScalingKernel);
+    mpv_set_property_string(m_mpv, "cscale", kEmbeddedScalingKernel);
     mpv_set_property_string(m_mpv, "deband", debandOn ? "yes" : "no");
 
     applyCustomShaders();

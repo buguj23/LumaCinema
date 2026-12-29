@@ -1,5 +1,6 @@
 #define GL_GLEXT_PROTOTYPES 1
 #include "display/VideoViewportItem.hpp"
+#include "video/MpvRenderPolicy.hpp"
 
 #include <mpv/client.h>
 
@@ -131,23 +132,26 @@ void verifySurface(QQuickWindow &window, PollutedVideoViewport &surface, const Q
                 << "rendered" << after.presentedFrames << "reused" << after.reusedRenderFrames;
     }
 
-    const auto beforeResize = surface.stats().presentedFrames;
-    window.resize(256, 160);
-    surface.setSize(QSizeF(256, 160));
-    const bool resized = waitUntil([&] {
-        surface.requestFrameUpdate();
-        capture = window.grabWindow();
-        const auto stats = surface.stats();
-        return stats.presentedFrames > beforeResize
-            && stats.surfacePixelSize == QSize(256, 160) && isCalibrationImage(capture);
-    });
-    require(capture.save(output + QStringLiteral("/resized.png")), "Cannot save resize evidence");
-    const auto resizedStats = surface.stats();
-    qInfo() << "[surface regression] resize" << capture.size()
-            << resizedStats.surfacePixelSize << "rendered" << resizedStats.presentedFrames
-            << "before" << beforeResize << "failures" << resizedStats.renderFailures
-            << resizedStats.lastRenderError;
-    require(resized, "Paused resize did not produce a valid new surface");
+    for (const QSize size : {QSize(256, 160), QSize(128, 96), QSize(192, 128)}) {
+        const auto beforeResize = surface.stats().presentedFrames;
+        window.resize(size);
+        surface.setSize(QSizeF(size));
+        const bool resized = waitUntil([&] {
+            surface.requestFrameUpdate();
+            capture = window.grabWindow();
+            const auto stats = surface.stats();
+            return stats.presentedFrames > beforeResize
+                && stats.surfacePixelSize == size && isCalibrationImage(capture);
+        });
+        require(capture.save(output + QStringLiteral("/resized-%1x%2.png")
+            .arg(size.width()).arg(size.height())), "Cannot save resize evidence");
+        const auto resizedStats = surface.stats();
+        qInfo() << "[surface regression] resize" << capture.size()
+                << resizedStats.surfacePixelSize << "rendered" << resizedStats.presentedFrames
+                << "before" << beforeResize << "failures" << resizedStats.renderFailures
+                << resizedStats.lastRenderError;
+        require(resized, "Paused resize did not produce a valid new surface");
+    }
     require(surface.pollutedFrames.load(std::memory_order_relaxed) >= 20, "State pollution hook did not run");
 }
 
@@ -171,6 +175,9 @@ int main(int argc, char **argv) {
                  {"hwdec", "no"}, {"pause", "yes"}, {"keep-open", "yes"},
                  {"idle", "yes"}, {"terminal", "no"}, {"osd-level", "0"}}) {
             requireMpv(mpv_set_option_string(mpv.get(), name, value));
+        }
+        for (const char *name : {"scale", "cscale", "dscale"}) {
+            requireMpv(mpv_set_option_string(mpv.get(), name, luma::kEmbeddedScalingKernel));
         }
         requireMpv(mpv_initialize(mpv.get()));
         QQuickWindow window;

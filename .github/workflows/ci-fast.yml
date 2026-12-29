@@ -258,6 +258,9 @@ jobs:
           QSG_RHI_BACKEND: opengl
           QT_QPA_PLATFORM: xcb
           QT_SCALE_FACTOR: '1'
+          # Fill newly allocated glibc memory with nonzero bytes so renderer
+          # LUT padding cannot accidentally pass because a reused heap is zero.
+          MALLOC_PERTURB_: '1'
         run: |
           set +e
           timeout 90s xvfb-run -a -s "-screen 0 1280x800x24" \
@@ -274,6 +277,21 @@ jobs:
               apitrace dump --color=never --blobs --calls=0-8000 gl.trace \
                 | gzip > gl-start.txt.gz
             )
+            # Inspect actual raster state and intermediate attachments at the
+            # first five libmpv passes. Retain the original regression status;
+            # replay is diagnostic and never turns a failed test into success.
+            mapfile -t draw_calls < <(
+              gzip -dc tests/artifacts/e2e/surface/gl-start.txt.gz \
+                | awk '/^[0-9]+ glDrawArrays/ { print $1; if (++n == 5) exit }'
+            )
+            for call in "${draw_calls[@]}"; do
+              timeout 30s xvfb-run -a -s "-screen 0 1280x800x24" \
+                apitrace replay --headless --dump-state="$call" \
+                tests/artifacts/e2e/surface/gl.trace \
+                >"tests/artifacts/e2e/surface/state-$call.json" \
+                2>"tests/artifacts/e2e/surface/state-$call.log"
+              gzip "tests/artifacts/e2e/surface/state-$call.json"
+            done
           fi
           exit "$surface_status"
       - name: Run Headless E2E Verification (Xvfb + PipeWire null sink + D-Bus + llvmpipe)
