@@ -385,3 +385,18 @@ features merely because a different discrete adapter scored higher.
 Source review: [Qt 6.7 Vulkan device selection and extension filtering](https://github.com/qt/qtbase/blob/v6.7.3/src/gui/rhi/qrhivulkan.cpp).
 No Qt implementation was copied. Cloud Vulkan/software fallbacks exercise this
 configuration path; a real hybrid-GPU validation remains a hardware gate.
+
+## Native verification artifact retention
+
+Packaging run 52606549933 on b26065e passes every native and optional package
+job. Its Fedora/openSUSE logs contain the real CamillaDSP gain/cleanup/cycle
+results, but RPM's automatic rmbuild deletes the test artifact directory before
+upload. CI now directs that existing harness's output to the checkout rather
+than the disposable RPM build tree, and treats missing RPM evidence as an error.
+No audio implementation or assertion is changed.
+
+The Fedora run measured PCM peak 10000 -> 2512 at -12 dB, plus bypass, disable,
+process crash and source/target disappearance. Twelve restart cycles retained
+35 FDs, with driver RSS 27280 -> 27824 KiB. openSUSE retained 35 FDs with RSS
+80436 -> 81312 KiB. These short driver tests are not full-player or DAC/latency
+measurements. The installed companion reports 4.1.0-alpha.1 (0f5d56a).

@@ -125,7 +125,8 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/io.lumacinema.LumaCin
 %if %{with bundled_camilladsp}
 dbus-run-session -- python3 tests/test_camilladsp_route.py \
     --driver build-rpm/player/luma_camilladsp_integration \
-    --camilladsp "${LUMA_CAMILLADSP_BIN}"
+    --camilladsp "${LUMA_CAMILLADSP_BIN}" \
+    --output "${LUMA_CAMILLADSP_TEST_OUT:-tests/artifacts/camilladsp-route}"
 %endif
 
 %files

@@ -234,6 +234,7 @@ jobs:
             -czf "${HOME}/rpmbuild/SOURCES/lumacinema-${VER}.tar.gz" .
           cp packaging/fedora/lumacinema.spec ~/rpmbuild/SPECS/
           LUMA_CAMILLADSP_BIN=/tmp/camilladsp-dist/luma-camilladsp \
+            LUMA_CAMILLADSP_TEST_OUT="${GITHUB_WORKSPACE}/tests/artifacts/camilladsp-route" \
             rpmbuild --define "_topdir ${HOME}/rpmbuild" \
               -ba ~/rpmbuild/SPECS/lumacinema.spec --with bundled_camilladsp
           packages=(~/rpmbuild/RPMS/*/lumacinema-"$VER"-*.rpm)
@@ -261,7 +262,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: audio-rpm-${{ matrix.distro }}
-          path: ~/rpmbuild/BUILD/**/tests/artifacts/camilladsp-route/
+          path: tests/artifacts/camilladsp-route/
+          if-no-files-found: error
           retention-days: 14
 
   pkg-arch:
