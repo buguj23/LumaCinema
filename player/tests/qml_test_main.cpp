@@ -31,6 +31,8 @@ public slots:
                         "LumaCinema", 1, 0, "ToggleSwitch");
         qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/SegmentedControl.qml")),
                         "LumaCinema", 1, 0, "SegmentedControl");
+        qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/views/home/HomeScrollController.qml")),
+                        "LumaCinema", 1, 0, "HomeScrollController");
         QString vectorIconPath = root + QStringLiteral("/components/VectorIcon.qml");
 #ifdef LUMA_GENERATED_QML_DIR
         const QString generatedIconPath = QStringLiteral(LUMA_GENERATED_QML_DIR) + QStringLiteral("/components/VectorIcon.qml");

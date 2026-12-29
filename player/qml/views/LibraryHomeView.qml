@@ -230,39 +230,23 @@ Item {
     onActiveFilterChanged: {
         libView.selectedIndex = 0
         if (libView.bodyRevealed) libView.entranceEpoch++
-        Qt.callLater(function() { photoWall.triggerReveal() })
     }
 
     readonly property real heroHeight: Math.max(660, Math.round(height))
     readonly property real bodySnapY: heroHeight
     readonly property real libraryRevealY: bodySnapY
     readonly property bool heroDominant: homeFlick.contentY < bodySnapY * 0.45
-    property double snapLockUntilMs: 0
-    function clampScrollY(v) { return Math.max(0, Math.min(v, Math.max(0, homeFlick.contentHeight - homeFlick.height))) }
-    function snapTo(v, durMs) {
-        var target = clampScrollY(v)
-        if (Theme.reducedMotion) { scrollAnim.stop(); homeFlick.contentY = target; return }
-        if (scrollAnim.running && Math.abs(scrollAnim.to - target) < 0.5) return
-        scrollAnim.stop()
-        scrollAnim.to = target
-        scrollAnim.duration = durMs || 340
-        scrollAnim.easing.type = Easing.OutQuint
-        scrollAnim.start()
-    }
-    function freeScrollTo(v) {
-        var target = clampScrollY(v)
-        if (Theme.reducedMotion) { scrollAnim.stop(); homeFlick.contentY = target; return }
-        scrollAnim.stop()
-        scrollAnim.to = target
-        scrollAnim.duration = 240
-        scrollAnim.easing.type = Easing.OutCubic
-        scrollAnim.start()
-    }
-    function smoothScrollTo(v) { snapTo(v, 340) }
-    function scrollToLibrary() { snapTo(bodySnapY, 340) }
-    function scrollToHeroTop() { snapTo(0, 340) }
+    function clampScrollY(v) { return scrollCtrl.clampScrollY(v) }
+    function smoothScrollTo(v) { scrollCtrl.snapTo(v, scrollCtrl.snapDurationMs) }
+    function scrollToLibrary() { scrollCtrl.scrollToLibrary() }
+    function scrollToHeroTop() { scrollCtrl.scrollToHeroTop() }
 
-    NumberAnimation { id: scrollAnim; target: homeFlick; property: "contentY"; duration: 340; easing.type: Easing.OutQuint }
+    HomeScrollController {
+        id: scrollCtrl
+        flickable: homeFlick
+        bodySnapY: libView.bodySnapY
+        reducedMotion: Theme.reducedMotion
+    }
 
     Shortcut { sequence: "Left"; enabled: libView.routeActive && !libView.detailOpen && !libView.storyboardOpen && !libView.showcaseOpen; onActivated: libView.stepArchive(-1) }
     Shortcut { sequence: "Right"; enabled: libView.routeActive && !libView.detailOpen && !libView.storyboardOpen && !libView.showcaseOpen; onActivated: libView.stepArchive(1) }
@@ -285,40 +269,15 @@ Item {
         }
 
         WheelHandler {
-            target: homeFlick
+            target: null
+            enabled: !libView.detailOpen && !libView.showcaseOpen && !libView.storyboardOpen && !libView.sortMenuOpen
             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
             onWheel: function(e) {
-                e.accepted = true
-                var rawY = e.pixelDelta.y !== 0 ? e.pixelDelta.y : e.angleDelta.y
-                if (Math.abs(rawY) < 0.5) return
-                var now = Date.now()
-                // Trackpad inertia tail guard: never re-trigger or reverse a committed section snap
-                if (now < libView.snapLockUntilMs) return
-                var goingDown = rawY < 0  // wheel down / two-finger upward scroll -> contentY increases
-                var bodyY = libView.clampScrollY(libView.bodySnapY)
-                var edgeZone = 72
-                var curY = homeFlick.contentY
-                if (goingDown) {
-                    if (curY < bodyY - edgeZone) {
-                        libView.snapLockUntilMs = now + 520
-                        libView.snapTo(bodyY, 340)
-                    } else {
-                        var stepD = e.pixelDelta.y !== 0 ? (-rawY * 1.15) : (-rawY * 1.5)
-                        var baseD = scrollAnim.running ? scrollAnim.to : curY
-                        libView.freeScrollTo(baseD + stepD)
-                    }
-                } else {
-                    if (curY <= bodyY + edgeZone) {
-                        if (curY > 1) {
-                            libView.snapLockUntilMs = now + 520
-                            libView.snapTo(0, 340)
-                        }
-                    } else {
-                        var stepU = e.pixelDelta.y !== 0 ? (-rawY * 1.15) : (-rawY * 1.5)
-                        var baseU = scrollAnim.running ? scrollAnim.to : curY
-                        libView.freeScrollTo(baseU + stepU)
-                    }
-                }
+                var px = e.pixelDelta ? e.pixelDelta.x : 0
+                var py = e.pixelDelta ? e.pixelDelta.y : 0
+                var ax = e.angleDelta ? e.angleDelta.x : 0
+                var ay = e.angleDelta ? e.angleDelta.y : 0
+                e.accepted = scrollCtrl.handleWheel(px, py, ax, ay, e.phase, Date.now())
             }
         }
 
@@ -769,6 +728,7 @@ Item {
             // Bottom breathing space ensures heroHeight scroll target is always reachable
             Item {
                 id: bottomBreath
+                y: bodySec.y + bodySec.height
                 width: parent.width
                 height: Math.max(40, homeFlick.height - bodySec.height)
             }
