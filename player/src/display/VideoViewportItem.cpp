@@ -203,7 +203,8 @@ public:
     static constexpr int kRingSlots = VulkanRingInterop::kSlotCount;
 
     explicit VideoStageNode(std::shared_ptr<VideoRenderBridge> bridge)
-        : m_bridge(std::move(bridge)) {}
+        : m_bridge(std::move(bridge)),
+          m_traceFramesRemaining(qEnvironmentVariableIntValue("LUMA_SURFACE_TRACE") == 1 ? 64 : 0) {}
 
     ~VideoStageNode() override {
         cleanupAll();
@@ -587,6 +588,7 @@ private:
             if (m_isVulkan) m_vkRing->doneCurrent();
             return -1;
         }
+        traceRenderTarget(glFbo, size);
 
         if (m_isVulkan) {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -612,6 +614,43 @@ private:
             m_bridge->notifyFramePresented(isFreshFrame);
         }
         return slotIdx;
+    }
+
+    void traceRenderTarget(unsigned int framebuffer, const QSize &size) {
+        if (m_traceFramesRemaining <= 0) return;
+        --m_traceFramesRemaining;
+        GLint majorVersion = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &majorVersion);
+        if (majorVersion < 3) {
+            m_traceFramesRemaining = 0;
+            qInfo() << "[LumaCinema surface trace] Readback requires OpenGL 3 or later";
+            return;
+        }
+        GLint previousFramebuffer = 0;
+        GLint previousPackBuffer = 0;
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousFramebuffer);
+        glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previousPackBuffer);
+        const std::array<GLenum, 4> packParameters{
+            GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS,
+        };
+        std::array<GLint, 4> previousPackParameters{};
+        for (size_t index = 0; index < packParameters.size(); ++index) {
+            glGetIntegerv(packParameters[index], &previousPackParameters[index]);
+            glPixelStorei(packParameters[index], index == 0 ? 1 : 0);
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+        std::array<GLubyte, 4> pixel{};
+        glReadPixels(size.width() / 2, size.height() / 2, 1, 1,
+                     GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
+        const GLenum error = glGetError();
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(previousPackBuffer));
+        for (size_t index = 0; index < packParameters.size(); ++index) {
+            glPixelStorei(packParameters[index], previousPackParameters[index]);
+        }
+        qInfo() << "[LumaCinema surface trace]" << m_presentedFrames << framebuffer << size
+                << pixel[0] << pixel[1] << pixel[2] << pixel[3] << "glError" << error;
     }
 
     bool renderMpvInto(mpv_render_param *params, const QSize &size) {
@@ -828,6 +867,7 @@ private:
     uint64_t m_presentedFrames = 0;
     uint64_t m_reusedRenderFrames = 0;
     uint64_t m_renderFailures = 0;
+    int m_traceFramesRemaining = 0;
     QString m_lastRenderError;
     QSize m_lastRenderedSize;
 };

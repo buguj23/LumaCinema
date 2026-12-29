@@ -902,7 +902,7 @@ def main() -> int:
                 json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
             )
         if sys.exc_info()[0] is not None and player_stderr_path.exists():
-            tail_lines = player_stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
+            tail_lines = player_stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()[-1000:]
             if tail_lines:
                 sys.stderr.write("=== player stderr tail (failure diagnostics) ===\n"
                                  + "\n".join(tail_lines) + "\n=== end player stderr ===\n")

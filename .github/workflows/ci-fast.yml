@@ -253,6 +253,7 @@ jobs:
         env:
           LUMA_E2E_MAX_P50_FRAME_MS: '250'
           LUMA_MPV_LOG: '1'
+          LUMA_SURFACE_TRACE: '1'
           QSG_INFO: '1'
           MESA_DEBUG: 'context'
           LUMA_E2E_ARTIFACTS_DIR: tests/artifacts/e2e

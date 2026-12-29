@@ -400,3 +400,15 @@ process crash and source/target disappearance. Twelve restart cycles retained
 35 FDs, with driver RSS 27280 -> 27824 KiB. openSUSE retained 35 FDs with RSS
 80436 -> 81312 KiB. These short driver tests are not full-player or DAC/latency
 measurements. The installed companion reports 4.1.0-alpha.1 (0f5d56a).
+
+### Bounded surface tracing
+
+609336f's failure evidence confirms loaded video dimensions, successful libmpv
+render calls, RGBA16F surfaces and zero QML errors on both Qt versions, but black
+composited video. LUMA_SURFACE_TRACE=1 opts into at most 64 one-pixel FBO reads
+per surface instance, logging actual center RGBA and GL error status. This is a
+diagnostic readback that can stall the GPU, disabled by default; do not use its
+timings as production performance evidence. E2E temporarily enables it to isolate
+decoder/FBO content from composition without weakening image assertions.
+No QML or configuration migration is involved; revert the isolated diagnostic
+commit to remove the tracing hook.
