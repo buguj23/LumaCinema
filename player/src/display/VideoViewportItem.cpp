@@ -226,10 +226,19 @@ public:
             QQuickOpenGLUtils::resetOpenGLState();
             if (m_traceFramesRemaining > 0) m_traceInheritedCull = glIsEnabled(GL_CULL_FACE);
             glDisable(GL_CULL_FACE);
+            glCullFace(GL_BACK);
+            glFrontFace(GL_CCW);
         }
         const auto restoreGlState = qScopeGuard([win, sharesQtGlContext] {
             if (sharesQtGlContext) {
                 QQuickOpenGLUtils::resetOpenGLState();
+                // Qt's reset helper omits culling. Restore its baseline on both
+                // sides of the external render, including face/winding state;
+                // merely disabling the test is insufficient when QRhi enables
+                // culling again without changing a cached face selection.
+                glDisable(GL_CULL_FACE);
+                glCullFace(GL_BACK);
+                glFrontFace(GL_CCW);
                 win->endExternalCommands();
             }
         });

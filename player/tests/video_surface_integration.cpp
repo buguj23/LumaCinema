@@ -134,14 +134,20 @@ void verifySurface(QQuickWindow &window, PollutedVideoViewport &surface, const Q
     const auto beforeResize = surface.stats().presentedFrames;
     window.resize(256, 160);
     surface.setSize(QSizeF(256, 160));
-    require(waitUntil([&] {
+    const bool resized = waitUntil([&] {
         surface.requestFrameUpdate();
         capture = window.grabWindow();
         const auto stats = surface.stats();
         return stats.presentedFrames > beforeResize
             && stats.surfacePixelSize == QSize(256, 160) && isCalibrationImage(capture);
-    }), "Paused resize did not produce a valid new surface");
+    });
     require(capture.save(output + QStringLiteral("/resized.png")), "Cannot save resize evidence");
+    const auto resizedStats = surface.stats();
+    qInfo() << "[surface regression] resize" << capture.size()
+            << resizedStats.surfacePixelSize << "rendered" << resizedStats.presentedFrames
+            << "before" << beforeResize << "failures" << resizedStats.renderFailures
+            << resizedStats.lastRenderError;
+    require(resized, "Paused resize did not produce a valid new surface");
     require(surface.pollutedFrames.load(std::memory_order_relaxed) >= 20, "State pollution hook did not run");
 }
 

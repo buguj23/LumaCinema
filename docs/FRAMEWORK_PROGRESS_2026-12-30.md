@@ -483,3 +483,15 @@ pass locally. Live/non-range streams and older-hub header compatibility still
 permit direct playback; the earlier UI resolveAndPlay header API also remains.
 The strict credential confinement claim applies to the modern proxied path,
 not all legacy playback entry points. No frontend layout/configuration changed.
+
+## Surface regression follow-up
+
+Fast run 52619761577 passed both full E2E scenarios, unit tests and ASan/UBSan,
+but the new independent surface regression exposed Qt 6.12 black output and
+Qt 6.7 paused resize failure. These are open failures until the new run passes.
+Qt's resetOpenGLState implementation resets color/depth/blend/scissor state but
+does not reset cull-face selection or winding (checked in Qt 6.12.1 upstream
+src/quick/util/qquickopenglutils.cpp). The external render boundary now restores
+the full culling baseline on entry and exit. Resize failure captures and bounded
+FBO trace are retained so an unsuccessful fix remains diagnosable. Pixel/reuse/
+resize assertions are unchanged.
