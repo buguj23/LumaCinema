@@ -29,6 +29,8 @@ struct VideoPipelineTelemetry {
     QString pixFmt;
     int bitDepth = 8;
     QString shaderExtensionId;
+    QString sessionPhase = QStringLiteral("idle");
+    bool streamProxyActive = false;
     QString hdrFormat;
     uint64_t decodedFrames = 0;
     uint64_t renderedFrames = 0;

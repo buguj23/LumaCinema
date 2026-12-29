@@ -462,3 +462,24 @@ success, legacy success/failure, valid proxy and connection loss. Test callback
 state is owned so an unexpected timeout cannot create a dangling capture.
 Local YAML, image-fixture and diff checks pass; Qt compilation, runtime and
 sanitizers are cloud gates. No frontend or configuration migration is involved.
+
+## Shared stream ownership across playback transports
+
+Cold external playback now uses the same asynchronous hub admission as embedded
+playback. The session retains the original upstream identity separately from the
+short-lived playback URL, so returning from a cold external launch reacquires a
+valid lease instead of replaying a just-released proxy URL. Loopback upstream
+servers are resolved normally; a hostname alone is not evidence of our proxy.
+Stale callbacks release their successful lease, and global stop/replacement/
+teardown suppress the launcher's return-to-embedded callback. Application quit
+releases the active lease before flushing the hub RPC queue. Diagnostics expose
+only phase and a proxy-active boolean, never the token or upstream credentials.
+
+Fast E2E adds a real authenticated HTTP Range server, actual hub and external mpv,
+cold external -> embedded -> seek -> external transitions, upstream-auth checks,
+one-live-lease checks and zero leases after stop. This is a cloud gate, not yet a
+claimed pass at commit time. Python compilation and existing pixel-fixture tests
+pass locally. Live/non-range streams and older-hub header compatibility still
+permit direct playback; the earlier UI resolveAndPlay header API also remains.
+The strict credential confinement claim applies to the modern proxied path,
+not all legacy playback entry points. No frontend layout/configuration changed.

@@ -18,6 +18,7 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QScreen>
+#include <QScopedValueRollback>
 #include <QSet>
 #include <QStandardPaths>
 #include <QThread>
@@ -260,6 +261,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         }
     });
     connect(m_directLauncher, &DirectHdrLauncher::positionSynced, this, [this](double pos, bool finalSync) {
+        if (m_suppressDirectReturn) return;
         const bool posMoved = std::abs(pos - m_position) >= 0.05;
         m_position = pos;
         if (posMoved || finalSync) {
@@ -267,7 +269,8 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         }
         if (finalSync && !m_directHdrActive && !m_currentPath.isEmpty()) {
             const auto &sessionReq = m_session.request();
-            const QString resumeTarget = sessionReq.target.isEmpty() ? m_currentPath : sessionReq.target;
+            const QString resumeTarget = sessionReq.originalTarget.isEmpty()
+                                             ? m_currentPath : sessionReq.originalTarget;
             if (!m_session.embeddedLoadedForCurrent()) {
                 // Direct HDR was launched cold (e.g. from DetailSheet / --direct-hdr):
                 // hand off seamlessly to embedded playback at the exact synced timestamp!
@@ -498,7 +501,12 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
 MpvPlayerController::~MpvPlayerController() {
     m_emitter->invalidate();
     flushProgress();
-    m_directLauncher->stop(true);
+    stopDirectPlayback(true);
+    m_session.reset();
+    if (!m_activeProxyToken.isEmpty() && m_hubClient) {
+        m_hubClient->releaseStream(m_activeProxyToken);
+        m_activeProxyToken.clear();
+    }
     if (m_mpv) {
         mpv_set_wakeup_callback(m_mpv, nullptr, nullptr);
         mpv_terminate_destroy(m_mpv);
@@ -1043,6 +1051,7 @@ PlaybackSession::Request MpvPlayerController::makeSessionRequest(const QString &
         target = QUrl(target).toLocalFile();
     }
     req.target = target;
+    req.originalTarget = target;
     req.safePath = UrlSanitizer::redact(target);
     req.httpHeaders = httpHeaders;
     req.sourceId = sourceId;
@@ -1101,7 +1110,7 @@ void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
     }
     flushProgress();
     if (m_directHdrActive) {
-        m_directLauncher->stop(true);
+        stopDirectPlayback();
     }
 
     const PlaybackSession::Request req = makeSessionRequest(
@@ -1125,7 +1134,7 @@ void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
     emit mediaInfoChanged();
     emit tracksChanged();
     emit bitrateChanged();
-    launchCinemaDirectHdr();
+    if (!resolveSessionStream(req, true)) launchCinemaDirectHdr();
 }
 
 void MpvPlayerController::loadLiveChannel(const QString &url,
@@ -1157,7 +1166,7 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
 
     flushProgress();
     if (m_directHdrActive) {
-        m_directLauncher->stop();
+        stopDirectPlayback();
     }
 
     const PlaybackSession::Request req = makeSessionRequest(
@@ -1196,64 +1205,72 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
         emit seekPendingChanged();
     }
 
-    // Release any previous Hub MediaStreamProxy token before starting a new stream
-    if (!m_activeProxyToken.isEmpty() && m_hubClient) {
-        m_hubClient->releaseStream(m_activeProxyToken);
-        m_activeProxyToken.clear();
-    }
-
-    // Route remote seekable HTTP/WebDAV/Jellyfin/Emby streams through luma-hub's ConcurrentRangeCache
-    // proxy when connected (keeps upstream credentials inside luma-hub & accelerates remote seeking!)
-    const bool isRemoteHttp = (req.target.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)
-                               || req.target.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive))
-                              && !req.target.contains(QStringLiteral("://127.0.0.1:"))
-                              && !req.target.contains(QStringLiteral("://localhost:"));
-    if (isRemoteHttp && !req.liveStream && m_hubClient && m_hubClient->connected()) {
-        const uint64_t loadGen = m_session.generation();
-        m_hubClient->resolveStreamAsync(
-            req.target, req.sourceId, /*preferProxy=*/true, req.liveStream, req.audioOnly,
-            [this, loadGen, req](const ResolvedStreamInfo &resolved) {
-                if (m_session.generation() != loadGen || m_directHdrActive) {
-                    if (resolved.proxied && !resolved.proxyToken.isEmpty() && m_hubClient) {
-                        m_hubClient->releaseStream(resolved.proxyToken);
-                    }
-                    return;
-                }
-                if (!resolved.ok || resolved.playUrl.isEmpty()) {
-                    stop();
-                    // Keep the failed request available to retry; stop() also clears
-                    // the old decoder, proxy lease and metadata. Never load the URL
-                    // directly after the hub rejected proxy admission/resolution.
-                    m_session.beginLoad(req, true, req.resumeSec);
-                    m_session.setPhase(PlaybackSession::Phase::Error);
-                    m_currentPath = req.safePath;
-                    m_currentSourceId = req.sourceId;
-                    m_mediaTitle = req.title;
-                    m_isAudioOnly = req.audioOnly;
-                    m_isLiveStream = req.liveStream;
-                    m_lastError = resolved.error.isEmpty() ? QStringLiteral("无法解析远程媒体流") : resolved.error;
-                    emit mediaStateChanged();
-                    emit errorOccurred(m_lastError);
-                    showOsd(m_lastError);
-                    return;
-                }
-                PlaybackSession::Request effReq = req;
-                effReq.target = resolved.playUrl;
-                effReq.httpHeaders = resolved.proxied ? QStringList{} : resolved.httpHeaders;
-                if (resolved.proxied && !resolved.proxyToken.isEmpty()) {
-                    m_activeProxyToken = resolved.proxyToken;
-                }
-                m_session.request().target = effReq.target;
-                m_session.request().httpHeaders = effReq.httpHeaders;
-                loadMediaDirectToMpv(effReq);
-            });
+    if (resolveSessionStream(req, false)) {
         emit mediaStateChanged();
         emit mediaInfoChanged();
         emit tracksChanged();
         return;
     }
-
     loadMediaDirectToMpv(req);
+}
+
+bool MpvPlayerController::resolveSessionStream(const PlaybackSession::Request &req, bool directHdr) {
+    if (!m_activeProxyToken.isEmpty() && m_hubClient) {
+        m_hubClient->releaseStream(m_activeProxyToken);
+        m_activeProxyToken.clear();
+    }
+    const QUrl url(req.target);
+    const bool isHttp = url.scheme().compare(QStringLiteral("http"), Qt::CaseInsensitive) == 0
+                        || url.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0;
+    if (!isHttp || req.liveStream || !m_hubClient || !m_hubClient->connected()) return false;
+
+    // Both cold Direct HDR and embedded playback use the same admission and
+    // lease ownership. A loopback NAS is still an upstream source, not implicitly
+    // one of our proxies. Return-to-embedded uses originalTarget to reacquire.
+    const uint64_t loadGen = m_session.generation();
+    const QPointer<MpvPlayerController> owner(this);
+    const QPointer<HubClient> hub(m_hubClient);
+    m_session.setPhase(PlaybackSession::Phase::Resolving);
+    m_hubClient->resolveStreamAsync(
+        req.target, req.sourceId, /*preferProxy=*/true, req.liveStream, req.audioOnly,
+        [this, owner, hub, loadGen, req, directHdr](const ResolvedStreamInfo &resolved) {
+            if (!owner || m_session.generation() != loadGen) {
+                if (resolved.proxied && !resolved.proxyToken.isEmpty() && hub) {
+                    hub->releaseStream(resolved.proxyToken);
+                }
+                return;
+            }
+            if (!resolved.ok || resolved.playUrl.isEmpty()) {
+                stop();
+                // stop() clears the old decoder/lease, then restore only the
+                // failed request so the existing retry control remains useful.
+                m_session.beginLoad(req, false, req.resumeSec);
+                m_session.setPhase(PlaybackSession::Phase::Error);
+                m_currentPath = req.safePath;
+                m_currentSourceId = req.sourceId;
+                m_mediaTitle = req.title;
+                m_isAudioOnly = req.audioOnly;
+                m_isLiveStream = req.liveStream;
+                m_position = std::max(0.0, req.resumeSec);
+                m_lastError = resolved.error.isEmpty() ? QStringLiteral("无法解析远程媒体流") : resolved.error;
+                emit mediaStateChanged();
+                emit positionChanged();
+                emit errorOccurred(m_lastError);
+                showOsd(m_lastError);
+                return;
+            }
+            PlaybackSession::Request effective = req;
+            effective.target = resolved.playUrl;
+            effective.sourceId = resolved.sourceId;
+            effective.httpHeaders = resolved.proxied ? QStringList{} : resolved.httpHeaders;
+            if (resolved.proxied && !resolved.proxyToken.isEmpty()) m_activeProxyToken = resolved.proxyToken;
+            m_session.request() = effective;
+            m_session.setPhase(PlaybackSession::Phase::Loading);
+            m_currentSourceId = effective.sourceId;
+            if (directHdr) launchCinemaDirectHdr();
+            else loadMediaDirectToMpv(effective);
+        });
+    return true;
 }
 
 void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &req) {
@@ -1409,7 +1426,7 @@ bool MpvPlayerController::hwdecUsingHardware() const {
 
 void MpvPlayerController::stop() {
     flushProgress();
-    m_directLauncher->stop();
+    stopDirectPlayback();
 
     // Clear ANY pending deferred load so closing before renderContextReady NEVER causes zombie playback!
     m_session.clearPending();
@@ -2282,6 +2299,10 @@ QString MpvPlayerController::buildDirectShaderOpts() const {
 
 void MpvPlayerController::launchCinemaDirectHdr() {
     if (m_currentPath.isEmpty()) return;
+    if (m_session.phase() == PlaybackSession::Phase::Resolving) {
+        showOsd(QStringLiteral("正在解析媒体流，请稍后重试"));
+        return;
+    }
     if (m_vulkan) m_vulkan->ensureInitialized();
 
     // Prevent startup race: cancel any queued embedded load so embedded & direct mpv NEVER play simultaneously!
@@ -2425,6 +2446,13 @@ void MpvPlayerController::launchCinemaDirectHdr() {
 
 void MpvPlayerController::stopCinemaDirectHdr() {
     m_directLauncher->stop();
+}
+
+void MpvPlayerController::stopDirectPlayback(bool waitSynchronously) {
+    // A global stop, replacement or teardown must not interpret the launcher's
+    // final position notification as a request to resume embedded playback.
+    QScopedValueRollback<bool> suppressReturn(m_suppressDirectReturn, true);
+    m_directLauncher->stop(waitSynchronously);
 }
 
 void MpvPlayerController::applyCinemaToneCurve() {
@@ -4399,6 +4427,8 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     const SurfaceHostStats hs = m_viewportItem ? m_viewportItem->stats() : SurfaceHostStats{};
 
     rep.video.engine = engineName();
+    rep.video.sessionPhase = m_session.phaseName();
+    rep.video.streamProxyActive = !m_activeProxyToken.isEmpty();
     rep.video.surfaceHost = m_directHdrActive ? QStringLiteral("external_window")
                                               : surfaceHostKindToString(hs.hostKind);
     rep.video.requestedTier = static_cast<int>(dp.requestedTier);

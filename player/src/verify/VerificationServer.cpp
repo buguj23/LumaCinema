@@ -288,9 +288,12 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
         bool recognized = true;
 
         if (action == QStringLiteral("load") || action == QStringLiteral("open")) {
-            m_player->loadMedia(params.value(QStringLiteral("path")).toString(),
-                                params.value(QStringLiteral("resume")).toDouble(0.0),
-                                params.value(QStringLiteral("title")).toString());
+            const auto load = params.value(QStringLiteral("directHdr")).toBool()
+                                  ? &MpvPlayerController::loadMediaDirectHdr : &MpvPlayerController::loadMedia;
+            (m_player->*load)(params.value(QStringLiteral("path")).toString(),
+                              params.value(QStringLiteral("resume")).toDouble(0.0),
+                              params.value(QStringLiteral("title")).toString(), {},
+                              params.value(QStringLiteral("sourceId")).toInt(), false);
         } else if (action == QStringLiteral("load_live")) {
             m_player->loadLiveChannel(params.value(QStringLiteral("path")).toString(),
                                       params.value(QStringLiteral("title")).toString(),

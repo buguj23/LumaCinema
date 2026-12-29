@@ -856,6 +856,12 @@ def main() -> int:
             ):
                 shutil.copy2(verify_out / fname, ARTIFACTS_DIR / fname)
 
+        from stream_transport_checks import verify_stream_transports
+        evidence["measurements"]["streamTransports"] = verify_stream_transports(
+            unix_rpc, hub_sock, verify_sock, player_proc.pid, fixtures["ab"],
+        )
+        print("      Real authenticated Range playback: cold external, embedded return, seek, external switch and release passed")
+
         print("[8/9] Checking ZERO QML runtime errors/warnings (TypeError / ReferenceError / ShaderEffect / Row anchors / Window) on stderr ...")
         evidence["pipeline"] = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]
         assert evidence["pipeline"]["process"]["qmlErrorCount"] == 0, evidence["pipeline"]["process"]

@@ -246,13 +246,14 @@ jobs:
           chmod +x hub/target/release/luma-hub build/player/luma-cinema build/player/luma_video_surface_integration
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libmpv2 libpipewire-0.3-0 pipewire wireplumber libasound2t64 libvulkan1 \
+            libmpv2 mpv libpipewire-0.3-0 pipewire wireplumber libasound2t64 libvulkan1 \
             libxcb-cursor0 libxcb-xinerama0 libxkbcommon0 libfontconfig1 libfreetype6 \
             liburing2 libturbojpeg libpng16-16t64 libwebp7 \
             xvfb x11-xserver-utils dbus-daemon mesa-vulkan-drivers libgl1-mesa-dri ffmpeg python3
       - name: Real video surface regression with inherited GL state pollution
         id: surface-regression
         env:
+          LUMA_SURFACE_TRACE: '1'
           LIBGL_ALWAYS_SOFTWARE: '1'
           QSG_RHI_BACKEND: opengl
           QT_QPA_PLATFORM: xcb

@@ -544,8 +544,8 @@ int main(int argc, char *argv[]) {
 
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, selfTestMode]() {
         ticketAudio.stop();
+        player.stop(); // Release the stream lease while the hub event loop is alive.
         if (!selfTestMode) {
-            player.flushProgress();
             hub.flushPending(800);
         }
     });

@@ -1,0 +1,151 @@
+"""Real hub/player/mpv transport checks, using authenticated HTTP Range media."""
+import base64
+import http.server
+import re
+import secrets
+import threading
+import time
+from pathlib import Path
+
+
+def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_path):
+    payload = Path(media_path).read_bytes()
+    password = secrets.token_urlsafe(24)
+    expected_auth = "Basic " + base64.b64encode(f"transport:{password}".encode()).decode()
+    counts = {"rangeReads": 0, "unauthenticated": 0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def authorized(self):
+            if self.headers.get("Authorization") == expected_auth:
+                return True
+            counts["unauthenticated"] += 1
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+
+        def do_PROPFIND(self):
+            if self.authorized():
+                self.send_response(207)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def do_HEAD(self):
+            self.send_media(False)
+
+        def do_GET(self):
+            self.send_media(True)
+
+        def send_media(self, body):
+            if not self.authorized():
+                return
+            start, end = 0, len(payload) - 1
+            range_header = self.headers.get("Range")
+            if range_header:
+                match = re.fullmatch(r"bytes=(\d+)-(\d*)", range_header)
+                if not match or int(match[1]) >= len(payload):
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{len(payload)}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                start = int(match[1])
+                end = min(end, int(match[2])) if match[2] else end
+                counts["rangeReads"] += int(body)
+            self.send_response(206 if range_header else 200)
+            self.send_header("Content-Type", "video/x-matroska")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            if range_header:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+            self.end_headers()
+            if body:
+                try:
+                    self.wfile.write(payload[start:end + 1])
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # mpv is allowed to cancel an outstanding range on seek.
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}/media"
+    url = base_url + "/calibration.mkv"
+
+    def call(socket, method, params=None):
+        return rpc(str(socket), method, params or {})["result"]
+
+    def command(action, **params):
+        return call(player_socket, "player_command", {"action": action, **params})
+
+    def wait_for(predicate, message):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.05)
+        raise AssertionError(message)
+
+    def is_playing(external):
+        state = command("status")
+        video = call(player_socket, "pipeline_json")["video"]
+        return (state["duration"] > 1 and state["position"] > 0.05
+                and not state["lastError"] and state["currentPath"] == url
+                and video["streamProxyActive"]
+                and (video["surfaceHost"] == "external_window") == external
+                and (external or state["hasVideoFrame"]))
+
+    def active_count():
+        return call(hub_socket, "sources.proxy_stats")["activeStreams"]
+
+    try:
+        source = call(hub_socket, "sources.add", {
+            "name": "Transport regression", "protocol": "webdav",
+            "url": base_url, "username": "transport", "secret": password,
+        })
+        assert source["ok"], "Cannot register authenticated transport fixture"
+        command("stop")
+        wait_for(lambda: active_count() == 0, "Previous proxy lease was not released")
+        command("ui_route", route="player")
+        command("load", path=url, sourceId=source["id"], directHdr=True)
+        wait_for(lambda: is_playing(True), "Cold external playback did not use the hub proxy")
+        assert active_count() == 1, "Cold external playback leaked a proxy lease"
+
+        children = set()
+        for child_file in Path(f"/proc/{player_pid}/task").glob("*/children"):
+            children.update(child_file.read_text().split())
+        mpv_commands = []
+        for pid in children:
+            try:
+                args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            except FileNotFoundError:
+                continue
+            if args and Path(args[0].decode()).name == "mpv":
+                assert all(password.encode() not in arg and expected_auth.encode() not in arg for arg in args)
+                assert url.encode() not in args, "External mpv bypassed the proxy URL"
+                assert any(b"http://127.0.0.1:" in arg and b"/s/" in arg for arg in args)
+                mpv_commands.append(pid)
+        assert len(mpv_commands) == 1, "Expected one real external mpv process"
+
+        command("direct_hdr", enabled=False)
+        wait_for(lambda: is_playing(False), "Returning to embedded reused a released proxy URL")
+        wait_for(lambda: active_count() == 1, "Returning to embedded leaked a proxy lease")
+        command("seek", position=4.0)
+        wait_for(lambda: command("status")["position"] >= 4.0, "Proxy seek did not reach its target")
+        command("direct_hdr", enabled=True)
+        wait_for(lambda: is_playing(True), "Embedded-to-external proxy transfer failed")
+        assert active_count() == 1, "Transport switch duplicated the proxy lease"
+        command("stop")
+        wait_for(lambda: active_count() == 0, "Stop leaked a proxy lease")
+        assert counts["rangeReads"] > 0 and counts["unauthenticated"] == 0, counts
+        return {**counts, "coldExternal": True, "returnEmbedded": True,
+                "switchExternal": True, "leasesAfterStop": 0}
+    finally:
+        try:
+            command("stop")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)

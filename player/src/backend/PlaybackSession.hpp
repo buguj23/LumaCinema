@@ -14,10 +14,11 @@ namespace luma {
 // results from a superseded load without duplicating per-path state fields.
 class PlaybackSession {
 public:
-    enum class Phase { Idle, Loading, Ready, Playing, Paused, DirectHdr, Ended, Error };
+    enum class Phase { Idle, Resolving, Loading, Ready, Playing, Paused, DirectHdr, Ended, Error };
 
     struct Request {
         QString target;        // Private unredacted URL used for actual playback
+        QString originalTarget; // Private upstream URL; reacquire proxy leases on transport changes
         QString safePath;      // Sanitized path safe to expose to UI/Hub/logs
         QString title;
         QStringList httpHeaders;
@@ -48,6 +49,7 @@ public:
     QString phaseName() const {
         switch (m_phase) {
         case Phase::Idle: return QStringLiteral("idle");
+        case Phase::Resolving: return QStringLiteral("resolving");
         case Phase::Loading: return QStringLiteral("loading");
         case Phase::Ready: return QStringLiteral("ready");
         case Phase::Playing: return QStringLiteral("playing");

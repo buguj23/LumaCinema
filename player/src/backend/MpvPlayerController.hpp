@@ -634,6 +634,8 @@ private:
     void refreshVideoRect();
     void applyHwDecRouting(const QString &codec);
     void loadMediaDirectToMpv(const PlaybackSession::Request &req);
+    bool resolveSessionStream(const PlaybackSession::Request &req, bool directHdr);
+    void stopDirectPlayback(bool waitSynchronously = false);
     StreamAudioSpec buildCurrentStreamAudioSpec() const;
     VideoStreamSpec buildCurrentVideoStreamSpec() const;
     ColorPipelineDecision computeColorDecision(bool surfaceSupportsHdr) const;
@@ -701,6 +703,7 @@ private:
     QString m_replayGainMode = QStringLiteral("no");
     double m_speed = 1.0;
     bool m_directHdrActive = false;
+    bool m_suppressDirectReturn = false;
     bool m_hwdecEnabled = true;
     QString m_endAction = QStringLiteral("pause");
     QString m_screenshotMode = QStringLiteral("save");
