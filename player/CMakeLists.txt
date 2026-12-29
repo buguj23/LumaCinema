@@ -163,6 +163,7 @@ add_library(luma-core STATIC
     src/video/ColorPipelineController.cpp
     src/video/FramePacer.hpp
     src/video/FramePacer.cpp
+    src/video/FrameCallback.hpp
     src/video/ShaderChainManager.hpp
     src/video/ShaderChainManager.cpp
     src/audio/AudioTypes.hpp

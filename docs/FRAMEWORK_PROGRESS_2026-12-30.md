@@ -121,3 +121,44 @@ alias/settings mismatch is fixed; the existing SSim resolver is now accepted
 by the player setter. See [CONFIGURATION_EXTENSIONS.md](CONFIGURATION_EXTENSIONS.md).
 Local Rustfmt and standalone Qt Core shader-manager syntax checks pass; full
 Rust/Qt/QML/E2E validation remains the cloud gate.
+
+## Paused-frame reuse and callback ownership
+
+The scene-graph host reuses its existing software or GPU texture when libmpv
+has no update and the pixel size is unchanged. UI post-processing parameters
+still update the real material; resize and libmpv updates force rendering.
+Schema v1 adds `video.renderedFrames` and `video.reusedRenderFrames` from the
+surface host, not estimates inferred from FPS. E2E captures six paused A/B
+split repaints, retains the original nonblack/standard/tone pixel assertions
+and checks actual reuse/render counter deltas. This is a cloud gate, not an
+assumed performance result.
+
+The frame callback now owns an immutable shared snapshot instead of copying
+`std::function` each dispatch. Pending render-update GUI events are coalesced.
+The same GCC/Qt Core local microbenchmark measured five 10,000-dispatch samples:
+
+| Sample | Copy baseline (us) | Snapshot (us) | Copy allocations | Snapshot allocations |
+|---|---:|---:|---:|---:|
+| 1 | 163 | 153 | 10,000 | 0 |
+| 2 | 181 | 156 | 10,000 | 0 |
+| 3 | 150 | 147 | 10,000 | 0 |
+| 4 | 144 | 147 | 10,000 | 0 |
+| 5 | 144 | 147 | 10,000 | 0 |
+
+Both callbacks execute exactly 10,000 times, and clear prevents subsequent
+invocation. The deterministic gain is allocation elimination; timings do not
+establish a consistent speedup. Atomic shared pointers are not guaranteed
+lock-free or wait-free. This does not measure whole-player RSS or energy.
+
+### Hardware synchronization gate remains open
+
+Review found that the existing Vulkan ring's 50 ms fence waits ignore timeout,
+and its pre-sampling submit fence is not proof of completion of subsequent
+Qt sampling. Changing the waits to zero alone would not fix that lifetime
+problem; an immediate GUI retry would also risk a busy loop on a hung GPU.
+That unfinished change was withdrawn, not advertised as a safe optimization.
+A separate implementation must protect the actual end-of-frame queue reads,
+handle device loss and bounded retry, and pass real GPU validation. Cloud
+software-renderer tests do not exercise DMA-BUF hardware interop.
+`zeroGlFinishStall` means no `glFinish` calls, not zero fence waits or certified
+GPU resource safety. Native zero-copy/HDR hardware certification remains open.

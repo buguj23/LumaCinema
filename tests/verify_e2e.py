@@ -699,6 +699,18 @@ def main() -> int:
         assert stable_standard_frames == 2, f"Standard A/B did not settle: {cap_std}"
         assert abs(cap_std["rightMeanLuminance"] - cap_std["leftMeanLuminance"]) < 0.015, cap_std
 
+        before_repaint = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]["video"]
+        for split_position in (0.4, 0.6, 0.45, 0.55, 0.4, 0.5):
+            unix_rpc(str(verify_sock), "player_command", {"action": "ab_split", "enabled": True, "pos": split_position})
+            time.sleep(0.15)
+            capture = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_paused_repaint.png"})["result"]
+            assert capture["ok"] and capture["nonBlackRatio"] > 0.7, capture
+        after_repaint = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]["video"]
+        rendered_delta = after_repaint["renderedFrames"] - before_repaint["renderedFrames"]
+        reused_delta = after_repaint["reusedRenderFrames"] - before_repaint["reusedRenderFrames"]
+        assert reused_delta >= 4 and rendered_delta <= 2, (before_repaint, after_repaint)
+        print(f"      Paused six UI repaints: reused={reused_delta}, mpv renders={rendered_delta}")
+
         unix_rpc(str(verify_sock), "player_command", {"action": "tone_mode", "mode": "bright"})
         time.sleep(0.35)
         # Poll instead of a fixed sleep: software llvmpipe + mpv vf-chain rebuild can exceed 350ms

@@ -4401,6 +4401,8 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.shaderExtensionId = m_selectedShaderExtension;
     rep.video.hdrFormat = m_hdrFormatTag;
     rep.video.decodedFrames = decodedFrameCount();
+    rep.video.renderedFrames = hs.presentedFrames;
+    rep.video.reusedRenderFrames = hs.reusedRenderFrames;
     rep.video.droppedFrames = m_directHdrActive ? m_directLauncher->droppedFrames()
         : static_cast<uint64_t>(std::max<int64_t>(0, mpvGetInt(m_mpv, "frame-drop-count")));
     rep.video.presentationRefreshNs = fp.presentationRefreshNs;

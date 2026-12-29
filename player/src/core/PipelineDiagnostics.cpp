@@ -23,6 +23,8 @@ QJsonObject VideoPipelineTelemetry::toJson() const {
         {QStringLiteral("pixFmt"), pixFmt},
         {QStringLiteral("hdrFormat"), hdrFormat},
         {QStringLiteral("decodedFrames"), static_cast<qint64>(decodedFrames)},
+        {QStringLiteral("renderedFrames"), static_cast<qint64>(renderedFrames)},
+        {QStringLiteral("reusedRenderFrames"), static_cast<qint64>(reusedRenderFrames)},
         {QStringLiteral("droppedFrames"), static_cast<qint64>(droppedFrames)},
         {QStringLiteral("presentationRefreshNs"), static_cast<qint64>(presentationRefreshNs)},
         {QStringLiteral("zeroCopyScanout"), zeroCopyScanout},

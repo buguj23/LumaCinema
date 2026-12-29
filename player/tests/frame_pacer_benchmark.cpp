@@ -1,4 +1,5 @@
 #include "video/FramePacer.hpp"
+#include "video/FrameCallback.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -45,7 +46,38 @@ int main() {
     const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start).count();
     trackAllocations = false;
-    std::cout << "{\"iterations\":" << iterations << ",\"heapAllocations\":" << allocationCount
-              << ",\"elapsedUs\":" << elapsedUs << ",\"checksum\":" << checksum << "}\n";
-    return checksum > 0.0 && allocationCount == 0 ? 0 : 1;
+    const size_t statisticsAllocations = allocationCount;
+    const auto callbackCount = std::make_shared<size_t>(0);
+    const std::function<void(bool)> callback = [callbackCount](bool freshFrame) {
+        if (freshFrame) ++*callbackCount;
+    };
+    luma::FrameCallback snapshot;
+    snapshot.set(callback);
+    allocationCount = 0;
+    trackAllocations = true;
+    const auto copyStart = std::chrono::steady_clock::now();
+    for (size_t index = 0; index < iterations; ++index) {
+        const auto copiedCallback = callback;
+        copiedCallback(true);
+    }
+    const auto copyElapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - copyStart).count();
+    const size_t copiedCallbackAllocations = allocationCount;
+    allocationCount = 0;
+    const auto snapshotStart = std::chrono::steady_clock::now();
+    for (size_t index = 0; index < iterations; ++index) snapshot.notify(true);
+    const auto snapshotElapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - snapshotStart).count();
+    trackAllocations = false;
+    const size_t snapshotAllocations = allocationCount;
+    snapshot.set({});
+    snapshot.notify(true);
+    std::cout << "{\"iterations\":" << iterations << ",\"heapAllocations\":" << statisticsAllocations
+              << ",\"elapsedUs\":" << elapsedUs << ",\"checksum\":" << checksum
+              << ",\"callbackCopyAllocations\":" << copiedCallbackAllocations
+              << ",\"callbackSnapshotAllocations\":" << snapshotAllocations
+              << ",\"callbackCopyElapsedUs\":" << copyElapsedUs
+              << ",\"callbackSnapshotElapsedUs\":" << snapshotElapsedUs << "}\n";
+    return checksum > 0.0 && statisticsAllocations == 0 && snapshotAllocations == 0
+        && *callbackCount == 2 * iterations ? 0 : 1;
 }

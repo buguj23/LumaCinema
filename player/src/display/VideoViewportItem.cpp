@@ -56,7 +56,7 @@ void onMpvRenderUpdate(void *ctx) {
     if (auto br = cb->bridge.lock()) {
         if (!br->alive.load(std::memory_order_acquire)) return;
         br->hasNewFrame.store(true, std::memory_order_release);
-        if (br->emitter) {
+        if (br->emitter && !br->updateQueued.exchange(true, std::memory_order_acq_rel)) {
             br->emitter->post([](VideoViewportItem *item) { item->onMpvUpdateRequested(); });
         }
     }
@@ -476,6 +476,10 @@ private:
         const bool hadCallback = m_bridge->hasNewFrame.exchange(false, std::memory_order_acq_rel);
         const uint64_t flags = mpv_render_context_update(m_renderCtx);
         const bool isFreshFrame = hadCallback || ((flags & MPV_RENDER_UPDATE_FRAME) != 0);
+        if (!isFreshFrame && m_swQsgTexture && m_lastRenderedSize == size) {
+            ++m_reusedRenderFrames;
+            return true;
+        }
 
         int swSize[2] = {size.width(), size.height()};
         size_t stride = static_cast<size_t>(m_swImage.bytesPerLine());
@@ -503,6 +507,7 @@ private:
         if (m_postMat) m_postMat->texture = nextTex;
         delete m_swQsgTexture;
         m_swQsgTexture = nextTex;
+        m_lastRenderedSize = size;
 
         ++m_presentedFrames;
         if (!m_bridge->paused.load(std::memory_order_relaxed)) {
@@ -516,6 +521,15 @@ private:
             || !m_bridge->alive.load(std::memory_order_acquire)) {
             return -1;
         }
+        if (m_isVulkan && (!m_vkRing || !m_vkRing->makeCurrent())) return -1;
+        const bool hadCallback = m_bridge->hasNewFrame.exchange(false, std::memory_order_acq_rel);
+        const uint64_t flags = mpv_render_context_update(m_renderCtx);
+        const bool isFreshFrame = hadCallback || ((flags & MPV_RENDER_UPDATE_FRAME) != 0);
+        if (!isFreshFrame && m_activeReadSlot >= 0 && m_lastRenderedSize == size) {
+            ++m_reusedRenderFrames;
+            if (m_isVulkan) m_vkRing->doneCurrent();
+            return -1;
+        }
 
         int slotIdx = -1;
         unsigned int glFbo = 0;
@@ -523,7 +537,6 @@ private:
         int depth = 8;
 
         if (m_isVulkan) {
-            if (!m_vkRing || !m_vkRing->makeCurrent()) return -1;
             const auto slot = m_vkRing->acquireWriteSlot();
             if (slot.index < 0 || slot.glFramebuffer == 0) {
                 m_vkRing->doneCurrent();
@@ -542,10 +555,6 @@ private:
             glInternalFmt = m_glInternalFmt;
             depth = (glInternalFmt == GL_RGBA16F) ? 16 : 8;
         }
-
-        const bool hadCallback = m_bridge->hasNewFrame.exchange(false, std::memory_order_acq_rel);
-        const uint64_t flags = mpv_render_context_update(m_renderCtx);
-        const bool isFreshFrame = hadCallback || ((flags & MPV_RENDER_UPDATE_FRAME) != 0);
 
         mpv_opengl_fbo mpvFbo{
             .fbo = static_cast<int>(glFbo),
@@ -584,6 +593,7 @@ private:
         }
 
         ++m_presentedFrames;
+        m_lastRenderedSize = size;
         if (!m_bridge->paused.load(std::memory_order_relaxed)) {
             m_bridge->notifyFramePresented(isFreshFrame);
         }
@@ -715,6 +725,7 @@ private:
                              : ((m_isVulkan && m_vkRing) ? m_vkRing->modifierInfo() : QStringLiteral("gl-ring-fbo"));
         s.zeroGlFinishStall = true;
         s.presentedFrames = m_presentedFrames;
+        s.reusedRenderFrames = m_reusedRenderFrames;
         m_bridge->updateStats(s);
 
         if (!m_notifiedInitialStats && m_bridge->emitter) {
@@ -783,6 +794,8 @@ private:
     QMetaObject::Connection m_swapConn;
     std::atomic<bool> m_pendingSwapReport{false};
     uint64_t m_presentedFrames = 0;
+    uint64_t m_reusedRenderFrames = 0;
+    QSize m_lastRenderedSize;
 };
 
 } // namespace
@@ -933,6 +946,7 @@ void VideoViewportItem::notifyStatsUpdated() {
 }
 
 void VideoViewportItem::onMpvUpdateRequested() {
+    m_bridge->updateQueued.store(false, std::memory_order_release);
     if (isVisible()) {
         update();
     }

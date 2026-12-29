@@ -3,6 +3,7 @@
 #include "core/SafeDispatch.hpp"
 #include "display/IVideoSurfaceHost.hpp"
 #include "platform/CapabilityProbe.hpp"
+#include "video/FrameCallback.hpp"
 
 #include <QQuickItem>
 #include <QRectF>
@@ -26,6 +27,7 @@ struct VideoRenderBridge {
     std::atomic<bool> alive{true};
     std::atomic<bool> paused{true};
     std::atomic<bool> hasNewFrame{false};
+    std::atomic<bool> updateQueued{false};
     std::shared_ptr<SafeEmitter<class VideoViewportItem>> emitter;
 
     void setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints) {
@@ -39,17 +41,11 @@ struct VideoRenderBridge {
     }
 
     void setFramePresentedCallback(std::function<void(bool freshFrame)> cb) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_frameCb = std::move(cb);
+        m_frameCb.set(std::move(cb));
     }
 
     void notifyFramePresented(bool freshFrame) const {
-        std::function<void(bool)> cb;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            cb = m_frameCb;
-        }
-        if (cb) cb(freshFrame);
+        m_frameCb.notify(freshFrame);
     }
 
     void updateStats(const SurfaceHostStats &s) {
@@ -65,7 +61,7 @@ struct VideoRenderBridge {
 private:
     mutable std::mutex m_mutex;
     QVector<WaylandDmabufFormat> m_scanoutHints;
-    std::function<void(bool)> m_frameCb;
+    FrameCallback m_frameCb;
     SurfaceHostStats m_stats;
 };
 
