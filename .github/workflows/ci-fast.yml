@@ -170,6 +170,8 @@ jobs:
             dbus-daemon ffmpeg
       - name: Color math & shader matrix verification
         run: python3 tests/test_color_math.py
+      - name: Vector icon geometry compiler regression tests
+        run: python3 tests/test_vector_icons.py
       - name: Python & VapourSynth syntax check
         run: python3 -m py_compile shaders/*.vpy tests/*.py
       - name: Shell script lint (shellcheck + bash -n)

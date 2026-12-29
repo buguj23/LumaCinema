@@ -44,8 +44,12 @@ endif()
 # Qt svgtoqml (6.7+): precompile VectorIcon SVGs into native QtQuick.Shapes curve-renderer components at build time
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_program(SVGTOQML_EXECUTABLE NAMES svgtoqml svgtoqml6
-    HINTS "${Qt6_DIR}/../../../bin" "${Qt6_DIR}/../../../libexec" /usr/lib/qt6/bin /usr/lib64/qt6/bin
-    REQUIRED)
+    HINTS "${Qt6_DIR}/../../../bin" "${Qt6_DIR}/../../../libexec"
+        /usr/lib/qt6/bin /usr/lib/qt6/libexec /usr/lib64/qt6/bin /usr/libexec)
+if(NOT SVGTOQML_EXECUTABLE)
+    set(SVGTOQML_EXECUTABLE "")
+    message(STATUS "svgtoqml unavailable; compiling in-tree SVG geometry to QtQuick.Shapes")
+endif()
 set(LUMA_VECTOR_ICON_QML "${CMAKE_CURRENT_BINARY_DIR}/generated/components/VectorIcon.qml")
 file(GLOB LUMA_VECTOR_ICON_SVGS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/icons/*.svg")
 add_custom_command(

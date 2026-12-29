@@ -220,7 +220,8 @@ jobs:
             -czf "${HOME}/rpmbuild/SOURCES/lumacinema-${VER}.tar.gz" .
           cp packaging/fedora/lumacinema.spec ~/rpmbuild/SPECS/
           LUMA_CAMILLADSP_BIN=/tmp/camilladsp-dist/luma-camilladsp \
-            rpmbuild -ba ~/rpmbuild/SPECS/lumacinema.spec --with bundled_camilladsp
+            rpmbuild --define "_topdir ${HOME}/rpmbuild" \
+              -ba ~/rpmbuild/SPECS/lumacinema.spec --with bundled_camilladsp
           packages=(~/rpmbuild/RPMS/*/lumacinema-"$VER"-*.rpm)
           test "${#packages[@]}" -eq 1
           package="dist-rpm/lumacinema-${VER}-${{ matrix.distro }}.x86_64.rpm"
@@ -425,12 +426,14 @@ jobs:
           docker run --rm -v "${PWD}/dist-appimage:/dist:ro" debian:trixie bash -euxo pipefail -c '
             apt-get update
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-              libgl1 libegl1 libvulkan1 libpipewire-0.3-0 libasound2t64 libxkbcommon0 libfontconfig1 libfreetype6
+              libgl1 libegl1 libvulkan1 libpipewire-0.3-0 libasound2t64 libxkbcommon0 libfontconfig1 libfreetype6 \
+              libwayland-client0 libwayland-cursor0 libwayland-egl1 libx11-6 libxcb1 libdrm2
             QT_QPA_PLATFORM=offscreen /dist/LumaCinema-x86_64.AppImage --appimage-extract-and-run --version
           '
           docker run --rm -v "${PWD}/dist-appimage:/dist:ro" fedora:42 bash -euxo pipefail -c '
             dnf -y install --setopt=install_weak_deps=False \
-              mesa-libGL mesa-libEGL vulkan-loader pipewire-libs alsa-lib libxkbcommon fontconfig freetype
+              mesa-libGL mesa-libEGL vulkan-loader pipewire-libs alsa-lib libxkbcommon fontconfig freetype \
+              libwayland-client libwayland-cursor libwayland-egl libX11 libxcb libdrm
             QT_QPA_PLATFORM=offscreen /dist/LumaCinema-x86_64.AppImage --appimage-extract-and-run --version
           '
       - name: Upload AppImage artifact

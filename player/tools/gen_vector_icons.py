@@ -8,11 +8,87 @@ updates with zero SVG parsing, zero rasterization and zero texture uploads.
 """
 import argparse
 import json
+import math
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
+
+
+def compile_svg_paths(svg: pathlib.Path, filled_sensitive: bool):
+    root = ET.parse(svg).getroot()
+    if root.attrib.get("viewBox") != "0 0 24 24":
+        raise ValueError(f"Unsupported viewBox in {svg}")
+    blocks = []
+    for element in root:
+        tag = element.tag.rsplit("}", 1)[-1]
+        attrs = dict(root.attrib)
+        attrs.update(element.attrib)
+        if "transform" in attrs or "style" in attrs:
+            raise ValueError(f"Unsupported SVG transform/style in {svg}")
+
+        def number(key, default=None):
+            value = float(attrs.get(key, default))
+            if not math.isfinite(value):
+                raise ValueError(f"Non-finite geometry in {svg}")
+            return value
+
+        if tag == "path":
+            path = attrs["d"]
+        elif tag == "circle":
+            center_x, center_y, radius = number("cx"), number("cy"), number("r")
+            if radius <= 0:
+                raise ValueError(f"Invalid circle in {svg}")
+            path = (f"M {center_x - radius} {center_y} "
+                    f"a {radius} {radius} 0 1 0 {2 * radius} 0 "
+                    f"a {radius} {radius} 0 1 0 {-2 * radius} 0 Z")
+        elif tag == "rect":
+            left, top = number("x", 0), number("y", 0)
+            width, height = number("width"), number("height")
+            if width <= 0 or height <= 0:
+                raise ValueError(f"Invalid rectangle in {svg}")
+            radius_x = min(max(number("rx", attrs.get("ry", 0)), 0), width / 2)
+            radius_y = min(max(number("ry", attrs.get("rx", 0)), 0), height / 2)
+            right, bottom = left + width, top + height
+            if radius_x and radius_y:
+                arc = f"A {radius_x} {radius_y} 0 0 1"
+                path = (f"M {left + radius_x} {top} H {right - radius_x} "
+                        f"{arc} {right} {top + radius_y} V {bottom - radius_y} "
+                        f"{arc} {right - radius_x} {bottom} H {left + radius_x} "
+                        f"{arc} {left} {bottom - radius_y} V {top + radius_y} "
+                        f"{arc} {left + radius_x} {top} Z")
+            else:
+                path = f"M {left} {top} H {right} V {bottom} H {left} Z"
+        elif tag == "polygon":
+            points = [float(value) for value in re.split(r"[ ,]+", attrs["points"].strip())]
+            if len(points) < 6 or len(points) % 2 or not all(map(math.isfinite, points)):
+                raise ValueError(f"Invalid polygon in {svg}")
+            pairs = [f"{points[index]} {points[index + 1]}" for index in range(0, len(points), 2)]
+            path = "M " + " L ".join(pairs) + " Z"
+        else:
+            raise ValueError(f"Unsupported SVG element {tag} in {svg}")
+
+        def color(value):
+            if value == "none":
+                return '"transparent"'
+            if value.lower() == "#ffffff":
+                return "root.color"
+            raise ValueError(f"Unsupported SVG color {value} in {svg}")
+
+        fill = 'root.filled ? root.color : "transparent"' if filled_sensitive else color(attrs.get("fill", "none"))
+        cap = {"round": "RoundCap", "butt": "FlatCap", "square": "SquareCap"}[attrs.get("stroke-linecap", "butt")]
+        join = {"round": "RoundJoin", "miter": "MiterJoin", "bevel": "BevelJoin"}[attrs.get("stroke-linejoin", "miter")]
+        blocks.append(f"""                strokeColor: {color(attrs.get("stroke", "none"))}
+                strokeWidth: {number("stroke-width", 1)}
+                fillColor: {fill}
+                capStyle: ShapePath.{cap}
+                joinStyle: ShapePath.{join}
+                PathSvg {{ path: {json.dumps(path)} }}""")
+    if not blocks:
+        raise ValueError(f"Empty SVG in {svg}")
+    return blocks
 
 
 def extract_shape_paths(qml_text: str):
@@ -62,7 +138,7 @@ def rewrite_block(block: str, filled_sensitive: bool) -> str:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--svgtoqml", required=True)
+    ap.add_argument("--svgtoqml", default="")
     ap.add_argument("--icons-dir", required=True)
     ap.add_argument("--output", required=True)
     ap.add_argument("--tmp-dir", required=True)
@@ -79,6 +155,12 @@ def main():
     for name in names:
         svg = icons_dir / f"{name}.svg"
         out = tmp_dir / f"{name}.qml"
+        if not args.svgtoqml:
+            blocks = compile_svg_paths(svg, name in filled_icons)
+            body = "\n".join("            ShapePath {\n" + block + "\n            }" for block in blocks)
+            comp_id = "art_" + re.sub(r"[^A-Za-z0-9_]", "_", name)
+            components.append((name, comp_id, body))
+            continue
         if not out.exists() or out.stat().st_mtime < svg.stat().st_mtime:
             # svgtoqml on Qt 6.7 constructs a QGuiApplication (requires a QPA platform plugin
             # even when not opening a window) and only accepts long --curve-renderer /

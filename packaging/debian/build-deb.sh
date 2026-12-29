@@ -84,6 +84,14 @@ chmod 0644 "${PKG_ROOT}/usr/lib/systemd/user/luma-hub.service"
 # 3. Optional bundled CamillaDSP companion binary
 if [[ -n "${CAMILLADSP_BIN}" && -x "${CAMILLADSP_BIN}" ]]; then
     install -Dm0755 "${CAMILLADSP_BIN}" "${PKG_ROOT}/usr/libexec/lumacinema/luma-camilladsp"
+    for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+        notice_path="$(dirname "${CAMILLADSP_BIN}")/$notice"
+        if [[ -f "$notice_path" ]]; then
+            install -Dm0644 "$notice_path" "${PKG_ROOT}/usr/share/doc/lumacinema/camilladsp/$notice"
+        else
+            echo "[WARNING] Missing CamillaDSP notice: $notice" >&2
+        fi
+    done
 fi
 
 # 4. Optional private Qt runtime bundle (e.g. Ubuntu 24.04 where apt only ships Qt 6.4)
