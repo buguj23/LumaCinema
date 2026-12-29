@@ -203,9 +203,10 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
                              && !p.interpScriptFile.isEmpty()
                              && QFileInfo::exists(p.interpScriptFile);
     const auto route = HwDecRouter::computeEffectiveHwdec(
-        p.hwdecEnabled, useVsInterp, RenderBackendMode::CinemaDirectWaylandVk,
+        p.hwdecEnabled && !p.softwareRenderer, useVsInterp, RenderBackendMode::CinemaDirectWaylandVk,
         p.codec, p.isNvidia, p.supportsVulkanVideo, false);
     m_hwdecReason = route.reason;
+    if (p.softwareRenderer) m_hwdecReason = QStringLiteral("Software Vulkan renderer; using CPU decode");
     const QString effectiveHwdec = route.hwdecOption;
 
     QStringList args = buildVersionCompatibleCoreArgs(p, mpvVer, isWayland, effectiveHwdec, m_ipcPath);

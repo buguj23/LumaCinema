@@ -269,6 +269,11 @@ jobs:
               build/player/luma_video_surface_integration tests/artifacts/e2e/surface/traced
             apitrace dump --color=never tests/artifacts/e2e/surface/gl.trace \
               | gzip > tests/artifacts/e2e/surface/gl-calls.txt.gz
+            (
+              cd tests/artifacts/e2e/surface
+              apitrace dump --color=never --blobs --calls=0-8000 gl.trace \
+                | gzip > gl-start.txt.gz
+            )
           fi
           exit "$surface_status"
       - name: Run Headless E2E Verification (Xvfb + PipeWire null sink + D-Bus + llvmpipe)

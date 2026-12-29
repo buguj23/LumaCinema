@@ -524,3 +524,16 @@ the baseline first. The production renderer now uses MPV_RENDER_UPDATE_FRAME,
 not the mere arrival of an update callback, to identify frame work. Callback
 wakeups still service mpv update work; resize/first-surface rendering remains
 mandatory. Existing pixel and exact paused-render-count assertions remain.
+
+28797ed disproves the shader-cache hypothesis: Qt 6.7's diagnostic trace still
+captures black output with disk caching disabled. Restore the existing cache
+policy; keep the independently valid update-flag and test-order corrections.
+The next trace retains the first 8000 calls' input blobs to inspect actual plane,
+uniform and vertex uploads rather than guessing additional GL defaults.
+
+The new real transport scenario now reaches launch on Qt 6.7 and exposes an
+independent fallback defect: external gpu-next rejects the detected lavapipe
+device unless gpu-sw is explicitly permitted. Carry actual software-renderer
+capability into launch parameters, enable that mpv fallback only for this case,
+and use CPU decoding. Hardware routes retain their existing device guard.
+This is capability-driven behavior, not a distro/CI-name special case.

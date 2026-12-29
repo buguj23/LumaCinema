@@ -29,6 +29,7 @@ struct DirectHdrLaunchParams {
     bool isNvidia = false;
     bool supportsVulkanVideo = false;
     bool hwdecEnabled = true;
+    bool softwareRenderer = false;
     QString toneMapping;
     QString toneMode;
     QString gamutMode;
@@ -190,6 +191,7 @@ public:
         args << QStringLiteral("--vo=%1").arg(v.atLeast(0, 35) ? QStringLiteral("gpu-next") : QStringLiteral("gpu"))
              << QStringLiteral("--gpu-api=vulkan")
              << QStringLiteral("--gpu-context=%1").arg(isWayland ? QStringLiteral("waylandvk") : QStringLiteral("x11vk"));
+        if (p.softwareRenderer) args << QStringLiteral("--gpu-sw=yes");
 
         if (v.atLeast(0, 40)) {
             args << QStringLiteral("--target-colorspace-hint=%1").arg(rawCsHint);

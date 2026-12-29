@@ -1730,6 +1730,13 @@ void testDirectHdrInterpolationFallback() {
            "LNX-03 mpv 0.35 (Debian 12) omits unsupported flags & adapts colorspace-hint/tone-mapping/gamut");
 
     const QStringList args37 = L::buildVersionCompatibleCoreArgs(hdrParams, {0, 37}, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/ipc"));
+    expect(!args37.contains(QStringLiteral("--gpu-sw=yes")), "Hardware routes retain mpv's software-device guard");
+    auto softwareParams = hdrParams;
+    softwareParams.softwareRenderer = true;
+    const auto softwareArgs = L::buildVersionCompatibleCoreArgs(softwareParams, {0, 37}, false, QStringLiteral("no"), QStringLiteral("/tmp/ipc"));
+    expect(softwareArgs.contains(QStringLiteral("--gpu-sw=yes"))
+               && softwareArgs.contains(QStringLiteral("--hwdec=no")),
+           "Detected software Vulkan remains a real external playback fallback");
     expect(args37.contains(QStringLiteral("--wayland-content-type=video"))
                && args37.contains(QStringLiteral("--tone-mapping=spline"))
                && args37.contains(QStringLiteral("--target-colorspace-hint=yes"))

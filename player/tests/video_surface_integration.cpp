@@ -169,7 +169,6 @@ int main(int argc, char **argv) {
         for (const auto &[name, value] : {
                  std::pair{"config", "no"}, {"vo", "libmpv"}, {"ao", "null"},
                  {"hwdec", "no"}, {"pause", "yes"}, {"keep-open", "yes"},
-                 {"gpu-shader-cache", "no"},
                  {"idle", "yes"}, {"terminal", "no"}, {"osd-level", "0"}}) {
             requireMpv(mpv_set_option_string(mpv.get(), name, value));
         }
