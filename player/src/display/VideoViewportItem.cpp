@@ -220,9 +220,15 @@ public:
         m_rhi = rhi;
         m_isVulkan = (rhi->backend() == QRhi::Vulkan);
         const bool sharesQtGlContext = rhi->backend() == QRhi::OpenGLES2;
-        if (sharesQtGlContext) QQuickOpenGLUtils::resetOpenGLState();
-        const auto restoreGlState = qScopeGuard([sharesQtGlContext] {
-            if (sharesQtGlContext) QQuickOpenGLUtils::resetOpenGLState();
+        if (sharesQtGlContext) {
+            win->beginExternalCommands();
+            QQuickOpenGLUtils::resetOpenGLState();
+        }
+        const auto restoreGlState = qScopeGuard([win, sharesQtGlContext] {
+            if (sharesQtGlContext) {
+                QQuickOpenGLUtils::resetOpenGLState();
+                win->endExternalCommands();
+            }
         });
         const int backendKind = m_isVulkan ? 1 : ((rhi->backend() == QRhi::OpenGLES2) ? 2 : 3);
         if (m_lastBackendKind != backendKind) {

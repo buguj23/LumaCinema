@@ -273,3 +273,22 @@ case holds two overlapping request leases across multiple TTL periods and checks
 that only releasing the final lease permits reclamation. These exercise actual
 authenticated loopback HTTP sources, not production stub providers. No measured
 whole-process zero-wakeup or power claim follows from a timer-free idle design.
+
+### Qt RHI command-state boundary
+
+Fast run 52599698235 disproves that resetting native GL state alone solves the
+image corruption: Qt 6.12 retains the same damaged calibration image and Qt 6.7
+captures black video. Headless passes on that SHA; this does not supersede the
+failing E2E evidence. No brightness or spatial assertion is relaxed.
+
+Qt 6's scene graph also caches state in its RHI command buffer. Its documented
+beginExternalCommands/endExternalCommands pair replaces Qt 5's window-level
+reset for external rendering; the separate QQuickOpenGLUtils reset supplies
+libmpv's default native state but does not invalidate the RHI cache. The shared
+OpenGL path now brackets the entire external section with both mechanisms,
+including paused reuse and error returns. The private EGL/Vulkan path is not
+treated as Qt's shared OpenGL context. No upstream implementation is copied.
+Sources: [Qt public contract](https://doc.qt.io/qt-6/qquickwindow.html#beginExternalCommands)
+and [Qt 6.7 RHI implementation](https://github.com/qt/qtbase/blob/v6.7.3/src/gui/rhi/qrhigles2.cpp).
+This remains subject to new-SHA pixel-level verification. Revert this isolated
+renderer commit to restore the preceding path; no UI/configuration migration.
