@@ -4499,7 +4499,7 @@ mod tests {
             assert_eq!(saved.resume_sec, 120.0);
             assert!(saved.is_favorite);
             db.delete_media(&items[0].path).unwrap();
-            assert_eq!(db.item_count(), item_count - 1);
+            assert_eq!(db.item_count(), i64::try_from(item_count - 1).unwrap());
             drop(db);
             cleanup_db(&database_path);
             std::fs::remove_dir(&root).unwrap();
