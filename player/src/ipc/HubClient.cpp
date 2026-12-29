@@ -20,6 +20,7 @@
 #include <QTimer>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace luma {
 
@@ -293,7 +294,9 @@ int extractFastJsonRpcId(const QByteArray &line) {
                 int val = 0;
                 int digits = 0;
                 while (i < slice.size() && slice[i] >= '0' && slice[i] <= '9') {
-                    val = val * 10 + (slice[i] - '0');
+                    const int digit = slice[i] - '0';
+                    if (val > (std::numeric_limits<int>::max() - digit) / 10) return 0;
+                    val = val * 10 + digit;
                     ++digits;
                     ++i;
                 }

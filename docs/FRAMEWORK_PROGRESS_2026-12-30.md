@@ -314,3 +314,20 @@ completed performance run. No process environment dump or credential is stored.
 The calibration decoder has independent RGB/RGBA round-trip, differing-panel
 and black-comb corruption tests in the Fast lint job. Existing visual and
 resource thresholds remain unchanged.
+
+## RPC pre-parser integer safety
+
+Current-code review found a new concrete defect in the existing fast response-ID
+scanner: decimal accumulation used signed int multiplication before validating
+the range. A valid JSON number outside int range could trigger undefined behavior
+before Qt's JSON parser rejected it. Checked accumulation now falls back to the
+full parser without truncating/aliasing another pending ID. The existing real
+Unix-socket unit harness receives 32-bit-overflow, 64-bit and 80-digit IDs followed
+by a valid response, requiring exactly one correct callback on the same socket.
+The normal CTest and ASan/UBSan jobs execute this regression.
+
+Local GCC C++23, Qt Core 6.4.2 and UBSan reproduce signed overflow at
+2147483640 + 8 in the exact baseline function extracted from 53e7b7e. The same
+harness against the corrected function passes all four oversized IDs, INT_MAX,
+an ordinary valid ID and a nested result ID without a sanitizer report. This is
+a targeted function regression, not a claim that the complete player has no UB.

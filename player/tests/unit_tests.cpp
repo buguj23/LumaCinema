@@ -909,6 +909,13 @@ void testHubClientBatch2SearchAndOversizedFrame() {
                     }
 
                     QJsonObject result;
+                    if (method == QStringLiteral("test.numeric-ids")) {
+                        for (const QByteArray &invalidId : {QByteArray("2147483648"), QByteArray("4294967297"),
+                                                           QByteArray("9223372036854775807"), QByteArray(80, '9')}) {
+                            c->write(QByteArray("{\"id\":") + invalidId
+                                     + QByteArray(",\"jsonrpc\":\"2.0\",\"result\":{\"status\":\"invalid\"}}\n"));
+                        }
+                    }
                     if (method == QStringLiteral("library.list")) {
                         searchParamsSeen.append(params);
                         QJsonArray items;
@@ -986,6 +993,18 @@ void testHubClientBatch2SearchAndOversizedFrame() {
            "P1-11 client resolves both oversized error and subsequent hub.ping on the same socket");
     expect(!oversizedOk && pingOk && client.connected(),
            "P1-11 oversized line fails only its own callback while keeping HubClient socket connected");
+
+    int numericIdCallbacks = 0;
+    bool numericIdOk = false;
+    client.callRpcRawForTest(QStringLiteral("test.numeric-ids"), {}, 5000,
+                            [&](bool ok, const QVariantMap &result) {
+        ++numericIdCallbacks;
+        numericIdOk = ok && result.value(QStringLiteral("status")).toString() == QLatin1String("ok");
+    });
+    expect(waitUntil([&]() { return numericIdCallbacks > 0; }),
+           "HubClient accepts a valid response after oversized numeric request IDs");
+    expect(numericIdCallbacks == 1 && numericIdOk && client.connected(),
+           "Numeric ID overflow cannot alias a pending callback or break the shared connection");
 }
 
 void testHubClientBatch3ReconnectHistoryAndProgressRetry() {
