@@ -1392,12 +1392,9 @@ impl LibraryDb {
                     false
                 } else {
                     let dir_is_completely_empty = std::fs::read_dir(root_path)
-                        .map(|mut rd| rd.next().is_none())
+                        .map(|mut rd| rd.next().is_none_or(|entry| entry.is_err()))
                         .unwrap_or(true);
-                    let is_mount_path = norm_root.starts_with("/mnt/")
-                        || norm_root.starts_with("/media/")
-                        || norm_root.starts_with("/run/media/");
-                    if dir_is_completely_empty && (is_mount_path || candidates.len() >= 3) {
+                    if dir_is_completely_empty {
                         eprintln!(
                             "[luma-hub] Refusing to prune {} items from completely empty folder {} (possible unmounted NAS/drive)",
                             candidates.len(),
@@ -4460,6 +4457,53 @@ mod tests {
 
         drop(db);
         cleanup_db(&path);
+    }
+
+    #[test]
+    fn empty_custom_mount_preserves_even_one_media_record_and_progress() {
+        for item_count in [1, 2] {
+            let (db, database_path) = temp_db(&format!("small_empty_mount_{item_count}"));
+            let root = std::env::temp_dir().join(format!(
+                "luma_small_mount_{}_{item_count}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let root_string = root.to_string_lossy().to_string();
+            let items: Vec<_> = (0..item_count)
+                .map(|index| MediaItem {
+                    path: root
+                        .join(format!("movie_{index}.mkv"))
+                        .to_string_lossy()
+                        .to_string(),
+                    title: format!("Movie {index}"),
+                    container: "mkv".into(),
+                    size_bytes: 4096,
+                    folder_root: root_string.clone(),
+                    ..Default::default()
+                })
+                .collect();
+            db.batch_sync_folder(&root_string, &items).unwrap();
+            db.save_progress(&items[0].path, &items[0].title, 120.0, 1200.0, 0, false)
+                .unwrap();
+            assert!(db.toggle_favorite(&items[0].path, 0).unwrap());
+            let (_, pruned) = db.batch_sync_folder(&root_string, &[]).unwrap();
+            assert_eq!(pruned, 0);
+            let remaining = db
+                .list_media(None, None, Some(&root_string), 10, 0)
+                .unwrap();
+            assert_eq!(remaining.len(), item_count);
+            let saved = remaining
+                .iter()
+                .find(|item| item.path == items[0].path)
+                .unwrap();
+            assert_eq!(saved.resume_sec, 120.0);
+            assert!(saved.is_favorite);
+            db.delete_media(&items[0].path).unwrap();
+            assert_eq!(db.item_count(), item_count - 1);
+            drop(db);
+            cleanup_db(&database_path);
+            std::fs::remove_dir(&root).unwrap();
+        }
     }
 
     #[test]

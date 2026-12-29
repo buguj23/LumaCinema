@@ -189,3 +189,14 @@ The real authenticated loopback HTTP test races 16 registrations against a
 cache pressure test verifies 64 pending reads, explicit overflow and close
 cancellation of every waiter. Rustfmt parses the implementation locally; full
 Rust/Clippy/runtime gates run in cloud CI. No mock provider is shipped.
+
+## Small empty-mount data protection
+
+The historical BE-01 safeguard still allowed an empty custom mount with fewer
+than three old records to erase progress and favorites. Directory names are not
+mount evidence. Empty or unreadable roots now retain all existing records, even
+one or two, regardless of path. Explicit media deletion remains available; an
+intentionally emptied directory requires that action rather than destructive
+inference from an empty scan. The regression exercises real SQLite progress and
+favorites, a completely empty temporary directory and explicit deletion. Local
+Rustfmt and diff checks pass; execution is a cloud Rust test gate.
