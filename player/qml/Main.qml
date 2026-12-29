@@ -1115,6 +1115,12 @@ Window {
                               && (Theme.homeShell === "legacy"
                                   ? (Theme.homeStyle !== "welcome" && win.libraryScrollY < Math.max(240, Math.round(win.height * 0.84) - 72))
                                   : (win.libraryScrollY < 110 && win.activeSearchQuery.length === 0))
+                showThemeToggle: !(win.currentRoute === "library"
+                                   && Theme.homeShell !== "legacy"
+                                   && libItem
+                                   && libItem.heroDominant
+                                   && win.activeSearchQuery.length === 0
+                                   && !(libItem && libItem.storyboardOpen))
                 targetWindow: win
                 nativeWindowFrame: win.nativeWindowFrame
                 onRouteSelected: function(r) {

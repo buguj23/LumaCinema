@@ -26,6 +26,7 @@ Item {
     property color customBackdropColor: "#11181b"
     property Item backdropSourceItem: null
     property bool frostedGlassEnabled: true
+    property bool showThemeToggle: true
     property var recentQueries: []
     property real ticketTabPulse: 0.0
 
@@ -560,6 +561,8 @@ Item {
             onClicked: bar.openUrlRequested()
         }
         IconButton {
+            id: themeToggleBtn
+            visible: bar.showThemeToggle
             iconName: Theme.darkMode ? "sun" : "moon"
             compact: true; onDarkSurface: bar.lightInk
             tooltip: Theme.darkMode ? "切换暖纸浅色" : "切换暗房深色"

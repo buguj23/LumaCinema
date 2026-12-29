@@ -234,19 +234,35 @@ Item {
     }
 
     readonly property real heroHeight: Math.max(660, Math.round(height))
-    readonly property real libraryRevealY: heroHeight - 58
-
+    readonly property real bodySnapY: heroHeight
+    readonly property real libraryRevealY: bodySnapY
+    readonly property bool heroDominant: homeFlick.contentY < bodySnapY * 0.45
+    property double snapLockUntilMs: 0
     function clampScrollY(v) { return Math.max(0, Math.min(v, Math.max(0, homeFlick.contentHeight - homeFlick.height))) }
-    function smoothScrollTo(v) {
-        if (Theme.reducedMotion) { homeFlick.contentY = clampScrollY(v); return }
+    function snapTo(v, durMs) {
+        var target = clampScrollY(v)
+        if (Theme.reducedMotion) { scrollAnim.stop(); homeFlick.contentY = target; return }
+        if (scrollAnim.running && Math.abs(scrollAnim.to - target) < 0.5) return
         scrollAnim.stop()
-        scrollAnim.to = clampScrollY(v)
-        scrollAnim.restart()
+        scrollAnim.to = target
+        scrollAnim.duration = durMs || 340
+        scrollAnim.easing.type = Easing.OutQuint
+        scrollAnim.start()
     }
-    function scrollToLibrary() { smoothScrollTo(libraryRevealY) }
-    function scrollToHeroTop() { smoothScrollTo(0) }
+    function freeScrollTo(v) {
+        var target = clampScrollY(v)
+        if (Theme.reducedMotion) { scrollAnim.stop(); homeFlick.contentY = target; return }
+        scrollAnim.stop()
+        scrollAnim.to = target
+        scrollAnim.duration = 240
+        scrollAnim.easing.type = Easing.OutCubic
+        scrollAnim.start()
+    }
+    function smoothScrollTo(v) { snapTo(v, 340) }
+    function scrollToLibrary() { snapTo(bodySnapY, 340) }
+    function scrollToHeroTop() { snapTo(0, 340) }
 
-    NumberAnimation { id: scrollAnim; target: homeFlick; property: "contentY"; duration: 680; easing.type: Easing.OutQuint }
+    NumberAnimation { id: scrollAnim; target: homeFlick; property: "contentY"; duration: 340; easing.type: Easing.OutQuint }
 
     Shortcut { sequence: "Left"; enabled: libView.routeActive && !libView.detailOpen && !libView.storyboardOpen && !libView.showcaseOpen; onActivated: libView.stepArchive(-1) }
     Shortcut { sequence: "Right"; enabled: libView.routeActive && !libView.detailOpen && !libView.storyboardOpen && !libView.showcaseOpen; onActivated: libView.stepArchive(1) }
@@ -270,21 +286,46 @@ Item {
 
         WheelHandler {
             target: homeFlick
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
             onWheel: function(e) {
-                var dy = e.pixelDelta.y !== 0 ? e.pixelDelta.y : e.angleDelta.y * 0.42
-                var base = scrollAnim.running ? scrollAnim.to : homeFlick.contentY
-                scrollAnim.stop()
-                scrollAnim.to = libView.clampScrollY(base - dy * 1.6)
-                scrollAnim.duration = 380
-                scrollAnim.start()
                 e.accepted = true
+                var rawY = e.pixelDelta.y !== 0 ? e.pixelDelta.y : e.angleDelta.y
+                if (Math.abs(rawY) < 0.5) return
+                var now = Date.now()
+                // Trackpad inertia tail guard: never re-trigger or reverse a committed section snap
+                if (now < libView.snapLockUntilMs) return
+                var goingDown = rawY < 0  // wheel down / two-finger upward scroll -> contentY increases
+                var bodyY = libView.clampScrollY(libView.bodySnapY)
+                var edgeZone = 72
+                var curY = homeFlick.contentY
+                if (goingDown) {
+                    if (curY < bodyY - edgeZone) {
+                        libView.snapLockUntilMs = now + 520
+                        libView.snapTo(bodyY, 340)
+                    } else {
+                        var stepD = e.pixelDelta.y !== 0 ? (-rawY * 1.15) : (-rawY * 1.5)
+                        var baseD = scrollAnim.running ? scrollAnim.to : curY
+                        libView.freeScrollTo(baseD + stepD)
+                    }
+                } else {
+                    if (curY <= bodyY + edgeZone) {
+                        if (curY > 1) {
+                            libView.snapLockUntilMs = now + 520
+                            libView.snapTo(0, 340)
+                        }
+                    } else {
+                        var stepU = e.pixelDelta.y !== 0 ? (-rawY * 1.15) : (-rawY * 1.5)
+                        var baseU = scrollAnim.running ? scrollAnim.to : curY
+                        libView.freeScrollTo(baseU + stepU)
+                    }
+                }
             }
         }
 
         Item {
             id: scrollCol
             width: homeFlick.width
-            height: heroSec.height + bodySec.height
+            height: heroSec.height + bodySec.height + bottomBreath.height
 
             // ================= HERO: 单张全幅电影海报 / 票根静帧 =================
             Item {
@@ -404,6 +445,31 @@ Item {
                         }
                     }
                 }
+
+                // Bottom-right: frosted theme toggle circle (topbar theme toggle hides in this Hero state)
+                Rectangle {
+                    id: heroThemeCircle
+                    anchors.right: parent.right; anchors.rightMargin: 36
+                    anchors.bottom: parent.bottom; anchors.bottomMargin: 34
+                    z: 12
+                    width: 40; height: 40; radius: 20
+                    color: themeCircleMa.containsMouse ? libView.rSurface : Qt.rgba(libView.rlPaper.r, libView.rlPaper.g, libView.rlPaper.b, 0.62)
+                    border.width: 1; border.color: themeCircleMa.containsMouse ? libView.rAccent : libView.rLine
+                    scale: themeCircleMa.pressed ? 0.92 : 1.0
+                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
+                    Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+                    VectorIcon {
+                        anchors.centerIn: parent
+                        name: Theme.darkMode ? "sun" : "moon"
+                        size: 16
+                        color: themeCircleMa.containsMouse ? libView.rAccent : libView.rInk
+                    }
+                    MouseArea {
+                        id: themeCircleMa
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: libView.toggleTheme()
+                    }
+                }
             }
 
             // ================= BODY: Fladder 横卡 + 极简海报墙 =================
@@ -421,7 +487,7 @@ Item {
                     width: parent.width - 68
                     spacing: 26
 
-                    Item { width: 1; height: 6 }
+                    Item { width: 1; height: 52 }
 
                     // Continue watching — pure 16:9 image cards
                     Column {
@@ -698,6 +764,13 @@ Item {
                         }
                     }
                 }
+            }
+
+            // Bottom breathing space ensures heroHeight scroll target is always reachable
+            Item {
+                id: bottomBreath
+                width: parent.width
+                height: Math.max(40, homeFlick.height - bodySec.height)
             }
         }
     }
