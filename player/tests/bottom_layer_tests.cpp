@@ -20,6 +20,8 @@
 #include "video/ShaderChainManager.hpp"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -287,7 +289,9 @@ void testFramePacerAndShaders() {
     // 3. ShaderChainManager: active DP4a selection + SSimDownscaler linear-downscaling=no + path safety
     ShaderChainRequest sreq;
     sreq.preset = QStringLiteral("cunny");
-    sreq.searchDirs = {QStringLiteral("/home/buguj/projects/LumaCinema/shaders")};
+    const QString repoShadersDir =
+        QDir::cleanPath(QFileInfo(QString::fromUtf8(__FILE__)).absolutePath() + QStringLiteral("/../../shaders"));
+    sreq.searchDirs = {repoShadersDir};
     sreq.rendererSupportsDp4a = true;
     const ResolvedShaderChain dp4aChain = ShaderChainManager::resolve(sreq);
     expect(dp4aChain.usedDp4aVariant && !dp4aChain.linearDownscaling && dp4aChain.neuralScalerActive,

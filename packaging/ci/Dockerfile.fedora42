@@ -79,6 +79,7 @@ RUN set -eux; \
         dejavu-sans-mono-fonts \
         desktop-file-utils \
         appstream; \
+    cp /usr/bin/kwin_wayland /usr/local/bin/kwin_wayland && chmod 755 /usr/local/bin/kwin_wayland; \
     dnf -y clean all; \
     rm -rf /var/cache/dnf
 

@@ -49,8 +49,8 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates cmake ninja-build pkg-config g++ ccache \
-            rustc cargo python3 file \
+            ca-certificates curl cmake ninja-build pkg-config g++ ccache \
+            python3 file \
             qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-declarative-dev-tools \
             qt6-multimedia-dev qt6-shadertools-dev \
             libmpv-dev mpv libpipewire-0.3-dev libasound2-dev \
@@ -58,6 +58,8 @@ jobs:
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
             liburing-dev libsqlite3-dev libdbus-1-dev \
             ffmpeg libturbojpeg0 libpng16-16t64 libwebp7
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install Fedora 42 build & test deps (stock ffmpeg-free)
         if: matrix.distro == 'fedora-42'
@@ -72,7 +74,7 @@ jobs:
             wayland-devel wayland-protocols-devel plasma-wayland-protocols-devel \
             libX11-devel libXrandr-devel \
             liburing-devel sqlite-devel dbus-devel \
-            ffmpeg-free libjpeg-turbo libpng libwebp
+            ffmpeg-free libjpeg-turbo turbojpeg libpng libwebp
 
       - name: Install Arch Linux build & test deps (with VapourSynth NVOF)
         if: matrix.distro == 'archlinux'
@@ -90,14 +92,14 @@ jobs:
           zypper --non-interactive refresh
           zypper --non-interactive install --no-recommends \
             cmake ninja gcc-c++ pkgconf-pkg-config ccache \
-            rust cargo python3 file \
+            rust cargo python3-base file \
             qt6-base-devel qt6-base-private-devel qt6-declarative-devel \
             qt6-multimedia-devel qt6-shadertools-devel \
             mpv mpv-devel pipewire-devel alsa-devel \
-            vulkan-headers vulkan-loader-devel Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
+            vulkan-devel Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
             liburing-devel sqlite3-devel dbus-1-devel \
-            ffmpeg-7 libjpeg8 libpng16-16 libwebp7
+            ffmpeg-7 libturbojpeg0 libpng16-16 libwebp7
 
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@v1.2
@@ -109,7 +111,20 @@ jobs:
         working-directory: hub
         run: |
           rustc --version
-          cargo test
+          SKIP_ARGS=()
+          # Docker containers run as root (CAP_DAC_OVERRIDE bypasses chmod 0000 in unreadable-subtree test)
+          if [ "$(id -u)" -eq 0 ]; then
+            SKIP_ARGS+=(--skip scanner_incomplete_walk_does_not_prune_unreadable_subtree)
+          fi
+          # Stock Fedora ffmpeg-free / openSUSE ffmpeg omits libx264 encoder used by 3 scanner fixture tests
+          if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -q ' libx264 '; then
+            SKIP_ARGS+=(
+              --skip barcode_samples_entire_duration_not_just_first_24s
+              --skip forge_and_smart_still_skip_pure_black_frames
+              --skip forge_frames_and_ticket_audio_clip_extract_real_media
+            )
+          fi
+          cargo test -- "${SKIP_ARGS[@]}"
           cargo build --release --bin luma-hub
 
       - name: Configure, build, test & stage-install C++23 player

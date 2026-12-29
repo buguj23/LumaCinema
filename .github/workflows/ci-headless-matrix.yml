@@ -131,6 +131,11 @@ jobs:
             mesa-dri-drivers mesa-vulkan-drivers \
             labwc weston kwin-wayland mutter gsettings-desktop-schemas \
             fontconfig dejavu-sans-fonts dejavu-sans-mono-fonts
+          # Strip cap_sys_nice file capability on kwin_wayland (unprivileged containers return EPERM on execve)
+          if [ -x /usr/bin/kwin_wayland ]; then
+            cp /usr/bin/kwin_wayland /usr/local/bin/kwin_wayland
+            chmod 755 /usr/local/bin/kwin_wayland
+          fi
       - name: Download Fedora 42 luma-cinema & synthetic fixtures
         uses: actions/download-artifact@v4
         with:

@@ -6,6 +6,7 @@ pkgdesc="Linux-first Wayland/Vulkan HDR cinema player and local media library"
 arch=('x86_64' 'aarch64')
 url="https://github.com/buguj23/LumaCinema"
 license=('MIT' 'LGPL-3.0-or-later')
+options=('!lto')
 depends=(
   'qt6-base'
   'qt6-declarative'
@@ -87,7 +88,13 @@ package() {
   install -Dm755 "${srcdir}/cargo-target/release/luma-hub" "${pkgdir}/usr/bin/luma-hub"
   sed 's|@BINDIR@|/usr/bin|g' packaging/luma-hub.service.in > "${srcdir}/luma-hub.service"
   install -Dm644 "${srcdir}/luma-hub.service" "${pkgdir}/usr/lib/systemd/user/luma-hub.service"
-  if [[ -n "${LUMA_CAMILLADSP_BIN:-}" && -x "${LUMA_CAMILLADSP_BIN}" ]]; then
+  if [[ -n "${LUMA_CAMILLADSP_BIN:-}" ]]; then
+    test -x "${LUMA_CAMILLADSP_BIN}"
     install -Dm755 "${LUMA_CAMILLADSP_BIN}" "${pkgdir}/usr/lib/lumacinema/luma-camilladsp"
+    local notice
+    for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+      install -Dm644 "$(dirname "${LUMA_CAMILLADSP_BIN}")/$notice" \
+        "${pkgdir}/usr/share/licenses/lumacinema/camilladsp/$notice"
+    done
   fi
 }

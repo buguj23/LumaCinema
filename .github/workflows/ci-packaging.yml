@@ -132,12 +132,14 @@ jobs:
             debian:trixie bash -euxo pipefail -c '
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                ca-certificates cmake ninja-build pkg-config g++ dpkg-dev lintian file \
-                rustc cargo python3 \
+                ca-certificates curl cmake ninja-build pkg-config g++ dpkg-dev lintian file \
+                python3 \
                 qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-declarative-dev-tools qt6-multimedia-dev qt6-shadertools-dev \
                 libmpv-dev libpipewire-0.3-dev libasound2-dev libsqlite3-dev liburing-dev libdbus-1-dev \
                 libvulkan-dev libgl-dev libegl-dev libdrm-dev \
                 libwayland-dev wayland-protocols libx11-dev libxrandr-dev
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+              export PATH="${HOME}/.cargo/bin:${PATH}"
               cargo build --manifest-path hub/Cargo.toml --release --bin luma-hub
               cmake -S . -B build-deb-trixie -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF -DENABLE_NVOF_PLUGIN=OFF
               cmake --build build-deb-trixie -j"$(nproc)"
@@ -198,14 +200,15 @@ jobs:
           zypper --non-interactive refresh
           zypper --non-interactive install --no-recommends \
             git rpm-build rpmlint tar gzip cmake ninja gcc-c++ pkgconf-pkg-config \
-            rust cargo python3 systemd-rpm-macros desktop-file-utils \
+            rust cargo python3-base systemd-rpm-macros desktop-file-utils \
             qt6-base-devel qt6-base-private-devel qt6-declarative-devel \
             qt6-multimedia-devel qt6-shadertools-devel \
-            mpv-devel pipewire-devel alsa-devel vulkan-headers vulkan-loader-devel \
+            mpv-devel pipewire-devel alsa-devel vulkan-devel \
             Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
             liburing-devel sqlite3-devel dbus-1-devel
       - name: Build & lint RPM package
+        shell: bash
         run: |
           chmod +x /tmp/camilladsp-dist/luma-camilladsp
           VER="$(sed -n 's/^project(LumaCinema VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
@@ -217,10 +220,17 @@ jobs:
           cp packaging/fedora/lumacinema.spec ~/rpmbuild/SPECS/
           LUMA_CAMILLADSP_BIN=/tmp/camilladsp-dist/luma-camilladsp \
             rpmbuild -ba ~/rpmbuild/SPECS/lumacinema.spec --with bundled_camilladsp
-          cp ~/rpmbuild/RPMS/*/lumacinema-"$VER"-*.rpm dist-rpm/
-          rpmlint dist-rpm/*.rpm || true
-          rpm -qp --requires dist-rpm/*.rpm
-          rpm -Uvh dist-rpm/lumacinema-"$VER"-*.rpm
+          packages=(~/rpmbuild/RPMS/*/lumacinema-"$VER"-*.rpm)
+          test "${#packages[@]}" -eq 1
+          package="dist-rpm/lumacinema-${VER}-${{ matrix.distro }}.x86_64.rpm"
+          cp "${packages[0]}" "$package"
+          rpmlint "$package" || true
+          rpm -qp --requires "$package"
+          if command -v dnf >/dev/null; then
+            dnf -y install "$PWD/$package"
+          else
+            zypper --non-interactive --no-gpg-checks install "$PWD/$package"
+          fi
           QT_QPA_PLATFORM=offscreen luma-cinema --version
           "$(rpm -ql lumacinema | awk '/\/luma-camilladsp$/ {print; exit}')" --version
       - name: Upload RPM artifact
@@ -290,8 +300,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Vendor Rust crates offline for sandboxed Flatpak build
         run: |
-          export PATH="/usr/lib/sdk/rust-stable/bin:${PATH}"
-          (cd hub && mkdir -p .cargo && cargo vendor vendor > .cargo/config.toml)
+          flatpak install --system -y flathub org.freedesktop.Sdk.Extension.rust-stable//24.08
+          flatpak run --system --share=network --command=sh --filesystem="${PWD}" org.kde.Sdk//6.9 -c '
+            export PATH="/usr/lib/sdk/rust-stable/bin:${PATH}"
+            cd hub && mkdir -p .cargo && cargo vendor vendor > .cargo/config.toml
+          '
       - name: Lint Flatpak manifest against Flathub rules
         run: |
           flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest \
@@ -377,6 +390,8 @@ jobs:
           cp -a "${QT_PREFIX}/lib"/libicu*.so* AppDir/usr/lib/ 2>/dev/null || true
           cp -a "${QT_PREFIX}/plugins"/* AppDir/usr/plugins/ 2>/dev/null || true
           cp -a "${QT_PREFIX}/qml"/* AppDir/usr/qml/ 2>/dev/null || true
+          # Remove unused optional QtQuick3D / SpatialAudio libraries shipped with qtmultimedia
+          rm -f AppDir/usr/lib/libQt6Quick3D*.so* AppDir/usr/lib/libQt6SpatialAudio*.so*
 
           curl -fsSL https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage \
             -o /tmp/linuxdeploy
@@ -426,25 +441,26 @@ jobs:
   # Release Publishing & Supply-Chain Provenance Attestation (on v* tags)
   # ============================================================================
   release-publish:
-    name: Publish GitHub Release + SHA256SUMS + Provenance
+    name: Publish Native Packages, Checksums and Provenance
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [pkg-deb, pkg-rpm, pkg-arch, pkg-flatpak, pkg-appimage]
+    needs: [pkg-deb, pkg-rpm, pkg-arch]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - name: Download all primary & secondary package artifacts
+      - name: Download native package artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: pkg-{deb,rpm,arch}-*
           path: release-assets
           merge-multiple: true
       - name: Generate SHA256SUMS
         working-directory: release-assets
         run: |
-          sha256sum * > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum -- *.deb *.rpm *.pkg.tar.zst > SHA256SUMS
+          sha256sum -c SHA256SUMS
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -452,9 +468,52 @@ jobs:
       - name: Create/update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG_NAME" release-assets/* \
-            --title "LumaCinema ${TAG_NAME}" \
-            --generate-notes \
-            --verify-tag || gh release upload "$TAG_NAME" release-assets/* --clobber
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --clobber
+          else
+            gh release create "$TAG_NAME" release-assets/* \
+              --title "LumaCinema ${TAG_NAME}" --generate-notes --verify-tag
+          fi
+
+  release-flatpak:
+    name: Publish Optional Flatpak
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-publish, pkg-flatpak]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-flatpak-x86_64
+      - name: Upload Flatpak and checksum
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          sha256sum LumaCinema-x86_64.flatpak > SHA256SUMS-flatpak
+          gh release upload "$TAG_NAME" LumaCinema-x86_64.flatpak SHA256SUMS-flatpak --clobber
+
+  release-appimage:
+    name: Publish Optional AppImage
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-publish, pkg-appimage]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-appimage-x86_64
+      - name: Upload AppImage and checksum
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          sha256sum LumaCinema-x86_64.AppImage > SHA256SUMS-appimage
+          gh release upload "$TAG_NAME" LumaCinema-x86_64.AppImage SHA256SUMS-appimage --clobber

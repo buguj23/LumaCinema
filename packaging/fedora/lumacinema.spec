@@ -1,5 +1,5 @@
 # Portable RPM specification supporting BOTH Fedora 42+ and openSUSE Tumbleweed.
-# Optional bundled CamillaDSP companion: pass `--with bundled_camilladsp` (or set LUMA_CAMILLADSP_BIN).
+# Optional CamillaDSP companion: pass --with bundled_camilladsp and set LUMA_CAMILLADSP_BIN.
 %bcond_with bundled_camilladsp
 
 Name:           lumacinema
@@ -19,11 +19,8 @@ BuildRequires:  gcc-c++ >= 13
 BuildRequires:  pkgconfig
 BuildRequires:  cargo >= 1.85
 BuildRequires:  rust >= 1.85
-BuildRequires:  python3
 BuildRequires:  mpv-devel
 BuildRequires:  pipewire-devel
-BuildRequires:  vulkan-headers
-BuildRequires:  vulkan-loader-devel
 BuildRequires:  libdrm-devel
 BuildRequires:  wayland-devel
 BuildRequires:  wayland-protocols-devel
@@ -34,6 +31,8 @@ BuildRequires:  desktop-file-utils
 BuildRequires:  systemd-rpm-macros
 
 %if 0%{?suse_version}
+BuildRequires:  python3-base
+BuildRequires:  vulkan-devel
 BuildRequires:  qt6-base-devel >= 6.7
 BuildRequires:  qt6-base-private-devel >= 6.7
 BuildRequires:  qt6-declarative-devel >= 6.7
@@ -50,6 +49,9 @@ Recommends:     pipewire
 Recommends:     ffmpeg
 Recommends:     libsecret-tools
 %else
+BuildRequires:  python3
+BuildRequires:  vulkan-headers
+BuildRequires:  vulkan-loader-devel
 BuildRequires:  qt6-qtbase-devel >= 6.7
 BuildRequires:  qt6-qtbase-private-devel >= 6.7
 BuildRequires:  qt6-qtdeclarative-devel >= 6.7
@@ -93,9 +95,14 @@ DESTDIR=%{buildroot} cmake --install build-rpm
 install -Dm0755 hub/target/release/luma-hub %{buildroot}%{_bindir}/luma-hub
 sed 's|@BINDIR@|%{_bindir}|g' packaging/luma-hub.service.in > luma-hub.service
 install -Dm0644 luma-hub.service %{buildroot}%{_userunitdir}/luma-hub.service
-if [ -n "${LUMA_CAMILLADSP_BIN:-}" ] && [ -x "${LUMA_CAMILLADSP_BIN}" ]; then
-    install -Dm0755 "${LUMA_CAMILLADSP_BIN}" %{buildroot}%{_libexecdir}/lumacinema/luma-camilladsp
-fi
+%if %{with bundled_camilladsp}
+test -x "${LUMA_CAMILLADSP_BIN:?Set LUMA_CAMILLADSP_BIN to the built companion}"
+install -Dm0755 "${LUMA_CAMILLADSP_BIN}" %{buildroot}%{_libexecdir}/lumacinema/luma-camilladsp
+for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+    install -Dm0644 "$(dirname "${LUMA_CAMILLADSP_BIN}")/$notice" \
+        "%{buildroot}%{_datadir}/licenses/lumacinema/camilladsp/$notice"
+done
+%endif
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/io.lumacinema.LumaCinema.desktop

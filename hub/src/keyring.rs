@@ -25,6 +25,7 @@ const PORTAL_VAULT_MAGIC: &[u8; 8] = b"LUMAVLT1";
 const PORTAL_VAULT_AAD: &[u8] = b"lumacinema-portal-vault-v1";
 
 /// Returns true when running inside a Flatpak sandbox (`/.flatpak-info` or `FLATPAK_ID`).
+#[allow(dead_code)]
 pub fn is_flatpak_sandbox() -> bool {
     Path::new("/.flatpak-info").exists()
         || std::env::var("FLATPAK_ID")

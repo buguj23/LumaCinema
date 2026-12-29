@@ -25,7 +25,7 @@ if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" ]]; then
     RUN_DIR="${XDG_RUNTIME_DIR}"
 else
     RUN_DIR="/tmp/lumacinema-uid-$(id -u)"
-    mkdir -p -m 0700 "$RUN_DIR"
+    mkdir -p "$RUN_DIR"
     chmod 0700 "$RUN_DIR"
 fi
 
