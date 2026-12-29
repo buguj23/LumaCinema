@@ -397,7 +397,7 @@ No audio implementation or assertion is changed.
 
 The Fedora run measured PCM peak 10000 -> 2512 at -12 dB, plus bypass, disable,
 process crash and source/target disappearance. Twelve restart cycles retained
-35 FDs, with driver RSS 27280 -> 27824 KiB. openSUSE retained 35 FDs with RSS
+35 FDs, with driver RSS 27280 -> 27824 KiB. openSUSE retained 34 FDs with RSS
 80436 -> 81312 KiB. These short driver tests are not full-player or DAC/latency
 measurements. The installed companion reports 4.1.0-alpha.1 (0f5d56a).
 
@@ -412,3 +412,11 @@ timings as production performance evidence. E2E temporarily enables it to isolat
 decoder/FBO content from composition without weakening image assertions.
 No QML or configuration migration is involved; revert the isolated diagnostic
 commit to remove the tracing hook.
+
+4d7e13e's Qt 6.7 E2E passes all pixel/reuse checks; Qt 6.12 fails, with every
+traced FBO center at RGBA 0/0/0/255 and GL error 0, including the flat calibration
+clip. The black content therefore exists before Qt samples the imported texture.
+The Qt reset helper does not reset face culling, although RHI pipelines modify
+it and libmpv expects default GL state. Disable culling explicitly at the shared
+context boundary; opt-in tracing records the inherited value to verify this
+hypothesis in the new run. This is not yet a claimed all-platform resolution.

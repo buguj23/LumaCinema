@@ -224,6 +224,8 @@ public:
         if (sharesQtGlContext) {
             win->beginExternalCommands();
             QQuickOpenGLUtils::resetOpenGLState();
+            if (m_traceFramesRemaining > 0) m_traceInheritedCull = glIsEnabled(GL_CULL_FACE);
+            glDisable(GL_CULL_FACE);
         }
         const auto restoreGlState = qScopeGuard([win, sharesQtGlContext] {
             if (sharesQtGlContext) {
@@ -650,7 +652,8 @@ private:
             glPixelStorei(packParameters[index], previousPackParameters[index]);
         }
         qInfo() << "[LumaCinema surface trace]" << m_presentedFrames << framebuffer << size
-                << pixel[0] << pixel[1] << pixel[2] << pixel[3] << "glError" << error;
+                << pixel[0] << pixel[1] << pixel[2] << pixel[3] << "glError" << error
+                << "inheritedCull" << m_traceInheritedCull;
     }
 
     bool renderMpvInto(mpv_render_param *params, const QSize &size) {
@@ -868,6 +871,7 @@ private:
     uint64_t m_reusedRenderFrames = 0;
     uint64_t m_renderFailures = 0;
     int m_traceFramesRemaining = 0;
+    bool m_traceInheritedCull = false;
     QString m_lastRenderError;
     QSize m_lastRenderedSize;
 };
