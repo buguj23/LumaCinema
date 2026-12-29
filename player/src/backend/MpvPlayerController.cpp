@@ -3758,6 +3758,7 @@ void MpvPlayerController::drainMpvEvents() {
             }
             break;
         case MPV_EVENT_FILE_LOADED:
+            if (m_session.phase() == PlaybackSession::Phase::Resolving) break;
             m_lastError.clear();
             m_eofReached = false;
             m_eofReported = false;
@@ -3800,6 +3801,7 @@ void MpvPlayerController::drainMpvEvents() {
             break;
         }
         case MPV_EVENT_END_FILE: {
+            if (m_session.phase() == PlaybackSession::Phase::Resolving) break;
             if (m_seekPending) {
                 m_seekPending = false;
                 if (m_seekPendingGuardTimer) m_seekPendingGuardTimer->stop();
@@ -3870,6 +3872,7 @@ void MpvPlayerController::drainMpvEvents() {
             case 1:
                 m_paused = *static_cast<int *>(prop->data) != 0;
                 if (m_session.phase() != PlaybackSession::Phase::Loading
+                    && m_session.phase() != PlaybackSession::Phase::Resolving
                     && m_session.phase() != PlaybackSession::Phase::DirectHdr) {
                     m_session.setPhase(m_paused ? PlaybackSession::Phase::Paused
                                                 : PlaybackSession::Phase::Playing);

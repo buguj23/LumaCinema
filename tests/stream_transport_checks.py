@@ -13,6 +13,8 @@ def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_p
     password = secrets.token_urlsafe(24)
     expected_auth = "Basic " + base64.b64encode(f"transport:{password}".encode()).decode()
     counts = {"rangeReads": 0, "unauthenticated": 0}
+    probe_seen = threading.Event()
+    allow_probe = threading.Event()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -34,6 +36,8 @@ def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_p
                 self.end_headers()
 
         def do_HEAD(self):
+            probe_seen.set()
+            allow_probe.wait(timeout=10)
             self.send_media(False)
 
         def do_GET(self):
@@ -110,6 +114,11 @@ def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_p
         wait_for(lambda: active_count() == 0, "Previous proxy lease was not released")
         command("ui_route", route="player")
         command("load", path=url, sourceId=source["id"], directHdr=True)
+        wait_for(probe_seen.is_set, "Hub did not probe the upstream media")
+        command("direct_hdr", enabled=True)
+        video = call(player_socket, "pipeline_json")["video"]
+        assert video["sessionPhase"] == "resolving", "External launch bypassed pending admission"
+        allow_probe.set()
         wait_for(lambda: is_playing(True), "Cold external playback did not use the hub proxy")
         assert active_count() == 1, "Cold external playback leaked a proxy lease"
 
@@ -143,6 +152,7 @@ def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_p
         return {**counts, "coldExternal": True, "returnEmbedded": True,
                 "switchExternal": True, "leasesAfterStop": 0}
     finally:
+        allow_probe.set()
         try:
             command("stop")
         finally:
