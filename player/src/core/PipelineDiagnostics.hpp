@@ -38,6 +38,7 @@ struct VideoPipelineTelemetry {
     uint64_t renderFailures = 0;
     QString lastRenderError;
     QString surfacePixelFormat;
+    QString interopFallbackReason;
     uint64_t droppedFrames = 0;
     uint64_t presentationRefreshNs = 16666667ULL;
     bool zeroCopyScanout = false;

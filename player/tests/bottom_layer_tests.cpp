@@ -12,6 +12,7 @@
 #include "core/WaylandNativeBridge.hpp"
 #include "display/HeadlessDisplayAdapter.hpp"
 #include "gpu/VulkanTelemetry.hpp"
+#include "gpu/GpuDeviceIdentity.hpp"
 #include "platform/CapabilityProbe.hpp"
 #include "platform/IdleInhibitCoordinator.hpp"
 #include "sync/AvSyncArbiter.hpp"
@@ -56,6 +57,46 @@ void expect(bool cond, const char *desc) {
 }
 
 using namespace luma;
+
+void testGpuDeviceIdentity() {
+    GpuDeviceIdentity vulkan;
+    GpuDeviceIdentity egl;
+    expect(matchGpuDeviceIdentity(vulkan, egl) == GpuIdentityMatch::Unverified,
+           "Unknown identities and all-zero UUIDs cannot establish GPU sharing");
+    vulkan.uuid[0] = 1;
+    expect(matchGpuDeviceIdentity(vulkan, egl) == GpuIdentityMatch::Unverified,
+           "One-sided UUID evidence cannot establish GPU sharing");
+    egl.uuid = vulkan.uuid;
+    expect(matchGpuDeviceIdentity(vulkan, egl) == GpuIdentityMatch::Uuid,
+           "A nonzero exact UUID establishes device identity without DRM access");
+    egl.uuid[15] = 2;
+    expect(matchGpuDeviceIdentity(vulkan, egl) == GpuIdentityMatch::Conflicting,
+           "Two adapters with different UUIDs cannot share based on the same model name");
+    vulkan.renderNode = egl.renderNode = {226, 128};
+    expect(matchGpuDeviceIdentity(vulkan, egl) == GpuIdentityMatch::Conflicting,
+           "Matching DRM numbers do not override conflicting known UUIDs");
+    vulkan.uuid = egl.uuid = {};
+    expect(matchGpuDeviceIdentity(vulkan, egl) == GpuIdentityMatch::RenderNode,
+           "Exact DRM render-node evidence works when UUID is unavailable");
+    egl.renderNode.minor = 129;
+    expect(matchGpuDeviceIdentity(vulkan, egl) == GpuIdentityMatch::Conflicting,
+           "Render nodes for two same-vendor adapters must remain distinct");
+    vulkan.uuid[0] = egl.uuid[0] = 1;
+    expect(matchGpuDeviceIdentity(vulkan, egl) == GpuIdentityMatch::Conflicting,
+           "Matching UUIDs cannot override contradictory render-node evidence");
+    vulkan.uuid = egl.uuid = {};
+    vulkan.renderNode = egl.renderNode = {};
+    vulkan.primaryNode = egl.primaryNode = {226, 0};
+    expect(matchGpuDeviceIdentity(vulkan, egl) == GpuIdentityMatch::PrimaryNode,
+           "Exact primary-node evidence supports older EGL implementations");
+    egl.primaryNode.minor = 1;
+    expect(matchGpuDeviceIdentity(vulkan, egl) == GpuIdentityMatch::Conflicting,
+           "Conflicting primary-node evidence rejects sharing");
+    egl.primaryNode = {};
+    egl.renderNode = vulkan.primaryNode;
+    expect(matchGpuDeviceIdentity(vulkan, egl) == GpuIdentityMatch::Unverified,
+           "Explicit primary and render node roles cannot be interchanged");
+}
 
 void testCapabilityProbeAndJson() {
     const EnvironmentCapabilities env = CapabilityProbe::probeEnvironment(QStringLiteral("offscreen"), false);
@@ -734,6 +775,14 @@ void testPipelineDiagnosticsSchemaV1() {
                        .value(QStringLiteral("active")).toBool(),
            "Render failures remain observable and cannot advertise active DMA-BUF presentation");
     sharing.video.lastRenderError.clear();
+    sharing.video.interopFallbackReason = QStringLiteral("No verified EGL device identity");
+    const auto fallbackLevel = PipelineDiagnostics::capabilityLevels(sharing)
+        .value(QStringLiteral("dmabufInterop")).toObject();
+    expect(sharing.video.toJson().value(QStringLiteral("interopFallbackReason")).toString()
+                   == sharing.video.interopFallbackReason
+               && !fallbackLevel.value(QStringLiteral("active")).toBool()
+               && fallbackLevel.value(QStringLiteral("reason")).toString() == sharing.video.interopFallbackReason,
+           "Interop fallback preserves the actual identity failure and cannot claim activation");
     sharing.system.gpu.dmabufZeroCopy = false;
     sharing.system.gpu.vulkanVideo.hevc10 = true;
     sharing.system.gpu.vaapiAvailable = false;
@@ -771,6 +820,7 @@ void testPipelineDiagnosticsSchemaV1() {
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
 
+    testGpuDeviceIdentity();
     testCapabilityProbeAndJson();
     testDecodePolicyEngineAndQuirks();
     testColorPipelineController();

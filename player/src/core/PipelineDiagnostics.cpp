@@ -28,6 +28,7 @@ QJsonObject VideoPipelineTelemetry::toJson() const {
         {QStringLiteral("renderFailures"), static_cast<qint64>(renderFailures)},
         {QStringLiteral("lastRenderError"), lastRenderError},
         {QStringLiteral("surfacePixelFormat"), surfacePixelFormat},
+        {QStringLiteral("interopFallbackReason"), interopFallbackReason},
         {QStringLiteral("droppedFrames"), static_cast<qint64>(droppedFrames)},
         {QStringLiteral("presentationRefreshNs"), static_cast<qint64>(presentationRefreshNs)},
         {QStringLiteral("zeroCopyScanout"), zeroCopyScanout},
@@ -211,6 +212,7 @@ QJsonObject PipelineDiagnostics::capabilityLevels(const PipelineDiagnosticReport
         || gpu.nvdecAvailable || gpu.v4l2DecodeAvailable;
     const bool dmaSelected = !external && gpu.rhiBackend == QLatin1String("vulkan") && gpu.dmabufZeroCopy;
     const bool dmaActive = dmaSelected && video.surfaceReady && video.sharedGpuFrames && video.lastRenderError.isEmpty()
+        && video.interopFallbackReason.isEmpty()
         && video.interopSyncMode != QLatin1String("none");
     const bool hdrAvailable = wayland.hasColorManagement && wayland.primaryColorOutput.valid
         && wayland.primaryColorOutput.hdrCapable;
@@ -222,7 +224,8 @@ QJsonObject PipelineDiagnostics::capabilityLevels(const PipelineDiagnosticReport
             hardware, video.fallbackReason)},
         {QStringLiteral("dmabufInterop"), level(gpu.dmabufZeroCopy, dmaSelected, dmaActive,
             dmaActive ? QStringLiteral("Shared GPU image with measured interop synchronization; not scanout evidence")
-                      : QStringLiteral("DMA-BUF capability alone does not prove active frame sharing"))},
+                      : (!video.interopFallbackReason.isEmpty() ? video.interopFallbackReason
+                          : QStringLiteral("DMA-BUF capability alone does not prove active frame sharing")))},
         {QStringLiteral("directScanout"), level(wayland.hasLinuxDmabuf, false, video.zeroCopyScanout,
             QStringLiteral("Only compositor ZERO_COPY feedback is activation evidence"))},
         {QStringLiteral("hdrOutput"), level(hdrAvailable, hdrSelected, hdrActive,

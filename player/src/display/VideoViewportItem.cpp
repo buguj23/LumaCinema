@@ -345,6 +345,7 @@ private:
                 static_cast<const QRhiVulkanNativeHandles *>(m_rhi->nativeHandles()));
             if (!nh || nh->dev == VK_NULL_HANDLE || nh->physDev == VK_NULL_HANDLE || !nh->inst) {
                 m_vkFailed = true;
+                m_interopFallbackReason = QStringLiteral("Qt Vulkan device handles unavailable");
                 return false;
             }
             m_vkRing = std::make_unique<VulkanRingInterop>();
@@ -353,6 +354,7 @@ private:
             if (!m_vkRing->initialize(nh->inst->vkInstance(), nh->physDev, nh->dev,
                                       nh->gfxQueueFamilyIdx, nh->gfxQueueIdx, size, hints, &err)) {
                 m_vkFailed = true;
+                m_interopFallbackReason = err;
                 m_vkRing.reset();
                 return false;
             }
@@ -364,6 +366,7 @@ private:
             QString err;
             if (!m_vkRing->resize(size, &err)) {
                 m_vkFailed = true;
+                m_interopFallbackReason = err;
                 return false;
             }
             m_ringGeneration = m_vkRing->generation();
@@ -808,6 +811,7 @@ private:
         s.reusedRenderFrames = m_reusedRenderFrames;
         s.renderFailures = m_renderFailures;
         s.lastRenderError = m_lastRenderError;
+        s.interopFallbackReason = m_interopFallbackReason;
         m_bridge->updateStats(s);
 
         if (!m_notifiedInitialStats && m_bridge->emitter) {
@@ -852,6 +856,7 @@ private:
 
     std::unique_ptr<VulkanRingInterop> m_vkRing;
     bool m_vkFailed = false;
+    QString m_interopFallbackReason;
     bool m_useSwFallback = false;
     QImage m_swImage;
     QSGTexture *m_swQsgTexture = nullptr;

@@ -3,6 +3,7 @@
 #include <GL/glext.h>
 
 #include "gpu/VulkanRingInterop.hpp"
+#include "gpu/GpuDeviceIdentity.hpp"
 
 #include <libdrm/drm_fourcc.h>
 
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 #ifdef Q_OS_UNIX
@@ -42,16 +44,15 @@ void setErr(QString *error, const QString &msg) {
     qWarning().noquote() << "[LumaCinema] VulkanRingInterop:" << msg;
 }
 
-QString normGpuName(QString s) {
-    s = s.toLower();
-    s.replace(QStringLiteral("(r)"), QString());
-    s.replace(QStringLiteral("(tm)"), QString());
-    s.replace(QStringLiteral("mesa"), QString());
-    s.replace(QStringLiteral("/pcie/sse2"), QString());
-    s.remove(QLatin1Char(' '));
-    s.remove(QLatin1Char('-'));
-    s.remove(QLatin1Char('_'));
-    return s;
+bool eglHasDeviceExtension(const char *extensions, std::string_view name) {
+    std::string_view list = extensions ? extensions : "";
+    while (!list.empty()) {
+        const auto space = list.find(' ');
+        if (list.substr(0, space) == name) return true;
+        if (space == std::string_view::npos) break;
+        list.remove_prefix(space + 1);
+    }
+    return false;
 }
 
 bool glHasExtension(const char *extName) {
@@ -65,18 +66,15 @@ bool glHasExtension(const char *extName) {
     return false;
 }
 
-bool devPathMatchesMajorMinor(const char *path, int64_t expectedMajor, int64_t expectedMinor) {
+DrmDeviceNumber drmDeviceNumber(const char *path) {
 #ifdef Q_OS_UNIX
-    if (!path || expectedMajor < 0 || expectedMinor < 0) return false;
+    if (!path) return {};
     struct stat st{};
-    if (::stat(path, &st) != 0) return false;
-    return static_cast<int64_t>(major(st.st_rdev)) == expectedMajor
-           && static_cast<int64_t>(minor(st.st_rdev)) == expectedMinor;
+    if (::stat(path, &st) != 0 || !S_ISCHR(st.st_mode)) return {};
+    return {static_cast<int64_t>(major(st.st_rdev)), static_cast<int64_t>(minor(st.st_rdev))};
 #else
     Q_UNUSED(path);
-    Q_UNUSED(expectedMajor);
-    Q_UNUSED(expectedMinor);
-    return false;
+    return {};
 #endif
 }
 
@@ -134,11 +132,10 @@ bool VulkanRingInterop::createEglContext(VkPhysicalDevice physDev, QString *erro
 
     const auto &vkProps = props2.properties;
     const QString vkName = QString::fromLatin1(vkProps.deviceName);
-    const QString vkNorm = normGpuName(vkName);
-    const int64_t vkRenderMaj = (hasDrmProps && drmProps.hasRender) ? drmProps.renderMajor : -1;
-    const int64_t vkRenderMin = (hasDrmProps && drmProps.hasRender) ? drmProps.renderMinor : -1;
-    const int64_t vkPrimMaj = (hasDrmProps && drmProps.hasPrimary) ? drmProps.primaryMajor : -1;
-    const int64_t vkPrimMin = (hasDrmProps && drmProps.hasPrimary) ? drmProps.primaryMinor : -1;
+    GpuDeviceIdentity vkIdentity;
+    std::copy_n(idProps.deviceUUID, vkIdentity.uuid.size(), vkIdentity.uuid.begin());
+    if (hasDrmProps && drmProps.hasRender) vkIdentity.renderNode = {drmProps.renderMajor, drmProps.renderMinor};
+    if (hasDrmProps && drmProps.hasPrimary) vkIdentity.primaryNode = {drmProps.primaryMajor, drmProps.primaryMinor};
 
     auto queryDevices = reinterpret_cast<PFNEGLQUERYDEVICESEXTPROC>(eglGetProcAddress("eglQueryDevicesEXT"));
     auto queryDeviceString = reinterpret_cast<PFNEGLQUERYDEVICESTRINGEXTPROC>(eglGetProcAddress("eglQueryDeviceStringEXT"));
@@ -184,12 +181,27 @@ bool VulkanRingInterop::createEglContext(VkPhysicalDevice physDev, QString *erro
 
     for (int i = 0; i < deviceCount; ++i) {
         const char *devExts = queryDeviceString(eglDevices[i], EGL_EXTENSIONS);
-        if (devExts && std::strstr(devExts, "EGL_MESA_device_software")) {
+        if (eglHasDeviceExtension(devExts, "EGL_MESA_device_software")) {
             continue;
         }
-        const char *drmDevFile = nullptr;
-        if (devExts && std::strstr(devExts, "EGL_EXT_device_drm")) {
-            drmDevFile = queryDeviceString(eglDevices[i], EGL_DRM_DEVICE_FILE_EXT);
+        GpuDeviceIdentity eglIdentity;
+        bool hasExplicitRenderNode = false;
+#ifdef EGL_DRM_RENDER_NODE_FILE_EXT
+        hasExplicitRenderNode = eglHasDeviceExtension(devExts, "EGL_EXT_device_drm_render_node");
+        if (hasExplicitRenderNode) {
+            eglIdentity.renderNode = drmDeviceNumber(
+                queryDeviceString(eglDevices[i], EGL_DRM_RENDER_NODE_FILE_EXT));
+        }
+#endif
+        if (eglHasDeviceExtension(devExts, "EGL_EXT_device_drm")) {
+            const auto node = drmDeviceNumber(queryDeviceString(eglDevices[i], EGL_DRM_DEVICE_FILE_EXT));
+            // Older EGL_EXT_device_drm may return a render node when there is no
+            // primary node. Compare that legacy endpoint against both known IDs.
+            if (!hasExplicitRenderNode && node.known() && node == vkIdentity.renderNode) {
+                eglIdentity.renderNode = node;
+            } else {
+                eglIdentity.primaryNode = node;
+            }
         }
 
         EGLDisplay display = getPlatformDisplay(EGL_PLATFORM_DEVICE_EXT, eglDevices[i], nullptr);
@@ -224,15 +236,8 @@ bool VulkanRingInterop::createEglContext(VkPhysicalDevice physDev, QString *erro
             continue;
         }
 
-        int score = 0;
-        // Priority 1: Exact DRM node major/minor match (authoritative on hybrid GPUs!)
-        if (drmDevFile
-            && (devPathMatchesMajorMinor(drmDevFile, vkRenderMaj, vkRenderMin)
-                || devPathMatchesMajorMinor(drmDevFile, vkPrimMaj, vkPrimMin))) {
-            score += 50000;
-        }
-
-        // Priority 2: Exact GL_DEVICE_UUID_EXT match against VkPhysicalDeviceIDProperties::deviceUUID
+        // Query the actual GL device(s), not its renderer string. Preserve a
+        // nonmatching UUID as contradictory evidence if none of the devices match.
         if (glHasExtension("GL_EXT_memory_object")) {
             auto fnGetUBytei = reinterpret_cast<PFNGLGETUNSIGNEDBYTEI_VEXTPROC>(
                 glProcAddress("glGetUnsignedBytei_vEXT"));
@@ -240,10 +245,11 @@ bool VulkanRingInterop::createEglContext(VkPhysicalDevice physDev, QString *erro
                 GLint numUuids = 0;
                 glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &numUuids);
                 for (GLint u = 0; u < numUuids && u < 8; ++u) {
-                    GLubyte glUuid[16] = {};
-                    fnGetUBytei(GL_DEVICE_UUID_EXT, static_cast<GLuint>(u), glUuid);
-                    if (std::memcmp(glUuid, idProps.deviceUUID, 16) == 0) {
-                        score += 40000;
+                    GpuDeviceIdentity glIdentity;
+                    fnGetUBytei(GL_DEVICE_UUID_EXT, static_cast<GLuint>(u), glIdentity.uuid.data());
+                    if (!glIdentity.hasUuid()) continue;
+                    eglIdentity.uuid = glIdentity.uuid;
+                    if (vkIdentity.hasUuid() && glIdentity.uuid == vkIdentity.uuid) {
                         break;
                     }
                 }
@@ -252,24 +258,16 @@ bool VulkanRingInterop::createEglContext(VkPhysicalDevice physDev, QString *erro
 
         const char *rendererRaw = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
         const QString renderer = rendererRaw ? QString::fromLatin1(rendererRaw) : QString();
-        const QString normRenderer = normGpuName(renderer);
-        if (!vkNorm.isEmpty() && normRenderer.contains(vkNorm)) {
-            score += 10000;
-        } else {
-            const QString vkShort = normGpuName(vkName.section(QLatin1Char('('), 0, 0));
-            if (!vkShort.isEmpty() && normRenderer.contains(vkShort)) score += 500;
-            if (vkProps.vendorID == 0x10DEu && normRenderer.contains(QStringLiteral("nvidia"))) score += 800;
-            if (vkProps.vendorID == 0x8086u && normRenderer.contains(QStringLiteral("intel"))) score += 800;
-            if ((vkProps.vendorID == 0x1002u || vkProps.vendorID == 0x1022u)
-                && (normRenderer.contains(QStringLiteral("amd")) || normRenderer.contains(QStringLiteral("radeon")))) {
-                score += 800;
-            }
-        }
-        if (devExts && std::strstr(devExts, "EGL_NV_device_cuda")) {
-            score += 100;
-        }
-
+        const auto identityMatch = matchGpuDeviceIdentity(vkIdentity, eglIdentity);
         eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (identityMatch == GpuIdentityMatch::Unverified || identityMatch == GpuIdentityMatch::Conflicting) {
+            eglDestroyContext(display, context);
+            if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
+            eglTerminate(display);
+            continue;
+        }
+        const int score = identityMatch == GpuIdentityMatch::Uuid ? 3
+                          : (identityMatch == GpuIdentityMatch::RenderNode ? 2 : 1);
 
         if (score > bestScore) {
             if (bestContext != EGL_NO_CONTEXT) {
@@ -291,7 +289,7 @@ bool VulkanRingInterop::createEglContext(VkPhysicalDevice physDev, QString *erro
     }
 
     if (bestContext == EGL_NO_CONTEXT) {
-        setErr(error, QStringLiteral("No matching EGL/OpenGL 4.5 context for Vulkan GPU %1").arg(vkName));
+        setErr(error, QStringLiteral("No EGL/OpenGL 4.5 device with verified UUID/DRM identity for Vulkan GPU %1").arg(vkName));
         return false;
     }
 

@@ -4463,6 +4463,7 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.renderFailures = hs.renderFailures;
     rep.video.lastRenderError = hs.lastRenderError;
     rep.video.surfacePixelFormat = hs.pixelFormatName;
+    rep.video.interopFallbackReason = m_directHdrActive ? QString() : hs.interopFallbackReason;
     rep.video.droppedFrames = m_directHdrActive ? m_directLauncher->droppedFrames()
         : static_cast<uint64_t>(std::max<int64_t>(0, mpvGetInt(m_mpv, "frame-drop-count")));
     rep.video.presentationRefreshNs = m_directHdrActive ? 0 : fp.presentationRefreshNs;

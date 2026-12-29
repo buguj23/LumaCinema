@@ -650,3 +650,61 @@ runtime executes the production planner and exact decode regression body plus
 the Vulkan helper boundary cases: 27 assertions pass. Full CTest, both Qt
 versions and sanitizers remain the new-SHA cloud gate.
 No frontend or configuration migration is involved.
+
+## Authoritative Vulkan/EGL adapter pairing (continued single-session review)
+
+Actual starting HEAD for this continuation was 1b0107e, clean. The preceding
+9d6e3c9 has all four branch workflows successful; the current HEAD also passed
+both complete Qt E2E scenarios, Cross-Distro and Headless before this change.
+The old 223bcd7/28797ed/f7e958a failures therefore remain historical evidence,
+not the current branch's result. New changes need their own cloud validation.
+
+Current-code review found that VulkanRingInterop's supposedly deterministic
+pairing still accepted the highest-scoring EGL device using renderer-name or
+vendor similarities, even with no matching UUID/DRM node. Two identical GPUs
+can therefore select the wrong EGL context. Pairing now requires a nonzero
+exact UUID or the same known DRM render/primary device number. Contradictory
+comparable IDs reject sharing; all-zero/one-sided evidence is not a match.
+EGL device extension matching uses whole tokens, avoiding the render-node
+extension name falsely implying support for the primary-node query. Regular
+files cannot masquerade as DRM nodes. The existing software-upload fallback
+remains the real rendering path when sharing cannot be verified.
+
+The explicit EGL_DRM_RENDER_NODE_FILE_EXT query supports systems where the
+render node is accessible but the primary node is not. The older
+EGL_EXT_device_drm endpoint may return either; it is classified against the
+known Vulkan device numbers. Source: the Khronos
+[EGL_EXT_device_drm_render_node specification](https://github.com/KhronosGroup/EGL-Registry/blob/main/extensions/EXT/EGL_EXT_device_drm_render_node.txt).
+Only API/interface facts were used; no upstream implementation was copied.
+
+Schema v1 adds video.interopFallbackReason from the actual surface failure,
+also used as the DMA-BUF capability reason. It cannot advertise activation
+while reporting fallback, and external playback excludes this embedded-only
+reason. Eleven production identity boundary assertions are included in CTest.
+The exact test body also compiles locally with GCC C++23 -O2 -Wall -Wextra
+-Werror. ASan/UBSan executed all assertions, but local LeakSanitizer terminates
+with its documented ptrace limitation; this is an environment failure, not a
+successful leak check. Standalone UBSan is the local execution gate; full Qt
+compilation, rendering and distro validation run in cloud CI. Physical hybrid
+GPU pairing and synchronization remain HIL gates, not proven by these tests.
+No frontend layout/configuration migration is involved.
+
+## Native libplacebo engine and upstream fork decision
+
+A second FFmpeg/libplacebo engine can improve ownership of presentation, HDR
+metadata and frame queues, but importing or forking a renderer does not supply
+demux/decoder state transitions, clocks, subtitles, output device matching or
+Wayland surface ownership. Current ring sampling-lifetime concerns must be
+resolved and tested before extending the native GPU path. I therefore retain
+the real engine/surface seam and external gpu-next now, and defer a native
+engine until its resource lifecycle and physical-GPU validation can be owned.
+No placeholder engine is advertised.
+
+Do not fork libplacebo at this stage: no demonstrated missing public API or
+required renderer fix justifies a downstream maintenance branch. Depend on its
+LGPL public interface when the second engine is implemented, with independently
+written integration and its own redistribution notices. mpv/FFmpeg forks are
+also unnecessary. The measured old-mpv scaler issue is handled by a validated
+public configuration, without copying GPL implementation. libmpv's absent
+caller-owned Vulkan API remains a real boundary. This decision does not claim
+native Dolby Vision P7 FEL, physical HDR accuracy or end-to-end zero-copy.
