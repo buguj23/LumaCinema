@@ -986,6 +986,33 @@ async fn run_ffmpeg_thumb_inner(
     run_once(vf_sdr).await
 }
 
+/// Computes mean sRGB relative luminance (0.0..1.0) of a decoded small thumbnail in-process.
+/// Returns None when decoding is unavailable (callers treat unknown luma as acceptable).
+async fn image_mean_luma_async(img_path: &Path) -> Option<f64> {
+    let p = img_path.to_path_buf();
+    let rgb =
+        tokio::task::spawn_blocking(move || imgdecode::decode_image_to_small_rgb24(&p, 32, 18))
+            .await
+            .ok()??;
+    if rgb.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    let mut n = 0.0f64;
+    for px in rgb.chunks_exact(3) {
+        sum += (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
+        n += 1.0;
+    }
+    if n > 0.0 { Some(sum / n) } else { None }
+}
+
+/// Pure-black leader/transition frames have mean sRGB luma around 0.0..0.015 (letterbox ~0.02).
+const PURE_BLACK_MEAN_LUMA: f64 = 0.032;
+
+fn is_pure_black_luma(luma: Option<f64>) -> bool {
+    luma.map(|l| l < PURE_BLACK_MEAN_LUMA).unwrap_or(false)
+}
+
 /// Captures a crisp 1280px HD cinema still frame at `timestamp_sec` (or smart scene-selected midpoint if < 0).
 /// Used both for 1-click "设为封面剧照" inside the player and for Cinema Ticket still artwork!
 pub async fn capture_still_frame_async(
@@ -1050,8 +1077,31 @@ pub async fn capture_still_frame_async(
             _ => 3.0,
         }
     };
-    let ss = format!("{target:.2}");
     let smart = safe_ts < 0.5;
+    if smart {
+        // Auto-selected stills (Hero poster fallback, smart cover) skip pure-black leader/fade frames.
+        // Explicit timestamps (safe_ts >= 0.5) below are always honored verbatim.
+        let dur = probe.duration_sec.unwrap_or(60.0).max(4.0);
+        let frac_candidates = [0.18f64, 0.28, 0.38, 0.50, 0.62];
+        let mut last_ok = false;
+        for (attempt, frac) in frac_candidates.iter().enumerate() {
+            let cand = (dur * frac).clamp(0.5, (dur - 0.5).max(0.5));
+            let ss = format!("{cand:.2}");
+            let ok = run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, true, probe.is_hdr).await
+                || run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, false, probe.is_hdr).await;
+            if ok {
+                last_ok = true;
+                let luma = image_mean_luma_async(&out).await;
+                if !is_pure_black_luma(luma) || attempt + 1 == frac_candidates.len() {
+                    return Some(out.to_string_lossy().to_string());
+                }
+            }
+        }
+        if last_ok {
+            return Some(out.to_string_lossy().to_string());
+        }
+    }
+    let ss = format!("{target:.2}");
     if run_ffmpeg_thumb(media_path, &out, Some(&ss), 1280, smart, probe.is_hdr).await {
         return Some(out.to_string_lossy().to_string());
     }
@@ -1151,7 +1201,12 @@ pub async fn extract_forge_frames_async(
             0.07 + (0.92 - 0.07) * (i as f64 / (safe_count - 1) as f64)
         };
         let ts = (duration * t_norm).clamp(0.5, (duration - 0.5).max(0.5));
-        timestamps.push((i, ts));
+        // Stratum bounds [lo, hi] for pure-black re-rolls, keeping cards distinct across the film
+        let str_lo_norm = start_frac + (i as f64) * stratum;
+        let str_hi_norm = start_frac + ((i as f64) + 1.0) * stratum;
+        let lo = (duration * str_lo_norm).clamp(0.5, (duration - 0.5).max(0.5));
+        let hi = (duration * str_hi_norm).clamp(0.5, (duration - 0.5).max(0.5));
+        timestamps.push((i, ts, lo, hi));
     }
 
     let seed_tag: u32 = if seed == 0 {
@@ -1163,7 +1218,7 @@ pub async fn extract_forge_frames_async(
     // Extract concurrently bounded by process-global semaphore (4 permits across all callers)
     let sem = forge_semaphore();
     let mut handles = Vec::with_capacity(safe_count);
-    for (idx, ts) in timestamps {
+    for (idx, ts, lo, hi) in timestamps {
         let sem_c = sem.clone();
         let mp = media_path.to_path_buf();
         let out = if seed == 0 {
@@ -1179,21 +1234,54 @@ pub async fn extract_forge_frames_async(
             })
             .await
             .unwrap_or(false);
+            let mut cur_ts = ts;
             let ok = if cached {
                 true
             } else {
-                let ss = format!("{ts:.2}");
+                let ss = format!("{cur_ts:.2}");
                 run_ffmpeg_thumb_fast(&mp, &out, Some(&ss), 720, is_hdr).await
             };
             if !ok {
                 return None;
+            }
+            // Skip pure-black frames by re-rolling inside this card's stratum (bounded, never drops the card)
+            let mut luma = image_mean_luma_async(&out).await;
+            for attempt in 1..=5u64 {
+                if !is_pure_black_luma(luma) {
+                    break;
+                }
+                // Attempts 1..2 stay inside this card's stratum; 3..5 widen across the whole film body
+                // so cards whose stratum falls entirely inside a long black leader can still escape.
+                let (search_lo, search_hi) = if attempt <= 2 {
+                    (lo, hi)
+                } else {
+                    (
+                        (duration * start_frac).max(0.5),
+                        (duration * end_frac)
+                            .min((duration - 0.5).max(0.5))
+                            .max(1.0),
+                    )
+                };
+                let span = (search_hi - search_lo).max(0.1);
+                let u = splitmix64_unit(
+                    h ^ seed.wrapping_mul(0x517cc1b727220a95)
+                        ^ (attempt.wrapping_mul(0x9e3779b97f4a7c15) ^ ((idx as u64) << 20)),
+                );
+                let cand_ts = (search_lo + (0.12 + 0.76 * u) * span).clamp(search_lo, search_hi);
+                let ss = format!("{cand_ts:.2}");
+                if run_ffmpeg_thumb_fast(&mp, &out, Some(&ss), 720, is_hdr).await {
+                    cur_ts = cand_ts;
+                    luma = image_mean_luma_async(&out).await;
+                } else {
+                    break;
+                }
             }
             let accent = extract_image_accent_hex(&out)
                 .await
                 .unwrap_or_else(|| "#d4a853".to_string());
             Some(ForgeFrameCandidate {
                 index: idx,
-                timestamp_sec: ts,
+                timestamp_sec: cur_ts,
                 image_path: out.to_string_lossy().to_string(),
                 accent_hex: accent,
             })
@@ -3619,6 +3707,66 @@ mod tests {
         }
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn forge_and_smart_still_skip_pure_black_frames() {
+        let base = std::env::temp_dir().join(format!("luma_black_filter_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mkv = base.join("black_head.mkv");
+        let cache = base.join("cache");
+
+        // 3s pure black leader followed by 9s bright testsrc -> frames in black region must be re-rolled
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:size=320x180:rate=10:duration=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=10:duration=9",
+                "-filter_complex",
+                "concat=n=2:v=1:a=0,format=yuv420p",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                &mkv.to_string_lossy(),
+            ])
+            .status()
+            .expect("ffmpeg must be installed");
+        assert!(st.success());
+
+        // Smart auto still (timestamp < 0.5) must land on non-black content
+        let still = capture_still_frame_async(&mkv, -1.0, &cache, "smartblack")
+            .await
+            .expect("smart still captured");
+        let luma = image_mean_luma_async(Path::new(&still)).await;
+        assert!(
+            luma.unwrap_or(0.0) >= PURE_BLACK_MEAN_LUMA,
+            "smart still should not be pure black (luma={luma:?})"
+        );
+
+        // All forge cards should avoid pure black
+        let (_dur, frames) = extract_forge_frames_async(&mkv, 8, 0, &cache).await;
+        assert!(!frames.is_empty());
+        for f in &frames {
+            let l = image_mean_luma_async(Path::new(&f.image_path)).await;
+            assert!(
+                l.unwrap_or(1.0) >= PURE_BLACK_MEAN_LUMA,
+                "forge card {} at ts={} is pure black (luma={l:?})",
+                f.index,
+                f.timestamp_sec
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

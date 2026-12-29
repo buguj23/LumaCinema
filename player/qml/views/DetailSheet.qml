@@ -88,9 +88,9 @@ Item {
         height: Math.min(parent.height - 64, outerCol.implicitHeight + 52)
         radius: 18
         clip: true
-        color: Theme.darkMode ? "#f011141a" : Theme.bgRaised
+        color: Theme.bgRaised
         border.width: 1
-        border.color: Theme.darkMode ? "#34ffffff" : Theme.borderStrong
+        border.color: Theme.darkMode ? "#14ffffff" : Theme.borderStrong
         scale: modal.isOpen ? 1.0 : 0.96
         transform: Translate {
             y: modal.isOpen ? 0 : (Theme.reducedMotion ? 0 : 12)
@@ -102,7 +102,7 @@ Item {
         Image {
             visible: modal.activeItem && ((modal.activeItem.backdropPath && modal.activeItem.backdropPath.length > 0) || modal.artUrl.length > 0)
             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-            height: 210
+            height: 212
             source: modal.activeItem
                     ? ((modal.activeItem.backdropPath && modal.activeItem.backdropPath.length > 0)
                        ? ("file://" + modal.activeItem.backdropPath) : modal.artUrl)
@@ -117,16 +117,16 @@ Item {
             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
             height: 212
             gradient: Gradient {
-                GradientStop { position: 0.0; color: "transparent" }
-                GradientStop { position: 0.65; color: Theme.darkMode ? "#d811141a" : "#d8faf9f5" }
-                GradientStop { position: 1.0; color: Theme.darkMode ? "#ff11141a" : Theme.bgRaised }
+                GradientStop { position: 0.0; color: Qt.rgba(Theme.bgRaised.r, Theme.bgRaised.g, Theme.bgRaised.b, 0.0) }
+                GradientStop { position: 0.62; color: Qt.rgba(Theme.bgRaised.r, Theme.bgRaised.g, Theme.bgRaised.b, 0.86) }
+                GradientStop { position: 1.0; color: Theme.bgRaised }
             }
         }
         // Top optical catch-light hairline
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
             anchors.leftMargin: 24; anchors.rightMargin: 24; anchors.topMargin: 1
-            height: 1; color: Theme.darkMode ? "#36ffffff" : "#60ffffff"
+            height: 1; color: Theme.cardTopHighlight
         }
 
         MouseArea { anchors.fill: parent }
@@ -238,17 +238,12 @@ Item {
                             wrapMode: Text.Wrap; maximumLineCount: 4; elide: Text.ElideRight
                         }
 
-                        Text {
-                            width: parent.width
-                            text: modal.activeItem ? (modal.activeItem.path || "未关联本地文件") : ""
-                            color: Theme.ink3; font.pixelSize: 11; font.family: Theme.fontMono
-                            wrapMode: Text.WrapAnywhere
-                        }
-
+                        // Primary action row: only Play + HDR direct output
                         Flow {
-                            width: parent.width; spacing: 8
+                            width: parent.width; spacing: 10
                             IconButton {
                                 iconName: "play"
+                                buttonHeight: 38
                                 label: (modal.activeItem && (modal.activeItem.resumeSec || 0) > 5 && !modal.localWatched) ? ("继续播放 (" + Theme.formatTime(modal.activeItem.resumeSec) + ")") : "立即播放"
                                 accentFilled: true
                                 onClicked: {
@@ -261,6 +256,8 @@ Item {
                             }
                             IconButton {
                                 iconName: "sparkles"
+                                buttonHeight: 38
+                                secondaryAccent: true
                                 label: Desktop.isWayland ? "Wayland HDR 直出" : "Vulkan 独立直出"
                                 onClicked: {
                                     var item = modal.activeItem
@@ -268,72 +265,104 @@ Item {
                                     if (item && item.path) modal.playItem(item, true)
                                 }
                             }
-                            IconButton {
-                                iconName: "heart"
-                                label: modal.localFav ? (modal.episodeList.length > 1 ? "已收藏全集" : "已收藏") : (modal.episodeList.length > 1 ? "收藏全集" : "收藏")
-                                active: modal.localFav
-                                onClicked: {
-                                    if (modal.episodeList.length > 1) {
-                                        let targetFav = !modal.localFav
-                                        modal.localFav = targetFav
-                                        let favPaths = []
-                                        let sid = modal.activeItem ? (modal.activeItem.sourceId || 0) : 0
-                                        for (let i = 0; i < modal.episodeList.length; ++i) {
-                                            let ep = modal.episodeList[i]
-                                            if (ep && ep.path) {
-                                                favPaths.push(ep.path)
-                                                if (!sid && ep.sourceId) sid = ep.sourceId
+                        }
+
+                        // Compact pure-icon auxiliary actions (with tooltips) + subtle red remove
+                        Rectangle {
+                            width: Math.min(parent.width, auxActionsRow.width + 10)
+                            height: 46
+                            radius: 12
+                            color: Theme.bgSunken
+                            border.width: 1
+                            border.color: Theme.cardRim
+
+                            Row {
+                                id: auxActionsRow
+                                anchors.centerIn: parent
+                                spacing: 4
+
+                                IconButton {
+                                    iconName: "heart"
+                                    buttonHeight: 34
+                                    active: modal.localFav
+                                    tooltip: modal.localFav ? (modal.episodeList.length > 1 ? "已收藏全集 · 点击取消" : "已收藏 · 点击取消") : (modal.episodeList.length > 1 ? "收藏全集" : "收藏")
+                                    tooltipBelow: true
+                                    onClicked: {
+                                        if (modal.episodeList.length > 1) {
+                                            let targetFav = !modal.localFav
+                                            modal.localFav = targetFav
+                                            let favPaths = []
+                                            let sid = modal.activeItem ? (modal.activeItem.sourceId || 0) : 0
+                                            for (let i = 0; i < modal.episodeList.length; ++i) {
+                                                let ep = modal.episodeList[i]
+                                                if (ep && ep.path) {
+                                                    favPaths.push(ep.path)
+                                                    if (!sid && ep.sourceId) sid = ep.sourceId
+                                                }
                                             }
+                                            if (favPaths.length > 0) Hub.setFavoriteBatch(favPaths, targetFav, sid)
+                                        } else if (modal.activeItem && modal.activeItem.path) {
+                                            modal.localFav = !modal.localFav
+                                            Hub.toggleFavorite(modal.activeItem.path, modal.activeItem.sourceId || 0)
                                         }
-                                        if (favPaths.length > 0) Hub.setFavoriteBatch(favPaths, targetFav, sid)
-                                    } else if (modal.activeItem && modal.activeItem.path) {
-                                        modal.localFav = !modal.localFav
-                                        Hub.toggleFavorite(modal.activeItem.path, modal.activeItem.sourceId || 0)
                                     }
                                 }
-                            }
-                            IconButton {
-                                iconName: "check"
-                                label: modal.localWatched ? (modal.episodeList.length > 1 ? "全集已看" : "已看") : (modal.episodeList.length > 1 ? "全集标为已看" : "标为已看")
-                                active: modal.localWatched
-                                onClicked: {
-                                    if (modal.episodeList.length > 1) {
-                                        let targetW = !modal.localWatched
-                                        modal.localWatched = targetW
-                                        modal.batchWatchedOverride = targetW ? 1 : 0
-                                        let wPaths = []
-                                        for (let j = 0; j < modal.episodeList.length; ++j) {
-                                            let ep2 = modal.episodeList[j]
-                                            if (ep2 && ep2.path) wPaths.push(ep2.path)
+                                IconButton {
+                                    iconName: "check"
+                                    buttonHeight: 34
+                                    active: modal.localWatched
+                                    tooltip: modal.localWatched ? (modal.episodeList.length > 1 ? "全集已看 · 点击重置" : "已看 · 点击标为未看") : (modal.episodeList.length > 1 ? "全集标为已看" : "标为已看")
+                                    tooltipBelow: true
+                                    onClicked: {
+                                        if (modal.episodeList.length > 1) {
+                                            let targetW = !modal.localWatched
+                                            modal.localWatched = targetW
+                                            modal.batchWatchedOverride = targetW ? 1 : 0
+                                            let wPaths = []
+                                            for (let j = 0; j < modal.episodeList.length; ++j) {
+                                                let ep2 = modal.episodeList[j]
+                                                if (ep2 && ep2.path) wPaths.push(ep2.path)
+                                            }
+                                            if (wPaths.length > 0) Hub.setWatchedBatch(wPaths, targetW)
+                                        } else if (modal.activeItem && modal.activeItem.path) {
+                                            modal.localWatched = !modal.localWatched
+                                            Hub.toggleWatched(modal.activeItem.path)
                                         }
-                                        if (wPaths.length > 0) Hub.setWatchedBatch(wPaths, targetW)
-                                    } else if (modal.activeItem && modal.activeItem.path) {
-                                        modal.localWatched = !modal.localWatched
-                                        Hub.toggleWatched(modal.activeItem.path)
                                     }
                                 }
-                            }
-                            IconButton {
-                                visible: !!(modal.activeItem && modal.activeItem.path && modal.activeItem.path.indexOf("://") < 0)
-                                iconName: "external"
-                                label: "打开目录"
-                                onClicked: Desktop.revealInFileManager(modal.activeItem.path)
-                            }
-                            IconButton {
-                                visible: !!(modal.activeItem && modal.activeItem.path)
-                                iconName: "copy"
-                                label: "复制路径"
-                                onClicked: {
-                                    Desktop.copyText(modal.activeItem.path, "文件路径已复制到剪贴板")
+                                IconButton {
+                                    visible: !!(modal.activeItem && modal.activeItem.path && modal.activeItem.path.indexOf("://") < 0)
+                                    iconName: "folder"
+                                    buttonHeight: 34
+                                    tooltip: "打开所在目录"
+                                    tooltipBelow: true
+                                    onClicked: Desktop.revealInFileManager(modal.activeItem.path)
                                 }
-                            }
-                            IconButton {
-                                iconName: "trash"
-                                label: "移出片库"
-                                onClicked: {
-                                    var item = modal.activeItem
-                                    modal.closed()
-                                    if (item && item.path) modal.confirmDeleteItem(item)
+                                IconButton {
+                                    visible: !!(modal.activeItem && modal.activeItem.path)
+                                    iconName: "link"
+                                    buttonHeight: 34
+                                    tooltip: "复制路径"
+                                    tooltipBelow: true
+                                    onClicked: Desktop.copyText(modal.activeItem.path, "文件路径已复制到剪贴板")
+                                }
+                                Rectangle {
+                                    width: 1; height: 20
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.leftMargin: 4; anchors.rightMargin: 4
+                                    color: Theme.borderSubtle
+                                }
+                                IconButton {
+                                    iconName: "trash"
+                                    buttonHeight: 34
+                                    danger: true
+                                    tooltip: "移出片库（不删除磁盘文件）"
+                                    tooltipBelow: true
+                                    onClicked: {
+                                        var item = modal.activeItem
+                                        modal.closed()
+                                        if (item && item.path) modal.confirmDeleteItem(item)
+                                    }
                                 }
                             }
                         }
@@ -369,7 +398,7 @@ Item {
                                     anchors.right: parent.right; anchors.rightMargin: 12
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: 10
-                                    VectorIcon { name: epRow.epWatched ? "check" : "play"; size: 12; color: epRow.epWatched ? Theme.badgeOk : Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                                    VectorIcon { name: epRow.epWatched ? "check" : "play"; size: 12; color: epRow.epWatched ? Theme.badgeOk : Theme.uiAccent; anchors.verticalCenter: parent.verticalCenter }
                                     Text {
                                         text: (epRow.modelData.seasonEpisode || ("E" + (epRow.index + 1))) + "  ·  " + epRow.modelData.title
                                         color: Theme.ink1; font.pixelSize: 12; font.weight: Font.Medium
@@ -427,7 +456,7 @@ Item {
                                 radius: 8
                                 color: simMa.containsMouse ? Theme.bgControl : Theme.bgSunken
                                 border.width: 1
-                                border.color: simMa.containsMouse ? Theme.accent : Theme.borderSubtle
+                                border.color: simMa.containsMouse ? Theme.uiAccent : Theme.borderSubtle
                                 clip: true
 
                                 Column {
@@ -465,7 +494,84 @@ Item {
                         }
                     }
                 }
+
+                // Bottom file path bar: single-line middle-elided quiet monospace + hover full-path tooltip + click to copy
+                Rectangle {
+                    id: pathBar
+                    visible: !!(modal.activeItem && modal.activeItem.path && String(modal.activeItem.path).length > 0)
+                    width: parent.width
+                    height: visible ? 34 : 0
+                    radius: 9
+                    color: Theme.bgSunken
+                    border.width: 1
+                    border.color: pathBarMa.containsMouse ? Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.35) : Theme.cardRim
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: 11
+                        anchors.rightMargin: 11
+                        spacing: 8
+                        VectorIcon { name: "folder"; size: 13; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
+                        Text {
+                            width: parent.width - 66
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: modal.activeItem ? String(modal.activeItem.path || "") : ""
+                            color: Theme.ink3
+                            font.family: Theme.fontMono
+                            font.pixelSize: 11
+                            elide: Text.ElideMiddle
+                            maximumLineCount: 1
+                            wrapMode: Text.NoWrap
+                        }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "复制"
+                            color: pathBarMa.containsMouse ? Theme.uiAccent : Theme.ink3
+                            font.family: Theme.fontSans
+                            font.pixelSize: 11
+                            font.weight: Font.Medium
+                        }
+                    }
+
+                    MouseArea {
+                        id: pathBarMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (modal.activeItem) Desktop.copyText(modal.activeItem.path, "文件路径已复制到剪贴板")
+                    }
+                }
             }
+        }
+    }
+    // Full-path hover tooltip placed below pathBar in modal layer (never covers icon row, never clipped)
+    Rectangle {
+        id: fullPathTip
+        visible: pathBar.visible && pathBarMa.containsMouse
+        z: 80
+        function updatePos() {
+            var pt = pathBar.mapToGlobal(0, pathBar.height + 6)
+            var mo = modal.mapToGlobal(0, 0)
+            x = Math.max(16, Math.min(modal.width - width - 16, pt.x - mo.x - 4))
+            y = Math.max(16, Math.min(modal.height - height - 8, pt.y - mo.y))
+        }
+        onVisibleChanged: if (visible) updatePos()
+        onWidthChanged: if (visible) updatePos()
+        width: Math.min(modal.width - 32, fullPathTipTxt.implicitWidth + 24)
+        height: 32
+        radius: 8
+        color: "#f214161c"
+        border.width: 1
+        border.color: "#40ffffff"
+        Text {
+            id: fullPathTipTxt
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 22, implicitWidth)
+            text: modal.activeItem ? String(modal.activeItem.path || "") : ""
+            color: "#f5f3ee"
+            font.family: Theme.fontMono
+            font.pixelSize: 11
+            elide: Text.ElideMiddle
         }
     }
 }

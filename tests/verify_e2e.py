@@ -30,7 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HUB_BIN = ROOT / "hub" / "target" / "release" / "luma-hub"
-PLAYER_BIN = ROOT / "build" / "player" / "luma-cinema"
+PLAYER_BIN = Path(os.environ["LUMA_PLAYER_BIN"]) if os.environ.get("LUMA_PLAYER_BIN") else (ROOT / "build" / "player" / "luma-cinema")
 ARTIFACTS_DIR = Path(os.environ["LUMA_E2E_ARTIFACTS_DIR"]) if os.environ.get("LUMA_E2E_ARTIFACTS_DIR") else None
 
 
@@ -789,6 +789,15 @@ def main() -> int:
         print("\n✅ ALL v0.7.0 E2E, SECURITY, MEMORY, THREAD-COUNT, FTS5, VFS, IPTV, MODE-3 & ZERO-QML-ERROR ASSERTIONS PASSED!")
         return 0
     finally:
+        if sys.exc_info()[0] is not None and player_stderr_path.exists():
+            tail_lines = player_stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
+            if tail_lines:
+                sys.stderr.write("=== player stderr tail (failure diagnostics) ===\n"
+                                 + "\n".join(tail_lines) + "\n=== end player stderr ===\n")
+            if ARTIFACTS_DIR is not None and verify_out.exists():
+                ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+                for png in verify_out.glob("*.png"):
+                    shutil.copy2(png, ARTIFACTS_DIR / png.name)
         for p in (player_proc, hub_proc):
             if p is not None and p.poll() is None:
                 p.terminate()

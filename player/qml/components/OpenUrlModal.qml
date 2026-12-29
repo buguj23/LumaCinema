@@ -64,7 +64,7 @@ Item {
                 Text { text: "流媒体地址 (HTTP / HTTPS / M3U8 / RTSP / RTMP)"; color: Theme.ink2; font.pixelSize: 12 }
                 Rectangle {
                     width: parent.width; height: 36; radius: 9; color: Theme.fieldBg
-                    border.width: 1; border.color: modal.showSchemeHint ? "#ef4444" : (urlIn.activeFocus ? Theme.accent : Theme.borderSubtle)
+                    border.width: 1; border.color: modal.showSchemeHint ? "#ef4444" : (urlIn.activeFocus ? Theme.uiAccent : Theme.borderSubtle)
                     TextInput {
                         id: urlIn
                         anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10
@@ -88,7 +88,7 @@ Item {
                 Text { text: "自定义标题（可选）"; color: Theme.ink2; font.pixelSize: 12 }
                 Rectangle {
                     width: parent.width; height: 34; radius: 9; color: Theme.fieldBg
-                    border.width: 1; border.color: titleIn.activeFocus ? Theme.accent : Theme.borderSubtle
+                    border.width: 1; border.color: titleIn.activeFocus ? Theme.uiAccent : Theme.borderSubtle
                     TextInput {
                         id: titleIn
                         anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10

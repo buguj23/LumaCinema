@@ -14,6 +14,7 @@ Item {
     property bool importDrawerOpen: Hub.iptvTotal === 0
     signal playChannel(string url, string name, string userAgent, string referrer)
     signal confirmClearIptv()
+    signal browseLibraryRequested()
 
     Connections {
         target: Hub
@@ -36,6 +37,85 @@ Item {
         title: "选择本地 M3U / M3U8 直播源"
         nameFilters: ["M3U Playlists (*.m3u *.m3u8 *.txt)", "All Files (*)"]
         onAccepted: Hub.importIptv(selectedFile.toString())
+    }
+
+    Component {
+        id: m3uDropZoneComp
+        Rectangle {
+            id: dzRoot
+            property bool compact: false
+            readonly property real zoneH: compact ? 54 : 66
+            width: 380
+            height: zoneH
+            radius: 10
+            color: dzDrop.containsDrag ? Theme.uiAccentSoft : (Theme.darkMode ? "#101317" : Theme.fieldBg)
+
+            Canvas {
+                id: dzCanvas
+                anchors.fill: parent
+                Connections { target: Theme; function onDarkModeChanged() { dzCanvas.requestPaint() } }
+                Connections { target: Theme; function onUiAccentChanged() { dzCanvas.requestPaint() } }
+                onPaint: {
+                    var ctx = getContext("2d")
+                    ctx.clearRect(0, 0, width, height)
+                    var x = 1, y = 1, w = width - 2, h = height - 2, r = 9
+                    ctx.beginPath()
+                    ctx.moveTo(x + r, y)
+                    ctx.lineTo(x + w - r, y)
+                    ctx.arcTo(x + w, y, x + w, y + r, r)
+                    ctx.lineTo(x + w, y + h - r)
+                    ctx.arcTo(x + w, y + h, x + w - r, y + h, r)
+                    ctx.lineTo(x + r, y + h)
+                    ctx.arcTo(x, y + h, x, y + h - r, r)
+                    ctx.lineTo(x, y + r)
+                    ctx.arcTo(x, y, x + r, y, r)
+                    ctx.closePath()
+                    ctx.setLineDash([6, 4])
+                    ctx.lineWidth = dzDrop.containsDrag ? 1.8 : 1.2
+                    ctx.strokeStyle = dzDrop.containsDrag ? Theme.uiAccent
+                                                          : Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.55)
+                    ctx.stroke()
+                }
+            }
+            onCompactChanged: dzCanvas.requestPaint()
+
+            Row {
+                anchors.centerIn: parent
+                spacing: 8
+                VectorIcon { name: "folder"; size: 16; color: dzDrop.containsDrag ? Theme.uiAccent : Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
+                Text {
+                    text: dzDrop.containsDrag ? "松开即可导入 M3U / M3U8" : "拖拽 .m3u / .m3u8 文件到此处直接导入"
+                    color: dzDrop.containsDrag ? Theme.uiAccent : Theme.ink2
+                    font.family: Theme.fontSans; font.pixelSize: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+
+            DropArea {
+                id: dzDrop
+                anchors.fill: parent
+                onEntered: function(drag) { dzCanvas.requestPaint() }
+                onExited: dzCanvas.requestPaint()
+                onDropped: function(drop) {
+                    dzCanvas.requestPaint()
+                    var urls = drop.urls || []
+                    var handled = false
+                    for (var i = 0; i < urls.length; ++i) {
+                        var u = String(urls[i]).toLowerCase()
+                        if (u.endsWith(".m3u") || u.endsWith(".m3u8")) {
+                            Hub.importIptv(String(urls[i]))
+                            handled = true
+                        }
+                    }
+                    if (!handled && drop.hasText && drop.text.indexOf("#EXTM3U") !== -1) {
+                        Hub.importIptv(drop.text)
+                        handled = true
+                    }
+                    if (handled) drop.accept(Qt.AcceptAction)
+                    else drop.accept(Qt.IgnoreAction)
+                }
+            }
+        }
     }
 
     Timer {
@@ -123,7 +203,7 @@ Item {
                         Rectangle {
                             width: parent.width; height: 60; radius: 8
                             color: Theme.fieldBg; border.width: 1
-                            border.color: m3uInput.activeFocus ? Theme.accent : Theme.borderSubtle
+                            border.color: m3uInput.activeFocus ? Theme.uiAccent : Theme.borderSubtle
                             Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
                             TextEdit {
                                 id: m3uInput
@@ -152,6 +232,11 @@ Item {
                             }
                             IconButton { iconName: "folder"; label: "选择本地 M3U 文件"; compact: true; outlined: true; onClicked: m3uFileDialog.open() }
                         }
+                        Loader {
+                            width: parent.width
+                            sourceComponent: m3uDropZoneComp
+                            onLoaded: item.compact = true
+                        }
                     }
                 }
             }
@@ -175,10 +260,9 @@ Item {
                         required property string modelData
                         readonly property bool sel: iptvView.selectedGroup === modelData
                         height: 28; width: grpTxt.implicitWidth + 22; radius: 14
-                        color: sel ? (Theme.darkMode ? "#26ffffff" : Theme.bgRaised)
-                                   : (grpMa.containsMouse ? Theme.bgControl : "transparent")
+                        color: sel ? Theme.uiAccentSoft : (grpMa.containsMouse ? Theme.bgControl : "transparent")
                         border.width: 1
-                        border.color: sel ? (Theme.darkMode ? "#52ffffff" : Theme.accent)
+                        border.color: sel ? Theme.uiAccent
                                           : (grpMa.containsMouse ? Theme.borderStrong : Theme.borderSubtle)
                         scale: (grpMa.pressed && !Theme.reducedMotion) ? 0.95 : 1.0
                         Behavior on color { ColorAnimation { duration: Theme.durFast } }
@@ -206,7 +290,7 @@ Item {
                     Layout.preferredWidth: Math.min(240, iptvView.width * 0.34)
                     Layout.preferredHeight: 32; radius: 16
                     color: Theme.bgRaised; border.width: 1
-                    border.color: chanSearchIn.activeFocus ? Theme.accent : Theme.borderSubtle
+                    border.color: chanSearchIn.activeFocus ? Theme.uiAccent : Theme.borderSubtle
                     Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
                     Row {
                         anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
@@ -232,25 +316,77 @@ Item {
                 }
             }
 
-            // Editorial Empty State
-            Rectangle {
+            // Editorial Empty State (vertically centered in remaining viewport, narrow card, warm icon + actions + dropzone)
+            Item {
                 visible: Hub.iptvChannels.length === 0
-                Layout.fillWidth: true; Layout.fillHeight: true; Layout.maximumHeight: 220
-                radius: 14
-                color: Theme.darkMode ? "#8812151b" : Theme.bgRaised
-                border.width: 1; border.color: Theme.borderSubtle
-                Column {
-                    anchors.centerIn: parent; spacing: 8
-                    VectorIcon { anchors.horizontalCenter: parent.horizontalCenter; name: "tv"; size: 28; color: Theme.ink3 }
-                    Text {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        text: Hub.iptvTotal === 0 ? "尚未导入直播源" : "没有匹配的直播频道"
-                        color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold
-                    }
-                    Text {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        text: "支持 HTTP/HTTPS M3U 订阅、多行 #EXTM3U 文本与本地播放列表"
-                        color: Theme.ink3; font.pixelSize: 12
+                Layout.fillWidth: true; Layout.fillHeight: true
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: Math.min(480, parent.width)
+                    height: iptvEmptyCol.implicitHeight + 52
+                    radius: 16
+                    color: Theme.darkMode ? "#d414171e" : Theme.bgRaised
+                    border.width: 1; border.color: Theme.cardRim
+
+                    Column {
+                        id: iptvEmptyCol
+                        anchors.centerIn: parent
+                        width: parent.width - 40
+                        spacing: 10
+
+                        Rectangle {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: 56; height: 56; radius: 28
+                            color: Theme.uiAccentSoft
+                            VectorIcon { anchors.centerIn: parent; name: "tv"; size: 26; color: Theme.uiAccent }
+                        }
+                        Text {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            text: Hub.iptvTotal === 0 ? "尚未导入直播源" : "没有匹配的直播频道"
+                            color: Theme.ink1; font.pixelSize: 17; font.weight: Font.DemiBold
+                        }
+                        Text {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: parent.width
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            text: Hub.iptvTotal === 0
+                                  ? "支持 HTTP/HTTPS M3U 订阅链接、本地播放列表，或直接粘贴 #EXTM3U 文本"
+                                  : "尝试切换上方分组或更换搜索关键词"
+                            color: Theme.ink3; font.pixelSize: 12
+                        }
+                        Item { width: 1; height: 2 }
+                        Item {
+                            width: parent.width; height: 34
+                            Row {
+                                anchors.centerIn: parent
+                                spacing: 8
+                                IconButton {
+                                    visible: Hub.iptvTotal === 0
+                                    iconName: "plus"; label: "导入 M3U 订阅"; compact: true; accentFilled: true; buttonHeight: 34
+                                    onClicked: {
+                                        iptvView.importDrawerOpen = true
+                                        m3uInput.forceActiveFocus()
+                                    }
+                                }
+                                IconButton {
+                                    visible: Hub.iptvTotal === 0
+                                    iconName: "folder"; label: "选择本地 M3U 文件"; compact: true; outlined: true; buttonHeight: 34
+                                    onClicked: m3uFileDialog.open()
+                                }
+                                IconButton {
+                                    iconName: "grid"; label: "去放映厅浏览"; compact: true; outlined: true; buttonHeight: 34
+                                    onClicked: iptvView.browseLibraryRequested()
+                                }
+                            }
+                        }
+                        Item { width: 1; height: 2 }
+                        Loader {
+                            width: parent.width
+                            visible: !iptvView.importDrawerOpen
+                            height: visible ? (item ? item.zoneH : 66) : 0
+                            sourceComponent: m3uDropZoneComp
+                        }
                     }
                 }
             }
@@ -286,7 +422,7 @@ Item {
                                : (Theme.darkMode ? "#cc13161c" : Theme.bgRaised)
                         border.width: 1
                         border.color: chMa.containsMouse
-                                      ? (Theme.darkMode ? "#52ffffff" : Theme.accent)
+                                      ? (Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.45))
                                       : Theme.borderSubtle
                         scale: (chMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
                         Behavior on color { ColorAnimation { duration: Theme.durFast } }

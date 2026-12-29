@@ -12,7 +12,7 @@ QtObject {
     property string themePreference: "dark" // "light" | "dark" | "system"
     property bool darkMode: true
     property string accentName: "graphite"
-    property string customAccentHex: "#3b82f6"
+    property string customAccentHex: "#c5a16b"
     property bool blurDisabled: false
     property bool reducedMotion: false
     property string homeStyle: "library" // "welcome" | "library" | "hub"
@@ -121,6 +121,14 @@ QtObject {
 
     readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, darkMode ? 0.18 : 0.10)
 
+    // Locked warm-gold + neutral UI chrome accent (unifies active icons, segmented controls, focus rings, primary buttons)
+    readonly property color brandGold:      darkMode ? "#c5a16b" : "#9b7247"
+    readonly property color uiAccent:       brandGold
+    readonly property color uiAccentFg:     darkMode ? "#15110a" : "#ffffff"
+    readonly property color uiAccentSoft:   Qt.rgba(brandGold.r, brandGold.g, brandGold.b, darkMode ? 0.17 : 0.12)
+    readonly property color dangerSoft:     darkMode ? "#d46a60" : "#b53a32"
+    readonly property color emeraldDot:     darkMode ? "#34d399" : "#10b981"
+
     readonly property string accentLabel: {
         if (accentName === "custom") return "自定义"
         for (let i = 0; i < accentSwatches.length; ++i) {
@@ -150,7 +158,9 @@ QtObject {
     // Quiet hairline borders & directional optical surface rims (breaks flat 4-sided 1px boxes!)
     readonly property color borderSubtle:        darkMode ? "#16ffffff" : "#14181612"
     readonly property color borderStrong:        darkMode ? "#2cffffff" : "#24181612"
-    readonly property color borderFocus:         accent
+    readonly property color borderFocus:         uiAccent
+    readonly property color cardRim:             darkMode ? "#14ffffff" : "#18181612"
+    readonly property color cardTopHighlight:    darkMode ? "#1affffff" : "#ccffffff"
     readonly property color specularRimTop:      darkMode ? "#30ffffff" : "#ccffffff"
     readonly property color recessedShadowBot:   darkMode ? "#66000000" : "#18141210"
     readonly property color contactShadow:       darkMode ? "#78000000" : "#1a181612"
@@ -197,6 +207,7 @@ QtObject {
     // Dynamically resolved sans-serif & monospace fonts
     readonly property string fontSans: (typeof AppFonts !== "undefined" && AppFonts && AppFonts.sans) ? AppFonts.sans : "Noto Sans CJK SC"
     readonly property string fontMono: (typeof AppFonts !== "undefined" && AppFonts && AppFonts.mono) ? AppFonts.mono : "DejaVu Sans Mono"
+    readonly property string fontSerif: "Noto Serif CJK SC"
 
     readonly property int textXs:  11
     readonly property int textSm:  13

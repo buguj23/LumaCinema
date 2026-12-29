@@ -125,7 +125,8 @@ vec3 oklabToGamutLinRgb(vec3 lab) {
 }
 
 // Hue-preserving linear tone lift + highlight expansion + Oklab constant-hue chroma boost
-vec3 applyToneAndColorLinear(vec3 lin) {
+vec3 applyToneAndColorLinear(vec3 inLin) {
+    vec3 lin = inLin;
     vec3 lumaCoeff = primariesLumaCoeff();
     if (toneLift > 1.001) {
         float L = dot(lin, lumaCoeff);
@@ -177,100 +178,100 @@ vec3 falseColorLut(float y) {
     return vec3(0.96, 0.14, 0.38);
 }
 
-// Triangular-PDF Interleaved Gradient Noise dither before 8-bit backbuffer output (zero dark banding!)
-float tpdfDither(vec2 px) {
-    float r1 = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
-    float r2 = fract(52.9829189 * fract(dot(px + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
-    return r1 - r2;
+// Mode 3: peak clipping + chroma gamut warning + specular zebra (zero crimson flood on legal Rec.709)
+vec3 mode3Overlay(vec3 baseCol, float ire) {
+    float cmax = max(baseCol.r, max(baseCol.g, baseCol.b));
+    vec3 mono = vec3(ire * 0.62);
+    vec2 px = qt_TexCoord0 * texSize;
+    float zebra = step(0.5, fract((px.x + px.y) * 0.08));
+    if (ire >= 0.996 && cmax >= 0.996) {
+        return mix(vec3(0.92, 0.93, 0.95), vec3(0.96, 0.72, 0.20), zebra * 0.65);
+    } else if (ire >= 0.92) {
+        return mix(mono, vec3(0.96, 0.80, 0.36), 0.38);
+    } else if (cmax >= 0.985 && (cmax - min(baseCol.r, min(baseCol.g, baseCol.b))) > 0.75) {
+        return mix(mono, vec3(0.22, 0.76, 0.94), 0.30);
+    }
+    return mono;
+}
+
+// Mode 2: raised bottom-left 48-scanline calibrated IRE Luma Waveform Scope (above PlayerControlBar)
+vec3 mode2Overlay(vec3 baseCol, vec2 vuv, vec3 meterLuma) {
+    vec2 boxMin = vec2(0.03, 0.52);
+    vec2 boxMax = vec2(0.32, 0.78);
+    if (vuv.x < boxMin.x || vuv.x > boxMax.x || vuv.y < boxMin.y || vuv.y > boxMax.y) {
+        return baseCol;
+    }
+    vec2 local = (vuv - boxMin) / (boxMax - boxMin);
+    float targetY = 1.0 - local.y;
+    vec3 bg = mix(baseCol * 0.16, vec3(0.04, 0.05, 0.07), 0.84);
+    float grid = (abs(local.y - 0.25) < 0.008 || abs(local.y - 0.50) < 0.008 || abs(local.y - 0.75) < 0.008) ? 0.20 : 0.0;
+    float trace = 0.0;
+    float sampleX = vidRect.x + local.x * vidRect.z;
+    for (int i = 0; i < 48; ++i) {
+        float sy = vidRect.y + ((float(i) + 0.5) / 48.0) * vidRect.w;
+        vec3 rawLin = bt1886ToLinear(clamp(texture(source, vec2(sampleX, sy)).rgb, 0.0, 1.0));
+        vec3 sLin = applyToneAndColorLinear(rawLin);
+        if (abActive > 0.5 && local.x < abSplitX) {
+            sLin = rawLin;
+        }
+        float sl = linearToBt1886(vec3(dot(sLin, meterLuma))).r;
+        trace += (1.0 - smoothstep(0.0, 0.038, abs(sl - targetY))) * 0.13;
+    }
+    vec3 traceCol = mix(vec3(0.20, 0.88, 0.64), vec3(0.98, 0.72, 0.22), smoothstep(0.65, 0.95, targetY));
+    vec3 outCol = bg + vec3(grid) + traceCol * clamp(trace, 0.0, 1.35);
+    vec2 edge = min(local, 1.0 - local);
+    if (min(edge.x, edge.y) < 0.009) {
+        outCol = mix(outCol, vec3(0.88, 0.91, 0.96), 0.42);
+    }
+    return outCol;
 }
 
 void main() {
     vec2 uv = qt_TexCoord0;
     vec4 src = texture(source, uv);
-
     vec2 vuv = (uv - vidRect.xy) / max(vidRect.zw, vec2(0.001));
-    bool insideVideo = (vuv.x >= 0.0 && vuv.x <= 1.0 && vuv.y >= 0.0 && vuv.y <= 1.0);
-    if (!insideVideo) {
+    if (vuv.x < 0.0 || vuv.x > 1.0 || vuv.y < 0.0 || vuv.y > 1.0) {
         fragColor = vec4(src.rgb, src.a) * qt_Opacity;
         return;
     }
-
     bool hasRealEnh = (toneLift > 1.001 || casStrength > 0.001 || sdrBoost > 0.001 || hdrSat > 0.001);
-    bool isSplitDivider = false;
-    bool applyEnh = hasRealEnh;
-    if (abActive > 0.5) {
-        float splitScreenX = vidRect.x + abSplitX * vidRect.z;
-        float pxDist = abs(uv.x - splitScreenX) * texSize.x;
-        if (pxDist < 1.25) {
-            isSplitDivider = true;
-            applyEnh = false;
-        } else if (vuv.x < abSplitX) {
-            applyEnh = false;
-        }
-    }
-
+    float splitScreenX = vidRect.x + abSplitX * vidRect.z;
+    bool isDiv = (abActive > 0.5) && (abs(uv.x - splitScreenX) * texSize.x < 1.25);
+    bool enh = hasRealEnh && !isDiv && !(abActive > 0.5 && vuv.x < abSplitX);
     int mode = int(hdrAnalysisMode + 0.5);
-    if (!applyEnh && !isSplitDivider && mode == 0) {
+    if (isDiv) {
+        fragColor = vec4(0.96, 0.98, 1.0, src.a) * qt_Opacity;
+        return;
+    }
+    if (!enh && mode == 0) {
         fragColor = vec4(src.rgb, src.a) * qt_Opacity;
         return;
     }
-
-    vec3 workEnc = applyEnh ? applyCASPerceptual(uv, src.rgb, casStrength) : src.rgb;
-    vec3 lin = (applyEnh || mode == 1 || mode == 3) ? bt1886ToLinear(workEnc) : vec3(0.0);
-    if (applyEnh) {
-        lin = applyToneAndColorLinear(lin);
-    }
-
-    vec3 col = isSplitDivider ? vec3(0.96, 0.98, 1.0) : (applyEnh ? linearToBt1886(lin) : src.rgb);
-    if (applyEnh && !isSplitDivider) {
-        col = clamp(col + vec3(tpdfDither(uv * texSize) / 255.0), 0.0, 1.0);
-    }
-
     vec3 meterLuma = primariesLumaCoeff();
-    if (mode == 1 && !isSplitDivider) {
-        float linY = dot(lin, meterLuma);
-        float ire = linearToBt1886(vec3(linY)).r;
-        col = mix(col, falseColorLut(ire), 0.78);
-    } else if (mode == 2) {
-        // Raised bottom-left 48-scanline calibrated IRE Luma Waveform Scope (strictly above PlayerControlBar!)
-        vec2 boxMin = vec2(0.03, 0.52);
-        vec2 boxMax = vec2(0.32, 0.78);
-        if (vuv.x >= boxMin.x && vuv.x <= boxMax.x && vuv.y >= boxMin.y && vuv.y <= boxMax.y) {
-            vec2 local = (vuv - boxMin) / (boxMax - boxMin);
-            float targetY = 1.0 - local.y;
-            vec3 bg = mix(col * 0.16, vec3(0.04, 0.05, 0.07), 0.84);
-            float grid = (abs(local.y - 0.25) < 0.008 || abs(local.y - 0.50) < 0.008 || abs(local.y - 0.75) < 0.008) ? 0.20 : 0.0;
-            float trace = 0.0;
-            float sampleX = vidRect.x + local.x * vidRect.z;
-            for (int i = 0; i < 48; ++i) {
-                float sy = vidRect.y + ((float(i) + 0.5) / 48.0) * vidRect.w;
-                vec3 rawLin = bt1886ToLinear(clamp(texture(source, vec2(sampleX, sy)).rgb, 0.0, 1.0));
-                vec3 sLin = (abActive > 0.5 && local.x < abSplitX) ? rawLin : applyToneAndColorLinear(rawLin);
-                float sl = linearToBt1886(vec3(dot(sLin, meterLuma))).r;
-                trace += smoothstep(0.038, 0.0, abs(sl - targetY)) * 0.13;
-            }
-            vec3 traceCol = mix(vec3(0.20, 0.88, 0.64), vec3(0.98, 0.72, 0.22), smoothstep(0.65, 0.95, targetY));
-            col = bg + vec3(grid) + traceCol * clamp(trace, 0.0, 1.35);
-            vec2 edge = min(local, 1.0 - local);
-            if (min(edge.x, edge.y) < 0.009) col = mix(col, vec3(0.88, 0.91, 0.96), 0.42);
+    if (enh) {
+        vec3 workEnc = applyCASPerceptual(uv, src.rgb, casStrength);
+        vec3 lin = applyToneAndColorLinear(bt1886ToLinear(workEnc));
+        vec3 col = linearToBt1886(lin);
+        if (mode == 1) {
+            float ire = linearToBt1886(vec3(dot(lin, meterLuma))).r;
+            col = mix(col, falseColorLut(ire), 0.78);
+        } else if (mode == 3) {
+            col = mode3Overlay(col, linearToBt1886(vec3(dot(lin, meterLuma))).r);
+        } else if (mode == 2) {
+            col = mode2Overlay(col, vuv, meterLuma);
         }
-    } else if (mode == 3 && !isSplitDivider) {
-        float linY = dot(lin, meterLuma);
-        float ire = linearToBt1886(vec3(linY)).r;
-        float cmax = max(col.r, max(col.g, col.b));
-        vec3 mono = vec3(ire * 0.62);
-        vec2 px = uv * texSize;
-        float zebra = step(0.5, fract((px.x + px.y) * 0.08));
-        if (ire >= 0.996 && cmax >= 0.996) {
-            col = mix(vec3(0.92, 0.93, 0.95), vec3(0.96, 0.72, 0.20), zebra * 0.65);
-        } else if (ire >= 0.92) {
-            col = mix(mono, vec3(0.96, 0.80, 0.36), 0.38);
-        } else if (cmax >= 0.985 && (cmax - min(col.r, min(col.g, col.b))) > 0.75) {
-            col = mix(mono, vec3(0.22, 0.76, 0.94), 0.30);
-        } else {
-            col = mono;
-        }
+        fragColor = vec4(clamp(col, 0.0, 1.0), src.a) * qt_Opacity;
+        return;
     }
-
-    fragColor = vec4(clamp(col, 0.0, 1.0), src.a) * qt_Opacity;
+    vec3 sideLin = bt1886ToLinear(src.rgb);
+    vec3 sideCol = src.rgb;
+    if (mode == 1) {
+        float ire = linearToBt1886(vec3(dot(sideLin, meterLuma))).r;
+        sideCol = mix(src.rgb, falseColorLut(ire), 0.78);
+    } else if (mode == 3) {
+        sideCol = mode3Overlay(src.rgb, linearToBt1886(vec3(dot(sideLin, meterLuma))).r);
+    } else if (mode == 2) {
+        sideCol = mode2Overlay(src.rgb, vuv, meterLuma);
+    }
+    fragColor = vec4(clamp(sideCol, 0.0, 1.0), src.a) * qt_Opacity;
 }

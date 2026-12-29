@@ -2,12 +2,12 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 
-// Compact Fladder/Rhine filter capsule row (active accent fill, hairline inactive).
-Row {
+// Frosted-glass segmented filter bar (single semi-transparent container + smooth gliding capsule)
+Item {
     id: root
     property var options: []
     property string current: "all"
-    property color accent: "#c5a16b"
+    property color accent: Theme.uiAccent
     property color ink: "#e0e3dc"
     property color paper: "#11181b"
     property color lineColor: "#22667478"
@@ -15,35 +15,107 @@ Row {
 
     signal picked(string filterId)
 
-    spacing: 8
+    readonly property int currentIndex: {
+        for (let i = 0; i < options.length; ++i) {
+            if (String(options[i].id) === current) return i
+        }
+        return 0
+    }
+    readonly property Item activeItem: {
+        var idx = Math.max(0, Math.min(options.length - 1, currentIndex))
+        return (options.length > 0 && segRepeater.count === options.length) ? segRepeater.itemAt(idx) : null
+    }
 
-    Repeater {
-        model: root.options
-        delegate: Rectangle {
-            id: chip
-            required property var modelData
-            readonly property bool sel: root.current === String(modelData.id)
-            width: chipLabel.implicitWidth + 26
-            height: 30
-            radius: 15
-            color: sel ? root.accent : Qt.rgba(root.paper.r, root.paper.g, root.paper.b, 0.78)
-            border.width: 1
-            border.color: sel ? root.accent : root.lineColor
+    implicitWidth: track.width
+    implicitHeight: track.height
+    width: implicitWidth
+    height: implicitHeight
 
-            Text {
-                id: chipLabel
-                anchors.centerIn: parent
-                text: String(modelData.label)
-                color: chip.sel ? (root.darkTextOnAccent ? "#11181b" : "#ffffff") : root.ink
-                font.family: Theme.fontSans
-                font.pixelSize: 12
-                font.weight: chip.sel ? Font.DemiBold : Font.Medium
-            }
-            MouseArea {
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.picked(String(chip.modelData.id))
+    Rectangle {
+        id: track
+        width: segRow.implicitWidth + 8
+        height: 36
+        radius: 18
+        color: Qt.rgba(root.paper.r, root.paper.g, root.paper.b, Theme.darkMode ? 0.72 : 0.78)
+        border.width: 1
+        border.color: root.lineColor
+
+        // Frosted top inner specular rim
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.leftMargin: 18
+            anchors.rightMargin: 18
+            anchors.topMargin: 1
+            height: 1
+            radius: 0.5
+            color: Theme.darkMode ? "#1fffffff" : "#d9ffffff"
+        }
+
+        // Soft capsule shadow
+        Rectangle {
+            visible: root.activeItem !== null
+            x: pill.x
+            y: pill.y + 2
+            width: pill.width
+            height: pill.height
+            radius: pill.radius
+            color: "#38000000"
+            Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
+            Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
+        }
+
+        // Smooth gliding active capsule
+        Rectangle {
+            id: pill
+            x: root.activeItem ? (4 + root.activeItem.x) : 4
+            y: 4
+            width: root.activeItem ? root.activeItem.width : 0
+            height: track.height - 8
+            radius: height / 2
+            color: root.accent
+            border.width: 0
+            visible: root.activeItem !== null
+
+            Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
+            Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
+        }
+
+        Row {
+            id: segRow
+            x: 4
+            y: 4
+            height: track.height - 8
+            spacing: 0
+
+            Repeater {
+                id: segRepeater
+                model: root.options
+                delegate: Item {
+                    id: cell
+                    required property var modelData
+                    readonly property bool sel: root.current === String(modelData.id)
+                    width: optLabel.implicitWidth + 28
+                    height: segRow.height
+
+                    Text {
+                        id: optLabel
+                        anchors.centerIn: parent
+                        text: String(cell.modelData.label)
+                        color: cell.sel ? (root.darkTextOnAccent ? "#15110a" : "#ffffff") : root.ink
+                        font.family: Theme.fontSans
+                        font.pixelSize: 12
+                        font.weight: cell.sel ? Font.DemiBold : Font.Medium
+                        Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.picked(String(cell.modelData.id))
+                    }
+                }
             }
         }
     }

@@ -2,10 +2,10 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 
-// Tactile Gliding-Pill Segmented Control (smooth OutQuint sliding indicator + pointer-down feedback)
+// Tactile Gliding-Pill Segmented Control (OutQuint sliding indicator, soft pill elevation, warm-gold focus)
 Rectangle {
     id: seg
-    height: 32
+    height: 34
     radius: Theme.radiusPill
     readonly property bool isInteractiveControl: true
     property bool onDarkSurface: true
@@ -35,46 +35,60 @@ Rectangle {
         }
         return -1
     }
-    readonly property real itemWidth: (width - 6) / Math.max(1, options.length)
+    readonly property real itemWidth: (width - 8) / Math.max(1, options.length)
 
     color: onDarkSurface ? "#1effffff" : Theme.bgSunken
     border.width: 1
     border.color: onDarkSurface ? "#1affffff" : Theme.borderSubtle
 
+    // Soft contact shadow beneath the active capsule (gives physical separation from track)
+    Rectangle {
+        visible: seg.currentIndex >= 0
+        x: activePill.x
+        y: activePill.y + 2
+        width: activePill.width
+        height: activePill.height
+        radius: Theme.radiusPill
+        color: seg.onDarkSurface ? "#40000000" : "#1f141210"
+        border.width: 0
+        Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 210; easing.type: Easing.OutQuint } }
+        Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 210; easing.type: Easing.OutQuint } }
+    }
+
     // Smoothly gliding active capsule indicator
     Rectangle {
         id: activePill
         visible: seg.currentIndex >= 0
-        x: 3 + seg.currentIndex * seg.itemWidth
-        y: 3
+        x: 4 + seg.currentIndex * seg.itemWidth
+        y: 4
         width: Math.max(0, seg.itemWidth)
-        height: Math.max(0, seg.height - 6)
+        height: Math.max(0, seg.height - 8)
         radius: Theme.radiusPill
-        color: seg.onDarkSurface ? "#3cffffff" : (Theme.darkMode ? "#2a2f3a" : "#ffffff")
+        color: seg.onDarkSurface ? "#2e2a25" : (Theme.darkMode ? "#2c2823" : "#ffffff")
         border.width: 1
-        border.color: seg.onDarkSurface ? "#36ffffff" : (Theme.darkMode ? "#24ffffff" : Theme.borderSubtle)
+        border.color: seg.onDarkSurface ? "#4ac5a16b" : Theme.borderSubtle
 
         Behavior on x {
             enabled: !Theme.reducedMotion
-            NumberAnimation { duration: 180; easing.type: Easing.OutQuint }
+            NumberAnimation { duration: 210; easing.type: Easing.OutQuint }
         }
         Behavior on width {
             enabled: !Theme.reducedMotion
-            NumberAnimation { duration: 180; easing.type: Easing.OutQuint }
+            NumberAnimation { duration: 210; easing.type: Easing.OutQuint }
         }
 
         // Subtle 1px top specular catch-light
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-            anchors.leftMargin: 10; anchors.rightMargin: 10; anchors.topMargin: 1
+            anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.topMargin: 1
             height: 1; radius: 0.5
-            color: seg.onDarkSurface ? "#40ffffff" : (Theme.darkMode ? "#26ffffff" : "#ffffff")
+            color: seg.onDarkSurface ? "#40ffffff" : "#b3ffffff"
         }
     }
 
     Row {
         anchors.fill: parent
-        anchors.margins: 3
+        anchors.margins: 4
 
         Repeater {
             id: segRep
@@ -113,25 +127,26 @@ Rectangle {
 
                 Rectangle {
                     anchors.fill: parent
+                    anchors.margins: 1
                     radius: Theme.radiusPill
                     color: (!segOpt.isCurrent && ma.containsMouse)
                            ? (seg.onDarkSurface ? "#14ffffff" : Theme.bgControl)
                            : "transparent"
                     border.width: segOpt.activeFocus ? 1.5 : 0
-                    border.color: seg.onDarkSurface ? "#93c5fd" : Theme.accent
+                    border.color: Theme.uiAccent
                     Behavior on color { ColorAnimation { duration: Theme.durFast } }
                 }
 
                 Text {
                     anchors.centerIn: parent
-                    width: Math.max(8, parent.width - 8)
+                    width: Math.max(8, parent.width - 14)
                     horizontalAlignment: Text.AlignHCenter
                     elide: Text.ElideRight
                     text: segOpt.modelData.label
                     scale: (ma.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
                     Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                     color: {
-                        if (seg.onDarkSurface) return segOpt.isCurrent ? "#ffffff" : (ma.containsMouse ? "#eef2f8" : "#c4cbd8")
+                        if (seg.onDarkSurface) return segOpt.isCurrent ? Theme.uiAccent : (ma.containsMouse ? "#eef2f8" : "#c4cbd8")
                         return segOpt.isCurrent ? Theme.ink1 : (ma.containsMouse ? Theme.ink1 : Theme.ink2)
                     }
                     font.family: Theme.fontSans

@@ -38,10 +38,10 @@ Item {
         anchors.fill: parent
         radius: height / 2
         color: sw.checked
-               ? (sw.onDarkSurface ? "#3b82f6" : Theme.accent)
+               ? Theme.uiAccent
                : (sw.onDarkSurface ? "#38ffffff" : (Theme.darkMode ? "#2cffffff" : "#2617191f"))
-        border.width: sw.activeFocus ? 1.5 : 0
-        border.color: sw.onDarkSurface ? "#93c5fd" : Theme.accent
+        border.width: sw.activeFocus ? 1.5 : (sw.checked ? 0 : 1)
+        border.color: sw.activeFocus ? Theme.uiAccent : Theme.cardRim
         Behavior on color { ColorAnimation { duration: Theme.durFast } }
 
         Rectangle {
@@ -50,7 +50,7 @@ Item {
             radius: 9
             y: 2
             x: sw.checked ? (parent.width - width - 2) : 2
-            color: sw.checked ? (sw.onDarkSurface ? "#ffffff" : Theme.accentFg) : "#ffffff"
+            color: sw.checked ? Theme.uiAccentFg : "#ffffff"
             Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutCubic } }
         }
     }

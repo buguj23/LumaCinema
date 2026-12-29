@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 import QtQuick.Window
+import QtQuick.Effects
 
 // LumaCinema v0.4 — Floating Cinema Atelier Top Navigation Bar (52px)
 // Replaces the 226px SaaS admin sidebar with a calm, full-bleed floating header:
@@ -23,6 +24,8 @@ Item {
     property bool searchDropOpen: false
     property bool customBackdropEnabled: false
     property color customBackdropColor: "#11181b"
+    property Item backdropSourceItem: null
+    property bool frostedGlassEnabled: true
     property var recentQueries: []
     property real ticketTabPulse: 0.0
 
@@ -129,30 +132,62 @@ Item {
         }
     }
 
-    // Adaptive Header Backdrop: deep WCAG AA scrim over bright Hero frames + crisp opaque glass when scrolled
+    // True 24px frosted backdrop blur over the content stage beneath the bar (never overlaps itself)
+    readonly property bool glassActive: bar.frostedGlassEnabled && !bar.overDarkHero
+                                       && !Theme.blurDisabled && bar.backdropSourceItem !== null
+                                       && bar.visible && bar.width > 0 && bar.height > 0
+
+    ShaderEffectSource {
+        id: topbarBlurSrc
+        visible: false
+        sourceItem: bar.glassActive ? bar.backdropSourceItem : null
+        sourceRect: {
+            if (!bar.backdropSourceItem) return Qt.rect(0, 0, 0, 0)
+            var p = bar.mapToItem(bar.backdropSourceItem, 0, 0)
+            return Qt.rect(p.x, p.y, bar.width, bar.height)
+        }
+        live: bar.glassActive
+        smooth: true
+        recursive: false
+    }
+
+    MultiEffect {
+        anchors.fill: parent
+        visible: bar.glassActive
+        source: topbarBlurSrc
+        blurEnabled: true
+        blur: 0.85
+        blurMax: 48
+        saturation: 1.28
+        brightness: Theme.darkMode ? 0.82 : 1.0
+    }
+
+    // Hero-mode top-down fading scrim for WCAG AA legibility over full-bleed poster
     Rectangle {
         anchors.fill: parent
         opacity: bar.overDarkHero ? 1.0 : 0.0
         visible: opacity > 0.01
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
         gradient: Gradient {
-            GradientStop { position: 0.0; color: "#e607080a" }
-            GradientStop { position: 0.68; color: "#9c07080a" }
+            GradientStop { position: 0.0; color: "#d607080a" }
+            GradientStop { position: 0.62; color: "#8c07080a" }
             GradientStop { position: 1.0; color: "#0007080a" }
         }
     }
 
+    // Frosted tint layer (composited over live blur, or solid fallback when blur is unavailable/disabled)
     Rectangle {
         anchors.fill: parent
         opacity: bar.overDarkHero ? 0.0 : 1.0
         visible: opacity > 0.01
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
-        color: bar.customBackdropEnabled ? bar.customBackdropColor : (Theme.darkMode ? "#f5090a0c" : "#f7f4f2ed")
+        color: bar.glassActive
+               ? (Theme.darkMode ? "#b8111318" : "#ccf8f6f0")
+               : (bar.customBackdropEnabled ? bar.customBackdropColor : (Theme.darkMode ? "#f5090a0c" : "#f7f4f2ed"))
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
             height: 1
             color: Theme.borderSubtle
-            visible: !bar.customBackdropEnabled
         }
     }
 
@@ -237,9 +272,9 @@ Item {
                 width: navTabRail.activeTabItem ? navTabRail.activeTabItem.width : 0
                 height: 32
                 radius: 7
-                color: bar.overDarkHero ? "#22ffffff" : Theme.bgControl
+                color: bar.overDarkHero ? "#22ffffff" : Theme.uiAccentSoft
                 border.width: 1
-                border.color: bar.overDarkHero ? "#1effffff" : Theme.borderSubtle
+                border.color: bar.overDarkHero ? "#1effffff" : Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.28)
                 Behavior on x { enabled: !Theme.reducedMotion; SpringAnimation { spring: 4.8; damping: 0.36; epsilon: 0.25 } }
                 Behavior on width { enabled: !Theme.reducedMotion; SpringAnimation { spring: 4.8; damping: 0.36; epsilon: 0.25 } }
                 Behavior on color { ColorAnimation { duration: Theme.durFast } }
@@ -259,7 +294,7 @@ Item {
                     width: Math.max(16, parent.width - 18)
                     height: 1.5
                     radius: 1
-                    color: bar.overDarkHero ? "#ffffff" : Theme.accent
+                    color: Theme.uiAccent
                 }
             }
 
@@ -297,7 +332,7 @@ Item {
                             border.width: navTab.activeFocus ? 1.5 : (navTab.modelData.id === "tickets" && bar.ticketTabPulse > 0.02 ? 1.5 : 0)
                             border.color: (navTab.modelData.id === "tickets" && bar.ticketTabPulse > 0.02)
                                           ? Qt.rgba(0.95, 0.82, 0.52, bar.ticketTabPulse)
-                                          : Theme.borderFocus
+                                          : Theme.uiAccent
                             scale: (tabMa.pressed && !Theme.reducedMotion)
                                    ? 0.96
                                    : ((navTab.modelData.id === "tickets" && bar.ticketTabPulse > 0.02) ? (1.0 + bar.ticketTabPulse * 0.08) : 1.0)

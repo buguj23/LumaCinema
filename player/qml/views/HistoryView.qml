@@ -181,7 +181,7 @@ Item {
                     width: 200; height: 32; radius: 16
                     color: Theme.darkMode ? "#22ffffff" : "#ffffff"; border.width: 1
                     border.color: histSearch.activeFocus
-                                  ? (Theme.darkMode ? "#90ffffff" : Theme.accent)
+                                  ? Theme.uiAccent
                                   : (Theme.darkMode ? "#26ffffff" : Theme.borderSubtle)
                     Row {
                         anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 8
@@ -313,13 +313,14 @@ Item {
                         id: histCard
                         visible: !itemObj187.modelData.isHeader
                         anchors.fill: parent; radius: 12
-                        color: rowMa.containsMouse
+                        readonly property bool hovered: cardHover.hovered || rowMa.containsMouse
+                        color: histCard.hovered
                                ? (Theme.darkMode ? "#1b1f29" : Theme.bgRaised)
                                : (Theme.darkMode ? "#cc13161c" : Theme.bgRaised)
                         border.width: 1
-                        border.color: rowMa.containsMouse
-                                      ? (Theme.darkMode ? "#52ffffff" : Theme.accent)
-                                      : Theme.borderSubtle
+                        border.color: histCard.hovered
+                                      ? Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.48)
+                                      : Theme.cardRim
                         scale: (rowMa.pressed && !Theme.reducedMotion) ? 0.992 : 1.0
                         transform: Translate {
                             y: (rowMa.containsMouse && !rowMa.pressed && !Theme.reducedMotion) ? -2 : 0
@@ -336,6 +337,8 @@ Item {
                         readonly property string thumbUrl: (it.backdropPath && it.backdropPath.length > 0)
                                                            ? ("file://" + it.backdropPath)
                                                            : ((it.posterPath && it.posterPath.length > 0) ? ("file://" + it.posterPath) : "")
+
+                        HoverHandler { id: cardHover }
 
                         MouseArea {
                             id: rowMa
@@ -372,14 +375,15 @@ Item {
                                 Behavior on scale { enabled: !Theme.reducedMotion; SpringAnimation { spring: 6.0; damping: 0.45 } }
                                 VectorIcon { anchors.centerIn: parent; name: "play"; size: 11; color: "#ffffff" }
                             }
-                            // 2px optical hairline progress at bottom of still
+                            // 3px warm-gold progress bar at bottom of still (replaces numeric % text)
                             Rectangle {
-                                anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 2
-                                color: "#55000000"
+                                anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 3
+                                color: "#52000000"
                                 Rectangle {
                                     height: parent.height
-                                    width: parent.width * (histCard.finished ? 1.0 : Math.min(1.0, histCard.it.progress || 0))
-                                    color: histCard.finished ? "#34d399" : "#f5f4f0"
+                                    width: Math.max(histCard.finished ? parent.width : (histCard.it.progress > 0 ? 3 : 0),
+                                                   parent.width * (histCard.finished ? 1.0 : Math.min(1.0, histCard.it.progress || 0)))
+                                    color: histCard.finished ? Theme.emeraldDot : Theme.uiAccent
                                 }
                             }
                         }
@@ -398,9 +402,9 @@ Item {
                                 }
                                 Rectangle {
                                     height: 20; width: srcLbl.implicitWidth + 12; radius: 4
-                                    color: histCard.isRemote ? "#240ea5e9" : Theme.bgSunken
+                                    color: histCard.isRemote ? Theme.uiAccentSoft : Theme.bgSunken
                                     anchors.verticalCenter: parent.verticalCenter
-                                    Text { id: srcLbl; anchors.centerIn: parent; text: histCard.isRemote ? "远程" : "本地"; color: histCard.isRemote ? "#38bdf8" : Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.Medium }
+                                    Text { id: srcLbl; anchors.centerIn: parent; text: histCard.isRemote ? "远程" : "本地"; color: histCard.isRemote ? Theme.uiAccent : Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.Medium }
                                 }
                                 Rectangle {
                                     visible: histCard.finished
@@ -461,20 +465,20 @@ Item {
 
                         Row {
                             z: 5
-                            anchors.right: parent.right; anchors.rightMargin: 14; anchors.verticalCenter: parent.verticalCenter; spacing: 10
-                            Text {
-                                text: histCard.pct + "%"
-                                color: histCard.finished ? "#34d399" : Theme.ink3
-                                font.family: Theme.fontMono; font.pixelSize: 12; font.weight: Font.DemiBold
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
+                            anchors.right: parent.right; anchors.rightMargin: 14; anchors.verticalCenter: parent.verticalCenter; spacing: 8
                             IconButton {
                                 iconName: histCard.finished ? "refresh" : "play"
                                 label: histCard.finished ? "重播" : "继续"
                                 compact: true; accentFilled: !histCard.finished; outlined: histCard.finished
                                 onClicked: histView.playMedia(histCard.it.path, histCard.finished ? 0 : (histCard.it.resumeSec || 0), false, histCard.it.title || "", histCard.it.sourceId || 0)
                             }
-                            IconButton { iconName: "trash"; compact: true; tooltip: "删除记录（可撤销）"; onClicked: histView.deleteHistoryRequested(histCard.it) }
+                            IconButton {
+                                iconName: "trash"; compact: true; danger: true; tooltip: "删除记录（可撤销）"
+                                opacity: histCard.hovered ? 1.0 : 0.0
+                                enabled: histCard.hovered
+                                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
+                                onClicked: histView.deleteHistoryRequested(histCard.it)
+                            }
                         }
                     }
                 }

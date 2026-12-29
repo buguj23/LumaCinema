@@ -24,6 +24,7 @@ Item {
     property string filterMediaPath: ""   // empty = ALL storyboards; non-empty = THIS ticket's film storyboards!
     property string filterTitle: ""
     property bool generatingFilmFrames: false
+    property real topInset: 0             // Reserved header band (topbar / mini-header) kept free of tiles & badges
 
     // Strictly Forward-Only Horizontal Drift + Inertial Wheel Glide.
     // Drift is INTERACTION-DRIVEN only (pointer hover or wheel momentum) so the wall sleeps at 0% CPU/GPU at rest!
@@ -88,7 +89,7 @@ Item {
     // Exact getBravaisScale from folia-major/src/library/suites/bravais/bravaisConstants.ts
     readonly property real wallScale: width < 640 ? 0.52 : (width < 1100 ? 0.64 : 0.76)
     readonly property real cellPx: Math.round(128 * wallScale)
-    readonly property real gapPx: Math.max(5, Math.round(8 * wallScale))
+    readonly property real gapPx: 8
     readonly property real pitchPx: cellPx + gapPx
     readonly property real blockW: 12 * pitchPx
     readonly property real blockH: 8 * pitchPx
@@ -187,7 +188,8 @@ Item {
     }
 
     readonly property int gridBlocksX: 2 + Math.max(1, Math.ceil(Math.max(640, width) / Math.max(300, blockW)))
-    readonly property int gridBlocksY: Math.max(1, Math.min(2, Math.ceil(Math.max(400, height) / Math.max(240, blockH))))
+    readonly property real viewportH: Math.max(180, height - topInset - 28)
+    readonly property int gridBlocksY: Math.max(1, Math.ceil(Math.max(240, viewportH) / Math.max(240, blockH)))
 
     readonly property var wallTiles: {
         var list = frames
@@ -349,6 +351,14 @@ Item {
     // Sub-pixel GPU Translate (NO Math.round staircase judder!)
     // =========================================================================
     Item {
+        id: wallViewport
+        x: 16
+        y: foliaWall.topInset + 14
+        width: Math.max(120, foliaWall.width - 32)
+        height: foliaWall.viewportH
+        clip: true
+
+    Item {
         id: wallWorld
         x: 0
         y: 0
@@ -374,46 +384,45 @@ Item {
                 height: modelData.h
                 z: isCurrent ? 8 : (tileMa.containsMouse ? 4 : 1)
 
-                // .lattice-poster (STRICT 0px border-radius! Lattice.css line 25!)
+                // Rounded 10px storyboard poster card with subtle rim
                 Rectangle {
                     anchors.fill: parent
-                    radius: 0
+                    radius: 10
                     color: foliaWall.posterBg
+                    border.width: 1
+                    border.color: foliaWall.daylight ? "#1a000000" : "#1fffffff"
                     clip: true
 
-                    // Storyboard still artwork (discrete sourceSize buckets prevent duplicate HD decodes!)
-                    Image {
+                    // Storyboard still artwork (provider-side rounded corners, zero FBO)
+                    RoundedImage {
                         anchors.fill: parent
                         visible: !!(tileRoot.fr && tileRoot.fr.imagePath && tileRoot.fr.imagePath.length > 0)
                         source: (tileRoot.fr && tileRoot.fr.imagePath) ? ("file://" + tileRoot.fr.imagePath) : ""
+                        radius: 10
                         fillMode: Image.PreserveAspectCrop
-                        asynchronous: true
-                        cache: true
-                        sourceSize.width: tileRoot.modelData.large ? 480 : 280
-                        mipmap: true
-                        smooth: true
+                        maxDecodeWidth: tileRoot.modelData.large ? 480 : 280
                     }
 
-                    // .lattice-poster-shade (wall.css line 198)
+                    // .lattice-poster-tint (drawn BEFORE shade so shade darkens tint too & text stays crisp)
+                    Rectangle {
+                        anchors.fill: parent
+                        color: foliaWall.daylight ? "#121c1917" : "#0d0f13"
+                        opacity: (tileRoot.isCurrent || tileMa.containsMouse || tileRoot.stitchPos >= 0) ? 0.0 : (foliaWall.daylight ? 0.16 : 0.24)
+                        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220 } }
+                    }
+
+                    // Soft bottom shade (gentler upper falloff, strong enough at bottom for crisp copy)
                     Rectangle {
                         visible: tileRoot.fr !== null
                         anchors.fill: parent
                         gradient: Gradient {
-                            GradientStop { position: 0.34; color: foliaWall.daylight ? "#0dffffff" : "#0d000000" }
-                            GradientStop { position: 0.56; color: foliaWall.daylight ? "#3dffffff" : "#3d000000" }
-                            GradientStop { position: 1.0;  color: foliaWall.daylight ? "#e8ffffff" : "#eb000000" }
+                            GradientStop { position: 0.42; color: foliaWall.daylight ? "#00ffffff" : "#00000000" }
+                            GradientStop { position: 0.70; color: foliaWall.daylight ? "#8cffffff" : "#80000000" }
+                            GradientStop { position: 1.0;  color: foliaWall.daylight ? "#ebffffff" : "#d9000000" }
                         }
                     }
 
-                    // .lattice-poster-tint (quiets unselected cards, lifts cleanly on hover/focus! wall.css lines 202-227)
-                    Rectangle {
-                        anchors.fill: parent
-                        color: foliaWall.daylight ? "#121c1917" : "#161419"
-                        opacity: (tileRoot.isCurrent || tileMa.containsMouse || tileRoot.stitchPos >= 0) ? 0.0 : (foliaWall.daylight ? 0.24 : 0.42)
-                        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220 } }
-                    }
-
-                    // Subtle top hover sheen (.lattice-poster::after)
+                    // Subtle top hover sheen
                     Rectangle {
                         anchors.fill: parent
                         opacity: tileMa.containsMouse ? 1.0 : 0.0
@@ -424,51 +433,59 @@ Item {
                         }
                     }
 
-                    // .lattice-poster-badge (top:12px left:12px, sharp 0px corners, 11px 800 tabular-nums)
+                    // Index badge (rounded 6px, 11px 800 tabular-nums)
                     Rectangle {
                         visible: tileRoot.fr !== null
-                        anchors.top: parent.top; anchors.left: parent.left; anchors.margins: 12
-                        height: 22; width: Math.max(24, idxTxt.implicitWidth + 14)
-                        radius: 0
+                        anchors.top: parent.top; anchors.left: parent.left; anchors.margins: 10
+                        height: 22; width: Math.max(26, idxTxt.implicitWidth + 14)
+                        radius: 6
                         color: (tileRoot.isCurrent || tileRoot.stitchPos >= 0)
-                               ? (foliaWall.daylight ? "#d8ffffff" : "#cc000000")
-                               : (foliaWall.daylight ? "#a8ffffff" : "#9e000000")
+                               ? (foliaWall.daylight ? "#e8ffffff" : "#d9080a0e")
+                               : (foliaWall.daylight ? "#c8ffffff" : "#b8080a0e")
+                        border.width: 1
+                        border.color: foliaWall.daylight ? "#1a000000" : "#1fffffff"
                         Text {
                             id: idxTxt; anchors.centerIn: parent
                             text: tileRoot.stitchPos >= 0
                                   ? ("拼图 · " + (tileRoot.stitchPos + 1))
                                   : ("0" + (tileRoot.modelData.frameIdx + 1)).slice(-2)
-                            color: (tileRoot.isCurrent || tileRoot.stitchPos >= 0) ? foliaWall.accentCol : foliaWall.posterInk
+                            color: (tileRoot.isCurrent || tileRoot.stitchPos >= 0) ? foliaWall.accentCol : (foliaWall.daylight ? foliaWall.posterInk : "#f3f0ea")
                             font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.ExtraBold; font.letterSpacing: 1.0
                         }
                     }
 
-                    // 5-Color Oklab Micro-Palette Hairline along very bottom edge of storyboard frame
-                    Row {
+                    // 5-Color Oklab Micro-Palette bar floating cleanly above bottom rounded corner
+                    Rectangle {
                         visible: !!(tileRoot.fr && tileRoot.fr.palette && tileRoot.fr.palette.length > 0)
                         anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                        height: 3
-                        Repeater {
-                            model: (tileRoot.fr && tileRoot.fr.palette) ? tileRoot.fr.palette : []
-                            Rectangle {
-                                required property string modelData
-                                readonly property int palLen: (tileRoot.fr && tileRoot.fr.palette) ? Math.max(1, tileRoot.fr.palette.length) : 1
-                                width: (parent ? parent.width : 120) / palLen
-                                height: 3; color: modelData
+                        anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.bottomMargin: 6
+                        height: 4; radius: 2; clip: true
+                        Row {
+                            anchors.fill: parent
+                            Repeater {
+                                model: (tileRoot.fr && tileRoot.fr.palette) ? tileRoot.fr.palette : []
+                                Rectangle {
+                                    required property string modelData
+                                    readonly property int palLen: (tileRoot.fr && tileRoot.fr.palette) ? Math.max(1, tileRoot.fr.palette.length) : 1
+                                    width: (parent ? parent.width : 120) / palLen
+                                    height: 4; color: modelData
+                                }
                             }
                         }
                     }
 
-                    // .lattice-poster-copy (bottom-left crisp typography)
+                    // Bottom-left crisp typography (clears palette bar with 6px gap)
                     Column {
                         visible: tileRoot.fr !== null
                         anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                        anchors.leftMargin: 14; anchors.rightMargin: 14; anchors.bottomMargin: 12
+                        anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.bottomMargin: 18
                         spacing: 3
                         Text {
                             width: parent.width
                             text: tileRoot.fr ? (tileRoot.fr.title || "未命名影片") : ""
                             color: foliaWall.posterInk
+                            style: foliaWall.daylight ? Text.Normal : Text.Outline
+                            styleColor: "#66000000"
                             font.family: Theme.fontSans
                             font.pixelSize: tileRoot.modelData.large ? 20 : 13
                             font.weight: Font.Bold
@@ -480,15 +497,15 @@ Item {
                                   ? ("TC " + Theme.formatTime(tileRoot.fr.timestampSec || 0)
                                      + (tileRoot.fr.subtitleText ? (" · " + tileRoot.fr.subtitleText) : ""))
                                   : ""
-                            color: foliaWall.daylight ? "#57534e" : "#b8b4ac"
+                            color: foliaWall.daylight ? "#44403c" : "#d8d4cc"
                             font.family: Theme.fontMono; font.pixelSize: 10; elide: Text.ElideRight
                         }
                     }
 
-                    // .lattice-poster.is-current::before (2px inward accent stroke)
+                    // Current/selected inward accent stroke
                     Rectangle {
                         visible: tileRoot.isCurrent || tileRoot.stitchPos >= 0
-                        anchors.fill: parent; radius: 0; color: "transparent"
+                        anchors.fill: parent; radius: 10; color: "transparent"
                         border.width: 2; border.color: foliaWall.accentCol
                     }
 
@@ -507,6 +524,27 @@ Item {
         }
     }
 
+        // Soft left/right edge dissolve inside viewport so partially cropped tiles never cut words harshly
+        Rectangle {
+            anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+            width: 30; z: 5
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: foliaWall.wallBg }
+                GradientStop { position: 1.0; color: Qt.rgba(foliaWall.wallBg.r, foliaWall.wallBg.g, foliaWall.wallBg.b, 0.0) }
+            }
+        }
+        Rectangle {
+            anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom
+            width: 30; z: 5
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: Qt.rgba(foliaWall.wallBg.r, foliaWall.wallBg.g, foliaWall.wallBg.b, 0.0) }
+                GradientStop { position: 1.0; color: foliaWall.wallBg }
+            }
+        }
+    }
+
     // Subtle edge vignette (wall.css lines 52-64)
     Rectangle {
         anchors.fill: parent; z: 6; enabled: false
@@ -519,8 +557,8 @@ Item {
         visible: foliaWall.filterMediaPath.length > 0
         z: 18
         anchors.top: parent.top; anchors.right: parent.right
-        anchors.topMargin: 64; anchors.rightMargin: 20
-        height: 28; width: scopeRow.implicitWidth + 20; radius: 0
+        anchors.topMargin: foliaWall.topInset + 16; anchors.rightMargin: 20
+        height: 28; width: scopeRow.implicitWidth + 20; radius: 8
         color: foliaWall.daylight ? "#e8fafaf9" : "#d80c0c0e"
         border.width: 1; border.color: foliaWall.accentCol
 
@@ -571,7 +609,7 @@ Item {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 12
             Rectangle {
-                height: 32; width: genLbl.implicitWidth + 24; radius: 0
+                height: 32; width: genLbl.implicitWidth + 24; radius: 8
                 color: genMa.containsMouse ? foliaWall.accentCol : foliaWall.posterInk
                 Text {
                     id: genLbl; anchors.centerIn: parent
@@ -588,7 +626,7 @@ Item {
                 }
             }
             Rectangle {
-                height: 32; width: allLbl.implicitWidth + 20; radius: 0
+                height: 32; width: allLbl.implicitWidth + 20; radius: 8
                 color: "transparent"; border.width: 1; border.color: foliaWall.posterInk; opacity: 0.72
                 Text { id: allLbl; anchors.centerIn: parent; text: "查看全部分镜"; color: foliaWall.posterInk; font.pixelSize: 12 }
                 MouseArea {
@@ -605,7 +643,7 @@ Item {
         z: 18
         anchors.right: parent.right; anchors.bottom: parent.bottom
         anchors.rightMargin: 18; anchors.bottomMargin: 18
-        width: 30; height: 30; radius: 0
+        width: 32; height: 32; radius: 8
         color: foliaWall.daylight ? "#e8fafaf9" : "#cc0c0c0e"
         border.width: 1; border.color: driftPauseMa.containsMouse ? foliaWall.accentCol : (foliaWall.daylight ? "#221c1917" : "#28ffffff")
         Accessible.role: Accessible.Button; Accessible.name: foliaWall.autoDrift ? "暂停分镜墙流动" : "继续分镜墙流动"
@@ -627,8 +665,8 @@ Item {
         z: 22
         anchors.bottom: parent.bottom; anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottomMargin: 20
-        height: 36; width: stitchBarRow.implicitWidth + 24
-        radius: 0
+        height: 38; width: stitchBarRow.implicitWidth + 24
+        radius: 10
         color: foliaWall.daylight ? "#f4f2ed" : "#121215"
         border.width: 1; border.color: foliaWall.accentCol
 
@@ -677,8 +715,8 @@ Item {
             id: focusCard
             anchors.centerIn: parent
             width: Math.min(720, foliaWall.width - 72)
-            height: Math.min(480, foliaWall.height - 128)
-            radius: 0
+            height: Math.min(480, foliaWall.height - foliaWall.topInset - 96)
+            radius: 12
             color: foliaWall.posterBg
             border.width: 2; border.color: foliaWall.accentCol
             clip: true

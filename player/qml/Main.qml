@@ -281,7 +281,7 @@ Window {
         }
 
         Theme.accentName = Hub.getSetting("accentName", "graphite") || "graphite"
-        Theme.customAccentHex = Hub.getSetting("customAccentHex", "#3b82f6") || "#3b82f6"
+        Theme.customAccentHex = Hub.getSetting("customAccentHex", "#c5a16b") || "#c5a16b"
         Theme.homeStyle = Hub.getSetting("homeStyle", "library") || "library"
         Theme.homeShell = Hub.getSetting("homeShell", "figma") || "figma"
 
@@ -505,6 +505,44 @@ Window {
                 }
                 return
             }
+            if (route.indexOf("settings:") === 0) {
+                let sec = route.split(":")[1]
+                let okSecs = ["appearance", "playback", "shortcuts", "audio", "library", "ai", "about"]
+                if (okSecs.indexOf(sec) >= 0) win.activeSettingsSection = sec
+                win.dismissTicketForge()
+                win.currentRoute = "settings"
+                return
+            }
+            if (route === "tickets:list") {
+                win.dismissTicketForge()
+                win.currentRoute = "tickets"
+                Qt.callLater(function() {
+                    if (ticketsItem) {
+                        ticketsItem.setWalletMode("archive")
+                        ticketsItem.compactListOpen = true
+                    }
+                })
+                return
+            }
+            if (route === "detail" || route === "storyboard") {
+                win.dismissTicketForge()
+                win.currentRoute = "library"
+                Theme.homeShell = "figma"
+                Qt.callLater(function() {
+                    let lv = figmaLibLoader.item
+                    if (!lv) return
+                    if (route === "detail") {
+                        let list = Hub.allLibraryItems.length > 0 ? Hub.allLibraryItems : Hub.libraryItems
+                        if (list && list.length > 0) {
+                            lv.detailWarmed = true
+                            lv.selectedDetail = list[0]
+                        }
+                    } else {
+                        lv.openFilmStoryboardStage(0, 0)
+                    }
+                })
+                return
+            }
             if (route.length > 0) {
                 win.dismissTicketForge()
                 let validRoutes = ["library", "servers", "history", "favorites", "tickets", "iptv", "settings", "player"]
@@ -671,6 +709,9 @@ Window {
             if (win.isSubtitleFile(first) && Player.hasMedia) {
                 Player.addExternalSubtitle(first)
                 win.showToast("已加载外挂字幕", false)
+            } else if (/\.(m3u8?)(\?.*)?$/i.test(first)) {
+                Hub.importIptv(first)
+                win.currentRoute = "iptv"
             } else {
                 win.openAndPlay(first, 0, false, "", [], 0, false)
             }
@@ -960,6 +1001,7 @@ Window {
                 visible: win.currentRoute === "favorites"
                 enabled: win.currentRoute === "favorites"
                 sourceComponent: FavoritesView {
+                    onBrowseLibraryRequested: win.currentRoute = "library"
                     onPlayMedia: function(path, resumeSec, directHdr, title, sourceId) {
                         win.playMediaSmart(path, resumeSec, directHdr, title, sourceId)
                     }
@@ -1008,6 +1050,7 @@ Window {
                 visible: win.currentRoute === "iptv"
                 enabled: win.currentRoute === "iptv"
                 sourceComponent: IptvView {
+                    onBrowseLibraryRequested: win.currentRoute = "library"
                     onPlayChannel: function(url, name, userAgent, referrer) {
                         var chPaths = [], chTitles = [], startIdx = 0
                         var ua = userAgent || "", ref = referrer || ""
@@ -1064,11 +1107,14 @@ Window {
                 anchors.top: parent.top
                 currentRoute: win.currentRoute
                 activeFilter: win.activeLibFilter
-                customBackdropEnabled: (win.currentRoute === "library" && Theme.homeShell !== "legacy")
+                customBackdropEnabled: false
                 customBackdropColor: Theme.darkMode ? "#11181b" : "#e8e5e1"
-                overDarkHero: (win.currentRoute === "library" && (Theme.homeShell === "legacy" ? (Theme.homeStyle !== "welcome" && win.libraryScrollY < Math.max(240, Math.round(win.height * 0.84) - 72)) : false))
-                              || (win.currentRoute === "tickets" && (!ticketsItem || !ticketsItem.isLightCanvas))
-                              || (Theme.darkMode && (win.currentRoute === "iptv" || win.currentRoute === "servers" || win.currentRoute === "history" || win.currentRoute === "favorites" || win.currentRoute === "settings"))
+                backdropSourceItem: routeStage
+                overDarkHero: win.currentRoute === "library"
+                              && !(libItem && libItem.storyboardOpen)
+                              && (Theme.homeShell === "legacy"
+                                  ? (Theme.homeStyle !== "welcome" && win.libraryScrollY < Math.max(240, Math.round(win.height * 0.84) - 72))
+                                  : (win.libraryScrollY < 110 && win.activeSearchQuery.length === 0))
                 targetWindow: win
                 nativeWindowFrame: win.nativeWindowFrame
                 onRouteSelected: function(r) {
@@ -1126,6 +1172,7 @@ Window {
                 FoliaStoryboardWall {
                     id: homeFoliaWall
                     anchors.fill: parent
+                    topInset: 54
                     wallActive: homeStoryboardOverlay.visible && (libItem ? libItem.routeActive : false)
                     filterMediaPath: ""
                     filterTitle: ""
@@ -1134,22 +1181,55 @@ Window {
                     }
                 }
 
+                // Dedicated frosted mini-header so back button & title never collide with wall index badges
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    height: 54
+                    z: 25
+                    color: Theme.darkMode ? "#e60b0d10" : "#f0f8f6f2"
+                    border.width: 0
+                    Rectangle {
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                        height: 1; color: Theme.borderSubtle
+                    }
+                    Row {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 16
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 12
+                        Rectangle {
+                            width: 36; height: 36; radius: 18
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: sbHomeBackMa.containsMouse ? Theme.uiAccentSoft : Theme.bgControl
+                            border.width: 1; border.color: sbHomeBackMa.containsMouse ? Theme.uiAccent : Theme.borderSubtle
+                            VectorIcon { anchors.centerIn: parent; name: "back"; size: 17; color: Theme.ink1 }
+                            MouseArea {
+                                id: sbHomeBackMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: if (libItem) libItem.closePopovers()
+                            }
+                        }
+                        Column {
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 1
+                            Text {
+                                text: "分镜墙"
+                                color: Theme.ink1; font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
+                            }
+                            Text {
+                                text: "横向滑动漫游 · 点击静帧聚焦 · Esc 返回放映厅"
+                                color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 11
+                            }
+                        }
+                    }
+                }
+
                 Connections {
                     target: homeStoryboardOverlay
                     function onVisibleChanged() {
                         homeFoliaWall.closeExpanded()
                         if (homeStoryboardOverlay.visible) homeFoliaWall.pickRandomDrift(true)
-                    }
-                }
-
-                Rectangle {
-                    x: 22; y: 22; width: 40; height: 40; radius: 20
-                    color: sbHomeBackMa.containsMouse ? "#c5a16b" : "#b8101416"
-                    border.width: 1; border.color: "#30ffffff"
-                    VectorIcon { anchors.centerIn: parent; name: "back"; size: 18; color: "#ffffff" }
-                    MouseArea {
-                        id: sbHomeBackMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: if (libItem) libItem.closePopovers()
                     }
                 }
             }
@@ -1320,7 +1400,7 @@ Window {
                 radius: 14
                 color: "#f2101319"
                 border.width: 1
-                border.color: playerSearchInput.activeFocus ? "#93c5fd" : "#38ffffff"
+                border.color: playerSearchInput.activeFocus ? Theme.uiAccent : "#38ffffff"
 
                 Row {
                     anchors.fill: parent

@@ -1326,7 +1326,7 @@ void RhineArchiveItem::rebuildSceneGeometry() {
     const Rgb leftCapTL{239, 232, 222}, leftCapTD{72, 81, 86};
     const Rgb leftCapBL{204, 191, 174}, leftCapBD{30, 38, 42};
     const Rgb leftSelL{248, 244, 237}, leftSelD{98, 109, 114};
-    const Rgb aoL{162, 144, 122}, aoD{9, 14, 17};
+    const Rgb aoL{118, 100, 82}, aoD{8, 12, 15};
     const Rgb rimL{255, 253, 249}, rimD{126, 138, 144};
     const Rgb inlaySelL{176, 134, 78}, inlaySelD{208, 172, 112};
     const Rgb pinL{142, 136, 128}, pinD{166, 176, 178};
@@ -1483,7 +1483,7 @@ void RhineArchiveItem::rebuildSceneGeometry() {
         const ProjPt pAoL = cam.project(x0 - 0.04, y0, z1 + 0.17);
         const ProjPt pAoR = cam.project(x1 + 0.04, y0, z1 + 0.17);
         const Rgb aoCol = lerpRgb(aoL, aoD, dk);
-        const double aoBaseAlpha = (1.0 - fogAmt) * (0.36 + (0.56 - 0.36) * dk);
+        const double aoBaseAlpha = (1.0 - fogAmt) * (0.50 + (0.60 - 0.50) * dk);
         pushQuad(verts,
                  pTopFL.x, pTopFL.y, aoCol, 0.0,
                  pTopFR.x, pTopFR.y, aoCol, 0.0,
@@ -1694,7 +1694,12 @@ void RhineArchiveItem::rebuildSceneGeometry() {
         const ProjPt in3 = cam.project(x1 - 0.22, y1, z1 - 0.03);
         const bool isSavedGold = (sl.ticketIdx >= 0);
         const Rgb emptyInlayL{226, 220, 211}, emptyInlayD{66, 75, 80};
-        const Rgb inCol = lerpRgb(isSavedGold ? lerpRgb(pigInlayL, pigInlayD, dk)
+        // Gold tickets get a soft metallic warm glint (spatial + motion-driven, static under reducedMotion)
+        const double glintPhase = m_reducedMotion ? 0.5 : (0.5 + 0.5 * std::sin(m_clock * 1.4 - x0 * 0.55));
+        const Rgb goldBase = lerpRgb(Rgb{226, 182, 104}, Rgb{238, 198, 122}, static_cast<float>(glintPhase * (1.0 - dk)));
+        const Rgb goldTinted = lerpRgb(pigInlayL, pigInlayD, dk);
+        const Rgb goldInCol = lerpRgb(goldTinted, goldBase, 0.42);
+        const Rgb inCol = lerpRgb(isSavedGold ? goldInCol
                                               : lerpRgb(emptyInlayL, emptyInlayD, dk),
                                   fogRgb, fogAmt * 0.72);
         pushQuad(verts,

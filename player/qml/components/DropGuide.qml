@@ -19,12 +19,12 @@ Item {
 
     Rectangle {
         anchors.centerIn: parent
-        width: Math.min(460, parent.width - 64)
-        height: 196
+        width: Math.min(480, parent.width - 64)
+        height: 206
         radius: 20
-        color: "#f016181f"
-        border.width: 2
-        border.color: Theme.accent
+        color: "#f216181e"
+        border.width: 1.5
+        border.color: Theme.uiAccent
 
         Column {
             anchors.centerIn: parent
@@ -34,16 +34,16 @@ Item {
             Rectangle {
                 anchors.horizontalCenter: parent.horizontalCenter
                 width: 52; height: 52; radius: 26
-                color: "#283b82f6"
-                border.width: 1; border.color: "#60a5fa"
-                VectorIcon { anchors.centerIn: parent; name: "play"; size: 20; color: "#ffffff" }
+                color: Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.18)
+                border.width: 1; border.color: Theme.uiAccent
+                VectorIcon { anchors.centerIn: parent; name: "play"; size: 20; color: Theme.uiAccent }
             }
 
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: "松开鼠标，立即播放或加载字幕"
-                color: "#ffffff"
-                font.family: Theme.fontSans; font.pixelSize: 17; font.weight: Font.DemiBold
+                text: "松开鼠标，立即播放、导入直播或加载字幕"
+                color: "#f4f2ee"
+                font.family: Theme.fontSans; font.pixelSize: 16; font.weight: Font.DemiBold
             }
 
             Text {
@@ -51,7 +51,7 @@ Item {
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
-                text: "支持本地 4K HDR/DV 视频、无损 FLAC/WAV 音乐，以及外挂字幕 (.srt / .ass / .sup)"
+                text: "支持本地视频、无损音乐、外挂字幕 (.srt / .ass) 与直播播放列表 (.m3u / .m3u8)"
                 color: "#b4bac6"
                 font.family: Theme.fontSans; font.pixelSize: 12; lineHeight: 1.4
             }

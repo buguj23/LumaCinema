@@ -677,6 +677,36 @@ Item {
                 }
             }
 
+            // Soft optical lens vignette around the 3D stage (warm cocoa in light, deep charcoal in dark)
+            Canvas {
+                id: stageVignette
+                anchors.fill: parent
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                Connections {
+                    target: Theme
+                    function onDarkModeChanged() { stageVignette.requestPaint() }
+                }
+                onPaint: {
+                    var ctx = getContext("2d")
+                    ctx.clearRect(0, 0, width, height)
+                    var cx = width * 0.5, cy = height * 0.52
+                    var rOuter = Math.sqrt(cx * cx + cy * cy)
+                    var g = ctx.createRadialGradient(cx, cy, rOuter * 0.36, cx, cy, rOuter)
+                    if (Theme.darkMode) {
+                        g.addColorStop(0.0, "rgba(0,0,0,0)")
+                        g.addColorStop(0.65, "rgba(0,0,0,0.10)")
+                        g.addColorStop(1.0, "rgba(0,0,0,0.34)")
+                    } else {
+                        g.addColorStop(0.0, "rgba(110,95,78,0)")
+                        g.addColorStop(0.65, "rgba(110,95,78,0.035)")
+                        g.addColorStop(1.0, "rgba(110,95,78,0.12)")
+                    }
+                    ctx.fillStyle = g
+                    ctx.fillRect(0, 0, width, height)
+                }
+            }
+
             // GPU-Transformed Ticket Letterpress + Decryption Scanline Overlay
             // Strictly mapped onto the elevated selected slab's front face via exact 4x4 homography!
             // (Perforation, notches, twin optical rings & barcode are rendered inside RhineArchiveItem
@@ -909,6 +939,7 @@ Item {
             // TOP-LEFT ARCHIVE HEADER (Refined Cinema Atelier Typography)
             // -----------------------------------------------------------------
             Column {
+                id: walletHeaderCol
                 z: 10
                 anchors.top: parent.top; anchors.left: parent.left
                 anchors.topMargin: Math.round(64 + 14 * walletView.hudScale)
@@ -916,7 +947,7 @@ Item {
                 spacing: 3
 
                 Text {
-                    text: "LumaCinema"
+                    text: "观影票夹"
                     color: walletView.rlInk
                     font.family: Theme.fontSans
                     font.pixelSize: Math.round(28 * walletView.hudScale)
@@ -1007,19 +1038,22 @@ Item {
                 }
             }
 
-            // Compact searchable list alternative to the 3D showcase (keeps showcase default)
+            // Compact searchable list alternative to the 3D showcase (adaptive height, mini still thumbnails)
             Rectangle {
                 id: compactListPanel
                 z: 11
                 visible: walletView.compactListOpen
-                anchors.top: parent.top; anchors.bottom: parent.bottom
-                anchors.left: parent.left; anchors.right: parent.right
-                anchors.topMargin: Math.round(124 * walletView.hudScale)
-                anchors.bottomMargin: 54
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.topMargin: Math.max(120, walletHeaderCol.anchors.topMargin + walletHeaderCol.implicitHeight + 14)
                 anchors.leftMargin: Math.round(44 * walletView.hudScale)
                 anchors.rightMargin: Math.round(36 * walletView.hudScale)
+                readonly property real availH: Math.max(170, parent.height - anchors.topMargin - 28)
+                readonly property real listMaxH: Math.max(64, availH - 104)
+                height: Math.min(availH, compactTicketList.y + compactTicketList.height + 14)
                 radius: 14
-                color: Theme.darkMode ? "#f411181b" : "#f8f2efe9"
+                color: Theme.darkMode ? "#ee11161a" : "#f5f2ede6"
                 border.width: 1; border.color: walletView.rlRule
 
                 MouseArea {
@@ -1028,19 +1062,20 @@ Item {
                     onWheel: function(w) { w.accepted = true }
                 }
 
-                Column {
-                    anchors.fill: parent
-                    anchors.margins: 16
-                    spacing: 10
+                Item {
+                    id: compactListHeader
+                    x: 16; y: 14
+                    width: parent.width - 32
+                    height: 64
 
                     Row {
                         width: parent.width
                         spacing: 8
                         Rectangle {
-                            width: parent.width - sortBtn.width - filterRow.width - 16
+                            width: Math.max(140, parent.width - sortBtn.width - filterRow.width - 16)
                             height: 34; radius: 8
-                            color: Theme.darkMode ? "#22ffffff" : "#16000000"
-                            border.width: 1; border.color: walletView.rlRule
+                            color: Theme.darkMode ? "#16ffffff" : "#12000000"
+                            border.width: 1; border.color: listSearch.activeFocus ? Theme.uiAccent : walletView.rlRule
                             TextInput {
                                 id: listSearch
                                 anchors.fill: parent
@@ -1095,87 +1130,117 @@ Item {
                     }
 
                     Text {
+                        anchors.top: parent.top; anchors.topMargin: 43
                         text: walletView.filteredTickets.length > 0
                               ? ("共 " + walletView.filteredTickets.length + " 枚 · 点击任意行查看完整票根")
                               : "没有匹配的票根"
                         color: walletView.rlMuted
                         font.family: Theme.fontSans; font.pixelSize: 11
                     }
+                }
 
-                    ListView {
-                        id: compactTicketList
-                        width: parent.width
-                        height: Math.max(0, parent.height - 66)
-                        clip: true
-                        spacing: 6
-                        model: walletView.filteredTickets
-                        boundsBehavior: Flickable.StopAtBounds
+                ListView {
+                    id: compactTicketList
+                    x: 12
+                    y: 84
+                    width: parent.width - 24
+                    height: Math.min(compactListPanel.listMaxH, Math.max(36, contentHeight))
+                    clip: true
+                    spacing: 4
+                    model: walletView.filteredTickets
+                    boundsBehavior: Flickable.StopAtBounds
 
-                        delegate: Rectangle {
-                            required property var modelData
-                            required property int index
-                            width: compactTicketList.width - 10
-                            height: 54
-                            radius: 9
-                            color: rowMa.containsMouse ? (Theme.darkMode ? "#2affffff" : "#14000000") : "transparent"
-                            border.width: 1
-                            border.color: walletView.rlRule
-                            Accessible.role: Accessible.Button
-                            Accessible.name: "票根：" + String(modelData.title || "未命名影片")
-                            Keys.onReturnPressed: {
-                                walletView.focusedIndex = index
-                                walletView.openPoker(modelData, walletView.filteredTickets.length - index)
-                            }
-                            Keys.onEnterPressed: {
-                                walletView.focusedIndex = index
-                                walletView.openPoker(modelData, walletView.filteredTickets.length - index)
-                            }
-                            Row {
-                                anchors.fill: parent
-                                anchors.leftMargin: 12; anchors.rightMargin: 12
-                                spacing: 10
-                                Rectangle {
-                                    width: 4; height: 30; radius: 2
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    color: walletView.extractSignatureColor(modelData)
+                    delegate: Rectangle {
+                        required property var modelData
+                        required property int index
+                        width: compactTicketList.width - 8
+                        height: 62
+                        radius: 10
+                        color: rowMa.containsMouse ? (Theme.darkMode ? "#1effffff" : "#12000000")
+                                                   : (index % 2 === 1 ? (Theme.darkMode ? "#08ffffff" : "#06000000") : "transparent")
+                        border.width: rowMa.containsMouse ? 1 : 0
+                        border.color: Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.32)
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "票根：" + String(modelData.title || "未命名影片")
+                        Keys.onReturnPressed: {
+                            walletView.focusedIndex = index
+                            walletView.openPoker(modelData, walletView.filteredTickets.length - index)
+                        }
+                        Keys.onEnterPressed: {
+                            walletView.focusedIndex = index
+                            walletView.openPoker(modelData, walletView.filteredTickets.length - index)
+                        }
+                        Row {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10; anchors.rightMargin: 12
+                            spacing: 12
+
+                            Rectangle {
+                                width: 72; height: 40; radius: 6
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: walletView.extractSignatureColor(modelData)
+                                clip: true
+                                RoundedImage {
+                                    id: rowThumb
+                                    anchors.fill: parent
+                                    radius: 6
+                                    maxDecodeWidth: 200
+                                    readonly property string rawStill: modelData && modelData.stillPath ? String(modelData.stillPath) : ""
+                                    source: rawStill.length > 0 ? (rawStill.indexOf("file://") === 0 || rawStill.indexOf("://") > 0 ? rawStill : ("file://" + rawStill)) : ""
                                 }
-                                Column {
-                                    width: parent.width - 120
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 2
-                                    Text {
-                                        width: parent.width
-                                        text: String(modelData.title || "未命名影片")
-                                        color: walletView.rlInk
-                                        font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
-                                        elide: Text.ElideRight
-                                    }
-                                    Text {
-                                        width: parent.width
-                                        text: (String(modelData.watchedAt || "").slice(0, 10) || "无日期")
-                                              + "  ·  " + String(modelData.materialTheme || "classic")
-                                              + (String(modelData.note || "").length > 0 ? ("  ·  " + String(modelData.note)) : "")
-                                        color: walletView.rlMuted
-                                        font.family: Theme.fontMono; font.pixelSize: 10
-                                        elide: Text.ElideRight
-                                    }
+                                Rectangle {
+                                    visible: !rowThumb.ready
+                                    anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                                    width: 4
+                                    color: walletView.rlAccent
+                                }
+                            }
+
+                            Column {
+                                width: Math.max(80, parent.width - 72 - 64 - 18 - 36)
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 3
+                                Text {
+                                    width: parent.width
+                                    text: String(modelData.title || "未命名影片")
+                                    color: walletView.rlInk
+                                    font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
                                 }
                                 Text {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: "★".repeat(Math.max(1, Math.min(5, Number(modelData.rating || 5))))
-                                    color: walletView.rlAccent
-                                    font.pixelSize: 11
+                                    width: parent.width
+                                    text: (String(modelData.watchedAt || "").slice(0, 10) || "无日期")
+                                          + "  ·  " + String(modelData.materialTheme || "classic")
+                                          + (String(modelData.note || "").length > 0 ? ("  ·  " + String(modelData.note)) : "")
+                                    color: walletView.rlMuted
+                                    font.family: Theme.fontMono; font.pixelSize: 10
+                                    elide: Text.ElideRight
                                 }
                             }
-                            MouseArea {
-                                id: rowMa
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    walletView.focusedIndex = index
-                                    walletView.openPoker(modelData, walletView.filteredTickets.length - index)
-                                }
+
+                            Text {
+                                width: 64
+                                horizontalAlignment: Text.AlignRight
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "★".repeat(Math.max(1, Math.min(5, Number(modelData.rating || 5))))
+                                color: walletView.rlAccent
+                                font.pixelSize: 11
+                            }
+
+                            VectorIcon {
+                                name: "chevron-right"; size: 14
+                                color: walletView.rlMuted
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+                        MouseArea {
+                            id: rowMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                walletView.focusedIndex = index
+                                walletView.openPoker(modelData, walletView.filteredTickets.length - index)
                             }
                         }
                     }
@@ -1207,6 +1272,7 @@ Item {
             x: walletView.width; y: 0
             width: walletView.width
             height: walletView.height
+            topInset: 54
             visible: walletView.swipeOffsetX < -1
             wallActive: walletView.visible && walletView.pageIndex === 1 && !walletView.swipeDragging && !walletView.showcaseOpen
 

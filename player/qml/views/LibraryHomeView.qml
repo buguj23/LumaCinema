@@ -121,6 +121,30 @@ Item {
         var s = String(p)
         return s.indexOf("/") === 0 ? ("file://" + s) : s
     }
+    function heroMetaLine(it) {
+        if (!it) return ""
+        var parts = []
+        if (it.year && Number(it.year) > 1900) parts.push(String(it.year))
+        var dur = Number(it.durationSec || 0)
+        if (dur >= 60) {
+            var mins = Math.round(dur / 60)
+            var h = Math.floor(mins / 60), m = mins % 60
+            parts.push(h > 0 ? (h + "h" + (m > 0 ? (" " + m + "m") : "")) : (m + "m"))
+        }
+        var badges = it.badges || []
+        var res = "", codec = "", audio = ""
+        for (let i = 0; i < badges.length; ++i) {
+            var b = String(badges[i]).toUpperCase()
+            if (!res && (b === "4K" || b === "2160P" || b === "1080P" || b === "720P")) res = (b === "2160P" ? "4K" : b)
+            if (!codec && (b === "HEVC" || b === "AV1" || b === "AVC" || b === "H.265" || b === "H.264")) codec = (b === "H.265" ? "HEVC" : (b === "H.264" ? "AVC" : b))
+            if (!audio && (b === "ATMOS" || b === "TRUEHD" || b === "FLAC" || b === "DTS")) audio = (b === "TRUEHD" ? "TrueHD" : (b === "FLAC" ? "Hi-Res" : "Dolby Atmos"))
+        }
+        if (!res && it.container) res = String(it.container).toUpperCase()
+        if (res) parts.push(res)
+        if (codec) parts.push(codec)
+        if (audio) parts.push(audio)
+        return parts.join(" · ")
+    }
 
     readonly property var rawItems: {
         var _a = Hub.libraryItems, _b = Hub.libraryModel.count, _c = Hub.libraryModel.sortBy, _d = Hub.libraryModel.sortAsc
@@ -292,9 +316,9 @@ Item {
                         options: libView.filterOptions
                         current: libView.activeFilter
                         accent: libView.rAccent
-                        ink: libView.rInk
-                        paper: libView.rlPaper
-                        lineColor: libView.rLine
+                        ink: Theme.darkMode ? "#e8e6e0" : "#2b2822"
+                        paper: Theme.darkMode ? "#101216" : "#f6f3ec"
+                        lineColor: Theme.darkMode ? "#24ffffff" : "#24181612"
                         darkTextOnAccent: Theme.darkMode
                         onPicked: function(fid) { libView.activeFilter = fid; libView.filterChanged(fid) }
                     }
@@ -313,8 +337,9 @@ Item {
                     anchors.bottom: parent.bottom; anchors.bottomMargin: 34
                     z: 12
                     readonly property real maxTitleW: Math.max(180, Math.min(620, libView.width * 0.46))
-                    width: heroTitle.width
-                    height: heroTitle.height + playRow.height + 14
+                    readonly property string metaText: libView.heroMetaLine(libView.selectedItem)
+                    width: Math.max(heroTitle.width, metaTxt.width)
+                    height: heroTitle.height + (metaTxt.visible ? (metaTxt.height + 6) : 0) + 14 + playRow.height
 
                     Text {
                         id: heroTitle
@@ -322,17 +347,30 @@ Item {
                         width: Math.min(implicitWidth, parent.maxTitleW)
                         text: libView.selectedItem ? String(libView.selectedItem.title || "") : "片库空空如也"
                         color: libView.rInk
-                        font.family: "Noto Serif CJK SC"
+                        font.family: Theme.fontSerif
                         font.pixelSize: Math.min(38, Math.max(24, Math.round(libView.width * 0.027)))
                         font.weight: Font.DemiBold
                         font.letterSpacing: -0.4
                         elide: Text.ElideRight
                     }
 
+                    Text {
+                        id: metaTxt
+                        anchors.left: parent.left
+                        anchors.top: heroTitle.bottom; anchors.topMargin: 6
+                        visible: parent.metaText.length > 0
+                        text: parent.metaText
+                        color: Qt.rgba(libView.rInk.r, libView.rInk.g, libView.rInk.b, 0.72)
+                        font.family: Theme.fontSans
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                        font.letterSpacing: 0.4
+                    }
+
                     Row {
                         id: playRow
                         anchors.left: parent.left
-                        anchors.top: heroTitle.bottom; anchors.topMargin: 14
+                        anchors.top: metaTxt.visible ? metaTxt.bottom : heroTitle.bottom; anchors.topMargin: 14
                         spacing: 10
 
                         Rectangle {
@@ -364,22 +402,6 @@ Item {
                             VectorIcon { anchors.centerIn: parent; name: "info"; size: 16; color: libView.rInk }
                             MouseArea { id: infoMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: libView.openActiveArchive() }
                         }
-                    }
-                }
-
-                // Bottom-right: keep only theme toggle circle (gallery stepper, board & scroll-down buttons removed)
-                Rectangle {
-                    anchors.right: parent.right; anchors.rightMargin: 34
-                    anchors.bottom: parent.bottom; anchors.bottomMargin: 34
-                    z: 12
-                    width: 40; height: 40; radius: 20
-                    color: themeCircleMa.containsMouse ? libView.rAccent : Qt.rgba(libView.rlPaper.r, libView.rlPaper.g, libView.rlPaper.b, 0.72)
-                    border.width: 1; border.color: themeCircleMa.containsMouse ? libView.rAccent : libView.rLine
-                    VectorIcon { anchors.centerIn: parent; name: Theme.darkMode ? "sun" : "moon"; size: 16; color: themeCircleMa.containsMouse ? "#11181b" : libView.rInk }
-                    MouseArea {
-                        id: themeCircleMa
-                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: libView.toggleTheme()
                     }
                 }
             }
@@ -490,6 +512,13 @@ Item {
                         Row {
                             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                             spacing: 8
+                            IconButton {
+                                iconName: "layers"
+                                compact: true
+                                buttonHeight: 32
+                                tooltip: "切回经典视图"
+                                onClicked: libView.switchToLegacy()
+                            }
                             Rectangle {
                                 width: 32; height: 32; radius: 16
                                 color: libView.sortMenuOpen ? libView.rAccent : "transparent"
@@ -593,59 +622,79 @@ Item {
                         }
                     }
 
-                    // Cinema ticket stills — pure image strip (no captions)
-                    Row {
+                    // Cinema ticket stills — explicit section header + 16:9 12px-rounded strip
+                    Column {
                         width: parent.width
-                        spacing: 18
+                        spacing: 12
                         visible: libView.allTickets.length > 0
 
-                        Repeater {
-                            model: libView.allTickets
-                            delegate: Rectangle {
-                                required property var modelData
-                                width: (parent.width - 4 * 18) / 5
-                                height: width * 0.56
-                                radius: 12
-                                clip: true
-                                color: libView.rSurface
+                        Row {
+                            spacing: 10
+                            Text {
+                                text: "观影票根"
+                                color: libView.rInk
+                                font.family: Theme.fontSans; font.pixelSize: 16; font.weight: Font.DemiBold
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: libView.allTickets.length + " 张收藏静帧 · 点击装裱"
+                                color: libView.rMuted
+                                font.family: Theme.fontSans; font.pixelSize: 12
+                            }
+                        }
 
-                                Image {
-                                    anchors.fill: parent
-                                    source: modelData.stillPath ? libView.localArt(modelData.stillPath) : ""
-                                    fillMode: Image.PreserveAspectCrop
-                                    asynchronous: true
-                                    scale: tkMa.containsMouse ? 1.05 : 1.0
-                                    Behavior on scale { NumberAnimation { duration: 260; easing.type: Easing.OutQuint } }
-                                }
-                                MouseArea {
-                                    id: tkMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        homeTicketShowcaseLoader.pendingTicket = modelData
-                                        homeTicketShowcaseLoader.pendingSerial = 1
-                                        if (libView.showcaseOverlayItem) libView.showcaseOverlayItem.present(modelData, 1)
-                                        else homeTicketShowcaseLoader.active = true
+                        Row {
+                            width: parent.width
+                            spacing: 18
+
+                            Repeater {
+                                model: libView.allTickets.slice(0, 5)
+                                delegate: Rectangle {
+                                    id: tkCard
+                                    required property var modelData
+                                    width: (parent.width - 4 * 18) / 5
+                                    height: Math.round(width * 9 / 16)
+                                    radius: 12
+                                    clip: true
+                                    color: libView.rSurface
+                                    border.width: 1
+                                    border.color: tkMa.containsMouse ? Qt.rgba(libView.rAccent.r, libView.rAccent.g, libView.rAccent.b, 0.6) : Theme.cardRim
+
+                                    Item {
+                                        anchors.fill: parent
+                                        scale: tkMa.containsMouse ? 1.04 : 1.0
+                                        Behavior on scale { NumberAnimation { duration: 260; easing.type: Easing.OutQuint } }
+                                        RoundedImage {
+                                            anchors.fill: parent
+                                            source: tkCard.modelData.stillPath ? libView.localArt(tkCard.modelData.stillPath) : ""
+                                            radius: 12
+                                            maxDecodeWidth: 480
+                                        }
+                                    }
+                                    MouseArea {
+                                        id: tkMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            homeTicketShowcaseLoader.pendingTicket = tkCard.modelData
+                                            homeTicketShowcaseLoader.pendingSerial = 1
+                                            if (libView.showcaseOverlayItem) libView.showcaseOverlayItem.present(tkCard.modelData, 1)
+                                            else homeTicketShowcaseLoader.active = true
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Quiet footer
+                    // Quiet footer (only shown when more posters remain)
                     Item {
                         width: parent.width
-                        height: 24
+                        visible: libView.shownItems.length < libView.filteredItems.length
+                        height: visible ? 24 : 0
                         Text {
                             anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                            text: libView.shownItems.length < libView.filteredItems.length ? "更多 +" : ""
+                            text: "加载更多影片 (" + libView.shownItems.length + " / " + libView.filteredItems.length + ") +"
                             color: libView.rMuted; font.pixelSize: 12
                             MouseArea { anchors.fill: parent; anchors.margins: -8; cursorShape: Qt.PointingHandCursor; onClicked: libView.displayLimit += 36 }
-                        }
-                        Text {
-                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                            text: "切回经典"
-                            color: libView.rMuted
-                            font.family: Theme.fontSans; font.pixelSize: 11
-                            MouseArea { anchors.fill: parent; anchors.margins: -10; cursorShape: Qt.PointingHandCursor; onClicked: libView.switchToLegacy() }
                         }
                     }
                 }

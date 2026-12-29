@@ -10,6 +10,7 @@ Item {
     signal playQueue(var items, int startIdx)
     signal posterContextMenuRequested(real gx, real gy, var item)
     signal confirmDeleteMedia(string path, string title)
+    signal browseLibraryRequested()
     property var selectedDetail: null
     property bool detailWarmed: false
     readonly property bool detailOpen: selectedDetail !== null
@@ -65,19 +66,47 @@ Item {
             Item {
                 visible: Hub.favoriteItems.length === 0
                 width: parent.width
-                height: 240
+                height: Math.max(380, favView.height - 170)
                 Rectangle {
-                    anchors.left: parent.left; anchors.right: parent.right
-                    anchors.leftMargin: favView.symmetricSidePad; anchors.rightMargin: favView.symmetricSidePad
-                    anchors.verticalCenter: parent.verticalCenter
-                    height: 172; radius: 14
-                    color: Theme.darkMode ? "#8812151b" : Theme.bgRaised
-                    border.width: 1; border.color: Theme.borderSubtle
+                    anchors.centerIn: parent
+                    width: Math.min(460, parent.width - favView.symmetricSidePad * 2)
+                    height: favEmptyCol.implicitHeight + 56
+                    radius: 16
+                    color: Theme.darkMode ? "#d414171e" : Theme.bgRaised
+                    border.width: 1; border.color: Theme.cardRim
+
                     Column {
-                        anchors.centerIn: parent; spacing: 8
-                        VectorIcon { anchors.horizontalCenter: parent.horizontalCenter; name: "heart"; size: 28; color: Theme.ink3 }
-                        Text { anchors.horizontalCenter: parent.horizontalCenter; text: "尚未收藏任何影片"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
-                        Text { anchors.horizontalCenter: parent.horizontalCenter; text: "在片库悬停任意海报并点击爱心，即可加入收藏。"; color: Theme.ink3; font.pixelSize: 12 }
+                        id: favEmptyCol
+                        anchors.centerIn: parent
+                        width: parent.width - 40
+                        spacing: 10
+                        Rectangle {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: 56; height: 56; radius: 28
+                            color: Theme.uiAccentSoft
+                            VectorIcon { anchors.centerIn: parent; name: "heart"; size: 26; color: Theme.uiAccent }
+                        }
+                        Item { width: 1; height: 2 }
+                        Text { anchors.horizontalCenter: parent.horizontalCenter; text: "尚未收藏任何影片"; color: Theme.ink1; font.pixelSize: 17; font.weight: Font.DemiBold }
+                        Text {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: parent.width
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            text: "在放映厅或网格视图中点击海报上的爱心，\n喜欢的影片会整齐收纳在这里。"
+                            color: Theme.ink3; font.pixelSize: 12; lineHeight: 1.4
+                        }
+                        Item { width: 1; height: 4 }
+                        Item {
+                            width: parent.width; height: 34
+                            Row {
+                                anchors.centerIn: parent; spacing: 10
+                                IconButton {
+                                    iconName: "heart"; label: "去放映厅浏览"; compact: true; accentFilled: true; buttonHeight: 34
+                                    onClicked: favView.browseLibraryRequested()
+                                }
+                            }
+                        }
                     }
                 }
             }

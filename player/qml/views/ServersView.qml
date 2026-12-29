@@ -92,13 +92,9 @@ Item {
 
             Rectangle {
                 anchors.fill: parent; radius: 14
-                color: Theme.darkMode ? "#cc13161c" : Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
-
-                Rectangle {
-                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                    anchors.leftMargin: 16; anchors.rightMargin: 16; anchors.topMargin: 1
-                    height: 1; color: Theme.darkMode ? "#24ffffff" : "#40ffffff"
-                }
+                color: Theme.darkMode ? "#cc13161c" : Theme.bgRaised
+                border.width: 1
+                border.color: Theme.cardRim
 
                 Column {
                     id: addCol
@@ -127,7 +123,7 @@ Item {
                         width: parent.width; spacing: 8
                         Rectangle {
                             width: Math.min(180, parent.width * 0.28); height: 36; radius: 8; color: Theme.fieldBg
-                            border.width: 1; border.color: nameInput.activeFocus ? Theme.accent : Theme.borderSubtle
+                            border.width: 1; border.color: nameInput.activeFocus ? Theme.uiAccent : Theme.borderSubtle
                             TextInput {
                                 id: nameInput
                                 anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 12; clip: true
@@ -139,7 +135,7 @@ Item {
                         }
                         Rectangle {
                             width: parent.width - Math.min(180, parent.width * 0.28) - 8; height: 36; radius: 8; color: Theme.fieldBg
-                            border.width: 1; border.color: urlInput.activeFocus ? Theme.accent : Theme.borderSubtle
+                            border.width: 1; border.color: urlInput.activeFocus ? Theme.uiAccent : Theme.borderSubtle
                             TextInput {
                                 id: urlInput
                                 anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11; clip: true
@@ -156,46 +152,62 @@ Item {
                         }
                     }
 
-                    Row {
-                        width: parent.width; spacing: 8
-                        Rectangle {
-                            visible: serversView.selectedProto === "webdav" || serversView.selectedProto === "jellyfin" || serversView.selectedProto === "emby"
-                            width: Math.min(180, parent.width * 0.28); height: 36; radius: 8; color: Theme.fieldBg
-                            border.width: 1; border.color: userInput.activeFocus ? Theme.accent : Theme.borderSubtle
-                            TextInput {
-                                id: userInput
-                                anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 12; clip: true
-                                activeFocusOnTab: true
-                                Accessible.role: Accessible.EditableText
-                                Accessible.name: "服务器用户名"
-                                Text { visible: userInput.text.length === 0; text: "用户名（可选）"; color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                    Column {
+                        width: parent.width
+                        spacing: 10
+                        Row {
+                            width: parent.width; spacing: 8
+                            readonly property bool hasUser: serversView.selectedProto !== "http"
+                            Rectangle {
+                                visible: parent.hasUser
+                                width: Math.min(240, parent.width * 0.3); height: 36; radius: 8; color: Theme.fieldBg
+                                border.width: 1; border.color: userInput.activeFocus ? Theme.uiAccent : Theme.cardRim
+                                TextInput {
+                                    id: userInput
+                                    anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 12; clip: true
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.EditableText
+                                    Accessible.name: "服务器用户名"
+                                    Text { visible: userInput.text.length === 0; text: "用户名（可选）"; color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                                }
                             }
-                        }
-                        Rectangle {
-                            visible: serversView.selectedProto !== "http"
-                            width: Math.max(120, parent.width - Math.min(180, parent.width * 0.28) - 122); height: 36; radius: 8; color: Theme.fieldBg
-                            border.width: 1; border.color: secretInput.activeFocus ? Theme.accent : Theme.borderSubtle
-                            TextInput {
-                                id: secretInput
-                                anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11; clip: true
-                                echoMode: TextInput.Password
-                                activeFocusOnTab: true
-                                Accessible.role: Accessible.EditableText
-                                Accessible.name: serversView.selectedProto === "webdav" ? "服务器密码" : "API Key 或 Access Token"
-                                Text {
-                                    visible: secretInput.text.length === 0
-                                    text: serversView.selectedProto === "webdav" ? "密码（支持 Basic Auth）" : "API Key / Access Token"
-                                    color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter
+                            Rectangle {
+                                visible: serversView.selectedProto !== "http"
+                                width: Math.max(120, parent.width - (parent.hasUser ? Math.min(240, parent.width * 0.3) + 8 : 0)); height: 36; radius: 8; color: Theme.fieldBg
+                                border.width: 1; border.color: secretInput.activeFocus ? Theme.uiAccent : Theme.cardRim
+                                TextInput {
+                                    id: secretInput
+                                    anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.family: Theme.fontMono; font.pixelSize: 11; clip: true
+                                    echoMode: TextInput.Password
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.EditableText
+                                    Accessible.name: serversView.selectedProto === "webdav" ? "服务器密码" : "API Key 或 Access Token"
+                                    Text {
+                                        visible: secretInput.text.length === 0
+                                        text: serversView.selectedProto === "webdav" ? "密码（支持 Basic Auth）" : "API Key / Access Token"
+                                        color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter
+                                    }
                                 }
                             }
                         }
-                        IconButton {
-                            iconName: "plus"; label: "测试并保存"; compact: true; accentFilled: true
-                            enabled: urlInput.text.trim().length > 0
-                            anchors.verticalCenter: parent.verticalCenter
-                            onClicked: {
-                                if (urlInput.text.trim().length > 0) {
-                                    Hub.addRemoteSource(nameInput.text, serversView.selectedProto, urlInput.text, userInput.text, secretInput.text)
+                        Item {
+                            width: parent.width
+                            height: 32
+                            Text {
+                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(0, parent.width - saveBtn.implicitWidth - 16)
+                                text: "填写地址后自动连通性测试并写入媒体源"
+                                color: Theme.ink3; font.pixelSize: 11; elide: Text.ElideRight
+                            }
+                            IconButton {
+                                id: saveBtn
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                iconName: "plus"; label: "测试并保存"; compact: true; accentFilled: true; buttonHeight: 32
+                                enabled: urlInput.text.trim().length > 0
+                                onClicked: {
+                                    if (urlInput.text.trim().length > 0) {
+                                        Hub.addRemoteSource(nameInput.text, serversView.selectedProto, urlInput.text, userInput.text, secretInput.text)
+                                    }
                                 }
                             }
                         }
@@ -354,10 +366,12 @@ Item {
                             readonly property bool hasPoster: !!(modelData.posterUrl && (String(browseRow.modelData.posterUrl).indexOf("http://") === 0 || String(browseRow.modelData.posterUrl).indexOf("https://") === 0))
                             width: Math.max(0, ListView.view.width); height: hasPoster ? 48 : 38; radius: 8
                             color: rMa.containsMouse ? Theme.bgControl : "transparent"
+                            border.width: rMa.containsMouse ? 1 : 0
+                            border.color: Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.25)
 
                             Row {
                                 anchors.left: parent.left; anchors.leftMargin: 10; anchors.verticalCenter: parent.verticalCenter
-                                width: parent.width - 138; spacing: 10
+                                width: parent.width - 156; spacing: 10
                                 Item {
                                     width: browseRow.hasPoster ? 28 : 18
                                     height: browseRow.hasPoster ? 38 : 18
@@ -369,20 +383,29 @@ Item {
                                         source: browseRow.hasPoster ? String(browseRow.modelData.posterUrl) : ""
                                         maxDecodeWidth: 96
                                     }
-                                    VectorIcon { visible: !remThumb.visible; anchors.centerIn: parent; name: browseRow.modelData.isDir ? "folder" : "play"; size: 14; color: browseRow.modelData.isDir ? Theme.badgeHdr : Theme.accent }
+                                    VectorIcon { visible: !remThumb.visible; anchors.centerIn: parent; name: browseRow.modelData.isDir ? "folder" : "play"; size: 15; color: browseRow.modelData.isDir ? Theme.uiAccent : Theme.ink3 }
                                 }
                                 Text { text: browseRow.modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 38; anchors.verticalCenter: parent.verticalCenter }
                             }
-                            Text {
-                                visible: !browseRow.modelData.isDir && ((browseRow.modelData.durationSec || 0) > 1 || (browseRow.modelData.sizeBytes || 0) > 0)
-                                anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
-                                text: {
-                                    var p = []
-                                    if ((browseRow.modelData.durationSec || 0) > 1) p.push(Theme.formatTime(browseRow.modelData.durationSec))
-                                    if ((browseRow.modelData.sizeBytes || 0) > 0) p.push(Theme.formatSize(browseRow.modelData.sizeBytes))
-                                    return p.join(" · ")
+                            Row {
+                                anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter
+                                spacing: 6
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: {
+                                        if (browseRow.modelData.isDir) return "目录"
+                                        var p = []
+                                        if ((browseRow.modelData.durationSec || 0) > 1) p.push(Theme.formatTime(browseRow.modelData.durationSec))
+                                        if ((browseRow.modelData.sizeBytes || 0) > 0) p.push(Theme.formatSize(browseRow.modelData.sizeBytes))
+                                        return p.join(" · ")
+                                    }
+                                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
                                 }
-                                color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                                VectorIcon {
+                                    visible: browseRow.modelData.isDir
+                                    name: "chevron-right"; size: 14; color: rMa.containsMouse ? Theme.uiAccent : Theme.ink3
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
                             }
                             MouseArea {
                                 id: rMa
@@ -493,19 +516,49 @@ Item {
                         delegate: Rectangle {
                             id: rectangleObj495
                             required property var modelData
-                            width: Math.max(0, ListView.view.width); height: 38; radius: 8
+                            readonly property int bookmarkCount: {
+                                if (!modelData.isDir) return -1
+                                var bms = Hub.folderBookmarks || []
+                                for (var i = 0; i < bms.length; ++i) {
+                                    if (String(bms[i].path || "") === String(modelData.path || "") && bms[i].itemCount !== undefined)
+                                        return Number(bms[i].itemCount)
+                                }
+                                return -1
+                            }
+                            width: Math.max(0, ListView.view.width); height: 40; radius: 8
                             color: rowMa.containsMouse ? Theme.bgControl : "transparent"
+                            border.width: rowMa.containsMouse ? 1 : 0
+                            border.color: Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.25)
 
                             Row {
                                 anchors.left: parent.left; anchors.leftMargin: 10; anchors.verticalCenter: parent.verticalCenter
-                                width: parent.width - 104; spacing: 10
-                                VectorIcon { name: rectangleObj495.modelData.isDir ? "folder" : "play"; size: 14; color: rectangleObj495.modelData.isDir ? Theme.badgeHdr : Theme.accent; anchors.verticalCenter: parent.verticalCenter }
-                                Text { text: rectangleObj495.modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 26; anchors.verticalCenter: parent.verticalCenter }
+                                width: parent.width - 178; spacing: 10
+                                VectorIcon { name: rectangleObj495.modelData.isDir ? "folder" : "play"; size: 15; color: rectangleObj495.modelData.isDir ? Theme.uiAccent : Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
+                                Text { text: rectangleObj495.modelData.name; color: Theme.ink1; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 28; anchors.verticalCenter: parent.verticalCenter }
                             }
-                            Text {
-                                visible: !rectangleObj495.modelData.isDir
-                                anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
-                                text: Theme.formatSize(rectangleObj495.modelData.sizeBytes); color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                            Row {
+                                anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter
+                                spacing: 6
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: rectangleObj495.modelData.isDir
+                                          ? (rectangleObj495.bookmarkCount >= 0 ? (rectangleObj495.bookmarkCount + " 部影片") : "文件夹")
+                                          : Theme.formatSize(rectangleObj495.modelData.sizeBytes)
+                                    color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11
+                                }
+                                IconButton {
+                                    visible: rectangleObj495.modelData.isDir
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    iconName: "refresh"; compact: true; tooltip: "扫描此目录入库"
+                                    opacity: rowMa.containsMouse ? 1.0 : 0.0
+                                    enabled: rowMa.containsMouse
+                                    onClicked: Hub.scanFolder(rectangleObj495.modelData.path)
+                                }
+                                VectorIcon {
+                                    visible: rectangleObj495.modelData.isDir
+                                    name: "chevron-right"; size: 14; color: rowMa.containsMouse ? Theme.uiAccent : Theme.ink3
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
                             }
                             MouseArea {
                                 id: rowMa

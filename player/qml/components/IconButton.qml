@@ -14,6 +14,9 @@ Item {
     property bool active: false
     property bool compact: false
     property bool accentFilled: false
+    property bool secondaryAccent: false
+    property bool danger: false
+    property bool iconFilled: false
     property bool outlined: false
     property bool onDarkSurface: false
     property bool fullWidth: false
@@ -50,11 +53,14 @@ Item {
     Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
 
     readonly property color fgColor: {
-        if (btn.accentFilled) return Theme.accentFg
+        if (btn.accentFilled) return Theme.uiAccentFg
+        if (btn.danger) return Theme.dangerSoft
+        if (btn.secondaryAccent) return Theme.uiAccent
         if (btn.onDarkSurface) {
-            return btn.active ? "#ffffff" : (ma.containsMouse ? "#ffffff" : "#e6eaf2")
+            if (btn.active) return Theme.uiAccent
+            return ma.containsMouse ? "#ffffff" : "#e6eaf2"
         }
-        if (btn.active) return Theme.accent
+        if (btn.active) return Theme.uiAccent
         return Theme.ink1
     }
 
@@ -89,25 +95,35 @@ Item {
             radius: Theme.radiusControl
             color: {
                 if (btn.accentFilled) {
-                    if (ma.pressed) return Qt.darker(Theme.accent, 1.06)
-                    return ma.containsMouse ? Qt.lighter(Theme.accent, 1.08) : Theme.accent
+                    if (ma.pressed) return Qt.darker(Theme.uiAccent, 1.06)
+                    return ma.containsMouse ? Qt.lighter(Theme.uiAccent, 1.08) : Theme.uiAccent
+                }
+                if (btn.danger) {
+                    if (ma.pressed || ma.containsMouse) return Qt.rgba(Theme.dangerSoft.r, Theme.dangerSoft.g, Theme.dangerSoft.b, btn.onDarkSurface ? 0.18 : 0.12)
+                    return btn.outlined ? (btn.onDarkSurface ? "#10ffffff" : Theme.bgRaised) : "transparent"
+                }
+                if (btn.secondaryAccent) {
+                    return Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, ma.containsMouse ? 0.26 : 0.17)
                 }
                 if (btn.onDarkSurface) {
-                    if (btn.active) return "#3e3b82f6"
+                    if (btn.active) return Theme.uiAccentSoft
                     if (ma.pressed) return "#2effffff"
                     if (ma.containsMouse) return "#1effffff"
-                    return btn.outlined ? "#14ffffff" : "transparent"
+                    return btn.outlined ? "#10ffffff" : "transparent"
                 }
-                if (btn.active) return Theme.accentSoft
+                if (btn.active) return Theme.uiAccentSoft
                 if (ma.pressed) return Theme.bgControlHover
                 if (ma.containsMouse) return Theme.bgControl
                 return btn.outlined ? Theme.bgRaised : "transparent"
             }
-            border.width: btn.activeFocus ? 1.5 : (((btn.active && !btn.accentFilled) || btn.outlined) ? 1 : 0)
+            border.width: btn.activeFocus ? 1.5 : (((btn.active && !btn.accentFilled) || btn.outlined || btn.secondaryAccent) ? 1 : 0)
             border.color: {
-                if (btn.activeFocus) return btn.onDarkSurface ? "#93c5fd" : Theme.accent
-                if (btn.active && !btn.accentFilled) return btn.onDarkSurface ? "#7c60a5fa" : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.34)
-                return btn.onDarkSurface ? "#28ffffff" : Theme.borderSubtle
+                if (btn.activeFocus) return Theme.uiAccent
+                if (btn.danger) return Qt.rgba(Theme.dangerSoft.r, Theme.dangerSoft.g, Theme.dangerSoft.b, btn.outlined || ma.containsMouse ? 0.28 : 0.0)
+                if (btn.secondaryAccent) return Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.38)
+                if (btn.active && !btn.accentFilled) return Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.38)
+                if (btn.outlined) return btn.onDarkSurface ? Theme.cardRim : Theme.borderSubtle
+                return "transparent"
             }
 
             Behavior on color { ColorAnimation { duration: Theme.durFast } }
@@ -124,6 +140,7 @@ Item {
                 visible: btn.iconName.length > 0
                 name: btn.iconName
                 color: btn.fgColor
+                filled: btn.iconFilled || (btn.iconName === "heart" && btn.active)
                 size: btn.compact ? 14 : 16
                 anchors.verticalCenter: parent.verticalCenter
             }

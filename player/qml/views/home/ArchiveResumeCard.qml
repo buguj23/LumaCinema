@@ -47,7 +47,7 @@ Item {
     // Soft ambient shadow
     Rectangle {
         anchors.fill: artBox
-        radius: 16
+        radius: 12
         color: "transparent"
         border.width: 1
         border.color: card.accentColor
@@ -63,7 +63,7 @@ Item {
         ArtImage {
             width: parent.width
             height: parent.height
-            radius: 16
+            radius: 12
             maxDim: 1200
             source: card.artSource
             skeletonColor: card.bgColor === "#e8e5e1" ? "#dcd8cf" : "#20292d"
@@ -75,7 +75,7 @@ Item {
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
             height: Math.round(parent.height * 0.56)
-            radius: 16
+            radius: 12
             gradient: Gradient {
                 GradientStop { position: 0.0; color: "#00000000" }
                 GradientStop { position: 0.45; color: "#66000000" }
@@ -86,7 +86,7 @@ Item {
         // Hairline border (Folia Hairline / Fladder defaultPosterDecoration)
         Rectangle {
             anchors.fill: parent
-            radius: 16
+            radius: 12
             color: "transparent"
             border.width: 1
             border.color: Theme.darkMode ? "#2effffff" : "#1a000000"
