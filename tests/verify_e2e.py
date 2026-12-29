@@ -733,10 +733,10 @@ def main() -> int:
         for _ in range(30):
             status = unix_rpc(str(verify_sock), "player_command", {"action": "status"})["result"]
             evidence["measurements"]["calibrationPlayerStatus"] = status
-            if status["hasMedia"] and status["paused"] and status["duration"] > 0 and status["currentPath"] == str(fixtures["ab"]):
+            if status["hasMedia"] and status["hasVideoFrame"] and status["paused"] and status["duration"] > 0 and status["currentPath"] == str(fixtures["ab"]):
                 break
             time.sleep(0.1)
-        assert status["hasMedia"] and status["paused"] and status["duration"] > 0 and status["currentPath"] == str(fixtures["ab"]), status
+        assert status["hasMedia"] and status["hasVideoFrame"] and status["paused"] and status["duration"] > 0 and status["currentPath"] == str(fixtures["ab"]), status
 
         unix_rpc(str(verify_sock), "player_command", {"action": "tone_mode", "mode": "standard"})
         unix_rpc(str(verify_sock), "player_command", {"action": "ab_split", "enabled": True, "pos": 0.5})
@@ -892,6 +892,11 @@ def main() -> int:
                     evidence["pipeline"] = unix_rpc(str(verify_sock), "pipeline_json", {}, timeout=2.0)["result"]
                 except (OSError, ValueError, KeyError) as error:
                     evidence["pipelineCaptureError"] = type(error).__name__
+            print("Failure rendering evidence: " + json.dumps({
+                "player": evidence["measurements"].get("calibrationPlayerStatus"),
+                "video": evidence.get("pipeline", {}).get("video"),
+                "process": evidence.get("pipeline", {}).get("process"),
+            }, sort_keys=True), flush=True)
         if ARTIFACTS_DIR is not None:
             (ARTIFACTS_DIR / "measurements.json").write_text(
                 json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
@@ -905,6 +910,7 @@ def main() -> int:
                 ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
                 for png in verify_out.glob("*.png"):
                     shutil.copy2(png, ARTIFACTS_DIR / png.name)
+                shutil.copy2(player_stderr_path, ARTIFACTS_DIR / "player.stderr.log")
         for p in (player_proc, hub_proc):
             if p is not None and p.poll() is None:
                 p.terminate()

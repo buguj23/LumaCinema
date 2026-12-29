@@ -252,6 +252,9 @@ jobs:
       - name: Run Headless E2E Verification (Xvfb + PipeWire null sink + D-Bus + llvmpipe)
         env:
           LUMA_E2E_MAX_P50_FRAME_MS: '250'
+          LUMA_MPV_LOG: '1'
+          QSG_INFO: '1'
+          MESA_DEBUG: 'context'
           LUMA_E2E_ARTIFACTS_DIR: tests/artifacts/e2e
           LUMA_PLAYER_BIN: '${{ github.workspace }}/build/player/luma-cinema'
         run: |

@@ -362,3 +362,11 @@ leaving the same diagnostic permanently -1 in normal verification mode. The
 shared report now subscribes independently of that mode, and full E2E requires
 an observed timestamp. This is startup-to-first-render telemetry, not measured
 display latency. Qt builds and runtime checks remain cloud gates.
+
+Fast run 52606549849 on b26065e fails the nonblack calibration on both Qt
+versions; the earlier Qt 6.12 passes are not proof of a deterministic fix.
+Cross-Distro and Headless pass. Full run-log archives remain downloadable even
+when one Azure artifact-storage endpoint times out. E2E now also emits bounded
+player/render/process evidence in failure logs, retains the fixture player's
+stderr, and enables existing mpv/Qt/Mesa diagnostics in CI. It requires observed
+video dimensions as well as loaded/paused status; pixel thresholds are unchanged.
