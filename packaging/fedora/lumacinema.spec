@@ -91,6 +91,7 @@ cmake -S . -B build-rpm -G Ninja \
     -DCMAKE_INSTALL_PREFIX=%{_prefix} \
     -DCMAKE_INSTALL_LIBDIR=%{_libdir} \
     -DBUILD_TESTING=OFF \
+    -DLUMA_BUILD_AUDIO_PROBE=ON \
     -DENABLE_NVOF_PLUGIN=OFF
 cmake --build build-rpm %{?_smp_mflags}
 
@@ -110,6 +111,11 @@ done
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/io.lumacinema.LumaCinema.desktop
+%if %{with bundled_camilladsp}
+dbus-run-session -- python3 tests/test_camilladsp_route.py \
+    --driver build-rpm/player/luma_camilladsp_integration \
+    --camilladsp "${LUMA_CAMILLADSP_BIN}"
+%endif
 
 %files
 %license LICENSE LICENSES/LGPL-3.0-or-later.txt shaders/presets/UPSTREAM_LICENSES.md

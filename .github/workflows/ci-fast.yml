@@ -172,6 +172,8 @@ jobs:
         run: python3 tests/test_color_math.py
       - name: Vector icon geometry compiler regression tests
         run: python3 tests/test_vector_icons.py
+      - name: PipeWire snapshot and update decoder regression tests
+        run: python3 tests/test_pipewire_snapshot.py
       - name: Python & VapourSynth syntax check
         run: python3 -m py_compile shaders/*.vpy tests/*.py
       - name: Shell script lint (shellcheck + bash -n)

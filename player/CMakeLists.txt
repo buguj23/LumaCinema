@@ -179,6 +179,8 @@ add_library(luma-core STATIC
     src/audio/dsp/AudioDspPipeline.cpp
     src/audio/dsp/CamillaDspManager.hpp
     src/audio/dsp/CamillaDspManager.cpp
+    src/audio/dsp/CamillaPipeWireRoute.hpp
+    src/audio/dsp/CamillaPipeWireRoute.cpp
     src/sync/AvSyncArbiter.hpp
     src/sync/AvSyncArbiter.cpp
     src/sync/CacheBudgetPolicy.hpp
@@ -480,6 +482,16 @@ install(FILES
         DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/lumacinema")
 
 # C++ Unit Tests (CTest)
+option(LUMA_BUILD_AUDIO_PROBE "Build the managed audio integration test driver" OFF)
+if(BUILD_TESTING OR LUMA_BUILD_AUDIO_PROBE)
+    add_executable(luma_camilladsp_integration tests/camilladsp_integration.cpp)
+    target_link_libraries(luma_camilladsp_integration PRIVATE luma-core)
+    if(LUMA_SANITIZER_FLAGS)
+        target_compile_options(luma_camilladsp_integration PRIVATE ${LUMA_SANITIZER_FLAGS})
+        target_link_options(luma_camilladsp_integration PRIVATE ${LUMA_SANITIZER_FLAGS})
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_executable(luma_unit_tests
         tests/unit_tests.cpp

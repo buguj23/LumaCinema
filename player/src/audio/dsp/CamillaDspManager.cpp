@@ -4,6 +4,7 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDebug>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -15,6 +16,7 @@
 #include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QUuid>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -62,6 +64,32 @@ CamillaDspManager::CamillaDspManager(QObject *parent)
     m_pollTimer = new QTimer(this);
     m_pollTimer->setInterval(1500);
     connect(m_pollTimer, &QTimer::timeout, this, &CamillaDspManager::pollTelemetry);
+    m_nodePrefix = QStringLiteral("luma-camilla-%1-%2").arg(QCoreApplication::applicationPid())
+        .arg(QUuid::createUuid().toString(QUuid::Id128));
+    m_routeTimer = new QTimer(this);
+    m_routeTimer->setInterval(100);
+    connect(m_routeTimer, &QTimer::timeout, this, [this] {
+        const auto route = m_route.poll();
+        m_status.routeTargetAvailable = route.targetAvailable;
+        const bool ready = route.ready && m_status.wsConnected && m_proc && m_proc->state() == QProcess::Running;
+        if (!route.error.isEmpty() || (!ready && m_routeElapsed.elapsed() > 5000)) {
+            m_failedYaml = m_runningYaml;
+            const QString error = route.error.isEmpty() ? QStringLiteral("Timed out confirming CamillaDSP PipeWire route") : route.error;
+            stop(false);
+            m_status.lastError = error;
+            m_status.stateString = QStringLiteral("error");
+            emit processError(error);
+            emitStatus();
+            return;
+        }
+        if (m_status.active != ready) {
+            m_status.active = ready;
+            m_status.routeTarget = route.targetName;
+            m_status.stateString = ready ? QStringLiteral("running") : QStringLiteral("connecting");
+            emit latencyChanged(reportedLatencyMs());
+            emitStatus();
+        }
+    });
 }
 
 CamillaDspManager::~CamillaDspManager() {
@@ -145,15 +173,28 @@ QString CamillaDspManager::discoverBinaryPath(const QString &appDirOverride) {
 
 bool CamillaDspManager::probeBinary(const QString &appDirOverride) {
     const QString bin = discoverBinaryPath(appDirOverride);
+    const QFileInfo info(bin);
+    const QString identity = bin + QString::number(info.size()) + QString::number(info.lastModified().toMSecsSinceEpoch());
+    if (identity == m_probeIdentity) return m_status.available;
+    m_probeIdentity = identity;
     m_status.binaryPath = bin;
-    m_status.available = !bin.isEmpty();
+    m_status.available = false;
     m_status.versionString.clear();
-
-    if (m_status.available) {
-        QProcess p;
-        p.start(bin, {QStringLiteral("--version")});
-        if (p.waitForFinished(800) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) {
-            m_status.versionString = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+    m_status.lastError = QStringLiteral("CamillaDSP binary not found; using in-graph DSP");
+    if (!bin.isEmpty()) {
+        QProcess process;
+        process.start(bin, {QStringLiteral("--help")});
+        if (process.waitForFinished(800) && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0) {
+            const QString help = QString::fromUtf8(process.readAllStandardOutput());
+            m_status.versionString = help.section(QLatin1Char('\n'), 0, 0).trimmed();
+            m_status.available = help.contains(QRegularExpression(QStringLiteral("^Capture: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
+                && help.contains(QRegularExpression(QStringLiteral("^Playback: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
+                && help.contains(QRegularExpression(QStringLiteral("^Built with features: [^\r\n]*\\bwebsocket\\b"), QRegularExpression::MultilineOption));
+            m_status.lastError = m_status.available ? QString() : QStringLiteral("CamillaDSP requires PipeWire capture/playback and websocket support");
+        } else {
+            process.kill();
+            process.waitForFinished(250);
+            m_status.lastError = QStringLiteral("CamillaDSP capability probe failed or timed out");
         }
     }
     emitStatus();
@@ -163,6 +204,7 @@ bool CamillaDspManager::probeBinary(const QString &appDirOverride) {
 void CamillaDspManager::setEnabled(bool enabled) {
     if (m_enabled == enabled) return;
     m_enabled = enabled;
+    m_failedYaml.clear();
     if (!m_enabled) {
         stop(false);
     } else if (!m_status.suspendedForBypass && m_hasLastConfig) {
@@ -264,7 +306,7 @@ QString CamillaDspManager::generateConfigYaml(const DspConfigSnapshot &dsp, cons
     } else {
         yaml += QStringLiteral("    type: PipeWire\n");
         yaml += QStringLiteral("    channels: %1\n").arg(channels);
-        yaml += QStringLiteral("    node_name: 'luma-camilladsp-out'\n");
+        yaml += QStringLiteral("    node_name: '%1'\n").arg(escapeYamlSingleQuoted(backend.playbackNodeName));
         yaml += QStringLiteral("    node_description: 'LumaCinema CamillaDSP Output'\n");
         yaml += QStringLiteral("    node_group_name: 'lumacinema-dsp'\n");
         QString pwTarget = backend.playbackTarget.trimmed();
@@ -573,9 +615,6 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
     m_lastDsp = dsp;
     m_lastBackend = backend;
     m_hasLastConfig = true;
-    m_status.captureNodeName = backend.captureNodeName.trimmed().isEmpty()
-                                   ? QStringLiteral("luma-camilladsp-in")
-                                   : backend.captureNodeName.trimmed();
 
     if (!m_enabled || m_status.suspendedForBypass || dsp.bypass) {
         stop(false);
@@ -583,32 +622,42 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
     }
 
     if (!m_status.available && !probeBinary()) {
-        m_status.lastError = QStringLiteral("camilladsp binary not found; falling back to in-graph lavfi DSP");
         emitStatus();
         return false;
     }
-
-    const QString yaml = generateConfigYaml(dsp, backend);
+    CamillaBackendConfig routedBackend = backend;
+    routedBackend.captureNodeName = m_nodePrefix + QStringLiteral("-capture");
+    routedBackend.playbackNodeName = m_nodePrefix + QStringLiteral("-playback");
+    routedBackend.playbackTarget.clear();
+    const QString yaml = generateConfigYaml(dsp, routedBackend);
+    const QString key = yaml + backend.playbackTarget;
+    if (key == m_failedYaml) return false;
     const double delayMs = computeGroupDelayMs(dsp, backend);
     const bool delayChanged = std::abs(delayMs - m_status.computedGroupDelayMs) > 0.05;
     m_status.computedGroupDelayMs = delayMs;
 
-    // Hot-reload in place if already running & connected with same config path
-    if (m_proc && m_proc->state() == QProcess::Running && !m_status.configPath.isEmpty()) {
-        if (writePrivateFile0600(m_status.configPath, yaml.toUtf8())) {
-            if (m_status.wsConnected) {
-                sendWebSocketJson(QByteArrayLiteral("\"Reload\""));
-            }
-            if (delayChanged) emit latencyChanged(m_status.computedGroupDelayMs);
-            emitStatus();
-            return true;
-        }
-    }
+    if (m_proc && m_proc->state() != QProcess::NotRunning && m_runningYaml == key) return true;
 
     stop(false);
+    m_runningYaml = key;
+    if (backend.captureBackend != CamillaCaptureBackend::PipeWire
+        || backend.playbackBackend != AudioBackendKind::PipeWire
+        || !m_route.start(backend.channels, backend.sampleRateHz, backend.playbackTarget,
+                          routedBackend.captureNodeName, routedBackend.playbackNodeName)) {
+        m_failedYaml = key;
+        m_route.stop();
+        m_status.lastError = QStringLiteral("Unable to create managed PipeWire Sink/Source route");
+        emitStatus();
+        return false;
+    }
+    const auto route = m_route.poll();
+    m_status.captureNodeName = route.sinkName;
+    m_status.routeSource = route.sourceName;
 
     const quint16 port = pickEphemeralLoopbackPort();
     if (port == 0) {
+        m_failedYaml = key;
+        m_route.stop();
         m_status.lastError = QStringLiteral("Failed to allocate loopback port for CamillaDSP WebSocket");
         emit processError(m_status.lastError);
         emitStatus();
@@ -621,6 +670,8 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
                                              .arg(QCoreApplication::applicationPid())
                                              .arg(++m_launchGen);
     if (!writePrivateFile0600(cfgPath, yaml.toUtf8())) {
+        m_failedYaml = key;
+        m_route.stop();
         m_status.lastError = QStringLiteral("Failed to write private 0600 CamillaDSP config YAML");
         emit processError(m_status.lastError);
         emitStatus();
@@ -636,6 +687,10 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
     m_proc->setProcessChannelMode(QProcess::SeparateChannels);
 
     connect(m_proc, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
+        m_status.routeTargetAvailable = m_route.poll().targetAvailable;
+        m_failedYaml = m_runningYaml;
+        m_routeTimer->stop();
+        m_route.stop();
         m_wsRetryTimer->stop();
         m_pollTimer->stop();
         resetWebSocket();
@@ -663,6 +718,9 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
 
     connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
         if (err == QProcess::FailedToStart) {
+            m_failedYaml = m_runningYaml;
+            m_routeTimer->stop();
+            m_route.stop();
             m_wsRetryTimer->stop();
             m_pollTimer->stop();
             resetWebSocket();
@@ -688,9 +746,11 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
     };
     m_proc->start(m_status.binaryPath, args);
     m_status.running = true;
-    m_status.active = true;
-    m_status.stateString = QStringLiteral("running");
+    m_status.active = false;
+    m_status.stateString = QStringLiteral("connecting");
     m_wsRetryTimer->start();
+    m_routeElapsed.start();
+    m_routeTimer->start();
     if (delayChanged) emit latencyChanged(m_status.computedGroupDelayMs);
     emitStatus();
     return true;
@@ -714,6 +774,9 @@ void CamillaDspManager::setBypassSuspended(bool suspended) {
 }
 
 void CamillaDspManager::stop(bool waitSynchronously) {
+    m_routeTimer->stop();
+    m_route.stop();
+    m_runningYaml.clear();
     m_wsRetryTimer->stop();
     m_pollTimer->stop();
     if (m_status.wsConnected) {
@@ -887,6 +950,7 @@ void CamillaDspManager::startWebSocketConnect() {
     connect(m_ws, &QTcpSocket::readyRead, this, &CamillaDspManager::onWsReadyRead);
     connect(m_ws, &QTcpSocket::disconnected, this, [this]() {
         m_status.wsConnected = false;
+        m_status.active = false;
         m_wsHandshakeDone = false;
         m_pollTimer->stop();
         if (m_status.running && !m_wsRetryTimer->isActive()) {

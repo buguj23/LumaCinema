@@ -3,8 +3,10 @@
 #include "audio/AudioTypes.hpp"
 #include "audio/dsp/AudioDspPipeline.hpp"
 #include "audio/dsp/DspConfig.hpp"
+#include "audio/dsp/CamillaPipeWireRoute.hpp"
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QJsonObject>
 #include <QList>
 #include <QObject>
@@ -28,6 +30,7 @@ struct CamillaBackendConfig {
     CamillaCaptureBackend captureBackend = CamillaCaptureBackend::PipeWire;
     AudioBackendKind playbackBackend = AudioBackendKind::PipeWire;
     QString captureNodeName = QStringLiteral("luma-camilladsp-in");
+    QString playbackNodeName = QStringLiteral("luma-camilladsp-out");
     QString playbackTarget;        // PipeWire sink node name (empty = default) OR ALSA device ("hw:CARD=...,DEV=0")
     uint32_t sampleRateHz = 48000;
     uint32_t captureSampleRateHz = 48000;
@@ -54,6 +57,9 @@ struct CamillaDspStatus {
     int bufferLevelFrames = 0;
     QString stateString = QStringLiteral("inactive");
     QString lastError;
+    QString routeSource;
+    QString routeTarget;
+    bool routeTargetAvailable = false;
 
     QJsonObject toJson() const {
         return QJsonObject{
@@ -72,6 +78,9 @@ struct CamillaDspStatus {
             {QStringLiteral("bufferLevelFrames"), bufferLevelFrames},
             {QStringLiteral("state"), stateString},
             {QStringLiteral("lastError"), lastError},
+            {QStringLiteral("routeSource"), routeSource},
+            {QStringLiteral("routeTarget"), routeTarget},
+            {QStringLiteral("routeTargetAvailable"), routeTargetAvailable},
         };
     }
 };
@@ -105,6 +114,7 @@ public:
     QString binaryPath() const { return m_status.binaryPath; }
     QString configPath() const { return m_status.configPath; }
     QString captureNodeName() const { return m_status.captureNodeName; }
+    QString restoredDeviceUri() const { return m_status.routeTargetAvailable ? m_lastBackend.playbackTarget : QStringLiteral("auto"); }
     const CamillaDspStatus &status() const { return m_status; }
 
     // --- Pure deterministic YAML & latency calculators (unit-testable without camilladsp binary!) ---
@@ -124,7 +134,7 @@ public:
     // --- IExternalDspBridge implementation ---
     QString name() const override { return QStringLiteral("camilladsp"); }
     bool isConnected() const override { return m_status.running && m_status.wsConnected; }
-    bool isActive() const override { return m_enabled && m_status.available && m_status.running && !m_status.suspendedForBypass; }
+    bool isActive() const override { return m_enabled && m_status.available && m_status.active && m_status.wsConnected && !m_status.suspendedForBypass; }
     double reportedLatencyMs() const override { return isActive() ? m_status.computedGroupDelayMs : 0.0; }
     QJsonObject toJson() const override { return m_status.toJson(); }
 
@@ -172,6 +182,13 @@ private:
     QString m_wsExpectedAccept;
     QTimer *m_wsRetryTimer = nullptr;
     QTimer *m_pollTimer = nullptr;
+    QTimer *m_routeTimer = nullptr;
+    QElapsedTimer m_routeElapsed;
+    CamillaPipeWireRoute m_route;
+    QString m_nodePrefix;
+    QString m_runningYaml;
+    QString m_failedYaml;
+    QString m_probeIdentity;
     uint64_t m_launchGen = 0;
 };
 

@@ -285,7 +285,6 @@ AudioRoutePlan AudioOutputArbiter::planRoute(const StreamAudioSpec &stream) cons
         // ADR-002: Route StandardPcm through managed CamillaDSP PipeWire capture node
         plan.camillaDspUsed = true;
         plan.camillaCaptureNode = m_camilla.captureNodeName();
-        plan.mpvAudioDevice = QStringLiteral("pipewire/") + plan.camillaCaptureNode;
     }
 
     return plan;
@@ -315,9 +314,15 @@ AudioRoutePlan AudioOutputArbiter::activateRoute(const StreamAudioSpec &stream) 
         if (!dspCfg || !m_camilla.applyAndStart(*dspCfg, camCfg)) {
             // Clean fallback to direct PipeWire + in-graph lavfi DSP if sidecar fails to start
             plan.camillaDspUsed = false;
-            plan.mpvAudioDevice = m_selectedDeviceUri;
+            plan.mpvAudioDevice = m_camilla.restoredDeviceUri();
             plan.fallbackUsed = true;
             plan.diagnosticReason = QStringLiteral("CamillaDSP unavailable/failed; fell back to in-graph lavfi DSP");
+        } else if (m_camilla.isActive()) {
+            plan.camillaCaptureNode = m_camilla.captureNodeName();
+            plan.mpvAudioDevice = QStringLiteral("pipewire/") + plan.camillaCaptureNode;
+        } else {
+            plan.camillaDspUsed = false;
+            plan.diagnosticReason = QStringLiteral("Confirming DSP links; retaining original output and in-graph DSP");
         }
     } else {
         m_camilla.setBypassSuspended(false);
@@ -388,6 +393,8 @@ AudioPipelineTelemetry AudioOutputArbiter::buildTelemetry(const StreamAudioSpec 
     t.camillaDspActive = m_camilla.isActive();
     t.camillaDspLatencyMs = m_camilla.reportedLatencyMs();
     t.camillaDspConfigPath = m_camilla.configPath();
+    t.camillaDspVersion = m_camilla.status().versionString;
+    t.camillaDspError = m_camilla.status().lastError;
     t.dspLatencyMs = t.dspBypassed
                          ? 0.0
                          : (m_camilla.isActive()

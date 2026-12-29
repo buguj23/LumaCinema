@@ -3516,6 +3516,7 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
 
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-spdif"), spdifStr});
+        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-device"), devStr});
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("af"), afStr});
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-swresample-o"), resampStr});
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-sync"), m_lastSyncDecision.mpvVideoSync});
@@ -3528,7 +3529,7 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
     mpv_set_property_string(m_mpv, "af", afStr.toUtf8().constData());
     mpv_set_property_string(m_mpv, "audio-exclusive", m_lastAudioRoute.mpvAudioExclusive ? "yes" : "no");
     mpv_set_property_string(m_mpv, "gapless-audio", m_lastSyncDecision.gaplessActive ? "yes" : "weak");
-    if (!devStr.isEmpty() && devStr != QLatin1String("auto")) {
+    if (!devStr.isEmpty()) {
         mpv_set_property_string(m_mpv, "audio-device", devStr.toUtf8().constData());
     }
 

@@ -79,6 +79,7 @@ build() {
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DBUILD_TESTING=OFF \
+    -DLUMA_BUILD_AUDIO_PROBE=ON \
     -DENABLE_NVOF_PLUGIN=ON
   cmake --build "${srcdir}/build"
 }

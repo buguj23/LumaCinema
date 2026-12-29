@@ -22,6 +22,8 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
+#include <QTemporaryDir>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -322,6 +324,27 @@ void testDisplayAndVulkanFacades() {
 }
 
 void testAudioArbiterDspCamillaSyncAndInhibit() {
+    QTemporaryDir binaryDirectory;
+    const QByteArray previousBinary = qgetenv("LUMA_CAMILLADSP_BIN");
+    const bool hadBinary = qEnvironmentVariableIsSet("LUMA_CAMILLADSP_BIN");
+    const QStringList helpOutputs{
+        QStringLiteral("CamillaDSP v4.1.0\nBuilt with features: websocket\nCapture: Alsa, PipeWire\nPlayback: Alsa, PipeWire"),
+        QStringLiteral("CamillaDSP v4.1.0\nBuilt with features: websocket\nCapture: Alsa\nPlayback: Alsa"),
+        QStringLiteral("CamillaDSP v4.1.0\nBuilt with features: none\nCapture: PipeWire\nPlayback: PipeWire")};
+    for (int index = 0; index < helpOutputs.size(); ++index) {
+        const QString path = binaryDirectory.filePath(QStringLiteral("camilladsp-%1").arg(index));
+        QFile binary(path);
+        expect(binary.open(QIODevice::WriteOnly), "Camilla capability mock opens");
+        binary.write((QStringLiteral("#!/bin/sh\n[ \"$1\" = --help ] || exit 2\nprintf '%s\\n' '") + helpOutputs[index] + QStringLiteral("'\n")).toUtf8());
+        binary.close();
+        binary.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("LUMA_CAMILLADSP_BIN", path.toUtf8());
+        CamillaDspManager manager;
+        expect(manager.probeBinary() == (index == 0), "Camilla capability probe requires both PipeWire backends and websocket");
+        expect(!manager.isActive(), "Executable discovery never implies a routed active DSP");
+    }
+    if (hadBinary) qputenv("LUMA_CAMILLADSP_BIN", previousBinary);
+    else qunsetenv("LUMA_CAMILLADSP_BIN");
     // 1. AudioOutputArbiter: Dual-Track HBR -> ALSA Exclusive + Flatpak sandbox gate + Atomic Bypass
     AudioCapabilitySnapshot caps;
     caps.pipewireAvailable = true;

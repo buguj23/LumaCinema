@@ -101,6 +101,8 @@ QJsonObject PipelineDiagnostics::defaultAudioSection() {
         {QStringLiteral("camillaDspActive"), false},
         {QStringLiteral("camillaDspLatencyMs"), 0.0},
         {QStringLiteral("camillaDspConfigPath"), QString()},
+        {QStringLiteral("camillaDspVersion"), QString()},
+        {QStringLiteral("camillaDspError"), QString()},
         {QStringLiteral("momentaryLufs"), -70.0},
         {QStringLiteral("peakDbfs"), -70.0},
     };

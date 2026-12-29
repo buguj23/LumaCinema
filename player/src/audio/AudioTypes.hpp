@@ -209,6 +209,8 @@ struct AudioPipelineTelemetry {
     bool camillaDspActive = false;
     double camillaDspLatencyMs = 0.0;
     QString camillaDspConfigPath;
+    QString camillaDspVersion;
+    QString camillaDspError;
     double momentaryLufs = -72.0;
     double peakDbfs = -72.0;
 
@@ -244,6 +246,8 @@ struct AudioPipelineTelemetry {
             {QStringLiteral("camillaDspActive"), camillaDspActive},
             {QStringLiteral("camillaDspLatencyMs"), camillaDspLatencyMs},
             {QStringLiteral("camillaDspConfigPath"), camillaDspConfigPath},
+            {QStringLiteral("camillaDspVersion"), camillaDspVersion},
+            {QStringLiteral("camillaDspError"), camillaDspError},
             {QStringLiteral("momentaryLufs"), momentaryLufs},
             {QStringLiteral("peakDbfs"), peakDbfs},
         };

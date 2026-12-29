@@ -47,6 +47,8 @@ class PipeWireController : public QObject {
     Q_PROPERTY(bool camillaDspEnabled READ camillaDspEnabled WRITE setCamillaDspEnabled NOTIFY stateChanged)
     Q_PROPERTY(bool camillaDspActive READ camillaDspActive NOTIFY stateChanged)
     Q_PROPERTY(double camillaDspLatencyMs READ camillaDspLatencyMs NOTIFY stateChanged)
+    Q_PROPERTY(QString camillaDspVersion READ camillaDspVersion NOTIFY stateChanged)
+    Q_PROPERTY(QString camillaDspError READ camillaDspError NOTIFY stateChanged)
 
     // Live PipeWire monitor telemetry (delegated to AudioMeterTap; 0% overhead when idle/hidden/bypassed)
     Q_PROPERTY(bool spectrumEnabled READ spectrumEnabled WRITE setSpectrumEnabled NOTIFY spectrumEnabledChanged)
@@ -86,6 +88,8 @@ public:
     bool camillaDspEnabled() const { return m_arbiter.camillaDsp()->isEnabled(); }
     bool camillaDspActive() const { return m_arbiter.camillaDsp()->isActive(); }
     double camillaDspLatencyMs() const { return m_arbiter.camillaDsp()->reportedLatencyMs(); }
+    QString camillaDspVersion() const { return m_arbiter.camillaDsp()->status().versionString; }
+    QString camillaDspError() const { return m_arbiter.camillaDsp()->status().lastError; }
 
     bool spectrumEnabled() const { return m_arbiter.meterTap()->enabled(); }
     bool spectrumActive() const { return m_spectrumActive; }

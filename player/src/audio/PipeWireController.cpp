@@ -171,8 +171,12 @@ PipeWireController::PipeWireController(QObject *parent)
     connect(m_arbiter.reserver(), &AlsaDeviceReserver::stateChanged, this, [this](ReserveDeviceState) {
         emit stateChanged();
     });
-    connect(m_arbiter.camillaDsp(), &CamillaDspManager::statusChanged, this, [this](const CamillaDspStatus &) {
+    connect(m_arbiter.camillaDsp(), &CamillaDspManager::statusChanged, this, [this, wasActive = false](const CamillaDspStatus &) mutable {
+        const bool active = camillaDspActive();
+        const bool changed = wasActive != active;
+        wasActive = active;
         emit stateChanged();
+        if (changed) emit audioConfigChanged();
     });
     connect(&m_arbiter, &AudioOutputArbiter::capabilitiesChanged, this, [this]() {
         syncDeviceListsFromArbiter();
