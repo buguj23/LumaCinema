@@ -331,3 +331,20 @@ Local GCC C++23, Qt Core 6.4.2 and UBSan reproduce signed overflow at
 harness against the corrected function passes all four oversized IDs, INT_MAX,
 an ordinary valid ID and a nested result ID without a sanitizer report. This is
 a targeted function regression, not a claim that the complete player has no UB.
+
+## Render result diagnostics
+
+The surface host previously ignored libmpv's render return value and counted
+failed calls as rendered frames. Failed renders no longer publish a new slot
+or advance the shared-GL write index, record renderFailures/lastRenderError and
+emit a warning only when the error changes. Schema v1 adds those fields and
+surfacePixelFormat; failed rendering cannot claim active DMA-BUF presentation.
+The software upload path no longer reports sharedGpuFrames merely because its
+one-slot CPU image exists. E2E retains player-state and pipeline evidence and
+requires zero render failures for the calibration/reuse test.
+
+On a11295a, Qt 6.12 E2E and all four Cross-Distro jobs pass. Qt 6.7 still captures
+black video, including the earlier SMPTE capture; zero crimson in a black image
+is not positive color evidence. The calibration nonblack gate correctly fails,
+and investigation continues. Hardware interop safety and physical HDR remain
+open; these diagnostics are not hardware certification.

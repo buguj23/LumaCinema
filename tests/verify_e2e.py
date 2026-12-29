@@ -724,6 +724,7 @@ def main() -> int:
         status = None
         for _ in range(30):
             status = unix_rpc(str(verify_sock), "player_command", {"action": "status"})["result"]
+            evidence["measurements"]["calibrationPlayerStatus"] = status
             if status["hasMedia"] and status["paused"] and status["duration"] > 0 and status["currentPath"] == str(fixtures["ab"]):
                 break
             time.sleep(0.1)
@@ -748,6 +749,7 @@ def main() -> int:
         assert_flat_calibration_frame(Path(cap_std["path"]))
 
         before_repaint = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]["video"]
+        assert before_repaint["renderFailures"] == 0 and not before_repaint["lastRenderError"], before_repaint
         for split_position in (0.4, 0.6, 0.45, 0.55, 0.4, 0.5):
             unix_rpc(str(verify_sock), "player_command", {"action": "ab_split", "enabled": True, "pos": split_position})
             time.sleep(0.15)

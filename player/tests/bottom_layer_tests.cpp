@@ -662,6 +662,16 @@ void testPipelineDiagnosticsSchemaV1() {
     expect(PipelineDiagnostics::capabilityLevels(sharing).value(QStringLiteral("dmabufInterop")).toObject()
                 .value(QStringLiteral("active")).toBool(),
            "Measured sharing state activates interop without claiming direct scanout");
+    sharing.video.renderFailures = 3;
+    sharing.video.lastRenderError = QStringLiteral("unsupported format");
+    sharing.video.surfacePixelFormat = QStringLiteral("RGBA16F");
+    const QJsonObject failedSurface = sharing.video.toJson();
+    expect(failedSurface.value(QStringLiteral("renderFailures")).toInt() == 3
+               && failedSurface.value(QStringLiteral("surfacePixelFormat")).toString() == QLatin1String("RGBA16F")
+               && !PipelineDiagnostics::capabilityLevels(sharing).value(QStringLiteral("dmabufInterop")).toObject()
+                       .value(QStringLiteral("active")).toBool(),
+           "Render failures remain observable and cannot advertise active DMA-BUF presentation");
+    sharing.video.lastRenderError.clear();
     sharing.system.gpu.dmabufZeroCopy = false;
     sharing.system.gpu.vulkanVideo.hevc10 = true;
     sharing.system.gpu.vaapiAvailable = false;

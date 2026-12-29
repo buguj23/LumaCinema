@@ -502,7 +502,7 @@ private:
             {MPV_RENDER_PARAM_SW_POINTER, m_swImage.bits()},
             {MPV_RENDER_PARAM_INVALID, nullptr},
         };
-        mpv_render_context_render(m_renderCtx, params);
+        if (!renderMpvInto(params, size)) return false;
 
         if (m_swapConn) {
             m_pendingSwapReport.store(true, std::memory_order_release);
@@ -560,7 +560,6 @@ private:
             depth = slot.bitDepth;
         } else {
             slotIdx = m_glNextWrite;
-            m_glNextWrite = (m_glNextWrite + 1) % kRingSlots;
             auto *fbo = m_glFbos[static_cast<size_t>(slotIdx)];
             if (!fbo) return -1;
             glFbo = fbo->handle();
@@ -584,7 +583,10 @@ private:
             {MPV_RENDER_PARAM_INVALID, nullptr},
         };
 
-        mpv_render_context_render(m_renderCtx, params);
+        if (!renderMpvInto(params, size)) {
+            if (m_isVulkan) m_vkRing->doneCurrent();
+            return -1;
+        }
 
         if (m_isVulkan) {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -595,6 +597,7 @@ private:
         } else {
             // Zero glFinish(): same GL context / ring FBO flush + Qt state reset
             glFlush();
+            m_glNextWrite = (slotIdx + 1) % kRingSlots;
         }
 
         if (m_swapConn) {
@@ -609,6 +612,22 @@ private:
             m_bridge->notifyFramePresented(isFreshFrame);
         }
         return slotIdx;
+    }
+
+    bool renderMpvInto(mpv_render_param *params, const QSize &size) {
+        const int result = mpv_render_context_render(m_renderCtx, params);
+        if (result >= 0) {
+            m_lastRenderError.clear();
+            return true;
+        }
+        ++m_renderFailures;
+        const QString error = QString::fromUtf8(mpv_error_string(result));
+        if (error != m_lastRenderError) {
+            qWarning() << "[LumaCinema] Video surface render failed:" << result << error;
+        }
+        m_lastRenderError = error;
+        publishStats(size);
+        return false;
     }
 
     QSGTexture *ensureSlotQsgTexture(QQuickWindow *win, int slotIdx, const QSize &size) {
@@ -737,6 +756,8 @@ private:
         s.zeroGlFinishStall = true;
         s.presentedFrames = m_presentedFrames;
         s.reusedRenderFrames = m_reusedRenderFrames;
+        s.renderFailures = m_renderFailures;
+        s.lastRenderError = m_lastRenderError;
         m_bridge->updateStats(s);
 
         if (!m_notifiedInitialStats && m_bridge->emitter) {
@@ -806,6 +827,8 @@ private:
     std::atomic<bool> m_pendingSwapReport{false};
     uint64_t m_presentedFrames = 0;
     uint64_t m_reusedRenderFrames = 0;
+    uint64_t m_renderFailures = 0;
+    QString m_lastRenderError;
     QSize m_lastRenderedSize;
 };
 

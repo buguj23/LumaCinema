@@ -25,6 +25,9 @@ QJsonObject VideoPipelineTelemetry::toJson() const {
         {QStringLiteral("decodedFrames"), static_cast<qint64>(decodedFrames)},
         {QStringLiteral("renderedFrames"), static_cast<qint64>(renderedFrames)},
         {QStringLiteral("reusedRenderFrames"), static_cast<qint64>(reusedRenderFrames)},
+        {QStringLiteral("renderFailures"), static_cast<qint64>(renderFailures)},
+        {QStringLiteral("lastRenderError"), lastRenderError},
+        {QStringLiteral("surfacePixelFormat"), surfacePixelFormat},
         {QStringLiteral("droppedFrames"), static_cast<qint64>(droppedFrames)},
         {QStringLiteral("presentationRefreshNs"), static_cast<qint64>(presentationRefreshNs)},
         {QStringLiteral("zeroCopyScanout"), zeroCopyScanout},
@@ -200,7 +203,7 @@ QJsonObject PipelineDiagnostics::capabilityLevels(const PipelineDiagnosticReport
     const bool decodeAvailable = hardware || gpu.vulkanVideo.supports(video.codec, video.bitDepth) || gpu.vaapiAvailable
         || gpu.nvdecAvailable || gpu.v4l2DecodeAvailable;
     const bool dmaSelected = !external && gpu.rhiBackend == QLatin1String("vulkan") && gpu.dmabufZeroCopy;
-    const bool dmaActive = dmaSelected && video.surfaceReady && video.sharedGpuFrames
+    const bool dmaActive = dmaSelected && video.surfaceReady && video.sharedGpuFrames && video.lastRenderError.isEmpty()
         && video.interopSyncMode != QLatin1String("none");
     const bool hdrAvailable = wayland.hasColorManagement && wayland.primaryColorOutput.valid
         && wayland.primaryColorOutput.hdrCapable;

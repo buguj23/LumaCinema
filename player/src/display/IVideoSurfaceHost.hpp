@@ -70,6 +70,8 @@ struct SurfaceHostStats {
     bool zeroGlFinishStall = true;
     uint64_t presentedFrames = 0;
     uint64_t reusedRenderFrames = 0;
+    uint64_t renderFailures = 0;
+    QString lastRenderError;
 };
 
 // Abstract presentation host decoupling video decoding/rendering from Qt QML & windowing.

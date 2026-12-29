@@ -4403,6 +4403,9 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.decodedFrames = decodedFrameCount();
     rep.video.renderedFrames = hs.presentedFrames;
     rep.video.reusedRenderFrames = hs.reusedRenderFrames;
+    rep.video.renderFailures = hs.renderFailures;
+    rep.video.lastRenderError = hs.lastRenderError;
+    rep.video.surfacePixelFormat = hs.pixelFormatName;
     rep.video.droppedFrames = m_directHdrActive ? m_directLauncher->droppedFrames()
         : static_cast<uint64_t>(std::max<int64_t>(0, mpvGetInt(m_mpv, "frame-drop-count")));
     rep.video.presentationRefreshNs = fp.presentationRefreshNs;
@@ -4410,7 +4413,8 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.presentationFeedbackActive = fp.hasPresentationFeedback;
     rep.video.surfaceReady = m_directHdrActive ? !m_directLauncher->activeVideoOutput().isEmpty()
         : (m_viewportItem && m_viewportItem->isReady());
-    rep.video.sharedGpuFrames = !m_directHdrActive && hs.ringSlotCount > 0 && hs.presentedFrames > 0;
+    rep.video.sharedGpuFrames = !m_directHdrActive && hs.syncMode != InteropSyncMode::None
+        && hs.ringSlotCount > 0 && hs.presentedFrames > 0;
     rep.video.outputTransfer = m_directHdrActive ? m_directOutGamma : mpvGetString(m_mpv, "video-out-params/gamma");
     rep.video.p50FrameMs = fp.p50FrameMs;
     rep.video.p99FrameMs = fp.p99FrameMs;

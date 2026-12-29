@@ -461,6 +461,8 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             {QStringLiteral("ok"), true},
             {QStringLiteral("engineActive"), m_player->engineActive()},
             {QStringLiteral("hasMedia"), m_player->hasMedia()},
+            {QStringLiteral("hasVideoFrame"), m_player->hasVideoFrame()},
+            {QStringLiteral("lastError"), UrlSanitizer::redact(m_player->lastError())},
             {QStringLiteral("paused"), m_player->paused()},
             {QStringLiteral("position"), m_player->position()},
             {QStringLiteral("duration"), m_player->duration()},
