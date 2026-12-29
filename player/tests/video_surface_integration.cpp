@@ -1,0 +1,190 @@
+#define GL_GLEXT_PROTOTYPES 1
+#include "display/VideoViewportItem.hpp"
+
+#include <mpv/client.h>
+
+#include <QDir>
+#include <QDebug>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QGuiApplication>
+#include <QImage>
+#include <QQuickWindow>
+#include <QTemporaryDir>
+#include <QThread>
+#include <GL/gl.h>
+
+#include <atomic>
+#include <cmath>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+
+namespace {
+
+void require(bool condition, const char *message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+void requireMpv(int result) {
+    if (result < 0) throw std::runtime_error(mpv_error_string(result));
+}
+
+bool waitUntil(const std::function<bool()> &predicate, int timeoutMs = 15000) {
+    QElapsedTimer elapsed;
+    elapsed.start();
+    while (elapsed.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents();
+        if (predicate()) return true;
+        QThread::msleep(5);
+    }
+    return false;
+}
+
+class PollutedVideoViewport final : public luma::VideoViewportItem {
+public:
+    using luma::VideoViewportItem::VideoViewportItem;
+    std::atomic<unsigned int> pollutedFrames{0};
+
+protected:
+    QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override {
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_FRONT_AND_BACK);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, 1, 1);
+        glEnable(GL_DEPTH_TEST);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ZERO, GL_ZERO);
+        pollutedFrames.fetch_add(1, std::memory_order_relaxed);
+        return VideoViewportItem::updatePaintNode(oldNode, data);
+    }
+};
+
+bool isCalibrationImage(const QImage &image) {
+    if (image.isNull() || image.width() < 64 || image.height() < 64) return false;
+    const QColor reference = image.pixelColor(image.width() / 2, image.height() / 2);
+    for (int row = 16; row < image.height() - 16; row += 8) {
+        for (int column = 16; column < image.width() - 16; column += 8) {
+            const QColor pixel = image.pixelColor(column, row);
+            for (int channel : {pixel.red(), pixel.green(), pixel.blue()}) {
+                if (channel < 80 || channel > 115) return false;
+            }
+            if (std::abs(pixel.red() - reference.red()) > 4
+                || std::abs(pixel.green() - reference.green()) > 4
+                || std::abs(pixel.blue() - reference.blue()) > 4
+                || pixel.alpha() != 255) return false;
+        }
+    }
+    return true;
+}
+
+void writeCalibrationVideo(const QString &path) {
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Cannot create real YUV4MPEG fixture");
+    const QByteArray header("YUV4MPEG2 W192 H128 F24:1 Ip A1:1 C420jpeg\n");
+    require(file.write(header) == header.size(), "Cannot write video header");
+    const QByteArray frame = QByteArray("FRAME\n") + QByteArray(192 * 128, char(100))
+        + QByteArray(192 * 128 / 2, char(128));
+    for (int index = 0; index < 24; ++index) {
+        require(file.write(frame) == frame.size(), "Cannot write video frame");
+    }
+    require(file.flush(), "Cannot flush video fixture");
+}
+
+void verifySurface(QQuickWindow &window, PollutedVideoViewport &surface, const QString &output) {
+    QImage capture;
+    const bool calibrated = waitUntil([&] {
+        surface.requestFrameUpdate();
+        capture = window.grabWindow();
+        return isCalibrationImage(capture);
+    });
+    if (!capture.isNull()) {
+        require(capture.save(output + QStringLiteral("/calibration.png")), "Cannot save pixel evidence");
+        qInfo() << "[surface regression] calibration center"
+                << capture.pixelColor(capture.width() / 2, capture.height() / 2);
+    }
+    require(calibrated, "Actual libmpv calibration pixels are absent or corrupted");
+
+    for (bool postEnabled : {false, true}) {
+        surface.setPostEnabled(postEnabled);
+        require(waitUntil([&] {
+            surface.requestFrameUpdate();
+            return isCalibrationImage(window.grabWindow());
+        }), "Post-material transition corrupted the paused frame");
+        const auto before = surface.stats();
+        for (int repaint = 0; repaint < 10; ++repaint) {
+            surface.requestFrameUpdate();
+            const auto reuseBefore = surface.stats().reusedRenderFrames;
+            require(waitUntil([&] {
+                capture = window.grabWindow();
+                return surface.stats().reusedRenderFrames > reuseBefore;
+            }), "Paused repaint did not reuse the actual surface");
+            require(isCalibrationImage(capture), "Inherited GL state damaged a paused repaint");
+        }
+        const auto after = surface.stats();
+        require(after.presentedFrames == before.presentedFrames, "Paused UI repaint rerendered libmpv");
+        require(after.reusedRenderFrames >= before.reusedRenderFrames + 10, "Missing reuse telemetry");
+        require(after.renderFailures == 0 && after.lastRenderError.isEmpty(), "libmpv render failed");
+        qInfo() << "[surface regression] post" << postEnabled
+                << "rendered" << after.presentedFrames << "reused" << after.reusedRenderFrames;
+    }
+
+    const auto beforeResize = surface.stats().presentedFrames;
+    window.resize(256, 160);
+    surface.setSize(QSizeF(256, 160));
+    require(waitUntil([&] {
+        surface.requestFrameUpdate();
+        capture = window.grabWindow();
+        const auto stats = surface.stats();
+        return stats.presentedFrames > beforeResize
+            && stats.surfacePixelSize == QSize(256, 160) && isCalibrationImage(capture);
+    }), "Paused resize did not produce a valid new surface");
+    require(capture.save(output + QStringLiteral("/resized.png")), "Cannot save resize evidence");
+    require(surface.pollutedFrames.load(std::memory_order_relaxed) >= 20, "State pollution hook did not run");
+}
+
+}
+
+int main(int argc, char **argv) {
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+    QGuiApplication app(argc, argv);
+    try {
+        const QString output = argc > 1 ? QString::fromLocal8Bit(argv[1])
+                                        : QStringLiteral("video-surface-evidence");
+        require(QDir().mkpath(output), "Cannot create evidence directory");
+        QTemporaryDir fixture;
+        require(fixture.isValid(), "Cannot create fixture directory");
+        const QString videoPath = fixture.filePath(QStringLiteral("calibration.y4m"));
+        writeCalibrationVideo(videoPath);
+        std::unique_ptr<mpv_handle, decltype(&mpv_terminate_destroy)> mpv(mpv_create(), mpv_terminate_destroy);
+        require(bool(mpv), "mpv_create failed");
+        for (const auto &[name, value] : {
+                 std::pair{"config", "no"}, {"vo", "libmpv"}, {"ao", "null"},
+                 {"hwdec", "no"}, {"pause", "yes"}, {"keep-open", "yes"},
+                 {"idle", "yes"}, {"terminal", "no"}, {"osd-level", "0"}}) {
+            requireMpv(mpv_set_option_string(mpv.get(), name, value));
+        }
+        requireMpv(mpv_initialize(mpv.get()));
+        QQuickWindow window;
+        window.setPersistentSceneGraph(false);
+        window.setPersistentGraphics(false);
+        window.setColor(Qt::magenta);
+        window.resize(192, 128);
+        auto *surface = new PollutedVideoViewport(window.contentItem());
+        surface->setSize(QSizeF(192, 128));
+        surface->attachMpvHandle(mpv.get());
+        window.show();
+        require(waitUntil([&] { return surface->renderReady(); }), "Render context did not initialize");
+        const QByteArray encodedPath = QFile::encodeName(videoPath);
+        const char *command[] = {"loadfile", encodedPath.constData(), nullptr};
+        requireMpv(mpv_command(mpv.get(), command));
+        verifySurface(window, *surface, output);
+        qInfo() << "[surface regression] real pixels, poisoned state, paused reuse and resize passed";
+        return 0;
+    } catch (const std::exception &error) {
+        qCritical() << "[surface regression]" << error.what();
+        return 1;
+    }
+}

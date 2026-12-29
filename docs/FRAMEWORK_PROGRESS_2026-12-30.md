@@ -420,3 +420,22 @@ The Qt reset helper does not reset face culling, although RHI pipelines modify
 it and libmpv expects default GL state. Disable culling explicitly at the shared
 context boundary; opt-in tracing records the inherited value to verify this
 hypothesis in the new run. This is not yet a claimed all-platform resolution.
+
+### Real shared-state regression
+
+493ed2f's Fast E2E jobs pass on both Qt 6.7.3 and 6.12.1; its Cross-Distro
+52612105502 and Headless 52612105521 also pass. One successful iteration does
+not yet prove the intermittent failure resolved; Packaging and the Fast
+sanitizer job are still running at this checkpoint.
+
+A new BUILD_TESTING executable runs the production VideoViewportItem with a
+real libmpv decoder, a generated YUV4MPEG calibration clip and both production
+presentation materials. Its subclass deliberately enables front-and-back
+culling, one-pixel scissor, depth testing, a zero color mask and zero blending
+immediately before each production scene-graph synchronization. Actual window
+pixels must stay nonblack/uniform, twenty paused repaints must reuse textures
+without rerendering libmpv, and resizing must render a valid new surface.
+The two Fast E2E jobs run this independently of the existing full-player test
+and retain screenshots. Neither pixel thresholds nor the original E2E assertions
+are relaxed. Compilation/execution of the new executable is a cloud gate;
+local checks cover YAML, image-fixture tests and diff/credential review.

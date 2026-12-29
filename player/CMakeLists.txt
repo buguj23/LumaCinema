@@ -494,6 +494,27 @@ if(BUILD_TESTING OR LUMA_BUILD_AUDIO_PROBE)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(luma_video_surface_integration
+        tests/video_surface_integration.cpp
+        src/display/VideoViewportItem.hpp
+        src/display/VideoViewportItem.cpp
+        src/gpu/VulkanRingInterop.hpp
+        src/gpu/VulkanRingInterop.cpp
+    )
+    target_link_libraries(luma_video_surface_integration PRIVATE
+        luma-core Qt6::OpenGL Qt6::GuiPrivate ${LUMA_EGL_LIBRARY} ${LUMA_GL_LIBRARY})
+    target_compile_options(luma_video_surface_integration PRIVATE
+        -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+    if(LUMA_SANITIZER_FLAGS)
+        target_link_options(luma_video_surface_integration PRIVATE ${LUMA_SANITIZER_FLAGS})
+    endif()
+    qt_add_shaders(luma_video_surface_integration "surface_test_vertex_shader"
+        PREFIX "/luma" BASE "shaders" BATCHABLE GLSL "100es,300es,120,150"
+        FILES shaders/luma_post.vert)
+    qt_add_shaders(luma_video_surface_integration "surface_test_fragment_shader"
+        PREFIX "/luma" BASE "shaders" GLSL "100es,300es,120,150"
+        FILES shaders/luma_post.frag)
+
     add_executable(luma_unit_tests
         tests/unit_tests.cpp
         src/core/DisplayColorProbe.hpp

@@ -114,6 +114,7 @@ jobs:
           name: luma-cinema-ubuntu2404-qt-${{ matrix.qt }}
           path: |
             ${{ matrix.build_dir }}/player/luma-cinema
+            ${{ matrix.build_dir }}/player/luma_video_surface_integration
             ${{ matrix.build_dir }}/player/shaders/**
           retention-days: 1
 
@@ -242,14 +243,25 @@ jobs:
           path: build/player
       - name: Install headless runtime dependencies (Xvfb, Mesa, PipeWire, D-Bus, FFmpeg)
         run: |
-          chmod +x hub/target/release/luma-hub build/player/luma-cinema
+          chmod +x hub/target/release/luma-hub build/player/luma-cinema build/player/luma_video_surface_integration
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libmpv2 libpipewire-0.3-0 pipewire wireplumber libasound2t64 libvulkan1 \
             libxcb-cursor0 libxcb-xinerama0 libxkbcommon0 libfontconfig1 libfreetype6 \
             liburing2 libturbojpeg libpng16-16t64 libwebp7 \
             xvfb x11-xserver-utils dbus-daemon mesa-vulkan-drivers libgl1-mesa-dri ffmpeg python3
+      - name: Real video surface regression with inherited GL state pollution
+        id: surface-regression
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          QSG_RHI_BACKEND: opengl
+          QT_QPA_PLATFORM: xcb
+          QT_SCALE_FACTOR: '1'
+        run: |
+          timeout 90s xvfb-run -a -s "-screen 0 1280x800x24" \
+            build/player/luma_video_surface_integration tests/artifacts/e2e/surface
       - name: Run Headless E2E Verification (Xvfb + PipeWire null sink + D-Bus + llvmpipe)
+        if: success() || steps.surface-regression.outcome == 'failure'
         env:
           LUMA_E2E_MAX_P50_FRAME_MS: '250'
           LUMA_MPV_LOG: '1'
