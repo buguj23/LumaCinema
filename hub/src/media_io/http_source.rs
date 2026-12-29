@@ -72,16 +72,45 @@ fn parse_header_lines(lines: &[String]) -> HeaderMap {
     map
 }
 
-/// Parses `Content-Range: bytes 0-0/12345` -> `Some(12345)` (or `None` for `bytes 0-0/*`).
-pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
-    let trimmed = header_val.trim();
-    let rest = trimmed.strip_prefix("bytes ")?.trim();
-    let (_, total_str) = rest.split_once('/')?;
-    let total_str = total_str.trim();
-    if total_str == "*" {
+#[derive(Debug, PartialEq, Eq)]
+struct ContentRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+fn parse_content_range(value: &str) -> Option<ContentRange> {
+    fn decimal(value: &str) -> Option<u64> {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok()
+    }
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = decimal(start)?;
+    let end = decimal(end)?;
+    let total = if total == "*" {
+        None
+    } else {
+        Some(decimal(total)?)
+    };
+    if start > end || total.is_some_and(|size| size <= end) {
         return None;
     }
-    total_str.parse::<u64>().ok()
+    Some(ContentRange { start, end, total })
+}
+
+fn validate_identity_encoding(resp: &reqwest::Response) -> Result<(), String> {
+    if let Some(encoding) = resp.headers().get(reqwest::header::CONTENT_ENCODING)
+        && !encoding
+            .to_str()
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
+    {
+        return Err("上游 Range 响应使用了非 identity 内容编码".into());
+    }
+    Ok(())
 }
 
 pub struct HttpByteSource {
@@ -114,11 +143,13 @@ impl HttpByteSource {
         if let Ok(resp) = client
             .head(&self.url)
             .headers(self.headers.clone())
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()
             .await
         {
             let status = resp.status();
             if status.is_success() {
+                validate_identity_encoding(&resp)?;
                 if let Some(cl) = resp
                     .headers()
                     .get(reqwest::header::CONTENT_LENGTH)
@@ -161,19 +192,28 @@ impl HttpByteSource {
             let resp = client
                 .get(&self.url)
                 .headers(self.headers.clone())
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
                 .header(reqwest::header::RANGE, "bytes=0-0")
                 .send()
                 .await
-                .map_err(|e| format!("远程媒体 Range 探测失败: {e}"))?;
+                .map_err(|e| format!("远程媒体 Range 探测失败: {}", e.without_url()))?;
             let status = resp.status();
             if status.as_u16() == 206 {
-                supports_ranges = true;
-                if let Some(cr) = resp
+                validate_identity_encoding(&resp)?;
+                let range = resp
                     .headers()
                     .get(reqwest::header::CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    && let Some(t) = parse_content_range_total(cr)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(parse_content_range)
+                    .ok_or_else(|| "上游 Range 探测缺少有效 Content-Range".to_string())?;
+                if range.start != 0
+                    || range.end != 0
+                    || total_size.zip(range.total).is_some_and(|(a, b)| a != b)
                 {
+                    return Err("上游 Range 探测返回了不匹配的字节范围/总长度".into());
+                }
+                supports_ranges = true;
+                if let Some(t) = range.total {
                     total_size = Some(t);
                 }
                 if content_type.is_empty()
@@ -193,6 +233,7 @@ impl HttpByteSource {
                     etag = Some(et.trim().to_string());
                 }
             } else if status.is_success() {
+                validate_identity_encoding(&resp)?;
                 if total_size.is_none() {
                     total_size = resp.content_length();
                 }
@@ -205,7 +246,17 @@ impl HttpByteSource {
                     content_type = ct.trim().to_string();
                 }
             } else if status.as_u16() == 416 {
-                // Empty 0-byte resource
+                // Only an explicit */0 establishes an empty resource. A server
+                // rejecting an otherwise valid range must not masquerade as EOF.
+                if resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok())
+                    != Some("bytes */0")
+                    || total_size.is_some_and(|size| size != 0)
+                {
+                    return Err("上游拒绝了非空媒体的 Range 探测".into());
+                }
                 supports_ranges = true;
                 total_size = Some(0);
             } else {
@@ -254,33 +305,88 @@ impl MediaByteSource for HttpByteSource {
             }
             let desired_end = match meta.total_size {
                 Some(total) => offset
-                    .saturating_add(capped_len as u64)
-                    .saturating_sub(1)
+                    .saturating_add((capped_len - 1) as u64)
                     .min(total.saturating_sub(1)),
-                None => offset.saturating_add(capped_len as u64).saturating_sub(1),
+                None => offset.saturating_add((capped_len - 1) as u64),
             };
             let max_expected = (desired_end - offset + 1) as usize;
             let range_hdr = format!("bytes={offset}-{desired_end}");
             let client = client_for_stream_url(&self.url);
 
-            let mut resp = client
+            let mut request = client
                 .get(&self.url)
                 .headers(self.headers.clone())
-                .header(reqwest::header::RANGE, &range_hdr)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .header(reqwest::header::RANGE, &range_hdr);
+            if let Some(etag) = meta.etag.as_deref().filter(|tag| !tag.starts_with("W/")) {
+                request = request.header(reqwest::header::IF_MATCH, etag);
+            }
+            let mut resp = request
                 .send()
                 .await
-                .map_err(|e| format!("HTTP Range 请求失败 ({range_hdr}): {e}"))?;
+                .map_err(|e| format!("HTTP Range 请求失败 ({range_hdr}): {}", e.without_url()))?;
 
             let status = resp.status();
             if status.as_u16() == 416 {
-                return Ok(Vec::new());
+                return Err("上游拒绝了元数据范围内的 HTTP Range".into());
+            }
+            validate_identity_encoding(&resp)?;
+            if let Some(expected) = meta.etag.as_deref().filter(|tag| !tag.starts_with("W/"))
+                && let Some(actual) = resp.headers().get(reqwest::header::ETAG)
+                && actual.to_str().ok() != Some(expected)
+            {
+                return Err("上游媒体 ETag 已改变，请重新打开媒体".into());
             }
             if status.as_u16() == 206 {
+                let range = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(parse_content_range)
+                    .ok_or_else(|| "上游 206 响应缺少有效 Content-Range".to_string())?;
+                if range.start != offset
+                    || range.end != desired_end
+                    || meta
+                        .total_size
+                        .zip(range.total)
+                        .is_some_and(|(a, b)| a != b)
+                    || resp
+                        .content_length()
+                        .is_some_and(|len| len != max_expected as u64)
+                {
+                    return Err("上游返回了不匹配的 HTTP 字节范围/长度".into());
+                }
                 let mut buf = Vec::with_capacity(max_expected.min(2 * 1024 * 1024));
                 while let Some(chunk) = resp
                     .chunk()
                     .await
-                    .map_err(|e| format!("HTTP Range 读取流错误: {e}"))?
+                    .map_err(|e| format!("HTTP Range 读取流错误: {}", e.without_url()))?
+                {
+                    let remaining = max_expected.saturating_sub(buf.len());
+                    if chunk.len() > remaining {
+                        return Err("上游 HTTP Range 响应超出请求长度".into());
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                if buf.len() != max_expected {
+                    return Err("上游 HTTP Range 响应提前结束".into());
+                }
+                return Ok(buf);
+            }
+            if status.is_success() && offset == 0 {
+                // Server ignored Range and sent 200 OK from offset 0: cap strictly to max_expected
+                if meta
+                    .total_size
+                    .zip(resp.content_length())
+                    .is_some_and(|(a, b)| a != b)
+                {
+                    return Err("上游媒体总长度已改变，请重新打开媒体".into());
+                }
+                let mut buf = Vec::with_capacity(max_expected.min(2 * 1024 * 1024));
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| format!("HTTP 200 读取流错误: {}", e.without_url()))?
                 {
                     let remaining = max_expected.saturating_sub(buf.len());
                     if remaining == 0 {
@@ -292,30 +398,164 @@ impl MediaByteSource for HttpByteSource {
                         break;
                     }
                 }
-                return Ok(buf);
-            }
-            if status.is_success() && offset == 0 {
-                // Server ignored Range and sent 200 OK from offset 0: cap strictly to max_expected
-                let mut buf = Vec::with_capacity(max_expected.min(2 * 1024 * 1024));
-                while let Some(chunk) = resp
-                    .chunk()
-                    .await
-                    .map_err(|e| format!("HTTP 200 读取流错误: {e}"))?
-                {
-                    let remaining = max_expected.saturating_sub(buf.len());
-                    if remaining == 0 {
-                        break;
-                    }
-                    let take = chunk.len().min(remaining);
-                    buf.extend_from_slice(&chunk[..take]);
-                    if buf.len() >= max_expected {
-                        break;
-                    }
+                if meta.total_size.is_some() && buf.len() != max_expected {
+                    return Err("上游 HTTP 响应提前结束".into());
                 }
                 return Ok(buf);
             }
 
             Err(format!("上游拒绝 HTTP Range ({range_hdr}): HTTP {status}"))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n";
+
+    async fn upstream(
+        head: &str,
+        get: &str,
+    ) -> (HttpByteSource, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/media.mkv?api_key=must-stay-in-hub",
+            listener.local_addr().unwrap()
+        );
+        let responses = [head.to_owned(), get.to_owned()];
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    let byte = socket.read_u8().await.unwrap();
+                    bytes.push(byte);
+                    assert!(bytes.len() < 8192, "Test request header exceeded bound");
+                }
+                requests.push(String::from_utf8(bytes).unwrap());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        (
+            HttpByteSource::new(url, &["Accept-Encoding: gzip".into()], false),
+            server,
+        )
+    }
+
+    fn partial(range: &str, extra: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: {range}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn content_range_parser_rejects_invalid_and_overflowing_coordinates() {
+        assert_eq!(
+            parse_content_range("bytes 4-7/8"),
+            Some(ContentRange {
+                start: 4,
+                end: 7,
+                total: Some(8)
+            })
+        );
+        assert_eq!(parse_content_range("bytes 4-7/*").unwrap().total, None);
+        for invalid in [
+            "bytes 7-4/8",
+            "bytes 4-8/8",
+            "bytes 0-0/0",
+            "bytes */8",
+            "bytes +0-0/8",
+            "bytes 0-0/+8",
+            "bytes 0-0/8/9",
+            "bytes 0 -0/8",
+            "bytes 18446744073709551616-1/8",
+            "items 4-7/8",
+        ] {
+            assert!(parse_content_range(invalid).is_none(), "Accepted {invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_ranges_preserve_coordinates_and_request_strong_entity_identity() {
+        let (source, server) =
+            upstream(HEAD, &partial("bytes 4-7/8", "ETag: \"v1\"\r\n", "4567")).await;
+        assert_eq!(source.read_range(4, 4).await.unwrap(), b"4567");
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("HEAD "));
+        let get = requests[1].to_ascii_lowercase();
+        assert!(get.contains("range: bytes=4-7\r\n"));
+        assert!(get.contains("if-match: \"v1\"\r\n"));
+        assert!(requests.iter().all(|request| {
+            request
+                .to_ascii_lowercase()
+                .contains("accept-encoding: identity\r\n")
+        }));
+
+        let (source, server) = upstream(HEAD, &partial("bytes 6-7/8", "", "67")).await;
+        assert_eq!(source.read_range(6, 4).await.unwrap(), b"67");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_ranges_reject_corrupt_responses_without_exposing_upstream_credentials() {
+        let responses = [
+            partial("bytes 0-3/8", "", "0123"),
+            partial("bytes 4-6/8", "", "456"),
+            partial("bytes 4-7/9", "", "4567"),
+            partial("bytes 4-7/8", "", "456"),
+            partial("bytes 4-7/8", "ETag: \"v2\"\r\n", "4567"),
+            partial("bytes 4-7/8", "Content-Encoding: gzip\r\n", "4567"),
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nConnection: close\r\n\r\n4567".into(),
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n45\r\n0\r\n\r\n".into(),
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\n45678\r\n0\r\n\r\n".into(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n01234567".into(),
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            String::new(), // Real socket EOF exercises reqwest's URL-bearing error.
+        ];
+        for response in responses {
+            let (source, server) = upstream(HEAD, &response).await;
+            let error = source.read_range(4, 4).await.unwrap_err();
+            assert!(
+                !error.contains("must-stay-in-hub") && !error.contains("api_key"),
+                "Credential escaped in error"
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ignored_range_at_start_keeps_bounded_prefix_compatibility() {
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n01234567";
+        let (source, server) = upstream(HEAD, response).await;
+        assert_eq!(source.read_range(0, 4).await.unwrap(), b"0123");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_probe_distinguishes_empty_media_from_invalid_ranges() {
+        let head =
+            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let empty = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (source, server) = upstream(head, empty).await;
+        assert_eq!(source.metadata().await.unwrap().total_size, Some(0));
+        server.await.unwrap();
+        for response in [partial("bytes 1-1/8", "", "1"),
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()] {
+            let (source, server) = upstream(head, &response).await;
+            assert!(source.metadata().await.is_err());
+            server.await.unwrap();
+        }
     }
 }

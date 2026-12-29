@@ -708,3 +708,34 @@ also unnecessary. The measured old-mpv scaler issue is handled by a validated
 public configuration, without copying GPL implementation. libmpv's absent
 caller-owned Vulkan API remains a real boundary. This decision does not claim
 native Dolby Vision P7 FEL, physical HDR accuracy or end-to-end zero-copy.
+
+## HTTP range integrity and credential-safe failures
+
+Review of the real HttpByteSource found that any HTTP 206 response was accepted
+without validating Content-Range. A server returning another offset, a short
+body or a changed file length could silently poison an aligned cached chunk.
+Read responses now require the exact requested start/end, a consistent known
+total and the complete bounded body. Oversized chunked bodies and truncated
+reads fail before cache insertion. A 416 within known metadata is an error,
+not fabricated EOF. Metadata accepts an empty resource only with bytes */0.
+
+Requests use Accept-Encoding: identity, and nonidentity responses are rejected
+so HTTP byte coordinates cannot be confused with compressed representation
+bytes. Strong metadata ETags are sent as If-Match; changed response ETags are
+rejected. Servers without a strong validator still cannot provide full entity
+immutability guarantees; reopening is needed when the resource changes. The
+bounded offset-zero prefix fallback for a server returning 200 is retained.
+End-coordinate arithmetic also avoids underflow at u64::MAX.
+
+reqwest errors are formatted after without_url(), preventing the original
+authentication query from escaping the hub via probe/read failures. Real
+loopback HTTP tests exercise HEAD + range GET, outgoing identity/If-Match
+headers, clamped EOF reads, thirteen invalid response/connection cases, valid
+200-prefix behavior and empty/nonempty metadata probes. These tests run in the
+existing Fast and Cross-Distro cargo suites, not a fake production provider.
+
+Local Rustfmt parses/formats the complete implementation, and the exact
+production Content-Range parser plus its boundary test compiles/runs with the
+isolated Rust 1.90 toolchain (-D warnings). Full reqwest/Tokio execution remains
+the new-SHA cloud gate. No throughput/energy benefit is claimed for integrity
+validation, and no frontend/configuration changes are involved.
