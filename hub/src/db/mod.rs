@@ -3871,6 +3871,20 @@ impl LibraryDb {
         conn.execute("DELETE FROM app_settings", [])?;
         Ok(())
     }
+
+    pub fn apply_settings(&self, values: &[(String, String)]) -> rusqlite::Result<()> {
+        let mut conn = self.lock_conn();
+        let transaction = conn.transaction()?;
+        {
+            let mut statement = transaction.prepare_cached(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            for (key, value) in values {
+                statement.execute(params![key, value])?;
+            }
+        }
+        transaction.commit()
+    }
 }
 
 fn escape_like(s: &str) -> String {
@@ -5386,6 +5400,26 @@ mod tests {
         );
         assert_eq!(seen.len() as i64, expected_total);
 
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn settings_batch_rolls_back_on_database_error() {
+        let (db, path) = temp_db("settings_transaction");
+        db.set_setting("localCacheMB", "64").unwrap();
+        db.lock_conn().execute_batch(
+            "CREATE TRIGGER reject_setting BEFORE INSERT ON app_settings WHEN NEW.key = 'reject' BEGIN SELECT RAISE(ABORT, 'rejected setting'); END;",
+        ).unwrap();
+        assert!(
+            db.apply_settings(&[
+                ("localCacheMB".into(), "32".into()),
+                ("reject".into(), "value".into())
+            ])
+            .is_err()
+        );
+        assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("64"));
+        assert_eq!(db.get_setting("reject"), None);
         drop(db);
         cleanup_db(&path);
     }

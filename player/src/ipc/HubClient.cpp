@@ -2022,6 +2022,18 @@ void HubClient::setSetting(const QString &key, const QString &value) {
                  });
 }
 
+void HubClient::applyPlaybackProfile(const QString &profile) {
+    callRpcAsync(QStringLiteral("settings.apply_profile"),
+        {{QStringLiteral("schemaVersion"), 1}, {QStringLiteral("profile"), profile}}, 5000,
+        [this](bool ok, const QVariantMap &result) {
+            if (ok) {
+                refreshSettings();
+            } else {
+                emit toastMessage(result.value(QStringLiteral("error")).toString(), true);
+            }
+        });
+}
+
 void HubClient::resetSettings() {
     callRpcAsync(QStringLiteral("settings.reset"), {}, 5000, [this](bool ok, const QVariantMap &res) {
         if (ok) {

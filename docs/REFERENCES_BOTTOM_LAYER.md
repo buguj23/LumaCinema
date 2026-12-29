@@ -98,8 +98,9 @@ distinct from the existence of code.
 
 ## Next implementation gates
 
-- Typed, versioned configuration/profile registry and explicit extension
-  permissions/lifecycle; current presets/providers are real, dynamic add-ons are not.
+- Typed schema v1 settings/profile RPCs and declarative GPU shader manifests are
+  wired; executable/provider add-ons, signing and isolation are not implemented.
+  See [CONFIGURATION_EXTENSIONS.md](CONFIGURATION_EXTENSIONS.md).
 - Native `PlaceboCinemaEngine` and Luma-owned subsurface only after real decode,
   subtitle, clock, GPU-device and protocol-ownership tests; no fabricated placeholder.
 - Navidrome/OpenSubsonic provider, server progress/subtitle synchronization,

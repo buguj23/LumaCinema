@@ -567,6 +567,52 @@ void testAudioArbiterDspCamillaSyncAndInhibit() {
            "IdleInhibitCoordinator cleanly releases inhibitor on pause/stop");
 }
 
+void testShaderExtensionManifests() {
+    QTemporaryDir directory;
+    QTemporaryDir outside;
+    const QString shaderPath = directory.filePath(QStringLiteral("identity.glsl"));
+    QFile shader(shaderPath);
+    expect(shader.open(QIODevice::WriteOnly) && shader.write("//!HOOK MAIN\n//!BIND HOOKED\nvec4 hook() { return HOOKED_tex(HOOKED_pos); }\n") > 0,
+           "Create a real shader asset for extension validation");
+    shader.close();
+    const QString manifestPath = directory.filePath(QStringLiteral("identity.json"));
+    QJsonObject manifest{{QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("kind"), QStringLiteral("shader-chain")},
+        {QStringLiteral("id"), QStringLiteral("local.identity")},
+        {QStringLiteral("name"), QStringLiteral("Identity")},
+        {QStringLiteral("permissions"), QJsonArray{QStringLiteral("gpu-shader")}},
+        {QStringLiteral("shaders"), QJsonArray{QStringLiteral("identity.glsl")}}};
+    const auto writeManifest = [&]() {
+        QFile file(manifestPath);
+        expect(file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                   && file.write(QJsonDocument(manifest).toJson()) > 0, "Write extension manifest");
+    };
+    writeManifest();
+    QString error;
+    const auto extension = ShaderChainManager::loadExtension(manifestPath, directory.path(), &error);
+    expect(extension && extension->shaderNames == QStringList{QStringLiteral("identity.glsl")} && error.isEmpty(),
+           "Schema v1 shader extension resolves confined real assets");
+    manifest[QStringLiteral("permissions")] = QJsonArray{QStringLiteral("network")};
+    writeManifest();
+    expect(!ShaderChainManager::loadExtension(manifestPath, directory.path(), &error) && !error.isEmpty(),
+           "Shader extensions cannot request unimplemented network or executable permissions");
+    manifest[QStringLiteral("permissions")] = QJsonArray{QStringLiteral("gpu-shader")};
+    manifest[QStringLiteral("shaders")] = QJsonArray{QStringLiteral("../identity.glsl")};
+    writeManifest();
+    expect(!ShaderChainManager::loadExtension(manifestPath, directory.path()), "Reject extension path traversal");
+    manifest[QStringLiteral("shaders")] = QJsonArray{QStringLiteral("escape.glsl")};
+    QFile external(outside.filePath(QStringLiteral("outside.glsl")));
+    expect(external.open(QIODevice::WriteOnly) && external.write("shader") > 0, "Create an out-of-root asset");
+    external.close();
+    expect(QFile::link(outside.filePath(QStringLiteral("outside.glsl")), directory.filePath(QStringLiteral("escape.glsl"))),
+           "Create a symlink escape fixture");
+    writeManifest();
+    expect(!ShaderChainManager::loadExtension(manifestPath, directory.path()), "Reject extension symlink escape");
+    expect(!ShaderChainManager::isSafeShaderFilename(QStringLiteral("split:chain.glsl"))
+        && !ShaderChainManager::isSafeShaderFilename(QStringLiteral("newline\n.glsl")),
+        "Shader filenames cannot inject mpv list separators or command lines");
+}
+
 void testPipelineDiagnosticsSchemaV1() {
     int observationCount = 0;
     for (const QByteArray &line : luma::MpvIpcProtocol::observationBatch().split('\n')) {
@@ -659,6 +705,7 @@ int main(int argc, char **argv) {
     testFramePacerAndShaders();
     testDisplayAndVulkanFacades();
     testAudioArbiterDspCamillaSyncAndInhibit();
+    testShaderExtensionManifests();
     testPipelineDiagnosticsSchemaV1();
 
     std::cout << "[luma_bottom_layer_tests] passed=" << g_passed

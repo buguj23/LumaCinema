@@ -2,6 +2,11 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
 #include <algorithm>
 
 namespace luma {
@@ -9,7 +14,9 @@ namespace luma {
 bool ShaderChainManager::isSafeShaderFilename(const QString &name) {
     if (name.isEmpty() || name.size() > 160) return false;
     if (name.contains(QLatin1Char('/')) || name.contains(QLatin1Char('\\'))
-        || name.contains(QStringLiteral("..")) || name.contains(QChar(0))) {
+        || name.contains(QStringLiteral("..")) || name.contains(QChar(0))
+        || name.contains(QLatin1Char(':')) || name.contains(QLatin1Char('\n'))
+        || name.contains(QLatin1Char('\r'))) {
         return false;
     }
     return name.endsWith(QStringLiteral(".glsl"), Qt::CaseInsensitive)
@@ -122,6 +129,57 @@ ResolvedShaderChain ShaderChainManager::resolve(const ShaderChainRequest &req) {
     });
     out.linearDownscaling = !hasSsim;
     return out;
+}
+
+std::optional<ShaderExtensionManifest> ShaderChainManager::loadExtension(
+    const QString &manifestPath, const QString &shaderDirectory, QString *errorOut) {
+    const auto reject = [errorOut](const QString &error) -> std::optional<ShaderExtensionManifest> {
+        if (errorOut) *errorOut = error;
+        return std::nullopt;
+    };
+    const QString root = QDir(shaderDirectory).canonicalPath();
+    const QFileInfo manifestInfo(manifestPath);
+    const QString canonical = manifestInfo.canonicalFilePath();
+    if (root.isEmpty() || canonical.isEmpty() || !canonical.startsWith(root + QLatin1Char('/'))
+        || !manifestInfo.isFile() || manifestInfo.size() > 65536) {
+        return reject(QStringLiteral("Manifest must be a bounded file inside the shader directory"));
+    }
+    QFile manifest(canonical);
+    if (!manifest.open(QIODevice::ReadOnly)) return reject(QStringLiteral("Cannot read shader manifest"));
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(manifest.read(65537), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        return reject(QStringLiteral("Invalid shader manifest JSON"));
+    }
+    const auto object = document.object();
+    if (object.value(QStringLiteral("schemaVersion")).toDouble(-1.0) != 1.0
+        || object.value(QStringLiteral("kind")).toString() != QLatin1String("shader-chain")
+        || object.value(QStringLiteral("permissions")).toArray() != QJsonArray{QStringLiteral("gpu-shader")}) {
+        return reject(QStringLiteral("Only schema v1 shader-chain with gpu-shader permission is supported"));
+    }
+    ShaderExtensionManifest extension;
+    extension.identifier = object.value(QStringLiteral("id")).toString();
+    extension.displayName = object.value(QStringLiteral("name")).toString();
+    static const QRegularExpression identifierPattern(QStringLiteral("\\A[a-z0-9][a-z0-9._-]{0,63}\\z"));
+    if (!identifierPattern.match(extension.identifier).hasMatch() || extension.displayName.isEmpty()
+        || extension.displayName.size() > 128 || extension.displayName.contains(QChar(0))) {
+        return reject(QStringLiteral("Invalid shader extension identity"));
+    }
+    const QJsonArray shaders = object.value(QStringLiteral("shaders")).toArray();
+    if (shaders.isEmpty() || shaders.size() > 32) return reject(QStringLiteral("Expected 1 to 32 shaders"));
+    for (const auto &entry : shaders) {
+        const QString name = entry.toString();
+        const QFileInfo shader(QDir(root).filePath(name));
+        if (!isSafeShaderFilename(name) || !shader.isFile() || !shader.isReadable()
+            || shader.size() > 16 * 1024 * 1024
+            || !shader.canonicalFilePath().startsWith(root + QLatin1Char('/'))
+            || extension.shaderNames.contains(name)) {
+            return reject(QStringLiteral("Shader assets must be distinct, readable and confined to the shader directory"));
+        }
+        extension.shaderNames.append(name);
+    }
+    if (errorOut) errorOut->clear();
+    return extension;
 }
 
 } // namespace luma

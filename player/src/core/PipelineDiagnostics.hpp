@@ -28,6 +28,7 @@ struct VideoPipelineTelemetry {
     QString codec;
     QString pixFmt;
     int bitDepth = 8;
+    QString shaderExtensionId;
     QString hdrFormat;
     uint64_t decodedFrames = 0;
     uint64_t droppedFrames = 0;

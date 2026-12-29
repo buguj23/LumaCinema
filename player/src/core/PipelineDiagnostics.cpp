@@ -30,6 +30,9 @@ QJsonObject VideoPipelineTelemetry::toJson() const {
         {QStringLiteral("surfaceReady"), surfaceReady},
         {QStringLiteral("sharedGpuFrames"), sharedGpuFrames},
         {QStringLiteral("bitDepth"), bitDepth},
+        {QStringLiteral("shaderExtensionId"), shaderExtensionId},
+        {QStringLiteral("shaderExtensionState"), shaderExtensionId.isEmpty()
+            ? QStringLiteral("none") : QStringLiteral("selected")},
         {QStringLiteral("outputTransfer"), outputTransfer},
         {QStringLiteral("p50FrameMs"), p50FrameMs},
         {QStringLiteral("p99FrameMs"), p99FrameMs},

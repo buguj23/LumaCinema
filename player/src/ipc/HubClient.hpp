@@ -306,6 +306,7 @@ public:
 
     Q_INVOKABLE void refreshSettings();
     Q_INVOKABLE void setSetting(const QString &key, const QString &value);
+    Q_INVOKABLE void applyPlaybackProfile(const QString &profile);
     Q_INVOKABLE void resetSettings();
     Q_INVOKABLE QString getSetting(const QString &key, const QString &fallback = QString()) const;
     Q_INVOKABLE void refreshMcpInfo();

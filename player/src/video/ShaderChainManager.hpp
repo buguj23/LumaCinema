@@ -2,6 +2,7 @@
 
 #include <QString>
 #include <QStringList>
+#include <optional>
 
 namespace luma {
 
@@ -26,6 +27,12 @@ struct ResolvedShaderChain {
     bool neuralScalerActive = false;
 };
 
+struct ShaderExtensionManifest {
+    QString identifier;
+    QString displayName;
+    QStringList shaderNames;
+};
+
 // Single source of truth for mpv / libplacebo .glsl hook shader chains.
 // Fixes the embedded DP4a bug by driving CuNNy-dp4a selection from the ACTIVE renderer's
 // probed VkPhysicalDeviceShaderIntegerDotProductFeatures instead of hardcoded `false`.
@@ -36,6 +43,8 @@ public:
     static QStringList defaultSearchDirs(const QString &applicationDirPath);
 
     static ResolvedShaderChain resolve(const ShaderChainRequest &req);
+    static std::optional<ShaderExtensionManifest> loadExtension(const QString &manifestPath,
+        const QString &shaderDirectory, QString *errorOut = nullptr);
 };
 
 } // namespace luma

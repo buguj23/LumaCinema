@@ -104,3 +104,20 @@ The same SHA's Packaging run 52580650327 passed all eight build/package jobs,
 including both DEBs, both RPMs, Arch, Flatpak and AppImage; release publication
 jobs are intentionally not triggered on this non-tag branch. Headless run
 52580650350 also succeeded. New SHA verification must not inherit these results.
+
+## Configuration and extension block
+
+Schema v1 settings descriptors, bounded scalar validation, transactional batches
+and three real profiles are wired through Rust RPC, SQLite, HubClient and the
+settings page restoration path. Registered fields use actual player bounds;
+legacy scalar keys remain compatible. Tests cover malformed inputs, profile
+defaults, a real SQL abort/rollback and database persistence.
+
+Shader manifests accept only `gpu-shader` permission, validate bounded real
+assets and canonical-path confinement, then feed the embedded/external custom
+shader transport. Diagnostics report selection, not unverified GPU execution.
+Tests cover traversal, symlink escape and unsupported permissions. The CfL
+alias/settings mismatch is fixed; the existing SSim resolver is now accepted
+by the player setter. See [CONFIGURATION_EXTENSIONS.md](CONFIGURATION_EXTENSIONS.md).
+Local Rustfmt and standalone Qt Core shader-manager syntax checks pass; full
+Rust/Qt/QML/E2E validation remains the cloud gate.

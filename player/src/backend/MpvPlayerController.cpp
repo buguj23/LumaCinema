@@ -3131,9 +3131,10 @@ void MpvPlayerController::setShaderPreset(const QString &preset) {
     if (norm == QStringLiteral("lanczos") || norm == QStringLiteral("anime4k-fast")) norm = QStringLiteral("artcnn");
     else if (norm == QStringLiteral("anime-clean") || norm == QStringLiteral("anime4k-hq")) norm = QStringLiteral("cunny");
     else if (norm == QStringLiteral("sharp-hq")) norm = QStringLiteral("fsrcnnx");
-    else if (norm == QStringLiteral("deband")) norm = QStringLiteral("chroma");
+    else if (norm == QStringLiteral("deband") || norm == QStringLiteral("cfl")) norm = QStringLiteral("chroma");
     if (norm != QStringLiteral("none") && norm != QStringLiteral("artcnn") && norm != QStringLiteral("artcnn-lite")
-        && norm != QStringLiteral("cunny") && norm != QStringLiteral("fsrcnnx") && norm != QStringLiteral("chroma")) {
+        && norm != QStringLiteral("cunny") && norm != QStringLiteral("fsrcnnx") && norm != QStringLiteral("chroma")
+        && norm != QStringLiteral("ssim")) {
         norm = QStringLiteral("none");
     }
     if (m_shaderPreset == norm) return;
@@ -3147,6 +3148,7 @@ void MpvPlayerController::setShaderPreset(const QString &preset) {
         {QStringLiteral("cunny"), QStringLiteral("CuNNy 4x32 DS + CfL + SSim (二次元锐利超分)")},
         {QStringLiteral("fsrcnnx"), QStringLiteral("FSRCNNX 16-0-4-1 + CfL + SSim (实拍电影忠实还原)")},
         {QStringLiteral("chroma"), QStringLiteral("CfL_Prediction + SSimDownscaler (4K 黄金色度)")},
+        {QStringLiteral("ssim"), QStringLiteral("SSimDownscaler")},
     };
     showOsd(QStringLiteral("神经着色器：%1").arg(kLabels.value(norm, norm)));
 }
@@ -3283,7 +3285,21 @@ QString MpvPlayerController::customShadersDir() const {
 }
 
 bool MpvPlayerController::isSafeShaderFilename(const QString &name) {
-    return MediaHelpers::isSafeShaderFilename(name);
+    return ShaderChainManager::isSafeShaderFilename(name);
+}
+
+bool MpvPlayerController::loadShaderExtension(const QString &manifestPath) {
+    QString error;
+    const auto extension = ShaderChainManager::loadExtension(manifestPath, customShadersDir(), &error);
+    if (!extension) {
+        showOsd(error);
+        return false;
+    }
+    setActiveCustomShaders(extension->shaderNames);
+    if (m_activeCustomShaders != extension->shaderNames) return false;
+    m_selectedShaderExtension = extension->identifier;
+    emit customShadersChanged();
+    return true;
 }
 
 void MpvPlayerController::refreshCustomShaders() {
@@ -3313,6 +3329,7 @@ void MpvPlayerController::refreshCustomShaders() {
     m_availableCustomShaders = found;
     m_activeCustomShaders = prunedActive;
     if (activeChanged) {
+        m_selectedShaderExtension.clear();
         applyCustomShaders();
     }
     if (availChanged || activeChanged) {
@@ -3326,6 +3343,7 @@ void MpvPlayerController::toggleCustomShader(const QString &name) {
         refreshCustomShaders();
         if (!m_availableCustomShaders.contains(name)) return;
     }
+    m_selectedShaderExtension.clear();
     if (m_activeCustomShaders.contains(name)) {
         m_activeCustomShaders.removeAll(name);
         showOsd(QStringLiteral("已停用着色器：%1").arg(name));
@@ -3343,6 +3361,7 @@ void MpvPlayerController::moveCustomShader(const QString &name, int delta) {
     if (idx < 0) return;
     const int nextIdx = std::clamp(idx + delta, 0, static_cast<int>(m_activeCustomShaders.size()) - 1);
     if (nextIdx == idx) return;
+    m_selectedShaderExtension.clear();
     m_activeCustomShaders.move(idx, nextIdx);
     applyCustomShaders();
     emit customShadersChanged();
@@ -3358,6 +3377,7 @@ void MpvPlayerController::setActiveCustomShaders(const QStringList &names) {
         }
     }
     if (valid == m_activeCustomShaders) return;
+    m_selectedShaderExtension.clear();
     m_activeCustomShaders = valid;
     applyCustomShaders();
     emit customShadersChanged();
@@ -3366,6 +3386,7 @@ void MpvPlayerController::setActiveCustomShaders(const QStringList &names) {
 void MpvPlayerController::clearCustomShaders() {
     if (m_activeCustomShaders.isEmpty()) return;
     m_activeCustomShaders.clear();
+    m_selectedShaderExtension.clear();
     applyCustomShaders();
     emit customShadersChanged();
     showOsd(QStringLiteral("已清空自定义 GLSL 着色器链"));
@@ -4377,6 +4398,7 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.codec = m_mediaInfo.value(QStringLiteral("videoCodec")).toString();
     rep.video.pixFmt = m_mediaInfo.value(QStringLiteral("pixelFormat")).toString();
     rep.video.bitDepth = buildCurrentVideoStreamSpec().bitDepth;
+    rep.video.shaderExtensionId = m_selectedShaderExtension;
     rep.video.hdrFormat = m_hdrFormatTag;
     rep.video.decodedFrames = decodedFrameCount();
     rep.video.droppedFrames = m_directHdrActive ? m_directLauncher->droppedFrames()

@@ -1,4 +1,5 @@
 mod api;
+mod config;
 mod db;
 mod keyring;
 mod mcp;

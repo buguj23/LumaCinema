@@ -203,6 +203,7 @@ class MpvPlayerController : public QObject, public IVideoEngine {
     Q_PROPERTY(QString customShadersDir READ customShadersDir CONSTANT)
     Q_PROPERTY(QStringList availableCustomShaders READ availableCustomShaders NOTIFY customShadersChanged)
     Q_PROPERTY(QStringList activeCustomShaders READ activeCustomShaders NOTIFY customShadersChanged)
+    Q_PROPERTY(QString selectedShaderExtension READ selectedShaderExtension NOTIFY customShadersChanged)
     Q_PROPERTY(double abLoopA READ abLoopA NOTIFY abLoopChanged)
     Q_PROPERTY(double abLoopB READ abLoopB NOTIFY abLoopChanged)
     Q_PROPERTY(bool abLoopActive READ abLoopActive NOTIFY abLoopChanged)
@@ -363,6 +364,8 @@ public:
     bool hasNextInQueue() const { return m_queueIndex >= 0 && m_queueIndex + 1 < m_queuePaths.size(); }
     QString nextQueueTitle() const;
     QString customShadersDir() const;
+    QString selectedShaderExtension() const { return m_selectedShaderExtension; }
+    Q_INVOKABLE bool loadShaderExtension(const QString &manifestPath);
     QStringList availableCustomShaders() const { return m_availableCustomShaders; }
     QStringList activeCustomShaders() const { return m_activeCustomShaders; }
     double abLoopA() const { return m_abLoopA; }
@@ -789,6 +792,7 @@ private:
     int m_queueIndex = -1;
     QStringList m_availableCustomShaders;
     QStringList m_activeCustomShaders;
+    QString m_selectedShaderExtension;
     double m_abLoopA = -1.0;
     double m_abLoopB = -1.0;
     QVariantList m_lyricsLines;

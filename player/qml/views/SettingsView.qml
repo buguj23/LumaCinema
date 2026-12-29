@@ -1068,7 +1068,27 @@ Item {
 
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
 
-                                                Item {
+                        Column {
+                            width: parent.width
+                            spacing: 10
+                            Text { text: "应用播放配置"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium }
+                            Text {
+                                width: parent.width
+                                text: "原子保存画质与缓存配置：省电关闭增强与补帧；画质启用轻量 ArtCNN。硬解与输出仍按实际能力降级。"
+                                wrapMode: Text.Wrap
+                                color: Theme.ink3
+                                font.pixelSize: 12
+                            }
+                            SegmentedControl {
+                                width: Math.min(300, parent.width)
+                                onDarkSurface: false
+                                currentValue: ""
+                                options: [{ value: "balanced", label: "均衡" }, { value: "battery", label: "省电" }, { value: "quality", label: "画质" }]
+                                onSelected: function(value) { Hub.applyPlaybackProfile(value) }
+                            }
+                        }
+
+                        Item {
                             width: parent.width
                             height: Math.max(64, pbShCol.implicitHeight + 24)
                             Row {
@@ -1100,7 +1120,7 @@ Item {
                                     { value: "artcnn", label: "ArtCNN" },
                                     { value: "cunny", label: "CuNNy" },
                                     { value: "fsrcnnx", label: "FSRCNNX" },
-                                    { value: "cfl", label: "CfL" }
+                                    { value: "chroma", label: "CfL" }
                                     ]
                                     onSelected: function(v) { Player.setShaderPreset(v); Hub.setSetting("shaderPreset", v) }
                             }

@@ -2278,9 +2278,34 @@ async fn dispatch_rpc_value(
         "settings.get" => {
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || db_c.try_get_all_settings()).await {
-                Ok(Ok(settings)) => json!({ "ok": true, "settings": settings }),
+                Ok(Ok(settings)) => {
+                    json!({ "ok": true, "schemaVersion": crate::config::SCHEMA_VERSION, "settings": settings })
+                }
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "settings": {} }),
                 Err(e) => json!({ "ok": false, "error": e.to_string(), "settings": {} }),
+            }
+        }
+        "settings.schema" => crate::config::schema(),
+        "settings.apply" | "settings.apply_profile" => {
+            match crate::config::compile_update(&params, method == "settings.apply_profile") {
+                Ok(values) => {
+                    let read_only = values
+                        .iter()
+                        .find(|(key, _)| key == "mcp_read_only")
+                        .map(|(_, value)| value == "1");
+                    let db_c = db.clone();
+                    match tokio::task::spawn_blocking(move || db_c.apply_settings(&values)).await {
+                        Ok(Ok(())) => {
+                            if let Some(read_only) = read_only {
+                                mcp_info.read_only.store(read_only, Ordering::Release);
+                            }
+                            json!({ "ok": true, "schemaVersion": crate::config::SCHEMA_VERSION })
+                        }
+                        Ok(Err(error)) => json!({ "ok": false, "error": error.to_string() }),
+                        Err(error) => json!({ "ok": false, "error": error.to_string() }),
+                    }
+                }
+                Err(error) => json!({ "ok": false, "error": error }),
             }
         }
         "settings.set" => {
@@ -2289,36 +2314,30 @@ async fn dispatch_rpc_value(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let value = match params.get("value") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Bool(b)) => {
-                    if *b {
-                        "1".into()
-                    } else {
-                        "0".into()
-                    }
-                }
-                Some(Value::Number(n)) => n.to_string(),
-                _ => String::new(),
-            };
-            if key.is_empty() {
-                json!({ "ok": false, "error": "Missing setting key" })
-            } else {
-                let db_c = db.clone();
-                let key_c = key.clone();
-                let val_c = value.clone();
-                match tokio::task::spawn_blocking(move || db_c.set_setting(&key_c, &val_c)).await {
-                    Ok(Ok(())) => {
-                        // Persist to DB BEFORE updating in-memory atomic so state never diverges on DB error!
-                        if key == "mcp_read_only" {
-                            mcp_info
-                                .read_only
-                                .store(value == "true" || value == "1", Ordering::Release);
+            match crate::config::normalize_setting(
+                &key,
+                params.get("value").unwrap_or(&Value::Null),
+            ) {
+                Err(error) => json!({ "ok": false, "error": error }),
+                Ok(value) => {
+                    let db_c = db.clone();
+                    let key_c = key.clone();
+                    let val_c = value.clone();
+                    match tokio::task::spawn_blocking(move || db_c.set_setting(&key_c, &val_c))
+                        .await
+                    {
+                        Ok(Ok(())) => {
+                            // Persist to DB BEFORE updating in-memory atomic so state never diverges on DB error!
+                            if key == "mcp_read_only" {
+                                mcp_info
+                                    .read_only
+                                    .store(value == "true" || value == "1", Ordering::Release);
+                            }
+                            json!({ "ok": true })
                         }
-                        json!({ "ok": true })
+                        Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
                     }
-                    Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
             }
         }
@@ -2529,6 +2548,53 @@ mod tests {
             token: "abc".into(),
             read_only: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[tokio::test]
+    async fn configuration_profiles_are_validated_atomic_and_persistent() {
+        let db_path =
+            std::env::temp_dir().join(format!("luma_config_api_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        let db = LibraryDb::open(&db_path).unwrap();
+        let directory = std::env::temp_dir();
+        let mcp = test_mcp_info();
+        let schema = dispatch_rpc_value(
+            json!({ "id": 1, "method": "settings.schema" }),
+            &db,
+            &directory,
+            &mcp,
+        )
+        .await;
+        assert_eq!(schema["result"]["schemaVersion"], 1);
+        assert!(schema["result"]["settings"].as_array().unwrap().len() >= 20);
+        let applied = dispatch_rpc_value(
+            json!({ "id": 2, "method": "settings.apply_profile",
+            "params": { "schemaVersion": 1, "profile": "battery" } }),
+            &db,
+            &directory,
+            &mcp,
+        )
+        .await;
+        assert_eq!(applied["result"]["ok"], true);
+        assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("32"));
+        assert_eq!(db.get_setting("interpolationMode").as_deref(), Some("off"));
+        let invalid = dispatch_rpc_value(json!({ "id": 3, "method": "settings.apply",
+            "params": { "schemaVersion": 1, "values": { "localCacheMB": 64, "remoteCacheMB": 100000, "mcp_read_only": true } } }),
+            &db, &directory, &mcp).await;
+        assert_eq!(invalid["result"]["ok"], false);
+        assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("32"));
+        assert!(!mcp.read_only.load(Ordering::Acquire));
+        let valid = dispatch_rpc_value(json!({ "id": 4, "method": "settings.apply",
+            "params": { "schemaVersion": 1, "values": { "localCacheMB": 64, "mcp_read_only": true } } }),
+            &db, &directory, &mcp).await;
+        assert_eq!(valid["result"]["ok"], true);
+        assert!(mcp.read_only.load(Ordering::Acquire));
+        drop(db);
+        let reopened = LibraryDb::open(&db_path).unwrap();
+        assert_eq!(reopened.get_setting("localCacheMB").as_deref(), Some("64"));
+        assert_eq!(reopened.get_setting("mcp_read_only").as_deref(), Some("1"));
+        drop(reopened);
+        let _ = std::fs::remove_file(&db_path);
     }
 
     #[tokio::test]
