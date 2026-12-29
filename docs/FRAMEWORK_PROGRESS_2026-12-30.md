@@ -224,3 +224,52 @@ panels, allowing four quantization levels but rejecting the recorded black
 corruption. This is a renderer fix, with no QML/configuration migration; reverting
 its isolated commit restores the prior implementation. Full Qt 6.7/6.12, E2E
 and cross-compositor validation is required on the new SHA.
+
+## Container-aware cache admission
+
+The startup cache budget now reads the current process's cgroup membership and
+mount mapping, supporting cgroup v2 and the v1 memory controller. It walks the
+visible hierarchy to include ancestor limits, memory.high reclaim thresholds
+and current usage, then caps the existing host budget at one eighth of the
+smallest remaining cgroup allowance. An exhausted known limit yields zero cache
+admission, not an 8 MiB minimum that exceeds the container's allowance. Missing
+usage under a known limit also fails closed. Unlimited/unavailable controllers
+retain the bounded host fallback. Reads run once on a blocking worker, not on
+the async runtime's streaming path; there is no memory-probe polling timer.
+
+Default stream chunk/cache sizes shrink to fit the aggregate ceiling. Explicit
+oversized profiles still receive capacity errors rather than evicting playing
+streams. sources.proxy_stats adds nullable hostAvailableBytesAtStart and
+cgroupHeadroomBytesAtStart; these are startup observations, not live RSS or a
+guarantee against later memory-pressure changes. Limits hidden above a cgroup
+namespace cannot be inferred. The budget governs cache reservations, not every
+allocation or consumer-held buffer in the process.
+
+Tests cover host-unit/overflow parsing, v1/v2 and escaped/namespaced mount paths,
+ancestor and soft limits, exhausted/missing counters, and an actual authenticated
+HTTP stream under a 16 KiB aggregate ceiling. Linux interface references:
+[cgroup v2 memory](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory),
+[v1 memory](https://docs.kernel.org/admin-guide/cgroup-v1/memory.html), and
+[proc mountinfo](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html).
+
+The five dependency-free memory-probe tests also compile and run locally with
+Rust 1.90.0. The live probe reports its actual observations; it is not a memory
+benchmark. Full hub integration, Clippy and release builds remain cloud gates.
+
+## Deadline-driven stream reclamation
+
+Expired entries now close their caches and return reservations even if no new
+stream is registered. One reaper sleeps until the earliest actual expiry and
+is notified when registry/request activity changes. It has no periodic tick;
+an empty registry or exclusively active requests waits on notifications alone.
+Request leases protect a response that outlives its TTL, and completing or
+cancelling the last response restarts the idle allowance. Constant-time token
+comparison and explicit release semantics remain intact. Connections are owned
+by the listener task's JoinSet rather than detached forever on proxy teardown.
+
+Integration regressions retain real caches beyond registry eviction to verify
+zero resident chunks, zero pending fetches and refusal of further reads. Another
+case holds two overlapping request leases across multiple TTL periods and checks
+that only releasing the final lease permits reclamation. These exercise actual
+authenticated loopback HTTP sources, not production stub providers. No measured
+whole-process zero-wakeup or power claim follows from a timer-free idle design.

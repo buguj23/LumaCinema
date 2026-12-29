@@ -2128,6 +2128,7 @@ async fn dispatch_rpc_value(
                 Ok(proxy) => {
                     let active = proxy.active_stream_count().await;
                     let (reserved_bytes, budget_bytes) = proxy.cache_budget_stats().await;
+                    let memory_budget = proxy.memory_budget();
                     if !token.is_empty()
                         && let Some((profile, st)) = proxy.stream_stats(&token).await
                     {
@@ -2136,6 +2137,8 @@ async fn dispatch_rpc_value(
                             "activeStreams": active,
                             "reservedCacheBytes": reserved_bytes,
                             "proxyCacheBudgetBytes": budget_bytes,
+                            "hostAvailableBytesAtStart": memory_budget.host_available_bytes,
+                            "cgroupHeadroomBytesAtStart": memory_budget.cgroup_headroom_bytes,
                             "cacheProfile": profile,
                             "cacheHits": st.cache_hits,
                             "cacheMisses": st.cache_misses,
@@ -2150,7 +2153,9 @@ async fn dispatch_rpc_value(
                         })
                     } else {
                         json!({ "ok": true, "activeStreams": active,
-                            "reservedCacheBytes": reserved_bytes, "proxyCacheBudgetBytes": budget_bytes })
+                            "reservedCacheBytes": reserved_bytes, "proxyCacheBudgetBytes": budget_bytes,
+                            "hostAvailableBytesAtStart": memory_budget.host_available_bytes,
+                            "cgroupHeadroomBytesAtStart": memory_budget.cgroup_headroom_bytes })
                     }
                 }
                 Err(e) => json!({ "ok": false, "error": e }),

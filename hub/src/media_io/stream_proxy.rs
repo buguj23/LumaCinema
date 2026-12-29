@@ -5,15 +5,17 @@
 //! strict loopback `Host` & `Origin` validation, sliding TTL expiry, and zero credential exposure
 //! outside `luma-hub`.
 
+use crate::media_io::memory_budget::CacheMemoryBudget;
 use crate::media_io::range_cache::{ConcurrentRangeCache, RangeCacheConfig, RangeCacheStats};
 use crate::media_io::{MediaByteSource, StreamMetadata};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OnceCell, RwLock, Semaphore};
+use tokio::sync::{Notify, OnceCell, RwLock, Semaphore};
 
 const MAX_REGISTERED_STREAMS: usize = 64;
 const MAX_CONCURRENT_PROXY_CONNS: usize = 64;
@@ -21,33 +23,58 @@ const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const MAX_KEEPALIVE_REQUESTS: usize = 512;
 const DEFAULT_STREAM_TTL: Duration = Duration::from_secs(6 * 3600);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_PROXY_CACHE_BYTES: usize = 256 * 1024 * 1024;
-const MIN_PROXY_CACHE_BYTES: usize = 8 * 1024 * 1024;
-
-fn cache_budget_from_meminfo(meminfo: &str) -> usize {
-    meminfo
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            if fields.next()? != "MemAvailable:" {
-                return None;
-            }
-            let available_kib = fields.next()?.parse::<u64>().ok()?;
-            if fields.next()? != "kB" || fields.next().is_some() {
-                return None;
-            }
-            usize::try_from(available_kib.saturating_mul(1024) / 8).ok()
-        })
-        .unwrap_or(MAX_PROXY_CACHE_BYTES)
-        .clamp(MIN_PROXY_CACHE_BYTES, MAX_PROXY_CACHE_BYTES)
-}
 
 #[derive(Clone)]
 struct StreamEntry {
     token: String,
     cache: Arc<ConcurrentRangeCache>,
     cache_profile: String,
+    activity: Arc<StdMutex<StreamActivity>>,
+}
+
+struct StreamActivity {
     last_touched: Instant,
+    active_requests: usize,
+}
+
+impl StreamEntry {
+    fn expires_at(&self, ttl: Duration) -> Option<Instant> {
+        let activity = self
+            .activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (activity.active_requests == 0)
+            .then(|| activity.last_touched.checked_add(ttl))
+            .flatten()
+    }
+}
+
+struct StreamLease {
+    cache: Arc<ConcurrentRangeCache>,
+    activity: Arc<StdMutex<StreamActivity>>,
+    expiry_changed: Arc<Notify>,
+}
+
+impl Deref for StreamLease {
+    type Target = Arc<ConcurrentRangeCache>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cache
+    }
+}
+
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        {
+            let mut activity = self
+                .activity
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            activity.active_requests -= 1;
+            activity.last_touched = Instant::now();
+        }
+        self.expiry_changed.notify_one();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -62,13 +89,16 @@ pub struct MediaStreamProxy {
     port: u16,
     streams: Arc<RwLock<HashMap<String, StreamEntry>>>,
     ttl: Duration,
-    cache_budget_bytes: usize,
+    memory_budget: CacheMemoryBudget,
     accept_handle: tokio::task::AbortHandle,
+    expiry_handle: tokio::task::AbortHandle,
+    expiry_changed: Arc<Notify>,
 }
 
 impl Drop for MediaStreamProxy {
     fn drop(&mut self) {
         self.accept_handle.abort();
+        self.expiry_handle.abort();
     }
 }
 
@@ -175,26 +205,46 @@ impl MediaStreamProxy {
     }
 
     pub async fn start_with_ttl(ttl: Duration) -> std::io::Result<Arc<Self>> {
-        let meminfo = tokio::fs::read_to_string("/proc/meminfo")
+        let budget = tokio::task::spawn_blocking(CacheMemoryBudget::probe)
             .await
-            .unwrap_or_default();
-        Self::start_with_limits(ttl, cache_budget_from_meminfo(&meminfo)).await
+            .map_err(std::io::Error::other)?;
+        Self::start_with_budget(ttl, budget).await
     }
 
+    #[cfg(test)]
     async fn start_with_limits(
         ttl: Duration,
         cache_budget_bytes: usize,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::start_with_budget(ttl, CacheMemoryBudget::fixed(cache_budget_bytes)).await
+    }
+
+    async fn start_with_budget(
+        ttl: Duration,
+        memory_budget: CacheMemoryBudget,
     ) -> std::io::Result<Arc<Self>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let streams: Arc<RwLock<HashMap<String, StreamEntry>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
+        let expiry_changed = Arc::new(Notify::new());
+        let expiry_handle = tokio::spawn(reap_expired_streams(
+            Arc::clone(&streams),
+            ttl,
+            Arc::clone(&expiry_changed),
+        ));
 
         let streams_bg = Arc::clone(&streams);
+        let expiry_changed_bg = Arc::clone(&expiry_changed);
         let handle = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
-                let (stream, peer) = match listener.accept().await {
+                let accepted = tokio::select! {
+                    accepted = listener.accept() => accepted,
+                    Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+                };
+                let (stream, peer) = match accepted {
                     Ok(pair) => pair,
                     Err(_) => {
                         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -211,8 +261,9 @@ impl MediaStreamProxy {
                 };
                 let _ = stream.set_nodelay(true);
                 let st = Arc::clone(&streams_bg);
-                tokio::spawn(async move {
-                    let _ = handle_proxy_connection(stream, port, st, ttl).await;
+                let expiry_changed = Arc::clone(&expiry_changed_bg);
+                connections.spawn(async move {
+                    let _ = handle_proxy_connection(stream, port, st, ttl, expiry_changed).await;
                     drop(permit);
                 });
             }
@@ -222,8 +273,10 @@ impl MediaStreamProxy {
             port,
             streams,
             ttl,
-            cache_budget_bytes,
+            memory_budget,
             accept_handle: handle.abort_handle(),
+            expiry_handle: expiry_handle.abort_handle(),
+            expiry_changed,
         }))
     }
 
@@ -240,11 +293,19 @@ impl MediaStreamProxy {
     ) -> Result<RegisteredStream, String> {
         let meta = source.metadata().await?;
         let eff_cfg = cfg.unwrap_or_else(|| {
-            if meta.is_audio {
+            let mut defaults = if meta.is_audio {
                 RangeCacheConfig::for_audio()
             } else {
                 RangeCacheConfig::for_video()
-            }
+            };
+            defaults.max_cached_bytes = defaults
+                .max_cached_bytes
+                .min(self.memory_budget.cache_bytes);
+            defaults.chunk_size = defaults
+                .chunk_size
+                .min(defaults.max_cached_bytes / 2)
+                .max(4096);
+            defaults
         });
         let cache = ConcurrentRangeCache::new(source, meta.clone(), eff_cfg);
         let cache_profile = if cache.is_audio_preload_eligible() {
@@ -265,7 +326,11 @@ impl MediaStreamProxy {
             // Prune expired streams first
             let expired: Vec<String> = map
                 .iter()
-                .filter(|(_, e)| now.duration_since(e.last_touched) > self.ttl)
+                .filter(|(_, entry)| {
+                    entry
+                        .expires_at(self.ttl)
+                        .is_some_and(|expiry| expiry <= now)
+                })
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in expired {
@@ -279,7 +344,10 @@ impl MediaStreamProxy {
                 .sum::<usize>();
             accepted = map.len() < MAX_REGISTERED_STREAMS
                 && cache.cache_budget_bytes()
-                    <= self.cache_budget_bytes.saturating_sub(reserved_bytes);
+                    <= self
+                        .memory_budget
+                        .cache_bytes
+                        .saturating_sub(reserved_bytes);
             if accepted {
                 map.insert(
                     token.clone(),
@@ -287,7 +355,10 @@ impl MediaStreamProxy {
                         token: token.clone(),
                         cache: Arc::clone(&cache),
                         cache_profile: cache_profile.clone(),
-                        last_touched: now,
+                        activity: Arc::new(StdMutex::new(StreamActivity {
+                            last_touched: now,
+                            active_requests: 0,
+                        })),
                     },
                 );
             }
@@ -298,9 +369,10 @@ impl MediaStreamProxy {
         if !accepted {
             return Err(format!(
                 "流代理缓存容量已满（预留 {reserved_bytes} / {} 字节）；请释放闲置流",
-                self.cache_budget_bytes
+                self.memory_budget.cache_bytes
             ));
         }
+        self.expiry_changed.notify_one();
         cache.maybe_start_audio_preload();
 
         let url = match filename_hint.filter(|s| !s.is_empty()) {
@@ -323,6 +395,7 @@ impl MediaStreamProxy {
         };
         if let Some(entry) = removed {
             entry.cache.cancel_all_prefetches().await;
+            self.expiry_changed.notify_one();
             true
         } else {
             false
@@ -339,7 +412,11 @@ impl MediaStreamProxy {
             .values()
             .map(|entry| entry.cache.cache_budget_bytes())
             .sum();
-        (reserved, self.cache_budget_bytes)
+        (reserved, self.memory_budget.cache_bytes)
+    }
+
+    pub fn memory_budget(&self) -> CacheMemoryBudget {
+        self.memory_budget
     }
 
     pub async fn stream_stats(&self, token: &str) -> Option<(String, RangeCacheStats)> {
@@ -351,38 +428,80 @@ impl MediaStreamProxy {
     }
 }
 
+async fn reap_expired_streams(
+    streams: Arc<RwLock<HashMap<String, StreamEntry>>>,
+    ttl: Duration,
+    expiry_changed: Arc<Notify>,
+) {
+    loop {
+        let changed = expiry_changed.notified();
+        let mut expired = Vec::new();
+        let mut next_expiry = None;
+        {
+            let now = Instant::now();
+            let mut map = streams.write().await;
+            map.retain(|_, entry| {
+                let Some(expiry) = entry.expires_at(ttl) else {
+                    return true;
+                };
+                if expiry <= now {
+                    expired.push(Arc::clone(&entry.cache));
+                    return false;
+                }
+                next_expiry =
+                    Some(next_expiry.map_or(expiry, |previous: Instant| previous.min(expiry)));
+                true
+            });
+        }
+        for cache in expired {
+            cache.cancel_all_prefetches().await;
+        }
+        match next_expiry {
+            Some(expiry) => {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(expiry.into()) => {},
+                    _ = changed => {},
+                }
+            }
+            None => changed.await,
+        }
+    }
+}
+
 async fn lookup_stream_constant_time(
     streams: &RwLock<HashMap<String, StreamEntry>>,
     presented_token: &str,
     ttl: Duration,
-) -> Option<Arc<ConcurrentRangeCache>> {
+    expiry_changed: &Arc<Notify>,
+) -> Option<StreamLease> {
     if presented_token.len() != 64 || !presented_token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
+    let mut matched = None;
+    let map = streams.read().await;
+    let presented_bytes = presented_token.as_bytes();
+    for entry in map.values() {
+        if entry.token.as_bytes().ct_eq(presented_bytes).unwrap_u8() == 1 {
+            matched = Some(entry);
+        }
+    }
+    let entry = matched?;
+    let mut activity = entry
+        .activity
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let now = Instant::now();
-    let mut matched_key: Option<String> = None;
-    {
-        let map = streams.read().await;
-        let p_bytes = presented_token.as_bytes();
-        for (k, entry) in map.iter() {
-            if k.len() == p_bytes.len()
-                && k.as_bytes().ct_eq(p_bytes).unwrap_u8() == 1
-                && now.duration_since(entry.last_touched) <= ttl
-            {
-                matched_key = Some(entry.token.clone());
-            }
-        }
+    if activity.active_requests == 0 && now.duration_since(activity.last_touched) >= ttl {
+        return None;
     }
-    let key = matched_key?;
-    let mut map = streams.write().await;
-    if let Some(entry) = map.get_mut(&key) {
-        if now.duration_since(entry.last_touched) <= ttl {
-            entry.last_touched = now;
-            return Some(Arc::clone(&entry.cache));
-        }
-        map.remove(&key);
-    }
-    None
+    activity.last_touched = now;
+    activity.active_requests += 1;
+    expiry_changed.notify_one();
+    Some(StreamLease {
+        cache: Arc::clone(&entry.cache),
+        activity: Arc::clone(&entry.activity),
+        expiry_changed: Arc::clone(expiry_changed),
+    })
 }
 
 async fn send_simple_response(
@@ -436,6 +555,7 @@ async fn handle_proxy_connection(
     port: u16,
     streams: Arc<RwLock<HashMap<String, StreamEntry>>>,
     ttl: Duration,
+    expiry_changed: Arc<Notify>,
 ) -> std::io::Result<()> {
     let mut pending = Vec::with_capacity(2048);
 
@@ -559,7 +679,8 @@ async fn handle_proxy_connection(
             continue;
         };
 
-        let Some(cache) = lookup_stream_constant_time(&streams, token, ttl).await else {
+        let Some(cache) = lookup_stream_constant_time(&streams, token, ttl, &expiry_changed).await
+        else {
             let _ = send_simple_response(
                 &mut sock,
                 "404 Not Found",
@@ -702,31 +823,6 @@ mod tests {
     use super::*;
     use crate::media_io::http_source::HttpByteSource;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn aggregate_cache_budget_uses_available_memory_with_safe_bounds() {
-        assert_eq!(
-            cache_budget_from_meminfo("MemAvailable: 1048576 kB\n"),
-            128 * 1024 * 1024
-        );
-        assert_eq!(
-            cache_budget_from_meminfo("MemAvailable: 0 kB\n"),
-            MIN_PROXY_CACHE_BYTES
-        );
-        assert_eq!(
-            cache_budget_from_meminfo("MemAvailable: 16777216 kB\n"),
-            MAX_PROXY_CACHE_BYTES
-        );
-        for invalid in [
-            "",
-            "MemAvailable: nope kB",
-            "MemAvailable: 8192 MB",
-            "MemAvailable: 8192 kB garbage",
-            "MemAvailable: -1 kB",
-        ] {
-            assert_eq!(cache_budget_from_meminfo(invalid), MAX_PROXY_CACHE_BYTES);
-        }
-    }
 
     async fn spawn_authenticated_upstream_server(
         payload: Vec<u8>,
@@ -961,6 +1057,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_cache_fits_a_constrained_container_budget() {
+        let payload = vec![19u8; 64 * 1024];
+        let (up_port, _, up_srv) =
+            spawn_authenticated_upstream_server(payload.clone(), "Basic YTpz", "video/x-matroska")
+                .await;
+        let source = Arc::new(HttpByteSource::new(
+            format!("http://127.0.0.1:{up_port}/film.mkv"),
+            &["Authorization: Basic YTpz".into()],
+            false,
+        ));
+        let proxy = MediaStreamProxy::start_with_limits(DEFAULT_STREAM_TTL, 16 * 1024)
+            .await
+            .unwrap();
+        let stream = proxy
+            .register_source(source.clone(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(proxy.cache_budget_stats().await, (16 * 1024, 16 * 1024));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.get(&stream.url).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), payload.as_slice());
+        let (_, stats) = proxy.stream_stats(&stream.token).await.unwrap();
+        assert!(stats.cached_bytes <= 16 * 1024);
+        assert_eq!(stats.cache_budget_bytes, 16 * 1024);
+        assert!(proxy.unregister(&stream.token).await);
+        let exhausted = MediaStreamProxy::start_with_limits(DEFAULT_STREAM_TTL, 0)
+            .await
+            .unwrap();
+        assert!(exhausted.register_source(source, None, None).await.is_err());
+        assert_eq!(exhausted.cache_budget_stats().await, (0, 0));
+        up_srv.abort();
+    }
+
+    #[tokio::test]
     async fn aggregate_admission_is_atomic_and_preserves_existing_streams() {
         let payload = vec![37u8; 16 * 1024];
         let (up_port, _, up_srv) =
@@ -1029,6 +1160,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_request_leases_outlive_ttl_then_release_the_cache() {
+        let payload = vec![42u8; 8192];
+        let (up_port, _, up_srv) =
+            spawn_authenticated_upstream_server(payload.clone(), "Basic YTpz", "audio/flac").await;
+        let source = Arc::new(HttpByteSource::new(
+            format!("http://127.0.0.1:{up_port}/track.flac"),
+            &["Authorization: Basic YTpz".into()],
+            true,
+        ));
+        let ttl = Duration::from_millis(60);
+        let proxy = MediaStreamProxy::start_with_limits(ttl, 64 * 1024)
+            .await
+            .unwrap();
+        let stream = proxy.register_source(source, None, None).await.unwrap();
+        let first =
+            lookup_stream_constant_time(&proxy.streams, &stream.token, ttl, &proxy.expiry_changed)
+                .await
+                .unwrap();
+        tokio::time::sleep(ttl * 3).await;
+        assert_eq!(proxy.active_stream_count().await, 1);
+        let second =
+            lookup_stream_constant_time(&proxy.streams, &stream.token, ttl, &proxy.expiry_changed)
+                .await
+                .unwrap();
+        drop(first);
+        tokio::time::sleep(ttl * 3).await;
+        assert_eq!(
+            second
+                .read_chunk_slice(0, payload.len())
+                .await
+                .unwrap()
+                .as_ref(),
+            payload.as_slice()
+        );
+        let retained_cache = Arc::clone(&second.cache);
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while proxy.active_stream_count().await != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(proxy.cache_budget_stats().await, (0, 64 * 1024));
+        assert!(retained_cache.read_chunk_slice(0, 1).await.is_err());
+        assert_eq!(retained_cache.stats().await.cached_bytes, 0);
+        up_srv.abort();
+    }
+
+    #[tokio::test]
     async fn proxy_token_expires_after_ttl() {
         let payload = vec![42u8; 8192];
         let (up_port, _, up_srv) =
@@ -1047,7 +1228,22 @@ mod tests {
             .unwrap();
         assert_eq!(reg.cache_profile, "audio-ram-preload");
 
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        let retained_cache = {
+            let streams = proxy.streams.read().await;
+            Arc::clone(&streams.get(&reg.token).unwrap().cache)
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while proxy.active_stream_count().await != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(proxy.cache_budget_stats().await.0, 0);
+        assert!(retained_cache.read_chunk_slice(0, 1).await.is_err());
+        let stats = retained_cache.stats().await;
+        assert_eq!(stats.cached_bytes, 0);
+        assert_eq!(stats.inflight_chunks, 0);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let resp = client.head(&reg.url).send().await.unwrap();
         assert_eq!(resp.status().as_u16(), 404);

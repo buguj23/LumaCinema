@@ -3,6 +3,7 @@
 //! cancellation, and an ephemeral CSPRNG-token loopback HTTP/1.1 streaming proxy.
 
 pub mod http_source;
+mod memory_budget;
 pub mod range_cache;
 pub mod stream_proxy;
 
