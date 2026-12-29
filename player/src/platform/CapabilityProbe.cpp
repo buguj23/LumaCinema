@@ -268,7 +268,7 @@ QStringList VulkanVideoCodecCaps::toCodecList() const {
 }
 
 bool VulkanVideoCodecCaps::supports(const QString &codec, int bitDepth) const {
-    if (bitDepth > 10 || bitDepth < 8) return false;
+    if (bitDepth != 8 && bitDepth != 10) return false;
     const QString c = codec.trimmed().toLower();
     const bool is10 = bitDepth >= 10;
     if (c.contains(QStringLiteral("h264")) || c.contains(QStringLiteral("avc"))) {

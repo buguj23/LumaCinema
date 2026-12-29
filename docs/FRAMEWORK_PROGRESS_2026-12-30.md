@@ -620,3 +620,33 @@ reuse; failure replay retains raster-state/framebuffer evidence and the original
 test exit status. All existing pixel, paused-reuse and full E2E gates remain.
 No frontend layout or configuration migration; revert the isolated commit to
 restore the preceding scaling policy. EWA cold/steady GPU cost is unmeasured.
+
+## Precise decode profile admission (single-session continuation)
+
+Actual resumed HEAD is 9d6e3c9 with two unfinished decode-policy files. Fast
+[52634510971](https://github.com/buguj23/LumaCinema/actions/runs/52634510971),
+Cross-Distro 52634510975 and Headless 52634511068 succeed on that SHA, including
+both full E2E and independent real-pixel surface regressions. This closes the
+latest reported Fast failure at that SHA; it does not certify physical GPU
+interop. Packaging [52634511202](https://github.com/buguj23/LumaCinema/actions/runs/52634511202)
+also succeeds: all eight build/package jobs pass. Tag-only publication jobs are
+not triggered on this branch; no release or tag is created.
+
+The retained policy changes distinguish 10/12-bit failure keys, reject depths
+without probed profiles, and require AV1Profile2 for 12-bit AV1. H264High10 and
+VVCMain10 cannot admit 12-bit input. HEVCMain12 remains usable when explicitly
+reported. The H.264 Vulkan 8-bit/Hi10P guard already exists; the additional
+Vulkan helper correction rejects unprobed 9-bit inputs instead of treating
+them as 8-bit. No hardware backend is enabled merely from a codec name.
+
+The current [libva profile enum](https://github.com/intel/libva/blob/master/va/va.h)
+was fetched from the primary repository: HEVCMain12=23, H264High10=36,
+VVCMain10=37, VVCMultilayerMain10=38, AV1Profile2=39. Only API facts were used;
+no upstream implementation was imported. Profile/chroma/size limits and
+NVDEC/V4L2 per-format probing remain further work, not implied by this fix.
+
+Local GCC C++23 -O2 -Wall -Wextra -Werror with the isolated Qt Core 6.4.2
+runtime executes the production planner and exact decode regression body plus
+the Vulkan helper boundary cases: 27 assertions pass. Full CTest, both Qt
+versions and sanitizers remain the new-SHA cloud gate.
+No frontend or configuration migration is involved.

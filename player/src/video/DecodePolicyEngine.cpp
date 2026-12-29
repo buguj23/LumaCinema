@@ -21,6 +21,7 @@ bool vaapiSupportsCodec(const QStringList &profiles, const QString &codec, int b
     if (profiles.isEmpty()) return false;
     const bool is10 = bitDepth >= 10;
     if (codec == QLatin1String("h264")) {
+        if (bitDepth > 10) return false;
         if (is10) return profiles.contains(QStringLiteral("H264High10"));
         return profiles.contains(QStringLiteral("H264High"))
                || profiles.contains(QStringLiteral("H264Main"))
@@ -32,6 +33,7 @@ bool vaapiSupportsCodec(const QStringList &profiles, const QString &codec, int b
         return profiles.contains(QStringLiteral("HEVCMain")) || profiles.contains(QStringLiteral("HEVCMain10"));
     }
     if (codec == QLatin1String("av1")) {
+        if (bitDepth > 10) return profiles.contains(QStringLiteral("AV1Profile2"));
         return profiles.contains(QStringLiteral("AV1Profile0"))
                || profiles.contains(QStringLiteral("AV1Profile1"))
                || profiles.contains(QStringLiteral("AV1Profile2"));
@@ -41,6 +43,7 @@ bool vaapiSupportsCodec(const QStringList &profiles, const QString &codec, int b
         return profiles.contains(QStringLiteral("VP9Profile0")) || profiles.contains(QStringLiteral("VP9Profile2"));
     }
     if (codec == QLatin1String("vvc")) {
+        if (bitDepth > 10) return false;
         return profiles.contains(QStringLiteral("VVCMain10"))
                || profiles.contains(QStringLiteral("VVCMultilayerMain10"));
     }
@@ -85,7 +88,7 @@ QString DecodePolicyEngine::failureKey(const QString &driverId,
                                        const QString &backend) {
     return QStringLiteral("%1|%2|%3|%4")
         .arg(driverId.toLower(), canonicalCodec(codec))
-        .arg(bitDepth >= 10 ? 10 : 8)
+        .arg(bitDepth)
         .arg(backend.toLower());
 }
 
@@ -109,6 +112,17 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
         out.primaryBackend = QStringLiteral("software");
         out.candidateChain = {QStringLiteral("software")};
         out.reason = QStringLiteral("Software decode explicitly selected by user");
+        return out;
+    }
+
+    // Our probed profiles represent 8/10/12-bit input, never arbitrary depths.
+    // In particular a 10-bit profile must not admit 12/16-bit input.
+    if (bitDepth != 8 && bitDepth != 10 && bitDepth != 12) {
+        out.requestedTier = DecodeTier::Tier3Software;
+        out.activeTier = DecodeTier::Tier3Software;
+        out.primaryBackend = QStringLiteral("software");
+        out.candidateChain = {QStringLiteral("software")};
+        out.reason = QStringLiteral("No probed hardware profile for %1-bit input").arg(bitDepth);
         return out;
     }
 

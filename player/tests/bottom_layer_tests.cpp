@@ -82,6 +82,11 @@ void testCapabilityProbeAndJson() {
            "VulkanVideoCodecCaps reports HEVC 10-bit and AV1 10-bit");
     expect(vkCaps.supports(QStringLiteral("vp9"), 8) && !vkCaps.supports(QStringLiteral("vp9"), 10),
            "VulkanVideoCodecCaps distinguishes VP9 8-bit vs 10-bit");
+    for (const QString &codec : {QStringLiteral("h264"), QStringLiteral("hevc"),
+                                 QStringLiteral("av1"), QStringLiteral("vp9")}) {
+        expect(!vkCaps.supports(codec, 9) && !vkCaps.supports(codec, 12),
+               "Vulkan capability booleans admit only the exact probed 8/10-bit profiles");
+    }
 
     const GpuCapabilities gpu = CapabilityProbe::probeGpu();
     const QJsonObject gpuJson = gpu.toJson();
@@ -209,6 +214,39 @@ void testDecodePolicyEngineAndQuirks() {
            "Watchdog ultimately demotes cleanly to Tier 3 SW decode");
     expect(watchdog.fallbackEvents().size() >= 3 && watchdog.fallbackEventsJson().size() >= 3,
            "Watchdog records complete fallback event ledger for telemetry JSON");
+
+    // Profile precision and failure isolation: higher precision is a different
+    // hardware profile, even when the codec and decoder name are identical.
+    GpuCapabilities precisionGpu;
+    precisionGpu.vaapiAvailable = true;
+    precisionGpu.vaapiProfiles = {QStringLiteral("HEVCMain10"), QStringLiteral("HEVCMain12")};
+    req.stream.codec = QStringLiteral("hevc");
+    req.stream.bitDepth = 12;
+    DecodePolicyEngine precisionWatchdog;
+    expect(precisionWatchdog.selectForStream(precisionGpu, req).primaryBackend == QLatin1String("vaapi"),
+           "Explicit HEVCMain12 evidence admits 12-bit VA-API");
+    precisionWatchdog.demoteOnFailure(precisionGpu, req, QStringLiteral("vaapi"),
+                                     QStringLiteral("12-bit import failed"));
+    expect(precisionWatchdog.selectForStream(precisionGpu, req).primaryBackend != QLatin1String("vaapi"),
+           "Failed 12-bit backend remains excluded for the same profile");
+    req.stream.bitDepth = 10;
+    expect(precisionWatchdog.selectForStream(precisionGpu, req).primaryBackend == QLatin1String("vaapi"),
+           "12-bit failure does not blacklist the working 10-bit profile");
+    req.stream.bitDepth = 16;
+    expect(DecodePolicyEngine::plan(precisionGpu, req).activeTier == DecodeTier::Tier3Software,
+           "12-bit capability cannot admit unprobed 16-bit input");
+    req.stream.bitDepth = 12;
+    precisionGpu.vaapiProfiles = {QStringLiteral("AV1Profile0"), QStringLiteral("H264High10"),
+                                 QStringLiteral("VVCMain10")};
+    for (const QString &codec : {QStringLiteral("av1"), QStringLiteral("h264"), QStringLiteral("vvc")}) {
+        req.stream.codec = codec;
+        expect(DecodePolicyEngine::plan(precisionGpu, req).activeTier == DecodeTier::Tier3Software,
+               "10-bit VA-API profile cannot admit 12-bit input");
+    }
+    precisionGpu.vaapiProfiles = {QStringLiteral("AV1Profile2")};
+    req.stream.codec = QStringLiteral("av1");
+    expect(DecodePolicyEngine::plan(precisionGpu, req).primaryBackend == QLatin1String("vaapi"),
+           "AV1 professional profile admits 12-bit input with explicit evidence");
 
     // 8. HwDecRouter backward-compat facade
     expect(HwDecRouter::normalizeActiveName(QStringLiteral("no")) == QLatin1String("software")
