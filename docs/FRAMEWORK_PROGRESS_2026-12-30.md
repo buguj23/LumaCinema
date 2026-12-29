@@ -200,3 +200,27 @@ intentionally emptied directory requires that action rather than destructive
 inference from an empty scan. The regression exercises real SQLite progress and
 favorites, a completely empty temporary directory and explicit deletion. Local
 Rustfmt and diff checks pass; execution is a cloud Rust test gate.
+
+## Shared OpenGL state and paused-frame regression
+
+Takeover resumed at `03c56ae`, clean. Packaging run 52595192000 and
+Cross-Distro run 52595191978 passed; Fast run 52595192015 failed the Qt 6.12
+A/B assertion. Its actual `_ab_std.png` contains a black comb/wedge in the left
+calibration panel, not merely a slow frame or an over-strict brightness budget.
+The Qt 6.7 job passed on that SHA; software-renderer success is not deterministic
+evidence of correct shared-state ownership.
+
+The new paused-frame early return bypassed the old post-render OpenGL reset.
+The libmpv [OpenGL API contract](https://github.com/mpv-player/mpv/blob/master/include/mpv/render_gl.h)
+requires default GL state before **all** render-context calls (including update),
+not just the render call. Qt scene-graph rendering can leave its own VAO, buffer,
+scissor and blend state. Establish defaults before touching the shared context
+and use a scope guard to reset it on every exit, including unchanged-frame reuse
+and errors. Vulkan's separate EGL context is not reset through Qt's GL helpers.
+
+Existing E2E brightness, nonblack and reuse-count assertions remain unchanged.
+The calibration test additionally requires spatially uniform RGB samples in both
+panels, allowing four quantization levels but rejecting the recorded black
+corruption. This is a renderer fix, with no QML/configuration migration; reverting
+its isolated commit restores the prior implementation. Full Qt 6.7/6.12, E2E
+and cross-compositor validation is required on the new SHA.

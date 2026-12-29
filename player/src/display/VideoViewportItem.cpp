@@ -14,6 +14,7 @@
 #include <QOpenGLFramebufferObjectFormat>
 #include <QQuickOpenGLUtils>
 #include <QQuickWindow>
+#include <QScopeGuard>
 #include <QSGGeometry>
 #include <QSGGeometryNode>
 #include <QSGImageNode>
@@ -218,6 +219,11 @@ public:
 
         m_rhi = rhi;
         m_isVulkan = (rhi->backend() == QRhi::Vulkan);
+        const bool sharesQtGlContext = rhi->backend() == QRhi::OpenGLES2;
+        if (sharesQtGlContext) QQuickOpenGLUtils::resetOpenGLState();
+        const auto restoreGlState = qScopeGuard([sharesQtGlContext] {
+            if (sharesQtGlContext) QQuickOpenGLUtils::resetOpenGLState();
+        });
         const int backendKind = m_isVulkan ? 1 : ((rhi->backend() == QRhi::OpenGLES2) ? 2 : 3);
         if (m_lastBackendKind != backendKind) {
             m_lastBackendKind = backendKind;
@@ -583,7 +589,6 @@ private:
         } else {
             // Zero glFinish(): same GL context / ring FBO flush + Qt state reset
             glFlush();
-            QQuickOpenGLUtils::resetOpenGLState();
         }
 
         if (m_swapConn) {

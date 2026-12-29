@@ -50,8 +50,7 @@ def read_proc_threads(pid: int) -> int:
     return -1
 
 
-def read_png_crimson_ratio(png_path: Path) -> float:
-    """Minimal zero-dependency PNG decoder to verify SMPTE Mode 3 has ZERO crimson red-alarm flood."""
+def read_png_pixels(png_path: Path) -> tuple[int, int, int, bytearray]:
     data = png_path.read_bytes()
     assert data[:8] == b"\x89PNG\r\n\x1a\n", "Invalid PNG"
     pos = 8
@@ -100,7 +99,31 @@ def read_png_crimson_ratio(png_path: Path) -> float:
                 val = (val + paeth(a, b, c)) & 0xFF
             recon[row_off + x] = val
 
-    # Inspect active video region (middle 60% vertically, 80% horizontally)
+    return w, h, bpp, recon
+
+
+def assert_flat_calibration_frame(png_path: Path) -> None:
+    width, height, bytes_per_pixel, pixels = read_png_pixels(png_path)
+    for panel_left, panel_right in ((0.10, 0.35), (0.65, 0.90)):
+        channel_min = [255, 255, 255]
+        channel_max = [0, 0, 0]
+        for row in range(int(height * 0.20), int(height * 0.65), 4):
+            for column in range(int(width * panel_left), int(width * panel_right), 4):
+                offset = (row * width + column) * bytes_per_pixel
+                for channel in range(3):
+                    value = pixels[offset + channel]
+                    channel_min[channel] = min(channel_min[channel], value)
+                    channel_max[channel] = max(channel_max[channel], value)
+        assert max(high - low for low, high in zip(channel_min, channel_max)) <= 4, (
+            f"Nonuniform calibration panel {panel_left}..{panel_right}: "
+            f"min={channel_min}, max={channel_max}, image={png_path}"
+        )
+
+
+def read_png_crimson_ratio(png_path: Path) -> float:
+    """Verify SMPTE Mode 3 has ZERO crimson red-alarm flood."""
+    w, h, bpp, recon = read_png_pixels(png_path)
+    stride = w * bpp
     crimson = 0
     total = 0
     for y in range(int(h * 0.20), int(h * 0.72), 4):
@@ -698,6 +721,7 @@ def main() -> int:
             time.sleep(0.35)
         assert stable_standard_frames == 2, f"Standard A/B did not settle: {cap_std}"
         assert abs(cap_std["rightMeanLuminance"] - cap_std["leftMeanLuminance"]) < 0.015, cap_std
+        assert_flat_calibration_frame(Path(cap_std["path"]))
 
         before_repaint = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]["video"]
         for split_position in (0.4, 0.6, 0.45, 0.55, 0.4, 0.5):
@@ -705,6 +729,7 @@ def main() -> int:
             time.sleep(0.15)
             capture = unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "_paused_repaint.png"})["result"]
             assert capture["ok"] and capture["nonBlackRatio"] > 0.7, capture
+            assert_flat_calibration_frame(Path(capture["path"]))
         after_repaint = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]["video"]
         rendered_delta = after_repaint["renderedFrames"] - before_repaint["renderedFrames"]
         reused_delta = after_repaint["reusedRenderFrames"] - before_repaint["reusedRenderFrames"]
