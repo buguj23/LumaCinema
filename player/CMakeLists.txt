@@ -53,6 +53,8 @@ if(ENABLE_NATIVE_PLACEBO_ENGINE)
             VERSION 1.0.0
             SOVERSION 1
         )
+        set_property(TARGET luma-placebo-libav APPEND PROPERTY INSTALL_RPATH
+            "$ORIGIN/..")
         target_link_libraries(luma-placebo-libav PRIVATE PkgConfig::NATIVE_PLACEBO PkgConfig::NATIVE_FFMPEG)
         target_link_options(luma-placebo-libav PRIVATE
             "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/video/native/NativeLibav.map")
@@ -85,6 +87,11 @@ if(ENABLE_NATIVE_PLACEBO_ENGINE)
                 ${CMAKE_SOURCE_DIR}/tests/run_pipewire_test.py --output ${CMAKE_BINARY_DIR}/native-engine-evidence
                 --timeout 100 -- $<TARGET_FILE:luma_native_engine_tests>)
             set_tests_properties(luma_native_engine_tests PROPERTIES TIMEOUT 120)
+            add_test(NAME luma_native_controller_fallback COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/tests/run_pipewire_test.py --output ${CMAKE_BINARY_DIR}/native-controller-fallback-evidence
+                --timeout 120 -- ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/native_controller_fallback.py
+                --player $<TARGET_FILE:luma-cinema>)
+            set_tests_properties(luma_native_controller_fallback PROPERTIES TIMEOUT 140)
             add_executable(luma_native_audio_integration tests/native_audio_integration.cpp)
             target_link_libraries(luma_native_audio_integration PRIVATE luma-native-video)
             add_test(NAME luma_native_audio_integration COMMAND ${Python3_EXECUTABLE}
@@ -562,9 +569,19 @@ endif()
 # Relocatable standard GNUInstallDirs install rules
 install(TARGETS luma-cinema RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(TARGET luma-placebo-libav)
-    install(TARGETS luma-placebo-libav LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/lumacinema)
+    install(TARGETS luma-placebo-libav
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/lumacinema NAMELINK_SKIP)
+    cmake_path(ABSOLUTE_PATH CMAKE_INSTALL_BINDIR
+        BASE_DIRECTORY "${CMAKE_INSTALL_PREFIX}" NORMALIZE
+        OUTPUT_VARIABLE LUMA_NATIVE_BINDIR_ABSOLUTE)
+    cmake_path(ABSOLUTE_PATH CMAKE_INSTALL_LIBDIR
+        BASE_DIRECTORY "${CMAKE_INSTALL_PREFIX}" NORMALIZE
+        OUTPUT_VARIABLE LUMA_NATIVE_LIBDIR_ABSOLUTE)
+    file(RELATIVE_PATH LUMA_NATIVE_HELPER_RELATIVE_DIR
+        "${LUMA_NATIVE_BINDIR_ABSOLUTE}"
+        "${LUMA_NATIVE_LIBDIR_ABSOLUTE}/lumacinema")
     set_property(TARGET luma-cinema APPEND PROPERTY INSTALL_RPATH
-        "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}/lumacinema")
+        "$ORIGIN/${LUMA_NATIVE_HELPER_RELATIVE_DIR}")
 endif()
 install(FILES
         "${CMAKE_SOURCE_DIR}/shaders/luma_direct_pipeline.glsl"
