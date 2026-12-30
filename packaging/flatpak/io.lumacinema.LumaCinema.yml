@@ -33,12 +33,11 @@ finish-args:
   - --socket=pulseaudio
   - --filesystem=xdg-run/pipewire-0:ro
   - --device=dri
-  - --own-name=org.mpris.MediaPlayer2.LumaCinema
-  - --own-name=org.mpris.MediaPlayer2.LumaCinema.*
+  - --own-name=org.mpris.MediaPlayer2.lumacinema
+  - --own-name=org.mpris.MediaPlayer2.lumacinema.*
   - --filesystem=xdg-videos:ro
   - --filesystem=xdg-music:ro
   - --env=QT_QUICK_CONTROLS_STYLE=Basic
-  - --env=LD_LIBRARY_PATH=/app/lib:/app/lib/ffmpeg
 
 cleanup:
   - /include

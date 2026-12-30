@@ -188,23 +188,31 @@ jobs:
       - name: Shell script lint (shellcheck + bash -n)
         run: |
           bash -n scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
-            packaging/appimage/AppRun packaging/debian/build-deb.sh
+            packaging/appimage/AppRun packaging/appimage/bundle-media-libs.sh \
+            packaging/arch/check-namcap.sh packaging/debian/build-deb.sh
           shellcheck -S warning scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
-            packaging/appimage/AppRun packaging/debian/build-deb.sh
+            packaging/appimage/AppRun packaging/appimage/bundle-media-libs.sh \
+            packaging/arch/check-namcap.sh packaging/debian/build-deb.sh
       - name: Validate Freedesktop desktop & AppStream metainfo
         run: |
           desktop-file-validate packaging/io.lumacinema.LumaCinema.desktop
           appstreamcli validate --pedantic --no-net packaging/io.lumacinema.LumaCinema.metainfo.xml
-      - name: Validate YAML workflows & Flatpak manifest
+      - name: Validate YAML workflows, Flatpak manifest & packaging lint configs
         run: |
           python3 -c '
-          import glob, yaml
+          import glob, json, py_compile, yaml
           files = sorted(glob.glob(".github/workflows/*.yml") + ["packaging/flatpak/io.lumacinema.LumaCinema.yml"])
           for f in files:
               with open(f, "r", encoding="utf-8") as fh:
                   data = yaml.safe_load(fh)
               assert isinstance(data, dict) and data, f"Invalid YAML mapping in {f}"
               print(f"[OK] {f}")
+          with open("packaging/flatpak/flathub-lint-exceptions.json", "r", encoding="utf-8") as fh:
+              exc = json.load(fh)
+          assert isinstance(exc, dict) and "io.lumacinema.LumaCinema" in exc, "Invalid flatpak lint exceptions JSON"
+          print("[OK] packaging/flatpak/flathub-lint-exceptions.json")
+          py_compile.compile("packaging/fedora/lumacinema.rpmlintrc", doraise=True)
+          print("[OK] packaging/fedora/lumacinema.rpmlintrc")
           '
       - name: Self-test synthetic FFmpeg fixtures & D-Bus mock daemon
         run: |

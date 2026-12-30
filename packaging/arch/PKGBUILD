@@ -6,8 +6,15 @@ pkgdesc="Linux-first Wayland/Vulkan HDR cinema player and local media library"
 arch=('x86_64' 'aarch64')
 url="https://github.com/buguj23/LumaCinema"
 license=('MIT' 'LGPL-3.0-or-later')
+if [[ -n "${LUMA_CAMILLADSP_BIN:-}" ]]; then
+  license+=('MPL-2.0' 'GPL-3.0-or-later')
+fi
 options=('!lto')
 depends=(
+  'glibc'
+  'gcc-libs'
+  'dbus'
+  'hicolor-icon-theme'
   'qt6-base'
   'qt6-declarative'
   'qt6-multimedia'
@@ -19,6 +26,8 @@ depends=(
   'vulkan-icd-loader'
   'libglvnd'
   'wayland'
+  'libx11'
+  'libxrandr'
   'liburing'
   'sqlite'
   'ffmpeg'
@@ -36,8 +45,6 @@ makedepends=(
   'vulkan-headers'
   'wayland-protocols'
   'plasma-wayland-protocols'
-  'libx11'
-  'libxrandr'
   'python'
   'qt6-svg'
 )
@@ -91,12 +98,25 @@ package() {
   sed 's|@BINDIR@|/usr/bin|g' packaging/luma-hub.service.in > "${srcdir}/luma-hub.service"
   install -Dm644 "${srcdir}/luma-hub.service" "${pkgdir}/usr/lib/systemd/user/luma-hub.service"
   if [[ -n "${LUMA_CAMILLADSP_BIN:-}" ]]; then
-    test -x "${LUMA_CAMILLADSP_BIN}"
+    if [[ ! -x "${LUMA_CAMILLADSP_BIN}" ]]; then
+      echo "ERROR: LUMA_CAMILLADSP_BIN is not executable: ${LUMA_CAMILLADSP_BIN}" >&2
+      return 1
+    fi
     install -Dm755 "${LUMA_CAMILLADSP_BIN}" "${pkgdir}/usr/lib/lumacinema/luma-camilladsp"
-    local notice
+    local notice notice_path
     for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
-      install -Dm644 "$(dirname "${LUMA_CAMILLADSP_BIN}")/$notice" \
-        "${pkgdir}/usr/share/licenses/lumacinema/camilladsp/$notice"
+      notice_path="$(dirname "${LUMA_CAMILLADSP_BIN}")/${notice}"
+      if [[ ! -s "${notice_path}" ]]; then
+        echo "ERROR: Missing or empty mandatory CamillaDSP notice: ${notice_path}" >&2
+        return 1
+      fi
+      install -Dm644 "${notice_path}" \
+        "${pkgdir}/usr/share/licenses/lumacinema/camilladsp/${notice}"
     done
+  fi
+  if [[ -n "$(find "${pkgdir}" ! -type l -perm -0002 -print)" ]]; then
+    echo "ERROR: World-writable paths found in pkgdir" >&2
+    find "${pkgdir}" ! -type l -perm -0002 -ls >&2
+    return 1
   fi
 }

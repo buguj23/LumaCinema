@@ -81,26 +81,46 @@ sed 's|@BINDIR@|/usr/bin|g' "${ROOT_DIR}/packaging/luma-hub.service.in" \
     > "${PKG_ROOT}/usr/lib/systemd/user/luma-hub.service"
 chmod 0644 "${PKG_ROOT}/usr/lib/systemd/user/luma-hub.service"
 
-# 3. Optional bundled CamillaDSP companion binary
-if [[ -n "${CAMILLADSP_BIN}" && -x "${CAMILLADSP_BIN}" ]]; then
+# 3. Optional bundled CamillaDSP companion binary (mandatory MPL-2.0, GPL-3.0, and SOURCE notices)
+if [[ -n "${CAMILLADSP_BIN}" ]]; then
+    if [[ ! -x "${CAMILLADSP_BIN}" ]]; then
+        echo "[ERROR] Bundled CamillaDSP binary is missing or not executable: ${CAMILLADSP_BIN}" >&2
+        exit 1
+    fi
     install -Dm0755 "${CAMILLADSP_BIN}" "${PKG_ROOT}/usr/libexec/lumacinema/luma-camilladsp"
     for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
-        notice_path="$(dirname "${CAMILLADSP_BIN}")/$notice"
-        if [[ -f "$notice_path" ]]; then
-            install -Dm0644 "$notice_path" "${PKG_ROOT}/usr/share/doc/lumacinema/camilladsp/$notice"
-        else
-            echo "[WARNING] Missing CamillaDSP notice: $notice" >&2
+        notice_path="$(dirname "${CAMILLADSP_BIN}")/${notice}"
+        if [[ ! -s "${notice_path}" ]]; then
+            echo "[ERROR] Missing or empty mandatory CamillaDSP notice: ${notice_path}" >&2
+            echo "[ERROR] Refusing to package unattributed GPL-3.0/MPL-2.0 binary luma-camilladsp." >&2
+            exit 1
         fi
+        install -Dm0644 "${notice_path}" "${PKG_ROOT}/usr/share/doc/lumacinema/camilladsp/${notice}"
     done
 fi
 
 # 4. Optional private Qt runtime bundle (e.g. Ubuntu 24.04 where apt only ships Qt 6.4)
 EXTRA_SHLIB_DIRS=()
-if [[ -n "${BUNDLE_QT_DIR}" && -d "${BUNDLE_QT_DIR}" ]]; then
+QT_DST=""
+if [[ -n "${BUNDLE_QT_DIR}" ]]; then
+    if [[ ! -d "${BUNDLE_QT_DIR}" ]]; then
+        echo "[ERROR] --bundle-qt-dir does not exist: ${BUNDLE_QT_DIR}" >&2
+        exit 1
+    fi
     QT_DST="${PKG_ROOT}/usr/lib/lumacinema/qt6"
     mkdir -p "${QT_DST}/lib" "${QT_DST}/plugins" "${QT_DST}/qml"
-    cp -a "${BUNDLE_QT_DIR}/lib"/libQt6*.so* "${QT_DST}/lib/" 2>/dev/null || true
-    cp -a "${BUNDLE_QT_DIR}/lib"/libicu*.so* "${QT_DST}/lib/" 2>/dev/null || true
+    shopt -s nullglob
+    qt_libs=("${BUNDLE_QT_DIR}/lib"/libQt6*.so*)
+    icu_libs=("${BUNDLE_QT_DIR}/lib"/libicu*.so*)
+    shopt -u nullglob
+    if [[ ${#qt_libs[@]} -eq 0 ]]; then
+        echo "[ERROR] No libQt6*.so* libraries found under ${BUNDLE_QT_DIR}/lib" >&2
+        exit 1
+    fi
+    cp -a "${qt_libs[@]}" "${QT_DST}/lib/"
+    if [[ ${#icu_libs[@]} -gt 0 ]]; then
+        cp -a "${icu_libs[@]}" "${QT_DST}/lib/"
+    fi
     for plug in platforms platforminputcontexts platformthemes wayland-decoration-client \
                 wayland-graphics-integration-client wayland-shell-integration xcbglintegrations \
                 imageformats multimedia tls networkinformation; do
@@ -117,7 +137,7 @@ if [[ -n "${BUNDLE_QT_DIR}" && -d "${BUNDLE_QT_DIR}" ]]; then
     mkdir -p "${PKG_ROOT}/usr/libexec/lumacinema"
     mv "${PKG_ROOT}/usr/bin/luma-cinema" "${PKG_ROOT}/usr/libexec/lumacinema/luma-cinema.bin"
     cat > "${PKG_ROOT}/usr/bin/luma-cinema" <<'WRAPPER'
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 export LD_LIBRARY_PATH="/usr/lib/lumacinema/qt6/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export QT_PLUGIN_PATH="/usr/lib/lumacinema/qt6/plugins${QT_PLUGIN_PATH:+:${QT_PLUGIN_PATH}}"
@@ -129,26 +149,70 @@ WRAPPER
     EXTRA_SHLIB_DIRS+=("-l${QT_DST}/lib")
 fi
 
-# 5. Compute shared-library dependencies via dpkg-shlibdeps (in isolated temp debian/ dir)
+# 5. Compute shared-library dependencies strictly via dpkg-shlibdeps & verify ELF resolution
+ELFS=()
+SEARCH_DIRS=()
+for d in "${PKG_ROOT}/usr/bin" "${PKG_ROOT}/usr/libexec"; do
+    if [[ -d "$d" ]]; then
+        SEARCH_DIRS+=("$d")
+    fi
+done
+if [[ ${#SEARCH_DIRS[@]} -gt 0 ]]; then
+    while IFS= read -r -d '' f; do
+        if file -b "$f" | grep -q "ELF "; then
+            ELFS+=("$f")
+        fi
+    done < <(find "${SEARCH_DIRS[@]}" -maxdepth 2 -type f -print0)
+fi
+if [[ -d "${PKG_ROOT}/usr/lib/lumacinema" ]]; then
+    while IFS= read -r -d '' f; do
+        if file -b "$f" | grep -q "ELF "; then
+            ELFS+=("$f")
+        fi
+    done < <(find "${PKG_ROOT}/usr/lib/lumacinema" -maxdepth 1 -type f -print0)
+fi
+if [[ ${#ELFS[@]} -eq 0 ]]; then
+    echo "[ERROR] No ELF executables discovered in staged package tree" >&2
+    exit 1
+fi
+
+for elf in "${ELFS[@]}"; do
+    ldd_env_path="${QT_DST:+${QT_DST}/lib}"
+    if [[ -n "${ldd_env_path}" ]]; then
+        ldd_out="$(LD_LIBRARY_PATH="${ldd_env_path}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" ldd "$elf")"
+    else
+        ldd_out="$(ldd "$elf")"
+    fi
+    if grep -q "not found" <<< "$ldd_out"; then
+        echo "[ERROR] Unresolved shared library dependency in ${elf}:" >&2
+        printf '%s\n' "$ldd_out" >&2
+        exit 1
+    fi
+done
+
 SHLIB_DEPS=""
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then
     SHLIB_WORK="${STAGE_ROOT}/shlibwork"
     mkdir -p "${SHLIB_WORK}/debian"
     cp "${ROOT_DIR}/packaging/debian/control" "${SHLIB_WORK}/debian/control"
-    ELFS=()
-    while IFS= read -r -d '' f; do
-        if file -b "$f" | grep -q "ELF "; then
-            ELFS+=("$f")
+    (
+        cd "${SHLIB_WORK}"
+        if [[ -n "${BUNDLE_QT_DIR}" ]]; then
+            # Private Qt 6.7.3 binaries under /usr/lib/lumacinema/qt6 are not owned by apt packages.
+            dpkg-shlibdeps --ignore-missing-info "${EXTRA_SHLIB_DIRS[@]}" -Odebian/substvars "${ELFS[@]}"
+        else
+            # Native Debian builds must resolve every DT_NEEDED library to a real Debian package.
+            dpkg-shlibdeps -Odebian/substvars "${ELFS[@]}"
         fi
-    done < <(find "${PKG_ROOT}/usr/bin" "${PKG_ROOT}/usr/libexec" "${PKG_ROOT}/usr/lib/lumacinema" -maxdepth 2 -type f -print0 2>/dev/null || true)
-    if [[ ${#ELFS[@]} -gt 0 ]]; then
-        (
-            cd "${SHLIB_WORK}"
-            dpkg-shlibdeps --ignore-missing-info "${EXTRA_SHLIB_DIRS[@]}" -Odebian/substvars "${ELFS[@]}" || true
-        )
-        if [[ -f "${SHLIB_WORK}/debian/substvars" ]]; then
-            SHLIB_DEPS="$(sed -n 's/^shlibs:Depends=//p' "${SHLIB_WORK}/debian/substvars" | head -n 1)"
-        fi
+    )
+    if [[ ! -f "${SHLIB_WORK}/debian/substvars" ]]; then
+        echo "[ERROR] dpkg-shlibdeps did not produce debian/substvars" >&2
+        exit 1
+    fi
+    SHLIB_DEPS="$(sed -n 's/^shlibs:Depends=//p' "${SHLIB_WORK}/debian/substvars" | head -n 1)"
+    if [[ -z "${SHLIB_DEPS}" ]]; then
+        echo "[ERROR] dpkg-shlibdeps produced empty shlibs:Depends" >&2
+        exit 1
     fi
 fi
 
@@ -173,9 +237,98 @@ Description: Linux-first Wayland/Vulkan HDR cinema player and local media librar
  support, formula-verified 4-gamut Oklab color processing, and a hardened Rust
  SQLite WAL media hub daemon (luma-hub).
 EOF
+chmod 0755 "${PKG_ROOT}/DEBIAN"
+chmod 0644 "${PKG_ROOT}/DEBIAN/control"
 
-# Standard Debian copyright file (keeps lintian happy)
-install -Dm0644 "${ROOT_DIR}/LICENSE" "${PKG_ROOT}/usr/share/doc/lumacinema/copyright"
+# Standard Debian copyright & compressed changelog files
+mkdir -p "${PKG_ROOT}/usr/share/doc/lumacinema"
+{
+    cat <<'EOF'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: LumaCinema
+Source: https://github.com/buguj23/LumaCinema
+
+Files: *
+Copyright: LumaCinema Contributors
+License: MIT
+EOF
+    sed 's/^$/./; s/^/ /' "${ROOT_DIR}/LICENSE"
+    cat <<'EOF'
+
+Files: usr/share/lumacinema/shaders/presets/*
+Copyright: Upstream GLSL shader authors (see /usr/share/licenses/lumacinema/UPSTREAM_LICENSES.md)
+License: MIT and LGPL-3.0-or-later
+ Full LGPL-3.0-or-later text is installed at:
+  /usr/share/licenses/lumacinema/LGPL-3.0-or-later.txt
+EOF
+    if [[ -n "${CAMILLADSP_BIN}" ]]; then
+        cat <<'EOF'
+
+Files: usr/libexec/lumacinema/luma-camilladsp
+Copyright: Henrik Enquist and CamillaDSP contributors
+License: MPL-2.0 and GPL-3.0-or-later
+ Bundled CamillaDSP companion notices and pinned upstream source metadata are
+ installed at:
+  /usr/share/doc/lumacinema/camilladsp/LICENSE_MPL2.0.txt
+  /usr/share/doc/lumacinema/camilladsp/LICENSE_GLPv3.txt
+  /usr/share/doc/lumacinema/camilladsp/SOURCE.txt
+EOF
+    fi
+} > "${PKG_ROOT}/usr/share/doc/lumacinema/copyright"
+chmod 0644 "${PKG_ROOT}/usr/share/doc/lumacinema/copyright"
+
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+    CHANGELOG_DATE="$(date -u -d "@${SOURCE_DATE_EPOCH}" -R)"
+else
+    CHANGELOG_DATE="$(date -uR)"
+fi
+cat <<EOF | gzip -9n > "${PKG_ROOT}/usr/share/doc/lumacinema/changelog.Debian.gz"
+lumacinema (${VERSION}-1) unstable; urgency=medium
+
+  * Native Debian/Ubuntu package build for LumaCinema ${VERSION}.
+
+ -- LumaCinema Contributors <maintainers@lumacinema.io>  ${CHANGELOG_DATE}
+EOF
+chmod 0644 "${PKG_ROOT}/usr/share/doc/lumacinema/changelog.Debian.gz"
+
+# 6. Pre-pack security, metadata, and license compliance gate
+world_writable="$(find "${PKG_ROOT}" ! -type l -perm -0002 -print)"
+if [[ -n "${world_writable}" ]]; then
+    echo "[ERROR] Refusing to package world-writable paths:" >&2
+    printf '%s\n' "${world_writable}" >&2
+    exit 1
+fi
+broken_links="$(find -L "${PKG_ROOT}" -type l -print)"
+if [[ -n "${broken_links}" ]]; then
+    echo "[ERROR] Refusing to package broken symlinks:" >&2
+    printf '%s\n' "${broken_links}" >&2
+    exit 1
+fi
+for required_license in \
+    "${PKG_ROOT}/usr/share/doc/lumacinema/copyright" \
+    "${PKG_ROOT}/usr/share/doc/lumacinema/changelog.Debian.gz" \
+    "${PKG_ROOT}/usr/share/licenses/lumacinema/LICENSE" \
+    "${PKG_ROOT}/usr/share/licenses/lumacinema/LGPL-3.0-or-later.txt" \
+    "${PKG_ROOT}/usr/share/licenses/lumacinema/UPSTREAM_LICENSES.md"; do
+    if [[ ! -s "${required_license}" ]]; then
+        echo "[ERROR] Missing or empty mandatory license/doc file: ${required_license}" >&2
+        exit 1
+    fi
+done
+if [[ -n "${CAMILLADSP_BIN}" ]]; then
+    for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+        if [[ ! -s "${PKG_ROOT}/usr/share/doc/lumacinema/camilladsp/${notice}" ]]; then
+            echo "[ERROR] Missing staged CamillaDSP notice: ${notice}" >&2
+            exit 1
+        fi
+    done
+fi
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "${PKG_ROOT}/usr/share/applications/io.lumacinema.LumaCinema.desktop"
+fi
+if command -v appstreamcli >/dev/null 2>&1; then
+    appstreamcli validate --pedantic --no-net "${PKG_ROOT}/usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml"
+fi
 
 mkdir -p "${OUT_DIR}"
 TAG_SUFFIX=""
@@ -188,6 +341,41 @@ dpkg-deb --root-owner-group --build "${PKG_ROOT}" "${DEB_PATH}"
 echo "[OK] Built Debian package: ${DEB_PATH}"
 
 if command -v lintian >/dev/null 2>&1; then
-    echo "[INFO] Running lintian check on ${DEB_PATH}..."
-    lintian --no-tag-display-limit "${DEB_PATH}" || true
+    echo "[INFO] Running strict lintian check (--fail-on error) on ${DEB_PATH}..."
+    LINTIAN_ARGS=(--no-tag-display-limit --fail-on error)
+    if [[ "$(id -u)" -eq 0 ]]; then
+        # CI builds inside debian:trixie container as root; lintian refuses root without this flag.
+        LINTIAN_ARGS=(--allow-root "${LINTIAN_ARGS[@]}")
+    fi
+    if [[ -n "${BUNDLE_QT_DIR}" ]]; then
+        # Narrow allowlist ONLY for genuine false positives from upstream prebuilt
+        # private Qt 6.7.3 libraries bundled under /usr/lib/lumacinema/qt6 on Ubuntu 24.04.
+        # Real errors (broken ELF deps, missing licenses/copyright, invalid desktop/metainfo,
+        # world-writable files, bad permissions) are NEVER suppressed.
+        CANDIDATE_SUPPRESS=(
+            custom-library-search-path
+            binary-or-shlib-defines-rpath
+            embedded-library
+            library-not-linked-against-libc
+            shared-library-lacks-prerequisites
+            lacks-ldconfig-trigger
+            exit-in-shared-library
+            shlib-without-versioned-soname
+        )
+        ACTIVE_SUPPRESS=()
+        for tag in "${CANDIDATE_SUPPRESS[@]}"; do
+            if command -v lintian-explain-tags >/dev/null 2>&1; then
+                if lintian-explain-tags "${tag}" >/dev/null 2>&1; then
+                    ACTIVE_SUPPRESS+=("${tag}")
+                fi
+            elif [[ "${tag}" != "binary-or-shlib-defines-rpath" ]]; then
+                ACTIVE_SUPPRESS+=("${tag}")
+            fi
+        done
+        if [[ ${#ACTIVE_SUPPRESS[@]} -gt 0 ]]; then
+            SUPPRESS_CSV="$(IFS=,; printf '%s' "${ACTIVE_SUPPRESS[*]}")"
+            LINTIAN_ARGS+=(--suppress-tags "${SUPPRESS_CSV}")
+        fi
+    fi
+    lintian "${LINTIAN_ARGS[@]}" "${DEB_PATH}"
 fi

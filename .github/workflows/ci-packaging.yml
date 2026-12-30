@@ -15,6 +15,8 @@ permissions:
 
 env:
   CAMILLADSP_TAG: 'v4.1.0'
+  CAMILLADSP_COMMIT: '0f5d56a9d5d393e81ab065292827629dcc500ba9'
+  CAMILLADSP_REPORTED_VERSION: '4.1.0-alpha.1'
 
 jobs:
   # ============================================================================
@@ -32,7 +34,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/camilladsp-dist
-          key: camilladsp-x86_64-ubuntu2404-${{ env.CAMILLADSP_TAG }}-pipewire-alsa-v2
+          key: camilladsp-x86_64-ubuntu2404-${{ env.CAMILLADSP_TAG }}-${{ env.CAMILLADSP_COMMIT }}-pipewire-alsa-v3
       - name: Compile CamillaDSP if cache miss
         if: steps.cdsp-cache.outputs.cache-hit != 'true'
         run: |
@@ -41,17 +43,48 @@ jobs:
             git pkg-config libasound2-dev libpipewire-0.3-dev libclang-dev clang
           git clone --depth 1 --branch "${CAMILLADSP_TAG}" \
             https://github.com/HEnquist/camilladsp.git /tmp/camilladsp-src
+          ACTUAL_COMMIT="$(git -C /tmp/camilladsp-src rev-parse HEAD)"
+          if [[ "${ACTUAL_COMMIT}" != "${CAMILLADSP_COMMIT}" ]]; then
+            echo "[ERROR] CamillaDSP tag ${CAMILLADSP_TAG} resolved to ${ACTUAL_COMMIT}, expected pinned ${CAMILLADSP_COMMIT}" >&2
+            exit 1
+          fi
           cargo build --manifest-path /tmp/camilladsp-src/Cargo.toml \
             --release --features pipewire-backend
           mkdir -p /tmp/camilladsp-dist
           install -Dm0755 /tmp/camilladsp-src/target/release/camilladsp \
             /tmp/camilladsp-dist/luma-camilladsp
-          install -m0644 /tmp/camilladsp-src/LICENSE_MPL2.0.txt /tmp/camilladsp-src/LICENSE_GLPv3.txt /tmp/camilladsp-dist/
-          printf 'CamillaDSP %s source: https://github.com/HEnquist/camilladsp/tree/%s\n' \
-            "$CAMILLADSP_TAG" "$CAMILLADSP_TAG" > /tmp/camilladsp-dist/SOURCE.txt
+          for lic in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt; do
+            test -s "/tmp/camilladsp-src/${lic}"
+            install -m0644 "/tmp/camilladsp-src/${lic}" "/tmp/camilladsp-dist/${lic}"
+          done
+          REPORTED_VER="$(/tmp/camilladsp-dist/luma-camilladsp --version)"
+          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" <<< "${REPORTED_VER}"
+          cat > /tmp/camilladsp-dist/SOURCE.txt <<EOF
+          CamillaDSP Companion Source & License Notice
+          Upstream repository: https://github.com/HEnquist/camilladsp
+          Upstream git tag:    ${CAMILLADSP_TAG}
+          Pinned commit SHA:   ${CAMILLADSP_COMMIT}
+          Source tree URL:     https://github.com/HEnquist/camilladsp/tree/${CAMILLADSP_COMMIT}
+          Reported --version:  ${REPORTED_VER}
+          Version note:        Upstream tag ${CAMILLADSP_TAG} at commit ${CAMILLADSP_COMMIT} reports pre-release version ${CAMILLADSP_REPORTED_VERSION} and is documented honestly as such (not advertised as a certified final 4.1.0 release).
+          Cargo build command: cargo build --release --features pipewire-backend
+          Enabled backends:    PipeWire (capture/playback), ALSA (capture/playback), WebSocket control
+          Licenses:            Upstream MPL-2.0 and feature-scoped GPL-3.0 (see accompanying LICENSE_MPL2.0.txt and LICENSE_GLPv3.txt)
+          EOF
           /tmp/camilladsp-dist/luma-camilladsp --help > /tmp/camilladsp-help.txt
           grep -q 'Capture: .*Alsa' /tmp/camilladsp-help.txt
           grep -q 'Capture: .*PipeWire' /tmp/camilladsp-help.txt
+          grep -q 'Playback: .*PipeWire' /tmp/camilladsp-help.txt
+          grep -qi 'websocket' /tmp/camilladsp-help.txt
+      - name: Verify CamillaDSP companion & mandatory license/source notices
+        run: |
+          test -x /tmp/camilladsp-dist/luma-camilladsp
+          for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+            test -s "/tmp/camilladsp-dist/${notice}"
+          done
+          grep -Fq "${CAMILLADSP_COMMIT}" /tmp/camilladsp-dist/SOURCE.txt
+          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" /tmp/camilladsp-dist/SOURCE.txt
+          /tmp/camilladsp-dist/luma-camilladsp --version | grep -Fq "${CAMILLADSP_REPORTED_VERSION}"
       - name: Upload luma-camilladsp companion artifact
         uses: actions/upload-artifact@v4
         with:
@@ -101,7 +134,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config g++ dpkg-dev lintian file \
+            cmake ninja-build pkg-config g++ dpkg-dev lintian file desktop-file-utils appstream \
             libmpv-dev libpipewire-0.3-dev libasound2-dev libsqlite3-dev liburing-dev libdbus-1-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
@@ -119,7 +152,12 @@ jobs:
             --out-dir dist-deb
           sudo apt-get install -y ./dist-deb/lumacinema_*_amd64.deb
           QT_QPA_PLATFORM=offscreen luma-cinema --version
-          /usr/libexec/lumacinema/luma-camilladsp --version
+          /usr/libexec/lumacinema/luma-camilladsp --version | grep -Fq "${CAMILLADSP_REPORTED_VERSION}"
+          for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+            test -s "/usr/share/doc/lumacinema/camilladsp/${notice}"
+          done
+          grep -Fq "${CAMILLADSP_COMMIT}" /usr/share/doc/lumacinema/camilladsp/SOURCE.txt
+          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" /usr/share/doc/lumacinema/camilladsp/SOURCE.txt
           dbus-run-session -- python3 tests/test_camilladsp_route.py \
             --driver build-deb/player/luma_camilladsp_integration \
             --camilladsp /usr/libexec/lumacinema/luma-camilladsp
@@ -130,6 +168,8 @@ jobs:
         run: |
           mkdir -p dist-deb
           docker run --rm \
+            -e "CAMILLADSP_COMMIT=${CAMILLADSP_COMMIT}" \
+            -e "CAMILLADSP_REPORTED_VERSION=${CAMILLADSP_REPORTED_VERSION}" \
             -v "${PWD}:/src" \
             -v "/tmp/camilladsp-dist:/cdsp:ro" \
             -w /src \
@@ -137,6 +177,7 @@ jobs:
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
                 ca-certificates curl cmake ninja-build pkg-config g++ dpkg-dev lintian file \
+                desktop-file-utils appstream \
                 python3 pipewire-bin wireplumber dbus-daemon \
                 qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-declarative-dev-tools qt6-multimedia-dev qt6-shadertools-dev \
                 libmpv-dev libpipewire-0.3-dev libasound2-dev libsqlite3-dev liburing-dev libdbus-1-dev \
@@ -155,7 +196,12 @@ jobs:
                 --out-dir dist-deb
               DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist-deb/lumacinema_*_amd64.deb
               QT_QPA_PLATFORM=offscreen luma-cinema --version
-              /usr/libexec/lumacinema/luma-camilladsp --version
+              /usr/libexec/lumacinema/luma-camilladsp --version | grep -Fq "${CAMILLADSP_REPORTED_VERSION}"
+              for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+                test -s "/usr/share/doc/lumacinema/camilladsp/${notice}"
+              done
+              grep -Fq "${CAMILLADSP_COMMIT}" /usr/share/doc/lumacinema/camilladsp/SOURCE.txt
+              grep -Fq "${CAMILLADSP_REPORTED_VERSION}" /usr/share/doc/lumacinema/camilladsp/SOURCE.txt
               dbus-run-session -- python3 tests/test_camilladsp_route.py \
                 --driver build-deb-trixie/player/luma_camilladsp_integration \
                 --camilladsp /usr/libexec/lumacinema/luma-camilladsp
@@ -201,7 +247,7 @@ jobs:
         run: |
           dnf -y install --setopt=install_weak_deps=False \
             git rpm-build rpmlint tar gzip cmake ninja-build gcc-c++ pkgconf-pkg-config \
-            rust cargo python3 systemd-rpm-macros desktop-file-utils libappstream-glib \
+            rust cargo python3 systemd-rpm-macros desktop-file-utils appstream \
             qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
             qt6-qtmultimedia-devel qt6-qtshadertools-devel \
             mpv-devel pipewire-devel alsa-lib-devel vulkan-headers vulkan-loader-devel \
@@ -214,7 +260,7 @@ jobs:
           zypper --non-interactive refresh
           zypper --non-interactive install --no-recommends \
             git rpm-build rpmlint tar gzip cmake ninja gcc-c++ pkgconf-pkg-config \
-            rust cargo python3-base systemd-rpm-macros desktop-file-utils \
+            rust cargo python3-base systemd-rpm-macros desktop-file-utils AppStream \
             qt6-base-devel qt6-base-private-devel qt6-declarative-devel \
             qt6-multimedia-devel qt6-shadertools-devel \
             qt6-declarative-tools qt6-declarative-imports libQt6Svg6 \
@@ -241,7 +287,7 @@ jobs:
           test "${#packages[@]}" -eq 1
           package="dist-rpm/lumacinema-${VER}-${{ matrix.distro }}.x86_64.rpm"
           cp "${packages[0]}" "$package"
-          rpmlint "$package" || true
+          rpmlint -r packaging/fedora/lumacinema.rpmlintrc "$package"
           rpm -qp --requires "$package"
           if command -v dnf >/dev/null; then
             dnf -y install "$PWD/$package"
@@ -249,7 +295,12 @@ jobs:
             zypper --non-interactive --no-gpg-checks install "$PWD/$package"
           fi
           QT_QPA_PLATFORM=offscreen luma-cinema --version
-          "$(rpm -ql lumacinema | awk '/\/luma-camilladsp$/ {print; exit}')" --version
+          "$(rpm -ql lumacinema | awk '/\/luma-camilladsp$/ {print; exit}')" --version | grep -Fq "${CAMILLADSP_REPORTED_VERSION}"
+          for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+            test -s "/usr/share/licenses/lumacinema/camilladsp/${notice}"
+          done
+          grep -Fq "${CAMILLADSP_COMMIT}" /usr/share/licenses/lumacinema/camilladsp/SOURCE.txt
+          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" /usr/share/licenses/lumacinema/camilladsp/SOURCE.txt
       - name: Upload RPM artifact
         uses: actions/upload-artifact@v4
         with:
@@ -299,11 +350,16 @@ jobs:
             LUMA_CAMILLADSP_BIN='/tmp/camilladsp-dist/luma-camilladsp' \
             makepkg --noconfirm --nodeps --noextract"
           cp /tmp/arch-build/lumacinema-[0-9]*.pkg.tar.zst dist-arch/
-          namcap /tmp/arch-build/PKGBUILD || true
-          namcap dist-arch/*.pkg.tar.zst || true
+          LUMA_CAMILLADSP_BIN=/tmp/camilladsp-dist/luma-camilladsp \
+            ./packaging/arch/check-namcap.sh /tmp/arch-build/PKGBUILD dist-arch/lumacinema-[0-9]*.pkg.tar.zst
           pacman -U --noconfirm dist-arch/lumacinema-[0-9]*.pkg.tar.zst
           QT_QPA_PLATFORM=offscreen luma-cinema --version
-          /usr/lib/lumacinema/luma-camilladsp --version
+          /usr/lib/lumacinema/luma-camilladsp --version | grep -Fq "${CAMILLADSP_REPORTED_VERSION}"
+          for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+            test -s "/usr/share/licenses/lumacinema/camilladsp/${notice}"
+          done
+          grep -Fq "${CAMILLADSP_COMMIT}" /usr/share/licenses/lumacinema/camilladsp/SOURCE.txt
+          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" /usr/share/licenses/lumacinema/camilladsp/SOURCE.txt
           dbus-run-session -- python3 tests/test_camilladsp_route.py \
             --driver /tmp/arch-build/src/build/player/luma_camilladsp_integration \
             --camilladsp /usr/lib/lumacinema/luma-camilladsp
@@ -340,10 +396,11 @@ jobs:
             export PATH="/usr/lib/sdk/rust-stable/bin:${PATH}"
             cd hub && mkdir -p .cargo && cargo vendor vendor > .cargo/config.toml
           '
-      - name: Lint Flatpak manifest against Flathub rules
+      - name: Lint Flatpak manifest against Flathub rules (strict with narrow CI exceptions)
         run: |
-          flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest \
-            packaging/flatpak/io.lumacinema.LumaCinema.yml || true
+          flatpak run --command=flatpak-builder-lint org.flatpak.Builder \
+            --exceptions --user-exceptions packaging/flatpak/flathub-lint-exceptions.json \
+            manifest packaging/flatpak/io.lumacinema.LumaCinema.yml
       - name: Build Flatpak bundle
         uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
@@ -351,9 +408,11 @@ jobs:
           bundle: LumaCinema-x86_64.flatpak
           repository-name: flathub
           repository-url: https://dl.flathub.org/repo/flathub.flatpakrepo
-      - name: Lint built Flatpak repository
+      - name: Lint built Flatpak repository (strict with narrow CI exceptions)
         run: |
-          flatpak run --command=flatpak-builder-lint org.flatpak.Builder repo repo || true
+          flatpak run --command=flatpak-builder-lint org.flatpak.Builder \
+            --exceptions --user-exceptions packaging/flatpak/flathub-lint-exceptions.json \
+            repo repo
       - name: Smoke-test inside Flatpak sandbox (Landlock /app + shaders + probe-only self-test)
         run: |
           flatpak install --system -y --bundle LumaCinema-x86_64.flatpak
@@ -412,18 +471,33 @@ jobs:
           DESTDIR="${PWD}/AppDir" cmake --install build-appimage
           install -Dm0755 hub/target/release/luma-hub AppDir/usr/bin/luma-hub
           install -Dm0755 /tmp/camilladsp-dist/luma-camilladsp AppDir/usr/libexec/lumacinema/luma-camilladsp
-          install -Dm0644 /tmp/camilladsp-dist/LICENSE_MPL2.0.txt AppDir/usr/share/doc/lumacinema/camilladsp/LICENSE_MPL2.0.txt
-          install -m0644 /tmp/camilladsp-dist/LICENSE_GLPv3.txt /tmp/camilladsp-dist/SOURCE.txt AppDir/usr/share/doc/lumacinema/camilladsp/
+          for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+            test -s "/tmp/camilladsp-dist/${notice}"
+            install -Dm0644 "/tmp/camilladsp-dist/${notice}" "AppDir/usr/share/doc/lumacinema/camilladsp/${notice}"
+          done
           install -Dm0755 packaging/appimage/AppRun AppDir/AppRun
           cp packaging/io.lumacinema.LumaCinema.desktop AppDir/io.lumacinema.LumaCinema.desktop
           rsvg-convert -w 256 -h 256 packaging/io.lumacinema.LumaCinema.svg -o /tmp/io.lumacinema.LumaCinema.png
 
           QT_PREFIX="${QT_ROOT_DIR}"
           mkdir -p AppDir/usr/lib AppDir/usr/plugins AppDir/usr/qml
-          cp -a "${QT_PREFIX}/lib"/libQt6*.so* AppDir/usr/lib/ 2>/dev/null || true
-          cp -a "${QT_PREFIX}/lib"/libicu*.so* AppDir/usr/lib/ 2>/dev/null || true
-          cp -a "${QT_PREFIX}/plugins"/* AppDir/usr/plugins/ 2>/dev/null || true
-          cp -a "${QT_PREFIX}/qml"/* AppDir/usr/qml/ 2>/dev/null || true
+          shopt -s nullglob
+          qt_libs=("${QT_PREFIX}/lib"/libQt6*.so*)
+          icu_libs=("${QT_PREFIX}/lib"/libicu*.so*)
+          qt_plugins=("${QT_PREFIX}/plugins"/*)
+          qt_qml=("${QT_PREFIX}/qml"/*)
+          shopt -u nullglob
+          test "${#qt_libs[@]}" -gt 0
+          cp -a "${qt_libs[@]}" AppDir/usr/lib/
+          if [[ "${#icu_libs[@]}" -gt 0 ]]; then
+            cp -a "${icu_libs[@]}" AppDir/usr/lib/
+          fi
+          if [[ "${#qt_plugins[@]}" -gt 0 ]]; then
+            cp -a "${qt_plugins[@]}" AppDir/usr/plugins/
+          fi
+          if [[ "${#qt_qml[@]}" -gt 0 ]]; then
+            cp -a "${qt_qml[@]}" AppDir/usr/qml/
+          fi
           # Remove unused optional QtQuick3D / SpatialAudio libraries shipped with qtmultimedia
           rm -f AppDir/usr/lib/libQt6Quick3D*.so* AppDir/usr/lib/libQt6SpatialAudio*.so*
 
