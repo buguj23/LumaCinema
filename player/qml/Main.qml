@@ -305,6 +305,7 @@ Window {
         Player.setSourcePrimariesOverride(Hub.getSetting("sourcePrimariesOverride", "auto") || "auto")
         Player.setShaderPreset(Hub.getSetting("shaderPreset", "none") || "none")
         Player.setInterpolationMode(Hub.getSetting("interpolationMode", "off") || "off")
+        var nativeEnginePreference = Hub.getSetting("nativeVideoEngine", "")
 
         var enh = Hub.getSetting("enhanceEnabled", "0")
         Player.setEnhanceEnabled(enh === "1")
@@ -334,23 +335,34 @@ Window {
         var remMb = parseInt(Hub.getSetting("remoteCacheMB", "192"))
         Player.setRemoteCacheMB(!isNaN(remMb) ? remMb : 192)
 
-        Player.setHdrSubtitleDim(Hub.getSetting("hdrSubtitleDim", "1") !== "0")
-        Player.setSubAssPreserve(Hub.getSetting("subAssPreserve", "1") !== "0")
+        var hdrSubtitleDim = Hub.getSetting("hdrSubtitleDim", "1") !== "0"
+        var subAssPreserve = Hub.getSetting("subAssPreserve", "1") !== "0"
 
         var sc = parseFloat(Hub.getSetting("subScale", "1.0"))
-        Player.setSubScale((!isNaN(sc) && sc >= 0.4) ? sc : 1.0)
+        var subScale = (!isNaN(sc) && sc >= 0.4) ? sc : 1.0
         var spPos = parseInt(Hub.getSetting("subPos", "96"))
-        Player.setSubPos((!isNaN(spPos) && spPos >= 10) ? spPos : 96)
-        Player.setSubFont(Hub.getSetting("subFont", "Noto Sans CJK SC") || "Noto Sans CJK SC")
-        Player.setSubColor(Hub.getSetting("subColor", "#FFFFFF") || "#FFFFFF")
+        var subPos = (!isNaN(spPos) && spPos >= 10) ? spPos : 96
+        var subFont = Hub.getSetting("subFont", "Noto Sans CJK SC") || "Noto Sans CJK SC"
+        var subColor = Hub.getSetting("subColor", "#FFFFFF") || "#FFFFFF"
         var sBorder = parseFloat(Hub.getSetting("subBorderSize", "2.5"))
-        Player.setSubBorderSize(isNaN(sBorder) ? 2.5 : sBorder)
+        var subBorderSize = isNaN(sBorder) ? 2.5 : sBorder
         var sBg = parseFloat(Hub.getSetting("subBgOpacity", "0.0"))
-        Player.setSubBgOpacity(isNaN(sBg) ? 0.0 : sBg)
-        Player.setSecondarySubPos(Hub.getSetting("secondarySubPos", "top") || "top")
+        var subBgOpacity = isNaN(sBg) ? 0.0 : sBg
+        var secondarySubPos = Hub.getSetting("secondarySubPos", "top") || "top"
+
+        Player.setHdrSubtitleDim(hdrSubtitleDim)
+        Player.setSubAssPreserve(subAssPreserve)
+        Player.setSubScale(subScale)
+        Player.setSubPos(subPos)
+        Player.setSubFont(subFont)
+        Player.setSubColor(subColor)
+        Player.setSubBorderSize(subBorderSize)
+        Player.setSubBgOpacity(subBgOpacity)
+        Player.setSecondarySubPos(secondarySubPos)
 
         Player.setHwdecEnabled(Hub.getSetting("hwdecEnabled", "1") !== "0")
         Player.setAutoPlayNext(Hub.getSetting("autoPlayNext", "1") !== "0")
+
         Player.setReplayGainMode(Hub.getSetting("replayGainMode", "no") || "no")
 
         var savedShaders = Hub.getSetting("activeCustomShaders", "")
@@ -375,6 +387,7 @@ Window {
         PipeWire.dialogueBoostDb = isNaN(db) ? 0.0 : db
 
         Player.endSettingsRestore()
+        if (nativeEnginePreference.length > 0) Player.setNativeVideoEngineEnabled(nativeEnginePreference === "1")
     }
 
     Timer {

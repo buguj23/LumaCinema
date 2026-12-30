@@ -66,7 +66,7 @@ Item {
     readonly property bool showAppearanceTheme: (activeSection === "appearance" || searching) && matches("外观 主题 浅色 深色 跟随系统 首页样式 欢迎页 片库 媒体中心 原生 圆角 窗口 边框 theme dark light system home native rounded window frame corners")
     readonly property bool showAppearanceAccent: (activeSection === "appearance" || searching) && matches("强调色 颜色 hex accent color")
     readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 模糊 毛玻璃 blur motion")
-    readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 色域 dp3 display p3 srgb adobe bt2020 icc 显示器 色彩管理 校色 观感 标准 层次 明亮 动态 快进 步长 字幕 编码 音轨 语言 缓存 缓冲 超分 着色器 补帧 硬解 软解 自动连播 播完 截图 格式 png webp jxl 全屏 隐藏 gamut color profile")
+    readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 色域 dp3 display p3 srgb adobe bt2020 icc 显示器 色彩管理 校色 观感 标准 层次 明亮 动态 快进 步长 字幕 编码 音轨 语言 缓存 缓冲 超分 着色器 补帧 硬解 软解 自动连播 播完 截图 格式 png webp jxl 全屏 隐藏 gamut color profile native libplacebo ffmpeg 实验引擎诊断")
     readonly property bool showShortcuts: (activeSection === "shortcuts" || searching) && matches("快捷键 热键 键盘 空格 方向键 倍速 全屏 截图 示波器 shortcut key")
     readonly property bool showAudio: (activeSection === "audio" || searching) && matches("音频 pipewire 直通 深夜 对白 耳机 空间 声道 响度 均衡 重采样 soxr loudnorm sofa hrtf bs2b passthrough night")
     readonly property bool showHardware: (activeSection === "library" || searching) && matches("硬件 vulkan 显卡 显存 vram gpu 解码 wayland 片库 目录 缓存 清理 符号链接 symlink cache")
@@ -732,6 +732,48 @@ Item {
                     Column {
                         id: pbCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
+
+                        Item {
+                            width: parent.width
+                            height: Math.max(64, nativeEngineText.implicitHeight + 24)
+                            Row {
+                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 92); spacing: 12
+                                Rectangle {
+                                    width: 34; height: 34; radius: 17
+                                    color: Theme.bgSunken; border.width: 1; border.color: Theme.cardRim
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    VectorIcon { anchors.centerIn: parent; name: "cpu"; size: 16; color: Theme.ink2 }
+                                }
+                                Column {
+                                    id: nativeEngineText
+                                    width: parent.width - 46
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 3
+                                    Text { text: "实验性 FFmpeg + libplacebo 引擎"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                    Text { text: Player.nativeVideoEngineReason; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                    Text {
+                                        visible: Player.nativeVideoEngineDiagnostics.selected
+                                        text: {
+                                            var playback = Player.nativeVideoEngineDiagnostics.playback || {}
+                                            return "输出 " + String(playback.outputColorSpace || "unknown")
+                                                + " · HDR 扫描输出 " + (playback.physicalHdrActive ? "active" : "inactive")
+                                        }
+                                        color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10; width: parent.width; wrapMode: Text.Wrap
+                                    }
+                                }
+                            }
+                            ToggleSwitch {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                checked: Player.nativeVideoEngineEnabled
+                                onToggled: function(v) {
+                                    Player.setNativeVideoEngineEnabled(v)
+                                    Hub.setSetting("nativeVideoEngine", v ? "1" : "0")
+                                }
+                            }
+                        }
+
+                        Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
 
                                                 Item {
                             width: parent.width
