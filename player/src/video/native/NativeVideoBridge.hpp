@@ -224,6 +224,7 @@ public:
         };
         if (m_renderReady) {
             result.insert(QStringLiteral("sceneGraphRevision"), static_cast<qulonglong>(m_renderedSettingsRevision));
+            result.insert(QStringLiteral("sceneGraphEngine"), videoEngineKindToString(m_engineKind));
         }
         return result;
     }

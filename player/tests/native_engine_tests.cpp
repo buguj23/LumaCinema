@@ -118,6 +118,8 @@ void videoLifecycle(const QString &path) {
     expect(still.value(QStringLiteral("decodedFrames")) == paused.value(QStringLiteral("decodedFrames")), "Paused worker does not keep decoding");
     expect(engine.bridge()->snapshot().frame == pausedFrame && std::abs(engine.position() - paused.value(QStringLiteral("position")).toDouble()) < 0.001, "Pause retains one real frame and a continuous frozen clock");
     const auto beforeSettings = engine.bridge()->renderSettingsDiagnostics();
+    expect(beforeSettings.value(QStringLiteral("sceneGraphEngine")).toString() == QStringLiteral("libplacebo_native_opengl"),
+        "Scene graph diagnostics identify the engine that acknowledged the frame");
     luma::NativeRenderSettings settings;
     settings.toneMapping = QStringLiteral("bt2390");
     engine.setRenderSettings(settings);
@@ -155,6 +157,10 @@ void videoLifecycle(const QString &path) {
     {
         const auto endSnapshot = engine.bridge()->snapshot();
         engine.bridge()->reportInvalidated(endSnapshot.generation);
+        const auto invalidatedSettings = engine.bridge()->renderSettingsDiagnostics();
+        expect(!invalidatedSettings.contains(QStringLiteral("sceneGraphEngine"))
+            && !invalidatedSettings.contains(QStringLiteral("sceneGraphRevision")),
+            "Invalidated surface clears scene graph presentation diagnostics");
         engine.bridge()->reportRendered(endSnapshot.generation, endSnapshot.frame->serial, endSnapshot.settings.revision,
                                         luma::VideoEngineKind::PlaceboOpenGlNative);
         idleWait(30);

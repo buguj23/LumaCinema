@@ -548,6 +548,7 @@ if check_native_hdr:
         video = report_section(pipeline, "video")
         engine = report_section(video, "nativeEngine")
         details = report_section(engine, "details")
+        render_settings = report_section(engine, "renderSettings")
         playback = report_section(engine, "playback")
         source_color = report_section(playback, "sourceColor")
         bit_depth = video.get("bitDepth")
@@ -562,6 +563,7 @@ if check_native_hdr:
             "native Vulkan engine presented without fallback": video.get("engine") == "libplacebo_native"
                 and engine.get("active") is True and engine.get("selected") is True
                 and details.get("backend") == "libplacebo_vulkan" and engine.get("fallbackReason") == ""
+                and render_settings.get("sceneGraphEngine") == "libplacebo_native"
                 and video.get("interopSyncMode") == "shared_vulkan_queue"
                 and type(frames) is int and frames > 0,
             "hardware GPU confirmed": details.get("hardwareDevice") is True
@@ -577,6 +579,7 @@ if check_native_hdr:
             "sourceBitDepth": bit_depth,
             "sourceColor": source_color,
             "engine": video.get("engine"),
+            "sceneGraphEngine": render_settings.get("sceneGraphEngine"),
             "interopSyncMode": video.get("interopSyncMode"),
             "deviceName": details.get("deviceName"),
             "deviceUuid": details.get("deviceUuid"),
