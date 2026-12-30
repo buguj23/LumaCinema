@@ -28,6 +28,7 @@ LEAK_CYCLES=3
 RENDERERS="native"
 SKIP_WAKEUP_PROBE=0
 CHECK_HOST_ONLY=0
+CHECK_NATIVE_HDR=0
 
 usage() {
     cat <<EOF
@@ -43,6 +44,7 @@ Options:
   --leak-cycles <n>             Repeated load/unload leak-check cycles (default: ${LEAK_CYCLES})
   --renderers <list>            Comma-separated renderers (default: ${RENDERERS})
   --skip-wakeup-probe           Skip dedicated idle/playback /proc wakeup sampling
+  --check-native-hdr            Require HDR source playback through the experimental Vulkan engine on a hardware GPU
   --check-host-only             Record host GPU/Wayland/PipeWire inventory only (no player run)
   -h, --help                    Show this help
 EOF
@@ -86,6 +88,10 @@ while [[ $# -gt 0 ]]; do
             SKIP_WAKEUP_PROBE=1
             shift
             ;;
+        --check-native-hdr)
+            CHECK_NATIVE_HDR=1
+            shift
+            ;;
         --check-host-only)
             CHECK_HOST_ONLY=1
             shift
@@ -101,6 +107,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "${CHECK_HOST_ONLY}" -eq 1 && "${CHECK_NATIVE_HDR}" -eq 1 ]]; then
+    echo "--check-host-only and --check-native-hdr are mutually exclusive" >&2
+    exit 2
+fi
 
 mkdir -p "${OUT_DIR}"
 
@@ -241,7 +252,8 @@ python3 - \
     "${IDLE_DURATION_MS}" \
     "${PLAYBACK_DURATION_MS}" \
     "${LEAK_CYCLES}" \
-    "${SKIP_WAKEUP_PROBE}" <<'PY'
+    "${SKIP_WAKEUP_PROBE}" \
+    "${CHECK_NATIVE_HDR}" <<'PY'
 import glob
 import json
 import os
@@ -261,6 +273,7 @@ idle_ms = int(sys.argv[7])
 playback_ms = int(sys.argv[8])
 leak_cycles = int(sys.argv[9])
 skip_wakeup_probe = int(sys.argv[10]) == 1
+check_native_hdr = int(sys.argv[11]) == 1
 
 host_info = json.loads(host_json_path.read_text(encoding="utf-8")) if host_json_path.is_file() else {}
 
@@ -297,12 +310,27 @@ def read_proc_snapshot(pid: int) -> dict[str, Any] | None:
     return snap
 
 
+def load_pipeline_report(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def report_section(report: dict[str, Any], key: str) -> dict[str, Any]:
+    value = report.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def run_sampled_probe(
     name: str,
     profile: str,
     media_path: Path | None,
     duration_ms: int,
     timeout_sec: float = 45.0,
+    *,
+    native_vulkan: bool = False,
 ) -> dict[str, Any]:
     json_out = out_dir / f"hil_probe_{name}.json"
     log_out = out_dir / f"hil_probe_{name}.log"
@@ -316,14 +344,20 @@ def run_sampled_probe(
         "--self-test-duration-ms",
         str(duration_ms),
     ]
+    environment = None
+    if native_vulkan:
+        cmd.append("--native-video-engine")
+        environment = dict(os.environ, LUMA_RHI_BACKEND="vulkan", QSG_RHI_BACKEND="vulkan")
+        environment.pop("QT_QUICK_BACKEND", None)
     if media_path is not None:
         cmd.extend(["--media", str(media_path)])
 
     samples: list[dict[str, Any]] = []
     t0 = time.monotonic()
     timed_out = False
+    json_out.unlink(missing_ok=True)
     with log_out.open("w", encoding="utf-8") as log_fh:
-        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(cmd, env=environment, stdout=log_fh, stderr=subprocess.STDOUT)
         deadline = t0 + timeout_sec
         while proc.poll() is None:
             snap = read_proc_snapshot(proc.pid)
@@ -371,13 +405,6 @@ def run_sampled_probe(
             "steadyPerSec": s_rate,
         }
 
-    pipeline_data: dict[str, Any] | None = None
-    if json_out.is_file():
-        try:
-            pipeline_data = json.loads(json_out.read_text(encoding="utf-8"))
-        except Exception:
-            pipeline_data = None
-
     return {
         "name": name,
         "profile": profile,
@@ -395,7 +422,7 @@ def run_sampled_probe(
         "fdPeak": max(fd_vals) if fd_vals else None,
         "fdEnd": fd_vals[-1] if fd_vals else None,
         "pipelineJson": str(json_out) if json_out.is_file() else None,
-        "pipelineLoaded": pipeline_data is not None,
+        "pipelineLoaded": bool(load_pipeline_report(json_out)),
     }
 
 
@@ -508,6 +535,48 @@ cycle_probes: list[dict[str, Any]] = []
 h264_fixture = fixtures_dir / "h264_sdr_720p30.mkv"
 hdr_fixture = fixtures_dir / "hevc_hdr10_10bit.mkv"
 
+native_hdr = None
+if check_native_hdr:
+    if not hdr_fixture.is_file():
+        native_hdr = {"passed": False, "failures": ["HDR fixture unavailable"]}
+    else:
+        probe = run_sampled_probe("native_hdr", "hdr", hdr_fixture, playback_ms, native_vulkan=True)
+        pipeline = load_pipeline_report(Path(probe["pipelineJson"])) if probe["pipelineJson"] else {}
+        video = report_section(pipeline, "video")
+        engine = report_section(video, "nativeEngine")
+        details = report_section(engine, "details")
+        playback = report_section(engine, "playback")
+        bit_depth = video.get("bitDepth")
+        frames = playback.get("presentedFrames")
+        checks = {
+            "player completed with valid diagnostics": probe["exitCode"] == 0
+                and not probe["timedOut"] and pipeline.get("schemaVersion") == 1,
+            "HDR source detected": video.get("hdrFormat") == "HDR10"
+                and type(bit_depth) is int and bit_depth >= 10,
+            "native Vulkan engine presented without fallback": video.get("engine") == "libplacebo_native"
+                and engine.get("active") is True and engine.get("selected") is True
+                and details.get("backend") == "libplacebo_vulkan" and engine.get("fallbackReason") == ""
+                and type(frames) is int and frames > 0,
+            "hardware GPU confirmed": details.get("softwareDevice") is False,
+            "native SDR output confirmed": playback.get("outputColorSpace") == "rec709_bt1886_100nits_sdr"
+                and playback.get("physicalHdrActive") is False,
+        }
+        native_hdr = {
+            "passed": all(checks.values()),
+            "failures": [check for check, passed in checks.items() if not passed],
+            "probe": probe,
+            "sourceHdrFormat": video.get("hdrFormat"),
+            "sourceBitDepth": bit_depth,
+            "engine": video.get("engine"),
+            "deviceName": details.get("deviceName"),
+            "softwareDevice": details.get("softwareDevice"),
+            "presentedFrames": frames,
+            "fallbackReason": engine.get("fallbackReason"),
+            "cpuDecode": playback.get("cpuDecode"),
+            "outputColorSpace": playback.get("outputColorSpace"),
+            "physicalHdrActive": playback.get("physicalHdrActive"),
+        }
+
 if not skip_wakeup_probe:
     wakeup_probes.append(run_sampled_probe("idle", "probe-only", None, idle_ms))
     if h264_fixture.is_file():
@@ -560,12 +629,11 @@ json_files = sorted(
 for jf in json_files:
     p = Path(jf)
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        continue
-    if not isinstance(data, dict) or data.get("schemaVersion") != 1:
-        continue
-    hw_cases.append(extract_hw_diagnostics(p.stem, data))
+        data = load_pipeline_report(p)
+        if data.get("schemaVersion") == 1:
+            hw_cases.append(extract_hw_diagnostics(p.stem, data))
+    except (AttributeError, TypeError) as error:
+        print(f"Invalid pipeline diagnostics in {p}: {error}", file=sys.stderr)
 
 any_sw = any(bool((c.get("gpu") or {}).get("isSoftwareRasterizer")) for c in hw_cases)
 evidence = {
@@ -576,6 +644,8 @@ evidence = {
     "repeatedCycleDelta": cycle_deltas,
     "hardwareDiagnostics": hw_cases,
 }
+if native_hdr is not None:
+    evidence["nativeHdrPlayback"] = native_hdr
 evidence_json_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 
 
@@ -597,6 +667,18 @@ md_lines = [
     f"- **Software Rasterizer Observed**: `{fmt(any_sw)}`",
     "",
 ]
+
+if native_hdr is not None:
+    md_lines.extend([
+        "#### Experimental Vulkan Engine and HDR Source Playback",
+        "",
+        f"- **Passed**: {fmt(native_hdr['passed'])}",
+        f"- **Device**: {fmt(native_hdr.get('deviceName'))}",
+        f"- **Presented frames**: {fmt(native_hdr.get('presentedFrames'))}",
+        f"- **Output color space**: {fmt(native_hdr.get('outputColorSpace'))}",
+    ])
+    md_lines.extend(f"- Failed check: {check}" for check in native_hdr["failures"])
+    md_lines.append("")
 
 if wakeup_probes:
     md_lines.extend([
@@ -666,7 +748,8 @@ summary_md_path.write_text(existing + "\n".join(md_lines) + "\n", encoding="utf-
 probe_failed = any(
     (p["exitCode"] != 0 or p["timedOut"]) for p in (wakeup_probes + cycle_probes)
 )
-sys.exit(1 if probe_failed else 0)
+native_hdr_failed = native_hdr is not None and not native_hdr["passed"]
+sys.exit(1 if probe_failed or native_hdr_failed else 0)
 PY
 PROBE_RC=$?
 set -e
