@@ -1,0 +1,534 @@
+#include "NativeMediaDecoder.hpp"
+
+#include <QFile>
+#include <QUrl>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <set>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
+#include <libswresample/swresample.h>
+#include <ass/ass.h>
+}
+
+namespace luma {
+namespace {
+using SteadyClock = std::chrono::steady_clock;
+
+QString avError(int result) {
+    char buffer[AV_ERROR_MAX_STRING_SIZE]{};
+    av_strerror(result, buffer, sizeof(buffer));
+    return QString::fromUtf8(buffer);
+}
+
+QString metadataValue(const AVDictionary *metadata, const char *key) {
+    const auto *entry = av_dict_get(metadata, key, nullptr, 0);
+    return entry ? QString::fromUtf8(entry->value).left(512) : QString();
+}
+
+size_t frameBytes(const AVFrame *frame) {
+    size_t bytes = 0;
+    std::set<const uint8_t *> buffers;
+    for (const auto *buffer : frame->buf) {
+        if (buffer && buffers.insert(buffer->data).second) bytes += buffer->size;
+    }
+    for (int index = 0; index < frame->nb_extended_buf; ++index) {
+        const auto *buffer = frame->extended_buf[index];
+        if (buffer && buffers.insert(buffer->data).second) bytes += buffer->size;
+    }
+    return bytes;
+}
+
+void discardAssMessage(int, const char *, va_list, void *) {}
+}
+
+struct NativeMediaDecoder::State {
+    explicit State(std::atomic<bool> &flag) : cancelled(flag) {}
+    ~State() {
+        if (assTrack) ass_free_track(assTrack);
+        if (assRenderer) ass_renderer_done(assRenderer);
+        if (assLibrary) ass_library_done(assLibrary);
+        swr_free(&resampler);
+        avcodec_free_context(&subtitleCodec);
+        avcodec_free_context(&audioCodec);
+        avcodec_free_context(&videoCodec);
+        av_packet_free(&packet);
+        avformat_close_input(&format);
+    }
+
+    static int interrupt(void *opaque) {
+        const auto *state = static_cast<State *>(opaque);
+        return state->cancelled.load(std::memory_order_acquire)
+            || SteadyClock::now() >= state->deadline;
+    }
+
+    bool fail(const QString &message) { error = message; return false; }
+
+    AVCodecContext *openCodec(int streamIndex) {
+        const auto *parameters = format->streams[streamIndex]->codecpar;
+        const auto *decoder = avcodec_find_decoder(parameters->codec_id);
+        if (!decoder) { fail(QStringLiteral("FFmpeg decoder unavailable")); return nullptr; }
+        auto *context = avcodec_alloc_context3(decoder);
+        if (!context) { fail(QStringLiteral("FFmpeg decoder allocation failed")); return nullptr; }
+        int result = avcodec_parameters_to_context(context, parameters);
+        context->thread_count = 2;
+        context->max_pixels = 8192LL * 8192;
+        context->log_level_offset = 128;
+        if (result >= 0) result = avcodec_open2(context, decoder, nullptr);
+        if (result < 0) {
+            fail(QStringLiteral("FFmpeg decoder initialization: %1").arg(avError(result)));
+            avcodec_free_context(&context);
+        }
+        return context;
+    }
+
+    double timestamp(const AVFrame *frame, int streamIndex, double fallback) const {
+        const int64_t value = frame->best_effort_timestamp;
+        if (value == AV_NOPTS_VALUE) return fallback;
+        return value * av_q2d(format->streams[streamIndex]->time_base) - origin;
+    }
+
+    bool setupAudio(int streamIndex) {
+        if (streamIndex < 0) {
+            avcodec_free_context(&audioCodec);
+            swr_free(&resampler);
+            info.audioTrack = -1;
+            return true;
+        }
+        if (streamIndex >= static_cast<int>(format->nb_streams)
+            || format->streams[streamIndex]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
+            return fail(QStringLiteral("Invalid native audio track"));
+        auto *context = openCodec(streamIndex);
+        if (!context) return false;
+        if (context->sample_rate < 8000 || context->sample_rate > 384000
+            || context->ch_layout.nb_channels < 1 || context->ch_layout.nb_channels > 16) {
+            avcodec_free_context(&context);
+            return fail(QStringLiteral("Native PCM input format outside supported limits"));
+        }
+        AVChannelLayout outputLayout = AV_CHANNEL_LAYOUT_STEREO;
+        SwrContext *candidate = nullptr;
+        int result = swr_alloc_set_opts2(&candidate, &outputLayout, AV_SAMPLE_FMT_S16, audioSampleRate,
+                                        &context->ch_layout, context->sample_fmt, context->sample_rate, 0, nullptr);
+        if (result >= 0) result = swr_init(candidate);
+        if (result < 0) {
+            swr_free(&candidate);
+            avcodec_free_context(&context);
+            return fail(QStringLiteral("Native PCM resampling initialization: %1").arg(avError(result)));
+        }
+        avcodec_free_context(&audioCodec);
+        swr_free(&resampler);
+        audioCodec = context;
+        resampler = candidate;
+        info.audioTrack = streamIndex;
+        return true;
+    }
+
+    bool setupSubtitle(int streamIndex) {
+        if (streamIndex >= 0) {
+            if (streamIndex >= static_cast<int>(format->nb_streams)
+                || format->streams[streamIndex]->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE)
+                return fail(QStringLiteral("Invalid native subtitle track"));
+            const auto codec = format->streams[streamIndex]->codecpar->codec_id;
+            if (codec != AV_CODEC_ID_ASS && codec != AV_CODEC_ID_SSA && codec != AV_CODEC_ID_SUBRIP
+                && codec != AV_CODEC_ID_WEBVTT && codec != AV_CODEC_ID_TEXT)
+                return fail(QStringLiteral("Native bitmap/unsupported subtitles require mpv"));
+        }
+        avcodec_free_context(&subtitleCodec);
+        if (assTrack) ass_free_track(assTrack);
+        assTrack = nullptr;
+        subtitleBytes = 0;
+        info.subtitleTrack = streamIndex;
+        if (streamIndex < 0) return true;
+        if (!assLibrary) {
+            assLibrary = ass_library_init();
+            if (!assLibrary) return fail(QStringLiteral("libass library initialization failed"));
+            ass_set_message_cb(assLibrary, discardAssMessage, nullptr);
+            assRenderer = ass_renderer_init(assLibrary);
+            if (!assRenderer) return fail(QStringLiteral("libass renderer initialization failed"));
+            ass_set_fonts(assRenderer, nullptr, "sans-serif", ASS_FONTPROVIDER_AUTODETECT, nullptr, 1);
+        }
+        subtitleCodec = openCodec(streamIndex);
+        if (!subtitleCodec) return false;
+        assTrack = ass_new_track(assLibrary);
+        if (!assTrack) return fail(QStringLiteral("libass track allocation failed"));
+        if (subtitleCodec->subtitle_header_size > 0) {
+            ass_process_codec_private(assTrack, reinterpret_cast<char *>(subtitleCodec->subtitle_header),
+                                      subtitleCodec->subtitle_header_size);
+        } else if (subtitleCodec->extradata_size > 0) {
+            ass_process_codec_private(assTrack, reinterpret_cast<char *>(subtitleCodec->extradata),
+                                      subtitleCodec->extradata_size);
+        }
+        return true;
+    }
+
+    bool decodeSubtitle() {
+        if (!subtitleCodec || !assTrack) return true;
+        AVSubtitle subtitle{};
+        int produced = 0;
+        const int result = avcodec_decode_subtitle2(subtitleCodec, &subtitle, &produced, packet);
+        if (result < 0) return fail(QStringLiteral("Native subtitle decode: %1").arg(avError(result)));
+        bool valid = true;
+        if (produced) {
+            const double pts = subtitle.pts != AV_NOPTS_VALUE
+                ? subtitle.pts / static_cast<double>(AV_TIME_BASE) - origin
+                : (packet->pts == AV_NOPTS_VALUE ? videoNextPts
+                    : packet->pts * av_q2d(format->streams[info.subtitleTrack]->time_base) - origin);
+            const int64_t start = static_cast<int64_t>(std::llround(pts * 1000.0)) + subtitle.start_display_time;
+            const int64_t packetDuration = static_cast<int64_t>(std::llround(
+                packet->duration * av_q2d(format->streams[info.subtitleTrack]->time_base) * 1000.0));
+            const int64_t declaredDuration = subtitle.end_display_time != UINT32_MAX
+                ? static_cast<int64_t>(subtitle.end_display_time) - subtitle.start_display_time : 0;
+            const int64_t duration = std::max<int64_t>(1, declaredDuration > 0 ? declaredDuration : packetDuration);
+            for (unsigned index = 0; index < subtitle.num_rects; ++index) {
+                const auto *rectangle = subtitle.rects[index];
+                const char *text = rectangle->ass;
+                if (!text) { valid = false; break; }
+                const size_t length = strnlen(text, 512 * 1024 + 1);
+                if (length > 512 * 1024 || subtitleBytes + length > 8 * 1024 * 1024
+                    || assTrack->n_events >= 4096) { valid = false; break; }
+                subtitleBytes += length;
+                ass_process_chunk(assTrack, const_cast<char *>(text), static_cast<int>(length), start, duration);
+            }
+        }
+        avsubtitle_free(&subtitle);
+        return valid || fail(QStringLiteral("Native subtitle content/budget requires mpv"));
+    }
+
+    bool renderSubtitles(NativeVideoFrame &video) {
+        if (!assTrack || !assRenderer) return true;
+        ass_set_frame_size(assRenderer, video.frame->width, video.frame->height);
+        ass_set_storage_size(assRenderer, video.frame->width, video.frame->height);
+        int changed = 0;
+        auto *images = ass_render_frame(assRenderer, assTrack, static_cast<int64_t>(std::llround(video.pts * 1000)), &changed);
+        QRect bounds;
+        int imageCount = 0;
+        const QRect frameRect(0, 0, video.frame->width, video.frame->height);
+        for (auto *image = images; image; image = image->next) {
+            if (++imageCount > 1024 || image->w < 0 || image->h < 0
+                || image->w > 8192 || image->h > 8192 || image->stride < image->w)
+                return fail(QStringLiteral("Native subtitle geometry outside supported limits"));
+            bounds = bounds.united(QRect(image->dst_x, image->dst_y, image->w, image->h).intersected(frameRect));
+        }
+        if (bounds.isEmpty()) return true;
+        if (static_cast<int64_t>(bounds.width()) * bounds.height() * 4 > 16 * 1024 * 1024)
+            return fail(QStringLiteral("Native subtitle bitmap exceeds 16 MiB"));
+        video.subtitle = QImage(bounds.size(), QImage::Format_RGBA8888_Premultiplied);
+        if (video.subtitle.isNull()) return fail(QStringLiteral("Native subtitle image allocation failed"));
+        video.subtitle.fill(Qt::transparent);
+        for (auto *image = images; image; image = image->next) {
+            const QRect area = QRect(image->dst_x, image->dst_y, image->w, image->h).intersected(bounds);
+            const int red = (image->color >> 24) & 255;
+            const int green = (image->color >> 16) & 255;
+            const int blue = (image->color >> 8) & 255;
+            const int opacity = 255 - (image->color & 255);
+            for (int row = area.top(); row <= area.bottom(); ++row) {
+                auto *destination = video.subtitle.scanLine(row - bounds.top()) + (area.left() - bounds.left()) * 4;
+                const auto *source = image->bitmap + (row - image->dst_y) * image->stride + area.left() - image->dst_x;
+                for (int column = 0; column < area.width(); ++column) {
+                    const int alpha = source[column] * opacity / 255;
+                    destination[0] = static_cast<uint8_t>((red * alpha + destination[0] * (255 - alpha)) / 255);
+                    destination[1] = static_cast<uint8_t>((green * alpha + destination[1] * (255 - alpha)) / 255);
+                    destination[2] = static_cast<uint8_t>((blue * alpha + destination[2] * (255 - alpha)) / 255);
+                    destination[3] = static_cast<uint8_t>(alpha + destination[3] * (255 - alpha) / 255);
+                    destination += 4;
+                }
+            }
+        }
+        video.subtitleRect = bounds;
+        video.bytes += static_cast<size_t>(video.subtitle.sizeInBytes());
+        return true;
+    }
+
+    std::atomic<bool> &cancelled;
+    SteadyClock::time_point deadline = SteadyClock::time_point::max();
+    AVFormatContext *format = nullptr;
+    AVCodecContext *videoCodec = nullptr;
+    AVCodecContext *audioCodec = nullptr;
+    AVCodecContext *subtitleCodec = nullptr;
+    AVCodecContext *receiving = nullptr;
+    AVPacket *packet = nullptr;
+    SwrContext *resampler = nullptr;
+    ASS_Library *assLibrary = nullptr;
+    ASS_Renderer *assRenderer = nullptr;
+    ASS_Track *assTrack = nullptr;
+    NativeMediaInfo info;
+    QString error;
+    int videoIndex = -1;
+    bool draining = false;
+    bool videoDrained = false;
+    bool audioDrained = false;
+    bool resamplerDrained = false;
+    double origin = 0.0;
+    double videoNextPts = 0.0;
+    double audioNextPts = 0.0;
+    uint64_t serial = 0;
+    size_t subtitleBytes = 0;
+};
+
+NativeMediaDecoder::NativeMediaDecoder(std::atomic<bool> &cancelled) : m_state(std::make_unique<State>(cancelled)) {}
+NativeMediaDecoder::~NativeMediaDecoder() = default;
+
+bool NativeMediaDecoder::open(const MediaOpenRequest &request) {
+    auto &state = *m_state;
+    if (state.format) return state.fail(QStringLiteral("Native decoder already open"));
+    if (!std::isfinite(request.startPositionSec) || request.startPositionSec < 0.0)
+        return state.fail(QStringLiteral("Invalid native start position"));
+    const QUrl url(request.targetUri);
+    const bool remote = !url.scheme().isEmpty() && !url.isLocalFile();
+    if (remote && (!request.confinedProxy || url.scheme() != QLatin1String("http")
+                   || (url.host() != QLatin1String("127.0.0.1") && url.host() != QLatin1String("::1"))))
+        return state.fail(QStringLiteral("Native network input requires a confined hub proxy"));
+    if (request.liveStream || !request.httpHeaders.isEmpty())
+        return state.fail(QStringLiteral("Native live/header-bearing input requires mpv"));
+    state.format = avformat_alloc_context();
+    if (!state.format) return state.fail(QStringLiteral("Native demux allocation failed"));
+    state.format->interrupt_callback = {State::interrupt, &state};
+    state.format->probesize = 8 * 1024 * 1024;
+    state.format->max_analyze_duration = 5 * AV_TIME_BASE;
+    state.deadline = SteadyClock::now() + std::chrono::seconds(10);
+    AVDictionary *options = nullptr;
+    av_dict_set(&options, "protocol_whitelist", remote ? "http,tcp" : "file", 0);
+    av_dict_set(&options, "rw_timeout", "10000000", 0);
+    av_dict_set(&options, "format_whitelist", "mov,matroska,webm,avi,mpegts,mpeg,mpegvideo,h264,hevc,av1,ivf,ogg,flv,asf,rm,nut", 0);
+    const QByteArray target = remote ? request.targetUri.toUtf8()
+        : QByteArray("file:") + QFile::encodeName(url.isLocalFile() ? url.toLocalFile() : request.targetUri);
+    int result = avformat_open_input(&state.format, target.constData(), nullptr, &options);
+    av_dict_free(&options);
+    if (result >= 0) result = avformat_find_stream_info(state.format, nullptr);
+    state.deadline = SteadyClock::time_point::max();
+    if (result < 0) return state.fail(QStringLiteral("Native demux initialization: %1").arg(avError(result)));
+    if (state.format->nb_streams > 128) return state.fail(QStringLiteral("Native input exceeds 128 streams"));
+    const QString demuxer = QString::fromUtf8(state.format->iformat->name);
+    if (demuxer.contains(QStringLiteral("hls")) || demuxer.contains(QStringLiteral("concat"))
+        || demuxer.contains(QStringLiteral("image2")))
+        return state.fail(QStringLiteral("Native nested/playlist demuxer requires mpv"));
+    state.videoIndex = av_find_best_stream(state.format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (state.videoIndex < 0) return state.fail(QStringLiteral("Native engine requires a video stream"));
+    auto *stream = state.format->streams[state.videoIndex];
+    const auto *parameters = stream->codecpar;
+    if (parameters->width < 1 || parameters->height < 1 || parameters->width > 8192 || parameters->height > 8192)
+        return state.fail(QStringLiteral("Native coded extent outside 1..8192"));
+    if (av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF))
+        return state.fail(QStringLiteral("Native Dolby Vision layer/RPU path requires mpv gpu-next"));
+    if (av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX))
+        return state.fail(QStringLiteral("Native container rotation requires mpv"));
+    state.videoCodec = state.openCodec(state.videoIndex);
+    if (!state.videoCodec) return false;
+    state.packet = av_packet_alloc();
+    if (!state.packet) return state.fail(QStringLiteral("Native packet allocation failed"));
+    state.origin = state.format->start_time == AV_NOPTS_VALUE ? 0.0
+        : state.format->start_time / static_cast<double>(AV_TIME_BASE);
+    state.info.duration = state.format->duration > 0 ? state.format->duration / static_cast<double>(AV_TIME_BASE) : 0.0;
+    auto &video = state.info.video;
+    video.codec = QString::fromUtf8(avcodec_get_name(parameters->codec_id));
+    video.width = parameters->width;
+    video.height = parameters->height;
+    video.fps = av_q2d(av_guess_frame_rate(state.format, stream, nullptr));
+    if (!std::isfinite(video.fps) || video.fps <= 0.0) video.fps = 24.0;
+    const auto *description = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(parameters->format));
+    if (description) {
+        video.bitDepth = description->comp[0].depth;
+        video.pixelFormat = QString::fromUtf8(description->name);
+        video.chroma = description->log2_chroma_w == 0 ? QStringLiteral("444")
+            : (description->log2_chroma_h == 0 ? QStringLiteral("422") : QStringLiteral("420"));
+    }
+    video.primaries = parameters->color_primaries == AVCOL_PRI_BT2020 ? QStringLiteral("bt.2020") : QStringLiteral("bt.709");
+    video.gamma = parameters->color_trc == AVCOL_TRC_SMPTE2084 ? QStringLiteral("pq")
+        : (parameters->color_trc == AVCOL_TRC_ARIB_STD_B67 ? QStringLiteral("hlg") : QStringLiteral("bt.1886"));
+    video.isHdr = video.gamma == QLatin1String("pq") || video.gamma == QLatin1String("hlg");
+    video.hdrFormat = video.isHdr ? (video.gamma == QLatin1String("pq") ? QStringLiteral("HDR10") : QStringLiteral("HLG")) : QString();
+    state.info.mediaInfo = {
+        {QStringLiteral("videoCodec"), video.codec}, {QStringLiteral("width"), video.width},
+        {QStringLiteral("height"), video.height}, {QStringLiteral("fps"), video.fps},
+        {QStringLiteral("bitDepth"), video.bitDepth}, {QStringLiteral("pixelFormat"), video.pixelFormat},
+        {QStringLiteral("primaries"), video.primaries}, {QStringLiteral("gamma"), video.gamma},
+        {QStringLiteral("isHdr"), video.isHdr}, {QStringLiteral("nativeCpuDecode"), true},
+    };
+    int defaultSubtitle = -1;
+    for (unsigned index = 0; index < state.format->nb_streams; ++index) {
+        const auto *track = state.format->streams[index];
+        const auto type = track->codecpar->codec_type;
+        if (type != AVMEDIA_TYPE_AUDIO && type != AVMEDIA_TYPE_SUBTITLE) continue;
+        QVariantMap entry{
+            {QStringLiteral("id"), static_cast<int>(index)},
+            {QStringLiteral("title"), metadataValue(track->metadata, "title")},
+            {QStringLiteral("lang"), metadataValue(track->metadata, "language")},
+            {QStringLiteral("codec"), QString::fromUtf8(avcodec_get_name(track->codecpar->codec_id))},
+            {QStringLiteral("default"), bool(track->disposition & AV_DISPOSITION_DEFAULT)},
+            {QStringLiteral("forced"), bool(track->disposition & AV_DISPOSITION_FORCED)},
+        };
+        if (type == AVMEDIA_TYPE_AUDIO) state.info.audioTracks.append(entry);
+        else {
+            state.info.subtitleTracks.append(entry);
+            if (defaultSubtitle < 0 && (track->disposition & AV_DISPOSITION_DEFAULT)) defaultSubtitle = static_cast<int>(index);
+        }
+    }
+    const int audioIndex = av_find_best_stream(state.format, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    state.info.hasAudio = audioIndex >= 0;
+    if (!state.setupAudio(audioIndex < 0 ? -1 : audioIndex) || !state.setupSubtitle(defaultSubtitle)) return false;
+    if (audioIndex >= 0) {
+        const auto *audio = state.format->streams[audioIndex]->codecpar;
+        state.info.mediaInfo[QStringLiteral("audioCodec")] = QString::fromUtf8(avcodec_get_name(audio->codec_id));
+        state.info.mediaInfo[QStringLiteral("audioSampleRate")] = audio->sample_rate;
+        state.info.mediaInfo[QStringLiteral("audioChannels")] = audio->ch_layout.nb_channels;
+        state.info.mediaInfo[QStringLiteral("audioBitDepth")] = audio->bits_per_raw_sample;
+    }
+    for (unsigned index = 0; index < std::min(state.format->nb_chapters, 512U); ++index) {
+        const auto *chapter = state.format->chapters[index];
+        state.info.chapters.append(QVariantMap{
+            {QStringLiteral("id"), static_cast<int>(index)},
+            {QStringLiteral("title"), metadataValue(chapter->metadata, "title")},
+            {QStringLiteral("time"), chapter->start * av_q2d(chapter->time_base) - state.origin},
+        });
+    }
+    return request.startPositionSec == 0.0 || seek(request.startPositionSec);
+}
+
+NativeMediaDecoder::Result NativeMediaDecoder::next(NativeVideoFrame &video, NativeAudioChunk &audio) {
+    auto &state = *m_state;
+    if (!state.format || !state.videoCodec) { state.fail(QStringLiteral("Native decoder not open")); return Result::Error; }
+    for (;;) {
+        if (state.cancelled.load(std::memory_order_acquire)) return Result::Cancelled;
+        if (state.receiving) {
+            auto frame = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame *value) { av_frame_free(&value); });
+            if (!frame) { state.fail(QStringLiteral("Native frame allocation failed")); return Result::Error; }
+            const int result = avcodec_receive_frame(state.receiving, frame.get());
+            if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
+                if (result == AVERROR_EOF) {
+                    if (state.receiving == state.videoCodec) state.videoDrained = true;
+                    else state.audioDrained = true;
+                }
+                state.receiving = nullptr;
+            } else if (result < 0) {
+                state.fail(QStringLiteral("Native frame decode: %1").arg(avError(result)));
+                return Result::Error;
+            } else if (state.receiving == state.videoCodec) {
+                video = {};
+                video.frame = std::move(frame);
+                video.bytes = frameBytes(video.frame.get());
+                if (video.bytes > maxFrameBytes || video.frame->width > 8192 || video.frame->height > 8192
+                    || video.frame->width < 1 || video.frame->height < 1 || (video.frame->flags & AV_FRAME_FLAG_INTERLACED)) {
+                    state.fail(QStringLiteral("Native frame budget/extent/interlacing requires mpv"));
+                    return Result::Error;
+                }
+                video.pts = state.timestamp(video.frame.get(), state.videoIndex, state.videoNextPts);
+                video.duration = video.frame->duration > 0
+                    ? video.frame->duration * av_q2d(state.format->streams[state.videoIndex]->time_base)
+                    : 1.0 / state.info.video.fps;
+                if (!std::isfinite(video.pts) || !std::isfinite(video.duration) || video.duration <= 0) {
+                    state.fail(QStringLiteral("Native invalid video timestamp")); return Result::Error;
+                }
+                state.videoNextPts = video.pts + video.duration;
+                video.serial = ++state.serial;
+                if (!state.renderSubtitles(video)) return Result::Error;
+                return Result::Video;
+            } else {
+                const int64_t delayed = swr_get_delay(state.resampler, state.audioCodec->sample_rate);
+                const int64_t samples = av_rescale_rnd(delayed + frame->nb_samples, audioSampleRate,
+                                                      state.audioCodec->sample_rate, AV_ROUND_UP);
+                if (samples < 0 || samples > 262144 || frame->sample_rate != state.audioCodec->sample_rate
+                    || frame->format != state.audioCodec->sample_fmt
+                    || av_channel_layout_compare(&frame->ch_layout, &state.audioCodec->ch_layout) != 0) {
+                    state.fail(QStringLiteral("Native audio format change/budget requires mpv")); return Result::Error;
+                }
+                audio.pcm.resize(static_cast<qsizetype>(samples * audioBytesPerFrame));
+                auto *destination = reinterpret_cast<uint8_t *>(audio.pcm.data());
+                const int converted = swr_convert(state.resampler, &destination, static_cast<int>(samples),
+                    const_cast<const uint8_t **>(frame->extended_data), frame->nb_samples);
+                if (converted < 0) { state.fail(QStringLiteral("Native PCM conversion: %1").arg(avError(converted))); return Result::Error; }
+                audio.pcm.resize(converted * audioBytesPerFrame);
+                audio.pts = state.timestamp(frame.get(), state.info.audioTrack, state.audioNextPts)
+                    - delayed / static_cast<double>(state.audioCodec->sample_rate);
+                state.audioNextPts = audio.pts + converted / static_cast<double>(audioSampleRate);
+                return Result::Audio;
+            }
+        }
+        if (state.draining) {
+            if (!state.videoDrained) { state.receiving = state.videoCodec; continue; }
+            if (state.audioCodec && !state.audioDrained) { state.receiving = state.audioCodec; continue; }
+            if (state.resampler && !state.resamplerDrained) {
+                audio.pcm.resize(4096 * audioBytesPerFrame);
+                auto *destination = reinterpret_cast<uint8_t *>(audio.pcm.data());
+                const int converted = swr_convert(state.resampler, &destination, 4096, nullptr, 0);
+                if (converted < 0) { state.fail(QStringLiteral("Native PCM drain failed")); return Result::Error; }
+                if (converted > 0) {
+                    audio.pcm.resize(converted * audioBytesPerFrame);
+                    audio.pts = state.audioNextPts;
+                    state.audioNextPts += converted / static_cast<double>(audioSampleRate);
+                    return Result::Audio;
+                }
+                state.resamplerDrained = true;
+            }
+            return Result::End;
+        }
+        state.deadline = SteadyClock::now() + std::chrono::seconds(10);
+        const int result = av_read_frame(state.format, state.packet);
+        state.deadline = SteadyClock::time_point::max();
+        if (result == AVERROR_EOF) {
+            state.draining = true;
+            avcodec_send_packet(state.videoCodec, nullptr);
+            if (state.audioCodec) avcodec_send_packet(state.audioCodec, nullptr);
+            continue;
+        }
+        if (result < 0) {
+            if (state.cancelled.load(std::memory_order_acquire)) return Result::Cancelled;
+            state.fail(QStringLiteral("Native demux read: %1").arg(avError(result))); return Result::Error;
+        }
+        AVCodecContext *codec = nullptr;
+        if (state.packet->size < 0 || state.packet->size > 8 * 1024 * 1024) {
+            av_packet_unref(state.packet);
+            state.fail(QStringLiteral("Native packet exceeds 8 MiB budget"));
+            return Result::Error;
+        }
+        if (state.packet->stream_index == state.videoIndex) codec = state.videoCodec;
+        else if (state.packet->stream_index == state.info.audioTrack) codec = state.audioCodec;
+        else if (state.packet->stream_index == state.info.subtitleTrack && !state.decodeSubtitle()) {
+            av_packet_unref(state.packet); return Result::Error;
+        }
+        if (codec) {
+            const int sent = avcodec_send_packet(codec, state.packet);
+            av_packet_unref(state.packet);
+            if (sent < 0) { state.fail(QStringLiteral("Native packet decode: %1").arg(avError(sent))); return Result::Error; }
+            state.receiving = codec;
+        } else av_packet_unref(state.packet);
+    }
+}
+
+bool NativeMediaDecoder::seek(double seconds) {
+    auto &state = *m_state;
+    if (!state.format || !std::isfinite(seconds) || seconds < 0.0
+        || seconds + state.origin > static_cast<double>(INT64_MAX / AV_TIME_BASE))
+        return state.fail(QStringLiteral("Invalid native seek target"));
+    state.deadline = SteadyClock::now() + std::chrono::seconds(10);
+    const int64_t target = static_cast<int64_t>(std::llround((seconds + state.origin) * AV_TIME_BASE));
+    const int result = avformat_seek_file(state.format, -1, INT64_MIN, target, target, 0);
+    state.deadline = SteadyClock::time_point::max();
+    if (result < 0) return state.fail(QStringLiteral("Native seek: %1").arg(avError(result)));
+    avcodec_flush_buffers(state.videoCodec);
+    if (state.audioCodec) avcodec_flush_buffers(state.audioCodec);
+    if (state.subtitleCodec) avcodec_flush_buffers(state.subtitleCodec);
+    if (state.resampler) {
+        swr_close(state.resampler);
+        if (swr_init(state.resampler) < 0) return state.fail(QStringLiteral("Native resampler reset failed"));
+    }
+    if (state.assTrack) ass_flush_events(state.assTrack);
+    state.subtitleBytes = 0;
+    state.receiving = nullptr;
+    state.draining = state.videoDrained = state.audioDrained = state.resamplerDrained = false;
+    state.videoNextPts = state.audioNextPts = seconds;
+    av_packet_unref(state.packet);
+    return true;
+}
+
+bool NativeMediaDecoder::selectAudio(int streamIndex) { return m_state->setupAudio(streamIndex); }
+bool NativeMediaDecoder::selectSubtitle(int streamIndex) { return m_state->setupSubtitle(streamIndex); }
+const NativeMediaInfo &NativeMediaDecoder::info() const { return m_state->info; }
+QString NativeMediaDecoder::error() const { return m_state->error; }
+
+} // namespace luma

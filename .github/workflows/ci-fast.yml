@@ -85,14 +85,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config g++ ccache \
-            libmpv-dev libpipewire-0.3-dev libasound2-dev \
+            libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
+            libpipewire-0.3-dev libasound2-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols \
             libx11-dev libxrandr-dev \
             libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 \
             python3
       - name: Configure (${{ matrix.preset }})
-        run: cmake --preset ${{ matrix.preset }}
+        run: cmake --preset ${{ matrix.preset }} -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }} -j"$(nproc)"
       - name: Run CTest (C++ unit tests + QtQuickTest QML suite)
@@ -139,7 +140,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config g++ ccache curl \
-            libmpv-dev libpipewire-0.3-dev libasound2-dev \
+            libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
+            libpipewire-0.3-dev libasound2-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
             libxkbcommon-dev libfontconfig1 libfreetype6 python3
@@ -151,10 +153,11 @@ jobs:
       - name: Configure with NVOF + ASan/UBSan
         run: |
           cmake --preset asan-ubsan \
+            -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build NVOF and sanitizer test targets
-        run: cmake --build --preset asan-ubsan --target luma_nvof luma_unit_tests luma_verification_transport_tests -j"$(nproc)"
+        run: cmake --build --preset asan-ubsan --target luma_nvof luma_unit_tests luma_verification_transport_tests luma_native_decoder_tests -j"$(nproc)"
       - name: Run unit tests under ASan/UBSan
         env:
           ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1'
@@ -165,6 +168,11 @@ jobs:
           ASAN_OPTIONS: 'detect_leaks=1:halt_on_error=1'
           UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
         run: ctest --test-dir build-asan -R '^luma_verification_transport_tests$' --output-on-failure
+      - name: Run native decoder, clock and subtitle tests under ASan/UBSan/LSan
+        env:
+          ASAN_OPTIONS: 'detect_leaks=1:halt_on_error=1'
+          UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
+        run: ctest --test-dir build-asan -R '^luma_native_decoder_tests$' --output-on-failure
 
   lint-static:
     name: Color Math, Scripts, D-Bus Mocks & Packaging Lint

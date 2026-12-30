@@ -50,6 +50,7 @@ struct MediaOpenRequest {
     double startPositionSec = 0.0;
     bool liveStream = false;
     bool muted = false;
+    bool confinedProxy = false;
 };
 
 // Clean engine seam decoupling session/UI/policy layers from concrete playback engines.
