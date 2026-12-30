@@ -486,7 +486,7 @@ jobs:
             libmpv-dev libpipewire-0.3-dev libasound2-dev liburing-dev libdbus-1-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
-            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 python3
+            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 python3-debian
           cargo build --manifest-path hub/Cargo.toml --release --features bundled-sqlite --bin luma-hub
           cmake -S . -B build-appimage -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -560,13 +560,16 @@ jobs:
           chmod +x /tmp/appimagetool
           ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run AppDir dist-appimage/LumaCinema-x86_64.AppImage
           chmod +x dist-appimage/LumaCinema-x86_64.AppImage
-      - name: Verify media provenance in the packaged AppImage
+      - name: Verify packaged media provenance and archive the matching Ubuntu sources
         run: |
           extracted="$(mktemp -d)"
           trap 'rm -rf -- "$extracted"' EXIT
           (cd "$extracted" && "$GITHUB_WORKSPACE/dist-appimage/LumaCinema-x86_64.AppImage" --appimage-extract >/dev/null)
           python3 packaging/appimage/media-provenance.py verify "$extracted/squashfs-root"
           bash packaging/appimage/check-mpv-override.sh "$extracted/squashfs-root" "$extracted"
+          /usr/bin/python3 packaging/appimage/archive-media-source.py \
+            "$extracted/squashfs-root/usr/share/doc/lumacinema/appimage-media/manifest.json" \
+            dist-appimage/LumaCinema-x86_64-Ubuntu-media-source.tar
       - name: Cross-distro AppImage smoke test (Debian 13 & Fedora 42 containers)
         run: |
           docker run --rm -v "${PWD}/dist-appimage:/dist:ro" debian:trixie bash -euxo pipefail -c '
@@ -586,7 +589,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: pkg-appimage-x86_64
-          path: dist-appimage/LumaCinema-x86_64.AppImage
+          path: |
+            dist-appimage/LumaCinema-x86_64.AppImage
+            dist-appimage/LumaCinema-x86_64-Ubuntu-media-source.tar
           if-no-files-found: error
           retention-days: 14
 
