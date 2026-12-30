@@ -34,7 +34,13 @@ def create_hdr_fixture(path: Path) -> None:
             "ffmpeg", "-y", "-nostdin", "-v", "error",
             "-f", "rawvideo", "-pixel_format", "yuv444p10le",
             "-video_size", f"{width}x{height}", "-framerate", "8", "-i", "pipe:",
-            "-vf", "loop=loop=159:size=1:start=0", "-threads", "1",
+            # FFmpeg can initialize the encoder's color fields from the first
+            # filtered frame. Tag the raw PQ samples before they reach FFV1.
+            "-vf", (
+                "loop=loop=159:size=1:start=0,"
+                "setparams=range=limited:color_primaries=bt2020:"
+                "color_trc=smpte2084:colorspace=bt2020nc"
+            ), "-threads", "1",
             "-c:v", "ffv1", "-color_primaries", "bt2020",
             "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
             "-color_range", "tv", str(path),
