@@ -84,7 +84,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config g++ ccache \
+            cmake ninja-build pkg-config g++ ccache ffmpeg \
             libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
             libpipewire-0.3-dev libasound2-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
@@ -139,7 +139,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config g++ ccache curl \
+            cmake ninja-build pkg-config g++ ccache curl ffmpeg \
             libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
             libpipewire-0.3-dev libasound2-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
