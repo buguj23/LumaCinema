@@ -57,10 +57,11 @@ jobs:
             qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-templates \
             qml6-module-qtquick-shapes qml6-module-qtquick-effects qml6-module-qtquick-dialogs qml6-module-qttest \
             libmpv-dev mpv libpipewire-0.3-dev libasound2-dev \
+            libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
             liburing-dev libsqlite3-dev libdbus-1-dev \
-            ffmpeg libturbojpeg0 libpng16-16t64 libwebp7
+            ffmpeg libturbojpeg0 libpng16-16t64 libwebp7 fonts-dejavu-core xvfb mesa-vulkan-drivers libgl1-mesa-dri
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
 
@@ -73,11 +74,12 @@ jobs:
             qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
             qt6-qtmultimedia-devel qt6-qtshadertools-devel \
             mpv mpv-devel pipewire-devel alsa-lib-devel \
+            libplacebo-devel libass-devel libavcodec-free-devel libavformat-free-devel libavutil-free-devel libswresample-free-devel \
             vulkan-headers vulkan-loader-devel mesa-libGL-devel mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel plasma-wayland-protocols-devel \
             libX11-devel libXrandr-devel \
             liburing-devel sqlite-devel dbus-devel \
-            ffmpeg-free libjpeg-turbo turbojpeg libpng libwebp
+            ffmpeg-free libjpeg-turbo turbojpeg libpng libwebp dejavu-sans-fonts xorg-x11-server-Xvfb mesa-vulkan-drivers mesa-dri-drivers
 
       - name: Install Arch Linux build & test deps (with VapourSynth NVOF)
         if: matrix.distro == 'archlinux'
@@ -87,7 +89,8 @@ jobs:
             qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-svg \
             mpv pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
             wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
-            liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp vapoursynth ttf-dejavu
+            liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp vapoursynth ttf-dejavu \
+            libplacebo libass vulkan-swrast xorg-server-xvfb mesa
 
       - name: Install openSUSE Tumbleweed build & test deps
         if: matrix.distro == 'opensuse-tumbleweed'
@@ -100,11 +103,12 @@ jobs:
             qt6-base-devel qt6-base-private-devel qt6-declarative-devel \
             qt6-multimedia-devel qt6-shadertools-devel \
             qt6-declarative-tools qt6-declarative-imports libQt6Svg6 \
-            mpv mpv-devel pipewire-devel alsa-devel \
+            mpv mpv-devel pipewire-devel alsa-devel libplacebo-devel libass-devel \
+            ffmpeg-7-libavcodec-devel ffmpeg-7-libavformat-devel ffmpeg-7-libavutil-devel ffmpeg-7-libswresample-devel \
             vulkan-devel Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
             liburing-devel sqlite3-devel dbus-1-devel \
-            ffmpeg-7 libturbojpeg0 libpng16-16 libwebp7 dejavu-fonts
+            ffmpeg-7 libturbojpeg0 libpng16-16 libwebp7 dejavu-fonts xorg-x11-server-Xvfb libvulkan_lvp Mesa-dri
 
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@v1.2
@@ -139,6 +143,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DBUILD_TESTING=ON \
+            -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON \
             -DENABLE_NVOF_PLUGIN=${{ matrix.nvof }}
           cmake --build build-distro -j"$(nproc)"
           ctest --test-dir build-distro --output-on-failure

@@ -20,6 +20,8 @@ enum class InteropSyncMode {
     ExternalSemaphoreFd,
     DmabufSyncFile,
     GlFenceRing,
+    SharedVulkanQueue,
+    SharedOpenGlContext,
 };
 
 inline QString surfaceHostKindToString(SurfaceHostKind kind) {
@@ -37,6 +39,8 @@ inline QString interopSyncModeToString(InteropSyncMode mode) {
     case InteropSyncMode::ExternalSemaphoreFd: return QStringLiteral("external_semaphore_fd");
     case InteropSyncMode::DmabufSyncFile: return QStringLiteral("dmabuf_sync_file");
     case InteropSyncMode::GlFenceRing: return QStringLiteral("gl_fence_ring");
+    case InteropSyncMode::SharedVulkanQueue: return QStringLiteral("shared_vulkan_queue");
+    case InteropSyncMode::SharedOpenGlContext: return QStringLiteral("shared_opengl_context");
     case InteropSyncMode::None: return QStringLiteral("none");
     }
     return QStringLiteral("none");
@@ -66,6 +70,7 @@ struct SurfaceHostStats {
     int ringSlotCount = 0;
     QSize surfacePixelSize;
     QString pixelFormatName;
+    QString rendererName;
     QString modifierInfo;
     bool zeroGlFinishStall = true;
     uint64_t presentedFrames = 0;

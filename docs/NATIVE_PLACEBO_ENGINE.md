@@ -75,3 +75,58 @@ ASS packets whose display duration exists only in AVPacket rather than
 AVSubtitle. Fast CI requires the native dependencies and adds a real
 ASan/UBSan/LSan decoder target without weakening the existing transport gate.
 This is not yet native engine rendering or whole-player completion.
+
+## Native rendering and Qt surface module
+
+NativePlaceboRenderer maps actual reference-owned FFmpeg frames with the upstream
+public libav helper, renders through libplacebo, and composites the real libass
+bitmap. Tone/gamut algorithms, parsed executable custom shader hooks and display
+ICC profiles are real GPU operations; invalid settings fail rather than being
+reported as applied. Settings are prepared transactionally and a successful
+new render clears stale errors. Error logging is protected across library threads.
+
+The current output contract is Rec.709 / BT.1886 / 100 nits SDR. Untagged SDR
+source reference white matches that target instead of accidentally tone-mapping
+libplacebo's default 203-nit reference. HDR10 and HLG retain their source metadata
+and are actually tone-mapped. This module does not claim physical HDR scanout,
+Dolby Vision RPU/FEL, hardware decode or decode-to-display zero-copy.
+
+OpenGL wraps the caller-owned FBO on Qt's current context, inside the existing
+external-command and GL-state boundary. Vulkan creates a real libplacebo device
+before scenegraph initialization and supplies it to Qt through
+QQuickGraphicsDevice::fromDeviceObjects. The single graphics queue disables
+asynchronous compute/transfer. Native Vulkan output uses a three-slot RGBA16F
+ring with a 192 MiB surface budget. A libplacebo hold/transition and binary
+semaphore wait precede Qt sampling. Actual afterFrameEnd post-render fences
+retire readers; the same independently tested VulkanRingLifecycle protects both
+native and legacy interop. Normal frames do not call glFinish or wait idle.
+Resize/teardown may wait for the queue. Native objects outlive the Qt window
+that borrows their device/instance, including failed startup attempts.
+
+VideoViewportItem dispatches an active NativeVideoBridge through the existing
+IVideoSurfaceHost. Ready and presentation counters follow successful Qt texture
+import/node installation, never just a successful renderer call. Unchanged
+paused frames reuse textures; resize re-renders the retained frame without
+pretending to decode another frame. Failure reports are bounded per generation,
+cannot republish an old texture as native readiness, and permit a genuinely new
+generation to recover. The dormant native bridge leaves the default mpv path intact.
+
+The dedicated tests require real Mesa OpenGL and Vulkan, not mock render success.
+The portable in-tree Xvfb launcher uses displayfd, blocks TCP listening, has
+explicit startup/execution deadlines, and gives test processes a credential-free
+environment. Cross-distro and sanitizer jobs install actual FFmpeg, font and GPU
+test prerequisites. Existing transport/decoder leak gates remain enabled; GPU
+ASan/UBSan tests do not claim whole-process LeakSanitizer certification.
+The playback class, PCM output, controller routing and startup switch are still
+the next module; rendering alone is not HDR-01 end-to-end completion.
+
+Local Qt 6.7.3 / FFmpeg 6.1 / libplacebo 6.338.2 evidence: 802 renderer checks,
+192 native OpenGL surface checks and 196 native Vulkan surface checks pass.
+Surface tests exercise 24 real decoded frames, correctly oriented quadrants,
+post transitions, paused reuse/resize, seek generations, invalidation/rebuild,
+one failure notification and genuine new-generation recovery. Warm FD counts
+are 10 to 10 (OpenGL) and 8 to 8 (Vulkan). The complete player build and all
+11 CTest targets pass, as does the retained independent legacy mpv pixel/state
+pollution/paused/resize driver. These are software-GPU ownership and pixel
+tests, not physical display/hardware/power certification. New-SHA cloud
+Qt 6.7/6.12, cross-distro and GPU sanitizer results remain to be reconciled.

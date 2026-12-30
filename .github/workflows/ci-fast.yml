@@ -84,7 +84,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config g++ ccache ffmpeg \
+            cmake ninja-build pkg-config g++ ccache ffmpeg xvfb mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core \
             libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
             libpipewire-0.3-dev libasound2-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
@@ -139,12 +139,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config g++ ccache curl ffmpeg \
+            cmake ninja-build pkg-config g++ ccache curl ffmpeg xvfb mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core \
             libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
             libpipewire-0.3-dev libasound2-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
-            libxkbcommon-dev libfontconfig1 libfreetype6 python3
+            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 python3
           sudo mkdir -p /usr/local/include/vapoursynth
           sudo curl -fsSL https://raw.githubusercontent.com/vapoursynth/vapoursynth/R70/include/VapourSynth4.h \
             -o /usr/local/include/vapoursynth/VapourSynth4.h
@@ -157,7 +157,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build NVOF and sanitizer test targets
-        run: cmake --build --preset asan-ubsan --target luma_nvof luma_unit_tests luma_verification_transport_tests luma_native_decoder_tests -j"$(nproc)"
+        run: cmake --build --preset asan-ubsan --target luma_nvof luma_unit_tests luma_verification_transport_tests luma_native_decoder_tests luma_native_render_tests luma_native_surface_integration -j"$(nproc)"
       - name: Run unit tests under ASan/UBSan
         env:
           ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1'
@@ -173,6 +173,11 @@ jobs:
           ASAN_OPTIONS: 'detect_leaks=1:halt_on_error=1'
           UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
         run: ctest --test-dir build-asan -R '^luma_native_decoder_tests$' --output-on-failure
+      - name: Run native GPU render and Qt ownership tests under ASan/UBSan
+        env:
+          ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1'
+          UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
+        run: ctest --test-dir build-asan -R '^luma_native_(render_tests|surface_opengl|surface_vulkan)$' --output-on-failure
 
   lint-static:
     name: Color Math, Scripts, D-Bus Mocks & Packaging Lint

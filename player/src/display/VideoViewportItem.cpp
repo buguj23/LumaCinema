@@ -1,6 +1,10 @@
 #define GL_GLEXT_PROTOTYPES 1
 #include "display/VideoViewportItem.hpp"
 #include "gpu/VulkanRingInterop.hpp"
+#if LUMA_HAS_NATIVE_PLACEBO
+#include "video/native/NativePlaceboRenderer.hpp"
+#include "video/native/NativeVulkanRing.hpp"
+#endif
 
 #include <mpv/client.h>
 #include <mpv/render.h>
@@ -264,6 +268,17 @@ public:
         const QSize pxSize(std::max(1, qRound(logicalSize.width() * dpr)),
                            std::max(1, qRound(logicalSize.height() * dpr)));
 
+#if LUMA_HAS_NATIVE_PLACEBO
+        if (const auto native = m_bridge->nativeBridge()) {
+            const auto snapshot = native->snapshot();
+            if (snapshot.active) {
+                renderNativeFrame(win, logicalSize, pxSize, post, native, snapshot);
+                return;
+            }
+        }
+        if (m_nativeRenderer) cleanupNativeResources();
+#endif
+
         if (rhi->isDeviceLost()) {
             const QString lostReason = QStringLiteral("Qt QRhi reported device lost");
             if (m_isVulkan && m_vkRing && !m_vkRing->isDeviceLost()) {
@@ -337,6 +352,187 @@ private:
         Failed,
     };
 
+#if LUMA_HAS_NATIVE_PLACEBO
+    void nativeFailure(const std::shared_ptr<NativeVideoBridge> &native, uint64_t generation, const QString &reason) {
+        if (m_nativeFailedGeneration == generation) return;
+        m_nativeFailedGeneration = generation;
+        ++m_renderFailures;
+        m_lastRenderError = reason.isEmpty() ? QStringLiteral("Native video rendering failed") : reason;
+        native->reportFailure(generation, m_lastRenderError);
+        if (m_bridge->emitter) m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyStatsUpdated(); });
+    }
+
+    void publishNativeStats(const QSize &size) {
+        SurfaceHostStats stats;
+        stats.hostKind = SurfaceHostKind::UnifiedSceneGraph;
+        stats.syncMode = m_isVulkan ? InteropSyncMode::SharedVulkanQueue : InteropSyncMode::SharedOpenGlContext;
+        stats.ringSlotCount = kRingSlots;
+        stats.surfacePixelSize = size;
+        stats.pixelFormatName = (m_isVulkan || m_glInternalFmt == GL_RGBA16F) ? QStringLiteral("RGBA16F") : QStringLiteral("RGBA8");
+        stats.rendererName = m_isVulkan ? QStringLiteral("libplacebo_vulkan") : QStringLiteral("libplacebo_opengl");
+        stats.modifierInfo = m_isVulkan ? QStringLiteral("same-device-native-image") : QStringLiteral("same-context-native-fbo");
+        stats.presentedFrames = m_presentedFrames;
+        stats.reusedRenderFrames = m_reusedRenderFrames;
+        stats.renderFailures = m_renderFailures;
+        stats.lastRenderError = m_lastRenderError;
+        if (m_nativeVulkanRing) {
+            const auto telemetry = m_nativeVulkanRing->telemetry();
+            stats.busyBackpressureCount = telemetry.busyBackpressureCount;
+            stats.fenceTimeoutCount = telemetry.fenceTimeoutCount;
+            stats.deviceLostCount = telemetry.deviceLostCount;
+            stats.retiredFrameSeq = telemetry.retiredFrameSeq;
+            stats.fallbackReason = telemetry.fallbackReason;
+        }
+        m_bridge->updateStats(stats);
+        const bool notifyNeeded = !m_notifiedInitialStats
+            || stats.syncMode != m_lastPublishedSyncMode
+            || stats.deviceLostCount != m_lastPublishedDeviceLostCount
+            || stats.fallbackReason != m_lastPublishedFallbackReason;
+        if (notifyNeeded && m_bridge->emitter) {
+            m_notifiedInitialStats = true;
+            m_lastPublishedSyncMode = stats.syncMode;
+            m_lastPublishedDeviceLostCount = stats.deviceLostCount;
+            m_lastPublishedFallbackReason = stats.fallbackReason;
+            m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyStatsUpdated(); });
+        }
+    }
+
+    void cleanupNativeResources() {
+        if (!m_nativeRenderer && !m_nativeVulkanRing) return;
+        if (const auto native = m_bridge->nativeBridge()) native->reportInvalidated(m_nativeGeneration);
+        dropQsgTextures();
+        m_nativeRenderer.reset();
+        if (m_nativeVulkanRing) {
+            const auto telemetry = m_nativeVulkanRing->telemetry();
+            m_latchedBusyBackpressureCount = std::max(m_latchedBusyBackpressureCount, telemetry.busyBackpressureCount);
+            m_latchedFenceTimeoutCount = std::max(m_latchedFenceTimeoutCount, telemetry.fenceTimeoutCount);
+            m_latchedDeviceLostCount = std::max(m_latchedDeviceLostCount, telemetry.deviceLostCount);
+            m_latchedRetiredFrameSeq = std::max(m_latchedRetiredFrameSeq, telemetry.retiredFrameSeq);
+            m_nativeVulkanRing.reset();
+        }
+        m_activeReadSlot = -1;
+        m_nativeLastSerial = m_nativeGeneration = m_nativeSettingsRevision = m_nativeFailedGeneration = 0;
+        m_nativeLastSize = {};
+    }
+
+    void renderNativeFrame(QQuickWindow *window, const QSizeF &logicalSize, const QSize &size,
+                           const VideoPostParams &post, const std::shared_ptr<NativeVideoBridge> &native,
+                           const NativeRenderSnapshot &snapshot) {
+        if (m_rhi->isDeviceLost()) {
+            nativeFailure(native, snapshot.generation, QStringLiteral("Qt RHI device lost during native playback"));
+            publishNativeStats(size);
+            return;
+        }
+        if (!m_nativeRenderer) {
+            if (m_isVulkan) {
+                const auto *handles = static_cast<const QRhiVulkanNativeHandles *>(m_rhi->nativeHandles());
+                if (!snapshot.vulkan || !snapshot.vulkan->ready() || !handles
+                    || snapshot.vulkan->vulkan()->device != handles->dev
+                    || snapshot.vulkan->vulkan()->phys_device != handles->physDev) {
+                    nativeFailure(native, snapshot.generation, QStringLiteral("Native Vulkan requires an opted-in shared device at startup; restart with --native-video-engine"));
+                    publishNativeStats(size);
+                    return;
+                }
+            } else if (m_rhi->backend() != QRhi::OpenGLES2) {
+                nativeFailure(native, snapshot.generation, QStringLiteral("Native rendering requires a usable Qt OpenGL or shared Vulkan RHI"));
+                publishNativeStats(size);
+                return;
+            }
+            freeMpvRenderContext();
+            dropQsgTextures();
+            if (m_vkRing) { m_vkRing->shutdown(); m_vkRing.reset(); }
+            m_activeReadSlot = -1;
+            m_nativeRenderer = std::make_unique<NativePlaceboRenderer>();
+            const bool initialized = m_isVulkan ? m_nativeRenderer->initializeVulkan(snapshot.vulkan)
+                                                : m_nativeRenderer->initializeOpenGl();
+            if (!initialized) {
+                nativeFailure(native, snapshot.generation, m_nativeRenderer->error());
+                publishNativeStats(size);
+                return;
+            }
+            if (m_isVulkan) m_nativeVulkanRing = std::make_unique<NativeVulkanRing>(snapshot.vulkan);
+        }
+        if (!snapshot.frame || m_nativeFailedGeneration == snapshot.generation) {
+            publishNativeStats(size);
+            return;
+        }
+        const bool fresh = snapshot.generation != m_nativeGeneration || snapshot.frame->serial != m_nativeLastSerial;
+        const bool redraw = fresh || size != m_nativeLastSize || snapshot.settings.revision != m_nativeSettingsRevision || m_activeReadSlot < 0;
+        bool rendered = false;
+        if (redraw) {
+            int slot = -1;
+            if (m_isVulkan) {
+                if (m_nativeVulkanRing->size() != size) { dropQsgTextures(); m_activeReadSlot = -1; }
+                if (!m_nativeVulkanRing->ensure(size, m_rhi->resourceLimit(QRhi::FramesInFlight))) {
+                    nativeFailure(native, snapshot.generation, m_nativeVulkanRing->error());
+                    publishNativeStats(size);
+                    return;
+                }
+                const auto acquired = m_nativeVulkanRing->acquire(slot);
+                if (acquired == RingAcquireStatus::Busy) {
+                    if (m_bridge->emitter) m_bridge->emitter->post([](VideoViewportItem *item) { item->scheduleBackoffRetry(4); });
+                } else if (acquired == RingAcquireStatus::Acquired) {
+                    rendered = m_nativeVulkanRing->releaseForRender(slot)
+                        && m_nativeRenderer->renderToTexture(snapshot, m_nativeVulkanRing->texture(slot))
+                        && m_nativeVulkanRing->finishRender(slot);
+                    if (!rendered) m_nativeVulkanRing->abort(slot);
+                } else {
+                    nativeFailure(native, snapshot.generation, m_nativeVulkanRing->error());
+                }
+                m_ringGeneration = m_nativeVulkanRing->generation();
+            } else {
+                if (size != m_nativeLastSize) m_nativeRenderer->invalidateTargets();
+                if (!ensureGlRing(size)) {
+                    nativeFailure(native, snapshot.generation, QStringLiteral("Native OpenGL FBO ring initialization failed"));
+                    publishNativeStats(size);
+                    return;
+                }
+                slot = m_glNextWrite;
+                const auto *framebuffer = m_glFbos[static_cast<size_t>(slot)];
+                rendered = m_nativeRenderer->renderToGlFramebuffer(snapshot, framebuffer->handle(), framebuffer->texture(), size, m_glInternalFmt);
+                if (rendered) m_glNextWrite = (m_glNextWrite + 1) % kRingSlots;
+            }
+            if (slot >= 0 && !rendered) {
+                const QString reason = !m_nativeRenderer->error().isEmpty() ? m_nativeRenderer->error()
+                    : (m_nativeVulkanRing ? m_nativeVulkanRing->error() : QStringLiteral("Native render submission failed"));
+                nativeFailure(native, snapshot.generation, reason);
+            }
+            if (rendered) {
+                m_activeReadSlot = slot;
+                m_nativeLastSerial = snapshot.frame->serial;
+                m_nativeGeneration = snapshot.generation;
+                m_nativeSettingsRevision = snapshot.settings.revision;
+                m_nativeLastSize = size;
+                m_lastRenderError.clear();
+            }
+        }
+        if (m_activeReadSlot >= 0) {
+            auto *texture = ensureSlotQsgTexture(window, m_activeReadSlot, size);
+            if (!texture) nativeFailure(native, snapshot.generation, QStringLiteral("Native Qt texture import failed"));
+            else {
+                if (m_isVulkan && m_slotRhiTextures[static_cast<size_t>(m_activeReadSlot)])
+                    m_slotRhiTextures[static_cast<size_t>(m_activeReadSlot)]->setNativeLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                const bool usePost = post.enabled && QFile::exists(QStringLiteral(":/luma/luma_post.vert.qsb"))
+                    && QFile::exists(QStringLiteral(":/luma/luma_post.frag.qsb"));
+                if (usePost) ensurePostNode(texture, logicalSize, size, post);
+                else ensurePassthroughNode(window, texture, logicalSize);
+                if (m_nativeVulkanRing) m_nativeVulkanRing->markPresented(m_activeReadSlot);
+                if (m_nativeGeneration == snapshot.generation && m_nativeFailedGeneration != snapshot.generation) {
+                    if (rendered && fresh) {
+                        ++m_presentedFrames;
+                        m_bridge->notifyFramePresented(true);
+                    } else ++m_reusedRenderFrames;
+                    const bool becameReady = native->reportRendered(snapshot.generation, m_nativeLastSerial,
+                        m_isVulkan ? VideoEngineKind::PlaceboVulkanNative : VideoEngineKind::PlaceboOpenGlNative);
+                    if (becameReady && m_bridge->emitter)
+                        m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyRenderReady(); });
+                }
+            }
+        }
+        publishNativeStats(size);
+    }
+#endif
+
     void attachWindowHooks(QQuickWindow *win) {
         if (win == m_attachedWindow) return;
         disconnectWindowHooks();
@@ -378,6 +574,22 @@ private:
     }
 
     void onWindowFrameEnded() {
+#if LUMA_HAS_NATIVE_PLACEBO
+        if (m_nativeVulkanRing) {
+            const auto result = m_nativeVulkanRing->frameEnded();
+            if (!result.ok || result.retryAction == RetryScheduleAction::FallbackRequired) {
+                if (const auto native = m_bridge->nativeBridge())
+                    nativeFailure(native, native->snapshot().generation, m_nativeVulkanRing->error());
+            } else if (result.retryAction == RetryScheduleAction::WakeNextFrame) {
+                if (m_bridge->emitter && !m_bridge->updateQueued.exchange(true, std::memory_order_acq_rel))
+                    m_bridge->emitter->post([](VideoViewportItem *item) { item->onMpvUpdateRequested(); });
+            } else if (result.retryAction == RetryScheduleAction::BackoffTimer && m_bridge->emitter) {
+                const int delay = result.backoffDelayMs;
+                m_bridge->emitter->post([delay](VideoViewportItem *item) { item->scheduleBackoffRetry(delay); });
+            }
+            return;
+        }
+#endif
         if (m_isVulkan && m_vkRing) {
             const RingFrameEndResult frameRes = m_vkRing->onFrameEnded();
             if (m_vkRing->isDeviceLost() || frameRes.retryAction == RetryScheduleAction::FallbackRequired) {
@@ -922,6 +1134,14 @@ private:
         quint64 nativeHandle = 0;
         int nativeLayout = 0;
 
+#if LUMA_HAS_NATIVE_PLACEBO
+        if (m_isVulkan && m_nativeVulkanRing) {
+            rhiFmt = QRhiTexture::RGBA16F;
+            nativeHandle = quint64(m_nativeVulkanRing->image(slotIdx));
+            nativeLayout = int(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            if (!nativeHandle) return nullptr;
+        } else
+#endif
         if (m_isVulkan && m_vkRing) {
             const auto slot = m_vkRing->slotInfo(slotIdx);
             if (slot.index != slotIdx || slot.vkImage == VK_NULL_HANDLE) return nullptr;
@@ -1073,6 +1293,9 @@ private:
     }
 
     void cleanupGraphicsResources() {
+#if LUMA_HAS_NATIVE_PLACEBO
+        cleanupNativeResources();
+#endif
         captureRingTelemetryBeforeTeardown();
         dropQsgTextures();
         freeMpvRenderContext();
@@ -1105,6 +1328,15 @@ private:
     }
 
     std::shared_ptr<VideoRenderBridge> m_bridge;
+#if LUMA_HAS_NATIVE_PLACEBO
+    std::unique_ptr<NativePlaceboRenderer> m_nativeRenderer;
+    std::unique_ptr<NativeVulkanRing> m_nativeVulkanRing;
+    uint64_t m_nativeLastSerial = 0;
+    uint64_t m_nativeGeneration = 0;
+    uint64_t m_nativeSettingsRevision = 0;
+    uint64_t m_nativeFailedGeneration = 0;
+    QSize m_nativeLastSize;
+#endif
     QRhi *m_rhi = nullptr;
     bool m_isVulkan = false;
     int m_lastBackendKind = -1;
@@ -1178,6 +1410,11 @@ void VideoViewportItem::attachMpvHandle(mpv_handle *mpv) {
 
 void VideoViewportItem::setPausedState(bool paused) {
     m_bridge->paused.store(paused, std::memory_order_relaxed);
+}
+
+void VideoViewportItem::attachNativeBridge(std::shared_ptr<NativeVideoBridge> bridge) {
+    m_bridge->setNativeBridge(std::move(bridge));
+    update();
 }
 
 void VideoViewportItem::setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints) {

@@ -20,6 +20,8 @@ struct mpv_handle;
 
 namespace luma {
 
+class NativeVideoBridge;
+
 // Lock-free / mutex-safe render bridge shared between GUI-thread VideoViewportItem,
 // Qt Quick render-thread VideoStageNode, and mpv's internal wakeup thread.
 struct VideoRenderBridge {
@@ -60,11 +62,22 @@ struct VideoRenderBridge {
         return m_stats;
     }
 
+    void setNativeBridge(std::shared_ptr<NativeVideoBridge> bridge) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_nativeBridge = std::move(bridge);
+    }
+
+    std::shared_ptr<NativeVideoBridge> nativeBridge() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_nativeBridge;
+    }
+
 private:
     mutable std::mutex m_mutex;
     QVector<WaylandDmabufFormat> m_scanoutHints;
     FrameCallback m_frameCb;
     SurfaceHostStats m_stats;
+    std::shared_ptr<NativeVideoBridge> m_nativeBridge;
 };
 
 // Route B Unified SceneGraph Video Surface Host (Qt 6.7–6.12 compatible):
@@ -105,6 +118,7 @@ public:
 
     // Decoupled C++ engine hooks (zero circular dependency on MpvPlayerController)
     void attachMpvHandle(mpv_handle *mpv);
+    void attachNativeBridge(std::shared_ptr<NativeVideoBridge> bridge);
     void setPausedState(bool paused);
     void setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints);
     void setFramePresentedCallback(std::function<void(bool freshFrame)> cb);

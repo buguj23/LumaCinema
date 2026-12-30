@@ -20,6 +20,10 @@ find_package(PkgConfig REQUIRED)
 find_library(LUMA_EGL_LIBRARY NAMES EGL REQUIRED)
 find_library(LUMA_GL_LIBRARY NAMES GL REQUIRED)
 find_package(Vulkan REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_library(luma-vulkan-lifecycle STATIC src/gpu/VulkanRingLifecycle.cpp src/gpu/VulkanRingLifecycle.hpp)
+target_include_directories(luma-vulkan-lifecycle PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(luma-vulkan-lifecycle PUBLIC Qt6::Core)
 
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv>=2.0)
 # LNX-12: mpv.pc Version is libmpv client API version (2.0≈mpv 0.35, 2.2≈0.37, 2.5≈0.40/0.41, 2.6≈0.42),
@@ -47,15 +51,29 @@ if(ENABLE_NATIVE_PLACEBO_ENGINE)
             src/video/native/NativeMediaDecoder.hpp
             src/video/native/NativeMediaDecoder.cpp
             src/video/native/NativeLibav.c
+            src/video/native/NativeVulkanContext.hpp
+            src/video/native/NativeVulkanContext.cpp
+            src/video/native/NativePlaceboRenderer.hpp
+            src/video/native/NativePlaceboRenderer.cpp
+            src/video/native/NativeVulkanRing.hpp
+            src/video/native/NativeVulkanRing.cpp
         )
         target_include_directories(luma-native-video PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_link_libraries(luma-native-video PUBLIC Qt6::Core Qt6::Gui Qt6::Multimedia
-            PkgConfig::NATIVE_PLACEBO PkgConfig::NATIVE_FFMPEG PkgConfig::NATIVE_ASS)
+        target_link_libraries(luma-native-video PUBLIC Qt6::Core Qt6::Gui Qt6::Quick Qt6::OpenGL Qt6::Multimedia
+            Vulkan::Vulkan luma-vulkan-lifecycle PkgConfig::NATIVE_PLACEBO PkgConfig::NATIVE_FFMPEG PkgConfig::NATIVE_ASS)
         if(BUILD_TESTING)
             add_executable(luma_native_decoder_tests tests/native_decoder_tests.cpp)
             target_link_libraries(luma_native_decoder_tests PRIVATE luma-native-video)
             add_test(NAME luma_native_decoder_tests COMMAND luma_native_decoder_tests)
             set_tests_properties(luma_native_decoder_tests PROPERTIES TIMEOUT 60)
+            find_program(LUMA_XVFB_EXECUTABLE Xvfb REQUIRED)
+            add_executable(luma_native_render_tests tests/native_render_tests.cpp)
+            target_link_libraries(luma_native_render_tests PRIVATE luma-native-video)
+            add_test(NAME luma_native_render_tests COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/tests/run_xvfb_test.py --xvfb ${LUMA_XVFB_EXECUTABLE}
+                --timeout 80 -- $<TARGET_FILE:luma_native_render_tests>)
+            set_tests_properties(luma_native_render_tests PROPERTIES TIMEOUT 90
+                ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;QT_QPA_PLATFORM=xcb")
         endif()
         message(STATUS "Native FFmpeg/libplacebo dependencies found; runtime experiment remains default off")
     else()
@@ -76,9 +94,12 @@ if(TARGET luma-native-video AND ENABLE_SANITIZERS)
     target_compile_options(luma-native-video PUBLIC ${LUMA_SANITIZER_FLAGS})
     target_link_options(luma-native-video PUBLIC ${LUMA_SANITIZER_FLAGS})
 endif()
+if(ENABLE_SANITIZERS)
+    target_compile_options(luma-vulkan-lifecycle PUBLIC ${LUMA_SANITIZER_FLAGS})
+    target_link_options(luma-vulkan-lifecycle PUBLIC ${LUMA_SANITIZER_FLAGS})
+endif()
 
 # Qt svgtoqml (6.7+): precompile VectorIcon SVGs into native QtQuick.Shapes curve-renderer components at build time
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_program(SVGTOQML_EXECUTABLE NAMES svgtoqml svgtoqml6
     HINTS "${Qt6_DIR}/../../../bin" "${Qt6_DIR}/../../../libexec"
         /usr/lib/qt6/bin /usr/lib/qt6/libexec /usr/lib64/qt6/bin /usr/libexec)
@@ -236,7 +257,12 @@ add_library(luma-core STATIC
     src/core/UrlSanitizer.cpp
 )
 target_include_directories(luma-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(luma-core PUBLIC LUMA_HAS_NATIVE_PLACEBO=${LUMA_HAS_NATIVE_PLACEBO})
+if(LUMA_HAS_NATIVE_PLACEBO)
+    target_link_libraries(luma-core PUBLIC luma-native-video)
+endif()
 target_link_libraries(luma-core PUBLIC
+    luma-vulkan-lifecycle
     Qt6::Core
     Qt6::Gui
     Qt6::Quick
@@ -533,6 +559,34 @@ if(BUILD_TESTING OR LUMA_BUILD_AUDIO_PROBE)
 endif()
 
 if(BUILD_TESTING)
+    if(LUMA_HAS_NATIVE_PLACEBO)
+        add_executable(luma_native_surface_integration
+            tests/native_surface_integration.cpp
+            src/display/VideoViewportItem.hpp
+            src/display/VideoViewportItem.cpp
+            src/gpu/VulkanRingInterop.hpp
+            src/gpu/VulkanRingInterop.cpp)
+        target_link_libraries(luma_native_surface_integration PRIVATE
+            luma-core Qt6::OpenGL Qt6::GuiPrivate ${LUMA_EGL_LIBRARY} ${LUMA_GL_LIBRARY})
+        target_compile_options(luma_native_surface_integration PRIVATE
+            -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+        if(LUMA_SANITIZER_FLAGS)
+            target_link_options(luma_native_surface_integration PRIVATE ${LUMA_SANITIZER_FLAGS})
+        endif()
+        qt_add_shaders(luma_native_surface_integration "native_surface_vertex_shader"
+            PREFIX "/luma" BASE "shaders" BATCHABLE GLSL "100es,300es,120,150"
+            FILES shaders/luma_post.vert)
+        qt_add_shaders(luma_native_surface_integration "native_surface_fragment_shader"
+            PREFIX "/luma" BASE "shaders" GLSL "100es,300es,120,150"
+            FILES shaders/luma_post.frag)
+        foreach(native_backend IN ITEMS opengl vulkan)
+            add_test(NAME luma_native_surface_${native_backend} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/tests/run_xvfb_test.py --xvfb ${LUMA_XVFB_EXECUTABLE}
+                --timeout 170 -- $<TARGET_FILE:luma_native_surface_integration> ${native_backend})
+            set_tests_properties(luma_native_surface_${native_backend} PROPERTIES TIMEOUT 180
+                ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;QT_QPA_PLATFORM=xcb;MALLOC_PERTURB_=1")
+        endforeach()
+    endif()
     add_executable(luma_verification_transport_tests
         tests/verification_transport_tests.cpp
         src/verify/VerificationTransport.cpp)

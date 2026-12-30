@@ -1,0 +1,367 @@
+#include "NativePlaceboRenderer.hpp"
+
+#include <QFile>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
+#include <QScopeGuard>
+#include <algorithm>
+#include <array>
+#include <mutex>
+#include <vector>
+
+extern "C" {
+#include <libplacebo/filters.h>
+#include <libplacebo/opengl.h>
+#include <libplacebo/shaders/custom.h>
+#define PL_LIBAV_IMPLEMENTATION 0
+#include <libplacebo/utils/libav.h>
+}
+
+namespace luma {
+
+struct NativePlaceboRenderer::State {
+    State() {
+        pl_log_params parameters{};
+        parameters.log_cb = logMessage;
+        parameters.log_priv = this;
+        parameters.log_level = PL_LOG_WARN;
+        log = pl_log_create(PL_API_VER, &parameters);
+    }
+    ~State() {
+        clearGraphics();
+        if (log) pl_log_destroy(&log);
+    }
+    static void logMessage(void *opaque, pl_log_level level, const char *message) {
+        if (level <= PL_LOG_ERR) static_cast<State *>(opaque)->fail(QString::fromUtf8(message));
+    }
+    static pl_voidfunc_t getGlProc(const char *name) {
+        const auto *context = QOpenGLContext::currentContext();
+        return context ? reinterpret_cast<pl_voidfunc_t>(context->getProcAddress(name)) : nullptr;
+    }
+    bool fail(const QString &message) {
+        std::lock_guard lock(errorMutex);
+        lastError = message.left(512);
+        return false;
+    }
+    QString error() const {
+        std::lock_guard lock(errorMutex);
+        return lastError;
+    }
+    void clearError() {
+        std::lock_guard lock(errorMutex);
+        lastError.clear();
+    }
+    void clearGraphics() {
+        if (gpu) {
+            if (mapped) pl_unmap_avframe(gpu, &source);
+            mapped = false;
+            for (auto &hook : hooks) pl_mpv_user_shader_destroy(&hook);
+            hooks.clear();
+            if (renderer) pl_renderer_destroy(&renderer);
+            pl_icc_close(&targetIcc);
+            for (auto &texture : sourceTextures) pl_tex_destroy(gpu, &texture);
+            pl_tex_destroy(gpu, &subtitleTexture);
+            pl_tex_destroy(gpu, &glTarget);
+            pl_tex_destroy(gpu, &downloadTarget);
+        }
+        if (gl) pl_opengl_destroy(&gl);
+        if (ownedVulkan) pl_vulkan_destroy(&ownedVulkan);
+        sharedVulkan.reset();
+        gpu = nullptr;
+        source = {};
+        generation = serial = settingsRevision = 0;
+        retained.reset();
+    }
+    bool setupRenderer() {
+        if (!gpu) return fail(QStringLiteral("Native libplacebo GPU unavailable"));
+        renderer = pl_renderer_create(log, gpu);
+        return renderer || fail(QStringLiteral("Native libplacebo renderer creation failed: %1").arg(error()));
+    }
+    bool applySettings(const NativeRenderSettings &settings) {
+        if (settingsRevision == settings.revision && settingsApplied) return true;
+        if (settings.shaderPaths.size() > 16 || settings.iccProfile.size() > 8 * 1024 * 1024)
+            return fail(QStringLiteral("Native shader/ICC budget exceeded"));
+        const auto *tone = pl_find_tone_map_function(settings.toneMapping.toUtf8().constData());
+        const auto *gamut = pl_find_gamut_map_function(settings.gamutMapping.toUtf8().constData());
+        if (!tone || !gamut) return fail(QStringLiteral("Native tone/gamut mapping algorithm unavailable"));
+        std::vector<const pl_hook *> candidateHooks;
+        const auto discard = qScopeGuard([&candidateHooks] {
+            for (auto &hook : candidateHooks) pl_mpv_user_shader_destroy(&hook);
+        });
+        pl_icc_object candidateIcc = nullptr;
+        const auto discardIcc = qScopeGuard([&candidateIcc] { pl_icc_close(&candidateIcc); });
+        QByteArray candidateIccBytes = settings.iccProfile;
+        size_t shaderBytes = 0;
+        for (const auto &path : settings.shaderPaths) {
+            QFile shader(path);
+            if (!shader.open(QIODevice::ReadOnly) || shader.size() > 1024 * 1024)
+                return fail(QStringLiteral("Native shader read/size validation failed"));
+            const QByteArray content = shader.read(1024 * 1024 + 1);
+            shaderBytes += static_cast<size_t>(content.size());
+            if (shaderBytes > 4 * 1024 * 1024) return fail(QStringLiteral("Native shader chain exceeds 4 MiB"));
+            const auto *hook = pl_mpv_user_shader_parse(gpu, content.constData(), static_cast<size_t>(content.size()));
+            if (!hook) return fail(QStringLiteral("Native libplacebo shader parsing failed"));
+            if (hook->stages == 0) {
+                auto *emptyHook = hook;
+                pl_mpv_user_shader_destroy(&emptyHook);
+                return fail(QStringLiteral("Native shader contains no executable hook stages"));
+            }
+            candidateHooks.push_back(hook);
+        }
+        if (!candidateIccBytes.isEmpty()) {
+            pl_icc_profile profile{};
+            profile.data = candidateIccBytes.constData();
+            profile.len = static_cast<size_t>(candidateIccBytes.size());
+            pl_icc_profile_compute_signature(&profile);
+            if (!pl_icc_update(log, &candidateIcc, &profile, nullptr))
+                return fail(QStringLiteral("Native display ICC profile parsing/support failed"));
+        }
+        for (auto &hook : hooks) pl_mpv_user_shader_destroy(&hook);
+        hooks.swap(candidateHooks);
+        pl_icc_close(&targetIcc);
+        std::swap(targetIcc, candidateIcc);
+        iccBytes = std::move(candidateIccBytes);
+        colorMapping = pl_color_map_default_params;
+        colorMapping.tone_mapping_function = tone;
+        colorMapping.gamut_mapping = gamut;
+        renderParameters = pl_render_default_params;
+        renderParameters.upscaler = &pl_filter_ewa_lanczos;
+        renderParameters.downscaler = &pl_filter_ewa_lanczos;
+        renderParameters.disable_linear_scaling = !settings.linearDownscaling;
+        renderParameters.color_map_params = &colorMapping;
+        renderParameters.hooks = hooks.data();
+        renderParameters.num_hooks = static_cast<int>(hooks.size());
+        settingsRevision = settings.revision;
+        settingsApplied = true;
+        pl_renderer_flush_cache(renderer);
+        pl_renderer_reset_errors(renderer, nullptr);
+        return true;
+    }
+    bool mapFrame(const NativeRenderSnapshot &snapshot) {
+        if (!snapshot.active || !snapshot.frame || !snapshot.frame->frame
+            || snapshot.generation != snapshot.frame->generation)
+            return fail(QStringLiteral("Native renderer received inactive/stale frame"));
+        if (mapped && generation == snapshot.generation && serial == snapshot.frame->serial) return true;
+        if (mapped) pl_unmap_avframe(gpu, &source);
+        mapped = false;
+        retained.reset();
+        source = {};
+        if (generation != snapshot.generation) pl_renderer_flush_cache(renderer);
+        pl_avframe_params parameters{};
+        parameters.frame = snapshot.frame->frame.get();
+        parameters.tex = sourceTextures.data();
+        parameters.map_dovi = false;
+        if (!pl_map_avframe_ex(gpu, &source, &parameters))
+            return fail(QStringLiteral("Native libplacebo AVFrame upload/format mapping failed"));
+        mapped = true;
+        if (!pl_color_transfer_is_hdr(source.color.transfer) && source.color.hdr.max_luma == 0.0f)
+            source.color.hdr.max_luma = 100.0f;
+        retained = snapshot.frame;
+        source.overlays = nullptr;
+        source.num_overlays = 0;
+        if (!snapshot.frame->subtitle.isNull()) {
+            const auto &bitmap = snapshot.frame->subtitle;
+            const auto format = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 0,
+                static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+            if (!format || format->texel_size != 4) return fail(QStringLiteral("Native subtitle RGBA texture format unavailable"));
+            pl_tex_params textureParameters{};
+            textureParameters.w = bitmap.width();
+            textureParameters.h = bitmap.height();
+            textureParameters.format = format;
+            textureParameters.sampleable = true;
+            textureParameters.host_writable = true;
+            if (!pl_tex_recreate(gpu, &subtitleTexture, &textureParameters))
+                return fail(QStringLiteral("Native subtitle GPU allocation failed"));
+            pl_tex_transfer_params upload{};
+            upload.tex = subtitleTexture;
+            upload.row_pitch = static_cast<size_t>(bitmap.bytesPerLine());
+            upload.ptr = const_cast<uchar *>(bitmap.constBits());
+            if (!pl_tex_upload(gpu, &upload)) return fail(QStringLiteral("Native subtitle GPU upload failed"));
+            overlay = {};
+            overlay.tex = subtitleTexture;
+            overlay.mode = PL_OVERLAY_NORMAL;
+            overlay.coords = PL_OVERLAY_COORDS_SRC_FRAME;
+            overlay.repr = pl_color_repr_rgb;
+            overlay.repr.alpha = PL_ALPHA_PREMULTIPLIED;
+            overlay.color = pl_color_space_srgb;
+            overlayPart = {};
+            overlayPart.src = {0, 0, static_cast<float>(bitmap.width()), static_cast<float>(bitmap.height())};
+            const auto &rectangle = snapshot.frame->subtitleRect;
+            overlayPart.dst = {static_cast<float>(rectangle.x()), static_cast<float>(rectangle.y()),
+                static_cast<float>(rectangle.x() + rectangle.width()), static_cast<float>(rectangle.y() + rectangle.height())};
+            overlay.parts = &overlayPart;
+            overlay.num_parts = 1;
+            source.overlays = &overlay;
+            source.num_overlays = 1;
+        }
+        generation = snapshot.generation;
+        serial = snapshot.frame->serial;
+        return true;
+    }
+    bool render(const NativeRenderSnapshot &snapshot, pl_tex texture) {
+        if (!renderer || !gpu || !texture) return fail(QStringLiteral("Native render target unavailable"));
+        if (!applySettings(snapshot.settings) || !mapFrame(snapshot)) return false;
+        pl_frame target{};
+        target.num_planes = 1;
+        target.planes[0].texture = texture;
+        target.planes[0].components = 4;
+        for (int component = 0; component < 4; ++component) target.planes[0].component_mapping[component] = component;
+        target.repr = pl_color_repr_rgb;
+        target.color = pl_color_space_bt709;
+        target.color.hdr.max_luma = 100.0f;
+        target.crop = {0, 0, static_cast<float>(texture->params.w), static_cast<float>(texture->params.h)};
+        target.icc = targetIcc;
+        if (!pl_render_image(renderer, &source, &target, &renderParameters))
+            return fail(QStringLiteral("Native libplacebo render failed: %1").arg(error()));
+        const auto errors = pl_renderer_get_errors(renderer);
+        if (errors.errors != PL_RENDER_ERR_NONE)
+            return fail(QStringLiteral("Native libplacebo disabled render stages (mask %1)").arg(static_cast<int>(errors.errors)));
+        ++renderedFrames;
+        clearError();
+        return true;
+    }
+
+    pl_log log = nullptr;
+    pl_gpu gpu = nullptr;
+    pl_opengl gl = nullptr;
+    pl_vulkan ownedVulkan = nullptr;
+    std::shared_ptr<NativeVulkanContext> sharedVulkan;
+    pl_renderer renderer = nullptr;
+    pl_icc_object targetIcc = nullptr;
+    std::array<pl_tex, 4> sourceTextures{};
+    pl_tex subtitleTexture = nullptr;
+    pl_tex glTarget = nullptr;
+    pl_tex downloadTarget = nullptr;
+    pl_frame source{};
+    pl_overlay overlay{};
+    pl_overlay_part overlayPart{};
+    pl_color_map_params colorMapping{};
+    pl_render_params renderParameters{};
+    std::vector<const pl_hook *> hooks;
+    QByteArray iccBytes;
+    std::shared_ptr<const NativeVideoFrame> retained;
+    mutable std::mutex errorMutex;
+    QString lastError;
+    uint64_t generation = 0;
+    uint64_t serial = 0;
+    uint64_t settingsRevision = 0;
+    uint64_t renderedFrames = 0;
+    unsigned int glTargetTexture = 0;
+    unsigned int glTargetFramebuffer = 0;
+    bool mapped = false;
+    bool settingsApplied = false;
+};
+
+NativePlaceboRenderer::NativePlaceboRenderer() : m_state(std::make_unique<State>()) {}
+NativePlaceboRenderer::~NativePlaceboRenderer() = default;
+
+bool NativePlaceboRenderer::initializeOpenGl() {
+    auto &state = *m_state;
+    if (state.renderer) return state.gl != nullptr;
+    const auto *context = QOpenGLContext::currentContext();
+    if (!context) return state.fail(QStringLiteral("Native OpenGL context not current"));
+    const auto *rendererName = context->functions()->glGetString(GL_RENDERER);
+    const QByteArray name = rendererName ? QByteArray(reinterpret_cast<const char *>(rendererName)).toLower() : QByteArray();
+    pl_opengl_params parameters = pl_opengl_default_params;
+    parameters.get_proc_addr = State::getGlProc;
+    parameters.allow_software = name.contains("llvmpipe") || name.contains("softpipe") || name.contains("software");
+    state.gl = pl_opengl_create(state.log, &parameters);
+    state.gpu = state.gl ? state.gl->gpu : nullptr;
+    return state.setupRenderer();
+}
+
+bool NativePlaceboRenderer::initializeVulkan(std::shared_ptr<NativeVulkanContext> context) {
+    auto &state = *m_state;
+    if (state.renderer) return state.sharedVulkan == context;
+    if (!context || !context->ready()) return state.fail(QStringLiteral("Native shared Vulkan device unavailable"));
+    state.sharedVulkan = std::move(context);
+    state.gpu = state.sharedVulkan->gpu();
+    return state.setupRenderer();
+}
+
+bool NativePlaceboRenderer::initializeOffscreenVulkan(bool allowSoftware) {
+    auto &state = *m_state;
+    if (state.renderer) return state.ownedVulkan != nullptr;
+    pl_vulkan_params parameters = pl_vulkan_default_params;
+    parameters.allow_software = allowSoftware;
+    parameters.async_compute = false;
+    parameters.async_transfer = false;
+    parameters.queue_count = 1;
+    state.ownedVulkan = pl_vulkan_create(state.log, &parameters);
+    state.gpu = state.ownedVulkan ? state.ownedVulkan->gpu : nullptr;
+    return state.setupRenderer();
+}
+
+bool NativePlaceboRenderer::ready() const { return m_state->renderer && m_state->gpu; }
+bool NativePlaceboRenderer::isVulkan() const { return m_state->sharedVulkan || m_state->ownedVulkan; }
+pl_gpu NativePlaceboRenderer::gpu() const { return m_state->gpu; }
+QString NativePlaceboRenderer::error() const { return m_state->error(); }
+void NativePlaceboRenderer::reset() { m_state = std::make_unique<State>(); }
+void NativePlaceboRenderer::invalidateTargets() {
+    if (!m_state->gpu) return;
+    pl_tex_destroy(m_state->gpu, &m_state->glTarget);
+    pl_tex_destroy(m_state->gpu, &m_state->downloadTarget);
+}
+bool NativePlaceboRenderer::renderToTexture(const NativeRenderSnapshot &snapshot, pl_tex target) { return m_state->render(snapshot, target); }
+
+bool NativePlaceboRenderer::renderToGlFramebuffer(const NativeRenderSnapshot &snapshot, unsigned int framebuffer,
+                                                 unsigned int texture, const QSize &size, int internalFormat) {
+    auto &state = *m_state;
+    if (!state.gl) return state.fail(QStringLiteral("Native OpenGL renderer unavailable"));
+    if (!state.glTarget || state.glTargetTexture != texture || state.glTargetFramebuffer != framebuffer
+        || state.glTarget->params.w != size.width() || state.glTarget->params.h != size.height()) {
+        pl_tex_destroy(state.gpu, &state.glTarget);
+        pl_opengl_wrap_params parameters{};
+        parameters.texture = texture;
+        parameters.framebuffer = framebuffer;
+        parameters.width = size.width();
+        parameters.height = size.height();
+        parameters.target = GL_TEXTURE_2D;
+        parameters.iformat = internalFormat;
+        state.glTarget = pl_opengl_wrap(state.gpu, &parameters);
+        state.glTargetTexture = texture;
+        state.glTargetFramebuffer = framebuffer;
+        if (!state.glTarget) return state.fail(QStringLiteral("Native OpenGL target wrapping failed"));
+    }
+    return state.render(snapshot, state.glTarget);
+}
+
+bool NativePlaceboRenderer::renderToImage(const NativeRenderSnapshot &snapshot, const QSize &size, QImage &image) {
+    auto &state = *m_state;
+    if (!state.gpu || size.width() < 1 || size.height() < 1 || size.width() > 4096 || size.height() > 4096)
+        return state.fail(QStringLiteral("Native readback surface outside supported limits"));
+    const auto format = pl_find_fmt(state.gpu, PL_FMT_UNORM, 4, 8, 0,
+        static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE | PL_FMT_CAP_SAMPLEABLE));
+    if (!format || format->texel_size != 4) return state.fail(QStringLiteral("Native RGBA8 readback format unavailable"));
+    pl_tex_params parameters{};
+    parameters.w = size.width();
+    parameters.h = size.height();
+    parameters.format = format;
+    parameters.renderable = true;
+    parameters.sampleable = true;
+    parameters.host_readable = true;
+    if (!pl_tex_recreate(state.gpu, &state.downloadTarget, &parameters))
+        return state.fail(QStringLiteral("Native readback target allocation failed"));
+    if (!state.render(snapshot, state.downloadTarget)) return false;
+    image = QImage(size, QImage::Format_RGBA8888);
+    if (image.isNull()) return state.fail(QStringLiteral("Native readback image allocation failed"));
+    pl_tex_transfer_params transfer{};
+    transfer.tex = state.downloadTarget;
+    transfer.ptr = image.bits();
+    transfer.row_pitch = static_cast<size_t>(image.bytesPerLine());
+    return pl_tex_download(state.gpu, &transfer) || state.fail(QStringLiteral("Native GPU pixel readback failed"));
+}
+
+QVariantMap NativePlaceboRenderer::diagnostics() const {
+    const auto &state = *m_state;
+    return {
+        {QStringLiteral("backend"), isVulkan() ? QStringLiteral("libplacebo_vulkan") : QStringLiteral("libplacebo_opengl")},
+        {QStringLiteral("ready"), ready()}, {QStringLiteral("renderedFrames"), static_cast<qulonglong>(state.renderedFrames)},
+        {QStringLiteral("outputColorSpace"), QStringLiteral("bt709_bt1886_100nits")},
+        {QStringLiteral("hdrScanout"), false}, {QStringLiteral("iccApplied"), state.targetIcc != nullptr},
+        {QStringLiteral("shaderHookCount"), static_cast<int>(state.hooks.size())},
+        {QStringLiteral("lastError"), state.error()},
+    };
+}
+
+} // namespace luma

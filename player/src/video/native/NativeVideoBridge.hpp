@@ -38,6 +38,8 @@ public:
         m_snapshot.frame.reset();
         m_snapshot.generation = generation;
         m_snapshot.active = active;
+        m_renderReady = false;
+        m_renderedSerial = 0;
     }
 
     void setFrame(std::shared_ptr<const NativeVideoFrame> frame) {
@@ -61,16 +63,56 @@ public:
         m_failure = std::move(callback);
     }
 
-    void reportFailure(uint64_t generation, const QString &reason) const {
+    void reportFailure(uint64_t generation, const QString &reason) {
         std::function<void(uint64_t, const QString &)> callback;
-        { std::lock_guard lock(m_mutex); callback = m_failure; }
+        {
+            std::lock_guard lock(m_mutex);
+            if (generation != m_snapshot.generation || !m_snapshot.active) return;
+            m_renderReady = false;
+            callback = m_failure;
+        }
         if (callback) callback(generation, reason);
+    }
+
+    void reportInvalidated(uint64_t generation) {
+        std::lock_guard lock(m_mutex);
+        if (generation != m_snapshot.generation) return;
+        m_renderReady = false;
+        m_renderedSerial = 0;
+    }
+
+    bool reportRendered(uint64_t generation, uint64_t serial, VideoEngineKind kind) {
+        std::lock_guard lock(m_mutex);
+        if (generation != m_snapshot.generation || !m_snapshot.active) return false;
+        const bool becameReady = !m_renderReady;
+        m_engineKind = kind;
+        m_renderReady = true;
+        m_renderedSerial = serial;
+        return becameReady;
+    }
+
+    VideoEngineKind engineKind() const {
+        std::lock_guard lock(m_mutex);
+        return m_engineKind;
+    }
+
+    bool renderReady() const {
+        std::lock_guard lock(m_mutex);
+        return m_renderReady;
+    }
+
+    uint64_t renderedSerial() const {
+        std::lock_guard lock(m_mutex);
+        return m_renderedSerial;
     }
 
 private:
     mutable std::mutex m_mutex;
     NativeRenderSnapshot m_snapshot;
     std::function<void(uint64_t, const QString &)> m_failure;
+    VideoEngineKind m_engineKind = VideoEngineKind::PlaceboVulkanNative;
+    bool m_renderReady = false;
+    uint64_t m_renderedSerial = 0;
 };
 
 } // namespace luma

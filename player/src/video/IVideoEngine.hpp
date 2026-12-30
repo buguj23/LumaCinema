@@ -10,7 +10,8 @@ enum class VideoEngineKind {
     MpvGlInterop,       // Stage 1 embedded: libmpv vo=libmpv -> VulkanRingInterop / OpenGL ring
     MpvExternalGpuNext, // Isolated external mpv --vo=gpu-next (DirectHdrLauncher fallback)
     MpvExternalLegacyGpu,
-    PlaceboVulkanNative // Phase D flagship: FFmpeg + libplacebo 7.387+ + libass (Route A & B)
+    PlaceboVulkanNative,
+    PlaceboOpenGlNative
 };
 
 inline QString videoEngineKindToString(VideoEngineKind kind) {
@@ -19,6 +20,7 @@ inline QString videoEngineKindToString(VideoEngineKind kind) {
     case VideoEngineKind::MpvExternalGpuNext: return QStringLiteral("mpv_external_gpu_next");
     case VideoEngineKind::MpvExternalLegacyGpu: return QStringLiteral("mpv_external");
     case VideoEngineKind::PlaceboVulkanNative: return QStringLiteral("libplacebo_native");
+    case VideoEngineKind::PlaceboOpenGlNative: return QStringLiteral("libplacebo_native_opengl");
     }
     return QStringLiteral("unknown");
 }
