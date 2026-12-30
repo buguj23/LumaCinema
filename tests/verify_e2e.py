@@ -702,19 +702,19 @@ def main() -> int:
         unix_rpc(str(verify_sock), "capture_composited_frame", {"filename": "03_settings_960x600.png"})
         settings_states = []
         for clicked, routed in [("audio", "shortcuts"), ("appearance", "playback")]:
-            state = unix_rpc(str(verify_sock), "dump_ui_state", {})
+            state = unix_rpc(str(verify_sock), "dump_ui_state", {})["result"]
             assert state["settingsLoaded"] and state["route"] == "settings", state
             category = state["settingsCategories"][clicked]
             assert category["visible"], state
             unix_rpc(str(verify_sock), "player_command", {"action": "inject_mouse_click",
                                                         "x": category["x"], "y": category["y"]})
-            state = unix_rpc(str(verify_sock), "dump_ui_state", {})
+            state = unix_rpc(str(verify_sock), "dump_ui_state", {})["result"]
             assert state["settingsSection"] == state["viewSettingsSection"] == clicked, state
             settings_states.append(state)
             unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "favorites"})
             unix_rpc(str(verify_sock), "player_command", {"action": "ui_route", "route": "settings:" + routed})
             time.sleep(0.15)
-            state = unix_rpc(str(verify_sock), "dump_ui_state", {})
+            state = unix_rpc(str(verify_sock), "dump_ui_state", {})["result"]
             assert state["settingsSection"] == state["viewSettingsSection"] == routed, state
             settings_states.append(state)
         evidence["settingsRouteBinding"] = settings_states
