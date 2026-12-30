@@ -156,8 +156,9 @@ def main() -> int:
 
                 last_render_settings: dict = {}
 
-                def capture(name: str) -> Bars:
+                def capture(name: str, *, tone: str, gamut: str) -> tuple[Bars, bool]:
                     nonlocal last_render_settings
+                    before = native_state().get("renderSettings", {})
                     response = call("capture_composited_frame", {"filename": f"{name}.png"})
                     if response.get("ok") is not True:
                         raise AssertionError(f"Frame capture failed for {name}: {response}")
@@ -165,6 +166,15 @@ def main() -> int:
                     if not current.get("active") or current.get("fallbackReason"):
                         raise AssertionError(f"Native playback left active state during {name}: {current}")
                     last_render_settings = current.get("renderSettings", {})
+                    revision = last_render_settings.get("requestedRevision")
+                    settings_match = (
+                        type(revision) is int
+                        and before.get("requestedRevision") == revision
+                        and before.get("sceneGraphRevision") == revision
+                        and last_render_settings.get("sceneGraphRevision") == revision
+                        and last_render_settings.get("requestedToneMapping") == tone
+                        and last_render_settings.get("requestedGamutMapping") == gamut
+                    )
                     pixels = sample_video_bars(Path(response["path"]), response["width"], response["height"])
                     samples.write(json.dumps({
                         "capture": name,
@@ -172,19 +182,28 @@ def main() -> int:
                         "width": response["width"],
                         "height": response["height"],
                         "rgb": pixels,
+                        "renderSettingsBeforeCapture": before,
                         "renderSettings": last_render_settings,
+                        "renderSettingsMatch": settings_match,
                     }) + "\n")
-                    return pixels
+                    return pixels, settings_match
 
-                def capture_when(name: str, matches: Callable[[Bars], bool], *, stable_for: float = 0) -> Bars:
+                def capture_when(
+                    name: str,
+                    matches: Callable[[Bars], bool],
+                    *,
+                    tone: str = "spline",
+                    gamut: str = "perceptual",
+                    stable_for: float = 0,
+                ) -> Bars:
                     last_pixels: Bars = ()
                     stable_pixels: Bars = ()
                     stable_since = 0.0
 
                     def sample() -> Bars | None:
                         nonlocal last_pixels, stable_pixels, stable_since
-                        last_pixels = capture(name)
-                        if not matches(last_pixels):
+                        last_pixels, settings_match = capture(name, tone=tone, gamut=gamut)
+                        if not settings_match or not matches(last_pixels):
                             stable_pixels = ()
                             return None
                         now = time.monotonic()
@@ -218,7 +237,7 @@ def main() -> int:
                     mapped = capture_when(f"tone-{curve}", lambda bars: (
                         max_bar_delta(bars[:4], previous[:4]) >= 4
                         and max_bar_delta(bars[:4], baseline[:4]) >= 4
-                    ))
+                    ), tone=curve.replace(".", ""))
                     gray = tuple(pixel[0] for pixel in mapped[:4])
                     if not all(gray[index] < gray[index + 1] for index in range(3)):
                         raise AssertionError(f"Tone mapping {curve} broke gray-bar order: {gray}")
@@ -234,7 +253,7 @@ def main() -> int:
                     mapped = capture_when(f"gamut-{mode}", lambda bars: (
                         max_bar_delta(bars[4:], previous[4:]) >= 8
                         and max_bar_delta(bars[4:], baseline[4:]) >= 8
-                    ))
+                    ), gamut=mode)
                     observed = call("inspect_color_pipeline")
                     if observed.get("gamutMode") != mode:
                         raise AssertionError(f"Gamut mapping state mismatch for {mode}: {observed}")
