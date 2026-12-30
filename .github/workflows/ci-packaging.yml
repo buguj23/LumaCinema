@@ -667,11 +667,16 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: pkg-appimage-x86_64
-      - name: Upload AppImage and checksum
+      - name: Upload AppImage with its Ubuntu media source archive
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          sha256sum LumaCinema-x86_64.AppImage > SHA256SUMS-appimage
-          gh release upload "$TAG_NAME" LumaCinema-x86_64.AppImage SHA256SUMS-appimage --clobber
+          appimage=LumaCinema-x86_64.AppImage
+          media_source=LumaCinema-x86_64-Ubuntu-media-source.tar
+          test -s "$appimage"
+          test -s "$media_source"
+          sha256sum "$appimage" "$media_source" > SHA256SUMS-appimage
+          gh release upload "$TAG_NAME" "$media_source" SHA256SUMS-appimage --clobber
+          gh release upload "$TAG_NAME" "$appimage" --clobber

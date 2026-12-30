@@ -12,9 +12,9 @@ Fast 的 native OFF 任务使用 Ubuntu 的 libmpv2 运行库，并从同版本 
 
 成品校验现增加 libmpv 加载路径检查。解包后先用默认设置启动 AppRun，再通过 LD_LIBRARY_PATH 指定装有同一真实 ELF 副本的目录。两次启动分别要求动态加载器初始化包内副本和指定目录副本。提交 c7fd29c 的 AppImage 任务已通过，成品的来源清单、libmpv 加载顺序和 Debian 13、Fedora 42 启动均通过检查。[GitHub Actions 52828526851](https://github.com/buguj23/LumaCinema/actions/runs/52828526851)
 
-Packaging 现从校验过的成品清单读取 mpv、FFmpeg、libplacebo 和 libass 的精确 Ubuntu 源码包版本。任务从签名的 Ubuntu 源索引下载对应 `.dsc` 和源码文件，核对版本、大小与 SHA-256，任一版本或文件缺失即失败。源码和成品清单随 AppImage 保留在 `pkg-appimage-x86_64` CI 产物中。新归档任务待 CI 验收。
+Packaging 从校验过的成品清单读取 mpv、FFmpeg、libplacebo 和 libass 的精确 Ubuntu 源码包版本。任务从签名的 Ubuntu 源索引下载对应 `.dsc` 和源码文件，核对版本、大小与 SHA-256，任一版本或文件缺失即失败。提交 `4c34951` 已通过源码归档、Debian 13 和 Fedora 42 启动及产物上传检查。源码和成品清单随 AppImage 保留在 `pkg-appimage-x86_64` 中，CI 产物保留 14 天。[AppImage 任务 163637261991](https://github.com/buguj23/LumaCinema/actions/runs/52859435479/job/163637261991)
 
-正式发布的对应源码交付、Qt、ICU 和其他传递库的逐项溯源，以及不同构建的兼容性实测仍待验收。CI 产物只保留 14 天。
+现有的 tag 发布任务会先上传 Ubuntu 媒体源码归档和覆盖两份成品的 SHA-256 清单，再上传 AppImage。工作分支不触发发布，本轮没有创建 tag。Qt、ICU、其他传递库和 CamillaDSP 的完整对应源码交付，以及不同构建的兼容性实测仍待审阅。
 
 ## 2026-12-30 收尾检查点（阶段性暂停，`110284a` 4/4 CI 全绿）
 
