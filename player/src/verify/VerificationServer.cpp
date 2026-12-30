@@ -224,15 +224,21 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
         if (settings) {
             out[QStringLiteral("viewSettingsSection")] = settings->property("activeSection").toString();
             QJsonObject categories;
-            for (const auto *item : settings->findChildren<QQuickItem *>()) {
+            const QString prefix = QStringLiteral("settingsSection_");
+            int visitedItems = 0;
+            std::function<void(const QQuickItem *)> collect = [&](const QQuickItem *item) {
+                if (++visitedItems > 4096) return;
                 const QString name = item->objectName();
-                if (!name.startsWith(QStringLiteral("settingsSection_"))) continue;
-                const QPointF center = item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0));
-                categories[name.mid(16)] = QJsonObject{
-                    {QStringLiteral("x"), center.x()}, {QStringLiteral("y"), center.y()},
-                    {QStringLiteral("visible"), item->isVisible()},
-                };
-            }
+                if (name.startsWith(prefix)) {
+                    const QPointF center = item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0));
+                    categories[name.sliced(prefix.length())] = QJsonObject{
+                        {QStringLiteral("x"), center.x()}, {QStringLiteral("y"), center.y()},
+                        {QStringLiteral("visible"), item->isVisible()},
+                    };
+                }
+                for (const auto *child : item->childItems()) collect(child);
+            };
+            collect(settings);
             out[QStringLiteral("settingsCategories")] = categories;
         }
         return out;

@@ -704,6 +704,7 @@ def main() -> int:
         for clicked, routed in [("audio", "shortcuts"), ("appearance", "playback")]:
             state = unix_rpc(str(verify_sock), "dump_ui_state", {})["result"]
             assert state["settingsLoaded"] and state["route"] == "settings", state
+            assert clicked in state["settingsCategories"], state
             category = state["settingsCategories"][clicked]
             assert category["visible"], state
             unix_rpc(str(verify_sock), "player_command", {"action": "inject_mouse_click",

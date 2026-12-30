@@ -87,7 +87,7 @@ jobs:
             qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-svg \
             mpv pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
             wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
-            liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp vapoursynth
+            liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp vapoursynth ttf-dejavu
 
       - name: Install openSUSE Tumbleweed build & test deps
         if: matrix.distro == 'opensuse-tumbleweed'
@@ -104,7 +104,7 @@ jobs:
             vulkan-devel Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
             liburing-devel sqlite3-devel dbus-1-devel \
-            ffmpeg-7 libturbojpeg0 libpng16-16 libwebp7
+            ffmpeg-7 libturbojpeg0 libpng16-16 libwebp7 dejavu-fonts
 
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@v1.2
