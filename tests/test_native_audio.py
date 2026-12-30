@@ -10,6 +10,7 @@ import selectors
 import subprocess
 import tempfile
 import time
+import wave
 
 
 def safe_environment():
@@ -104,16 +105,18 @@ def main():
             status(process)
             command(process, f"mute {int(muted)}")
             status(process)
-            path = runtime / f"{name}.raw"
+            path = output / f"{name}.wav"
             recorder = spawn(["pw-cat", "--record", "--target", "luma-native-test-output",
                 "--properties", "{ stream.capture.sink = true }", "--rate", "48000",
-                "--channels", "2", "--format", "s16", "-"], stdout=path.open("wb"))
+                "--channels", "2", "--format", "s16", str(path)], stdout=subprocess.DEVNULL)
             time.sleep(0.65)
             recorder.terminate()
             recorder.wait(timeout=3)
             samples = array.array("h")
-            raw = path.read_bytes()
-            samples.frombytes(raw[:len(raw) // 2 * 2])
+            with wave.open(str(path), "rb") as captured:
+                assert captured.getnchannels() == 2 and captured.getsampwidth() == 2, name
+                assert captured.getframerate() == 48000, name
+                samples.frombytes(captured.readframes(captured.getnframes()))
             assert len(samples) > 12000, (name, len(samples))
             peak = max(map(abs, samples), default=0)
             expected = 0 if muted else round(10000 * gain / 100)
