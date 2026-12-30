@@ -4,7 +4,9 @@
 
 打包时按 ELF SONAME 和 build ID 将入包的 mpv、FFmpeg、libplacebo 和 libass 库匹配到构建机上的 Ubuntu 软件包。成品中的 `usr/share/doc/lumacinema/appimage-media/` 保存精确二进制包和源码包版本、库文件 SHA-256、发行版版权文件及其引用的通用许可证。Packaging CI 在现有发行版启动检查之前，提取成品并逐项校验清单、库文件和版权文本。
 
-此提交的 CI 结果待确认。完整对应源码归档、Qt、ICU 和其他传递库的逐项溯源，以及动态库替换实测仍待验收。
+来源记录提交 a2924ab 已通过 Packaging。成品来源校验和 Debian 13、Fedora 42 启动检查均通过。[GitHub Actions 52812046181](https://github.com/buguj23/LumaCinema/actions/runs/52812046181)
+
+成品校验现增加 libmpv 加载路径检查。解包后先用默认设置启动 AppRun，再通过 LD_LIBRARY_PATH 指定装有同一真实 ELF 副本的目录。两次启动分别要求动态加载器初始化包内副本和指定目录副本。新增检查的 CI 结果待确认。完整对应源码归档、Qt、ICU 和其他传递库的逐项溯源，以及不同构建的兼容性实测仍待验收。
 
 ## 2026-12-30 收尾检查点（阶段性暂停，`110284a` 4/4 CI 全绿）
 

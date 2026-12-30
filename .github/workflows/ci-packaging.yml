@@ -566,6 +566,7 @@ jobs:
           trap 'rm -rf -- "$extracted"' EXIT
           (cd "$extracted" && "$GITHUB_WORKSPACE/dist-appimage/LumaCinema-x86_64.AppImage" --appimage-extract >/dev/null)
           python3 packaging/appimage/media-provenance.py verify "$extracted/squashfs-root"
+          bash packaging/appimage/check-mpv-override.sh "$extracted/squashfs-root" "$extracted"
       - name: Cross-distro AppImage smoke test (Debian 13 & Fedora 42 containers)
         run: |
           docker run --rm -v "${PWD}/dist-appimage:/dist:ro" debian:trixie bash -euxo pipefail -c '
