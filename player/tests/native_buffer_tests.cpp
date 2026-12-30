@@ -49,6 +49,29 @@ void frameBudget() {
     for (auto &producer : producers) producer.join();
     expect(errors.load() == 0 && budget.snapshot().bytes == 0 && budget.snapshot().frames == 0, "Concurrent lease release has exact bounded accounting");
 }
+void frameBudgetNotifications() {
+    luma::NativeFrameBudget budget(512, 3);
+    std::atomic<int> callbacks{0};
+    std::atomic<bool> capacity{false};
+    budget.setReleaseCallback([&] {
+        capacity.store(budget.canReserve(256), std::memory_order_release);
+        callbacks.fetch_add(1);
+    });
+    auto lease = budget.reserve(256);
+    expect(lease->shrinkTo(128) && callbacks.load() == 1 && capacity.load(), "Reservation slack notification can safely reenter budget queries");
+    lease.reset();
+    expect(callbacks.load() == 2 && capacity.load() && budget.snapshot().bytes == 0, "Final consumer release notifies after exact retirement outside the mutex");
+    budget.setReleaseCallback({});
+    std::shared_ptr<luma::NativeFrameBudget::Lease> survivor;
+    {
+        luma::NativeFrameBudget temporary(512, 3);
+        temporary.setReleaseCallback([&] { callbacks.fetch_add(1); });
+        survivor = temporary.reserve(256);
+    }
+    expect(survivor->shrinkTo(128) && callbacks.load() == 3, "A consumer lease and its notifier survive the budget owner's destruction");
+    survivor.reset();
+    expect(callbacks.load() == 4, "Surviving consumer releases its shared accounting state exactly once");
+}
 void pcmRing() {
     auto ring = std::make_unique<luma::NativePcmRing>();
     std::vector<int16_t> input(luma::NativePcmRing::capacityFrames * 2);
@@ -107,6 +130,7 @@ void pcmRing() {
 int main(int argc, char **argv) {
     QCoreApplication application(argc, argv);
     frameBudget();
+    frameBudgetNotifications();
     pcmRing();
     std::cout << checks - failures << '/' << checks << " native buffer checks passed\n";
     return failures == 0 ? 0 : 1;

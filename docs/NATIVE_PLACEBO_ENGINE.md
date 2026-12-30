@@ -160,5 +160,46 @@ for unity, half gain and mute. Paused output has zero settled process callbacks;
 a 250 ms resume advances the estimated clock by about 259 ms. EOF drain,
 timestamp discontinuity rejection, target/server loss and twelve create/destroy
 cycles (FD 5 to 5) pass. New strict ASan/UBSan/LSan and cross-distro runtime gates
-are registered, not yet claimed as successful. The scheduling class, controller
-lease routing, startup switch and end-to-end fallback remain to be completed.
+are registered, not yet claimed as successful. Controller lease routing, startup
+switch and end-to-end fallback remain to be completed. Later WAV capture and real
+registry target-loss checks preserve the same signal tolerance across PipeWire
+graph versions.
+
+## Native scheduling and session-control module
+
+NativeVideoEngine implements IVideoEngine with one worker owning the synchronous
+FFmpeg decoder. Coalesced worker notifications and a GUI precise single-shot
+timer schedule bounded video and PCM queues. Settled pause has no polling timer
+or continuing decode. Seek/track changes invalidate generations, cancel I/O and
+recreate PCM output, never resetting SPSC indices under an active realtime reader.
+Stop cancels and joins the worker, clears the bridge and leaves consumer-held
+frame ownership accounted. EOF retains the final frame until stop.
+
+The six-frame queue, two-MiB PCM queue (including GUI pending), 384-KiB PCM ring
+and shared 192-MiB/ten-frame lease bound admitted ownership. A conservative
+80-MiB reservation precedes decode and shrinks to actual owned bytes. The lease
+lives in AVFrame opaque_ref, so real FFmpeg/library clones cannot bypass the
+budget after wrapper destruction or reload. A preexisting opaque_ref is rejected,
+not overwritten. The final release wakes the waiting worker outside the budget
+mutex. FFmpeg get_buffer2 checks extent and the 64-MiB frame limit before actual
+buffer allocation. Codec DPB, format probing, driver memory and total process RSS
+remain outside this decoded ownership contract.
+
+Real PipeWire audible estimates drive A/V scheduling, with monotonic fallback
+when no audio remains. Volume/mute affect actual PCM. Known leading audio offsets
+up to two seconds insert real silence. First-frame startup requires actual bridge
+presentation acknowledgement; stale generations or late EOF acknowledgements
+cannot restart playback. ASS seek retains bounded event history and deduplicates
+packets. An uncached seek reconstructs at most five seconds; longer reconstruction
+requires diagnosed mpv fallback, not silent subtitle loss. Unsupported hardware
+decode and professional audio/features are not native capabilities.
+
+Local tests pass 554 engine, 796 decoder and 2003 buffer checks, plus all 14 CTest
+targets and the independent legacy mpv pixel/polluted-GL/paused-resize regression.
+Actual AVFrame clones prove ten-frame consumer backpressure survives stop/reload
+and final release wakes a new generation. Twenty open/stop cycles keep FD 5 to 5;
+real stalled loopback HTTP cancels in about 110 ms. Actual PCM/ASS/track/seek and
+0.35-second audio offsets are tested. Scheduler tests deliberately acknowledge
+frames with a surface fixture: these are not combined renderer/controller E2E.
+The new Fast engine target enables ASan/UBSan/LSan but awaits cloud verification.
+The app still defaults to mpv and has no native user switch/controller routing yet.

@@ -18,7 +18,8 @@ Wave 3A changes are now committed on `refactor/bottom-layer-v2` (see `git log` a
 - `HANDOFF §2,§7` decode capability gaps (chroma, coded extent, NVDEC/VA-API/V4L2) — **fixed** in `feat(decode): probe exact chroma/bit-depth/extent caps...` with `player/tests/decode_probe_tests.cpp` (97 checks).
 - `DEL-01` / packaging supply-chain gates — **fixed** in the packaging commit (fail-closed CamillaDSP notices + strict lint governance; verifier's symlink-find and lintian-root fixes applied).
 
-Still open from Section 1: `QUAL-07` (VerificationServer client cap/idle timeout), `FE-05` (SettingsView activeSection binding), `HDR-01` (deferred native libplacebo boundary), plus real-hardware HIL certification.
+At the Wave 3A snapshot, Section 1 still had QUAL-07, FE-05 and HDR-01 open.
+The Wave 3B updates below supersede that snapshot; physical HIL remains open.
 
 ### Wave 3B — QUAL-07 implementation and cloud verification
 
@@ -52,6 +53,32 @@ jobs, including the mouse and warm-route state assertions. FE-05's binding
 defect is verified fixed in these environments. The frontend-only fix and its
 verification hooks form an independently revertible commit. The historical
 table/counts below remain a `b108697` snapshot, not current closure counts.
+
+### Wave 3B — native engine modules, not yet application closure
+
+NativeMediaDecoder, NativePlaceboRenderer and the Qt GL/Vulkan surface are real
+FFmpeg/libplacebo implementations. NativeVideoEngine now implements IVideoEngine
+with one decoder worker, generation-safe pause/seek/tracks/EOF/cancellation,
+bounded queues and real ordinary PipeWire PCM. The global 192 MiB/ten-frame
+lease follows AVFrame opaque_ref through actual av_frame_clone ownership, even
+after stop/reload. FFmpeg get_buffer2 rejects oversized buffers before allocation.
+Codec DPB/demux probe allocations are not whole-process memory certification.
+ASS events are bounded/deduplicated; uncached subtitle seeks exceeding a five
+second reconstruction window require mpv instead of silently missing dialogue.
+
+Local Qt 6.7.3/FFmpeg 6.1/libplacebo 6.338.2 tests pass: engine 554, decoder 796,
+buffers 2003 checks; all 14 CTest targets and retained legacy mpv pixel/state/
+pause/resize regression pass. Twenty open/stop cycles keep FD 5 to 5; real stalled
+HTTP cancellation takes about 110 ms. The engine scheduler's surface acknowledgement
+is an explicit fixture, not combined GPU/application end-to-end certification.
+Independent renderer and Qt surface tests exercise real software GPU pixels.
+The new engine ASan/UBSan/LSan Fast target still requires new-SHA cloud execution.
+
+HDR-01 remains open: the application is still default mpv, without native switch,
+runtime surface capability selection, controller/proxy lease routing or ordered
+fallback E2E. Native output is Rec.709/BT.1886/100 nits SDR, with real HDR10/HLG
+tone mapping; physical HDR/Dolby Vision RPU/FEL/hardware decode are not claimed.
+The former deferral is superseded, not a reason to leave a stub.
 
 ---
 

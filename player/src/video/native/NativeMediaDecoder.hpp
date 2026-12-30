@@ -1,6 +1,7 @@
 #pragma once
 
 #include "video/IVideoEngine.hpp"
+#include "NativePlaybackBuffers.hpp"
 
 #include <QByteArray>
 #include <QImage>
@@ -16,6 +17,7 @@ namespace luma {
 
 struct NativeVideoFrame {
     std::shared_ptr<AVFrame> frame;
+    std::shared_ptr<NativeFrameBudget::Lease> lease;
     double pts = 0.0;
     double duration = 0.0;
     uint64_t generation = 0;
@@ -23,6 +25,7 @@ struct NativeVideoFrame {
     size_t bytes = 0;
     QImage subtitle;
     QRect subtitleRect;
+    bool attachLease(std::shared_ptr<NativeFrameBudget::Lease> value);
 };
 
 struct NativeAudioChunk {
@@ -37,6 +40,7 @@ struct NativeMediaInfo {
     QVariantList subtitleTracks;
     QVariantList chapters;
     double duration = 0.0;
+    double audioStartPosition = 0.0;
     int audioTrack = -1;
     int subtitleTrack = -1;
     bool hasAudio = false;

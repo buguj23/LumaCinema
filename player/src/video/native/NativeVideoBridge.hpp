@@ -82,13 +82,24 @@ public:
     }
 
     bool reportRendered(uint64_t generation, uint64_t serial, VideoEngineKind kind) {
-        std::lock_guard lock(m_mutex);
-        if (generation != m_snapshot.generation || !m_snapshot.active) return false;
-        const bool becameReady = !m_renderReady;
-        m_engineKind = kind;
-        m_renderReady = true;
-        m_renderedSerial = serial;
+        std::function<void(uint64_t, uint64_t)> callback;
+        bool becameReady;
+        {
+            std::lock_guard lock(m_mutex);
+            if (generation != m_snapshot.generation || !m_snapshot.active) return false;
+            becameReady = !m_renderReady;
+            if (becameReady || serial != m_renderedSerial) callback = m_presented;
+            m_engineKind = kind;
+            m_renderReady = true;
+            m_renderedSerial = serial;
+        }
+        if (callback) callback(generation, serial);
         return becameReady;
+    }
+
+    void setPresentationCallback(std::function<void(uint64_t, uint64_t)> callback) {
+        std::lock_guard lock(m_mutex);
+        m_presented = std::move(callback);
     }
 
     VideoEngineKind engineKind() const {
@@ -110,6 +121,7 @@ private:
     mutable std::mutex m_mutex;
     NativeRenderSnapshot m_snapshot;
     std::function<void(uint64_t, const QString &)> m_failure;
+    std::function<void(uint64_t, uint64_t)> m_presented;
     VideoEngineKind m_engineKind = VideoEngineKind::PlaceboVulkanNative;
     bool m_renderReady = false;
     uint64_t m_renderedSerial = 0;

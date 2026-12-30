@@ -1,12 +1,15 @@
 #include "NativeMediaDecoder.hpp"
 
 #include <QFile>
+#include <QCryptographicHash>
+#include <QSet>
 #include <QUrl>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <set>
+#include <new>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -46,6 +49,21 @@ size_t frameBytes(const AVFrame *frame) {
 }
 
 void discardAssMessage(int, const char *, va_list, void *) {}
+struct FrameLeaseOwner {
+    std::shared_ptr<NativeFrameBudget::Lease> lease;
+};
+}
+
+bool NativeVideoFrame::attachLease(std::shared_ptr<NativeFrameBudget::Lease> value) {
+    if (!frame || !value || frame->opaque_ref) return false;
+    auto *owner = new (std::nothrow) FrameLeaseOwner{value};
+    if (!owner) return false;
+    auto *buffer = av_buffer_create(reinterpret_cast<uint8_t *>(owner), sizeof(*owner),
+        [](void *, uint8_t *data) { delete reinterpret_cast<FrameLeaseOwner *>(data); }, nullptr, AV_BUFFER_FLAG_READONLY);
+    if (!buffer) { delete owner; return false; }
+    frame->opaque_ref = buffer;
+    lease = std::move(value);
+    return true;
 }
 
 struct NativeMediaDecoder::State {
@@ -70,6 +88,25 @@ struct NativeMediaDecoder::State {
 
     bool fail(const QString &message) { error = message; return false; }
 
+    static int allocateVideoBuffer(AVCodecContext *context, AVFrame *frame, int flags) {
+        auto *state = static_cast<State *>(context->opaque);
+        if (state->cancelled.load(std::memory_order_acquire)) return AVERROR_EXIT;
+        if (frame->width < 1 || frame->height < 1 || frame->width > 8192 || frame->height > 8192) {
+            state->allocationRejected.store(true, std::memory_order_release);
+            return AVERROR(ENOMEM);
+        }
+        int width = frame->width;
+        int height = frame->height;
+        int alignment[AV_NUM_DATA_POINTERS]{};
+        avcodec_align_dimensions2(context, &width, &height, alignment);
+        const int bytes = av_image_get_buffer_size(static_cast<AVPixelFormat>(frame->format), width, height, 64);
+        if (bytes < 0 || static_cast<size_t>(bytes) > maxFrameBytes) {
+            state->allocationRejected.store(true, std::memory_order_release);
+            return AVERROR(ENOMEM);
+        }
+        return avcodec_default_get_buffer2(context, frame, flags);
+    }
+
     AVCodecContext *openCodec(int streamIndex) {
         const auto *parameters = format->streams[streamIndex]->codecpar;
         const auto *decoder = avcodec_find_decoder(parameters->codec_id);
@@ -80,6 +117,10 @@ struct NativeMediaDecoder::State {
         context->thread_count = 2;
         context->max_pixels = 8192LL * 8192;
         context->log_level_offset = 128;
+        if (context->codec_type == AVMEDIA_TYPE_VIDEO) {
+            context->opaque = this;
+            context->get_buffer2 = allocateVideoBuffer;
+        }
         if (result >= 0) result = avcodec_open2(context, decoder, nullptr);
         if (result < 0) {
             fail(QStringLiteral("FFmpeg decoder initialization: %1").arg(avError(result)));
@@ -126,6 +167,9 @@ struct NativeMediaDecoder::State {
         audioCodec = context;
         resampler = candidate;
         info.audioTrack = streamIndex;
+        const auto *stream = format->streams[streamIndex];
+        info.audioStartPosition = stream->start_time == AV_NOPTS_VALUE ? 0.0
+            : stream->start_time * av_q2d(stream->time_base) - origin;
         return true;
     }
 
@@ -143,6 +187,8 @@ struct NativeMediaDecoder::State {
         if (assTrack) ass_free_track(assTrack);
         assTrack = nullptr;
         subtitleBytes = 0;
+        subtitlePackets.clear();
+        subtitleHistoryPosition = 0.0;
         info.subtitleTrack = streamIndex;
         if (streamIndex < 0) return true;
         if (!assLibrary) {
@@ -169,6 +215,12 @@ struct NativeMediaDecoder::State {
 
     bool decodeSubtitle() {
         if (!subtitleCodec || !assTrack) return true;
+        QByteArray fingerprint = QCryptographicHash::hash(
+            QByteArrayView(reinterpret_cast<const char *>(packet->data), packet->size), QCryptographicHash::Sha256);
+        fingerprint.append(QByteArray::number(static_cast<qlonglong>(packet->pts))).append('/')
+            .append(QByteArray::number(static_cast<qlonglong>(packet->duration)));
+        if (subtitlePackets.contains(fingerprint)) return true;
+        if (subtitlePackets.size() >= 4096) return fail(QStringLiteral("Native subtitle packet history exceeds 4096 events"));
         AVSubtitle subtitle{};
         int produced = 0;
         const int result = avcodec_decode_subtitle2(subtitleCodec, &subtitle, &produced, packet);
@@ -197,6 +249,7 @@ struct NativeMediaDecoder::State {
             }
         }
         avsubtitle_free(&subtitle);
+        if (valid && produced) subtitlePackets.insert(std::move(fingerprint));
         return valid || fail(QStringLiteral("Native subtitle content/budget requires mpv"));
     }
 
@@ -246,6 +299,7 @@ struct NativeMediaDecoder::State {
     }
 
     std::atomic<bool> &cancelled;
+    std::atomic<bool> allocationRejected{false};
     SteadyClock::time_point deadline = SteadyClock::time_point::max();
     AVFormatContext *format = nullptr;
     AVCodecContext *videoCodec = nullptr;
@@ -269,6 +323,8 @@ struct NativeMediaDecoder::State {
     double audioNextPts = 0.0;
     uint64_t serial = 0;
     size_t subtitleBytes = 0;
+    QSet<QByteArray> subtitlePackets;
+    double subtitleHistoryPosition = 0.0;
 };
 
 NativeMediaDecoder::NativeMediaDecoder(std::atomic<bool> &cancelled) : m_state(std::make_unique<State>(cancelled)) {}
@@ -406,7 +462,9 @@ NativeMediaDecoder::Result NativeMediaDecoder::next(NativeVideoFrame &video, Nat
                 }
                 state.receiving = nullptr;
             } else if (result < 0) {
-                state.fail(QStringLiteral("Native frame decode: %1").arg(avError(result)));
+                state.fail(state.allocationRejected.load(std::memory_order_acquire)
+                    ? QStringLiteral("Native decoder frame allocation exceeds the 64 MiB/extent budget")
+                    : QStringLiteral("Native frame decode: %1").arg(avError(result)));
                 return Result::Error;
             } else if (state.receiving == state.videoCodec) {
                 video = {};
@@ -486,6 +544,13 @@ NativeMediaDecoder::Result NativeMediaDecoder::next(NativeVideoFrame &video, Nat
             state.fail(QStringLiteral("Native packet exceeds 8 MiB budget"));
             return Result::Error;
         }
+        if (state.packet->stream_index == state.videoIndex || state.packet->stream_index == state.info.audioTrack) {
+            const auto stamp = state.packet->dts == AV_NOPTS_VALUE ? state.packet->pts : state.packet->dts;
+            if (stamp != AV_NOPTS_VALUE) {
+                const double position = stamp * av_q2d(state.format->streams[state.packet->stream_index]->time_base) - state.origin;
+                if (std::isfinite(position)) state.subtitleHistoryPosition = std::max(state.subtitleHistoryPosition, position);
+            }
+        }
         if (state.packet->stream_index == state.videoIndex) codec = state.videoCodec;
         else if (state.packet->stream_index == state.info.audioTrack) codec = state.audioCodec;
         else if (state.packet->stream_index == state.info.subtitleTrack && !state.decodeSubtitle()) {
@@ -494,7 +559,12 @@ NativeMediaDecoder::Result NativeMediaDecoder::next(NativeVideoFrame &video, Nat
         if (codec) {
             const int sent = avcodec_send_packet(codec, state.packet);
             av_packet_unref(state.packet);
-            if (sent < 0) { state.fail(QStringLiteral("Native packet decode: %1").arg(avError(sent))); return Result::Error; }
+            if (sent < 0) {
+                state.fail(state.allocationRejected.load(std::memory_order_acquire)
+                    ? QStringLiteral("Native decoder frame allocation exceeds the 64 MiB/extent budget")
+                    : QStringLiteral("Native packet decode: %1").arg(avError(sent)));
+                return Result::Error;
+            }
             state.receiving = codec;
         } else av_packet_unref(state.packet);
     }
@@ -505,8 +575,13 @@ bool NativeMediaDecoder::seek(double seconds) {
     if (!state.format || !std::isfinite(seconds) || seconds < 0.0
         || seconds + state.origin > static_cast<double>(INT64_MAX / AV_TIME_BASE))
         return state.fail(QStringLiteral("Invalid native seek target"));
+    double anchor = seconds;
+    if (state.info.subtitleTrack >= 0 && seconds > state.subtitleHistoryPosition) {
+        anchor = state.subtitleHistoryPosition;
+        if (seconds - anchor > 5.0) return state.fail(QStringLiteral("Native forward subtitle seek beyond cached history requires mpv"));
+    }
     state.deadline = SteadyClock::now() + std::chrono::seconds(10);
-    const int64_t target = static_cast<int64_t>(std::llround((seconds + state.origin) * AV_TIME_BASE));
+    const int64_t target = static_cast<int64_t>(std::llround((anchor + state.origin) * AV_TIME_BASE));
     const int result = avformat_seek_file(state.format, -1, INT64_MIN, target, target, 0);
     state.deadline = SteadyClock::time_point::max();
     if (result < 0) return state.fail(QStringLiteral("Native seek: %1").arg(avError(result)));
@@ -517,11 +592,10 @@ bool NativeMediaDecoder::seek(double seconds) {
         swr_close(state.resampler);
         if (swr_init(state.resampler) < 0) return state.fail(QStringLiteral("Native resampler reset failed"));
     }
-    if (state.assTrack) ass_flush_events(state.assTrack);
-    state.subtitleBytes = 0;
     state.receiving = nullptr;
+    state.allocationRejected.store(false, std::memory_order_release);
     state.draining = state.videoDrained = state.audioDrained = state.resamplerDrained = false;
-    state.videoNextPts = state.audioNextPts = seconds;
+    state.videoNextPts = state.audioNextPts = anchor;
     av_packet_unref(state.packet);
     return true;
 }

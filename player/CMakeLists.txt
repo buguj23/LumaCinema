@@ -54,6 +54,8 @@ if(ENABLE_NATIVE_PLACEBO_ENGINE)
             src/video/native/NativePlaybackBuffers.hpp
             src/video/native/NativeAudioOutput.hpp
             src/video/native/NativeAudioOutput.cpp
+            src/video/native/NativeVideoEngine.hpp
+            src/video/native/NativeVideoEngine.cpp
             src/video/native/NativeVulkanContext.hpp
             src/video/native/NativeVulkanContext.cpp
             src/video/native/NativePlaceboRenderer.hpp
@@ -61,10 +63,17 @@ if(ENABLE_NATIVE_PLACEBO_ENGINE)
             src/video/native/NativeVulkanRing.hpp
             src/video/native/NativeVulkanRing.cpp
         )
+        set_target_properties(luma-native-video PROPERTIES AUTOMOC ON)
         target_include_directories(luma-native-video PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(luma-native-video PUBLIC Qt6::Core Qt6::Gui Qt6::Quick Qt6::OpenGL Qt6::Multimedia
             Vulkan::Vulkan luma-vulkan-lifecycle PkgConfig::NATIVE_PLACEBO PkgConfig::NATIVE_FFMPEG PkgConfig::NATIVE_ASS PkgConfig::PIPEWIRE)
         if(BUILD_TESTING)
+            add_executable(luma_native_engine_tests tests/native_engine_tests.cpp)
+            target_link_libraries(luma_native_engine_tests PRIVATE luma-native-video Qt6::Network)
+            add_test(NAME luma_native_engine_tests COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/tests/run_pipewire_test.py --output ${CMAKE_BINARY_DIR}/native-engine-evidence
+                --timeout 100 -- $<TARGET_FILE:luma_native_engine_tests>)
+            set_tests_properties(luma_native_engine_tests PROPERTIES TIMEOUT 120)
             add_executable(luma_native_audio_integration tests/native_audio_integration.cpp)
             target_link_libraries(luma_native_audio_integration PRIVATE luma-native-video)
             add_test(NAME luma_native_audio_integration COMMAND ${Python3_EXECUTABLE}

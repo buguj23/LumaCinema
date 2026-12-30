@@ -142,6 +142,21 @@ void testRejectedInputs(const QString &directory) {
     expect(!decoder.open(request), "Nested playlist rejected by demux whitelist");
 }
 
+void testAllocationBudget(const QString &directory) {
+    const QString oversized = directory + QStringLiteral("/oversized.mkv");
+    expect(makeFixture(oversized, {QStringLiteral("-vf"), QStringLiteral("scale=8192:3072:flags=neighbor"),
+        QStringLiteral("-frames:v"), QStringLiteral("1"), QStringLiteral("-pix_fmt"), QStringLiteral("bgr0"),
+        QStringLiteral("-an")}), "Real oversized RGB fixture encodes");
+    std::atomic<bool> cancelled{false};
+    luma::NativeMediaDecoder decoder(cancelled);
+    luma::MediaOpenRequest request;
+    request.targetUri = oversized;
+    expect(decoder.open(request), "Oversized fixture has an otherwise admitted real media header");
+    luma::NativeVideoFrame video;
+    luma::NativeAudioChunk audio;
+    expect(decoder.next(video, audio) == luma::NativeMediaDecoder::Result::Error
+        && decoder.error().contains(QStringLiteral("frame allocation exceeds")), "Decoder get_buffer2 rejects oversized allocation before default frame storage");
+}
 void testSubtitles(const QString &directory) {
     QFile subtitle(directory + QStringLiteral("/caption.srt"));
     expect(subtitle.open(QIODevice::WriteOnly), "Subtitle fixture writable");
@@ -191,6 +206,7 @@ int main(int argc, char **argv) {
     expect(makeFixture(resampled, {QStringLiteral("-ar"), QStringLiteral("44100")}), "44.1kHz audio fixture generated");
     if (QFile::exists(resampled)) testDecoder(resampled);
     testSubtitles(directory.path());
+    testAllocationBudget(directory.path());
     testClockAndBridge();
     testRejectedInputs(directory.path());
     std::cout << checks - failures << '/' << checks << " native decoder/clock checks passed\n";

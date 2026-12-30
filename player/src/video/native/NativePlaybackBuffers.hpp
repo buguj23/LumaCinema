@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -19,6 +20,7 @@ class NativeFrameBudget {
         size_t peakFrames = 0;
         size_t byteLimit;
         size_t frameLimit;
+        std::shared_ptr<const std::function<void()>> released;
         State(size_t bytes, size_t frames) : byteLimit(bytes), frameLimit(frames) {}
     };
 public:
@@ -36,17 +38,27 @@ public:
     public:
         Lease(std::shared_ptr<State> state, size_t bytes) : m_state(std::move(state)), m_bytes(bytes) {}
         ~Lease() {
-            std::lock_guard lock(m_state->mutex);
-            m_state->bytes -= m_bytes;
-            --m_state->frames;
+            std::shared_ptr<const std::function<void()>> released;
+            {
+                std::lock_guard lock(m_state->mutex);
+                m_state->bytes -= m_bytes;
+                --m_state->frames;
+                released = m_state->released;
+            }
+            if (released) (*released)();
         }
         Lease(const Lease &) = delete;
         Lease &operator=(const Lease &) = delete;
         bool shrinkTo(size_t bytes) {
-            std::lock_guard lock(m_state->mutex);
-            if (bytes > m_bytes) return false;
-            m_state->bytes -= m_bytes - bytes;
-            m_bytes = bytes;
+            std::shared_ptr<const std::function<void()>> released;
+            {
+                std::lock_guard lock(m_state->mutex);
+                if (bytes > m_bytes) return false;
+                m_state->bytes -= m_bytes - bytes;
+                m_bytes = bytes;
+                released = m_state->released;
+            }
+            if (released) (*released)();
             return true;
         }
     private:
@@ -76,6 +88,10 @@ public:
         std::lock_guard lock(m_state->mutex);
         return {m_state->bytes, m_state->frames, m_state->peakBytes, m_state->peakFrames,
                 m_state->byteLimit, m_state->frameLimit};
+    }
+    void setReleaseCallback(std::function<void()> callback) {
+        std::lock_guard lock(m_state->mutex);
+        m_state->released = callback ? std::make_shared<const std::function<void()>>(std::move(callback)) : nullptr;
     }
 private:
     std::shared_ptr<State> m_state;
