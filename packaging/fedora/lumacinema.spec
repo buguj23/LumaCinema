@@ -97,6 +97,8 @@ ALSA Exclusive output with managed CamillaDSP support, formula-verified
 4-gamut Oklab color
 processing, and a hardened Rust SQLite WAL media hub daemon.
 
+%debug_package
+
 %prep
 %autosetup -n LumaCinema-%{version}
 
@@ -167,6 +169,7 @@ dbus-run-session -- python3 tests/test_camilladsp_route.py \
 %doc README.md
 %{_bindir}/luma-cinema
 %{_bindir}/luma-hub
+%{_libdir}/lumacinema/libluma-placebo-libav.so*
 %dir %{_datadir}/lumacinema
 %{_datadir}/lumacinema/*
 %{_datadir}/applications/io.lumacinema.LumaCinema.desktop

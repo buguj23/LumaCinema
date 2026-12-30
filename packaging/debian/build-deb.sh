@@ -146,6 +146,17 @@ export QML_IMPORT_PATH="${QML2_IMPORT_PATH}"
 exec /usr/libexec/lumacinema/luma-cinema.bin "$@"
 WRAPPER
     chmod 0755 "${PKG_ROOT}/usr/bin/luma-cinema"
+    # The helper lives one directory below the wrapped executable. Its own
+    # RUNPATH resolves its dependencies, while this search path resolves its SONAME.
+    wrapper_runpath="\$ORIGIN/../../lib/lumacinema:\$ORIGIN/../../lib/lumacinema/qt6/lib"
+    if command -v patchelf >/dev/null 2>&1; then
+        patchelf --set-rpath "${wrapper_runpath}" "${PKG_ROOT}/usr/libexec/lumacinema/luma-cinema.bin"
+    elif command -v chrpath >/dev/null 2>&1; then
+        chrpath -r "${wrapper_runpath}" "${PKG_ROOT}/usr/libexec/lumacinema/luma-cinema.bin"
+    else
+        echo "[ERROR] Bundled Qt packaging requires patchelf or chrpath to set the private helper RUNPATH" >&2
+        exit 1
+    fi
     EXTRA_SHLIB_DIRS+=("-l${QT_DST}/lib")
 fi
 

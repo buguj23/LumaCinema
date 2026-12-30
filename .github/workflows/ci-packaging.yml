@@ -143,7 +143,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config g++ dpkg-dev lintian file desktop-file-utils appstream \
+            cmake ninja-build pkg-config g++ dpkg-dev lintian file desktop-file-utils appstream patchelf \
             libmpv-dev libpipewire-0.3-dev libasound2-dev libsqlite3-dev liburing-dev libdbus-1-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
