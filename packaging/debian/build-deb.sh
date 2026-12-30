@@ -205,6 +205,8 @@ if [[ -n "${QT_DST}" ]]; then
         fi
     done < <(find "${QT_DST}" -type f -print0)
     if [[ ${RECORD_QT_SDK_SOURCE} -eq 1 ]]; then
+        install -Dm0644 "${ROOT_DIR}/LICENSES/THIRD_PARTY/ICU-73.2-LICENSE.txt" \
+            "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/ICU-73.2-LICENSE.txt"
         python3 "${ROOT_DIR}/packaging/ci/qt-sdk-source.py" record "${PKG_ROOT}" usr/lib/lumacinema/qt6/lib
     fi
 fi

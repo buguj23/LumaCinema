@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
-"""Record the upstream source reference for the private Qt 6.7.3 runtime."""
+"""Record upstream source and license references for the private Qt SDK runtime."""
 
 import argparse
 import hashlib
 from pathlib import Path
 import re
+import subprocess
 
 
 VERSION = "6.7.3"
 SOURCE_URL = f"https://download.qt.io/archive/qt/6.7/{VERSION}/single/qt-everywhere-src-{VERSION}.tar.xz"
 SOURCE_SHA256 = "a3f1d257cbb14c6536585ffccf7c203ce7017418e1a0c2ed7c316c20c729c801"
 RECORD = Path("usr/share/doc/lumacinema/qt-sdk/SOURCE.txt")
+ICU_VERSION = "73.2"
+ICU_SOURCE_URL = "https://github.com/unicode-org/icu/releases/download/release-73-2/icu4c-73_2-src.tgz"
+ICU_SOURCE_SHA512 = ("76dd782db6205833f289d7eb68b60860dddfa3f614f0ba03fe7ec13117077f8210"
+                     "9f0dc1becabcdf4c8a9c628b94478ab0a46134bdb06f4302be55f74027ce62")
+ICU_LICENSE = Path("usr/share/licenses/lumacinema/third-party/ICU-73.2-LICENSE.txt")
+ICU_LICENSE_SHA256 = "f3005e195ff74d8812cc1f182a1c446fab678d70a10e3dada497585befee5416"
+ICU_RECORD = RECORD.with_name("ICU-SOURCE.txt")
 
 
 def source_record(libdir):
@@ -28,7 +36,42 @@ def source_record(libdir):
         f"Upstream Qt source: {SOURCE_URL}\n"
         f"Upstream Qt source SHA-256: {SOURCE_SHA256}\n"
         "Qt LGPL terms: /usr/share/licenses/lumacinema/LGPL-3.0-or-later.txt\n"
-        "This reference covers Qt source. ICU and other bundled dependencies are outside the scope of this record.\n"
+        "See ICU-SOURCE.txt for the ICU libraries shipped with this package.\n"
+    )
+
+
+def sha256_file(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def icu_record(libdir):
+    libdir = libdir.resolve()
+    libraries = {}
+    required = {f"libicu{component}.so.73" for component in ("data", "i18n", "uc")}
+    for path in sorted(libdir.glob("libicu*.so*")):
+        binary = path.resolve(strict=True)
+        if binary.parent != libdir or not re.fullmatch(r"libicu[a-z0-9]+\.so\.73\.2", binary.name):
+            raise ValueError(f"Unexpected ICU library in the private Qt SDK: {path} -> {binary}")
+        if binary not in libraries:
+            soname = binary.name.removesuffix(".2")
+            elf = subprocess.check_output(["readelf", "-d", binary], text=True)
+            if re.findall(r"\(SONAME\)[^\n]*\[([^]]+)\]", elf) != [soname]:
+                raise ValueError(f"ICU SONAME mismatch: {binary}")
+            if (libdir / soname).resolve(strict=True) != binary:
+                raise ValueError(f"ICU SONAME path does not select {binary}")
+            libraries[binary] = sha256_file(binary)
+            required.discard(soname)
+    if required:
+        raise ValueError(f"Missing ICU libraries required by QtCore: {', '.join(sorted(required))}")
+    return (
+        f"ICU version in Qt SDK: {ICU_VERSION}\n"
+        f"ICU upstream source: {ICU_SOURCE_URL}\n"
+        f"ICU upstream source SHA-512: {ICU_SOURCE_SHA512}\n"
+        f"ICU license: /{ICU_LICENSE}\n"
+        "This is the upstream release reference. Qt SDK build inputs may differ.\n"
+        "SHA-256 of packaged ICU libraries follows.\n"
+        + "".join(f"{digest}  {path.name}\n" for path, digest in sorted(libraries.items()))
     )
 
 
@@ -42,16 +85,19 @@ def main():
         license_path = args.root / "usr/share/licenses/lumacinema/LGPL-3.0-or-later.txt"
         if not license_path.stat().st_size:
             raise ValueError(f"Empty LGPL license text: {license_path}")
-        path = args.root / RECORD
-        expected = source_record(args.root / args.libdir)
-        if args.mode == "record":
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(expected, encoding="utf-8")
-        elif path.read_text(encoding="utf-8") != expected:
-            raise ValueError(f"Qt SDK source record does not match the packaged QtCore: {path}")
-    except (OSError, ValueError) as error:
+        if sha256_file(args.root / ICU_LICENSE) != ICU_LICENSE_SHA256:
+            raise ValueError(f"ICU license does not match the upstream text: {ICU_LICENSE}")
+        libdir = args.root / args.libdir
+        for relative, expected in ((RECORD, source_record(libdir)), (ICU_RECORD, icu_record(libdir))):
+            path = args.root / relative
+            if args.mode == "record":
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(expected, encoding="utf-8")
+            elif path.read_text(encoding="utf-8") != expected:
+                raise ValueError(f"SDK source record does not match packaged libraries: {path}")
+            print(f"Qt SDK source record ({args.mode}): {path}")
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Qt SDK source record: {error}\n")
-    print(f"Qt {VERSION} SDK source record ({args.mode}): {path}")
 
 
 if __name__ == "__main__":

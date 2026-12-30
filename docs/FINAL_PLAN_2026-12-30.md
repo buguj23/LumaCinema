@@ -16,7 +16,9 @@ Packaging 从校验过的成品清单读取 mpv、FFmpeg、libplacebo 和 libass
 
 现有的 tag 发布任务会先上传 Ubuntu 媒体源码归档和覆盖两份成品的 SHA-256 清单，再上传 AppImage。工作分支不触发发布，本轮没有创建 tag。Qt、ICU、其他传递库和 CamillaDSP 的完整对应源码交付，以及不同构建的兼容性实测仍待审阅。
 
-Ubuntu 24.04 `.deb` 和 AppImage 现附带 `usr/share/doc/lumacinema/qt-sdk/SOURCE.txt`。记录包含 Qt 6.7.3 官方源码下载地址及其公布的 SHA-256，以及随包 QtCore 的 SHA-256。CI 从已安装的 `.deb` 和解包的 AppImage 重新核对 QtCore 版本、文件摘要及 LGPL 文本是否存在。记录尚未覆盖 ICU、Qt 所捆绑的其他依赖或 Qt SDK 的发行构建材料。完整归档与 CI 验收待完成。
+Ubuntu 24.04 `.deb` 和 AppImage 现附带 `usr/share/doc/lumacinema/qt-sdk/SOURCE.txt`。记录包含 Qt 6.7.3 官方源码下载地址及其公布的 SHA-256，以及随包 QtCore 的 SHA-256。CI 从已安装的 `.deb` 和解包的 AppImage 重新核对 QtCore 版本、文件摘要及 LGPL 文本是否存在。
+
+这两个成品还附带 ICU 73.2 的上游许可原文和 `qt-sdk/ICU-SOURCE.txt`。CI 核对 QtCore 所需的三个 ICU 库、入包 ICU 库的 SONAME 与 SHA-256，以及随包许可文本。记录包含 ICU 上游发布源码地址及其公布的 SHA-512。Qt SDK 的发行构建材料和其他捆绑依赖仍待追溯。新模块的成品 CI 待验收。
 
 ## 2026-12-30 收尾检查点（阶段性暂停，`110284a` 4/4 CI 全绿）
 

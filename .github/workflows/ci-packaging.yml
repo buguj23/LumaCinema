@@ -556,6 +556,8 @@ jobs:
                 AppDir/usr/lib/libc.so* AppDir/usr/lib/libm.so* AppDir/usr/lib/libpthread.so*
 
           python3 packaging/appimage/media-provenance.py record AppDir
+          install -Dm0644 LICENSES/THIRD_PARTY/ICU-73.2-LICENSE.txt \
+            AppDir/usr/share/licenses/lumacinema/third-party/ICU-73.2-LICENSE.txt
           python3 packaging/ci/qt-sdk-source.py record AppDir usr/lib
 
           curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
