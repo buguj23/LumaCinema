@@ -272,6 +272,7 @@ qt_add_executable(luma-cinema
     src/verify/VerificationServer.hpp
     src/verify/VerificationServer.cpp
 )
+set_target_properties(luma-cinema PROPERTIES INSTALL_RPATH "")
 
 set_source_files_properties(qml/theme/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 add_dependencies(luma-cinema luma_vector_icons)

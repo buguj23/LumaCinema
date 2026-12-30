@@ -57,7 +57,7 @@ BuildRequires:  wireplumber
 %endif
 Requires:       qt6-wayland
 Requires:       qt6-declarative-imports
-Requires:       hicolor-icon-theme
+Requires:       hicolor-icon-theme >= 0.17
 Recommends:     pipewire
 Recommends:     ffmpeg
 Recommends:     libsecret-tools
@@ -92,7 +92,7 @@ Recommends:     libsecret
 
 %description
 LumaCinema is a Linux-first Wayland/Vulkan HDR cinema player and local media
-library combining Qt 6 Quick, libmpv, PipeWire + ALSA Exclusive audiophile
+library combining Qt 6 Quick, the mpv client library, PipeWire + ALSA Exclusive
 output with managed CamillaDSP support, formula-verified 4-gamut Oklab color
 processing, and a hardened Rust SQLite WAL media hub daemon.
 
@@ -126,6 +126,7 @@ install -Dm0644 luma-hub.service %{buildroot}%{_userunitdir}/luma-hub.service
 %if %{with bundled_camilladsp}
 test -x "${LUMA_CAMILLADSP_BIN:?Set LUMA_CAMILLADSP_BIN to the built companion}"
 install -Dm0755 "${LUMA_CAMILLADSP_BIN}" %{buildroot}%{_libexecdir}/lumacinema/luma-camilladsp
+strip --strip-unneeded %{buildroot}%{_libexecdir}/lumacinema/luma-camilladsp
 for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
     notice_path="$(dirname "${LUMA_CAMILLADSP_BIN}")/${notice}"
     if [ ! -s "${notice_path}" ]; then

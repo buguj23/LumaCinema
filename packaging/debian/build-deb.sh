@@ -177,6 +177,18 @@ if [[ ${#ELFS[@]} -eq 0 ]]; then
 fi
 
 for elf in "${ELFS[@]}"; do
+    strip --strip-unneeded "$elf"
+done
+if [[ -n "${QT_DST}" ]]; then
+    while IFS= read -r -d '' qt_file; do
+        if file -b "$qt_file" | grep -q "ELF "; then
+            strip --strip-unneeded "$qt_file"
+            chmod 0644 "$qt_file"
+        fi
+    done < <(find "${QT_DST}" -type f -print0)
+fi
+
+for elf in "${ELFS[@]}"; do
     ldd_env_path="${QT_DST:+${QT_DST}/lib}"
     if [[ -n "${ldd_env_path}" ]]; then
         ldd_out="$(LD_LIBRARY_PATH="${ldd_env_path}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" ldd "$elf")"
@@ -214,6 +226,14 @@ if command -v dpkg-shlibdeps >/dev/null 2>&1; then
         echo "[ERROR] dpkg-shlibdeps produced empty shlibs:Depends" >&2
         exit 1
     fi
+fi
+
+if [[ -n "${CAMILLADSP_BIN}" ]]; then
+    mkdir -p "${PKG_ROOT}/usr/share/lintian/overrides"
+    printf '%s\n' \
+        'lumacinema: embedded-library libyaml [usr/libexec/lumacinema/luma-camilladsp]' \
+        > "${PKG_ROOT}/usr/share/lintian/overrides/lumacinema"
+    chmod 0644 "${PKG_ROOT}/usr/share/lintian/overrides/lumacinema"
 fi
 
 INSTALLED_KB="$(du -sk "${PKG_ROOT}/usr" | awk '{print $1}')"
@@ -258,8 +278,10 @@ EOF
 Files: usr/share/lumacinema/shaders/presets/*
 Copyright: Upstream GLSL shader authors (see /usr/share/licenses/lumacinema/UPSTREAM_LICENSES.md)
 License: MIT and LGPL-3.0-or-later
- Full LGPL-3.0-or-later text is installed at:
-  /usr/share/licenses/lumacinema/LGPL-3.0-or-later.txt
+ On Debian systems, the LGPL version 3 is installed at
+ /usr/share/common-licenses/LGPL-3 and the incorporated GPL version 3 at
+ /usr/share/common-licenses/GPL-3. The complete bundled license text and
+ per-preset authors are also in /usr/share/licenses/lumacinema/.
 EOF
     if [[ -n "${CAMILLADSP_BIN}" ]]; then
         cat <<'EOF'

@@ -398,7 +398,7 @@ jobs:
           '
       - name: Lint Flatpak manifest against Flathub rules (strict with narrow CI exceptions)
         run: |
-          flatpak run --command=flatpak-builder-lint org.flatpak.Builder \
+          flatpak-builder-lint \
             --exceptions --user-exceptions packaging/flatpak/flathub-lint-exceptions.json \
             manifest packaging/flatpak/io.lumacinema.LumaCinema.yml
       - name: Build Flatpak bundle
@@ -408,9 +408,10 @@ jobs:
           bundle: LumaCinema-x86_64.flatpak
           repository-name: flathub
           repository-url: https://dl.flathub.org/repo/flathub.flatpakrepo
+          repo-dir: repo
       - name: Lint built Flatpak repository (strict with narrow CI exceptions)
         run: |
-          flatpak run --command=flatpak-builder-lint org.flatpak.Builder \
+          flatpak-builder-lint \
             --exceptions --user-exceptions packaging/flatpak/flathub-lint-exceptions.json \
             repo repo
       - name: Smoke-test inside Flatpak sandbox (Landlock /app + shaders + probe-only self-test)
