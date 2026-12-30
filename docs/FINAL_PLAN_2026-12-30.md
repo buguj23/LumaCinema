@@ -2,7 +2,7 @@
 
 ## P2-04 无 native 开发包的 CI 构建
 
-Fast 的 native OFF 任务使用 Ubuntu 的 libmpv2 运行库，并从同版本 libmpv-dev 发行包提取真实公开头文件。任务在配置前检查系统包与 pkg-config，确认 FFmpeg、libplacebo、libass 的相关开发依赖不可用。工作流保留完整构建、CTest、ELF 依赖断言和播放器自检，并归档系统包清单。此变更的云端验证待确认。
+Fast 的 native OFF 任务使用 Ubuntu 的 libmpv2 运行库，并从同版本 libmpv-dev 发行包提取真实公开头文件。任务在配置前检查系统包与 pkg-config，确认 FFmpeg、libplacebo、libass 的相关开发依赖不可用。工作流保留完整构建、CTest、ELF 依赖断言和播放器自检，并归档系统包清单。Ubuntu 24.04 / Qt 6.12.1 上，提交 1934a66 的 native OFF 任务已完成依赖隔离检查、全量构建、全部注册的 CTest、ELF 依赖检查及播放器自检，系统包清单已归档。[Fast CI 任务 163595457235](https://github.com/buguj23/LumaCinema/actions/runs/52847153774/job/163595457235)
 
 ## P2-05 AppImage 媒体库来源记录
 
