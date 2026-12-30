@@ -6,7 +6,9 @@
 
 来源记录提交 a2924ab 已通过 Packaging。成品来源校验和 Debian 13、Fedora 42 启动检查均通过。[GitHub Actions 52812046181](https://github.com/buguj23/LumaCinema/actions/runs/52812046181)
 
-成品校验现增加 libmpv 加载路径检查。解包后先用默认设置启动 AppRun，再通过 LD_LIBRARY_PATH 指定装有同一真实 ELF 副本的目录。两次启动分别要求动态加载器初始化包内副本和指定目录副本。新增检查的 CI 结果待确认。完整对应源码归档、Qt、ICU 和其他传递库的逐项溯源，以及不同构建的兼容性实测仍待验收。
+成品校验现增加 libmpv 加载路径检查。解包后先用默认设置启动 AppRun，再通过 LD_LIBRARY_PATH 指定装有同一真实 ELF 副本的目录。两次启动分别要求动态加载器初始化包内副本和指定目录副本。提交 c7fd29c 的 AppImage 任务已通过，成品的来源清单、libmpv 加载顺序和 Debian 13、Fedora 42 启动均通过检查。[GitHub Actions 52828526851](https://github.com/buguj23/LumaCinema/actions/runs/52828526851)
+
+完整对应源码归档、Qt、ICU 和其他传递库的逐项溯源，以及不同构建的兼容性实测仍待验收。
 
 ## 2026-12-30 收尾检查点（阶段性暂停，`110284a` 4/4 CI 全绿）
 
