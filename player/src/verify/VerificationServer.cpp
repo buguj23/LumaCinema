@@ -12,7 +12,6 @@
 #include <QJsonDocument>
 #include <QPointer>
 #include <QTimer>
-#include <QLocalSocket>
 #include <QMouseEvent>
 #include <QQuickItem>
 #include <QQuickWindow>
@@ -20,13 +19,10 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
-#include <memory>
 
 namespace luma {
 
 namespace {
-
-constexpr qint64 kMaxVerifyLineBytes = 1024 * 1024; // 1 MiB cap per IPC client buffer
 
 double srgbToLinear(double s) {
     return (s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4);
@@ -77,7 +73,10 @@ VerificationServer::VerificationServer(MpvPlayerController *player,
                                        bool enabled,
                                        const QString &socketPath,
                                        QObject *parent)
-    : QObject(parent), m_player(player), m_enabled(enabled) {
+    : QObject(parent), m_player(player),
+      m_server([this](const QString &method, const QJsonObject &params) {
+          return handleRequest(method, params);
+      }), m_enabled(enabled) {
     QString outDir = qEnvironmentVariable("LUMA_VERIFY_OUT_DIR");
     if (outDir.isEmpty()) {
         outDir = UrlSanitizer::privateRuntimeDir() + QStringLiteral("/lumacinema-verify");
@@ -93,9 +92,6 @@ VerificationServer::VerificationServer(MpvPlayerController *player,
     } else {
         m_socketPath = UrlSanitizer::privateRuntimeDir() + QStringLiteral("/lumacinema-verify.sock");
     }
-
-    m_server.setSocketOptions(QLocalServer::UserAccessOption);
-    connect(&m_server, &QLocalServer::newConnection, this, &VerificationServer::onNewConnection);
 }
 
 VerificationServer::~VerificationServer() {
@@ -131,51 +127,6 @@ void VerificationServer::setWindow(QQuickWindow *window) {
             Qt::QueuedConnection);
     if (QGuiApplication::platformName() == QStringLiteral("offscreen")) {
         QTimer::singleShot(150, this, &VerificationServer::startListening);
-    }
-}
-
-void VerificationServer::onNewConnection() {
-    while (QLocalSocket *sock = m_server.nextPendingConnection()) {
-        auto readBuf = std::make_shared<QByteArray>();
-        connect(sock, &QLocalSocket::readyRead, this, [this, sock, readBuf]() {
-            readBuf->append(sock->readAll());
-            if (readBuf->size() > kMaxVerifyLineBytes) {
-                sock->write("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request exceeds 1 MiB limit\"}}\n");
-                sock->flush();
-                sock->disconnectFromServer();
-                readBuf->clear();
-                return;
-            }
-            while (true) {
-                const int nl = readBuf->indexOf('\n');
-                if (nl < 0) break;
-                const QByteArray line = readBuf->left(nl).trimmed();
-                readBuf->remove(0, nl + 1);
-                if (line.isEmpty()) continue;
-
-                QJsonParseError err{};
-                const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
-                QJsonObject resp;
-                resp[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
-
-                if (err.error != QJsonParseError::NoError || !doc.isObject()) {
-                    resp[QStringLiteral("error")] = QJsonObject{{QStringLiteral("code"), -32700},
-                                                                {QStringLiteral("message"), QStringLiteral("Invalid JSON")}};
-                } else {
-                    const QJsonObject req = doc.object();
-                    resp[QStringLiteral("id")] = req.value(QStringLiteral("id"));
-                    const QString method = req.value(QStringLiteral("method")).toString();
-                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
-                    resp[QStringLiteral("result")] = handleRequest(method, params);
-                }
-
-                QByteArray out = QJsonDocument(resp).toJson(QJsonDocument::Compact);
-                out.append('\n');
-                sock->write(out);
-                sock->flush();
-            }
-        });
-        connect(sock, &QLocalSocket::disconnected, sock, &QLocalSocket::deleteLater);
     }
 }
 
@@ -269,6 +220,8 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             {QStringLiteral("pssMB"), static_cast<double>(st.pssKB) / 1024.0},
             {QStringLiteral("threads"), st.threads},
             {QStringLiteral("fdCount"), st.fdCount},
+            {QStringLiteral("verificationClientsActive"), m_server.activeClientCount()},
+            {QStringLiteral("verificationClientLimit"), m_server.limits().clients},
             {QStringLiteral("engineActive"), m_player ? m_player->engineActive() : false},
         };
         if (m_player) {

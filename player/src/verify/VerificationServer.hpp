@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QJsonObject>
-#include <QLocalServer>
 #include <QObject>
 #include <QPointer>
 #include <QQuickWindow>
@@ -9,6 +8,7 @@
 #include <qqmlregistration.h>
 
 #include "core/QmlSingletonSupport.hpp"
+#include "verify/VerificationTransport.hpp"
 
 #include <functional>
 
@@ -45,9 +45,6 @@ signals:
     void uiOverlayRequested(const QString &overlay, bool visible);
     void uiThemeRequested(const QString &themeMode);
 
-private slots:
-    void onNewConnection();
-
 private:
     QJsonObject handleRequest(const QString &method, const QJsonObject &params);
     QJsonObject captureCompositedFrame(const QJsonObject &params);
@@ -55,7 +52,7 @@ private:
     MpvPlayerController *m_player = nullptr;
     QPointer<QQuickWindow> m_window;
     std::function<QJsonObject()> m_pipelineProvider;
-    QLocalServer m_server;
+    VerificationTransport m_server;
     QString m_socketPath;
     QString m_sandboxDir;
     bool m_enabled = false;

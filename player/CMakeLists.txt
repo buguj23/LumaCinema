@@ -271,6 +271,8 @@ qt_add_executable(luma-cinema
     src/audio/TicketAudioPlayer.cpp
     src/verify/VerificationServer.hpp
     src/verify/VerificationServer.cpp
+    src/verify/VerificationTransport.hpp
+    src/verify/VerificationTransport.cpp
 )
 set_target_properties(luma-cinema PROPERTIES INSTALL_RPATH "")
 
@@ -495,6 +497,17 @@ if(BUILD_TESTING OR LUMA_BUILD_AUDIO_PROBE)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(luma_verification_transport_tests
+        tests/verification_transport_tests.cpp
+        src/verify/VerificationTransport.cpp)
+    target_include_directories(luma_verification_transport_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(luma_verification_transport_tests PRIVATE Qt6::Core Qt6::Network)
+    target_compile_options(luma_verification_transport_tests PRIVATE -Wall -Wextra ${LUMA_SANITIZER_FLAGS})
+    if(LUMA_SANITIZER_FLAGS)
+        target_link_options(luma_verification_transport_tests PRIVATE ${LUMA_SANITIZER_FLAGS})
+    endif()
+    add_test(NAME luma_verification_transport_tests COMMAND luma_verification_transport_tests)
+
     add_executable(luma_video_surface_integration
         tests/video_surface_integration.cpp
         src/display/VideoViewportItem.hpp

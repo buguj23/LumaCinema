@@ -153,13 +153,18 @@ jobs:
           cmake --preset asan-ubsan \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-      - name: Build luma_nvof and luma_unit_tests
-        run: cmake --build --preset asan-ubsan --target luma_nvof luma_unit_tests -j"$(nproc)"
+      - name: Build NVOF and sanitizer test targets
+        run: cmake --build --preset asan-ubsan --target luma_nvof luma_unit_tests luma_verification_transport_tests -j"$(nproc)"
       - name: Run unit tests under ASan/UBSan
         env:
           ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1'
           UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
         run: ctest --test-dir build-asan -R luma_unit_tests --output-on-failure
+      - name: Run verification transport tests under ASan/UBSan/LSan
+        env:
+          ASAN_OPTIONS: 'detect_leaks=1:halt_on_error=1'
+          UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
+        run: ctest --test-dir build-asan -R '^luma_verification_transport_tests$' --output-on-failure
 
   lint-static:
     name: Color Math, Scripts, D-Bus Mocks & Packaging Lint

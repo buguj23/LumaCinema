@@ -20,6 +20,20 @@ Wave 3A changes are now committed on `refactor/bottom-layer-v2` (see `git log` a
 
 Still open from Section 1: `QUAL-07` (VerificationServer client cap/idle timeout), `FE-05` (SettingsView activeSection binding), `HDR-01` (deferred native libplacebo boundary), plus real-hardware HIL certification.
 
+### Wave 3B — QUAL-07 implementation, cloud verification pending
+
+`VerificationServer` now uses the real `VerificationTransport` with 16-client
+admission, bounded individual input/output buffers, 16 requests per event turn,
+and absolute partial-request/write deadlines plus valid-request idle renewal.
+The standalone real Unix-socket regression covers fragmentation, batched frames,
+fair yielding, malformed-input leases, slow readers, reentrant shutdown, and
+40 connect/disconnect cycles (FD 6 to 6). Local Qt Core/Network 6.4 driver:
+359 checks pass, including ASan/UBSan. This isolated older Qt build is not whole
+player certification. Local LSan cannot suspend threads under container seccomp
+(ptrace errno 1); the new Fast CTest explicitly enables LSan in GitHub Actions.
+Do not count cloud closure until its new-SHA run succeeds. The original table
+and summary counts remain a historical `b108697` snapshot.
+
 ---
 
 ## 1. Actionable Escalations for Wave 3B (Genuinely Open / Partially Fixed P0 & P1 Defects at `b108697`)
