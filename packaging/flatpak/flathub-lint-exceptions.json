@@ -1,5 +1,5 @@
 {
-  "io.lumacinema.LumaCinema": [
+  "io.github.buguj23.LumaCinema": [
     "module-luma-hub-source-dir-not-allowed",
     "module-luma-cinema-source-dir-not-allowed",
     "appstream-external-screenshot-url",

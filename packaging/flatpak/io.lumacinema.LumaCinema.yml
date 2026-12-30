@@ -1,29 +1,19 @@
 # Flathub-ready Flatpak Manifest for LumaCinema
-# Runtime: org.kde.Platform//6.9 (Freedesktop 24.08 base + Qt 6.9 + GuiPrivate + PipeWire + Wayland)
-# Note: When upgrading to org.kde.Platform//6.10 (Freedesktop 25.08), replace
-# `org.freedesktop.Platform.ffmpeg-full` with auto-downloaded `org.freedesktop.Platform.codecs-extra`.
+# Runtime: org.kde.Platform//6.12 (Freedesktop 26.08 base + Qt 6.12 + GuiPrivate + PipeWire + Wayland)
 #
 # Offline Cargo build:
 #   In CI / Flathub submission, generate offline vendor crates beforehand (`cargo vendor` -> `.cargo/config.toml`,
 #   or `flatpak-cargo-generator hub/Cargo.lock -o cargo-sources.json`) so build-options require ZERO network access.
-app-id: io.lumacinema.LumaCinema
+app-id: io.github.buguj23.LumaCinema
 runtime: org.kde.Platform
-runtime-version: "6.9"
+runtime-version: "6.12"
 sdk: org.kde.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
 command: luma-cinema
-
-add-extensions:
-  org.freedesktop.Platform.ffmpeg-full:
-    version: "24.08"
-    directory: lib/ffmpeg
-    add-ld-path: .
-    autodelete: false
-    no-autodownload: false
-
-cleanup-commands:
-  - mkdir -p /app/lib/ffmpeg
+rename-desktop-file: io.lumacinema.LumaCinema.desktop
+rename-appdata-file: io.lumacinema.LumaCinema.metainfo.xml
+rename-icon: io.lumacinema.LumaCinema
 
 finish-args:
   - --share=ipc

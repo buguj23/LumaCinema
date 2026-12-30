@@ -1,5 +1,23 @@
 # Bottom-layer framework verification
 
+## Cloud continuation and current mandate (December 30)
+
+The user resumed cloud development and explicitly requests an experimental native
+FFmpeg/libplacebo second engine, default off with the existing mpv path retained.
+The final-handoff and deferred-engine sections below are historical snapshots,
+not the current stop instruction. See HANDOFF_2026-12-30.md §0 for live status.
+At bb20b73, Fast 52656677840 (all seven jobs, including transport LSan) and
+Headless 52656677800 pass. Packaging 52656677836 fails for missing companion
+runtime libraries on cache hits and a deprecated Flatpak runtime/unowned ID.
+The current packaging correction retains every strict lint/test gate.
+KDE's maintained qt6.12 SDK manifest declares the Freedesktop 26.08 base and
+inherits codecs-extra:
+https://github.com/KDE/flatpak-kde-runtime/blob/qt6.12/org.kde.Sdk.json.in .
+The public Flathub org.kde.Sdk/x86_64/6.12 ref resolves to
+5cf4fed44bfcc5ee8ad6c23b9668011c8fabf072fe49d15fa3293a5d539220d7.
+No kde-6.12 image is listed in flathub-infra/actions-images; use the maintained
+builder-lint base with explicit SDK installation rather than inventing a tag.
+
 ## Final handoff checkpoint (December 30)
 
 The latest user instruction stops new feature development and requests only a

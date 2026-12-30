@@ -334,7 +334,7 @@ int main(int argc, char *argv[]) {
 
     app.setApplicationName(QStringLiteral("LumaCinema"));
     app.setOrganizationName(QStringLiteral("LumaCinema"));
-    app.setDesktopFileName(QStringLiteral("io.lumacinema.LumaCinema"));
+    app.setDesktopFileName(qEnvironmentVariable("FLATPAK_ID", QStringLiteral("io.lumacinema.LumaCinema")));
     app.setApplicationVersion(QStringLiteral(LUMA_APP_VERSION));
 
     const QString sansFont = pickInstalledFont(
