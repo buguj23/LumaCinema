@@ -753,11 +753,27 @@ Item {
                                     Text { text: "实验性 FFmpeg + libplacebo 引擎"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
                                     Text { text: Player.nativeVideoEngineReason; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                                     Text {
-                                        visible: Player.nativeVideoEngineDiagnostics.selected
+                                        readonly property var diagnostics: Player.nativeVideoEngineDiagnostics
+                                        visible: diagnostics.selected === true
                                         text: {
-                                            var playback = Player.nativeVideoEngineDiagnostics.playback || {}
-                                            return "输出 " + String(playback.outputColorSpace || "unknown")
-                                                + " · HDR 扫描输出 " + (playback.physicalHdrActive ? "active" : "inactive")
+                                            if (!diagnostics.active)
+                                                return "等待原生引擎呈现画面"
+
+                                            const media = Player.mediaInfo
+                                            const playback = diagnostics.playback || {}
+                                            let source = "未知"
+                                            if (media.nativeCpuDecode === true) {
+                                                if (media.gamma === "pq")
+                                                    source = "HDR (PQ)"
+                                                else if (media.gamma === "hlg")
+                                                    source = "HDR (HLG)"
+                                                else if (media.isHdr === false)
+                                                    source = "SDR"
+                                            }
+                                            const output = playback.outputColorSpace === "rec709_bt1886_100nits_sdr"
+                                                ? "SDR (Rec.709 / BT.1886 / 100 nits)"
+                                                : String(playback.outputColorSpace || "未知")
+                                            return "片源 " + source + " · 输出 " + output
                                         }
                                         color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10; width: parent.width; wrapMode: Text.Wrap
                                     }
