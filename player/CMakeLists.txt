@@ -116,9 +116,9 @@ if(ENABLE_NATIVE_PLACEBO_ENGINE)
                 ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;QT_QPA_PLATFORM=xcb")
             add_test(NAME luma_native_color_controls COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_SOURCE_DIR}/tests/run_xvfb_test.py --xvfb ${LUMA_XVFB_EXECUTABLE}
-                --timeout 100 -- ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/native_color_controls.py
+                --timeout 140 -- ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/native_color_controls.py
                 --player $<TARGET_FILE:luma-cinema> --output ${CMAKE_BINARY_DIR}/native-color-evidence)
-            set_tests_properties(luma_native_color_controls PROPERTIES TIMEOUT 120)
+            set_tests_properties(luma_native_color_controls PROPERTIES TIMEOUT 160)
         endif()
         message(STATUS "Native FFmpeg/libplacebo dependencies found; runtime experiment remains default off")
     else()

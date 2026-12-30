@@ -18,7 +18,7 @@ Rgb = tuple[int, int, int]
 Bars = tuple[Rgb, ...]
 
 
-def create_hdr_fixture(path: Path) -> None:
+def create_hdr_fixture(path: Path, transfer: str = "smpte2084") -> None:
     width = 320
     height = 180
     bars = (
@@ -35,14 +35,14 @@ def create_hdr_fixture(path: Path) -> None:
             "-f", "rawvideo", "-pixel_format", "yuv444p10le",
             "-video_size", f"{width}x{height}", "-framerate", "8", "-i", "pipe:",
             # FFmpeg can initialize the encoder's color fields from the first
-            # filtered frame. Tag the raw PQ samples before they reach FFV1.
+            # filtered frame. Tag the raw samples before they reach FFV1.
             "-vf", (
                 "loop=loop=159:size=1:start=0,"
                 "setparams=range=limited:color_primaries=bt2020:"
-                "color_trc=smpte2084:colorspace=bt2020nc"
+                f"color_trc={transfer}:colorspace=bt2020nc"
             ), "-threads", "1",
             "-c:v", "ffv1", "-color_primaries", "bt2020",
-            "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
+            "-color_trc", transfer, "-colorspace", "bt2020nc",
             "-color_range", "tv", str(path),
         ],
         input=frame, check=True, timeout=30,
@@ -93,8 +93,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="luma-native-color-") as temporary:
         directory = Path(temporary)
         media = directory / "pq-color-bars.mkv"
+        hlg_media = directory / "hlg-color-bars.mkv"
         verify_socket = directory / "verify.sock"
         create_hdr_fixture(media)
+        create_hdr_fixture(hlg_media, "arib-std-b67")
         environment = os.environ.copy()
         environment.update(
             DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={directory / 'no-system-bus'}",
@@ -144,29 +146,32 @@ def main() -> int:
                     command("pause")
                     wait_for(lambda: command("status").get("paused"), "paused playback", 5)
 
-                report = pipeline()
-                video = report["video"]
-                native = video.get("nativeEngine", {})
-                source = {key: video.get(key) for key in ("codec", "pixFmt", "bitDepth", "hdrFormat", "outputTransfer")}
-                source["sourceColor"] = native.get("playback", {}).get("sourceColor")
-                source["sceneGraphFrameColor"] = native.get("renderSettings", {}).get("sceneGraphFrameColor")
-                pq_color = {"primaries": "bt2020", "transfer": "smpte2084", "matrix": "bt2020nc", "range": "tv"}
-                print(f"Native color pipeline {json.dumps(source, sort_keys=True)}", flush=True)
-                expected = {"codec": "ffv1", "pixFmt": "yuv444p10le", "bitDepth": 10,
-                            "hdrFormat": "HDR10", "outputTransfer": "bt.1886",
-                            "sourceColor": pq_color, "sceneGraphFrameColor": pq_color}
-                if source != expected:
-                    raise AssertionError(f"Unexpected native color pipeline {source!r}, expected {expected!r}")
+                def check_source(report: dict, hdr_format: str, color: dict) -> dict:
+                    video = report["video"]
+                    native = video.get("nativeEngine", {})
+                    source = {key: video.get(key) for key in ("codec", "pixFmt", "bitDepth", "hdrFormat", "outputTransfer")}
+                    source["sourceColor"] = native.get("playback", {}).get("sourceColor")
+                    source["sceneGraphFrameColor"] = native.get("renderSettings", {}).get("sceneGraphFrameColor")
+                    print(f"Native color pipeline {json.dumps(source, sort_keys=True)}", flush=True)
+                    expected = {"codec": "ffv1", "pixFmt": "yuv444p10le", "bitDepth": 10,
+                                "hdrFormat": hdr_format, "outputTransfer": "bt.1886",
+                                "sourceColor": color, "sceneGraphFrameColor": color}
+                    if source != expected:
+                        raise AssertionError(f"Unexpected native color pipeline {source!r}, expected {expected!r}")
 
-                display = report.get("displayColor", {})
-                if (display.get("effectiveTargetPrimaries") != "bt.709"
-                        or display.get("transfer") != "bt.1886"
-                        or display.get("hdrPassThroughActive") is not False):
-                    raise AssertionError(f"Unexpected native SDR target in display diagnostics: {display!r}")
+                    display = report.get("displayColor", {})
+                    if (display.get("effectiveTargetPrimaries") != "bt.709"
+                            or display.get("transfer") != "bt.1886"
+                            or display.get("hdrPassThroughActive") is not False):
+                        raise AssertionError(f"Unexpected native SDR target in display diagnostics: {display!r}")
+                    return source
+
+                pq_color = {"primaries": "bt2020", "transfer": "smpte2084", "matrix": "bt2020nc", "range": "tv"}
+                source = check_source(pipeline(), "HDR10", pq_color)
 
                 last_render_settings: dict = {}
 
-                def capture(name: str, *, tone: str, gamut: str) -> tuple[Bars, bool]:
+                def capture(name: str, *, tone: str, gamut: str, color: dict) -> tuple[Bars, bool]:
                     nonlocal last_render_settings
                     before = native_state().get("renderSettings", {})
                     response = call("capture_composited_frame", {"filename": f"{name}.png"})
@@ -182,8 +187,8 @@ def main() -> int:
                         and before.get("requestedRevision") == revision
                         and before.get("sceneGraphRevision") == revision
                         and last_render_settings.get("sceneGraphRevision") == revision
-                        and before.get("sceneGraphFrameColor") == pq_color
-                        and last_render_settings.get("sceneGraphFrameColor") == pq_color
+                        and before.get("sceneGraphFrameColor") == color
+                        and last_render_settings.get("sceneGraphFrameColor") == color
                         and last_render_settings.get("requestedToneMapping") == tone
                         and last_render_settings.get("requestedGamutMapping") == gamut
                     )
@@ -206,6 +211,7 @@ def main() -> int:
                     *,
                     tone: str = "spline",
                     gamut: str = "perceptual",
+                    frame_color: dict | None = None,
                     stable_for: float = 0,
                 ) -> Bars:
                     last_pixels: Bars = ()
@@ -214,7 +220,9 @@ def main() -> int:
 
                     def sample() -> Bars | None:
                         nonlocal last_pixels, stable_pixels, stable_since
-                        last_pixels, settings_match = capture(name, tone=tone, gamut=gamut)
+                        last_pixels, settings_match = capture(
+                            name, tone=tone, gamut=gamut, color=pq_color if frame_color is None else frame_color,
+                        )
                         if not settings_match or not matches(last_pixels):
                             stable_pixels = ()
                             return None
@@ -278,12 +286,35 @@ def main() -> int:
                 command("gamut_mapping", mode="perceptual")
                 capture_when("spline-perceptual-restored", lambda bars: max_bar_delta(bars, baseline) <= 2)
 
+                hlg_color = {**pq_color, "transfer": "arib-std-b67"}
+                command("load", path=str(hlg_media))
+
+                def hlg_presented() -> dict | None:
+                    current = pipeline()
+                    native = current.get("video", {}).get("nativeEngine", {})
+                    if native.get("fallbackReason"):
+                        raise AssertionError(f"HLG playback fell back: {native}")
+                    frame_color = native.get("renderSettings", {}).get("sceneGraphFrameColor")
+                    return current if native.get("active") and frame_color == hlg_color else None
+
+                hlg_pipeline = check_source(wait_for(hlg_presented, "a composed HLG video frame", 25), "HLG", hlg_color)
+                if command("status").get("paused") is not True:
+                    command("pause")
+                    wait_for(lambda: command("status").get("paused"), "paused HLG playback", 5)
+                hlg_pixels = capture_when(
+                    "hlg-spline-perceptual", lambda bars: (
+                        all(bars[index][0] < bars[index + 1][0] for index in range(3))
+                        and max_bar_delta(bars[:4], baseline[:4]) >= 4
+                    ), frame_color=hlg_color, stable_for=0.6,
+                )
+
                 report = {
                     "fixture": "BT.2020/PQ 10-bit FFV1 eight-bar frame",
                     "pipeline": source,
                     "nativeStayedActive": True,
                     "paused": command("status").get("paused"),
                     "sampledRgb": results,
+                    "hlg": {"pipeline": hlg_pipeline, "sampledRgb": hlg_pixels},
                     "toneCurves": ["spline", "bt.2390", "bt.2446a", "st2094-40"],
                     "gamutModes": ["perceptual", "clip", "relative", "saturation"],
                 }
