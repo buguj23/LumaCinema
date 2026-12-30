@@ -523,6 +523,7 @@ def run_self_test_case(
     if media_path is not None:
         cmd.extend(["--media", str(media_path)])
 
+    json_out.unlink(missing_ok=True)
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
@@ -548,6 +549,7 @@ def run_self_test_case(
             exit_code=3,
             duration_ms=elapsed_ms,
             errors=[f"timed out after {timeout_sec:.0f}s"],
+            json_path=str(json_out) if json_out.is_file() else "",
         )
 
     errors: list[str] = []

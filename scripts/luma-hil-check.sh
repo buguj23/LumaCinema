@@ -226,6 +226,9 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
 fi
 
 SUMMARY_MD="${OUT_DIR}/hil_scorecard.md"
+MATRIX_JSON="${OUT_DIR}/scorecard_current-session.json"
+EVIDENCE_JSON="${OUT_DIR}/hil_hardware_evidence.json"
+rm -f -- "${SUMMARY_MD}" "${MATRIX_JSON}" "${EVIDENCE_JSON}"
 set +e
 python3 "${ROOT_DIR}/tests/headless_matrix.py" \
     --compositor current-session \
@@ -240,7 +243,6 @@ python3 "${ROOT_DIR}/tests/headless_matrix.py" \
 MATRIX_RC=$?
 set -e
 
-EVIDENCE_JSON="${OUT_DIR}/hil_hardware_evidence.json"
 set +e
 python3 - \
     "${PLAYER_BIN}" \
@@ -253,8 +255,8 @@ python3 - \
     "${PLAYBACK_DURATION_MS}" \
     "${LEAK_CYCLES}" \
     "${SKIP_WAKEUP_PROBE}" \
-    "${CHECK_NATIVE_HDR}" <<'PY'
-import glob
+    "${CHECK_NATIVE_HDR}" \
+    "${MATRIX_JSON}" <<'PY'
 import json
 import os
 import subprocess
@@ -274,6 +276,7 @@ playback_ms = int(sys.argv[8])
 leak_cycles = int(sys.argv[9])
 skip_wakeup_probe = int(sys.argv[10]) == 1
 check_native_hdr = int(sys.argv[11]) == 1
+matrix_json_path = Path(sys.argv[12])
 
 host_info = json.loads(host_json_path.read_text(encoding="utf-8")) if host_json_path.is_file() else {}
 
@@ -621,12 +624,15 @@ if cycle_probes:
         "nonvoluntaryCtxtSwitchesMinMax": [min(nonvol_totals), max(nonvol_totals)] if nonvol_totals else None,
     }
 
-# Extract hardware VulkanRingInterop + DecodePolicyEngine evidence across ALL pipeline JSONs
+# Only read reports referenced by cases and probes from this invocation.
+matrix_report = load_pipeline_report(matrix_json_path)
+json_files = {case["json_path"] for case in matrix_report.get("results", []) if case.get("json_path")}
+sampled_probes = wakeup_probes + cycle_probes
+if native_hdr and "probe" in native_hdr:
+    sampled_probes.append(native_hdr["probe"])
+json_files.update(probe["pipelineJson"] for probe in sampled_probes if probe["pipelineJson"])
 hw_cases: list[dict[str, Any]] = []
-json_files = sorted(
-    set(glob.glob(str(out_dir / "pipeline_*.json")) + glob.glob(str(out_dir / "hil_probe_*.json")))
-)
-for jf in json_files:
+for jf in sorted(json_files):
     p = Path(jf)
     try:
         data = load_pipeline_report(p)
