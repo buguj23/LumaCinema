@@ -81,6 +81,11 @@ public:
     bool supportsPresentTiming() const { return m_supportsPresentTiming; }
     bool dp4aSupported() const { return m_dp4aSupported; }
     bool supportsVulkanVideoCodec(const QString &codec, int bitDepth = 8) const;
+    bool supportsVulkanVideoProfile(const QString &codec,
+                                    int bitDepth,
+                                    uint32_t chromaBit = Chroma420,
+                                    int width = 0,
+                                    int height = 0) const;
     static double computeAvailableVramMB(double totalMB, double budgetMB, double usedMB, bool usedIsSystemWide);
     bool heavyAiAllowed() const { return m_heavyAiAllowed; }
     bool initialized() const { return m_initialized; }

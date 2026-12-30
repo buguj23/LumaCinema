@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gpu/GpuDeviceIdentity.hpp"
+
 #include <QByteArray>
 #include <QJsonObject>
 #include <QMap>
@@ -119,7 +121,103 @@ struct WaylandCapabilities {
     QJsonObject toJson() const;
 };
 
+enum ChromaSubsamplingMask : uint32_t {
+    ChromaNone = 0u,
+    Chroma420 = 1u << 0,
+    Chroma422 = 1u << 1,
+    Chroma444 = 1u << 2,
+};
+
+enum BitDepthMask : uint32_t {
+    BitDepthNone = 0u,
+    BitDepth8 = 1u << 0,
+    BitDepth10 = 1u << 1,
+    BitDepth12 = 1u << 2,
+};
+
+constexpr uint32_t bitDepthToMask(int bitDepth) {
+    if (bitDepth == 8) return BitDepth8;
+    if (bitDepth == 10) return BitDepth10;
+    if (bitDepth == 12) return BitDepth12;
+    return BitDepthNone;
+}
+
+// Exact (chroma, bitDepth) pairing bit: avoids Cartesian over-claiming
+// (e.g. 4:4:4 8-bit + 4:2:0 10-bit must NEVER falsely admit 4:4:4 10-bit).
+constexpr uint32_t codecFormatCombinationBit(int bitDepth, uint32_t chromaBit) {
+    int cIdx = -1;
+    if (chromaBit == Chroma420) cIdx = 0;
+    else if (chromaBit == Chroma422) cIdx = 1;
+    else if (chromaBit == Chroma444) cIdx = 2;
+    else return 0u;
+
+    int dIdx = -1;
+    if (bitDepth == 8) dIdx = 0;
+    else if (bitDepth == 10) dIdx = 1;
+    else if (bitDepth == 12) dIdx = 2;
+    else return 0u;
+
+    return 1u << static_cast<uint32_t>(cIdx * 3 + dIdx);
+}
+
+QString chromaBitToString(uint32_t chromaBit);
+QStringList chromaMaskToStrings(uint32_t chromaMask);
+QList<int> bitDepthMaskToList(uint32_t bitDepthMask);
+uint32_t parseChromaSubsampling(const QString &chroma, QString *canonicalOut = nullptr);
+
+struct CodecExtentBounds {
+    uint32_t minCodedWidth = 0;
+    uint32_t minCodedHeight = 0;
+    uint32_t maxCodedWidth = 0;
+    uint32_t maxCodedHeight = 0;
+    uint32_t maxMacroblockCount = 0; // Optional (NVDEC nMaxMBCount: ceil(W/16)*ceil(H/16) <= maxMBCount)
+
+    bool hasBounds() const { return maxCodedWidth > 0 && maxCodedHeight > 0; }
+    bool admitsExtent(int width, int height) const;
+    QJsonObject toJson() const;
+};
+
+struct CodecProfileEntry {
+    QString codec;           // Canonical lowercase: "h264", "hevc", "av1", "vp9", "vvc", "vp8", "mpeg2"
+    QString profileName;     // Backend-native profile label (e.g. "HEVCMain10", "nvdec_hevc_444_10", "v4l2_h264_stateless")
+    uint32_t bitDepthMask = BitDepthNone;
+    uint32_t chromaMask = ChromaNone;
+    uint32_t exactFormatMask = 0; // Exact (chroma, bitDepth) bitmask via codecFormatCombinationBit()
+    CodecExtentBounds extent;
+    bool stateless = false;  // Used for V4L2 stateless vs stateful M2M decoders
+    QString deviceNode;      // Optional node path (e.g. "/dev/video0" or "/dev/dri/renderD128")
+
+    bool supportsFormat(int bitDepth, uint32_t chromaBit) const;
+    bool supports(int bitDepth, uint32_t chromaBit = Chroma420, int width = 0, int height = 0) const;
+    QJsonObject toJson() const;
+};
+
+struct VulkanVideoCodecDetail {
+    bool supported = false;
+    uint32_t chromaMask = ChromaNone;
+    uint32_t bitDepthMask = BitDepthNone;
+    uint32_t exactFormatMask = 0;
+    uint32_t minCodedWidth = 0;
+    uint32_t minCodedHeight = 0;
+    uint32_t maxCodedWidth = 0;
+    uint32_t maxCodedHeight = 0;
+    QVector<CodecProfileEntry> profiles;
+
+    bool hasDetailedData() const {
+        return supported || !profiles.isEmpty() || exactFormatMask != 0
+               || chromaMask != ChromaNone || bitDepthMask != BitDepthNone;
+    }
+    void recordProfile(const QString &codec,
+                       const QString &profileName,
+                       int bitDepth,
+                       uint32_t chromaBit,
+                       const CodecExtentBounds &bounds);
+    bool supports(int bitDepth, uint32_t chromaBit = Chroma420, int width = 0, int height = 0) const;
+    QJsonObject toJson() const;
+};
+
 struct VulkanVideoCodecCaps {
+    // Legacy 4:2:0 8/10-bit booleans preserved 100% for backward compatibility
     bool h264 = false;
     bool hevc8 = false;
     bool hevc10 = false;
@@ -128,8 +226,32 @@ struct VulkanVideoCodecCaps {
     bool vp9_8 = false;
     bool vp9_10 = false;
 
+    // Complete per-codec chroma (4:2:0/4:2:2/4:4:4), bit-depth (8/10/12), and coded extent bounds
+    VulkanVideoCodecDetail h264Detail;
+    VulkanVideoCodecDetail hevcDetail;
+    VulkanVideoCodecDetail av1Detail;
+    VulkanVideoCodecDetail vp9Detail;
+
     QStringList toCodecList() const;
     bool supports(const QString &codec, int bitDepth = 8) const;
+    bool supportsProfile(const QString &codec,
+                         int bitDepth,
+                         uint32_t chromaBit = Chroma420,
+                         int width = 0,
+                         int height = 0) const;
+    const VulkanVideoCodecDetail *detailForCodec(const QString &codec) const;
+    bool anySupported() const;
+    QJsonObject toJson() const;
+};
+
+struct V4l2RawFormatProbeInput {
+    QString deviceNode;
+    struct CodedFormat {
+        uint32_t fourcc = 0;
+        CodecExtentBounds extent;
+    };
+    QVector<CodedFormat> outputFormats;
+    QVector<uint32_t> captureFourccs;
 };
 
 struct GpuCapabilities {
@@ -151,6 +273,9 @@ struct GpuCapabilities {
     VulkanVideoCodecCaps vulkanVideo;
     QString vaapiDriver;
     QStringList vaapiProfiles;
+    QVector<CodecProfileEntry> vaapiProfileDetails;
+    QVector<CodecProfileEntry> nvdecProfiles;
+    QVector<CodecProfileEntry> v4l2Profiles;
     bool vaapiAvailable = false;
     bool nvdecAvailable = false;
     bool v4l2DecodeAvailable = false;
@@ -164,6 +289,7 @@ struct GpuCapabilities {
     bool isSoftwareRasterizer = false;
     double vramTotalMB = 0.0;
 
+    GpuDeviceIdentity deviceIdentity() const;
     QString deviceUuidHex() const;
     QJsonObject toJson() const;
 };
@@ -178,9 +304,12 @@ struct SystemCapabilities {
 
 // Pure runtime capability probe (ZERO distro/DE hardcoding, ZERO blocking CLI forks).
 // Uses direct Vulkan profile queries, optional dlopen(libva.so.2 + libva-drm.so.2),
+// optional dlopen(libnvcuvid.so.1 + libcuda.so.1), safe O_RDONLY|O_NONBLOCK V4L2 probing,
 // /dev/dri & /dev/snd inspection, and bounded-timeout D-Bus portal/colord version queries.
 class CapabilityProbe {
 public:
+    static bool isNonZeroUuid(const QByteArray &uuid);
+
     static EnvironmentCapabilities probeEnvironment(const QString &qpaPlatformOverride = QString(),
                                                     bool probeDbusPortals = true);
 
@@ -192,12 +321,22 @@ public:
                                     const QString &rhiBackend = QStringLiteral("vulkan"),
                                     const QString &renderPath = QStringLiteral("unified_scenegraph"));
 
+    static QVector<GpuCapabilities> probeAllGpus(
+        const QString &rhiBackend = QStringLiteral("vulkan"),
+        const QString &renderPath = QStringLiteral("unified_scenegraph"));
+
     static bool probeVaapiProfiles(const QString &renderNodePath,
                                    QString *driverOut,
-                                   QStringList *profilesOut);
+                                   QStringList *profilesOut,
+                                   QVector<CodecProfileEntry> *detailedProfilesOut = nullptr);
 
     static bool probeNvdecRuntime();
+    static bool probeNvdecCaps(const QByteArray &preferredDeviceUuid,
+                               QVector<CodecProfileEntry> *profilesOut);
+
     static bool probeV4l2StatelessDecoders();
+    static bool probeV4l2Decoders(QVector<CodecProfileEntry> *profilesOut);
+    static QVector<CodecProfileEntry> buildV4l2CodecProfiles(const V4l2RawFormatProbeInput &input);
 
     static QString resolveDrmRenderNode(int64_t majorNum, int64_t minorNum);
     static QString driverIdToName(uint32_t vkDriverId,

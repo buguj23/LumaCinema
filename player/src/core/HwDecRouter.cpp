@@ -113,7 +113,7 @@ HwDecDecision HwDecRouter::computeEffectiveHwdec(bool enabled,
 DecodePlan HwDecRouter::routeForCapabilities(const GpuCapabilities &gpu,
                                              const DecodePolicyRequest &req,
                                              const QSet<QString> &failedBackends) {
-    return DecodePolicyEngine::plan(gpu, req, failedBackends);
+    return DecodePolicyEngine::decide(gpu, req, failedBackends);
 }
 
 QString HwDecRouter::normalizeActiveName(const QString &raw) {

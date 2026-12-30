@@ -1,9 +1,12 @@
 #include "gpu/VulkanTelemetry.hpp"
 
+#include "gpu/GpuDeviceIdentity.hpp"
+
 #include <vulkan/vulkan.h>
 
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -30,22 +33,38 @@ struct NvmlSession {
 
     bool probed = false;
     bool ok = false;
+    QByteArray boundPciBusId;
     void *handle = nullptr;
     void *dev0 = nullptr;
     FnGetMem getMem = nullptr;
     FnShutdown fnShutdown = nullptr;
 
     ~NvmlSession() {
+        reset();
+    }
+
+    void reset() {
 #ifdef Q_OS_UNIX
         if (ok && fnShutdown) fnShutdown();
         if (handle) ::dlclose(handle);
 #endif
+        probed = false;
+        ok = false;
+        boundPciBusId.clear();
+        handle = nullptr;
+        dev0 = nullptr;
+        getMem = nullptr;
+        fnShutdown = nullptr;
     }
 
     bool query(const QByteArray &pciBusId, double &usedMB, double &totalMB) {
 #ifdef Q_OS_UNIX
+        if (probed && boundPciBusId != pciBusId) {
+            reset();
+        }
         if (!probed) {
             probed = true;
+            boundPciBusId = pciBusId;
             handle = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
             if (handle) {
                 auto fnInit = reinterpret_cast<FnInit>(::dlsym(handle, "nvmlInit_v2"));
@@ -55,8 +74,11 @@ struct NvmlSession {
                 auto fnMem = reinterpret_cast<FnGetMem>(::dlsym(handle, "nvmlDeviceGetMemoryInfo"));
                 if (fnInit && fnMem && fnInit() == 0) {
                     bool gotDev = false;
-                    if (!pciBusId.isEmpty() && fnDevPci && fnDevPci(pciBusId.constData(), &dev0) == 0) {
-                        gotDev = true;
+                    if (!pciBusId.isEmpty()) {
+                        // Authoritative PCI bus identity: never silently fall back to index 0 on multi-GPU
+                        if (fnDevPci && fnDevPci(pciBusId.constData(), &dev0) == 0) {
+                            gotDev = true;
+                        }
                     } else if (fnDev && fnDev(0, &dev0) == 0) {
                         gotDev = true;
                     }
@@ -91,13 +113,28 @@ struct NvmlSession {
     }
 };
 
-bool probeSystemGpuVramMB(NvmlSession &nvml, const QByteArray &pciBusId, double &usedMB, double &totalMB) {
-    if (nvml.query(pciBusId, usedMB, totalMB)) return true;
+bool probeSystemGpuVramMB(NvmlSession &nvml,
+                          bool isNvidia,
+                          uint32_t expectedVendorId,
+                          const QByteArray &pciBusId,
+                          double &usedMB,
+                          double &totalMB) {
+    if (isNvidia) {
+        return nvml.query(pciBusId, usedMB, totalMB);
+    }
 #ifdef Q_OS_UNIX
     QDir drmDir(QStringLiteral("/sys/class/drm"));
     const QStringList cards = drmDir.entryList({QStringLiteral("card*")}, QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QString &card : cards) {
         if (card.contains(QLatin1Char('-'))) continue;
+        if (expectedVendorId != 0u) {
+            QFile fVendor(QStringLiteral("/sys/class/drm/%1/device/vendor").arg(card));
+            if (fVendor.open(QIODevice::ReadOnly)) {
+                bool ok = false;
+                const uint32_t v = QString::fromLatin1(fVendor.readAll()).trimmed().toUInt(&ok, 0);
+                if (ok && v != expectedVendorId) continue;
+            }
+        }
         QFile fUsed(QStringLiteral("/sys/class/drm/%1/device/mem_info_vram_used").arg(card));
         QFile fTot(QStringLiteral("/sys/class/drm/%1/device/mem_info_vram_total").arg(card));
         if (fUsed.open(QIODevice::ReadOnly) && fTot.open(QIODevice::ReadOnly)) {
@@ -110,8 +147,19 @@ bool probeSystemGpuVramMB(NvmlSession &nvml, const QByteArray &pciBusId, double 
             }
         }
     }
+#else
+    Q_UNUSED(expectedVendorId);
 #endif
     return false;
+}
+
+QVariantList profilesToVariantList(const QVector<CodecProfileEntry> &profiles) {
+    QVariantList list;
+    list.reserve(profiles.size());
+    for (const auto &p : profiles) {
+        list.append(p.toJson().toVariantMap());
+    }
+    return list;
 }
 
 } // namespace
@@ -148,10 +196,9 @@ void VulkanTelemetry::applyProbedCapabilities(const GpuCapabilities &caps) {
     m_vulkanApiVersion = caps.vulkanApiVersion.isEmpty()
                              ? QStringLiteral("Vulkan")
                              : (QStringLiteral("Vulkan ") + caps.vulkanApiVersion.section(QLatin1Char('.'), 0, 1));
-    m_supportsVulkanVideo = caps.vulkanVideo.h264 || caps.vulkanVideo.hevc8 || caps.vulkanVideo.hevc10
-                            || caps.vulkanVideo.av1_8 || caps.vulkanVideo.av1_10
-                            || caps.vulkanVideo.vp9_8 || caps.vulkanVideo.vp9_10;
-    m_supportsVkVp9 = caps.vulkanVideo.vp9_8 || caps.vulkanVideo.vp9_10;
+    m_supportsVulkanVideo = caps.vulkanVideo.anySupported();
+    m_supportsVkVp9 = caps.vulkanVideo.vp9_8 || caps.vulkanVideo.vp9_10
+                      || caps.vulkanVideo.vp9Detail.hasDetailedData();
     m_supportsNvOpticalFlow = caps.nvOpticalFlowSupported;
     m_supportsPresentTiming = caps.presentTiming;
     m_dp4aSupported = caps.dp4aSupported;
@@ -200,6 +247,7 @@ void VulkanTelemetry::populateLiveVulkanHandle() {
     std::vector<VkPhysicalDevice> devs(count);
     vkEnumeratePhysicalDevices(m_impl->instance, &count, devs.data());
 
+    const GpuDeviceIdentity targetIdentity = m_gpuCaps.deviceIdentity();
     int bestScore = -1;
     for (VkPhysicalDevice dev : devs) {
         uint32_t extCount = 0;
@@ -210,16 +258,24 @@ void VulkanTelemetry::populateLiveVulkanHandle() {
         }
         bool hasMemBudget = false;
         bool hasPciBus = false;
+        bool hasDrmProps = false;
         for (const auto &e : exts) {
             if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) hasMemBudget = true;
             if (std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0) hasPciBus = true;
+            if (std::strcmp(e.extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) == 0) hasDrmProps = true;
         }
+
+        VkPhysicalDeviceDrmPropertiesEXT drmProps{};
+        drmProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
 
         VkPhysicalDeviceIDProperties idProps{};
         idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        idProps.pNext = hasDrmProps ? static_cast<void *>(&drmProps) : nullptr;
+
         VkPhysicalDeviceDriverProperties driverProps{};
         driverProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
         driverProps.pNext = &idProps;
+
         VkPhysicalDeviceProperties2 props2{};
         props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         props2.pNext = &driverProps;
@@ -227,6 +283,17 @@ void VulkanTelemetry::populateLiveVulkanHandle() {
 
         const auto &p = props2.properties;
         const QByteArray uuid(reinterpret_cast<const char *>(idProps.deviceUUID), VK_UUID_SIZE);
+
+        GpuDeviceIdentity candIdentity;
+        if (CapabilityProbe::isNonZeroUuid(uuid)) {
+            std::memcpy(candIdentity.uuid.data(), uuid.constData(), candIdentity.uuid.size());
+        }
+        if (hasDrmProps && drmProps.hasRender) {
+            candIdentity.renderNode = {drmProps.renderMajor, drmProps.renderMinor};
+        }
+        if (hasDrmProps && drmProps.hasPrimary) {
+            candIdentity.primaryNode = {drmProps.primaryMajor, drmProps.primaryMinor};
+        }
 
         VkPhysicalDeviceMemoryProperties memProps{};
         vkGetPhysicalDeviceMemoryProperties(dev, &memProps);
@@ -255,9 +322,15 @@ void VulkanTelemetry::populateLiveVulkanHandle() {
         int score = 0;
         if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
         else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 700;
-        if (!m_gpuCaps.deviceUuid.isEmpty() && uuid == m_gpuCaps.deviceUuid) {
+
+        // Authoritative GPU identity matching (968e90d): exact non-zero UUID or known DRM device number;
+        // conflicting authoritative identities MUST NOT fall back to vendor/device/name matching!
+        const GpuIdentityMatch idMatch = matchGpuDeviceIdentity(targetIdentity, candIdentity);
+        if (idMatch == GpuIdentityMatch::Uuid || idMatch == GpuIdentityMatch::RenderNode
+            || idMatch == GpuIdentityMatch::PrimaryNode) {
             score += 20000;
-        } else if (m_gpuCaps.vendorId != 0 && p.vendorID == m_gpuCaps.vendorId
+        } else if (idMatch == GpuIdentityMatch::Unverified
+                   && m_gpuCaps.vendorId != 0 && p.vendorID == m_gpuCaps.vendorId
                    && (m_gpuCaps.deviceId == 0 || p.deviceID == m_gpuCaps.deviceId)) {
             score += 10000;
         }
@@ -300,12 +373,17 @@ void VulkanTelemetry::syncActiveSceneGraphDevice(uint32_t vendorId,
                                                  uint32_t deviceId,
                                                  const QString &deviceName,
                                                  const QByteArray &deviceUuid) {
-    if (vendorId == 0 && deviceName.isEmpty() && deviceUuid.isEmpty()) return;
+    const bool validUuid = CapabilityProbe::isNonZeroUuid(deviceUuid);
+    if (vendorId == 0 && deviceName.isEmpty() && !validUuid) return;
     m_preferredVendorId = vendorId;
     m_preferredDeviceId = deviceId;
     m_preferredDeviceName = deviceName;
-    if (!deviceUuid.isEmpty()) {
+    if (validUuid) {
         m_preferredUuid = deviceUuid;
+    } else {
+        // Clear any stale UUID from a previous device so probeGpu does not stay pinned to it
+        // when switching via OpenGL RHI / Qt 6.7 fallback without a valid UUID.
+        m_preferredUuid.clear();
     }
 
     if (!m_initialized) {
@@ -315,9 +393,12 @@ void VulkanTelemetry::syncActiveSceneGraphDevice(uint32_t vendorId,
         return;
     }
 
-    const bool uuidMismatch = (!deviceUuid.isEmpty() && m_gpuCaps.deviceUuid != deviceUuid);
+    const bool uuidMismatch = (validUuid
+                               && (!CapabilityProbe::isNonZeroUuid(m_gpuCaps.deviceUuid)
+                                   || m_gpuCaps.deviceUuid != deviceUuid));
     const bool vendorMismatch = (vendorId != 0 && m_primaryVendorId != vendorId);
-    if (uuidMismatch || vendorMismatch) {
+    const bool deviceMismatch = (!validUuid && deviceId != 0 && m_gpuCaps.deviceId != deviceId);
+    if (uuidMismatch || vendorMismatch || deviceMismatch) {
         const GpuCapabilities probed = CapabilityProbe::probeGpu(
             m_preferredVendorId, m_preferredDeviceId, m_preferredUuid,
             m_gpuCaps.rhiBackend, m_gpuCaps.renderPath);
@@ -373,7 +454,9 @@ void VulkanTelemetry::refresh() {
     if (m_vramUsedMB < 1.0) {
         double sysUsed = 0.0;
         double sysTotal = 0.0;
-        if (probeSystemGpuVramMB(m_impl->nvml, m_impl->primaryPciBusId, sysUsed, sysTotal) && sysTotal > 0.0) {
+        if (probeSystemGpuVramMB(m_impl->nvml, isNvidiaPrimary(), m_primaryVendorId,
+                                 m_impl->primaryPciBusId, sysUsed, sysTotal)
+            && sysTotal > 0.0) {
             m_vramUsedMB = sysUsed;
             m_usedIsSystemWide = true;
             if (m_vramTotalMB < 1.0) m_vramTotalMB = sysTotal;
@@ -409,6 +492,14 @@ bool VulkanTelemetry::supportsVulkanVideoCodec(const QString &codec, int bitDept
     return m_gpuCaps.vulkanVideo.supports(codec, bitDepth);
 }
 
+bool VulkanTelemetry::supportsVulkanVideoProfile(const QString &codec,
+                                                 int bitDepth,
+                                                 uint32_t chromaBit,
+                                                 int width,
+                                                 int height) const {
+    return m_gpuCaps.vulkanVideo.supportsProfile(codec, bitDepth, chromaBit, width, height);
+}
+
 QVariantMap VulkanTelemetry::snapshot() const {
     QVariantMap out;
     out[QStringLiteral("initialized")] = m_initialized;
@@ -426,7 +517,15 @@ QVariantMap VulkanTelemetry::snapshot() const {
     out[QStringLiteral("budgetTier")] = m_budgetTier;
     out[QStringLiteral("supportsVulkanVideo")] = m_supportsVulkanVideo;
     out[QStringLiteral("vulkanVideoCodecs")] = m_gpuCaps.vulkanVideo.toCodecList();
+    out[QStringLiteral("vulkanVideoDetails")] = m_gpuCaps.vulkanVideo.toJson().toVariantMap();
+    out[QStringLiteral("vaapiAvailable")] = m_gpuCaps.vaapiAvailable;
+    out[QStringLiteral("vaapiDriver")] = m_gpuCaps.vaapiDriver;
     out[QStringLiteral("vaapiProfiles")] = m_gpuCaps.vaapiProfiles;
+    out[QStringLiteral("vaapiProfileDetails")] = profilesToVariantList(m_gpuCaps.vaapiProfileDetails);
+    out[QStringLiteral("nvdecAvailable")] = m_gpuCaps.nvdecAvailable;
+    out[QStringLiteral("nvdecProfiles")] = profilesToVariantList(m_gpuCaps.nvdecProfiles);
+    out[QStringLiteral("v4l2DecodeAvailable")] = m_gpuCaps.v4l2DecodeAvailable;
+    out[QStringLiteral("v4l2Profiles")] = profilesToVariantList(m_gpuCaps.v4l2Profiles);
     out[QStringLiteral("supportsVkVp9")] = m_supportsVkVp9;
     out[QStringLiteral("supportsNvOpticalFlow")] = m_supportsNvOpticalFlow;
     out[QStringLiteral("supportsPresentTiming")] = m_supportsPresentTiming;
