@@ -25,6 +25,10 @@
 #endif
 #endif
 
+#ifndef GL_CONTEXT_LOST
+#define GL_CONTEXT_LOST 0x0507
+#endif
+
 namespace luma {
 
 struct VulkanRingInterop::GlFns {
@@ -78,12 +82,406 @@ DrmDeviceNumber drmDeviceNumber(const char *path) {
 #endif
 }
 
+bool isGlOrEglContextLost() {
+    if (eglGetError() == EGL_CONTEXT_LOST) {
+        return true;
+    }
+    while (const GLenum err = glGetError()) {
+        if (err == GL_CONTEXT_LOST) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
-VulkanRingInterop::VulkanRingInterop() = default;
+// ============================================================================
+// VulkanRingLifecycle: 3-slot frame-read retirement, backpressure & device-loss
+// ============================================================================
+
+void VulkanRingLifecycle::setMaxFramesInFlight(int frames) {
+    m_maxFramesInFlight = std::max(kDefaultMaxFramesInFlight, frames);
+}
+
+void VulkanRingLifecycle::resetForInitialize() {
+    m_ready = true;
+    m_deviceLost = false;
+    m_nextCandidateIndex = 0;
+    m_activePresentedSlot = -1;
+    m_latestCommittedSlot = -1;
+    m_endedFrameSeq = 0;
+    m_retiredFrameSeq = 0;
+    m_maxSubmittedFenceSeq = 0;
+    m_untrackedPresentedSeq = 0;
+    m_consecutiveBusyCount = 0;
+    m_retryPendingOnFrameEnd = false;
+    m_fallbackReason.clear();
+    m_slots.fill(SlotState{});
+    m_frameFences.fill(FrameFenceState{});
+}
+
+void VulkanRingLifecycle::resetSlotsForResize() {
+    if (m_deviceLost) return;
+    // vkDeviceWaitIdle retired all previous GPU frame reads; preserve monotonic counters.
+    m_retiredFrameSeq = std::max(m_retiredFrameSeq, m_endedFrameSeq);
+    m_maxSubmittedFenceSeq = std::max(m_maxSubmittedFenceSeq, m_endedFrameSeq);
+    m_untrackedPresentedSeq = 0;
+    m_nextCandidateIndex = 0;
+    m_activePresentedSlot = -1;
+    m_latestCommittedSlot = -1;
+    m_consecutiveBusyCount = 0;
+    m_retryPendingOnFrameEnd = false;
+    m_slots.fill(SlotState{});
+    m_frameFences.fill(FrameFenceState{});
+    m_ready = true;
+}
+
+void VulkanRingLifecycle::markNotReady() {
+    m_ready = false;
+    m_nextCandidateIndex = 0;
+    m_activePresentedSlot = -1;
+    m_latestCommittedSlot = -1;
+    m_consecutiveBusyCount = 0;
+    m_retryPendingOnFrameEnd = false;
+    m_slots.fill(SlotState{});
+    m_frameFences.fill(FrameFenceState{});
+}
+
+bool VulkanRingLifecycle::submitCatchUpFrameFence() {
+    if (m_untrackedPresentedSeq <= m_maxSubmittedFenceSeq) {
+        return true;
+    }
+    if (!m_ops.submitFrameReadFence) {
+        m_maxSubmittedFenceSeq = m_untrackedPresentedSeq;
+        return true;
+    }
+    for (int i = 0; i < kFrameReadFenceCount; ++i) {
+        auto &f = m_frameFences[static_cast<size_t>(i)];
+        if (f.inFlight) continue;
+        const auto sub = m_ops.submitFrameReadFence(i);
+        if (sub == RingSubmitStatus::Submitted) {
+            f.inFlight = true;
+            f.frameSeq = m_untrackedPresentedSeq;
+            m_maxSubmittedFenceSeq = m_untrackedPresentedSeq;
+            return true;
+        }
+        if (sub == RingSubmitStatus::DeviceLost) {
+            latchDeviceLost(QStringLiteral("Vulkan catch-up frame read fence submit failed (VK_ERROR_DEVICE_LOST)"));
+            return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+bool VulkanRingLifecycle::pollFrameReadFences() {
+    if (m_deviceLost) return false;
+    if (!m_ops.pollFrameReadFence) return true;
+
+    for (int i = 0; i < kFrameReadFenceCount; ++i) {
+        auto &f = m_frameFences[static_cast<size_t>(i)];
+        if (!f.inFlight) continue;
+        const RingFenceStatus status = m_ops.pollFrameReadFence(i);
+        if (status == RingFenceStatus::Signaled) {
+            m_retiredFrameSeq = std::max(m_retiredFrameSeq, f.frameSeq);
+            f.inFlight = false;
+            f.frameSeq = 0;
+        } else if (status == RingFenceStatus::DeviceLost) {
+            latchDeviceLost(QStringLiteral("Vulkan frame read-retirement fence reported VK_ERROR_DEVICE_LOST"));
+            return false;
+        }
+    }
+    return submitCatchUpFrameFence();
+}
+
+bool VulkanRingLifecycle::isSlotReadRetired(int slotIndex) const {
+    if (slotIndex < 0 || slotIndex >= kSlotCount) return false;
+    const auto &slot = m_slots[static_cast<size_t>(slotIndex)];
+    if (slot.lastPresentedFrameSeq == 0) {
+        return true;
+    }
+    const uint64_t requiredEndedSeq = slot.lastPresentedFrameSeq
+                                      + static_cast<uint64_t>(m_maxFramesInFlight);
+    return m_endedFrameSeq >= requiredEndedSeq
+           && m_retiredFrameSeq >= slot.lastPresentedFrameSeq;
+}
+
+uint64_t VulkanRingLifecycle::slotLastPresentedFrameSeq(int slotIndex) const {
+    if (slotIndex < 0 || slotIndex >= kSlotCount) return 0;
+    return m_slots[static_cast<size_t>(slotIndex)].lastPresentedFrameSeq;
+}
+
+RingAcquireStatus VulkanRingLifecycle::acquireWriteSlot(int *slotIndexOut,
+                                                        bool *shouldRetryOnFrameEndOut) {
+    if (slotIndexOut) *slotIndexOut = -1;
+    if (shouldRetryOnFrameEndOut) *shouldRetryOnFrameEndOut = false;
+
+    if (m_deviceLost) {
+        return RingAcquireStatus::DeviceLost;
+    }
+    if (!m_ready) {
+        return RingAcquireStatus::NotReady;
+    }
+    if (!pollFrameReadFences()) {
+        return RingAcquireStatus::DeviceLost;
+    }
+
+    bool sawUnsignaledReadFence = false;
+    bool sawProducerTimeout = false;
+
+    for (int attempt = 0; attempt < kSlotCount; ++attempt) {
+        const int idx = (m_nextCandidateIndex + attempt) % kSlotCount;
+        auto &slot = m_slots[static_cast<size_t>(idx)];
+
+        // NEVER overwrite a slot currently being written, actively presented on Qt's
+        // scene graph, or holding the latest committed frame.
+        if (slot.writeInProgress || idx == m_activePresentedSlot || idx == m_latestCommittedSlot) {
+            continue;
+        }
+
+        // Enforce BOTH Qt swapchain frames-in-flight retirement AND GPU post-render fence proof.
+        if (slot.lastPresentedFrameSeq > 0) {
+            const uint64_t requiredEndedSeq = slot.lastPresentedFrameSeq
+                                              + static_cast<uint64_t>(m_maxFramesInFlight);
+            if (m_endedFrameSeq < requiredEndedSeq) {
+                continue;
+            }
+            if (m_retiredFrameSeq < slot.lastPresentedFrameSeq) {
+                sawUnsignaledReadFence = true;
+                continue;
+            }
+        }
+
+        // Enforce GL->VK producer fence completion (NEVER ignore VK_TIMEOUT / GL_TIMEOUT_EXPIRED!).
+        if (m_ops.pollSlotProducerFence) {
+            const RingFenceStatus prodStatus = m_ops.pollSlotProducerFence(idx);
+            if (prodStatus == RingFenceStatus::DeviceLost) {
+                latchDeviceLost(QStringLiteral("Producer sync fence reported device/context lost"));
+                return RingAcquireStatus::DeviceLost;
+            }
+            if (prodStatus == RingFenceStatus::Busy) {
+                ++m_fenceTimeoutCount;
+                sawProducerTimeout = true;
+                continue;
+            }
+        }
+
+        slot.writeInProgress = true;
+        m_nextCandidateIndex = (idx + 1) % kSlotCount;
+        m_consecutiveBusyCount = 0;
+        m_retryPendingOnFrameEnd = false;
+        if (slotIndexOut) *slotIndexOut = idx;
+        return RingAcquireStatus::Acquired;
+    }
+
+    // All 3 slots are active or in flight: return explicit Busy backpressure (ZERO overwrite!).
+    ++m_busyBackpressureCount;
+    if (sawUnsignaledReadFence && !sawProducerTimeout) {
+        ++m_fenceTimeoutCount;
+    }
+    ++m_consecutiveBusyCount;
+    m_retryPendingOnFrameEnd = true;
+    if (shouldRetryOnFrameEndOut) *shouldRetryOnFrameEndOut = true;
+    return RingAcquireStatus::Busy;
+}
+
+void VulkanRingLifecycle::abortWriteSlot(int slotIndex) {
+    if (slotIndex < 0 || slotIndex >= kSlotCount) return;
+    m_slots[static_cast<size_t>(slotIndex)].writeInProgress = false;
+}
+
+bool VulkanRingLifecycle::commitWriteSlot(int slotIndex) {
+    if (m_deviceLost || !m_ready || slotIndex < 0 || slotIndex >= kSlotCount) {
+        return false;
+    }
+    auto &slot = m_slots[static_cast<size_t>(slotIndex)];
+    slot.writeInProgress = false;
+    slot.hasContent = true;
+    m_latestCommittedSlot = slotIndex;
+    return true;
+}
+
+void VulkanRingLifecycle::markSlotPresented(int slotIndex) {
+    if (m_deviceLost || !m_ready || slotIndex < 0 || slotIndex >= kSlotCount) {
+        return;
+    }
+    m_activePresentedSlot = slotIndex;
+    auto &slot = m_slots[static_cast<size_t>(slotIndex)];
+    slot.lastPresentedFrameSeq = std::max(slot.lastPresentedFrameSeq, m_endedFrameSeq + 1);
+}
+
+bool VulkanRingLifecycle::hasAcquirableSlot() {
+    if (m_deviceLost || !m_ready) return false;
+    for (int idx = 0; idx < kSlotCount; ++idx) {
+        const auto &slot = m_slots[static_cast<size_t>(idx)];
+        if (slot.writeInProgress || idx == m_activePresentedSlot || idx == m_latestCommittedSlot) {
+            continue;
+        }
+        if (!isSlotReadRetired(idx)) {
+            continue;
+        }
+        if (m_ops.pollSlotProducerFence) {
+            const RingFenceStatus prodStatus = m_ops.pollSlotProducerFence(idx);
+            if (prodStatus == RingFenceStatus::DeviceLost) {
+                latchDeviceLost(QStringLiteral("Producer sync fence reported device/context lost"));
+                return false;
+            }
+            if (prodStatus != RingFenceStatus::Signaled) {
+                continue;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+RingFrameEndResult VulkanRingLifecycle::onFrameEnded() {
+    RingFrameEndResult res{};
+    if (m_deviceLost) {
+        res.ok = false;
+        res.endedFrameSeq = m_endedFrameSeq;
+        res.retiredFrameSeq = m_retiredFrameSeq;
+        res.retryAction = RetryScheduleAction::FallbackRequired;
+        return res;
+    }
+    if (!m_ready) {
+        res.ok = false;
+        res.endedFrameSeq = m_endedFrameSeq;
+        res.retiredFrameSeq = m_retiredFrameSeq;
+        res.retryAction = RetryScheduleAction::None;
+        return res;
+    }
+
+    if (!pollFrameReadFences()) {
+        res.ok = false;
+        res.endedFrameSeq = m_endedFrameSeq;
+        res.retiredFrameSeq = m_retiredFrameSeq;
+        res.retryAction = RetryScheduleAction::FallbackRequired;
+        return res;
+    }
+
+    ++m_endedFrameSeq;
+
+    // Pin whichever slot Qt's swapchain render pass just sampled (even on paused/UI-only frames).
+    const int presentedSlot = (m_activePresentedSlot >= 0) ? m_activePresentedSlot : m_latestCommittedSlot;
+    if (presentedSlot >= 0 && presentedSlot < kSlotCount) {
+        m_slots[static_cast<size_t>(presentedSlot)].lastPresentedFrameSeq = m_endedFrameSeq;
+        if (m_ops.submitFrameReadFence) {
+            int freeIdx = -1;
+            for (int i = 0; i < kFrameReadFenceCount; ++i) {
+                if (!m_frameFences[static_cast<size_t>(i)].inFlight) {
+                    freeIdx = i;
+                    break;
+                }
+            }
+            if (freeIdx >= 0) {
+                const auto sub = m_ops.submitFrameReadFence(freeIdx);
+                if (sub == RingSubmitStatus::Submitted) {
+                    auto &f = m_frameFences[static_cast<size_t>(freeIdx)];
+                    f.inFlight = true;
+                    f.frameSeq = m_endedFrameSeq;
+                    m_maxSubmittedFenceSeq = std::max(m_maxSubmittedFenceSeq, m_endedFrameSeq);
+                } else if (sub == RingSubmitStatus::DeviceLost) {
+                    latchDeviceLost(QStringLiteral("vkQueueSubmit(frameReadFence) returned VK_ERROR_DEVICE_LOST"));
+                    res.ok = false;
+                    res.endedFrameSeq = m_endedFrameSeq;
+                    res.retiredFrameSeq = m_retiredFrameSeq;
+                    res.retryAction = RetryScheduleAction::FallbackRequired;
+                    return res;
+                } else {
+                    m_untrackedPresentedSeq = std::max(m_untrackedPresentedSeq, m_endedFrameSeq);
+                }
+            } else {
+                // All kFrameReadFenceCount fences are currently in flight; submitCatchUpFrameFence()
+                // will submit a fence for this sequence as soon as the earliest fence retires.
+                m_untrackedPresentedSeq = std::max(m_untrackedPresentedSeq, m_endedFrameSeq);
+            }
+        } else if (m_endedFrameSeq >= static_cast<uint64_t>(m_maxFramesInFlight)) {
+            m_retiredFrameSeq = std::max(
+                m_retiredFrameSeq,
+                m_endedFrameSeq - static_cast<uint64_t>(m_maxFramesInFlight));
+        }
+    } else {
+        m_retiredFrameSeq = std::max(m_retiredFrameSeq, m_endedFrameSeq);
+    }
+
+    res.ok = true;
+    res.endedFrameSeq = m_endedFrameSeq;
+    res.retiredFrameSeq = m_retiredFrameSeq;
+
+    if (m_retryPendingOnFrameEnd) {
+        m_retryPendingOnFrameEnd = false;
+        if (hasAcquirableSlot()) {
+            m_consecutiveBusyCount = 0;
+            res.retryAction = RetryScheduleAction::WakeNextFrame;
+        } else if (m_deviceLost) {
+            res.ok = false;
+            res.retryAction = RetryScheduleAction::FallbackRequired;
+        } else {
+            // Still busy after afterFrameEnd(): bounded backoff (4 -> 8 -> 16 ms), ZERO busy-loop!
+            const uint32_t shift = (m_consecutiveBusyCount > 0)
+                                       ? std::min<uint32_t>(m_consecutiveBusyCount - 1u, 2u)
+                                       : 0u;
+            res.backoffDelayMs = std::min(kMaxBackoffMs, kMinBackoffMs << shift);
+            res.retryAction = RetryScheduleAction::BackoffTimer;
+        }
+    }
+    return res;
+}
+
+void VulkanRingLifecycle::latchDeviceLost(const QString &reason) {
+    if (m_deviceLost) return;
+    m_deviceLost = true;
+    m_ready = false;
+    ++m_deviceLostCount;
+    m_fallbackReason = reason.isEmpty() ? QStringLiteral("Vulkan/EGL device lost") : reason;
+    m_activePresentedSlot = -1;
+    m_latestCommittedSlot = -1;
+    m_consecutiveBusyCount = 0;
+    m_retryPendingOnFrameEnd = false;
+    m_slots.fill(SlotState{});
+    m_frameFences.fill(FrameFenceState{});
+
+    if (m_ops.onDeviceLost) {
+        m_ops.onDeviceLost(m_fallbackReason);
+    }
+}
+
+RingTelemetry VulkanRingLifecycle::telemetry() const {
+    RingTelemetry t;
+    t.ringSlotCount = (m_ready && !m_deviceLost) ? kSlotCount : 0;
+    t.maxFramesInFlight = m_maxFramesInFlight;
+    t.busyBackpressureCount = m_busyBackpressureCount;
+    t.fenceTimeoutCount = m_fenceTimeoutCount;
+    t.deviceLostCount = m_deviceLostCount;
+    t.endedFrameSeq = m_endedFrameSeq;
+    t.retiredFrameSeq = m_retiredFrameSeq;
+    t.deviceLost = m_deviceLost;
+    t.fallbackReason = m_fallbackReason;
+    return t;
+}
+
+// ============================================================================
+// VulkanRingInterop: Hardware 3-slot Vulkan <-> EGL DMA-BUF ring
+// ============================================================================
+
+VulkanRingInterop::VulkanRingInterop() {
+    m_frameReadFences.fill(VK_NULL_HANDLE);
+    wireLifecycleOps();
+}
 
 VulkanRingInterop::~VulkanRingInterop() {
     shutdown();
+}
+
+void VulkanRingInterop::wireLifecycleOps() {
+    RingSyncOps ops;
+    ops.pollFrameReadFence = [this](int fenceIdx) { return pollHardwareFrameReadFence(fenceIdx); };
+    ops.submitFrameReadFence = [this](int fenceIdx) { return submitHardwareFrameReadFence(fenceIdx); };
+    ops.pollSlotProducerFence = [this](int slotIdx) { return pollHardwareSlotProducerFence(slotIdx); };
+    ops.onDeviceLost = [this](const QString &reason) { onHardwareDeviceLost(reason); };
+    m_lifecycle.setSyncOps(std::move(ops));
 }
 
 void *VulkanRingInterop::glProcAddress(const char *name) {
@@ -102,6 +500,132 @@ QString VulkanRingInterop::surfaceFormatName() const {
     case SurfaceFormat::RGBA8: return QStringLiteral("RGBA8");
     }
     return QStringLiteral("unknown");
+}
+
+int VulkanRingInterop::openFdCount() const {
+    int count = 0;
+    for (const auto &slot : m_slots) {
+        if (slot.dmabufFd >= 0) ++count;
+        if (slot.pendingSyncFd >= 0) ++count;
+    }
+    return count;
+}
+
+RingFenceStatus VulkanRingInterop::pollHardwareFrameReadFence(int fenceIdx) {
+    if (m_device == VK_NULL_HANDLE || fenceIdx < 0 || fenceIdx >= kFrameReadFenceCount) {
+        return RingFenceStatus::DeviceLost;
+    }
+    VkFence fence = m_frameReadFences[static_cast<size_t>(fenceIdx)];
+    if (fence == VK_NULL_HANDLE) {
+        return RingFenceStatus::DeviceLost;
+    }
+    const VkResult status = vkGetFenceStatus(m_device, fence);
+    if (status == VK_NOT_READY) {
+        return RingFenceStatus::Busy;
+    }
+    if (status != VK_SUCCESS) {
+        return RingFenceStatus::DeviceLost;
+    }
+    const VkResult resetRes = vkResetFences(m_device, 1, &fence);
+    if (resetRes != VK_SUCCESS) {
+        return RingFenceStatus::DeviceLost;
+    }
+    return RingFenceStatus::Signaled;
+}
+
+RingSubmitStatus VulkanRingInterop::submitHardwareFrameReadFence(int fenceIdx) {
+    if (m_device == VK_NULL_HANDLE || m_queue == VK_NULL_HANDLE
+        || fenceIdx < 0 || fenceIdx >= kFrameReadFenceCount) {
+        return RingSubmitStatus::DeviceLost;
+    }
+    VkFence fence = m_frameReadFences[static_cast<size_t>(fenceIdx)];
+    if (fence == VK_NULL_HANDLE) {
+        return RingSubmitStatus::DeviceLost;
+    }
+    // Submitted in QQuickWindow::afterFrameEnd() AFTER QRhi::endFrame()'s vkQueueSubmit!
+    // Per Vulkan spec, fence signaling includes all earlier submissions on m_queue
+    // (specifically Qt's swapchain render pass sampling our video VkImage).
+    const VkResult res = vkQueueSubmit(m_queue, 0, nullptr, fence);
+    if (res == VK_SUCCESS) {
+        return RingSubmitStatus::Submitted;
+    }
+    return RingSubmitStatus::DeviceLost;
+}
+
+RingFenceStatus VulkanRingInterop::pollHardwareSlotProducerFence(int slotIdx) {
+    if (slotIdx < 0 || slotIdx >= kSlotCount) {
+        return RingFenceStatus::DeviceLost;
+    }
+    RingSlot &slot = m_slots[static_cast<size_t>(slotIdx)];
+
+    if (slot.vkProducerFenceInFlight && slot.vkProducerFence != VK_NULL_HANDLE) {
+        if (m_device == VK_NULL_HANDLE) {
+            return RingFenceStatus::DeviceLost;
+        }
+        const VkResult waitRes = vkWaitForFences(
+            m_device, 1, &slot.vkProducerFence, VK_TRUE, m_producerWaitTimeoutNs);
+        if (waitRes == VK_TIMEOUT || waitRes == VK_NOT_READY) {
+            // NEVER ignore VK_TIMEOUT! Leave fence in flight and refuse slot reuse.
+            return RingFenceStatus::Busy;
+        }
+        if (waitRes != VK_SUCCESS) {
+            return RingFenceStatus::DeviceLost;
+        }
+        const VkResult resetRes = vkResetFences(m_device, 1, &slot.vkProducerFence);
+        if (resetRes != VK_SUCCESS) {
+            return RingFenceStatus::DeviceLost;
+        }
+        slot.vkProducerFenceInFlight = false;
+    }
+
+    if (slot.glFence != nullptr) {
+        const bool wasCurrent = (m_display != EGL_NO_DISPLAY
+                                 && eglGetCurrentContext() == m_context
+                                 && eglGetCurrentDisplay() == m_display);
+        if (!wasCurrent && !makeCurrent()) {
+            return m_lifecycle.isDeviceLost() ? RingFenceStatus::DeviceLost : RingFenceStatus::Busy;
+        }
+        auto sync = static_cast<GLsync>(slot.glFence);
+        const GLenum waitRes = glClientWaitSync(
+            sync, GL_SYNC_FLUSH_COMMANDS_BIT, m_producerWaitTimeoutNs);
+        if (waitRes == GL_ALREADY_SIGNALED || waitRes == GL_CONDITION_SATISFIED) {
+            glDeleteSync(sync);
+            slot.glFence = nullptr;
+            if (!wasCurrent) doneCurrent();
+            return RingFenceStatus::Signaled;
+        }
+        if (!wasCurrent) doneCurrent();
+        if (waitRes == GL_TIMEOUT_EXPIRED) {
+            // NEVER ignore GL_TIMEOUT_EXPIRED! Preserve sync object and refuse slot reuse.
+            return RingFenceStatus::Busy;
+        }
+        return RingFenceStatus::DeviceLost;
+    }
+
+    return RingFenceStatus::Signaled;
+}
+
+void VulkanRingInterop::onHardwareDeviceLost(const QString &reason) {
+    qWarning().noquote() << "[LumaCinema] VulkanRingInterop device lost — tearing down all GPU/FD resources:"
+                         << reason;
+    // Skip vkDeviceWaitIdle when device is lost; immediately destroy every FD, VkImage,
+    // VkDeviceMemory, VkSemaphore, VkFence, EGLImage, GL object, and EGL context!
+    destroyRingResources(/*skipDeviceWaitIdle=*/true);
+    destroyEglContext();
+    m_initialized = false;
+    m_slotsReady = false;
+    m_instance = VK_NULL_HANDLE;
+    m_physDev = VK_NULL_HANDLE;
+    m_device = VK_NULL_HANDLE;
+    m_queue = VK_NULL_HANDLE;
+    m_vkGetMemoryFd = nullptr;
+    m_vkGetModProps = nullptr;
+    m_vkGetSemaphoreFd = nullptr;
+    m_vkImportSemaphoreFd = nullptr;
+}
+
+void VulkanRingInterop::notifyDeviceLost(const QString &reason) {
+    m_lifecycle.latchDeviceLost(reason);
 }
 
 bool VulkanRingInterop::createEglContext(VkPhysicalDevice physDev, QString *error) {
@@ -327,12 +851,20 @@ bool VulkanRingInterop::createEglContext(VkPhysicalDevice physDev, QString *erro
 }
 
 bool VulkanRingInterop::makeCurrent() {
-    if (m_display == EGL_NO_DISPLAY || m_context == EGL_NO_CONTEXT) return false;
-    if (eglGetCurrentContext() == m_context && eglGetCurrentDisplay() == m_display) return true;
-    if (m_surface != EGL_NO_SURFACE) {
-        return eglMakeCurrent(m_display, m_surface, m_surface, m_context);
+    if (m_lifecycle.isDeviceLost() || m_display == EGL_NO_DISPLAY || m_context == EGL_NO_CONTEXT) {
+        return false;
     }
-    return eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_context);
+    if (eglGetCurrentContext() == m_context && eglGetCurrentDisplay() == m_display) return true;
+    const EGLBoolean ok = (m_surface != EGL_NO_SURFACE)
+                              ? eglMakeCurrent(m_display, m_surface, m_surface, m_context)
+                              : eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_context);
+    if (!ok) {
+        if (eglGetError() == EGL_CONTEXT_LOST) {
+            m_lifecycle.latchDeviceLost(QStringLiteral("EGL context lost in eglMakeCurrent (EGL_CONTEXT_LOST)"));
+        }
+        return false;
+    }
+    return true;
 }
 
 void VulkanRingInterop::doneCurrent() {
@@ -349,7 +881,7 @@ bool VulkanRingInterop::initialize(VkInstance instance,
                                    const QSize &size,
                                    const QVector<WaylandDmabufFormat> &preferredScanoutFormats,
                                    QString *error) {
-    if (m_initialized) shutdown();
+    if (m_initialized || m_lifecycle.isDeviceLost()) shutdown();
     if (instance == VK_NULL_HANDLE || physDev == VK_NULL_HANDLE || device == VK_NULL_HANDLE) {
         setErr(error, QStringLiteral("Invalid Vulkan handles"));
         return false;
@@ -381,7 +913,7 @@ bool VulkanRingInterop::initialize(VkInstance instance,
         shutdown();
         return false;
     }
-    if (!createRingResources(size, error)) {
+    if (!createRingResources(size, /*isResize=*/false, error)) {
         shutdown();
         return false;
     }
@@ -390,24 +922,60 @@ bool VulkanRingInterop::initialize(VkInstance instance,
 }
 
 bool VulkanRingInterop::resize(const QSize &size, QString *error) {
+    if (m_lifecycle.isDeviceLost()) {
+        if (error) *error = m_lifecycle.fallbackReason();
+        return false;
+    }
     if (!m_device) {
         setErr(error, QStringLiteral("resize() called before initialize()"));
         return false;
     }
     const QSize clamped(std::max(128, size.width()), std::max(128, size.height()));
     if (m_slotsReady && m_size == clamped) return true;
-    destroyRingResources();
-    return createRingResources(clamped, error);
+    destroyRingResources(/*skipDeviceWaitIdle=*/false);
+    if (m_lifecycle.isDeviceLost()) {
+        if (error) *error = m_lifecycle.fallbackReason();
+        return false;
+    }
+    return createRingResources(clamped, /*isResize=*/true, error);
 }
 
-bool VulkanRingInterop::transitionImageToGeneral(VkImage image) {
+bool VulkanRingInterop::createFrameReadFences(QString *error) {
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    for (int i = 0; i < kFrameReadFenceCount; ++i) {
+        const VkResult r = vkCreateFence(m_device, &fenceInfo, nullptr,
+                                         &m_frameReadFences[static_cast<size_t>(i)]);
+        if (r != VK_SUCCESS) {
+            if (r == VK_ERROR_DEVICE_LOST) {
+                const QString msg = QStringLiteral("vkCreateFence(frameReadFence) returned VK_ERROR_DEVICE_LOST");
+                if (error) *error = msg;
+                m_lifecycle.latchDeviceLost(msg);
+            } else {
+                setErr(error, QStringLiteral("vkCreateFence(frameReadFence) failed: %1").arg(int(r)));
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VulkanRingInterop::transitionImageToGeneral(VkImage image, QString *error) {
     if (!m_device || !m_queue || image == VK_NULL_HANDLE) return false;
     VkCommandPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     poolInfo.queueFamilyIndex = m_queueFamily;
     poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     VkCommandPool pool = VK_NULL_HANDLE;
-    if (vkCreateCommandPool(m_device, &poolInfo, nullptr, &pool) != VK_SUCCESS) return false;
+    VkResult r = vkCreateCommandPool(m_device, &poolInfo, nullptr, &pool);
+    if (r != VK_SUCCESS) {
+        if (r == VK_ERROR_DEVICE_LOST) {
+            const QString msg = QStringLiteral("vkCreateCommandPool returned VK_ERROR_DEVICE_LOST");
+            if (error) *error = msg;
+            m_lifecycle.latchDeviceLost(msg);
+        }
+        return false;
+    }
 
     VkCommandBufferAllocateInfo cbInfo{};
     cbInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -415,16 +983,22 @@ bool VulkanRingInterop::transitionImageToGeneral(VkImage image) {
     cbInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbInfo.commandBufferCount = 1;
     VkCommandBuffer cb = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(m_device, &cbInfo, &cb) != VK_SUCCESS) {
+    r = vkAllocateCommandBuffers(m_device, &cbInfo, &cb);
+    if (r != VK_SUCCESS) {
         vkDestroyCommandPool(m_device, pool, nullptr);
+        if (r == VK_ERROR_DEVICE_LOST) {
+            const QString msg = QStringLiteral("vkAllocateCommandBuffers returned VK_ERROR_DEVICE_LOST");
+            if (error) *error = msg;
+            m_lifecycle.latchDeviceLost(msg);
+        }
         return false;
     }
 
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    bool ok = (vkBeginCommandBuffer(cb, &beginInfo) == VK_SUCCESS);
-    if (ok) {
+    r = vkBeginCommandBuffer(cb, &beginInfo);
+    if (r == VK_SUCCESS) {
         VkImageMemoryBarrier barrier{};
         barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -439,27 +1013,39 @@ bool VulkanRingInterop::transitionImageToGeneral(VkImage image) {
                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &barrier);
-        ok = (vkEndCommandBuffer(cb) == VK_SUCCESS);
+        r = vkEndCommandBuffer(cb);
     }
-    if (ok) {
+    if (r == VK_SUCCESS) {
         VkSubmitInfo submit{};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &cb;
-        ok = (vkQueueSubmit(m_queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
-        if (ok) {
-            vkQueueWaitIdle(m_queue);
+        r = vkQueueSubmit(m_queue, 1, &submit, VK_NULL_HANDLE);
+        if (r == VK_SUCCESS) {
+            r = vkQueueWaitIdle(m_queue);
         }
     }
     vkDestroyCommandPool(m_device, pool, nullptr);
-    return ok;
+    if (r == VK_ERROR_DEVICE_LOST) {
+        const QString msg = QStringLiteral("Vulkan layout transition returned VK_ERROR_DEVICE_LOST");
+        if (error) *error = msg;
+        m_lifecycle.latchDeviceLost(msg);
+    }
+    return r == VK_SUCCESS;
 }
 
-bool VulkanRingInterop::initSlotSyncPrimitives(RingSlot &slot) {
+bool VulkanRingInterop::initSlotSyncPrimitives(RingSlot &slot, QString *error) {
     VkFenceCreateInfo fenceInfo{};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    if (vkCreateFence(m_device, &fenceInfo, nullptr, &slot.vkWaitFence) != VK_SUCCESS) {
-        slot.vkWaitFence = VK_NULL_HANDLE;
+    const VkResult fenceRes = vkCreateFence(m_device, &fenceInfo, nullptr, &slot.vkProducerFence);
+    if (fenceRes != VK_SUCCESS) {
+        slot.vkProducerFence = VK_NULL_HANDLE;
+        if (fenceRes == VK_ERROR_DEVICE_LOST) {
+            const QString msg = QStringLiteral("vkCreateFence(producer) returned VK_ERROR_DEVICE_LOST");
+            if (error) *error = msg;
+            m_lifecycle.latchDeviceLost(msg);
+        }
+        return false;
     }
 
     // Path 1: VK_KHR_external_semaphore_fd + GL_EXT_semaphore_fd (pure GPU-to-GPU semaphore!)
@@ -473,19 +1059,35 @@ bool VulkanRingInterop::initSlotSyncPrimitives(RingSlot &slot) {
         semInfo.pNext = &exportSem;
 
         VkSemaphore vkSem = VK_NULL_HANDLE;
-        if (vkCreateSemaphore(m_device, &semInfo, nullptr, &vkSem) == VK_SUCCESS) {
+        const VkResult semRes = vkCreateSemaphore(m_device, &semInfo, nullptr, &vkSem);
+        if (semRes == VK_ERROR_DEVICE_LOST) {
+            const QString msg = QStringLiteral("vkCreateSemaphore(ext) returned VK_ERROR_DEVICE_LOST");
+            if (error) *error = msg;
+            m_lifecycle.latchDeviceLost(msg);
+            return false;
+        }
+        if (semRes == VK_SUCCESS) {
             VkSemaphoreGetFdInfoKHR getFd{};
             getFd.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
             getFd.semaphore = vkSem;
             getFd.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
             int semFd = -1;
-            if (m_vkGetSemaphoreFd(m_device, &getFd, &semFd) == VK_SUCCESS && semFd >= 0) {
+            const VkResult fdRes = m_vkGetSemaphoreFd(m_device, &getFd, &semFd);
+            if (fdRes == VK_ERROR_DEVICE_LOST) {
+                vkDestroySemaphore(m_device, vkSem, nullptr);
+                const QString msg = QStringLiteral("vkGetSemaphoreFdKHR returned VK_ERROR_DEVICE_LOST");
+                if (error) *error = msg;
+                m_lifecycle.latchDeviceLost(msg);
+                return false;
+            }
+            if (fdRes == VK_SUCCESS && semFd >= 0) {
                 if (makeCurrent()) {
                     GLuint glSem = 0;
                     m_gl->genSemaphores(1, &glSem);
                     while (glGetError() != GL_NO_ERROR) {}
                     m_gl->importSemaphoreFd(glSem, GL_HANDLE_TYPE_OPAQUE_FD_EXT, semFd);
                     if (glGetError() == GL_NO_ERROR && glSem != 0) {
+                        // GL_EXT_semaphore_fd takes ownership of semFd on success!
                         slot.vkExtSem = vkSem;
                         slot.glExtSem = glSem;
                         return true;
@@ -510,14 +1112,21 @@ bool VulkanRingInterop::initSlotSyncPrimitives(RingSlot &slot) {
             ::close(probeArg.fd);
             VkSemaphoreCreateInfo semInfo{};
             semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-            if (vkCreateSemaphore(m_device, &semInfo, nullptr, &slot.vkSyncFileSem) == VK_SUCCESS) {
+            const VkResult r = vkCreateSemaphore(m_device, &semInfo, nullptr, &slot.vkSyncFileSem);
+            if (r == VK_SUCCESS) {
                 return true;
+            }
+            if (r == VK_ERROR_DEVICE_LOST) {
+                const QString msg = QStringLiteral("vkCreateSemaphore(syncFile) returned VK_ERROR_DEVICE_LOST");
+                if (error) *error = msg;
+                m_lifecycle.latchDeviceLost(msg);
+                return false;
             }
         }
     }
 #endif
 
-    // Path 3: Ring-rotated GLsync fence (still 0 glFinish()!)
+    // Path 3: 3-slot ring-rotated GLsync fence (still 0 glFinish()!)
     return true;
 }
 
@@ -556,7 +1165,13 @@ bool VulkanRingInterop::createSlotWithModifier(RingSlot &slot,
     VkImage image = VK_NULL_HANDLE;
     VkResult r = vkCreateImage(m_device, &imgInfo, nullptr, &image);
     if (r != VK_SUCCESS) {
-        if (error) *error = QStringLiteral("vkCreateImage(mod 0x%1) failed: %2").arg(modifier, 0, 16).arg(int(r));
+        if (r == VK_ERROR_DEVICE_LOST) {
+            const QString msg = QStringLiteral("vkCreateImage returned VK_ERROR_DEVICE_LOST");
+            if (error) *error = msg;
+            m_lifecycle.latchDeviceLost(msg);
+        } else if (error) {
+            *error = QStringLiteral("vkCreateImage(mod 0x%1) failed: %2").arg(modifier, 0, 16).arg(int(r));
+        }
         return false;
     }
 
@@ -565,10 +1180,17 @@ bool VulkanRingInterop::createSlotWithModifier(RingSlot &slot,
     r = m_vkGetModProps(m_device, image, &actualMod);
     if (r != VK_SUCCESS) {
         vkDestroyImage(m_device, image, nullptr);
+        if (r == VK_ERROR_DEVICE_LOST) {
+            const QString msg = QStringLiteral("vkGetImageDrmFormatModifierPropertiesEXT returned VK_ERROR_DEVICE_LOST");
+            if (error) *error = msg;
+            m_lifecycle.latchDeviceLost(msg);
+        }
         return false;
     }
 
-    VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    // Per Vulkan spec VUID-vkGetImageSubresourceLayout-tiling-02271, DRM-format-modifier
+    // images MUST query VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT (not VK_IMAGE_ASPECT_COLOR_BIT)!
+    VkImageSubresource sub{VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0};
     VkSubresourceLayout layout{};
     vkGetImageSubresourceLayout(m_device, image, &sub, &layout);
 
@@ -615,11 +1237,24 @@ bool VulkanRingInterop::createSlotWithModifier(RingSlot &slot,
     r = vkAllocateMemory(m_device, &allocInfo, nullptr, &memory);
     if (r != VK_SUCCESS) {
         vkDestroyImage(m_device, image, nullptr);
+        if (r == VK_ERROR_DEVICE_LOST) {
+            const QString msg = QStringLiteral("vkAllocateMemory returned VK_ERROR_DEVICE_LOST");
+            if (error) *error = msg;
+            m_lifecycle.latchDeviceLost(msg);
+        }
         return false;
     }
-    if (vkBindImageMemory(m_device, image, memory, 0) != VK_SUCCESS || !transitionImageToGeneral(image)) {
-        vkFreeMemory(m_device, memory, nullptr);
-        vkDestroyImage(m_device, image, nullptr);
+    r = vkBindImageMemory(m_device, image, memory, 0);
+    if (r != VK_SUCCESS || !transitionImageToGeneral(image, error)) {
+        if (m_device != VK_NULL_HANDLE) {
+            vkFreeMemory(m_device, memory, nullptr);
+            vkDestroyImage(m_device, image, nullptr);
+        }
+        if (r == VK_ERROR_DEVICE_LOST) {
+            const QString msg = QStringLiteral("vkBindImageMemory returned VK_ERROR_DEVICE_LOST");
+            if (error) *error = msg;
+            m_lifecycle.latchDeviceLost(msg);
+        }
         return false;
     }
 
@@ -628,9 +1263,15 @@ bool VulkanRingInterop::createSlotWithModifier(RingSlot &slot,
     fdInfo.memory = memory;
     fdInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     int dmabufFd = -1;
-    if (m_vkGetMemoryFd(m_device, &fdInfo, &dmabufFd) != VK_SUCCESS || dmabufFd < 0) {
+    r = m_vkGetMemoryFd(m_device, &fdInfo, &dmabufFd);
+    if (r != VK_SUCCESS || dmabufFd < 0) {
         vkFreeMemory(m_device, memory, nullptr);
         vkDestroyImage(m_device, image, nullptr);
+        if (r == VK_ERROR_DEVICE_LOST) {
+            const QString msg = QStringLiteral("vkGetMemoryFdKHR returned VK_ERROR_DEVICE_LOST");
+            if (error) *error = msg;
+            m_lifecycle.latchDeviceLost(msg);
+        }
         return false;
     }
 
@@ -638,8 +1279,10 @@ bool VulkanRingInterop::createSlotWithModifier(RingSlot &slot,
 #ifdef Q_OS_UNIX
         ::close(dmabufFd);
 #endif
-        vkFreeMemory(m_device, memory, nullptr);
-        vkDestroyImage(m_device, image, nullptr);
+        if (m_device != VK_NULL_HANDLE) {
+            vkFreeMemory(m_device, memory, nullptr);
+            vkDestroyImage(m_device, image, nullptr);
+        }
         return false;
     }
 
@@ -713,13 +1356,16 @@ bool VulkanRingInterop::createSlotWithModifier(RingSlot &slot,
     slot.image = image;
     slot.memory = memory;
     slot.memorySize = req.size;
-    slot.dmabufFd = dmabufFd; // Kept open for DMA_BUF_IOCTL_EXPORT_SYNC_FILE!
+    slot.dmabufFd = dmabufFd; // Kept open for DMA_BUF_IOCTL_EXPORT_SYNC_FILE; closed on destroyRingResources()!
     slot.eglImage = eglImage;
     slot.glTex = tex;
     slot.glFbo = fbo;
     slot.imageInGeneral = true;
     slot.hasContent = false;
-    initSlotSyncPrimitives(slot);
+
+    if (!initSlotSyncPrimitives(slot, error)) {
+        return false;
+    }
 
     if (modDescOut) {
         *modDescOut = QStringLiteral("drm-mod 0x%1 pitch=%2")
@@ -735,7 +1381,10 @@ bool VulkanRingInterop::tryCreateRingForFormat(SurfaceFormat fmt,
                                                int glInternalFmt,
                                                int depthBits,
                                                const QSize &size,
+                                               bool isResize,
                                                QString *error) {
+    if (m_lifecycle.isDeviceLost()) return false;
+
     VkFormatProperties2 fmtProps{};
     fmtProps.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
     VkDrmFormatModifierPropertiesListEXT modList{};
@@ -800,10 +1449,12 @@ bool VulkanRingInterop::tryCreateRingForFormat(SurfaceFormat fmt,
               [](const ScoredMod &a, const ScoredMod &b) { return a.score > b.score; });
 
     for (const auto &c : candidates) {
-        bool allOk = true;
+        if (m_lifecycle.isDeviceLost()) return false;
+        bool allOk = createFrameReadFences(error);
         QString modDesc;
-        for (int i = 0; i < kSlotCount; ++i) {
-            if (!createSlotWithModifier(m_slots[i], vkFmt, drmFourcc, c.mod, size, &modDesc, error)) {
+        for (int i = 0; allOk && i < kSlotCount; ++i) {
+            if (!createSlotWithModifier(m_slots[static_cast<size_t>(i)], vkFmt, drmFourcc, c.mod,
+                                        size, &modDesc, error)) {
                 allOk = false;
                 break;
             }
@@ -814,10 +1465,15 @@ bool VulkanRingInterop::tryCreateRingForFormat(SurfaceFormat fmt,
             m_glInternalFormat = glInternalFmt;
             m_colorBitDepth = depthBits;
             m_modifierInfo = modDesc;
-            m_nextWriteIndex = 0;
             m_latestReadIndex = -1;
             m_slotsReady = true;
             ++m_generation;
+
+            if (isResize) {
+                m_lifecycle.resetSlotsForResize();
+            } else {
+                m_lifecycle.resetForInitialize();
+            }
 
             bool allExtSem = true;
             bool allSyncFile = true;
@@ -837,58 +1493,68 @@ bool VulkanRingInterop::tryCreateRingForFormat(SurfaceFormat fmt,
             qInfo().noquote() << "[LumaCinema] VulkanRingInterop ready:" << kSlotCount << "slots"
                               << size << surfaceFormatName() << m_modifierInfo
                               << "sync=" << interopSyncModeToString(m_syncMode)
+                              << "maxFramesInFlight=" << m_lifecycle.maxFramesInFlight()
                               << "gl=" << m_glRenderer;
             return true;
         }
-        destroyRingResources();
+        destroyRingResources(/*skipDeviceWaitIdle=*/m_lifecycle.isDeviceLost());
+        if (m_lifecycle.isDeviceLost()) return false;
     }
     return false;
 }
 
-bool VulkanRingInterop::createRingResources(const QSize &requestedSize, QString *error) {
+bool VulkanRingInterop::createRingResources(const QSize &requestedSize, bool isResize, QString *error) {
+    if (m_lifecycle.isDeviceLost()) {
+        if (error) *error = m_lifecycle.fallbackReason();
+        return false;
+    }
     const QSize sz(std::max(128, requestedSize.width()), std::max(128, requestedSize.height()));
 
     // Automatic format fallback chain: RGBA16F -> RGB10A2 -> RGBA8
     if (tryCreateRingForFormat(SurfaceFormat::RGBA16F, VK_FORMAT_R16G16B16A16_SFLOAT,
-                               DRM_FORMAT_ABGR16161616F, GL_RGBA16F, 16, sz, error)) {
+                               DRM_FORMAT_ABGR16161616F, GL_RGBA16F, 16, sz, isResize, error)) {
         return true;
     }
+    if (m_lifecycle.isDeviceLost()) return false;
+
     if (tryCreateRingForFormat(SurfaceFormat::RGB10A2, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-                               DRM_FORMAT_ABGR2101010, GL_RGB10_A2, 10, sz, error)) {
+                               DRM_FORMAT_ABGR2101010, GL_RGB10_A2, 10, sz, isResize, error)) {
         return true;
     }
+    if (m_lifecycle.isDeviceLost()) return false;
+
     if (tryCreateRingForFormat(SurfaceFormat::RGBA8, VK_FORMAT_R8G8B8A8_UNORM,
-                               DRM_FORMAT_ABGR8888, GL_RGBA8, 8, sz, error)) {
+                               DRM_FORMAT_ABGR8888, GL_RGBA8, 8, sz, isResize, error)) {
         return true;
     }
+    if (m_lifecycle.isDeviceLost()) return false;
 
     setErr(error, QStringLiteral("No DMA-BUF format/modifier (RGBA16F/RGB10A2/RGBA8) succeeded for Vulkan<->EGL ring"));
     return false;
 }
 
-VulkanRingInterop::SlotInfo VulkanRingInterop::acquireWriteSlot() {
-    if (!m_slotsReady) return {};
-    const int idx = m_nextWriteIndex;
-    m_nextWriteIndex = (m_nextWriteIndex + 1) % kSlotCount;
-    RingSlot &slot = m_slots[static_cast<size_t>(idx)];
-
-    // Wait ONLY on prior reuse fence for this specific slot (2 frames later) so Vulkan
-    // semaphore / image reads finish before GL overwrites the slot or re-imports semaphore!
-    if (slot.vkFenceInFlight && slot.vkWaitFence != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE) {
-        vkWaitForFences(m_device, 1, &slot.vkWaitFence, VK_TRUE, 50ULL * 1000000ULL);
-        vkResetFences(m_device, 1, &slot.vkWaitFence);
-        slot.vkFenceInFlight = false;
+VulkanRingInterop::AcquireResult VulkanRingInterop::acquireWriteSlot() {
+    AcquireResult result{};
+    if (m_lifecycle.isDeviceLost()) {
+        result.status = AcquireStatus::DeviceLost;
+        return result;
+    }
+    if (!m_slotsReady) {
+        result.status = AcquireStatus::NotReady;
+        return result;
     }
 
-    // If this slot had an outstanding GLsync fence from 2 frames ago, wait only when reusing it.
-    if (slot.glFence && makeCurrent()) {
-        auto sync = static_cast<GLsync>(slot.glFence);
-        glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 50ULL * 1000000ULL);
-        glDeleteSync(sync);
-        slot.glFence = nullptr;
+    int idx = -1;
+    bool retryOnFrameEnd = false;
+    result.status = m_lifecycle.acquireWriteSlot(&idx, &retryOnFrameEnd);
+    result.shouldRetryOnFrameEnd = retryOnFrameEnd;
+
+    if (result.status != AcquireStatus::Acquired || idx < 0 || idx >= kSlotCount) {
+        return result;
     }
 
-    return SlotInfo{
+    const RingSlot &slot = m_slots[static_cast<size_t>(idx)];
+    result.slot = SlotInfo{
         idx,
         slot.image,
         slot.glTex,
@@ -897,10 +1563,17 @@ VulkanRingInterop::SlotInfo VulkanRingInterop::acquireWriteSlot() {
         m_colorBitDepth,
         slot.imageInGeneral,
     };
+    return result;
 }
 
-void VulkanRingInterop::commitWriteSlot(int slotIndex) {
-    if (!m_slotsReady || slotIndex < 0 || slotIndex >= kSlotCount) return;
+void VulkanRingInterop::abortWriteSlot(int slotIndex) {
+    m_lifecycle.abortWriteSlot(slotIndex);
+}
+
+bool VulkanRingInterop::commitWriteSlot(int slotIndex) {
+    if (m_lifecycle.isDeviceLost() || !m_slotsReady || slotIndex < 0 || slotIndex >= kSlotCount) {
+        return false;
+    }
     RingSlot &slot = m_slots[static_cast<size_t>(slotIndex)];
 
     // STRICTLY ZERO glFinish()! Pure GPU sync handoff per active InteropSyncMode:
@@ -908,10 +1581,18 @@ void VulkanRingInterop::commitWriteSlot(int slotIndex) {
         const GLenum dstLayout = GL_LAYOUT_GENERAL_EXT;
         m_gl->signalSemaphore(slot.glExtSem, 0, nullptr, 1, &slot.glTex, &dstLayout);
         glFlush();
+        if (isGlOrEglContextLost()) {
+            m_lifecycle.latchDeviceLost(QStringLiteral("GL/EGL context lost while signaling external semaphore"));
+            return false;
+        }
         slot.imageInGeneral = true;
         slot.pendingExtSemWait = true;
     } else if (m_syncMode == InteropSyncMode::DmabufSyncFile) {
         glFlush();
+        if (isGlOrEglContextLost()) {
+            m_lifecycle.latchDeviceLost(QStringLiteral("GL/EGL context lost before DMA-BUF sync_file export"));
+            return false;
+        }
 #if defined(Q_OS_UNIX) && defined(__linux__) && defined(DMA_BUF_IOCTL_EXPORT_SYNC_FILE)
         if (slot.pendingSyncFd >= 0) {
             ::close(slot.pendingSyncFd);
@@ -931,21 +1612,36 @@ void VulkanRingInterop::commitWriteSlot(int slotIndex) {
             glDeleteSync(static_cast<GLsync>(slot.glFence));
             slot.glFence = nullptr;
         }
-        slot.glFence = static_cast<void *>(glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
+        GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         glFlush();
+        if (!sync || isGlOrEglContextLost()) {
+            if (sync) glDeleteSync(sync);
+            m_lifecycle.latchDeviceLost(QStringLiteral("GL/EGL context lost creating GLsync producer fence"));
+            return false;
+        }
+        slot.glFence = static_cast<void *>(sync);
     }
 
     slot.hasContent = true;
     m_latestReadIndex = slotIndex;
+    return m_lifecycle.commitWriteSlot(slotIndex);
 }
 
-VulkanRingInterop::SlotInfo VulkanRingInterop::latestReadSlot() const {
-    if (!m_slotsReady || m_latestReadIndex < 0 || m_latestReadIndex >= kSlotCount) {
+void VulkanRingInterop::markSlotPresented(int slotIndex) {
+    m_lifecycle.markSlotPresented(slotIndex);
+}
+
+RingFrameEndResult VulkanRingInterop::onFrameEnded() {
+    return m_lifecycle.onFrameEnded();
+}
+
+VulkanRingInterop::SlotInfo VulkanRingInterop::slotInfo(int slotIndex) const {
+    if (!m_slotsReady || m_lifecycle.isDeviceLost() || slotIndex < 0 || slotIndex >= kSlotCount) {
         return {};
     }
-    const RingSlot &slot = m_slots[static_cast<size_t>(m_latestReadIndex)];
+    const RingSlot &slot = m_slots[static_cast<size_t>(slotIndex)];
     return SlotInfo{
-        m_latestReadIndex,
+        slotIndex,
         slot.image,
         slot.glTex,
         slot.glFbo,
@@ -955,19 +1651,30 @@ VulkanRingInterop::SlotInfo VulkanRingInterop::latestReadSlot() const {
     };
 }
 
-void VulkanRingInterop::submitGpuWaitForSlot(int slotIndex) {
-    if (!m_slotsReady || !m_queue || slotIndex < 0 || slotIndex >= kSlotCount) return;
+VulkanRingInterop::SlotInfo VulkanRingInterop::latestReadSlot() const {
+    return slotInfo(m_latestReadIndex);
+}
+
+bool VulkanRingInterop::submitGpuWaitForSlot(int slotIndex) {
+    if (m_lifecycle.isDeviceLost() || !m_slotsReady || !m_queue
+        || slotIndex < 0 || slotIndex >= kSlotCount) {
+        return false;
+    }
     RingSlot &slot = m_slots[static_cast<size_t>(slotIndex)];
 
     if (m_syncMode == InteropSyncMode::ExternalSemaphoreFd && slot.pendingExtSemWait
         && slot.vkExtSem != VK_NULL_HANDLE) {
-        VkFence fence = slot.vkWaitFence;
-        if (fence != VK_NULL_HANDLE) {
-            if (slot.vkFenceInFlight) {
-                vkWaitForFences(m_device, 1, &fence, VK_TRUE, 50ULL * 1000000ULL);
-                slot.vkFenceInFlight = false;
+        VkFence fence = slot.vkProducerFence;
+        if (fence != VK_NULL_HANDLE && slot.vkProducerFenceInFlight) {
+            // Defensive check: acquireWriteSlot() already ensured the producer fence is idle.
+            const RingFenceStatus st = pollHardwareSlotProducerFence(slotIndex);
+            if (st == RingFenceStatus::DeviceLost) {
+                m_lifecycle.latchDeviceLost(QStringLiteral("Producer wait fence reported VK_ERROR_DEVICE_LOST"));
+                return false;
             }
-            vkResetFences(m_device, 1, &fence);
+            if (st == RingFenceStatus::Busy) {
+                return false;
+            }
         }
         const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         VkSubmitInfo submit{};
@@ -975,20 +1682,39 @@ void VulkanRingInterop::submitGpuWaitForSlot(int slotIndex) {
         submit.waitSemaphoreCount = 1;
         submit.pWaitSemaphores = &slot.vkExtSem;
         submit.pWaitDstStageMask = &waitStage;
-        if (vkQueueSubmit(m_queue, 1, &submit, fence) == VK_SUCCESS && fence != VK_NULL_HANDLE) {
-            slot.vkFenceInFlight = true;
-        }
+        const VkResult subRes = vkQueueSubmit(m_queue, 1, &submit, fence);
         slot.pendingExtSemWait = false;
-        return;
+        if (subRes == VK_SUCCESS) {
+            if (fence != VK_NULL_HANDLE) {
+                slot.vkProducerFenceInFlight = true;
+            }
+            return true;
+        }
+        m_lifecycle.latchDeviceLost(
+            QStringLiteral("vkQueueSubmit(externalSemaphore) failed: %1").arg(int(subRes)));
+        return false;
     }
 
     if (m_syncMode == InteropSyncMode::DmabufSyncFile && slot.pendingSyncFd >= 0
         && slot.vkSyncFileSem != VK_NULL_HANDLE && m_vkImportSemaphoreFd) {
-        VkFence fence = slot.vkWaitFence;
-        if (fence != VK_NULL_HANDLE && slot.vkFenceInFlight) {
-            vkWaitForFences(m_device, 1, &fence, VK_TRUE, 50ULL * 1000000ULL);
-            vkResetFences(m_device, 1, &fence);
-            slot.vkFenceInFlight = false;
+        VkFence fence = slot.vkProducerFence;
+        if (fence != VK_NULL_HANDLE && slot.vkProducerFenceInFlight) {
+            const RingFenceStatus st = pollHardwareSlotProducerFence(slotIndex);
+            if (st == RingFenceStatus::DeviceLost) {
+#ifdef Q_OS_UNIX
+                ::close(slot.pendingSyncFd);
+#endif
+                slot.pendingSyncFd = -1;
+                m_lifecycle.latchDeviceLost(QStringLiteral("Producer wait fence reported VK_ERROR_DEVICE_LOST"));
+                return false;
+            }
+            if (st == RingFenceStatus::Busy) {
+#ifdef Q_OS_UNIX
+                ::close(slot.pendingSyncFd);
+#endif
+                slot.pendingSyncFd = -1;
+                return false;
+            }
         }
         VkImportSemaphoreFdInfoKHR imp{};
         imp.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
@@ -996,31 +1722,45 @@ void VulkanRingInterop::submitGpuWaitForSlot(int slotIndex) {
         imp.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
         imp.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
         imp.fd = slot.pendingSyncFd;
-        if (m_vkImportSemaphoreFd(m_device, &imp) == VK_SUCCESS) {
+        const VkResult impRes = m_vkImportSemaphoreFd(m_device, &imp);
+        if (impRes == VK_SUCCESS) {
             slot.pendingSyncFd = -1; // Vulkan takes ownership of fd on VK_SUCCESS
-            if (fence != VK_NULL_HANDLE) {
-                vkResetFences(m_device, 1, &fence);
-            }
             const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             VkSubmitInfo submit{};
             submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             submit.waitSemaphoreCount = 1;
             submit.pWaitSemaphores = &slot.vkSyncFileSem;
             submit.pWaitDstStageMask = &waitStage;
-            if (vkQueueSubmit(m_queue, 1, &submit, fence) == VK_SUCCESS && fence != VK_NULL_HANDLE) {
-                slot.vkFenceInFlight = true;
+            const VkResult subRes = vkQueueSubmit(m_queue, 1, &submit, fence);
+            if (subRes == VK_SUCCESS) {
+                if (fence != VK_NULL_HANDLE) {
+                    slot.vkProducerFenceInFlight = true;
+                }
+                return true;
             }
-        } else {
-#ifdef Q_OS_UNIX
-            ::close(slot.pendingSyncFd);
-#endif
-            slot.pendingSyncFd = -1;
+            m_lifecycle.latchDeviceLost(
+                QStringLiteral("vkQueueSubmit(syncFile) failed: %1").arg(int(subRes)));
+            return false;
         }
+#ifdef Q_OS_UNIX
+        ::close(slot.pendingSyncFd);
+#endif
+        slot.pendingSyncFd = -1;
+        if (impRes == VK_ERROR_DEVICE_LOST) {
+            m_lifecycle.latchDeviceLost(QStringLiteral("vkImportSemaphoreFdKHR returned VK_ERROR_DEVICE_LOST"));
+        }
+        return false;
     }
+
+    // GlFenceRing mode: producer fence is checked on slot reuse, no Vulkan semaphore wait to submit.
+    return true;
 }
 
 void VulkanRingInterop::recordSamplingBarrier(VkCommandBuffer cmdBuf, int slotIndex) {
-    if (!cmdBuf || !m_slotsReady || slotIndex < 0 || slotIndex >= kSlotCount) return;
+    if (!cmdBuf || !m_slotsReady || m_lifecycle.isDeviceLost()
+        || slotIndex < 0 || slotIndex >= kSlotCount) {
+        return;
+    }
     RingSlot &slot = m_slots[static_cast<size_t>(slotIndex)];
     if (slot.image == VK_NULL_HANDLE) return;
 
@@ -1042,11 +1782,28 @@ void VulkanRingInterop::recordSamplingBarrier(VkCommandBuffer cmdBuf, int slotIn
     slot.imageInGeneral = false;
 }
 
-void VulkanRingInterop::destroyRingResources() {
-    if (m_device && m_slotsReady) {
-        vkDeviceWaitIdle(m_device);
+void VulkanRingInterop::destroyRingResources(bool skipDeviceWaitIdle) {
+    bool sawDeviceLost = false;
+    if (!skipDeviceWaitIdle && !m_lifecycle.isDeviceLost()
+        && m_device != VK_NULL_HANDLE && m_slotsReady) {
+        const VkResult idleRes = vkDeviceWaitIdle(m_device);
+        if (idleRes == VK_ERROR_DEVICE_LOST) {
+            sawDeviceLost = true;
+        }
     }
-    const bool hasGl = (m_context != EGL_NO_CONTEXT && makeCurrent());
+
+    // Attempt to make EGL context current to free GL objects; never trigger recursive device loss here.
+    bool hasGl = false;
+    if (m_display != EGL_NO_DISPLAY && m_context != EGL_NO_CONTEXT) {
+        if (eglGetCurrentContext() == m_context && eglGetCurrentDisplay() == m_display) {
+            hasGl = true;
+        } else {
+            hasGl = (m_surface != EGL_NO_SURFACE)
+                        ? (eglMakeCurrent(m_display, m_surface, m_surface, m_context) == EGL_TRUE)
+                        : (eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_context) == EGL_TRUE);
+        }
+    }
+
     for (auto &slot : m_slots) {
         if (hasGl) {
             if (slot.glFence) {
@@ -1068,11 +1825,19 @@ void VulkanRingInterop::destroyRingResources() {
                 glDeleteTextures(1, &slot.glTex);
                 slot.glTex = 0;
             }
-            if (slot.eglImage != EGL_NO_IMAGE_KHR && m_eglDestroyImage) {
-                m_eglDestroyImage(m_display, slot.eglImage);
-                slot.eglImage = EGL_NO_IMAGE_KHR;
-            }
+        } else {
+            slot.glFence = nullptr;
+            slot.glExtSem = 0;
+            slot.glFbo = 0;
+            slot.glTex = 0;
         }
+
+        // eglDestroyImageKHR only requires EGLDisplay, not a current context!
+        if (m_display != EGL_NO_DISPLAY && slot.eglImage != EGL_NO_IMAGE_KHR && m_eglDestroyImage) {
+            m_eglDestroyImage(m_display, slot.eglImage);
+        }
+        slot.eglImage = EGL_NO_IMAGE_KHR;
+
 #ifdef Q_OS_UNIX
         if (slot.pendingSyncFd >= 0) {
             ::close(slot.pendingSyncFd);
@@ -1083,14 +1848,14 @@ void VulkanRingInterop::destroyRingResources() {
             slot.dmabufFd = -1;
         }
 #endif
-        if (m_device) {
+        if (m_device != VK_NULL_HANDLE) {
             if (slot.vkExtSem != VK_NULL_HANDLE) {
                 vkDestroySemaphore(m_device, slot.vkExtSem, nullptr);
                 slot.vkExtSem = VK_NULL_HANDLE;
             }
-            if (slot.vkWaitFence != VK_NULL_HANDLE) {
-                vkDestroyFence(m_device, slot.vkWaitFence, nullptr);
-                slot.vkWaitFence = VK_NULL_HANDLE;
+            if (slot.vkProducerFence != VK_NULL_HANDLE) {
+                vkDestroyFence(m_device, slot.vkProducerFence, nullptr);
+                slot.vkProducerFence = VK_NULL_HANDLE;
             }
             if (slot.vkSyncFileSem != VK_NULL_HANDLE) {
                 vkDestroySemaphore(m_device, slot.vkSyncFileSem, nullptr);
@@ -1106,11 +1871,23 @@ void VulkanRingInterop::destroyRingResources() {
             }
         }
         slot.memorySize = 0;
-        slot.vkFenceInFlight = false;
+        slot.vkProducerFenceInFlight = false;
         slot.pendingExtSemWait = false;
         slot.imageInGeneral = true;
         slot.hasContent = false;
     }
+
+    if (m_device != VK_NULL_HANDLE) {
+        for (auto &fence : m_frameReadFences) {
+            if (fence != VK_NULL_HANDLE) {
+                vkDestroyFence(m_device, fence, nullptr);
+                fence = VK_NULL_HANDLE;
+            }
+        }
+    } else {
+        m_frameReadFences.fill(VK_NULL_HANDLE);
+    }
+
     if (hasGl) {
         glFlush();
         doneCurrent();
@@ -1118,8 +1895,12 @@ void VulkanRingInterop::destroyRingResources() {
     m_slotsReady = false;
     m_size = QSize();
     m_modifierInfo.clear();
-    m_nextWriteIndex = 0;
     m_latestReadIndex = -1;
+    if (sawDeviceLost && !m_lifecycle.isDeviceLost()) {
+        m_lifecycle.latchDeviceLost(QStringLiteral("vkDeviceWaitIdle returned VK_ERROR_DEVICE_LOST"));
+    } else if (!m_lifecycle.isDeviceLost()) {
+        m_lifecycle.markNotReady();
+    }
 }
 
 void VulkanRingInterop::destroyEglContext() {
@@ -1145,7 +1926,7 @@ void VulkanRingInterop::destroyEglContext() {
 }
 
 void VulkanRingInterop::shutdown() {
-    destroyRingResources();
+    destroyRingResources(/*skipDeviceWaitIdle=*/m_lifecycle.isDeviceLost());
     destroyEglContext();
     m_initialized = false;
     m_instance = VK_NULL_HANDLE;

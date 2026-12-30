@@ -27,6 +27,9 @@ struct VideoRenderBridge {
     std::atomic<bool> alive{true};
     std::atomic<bool> paused{true};
     std::atomic<bool> updateQueued{false};
+    std::atomic<bool> backoffWakeQueued{false};
+    std::atomic<bool> backpressureActive{false};
+    std::atomic<bool> pendingMpvWakeWhileBusy{false};
     std::shared_ptr<SafeEmitter<class VideoViewportItem>> emitter;
 
     void setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints) {
@@ -67,8 +70,8 @@ private:
 // Route B Unified SceneGraph Video Surface Host (Qt 6.7–6.12 compatible):
 //  - Subclasses QQuickItem (NOT QQuickRhiItem!), eliminating QQuickRhiItem's extra
 //    full-resolution RGBA16F offscreen FBO copy!
-//  - Passthrough mode renders directly via QSGImageNode over the 2-slot VulkanRingInterop
-//    VkImage (0 intermediate FBO copies, 0 glFinish() stalls!).
+//  - Passthrough mode renders directly via QSGImageNode over the 3-slot VulkanRingInterop
+//    VkImage (0 intermediate FBO copies, 0 glFinish() stalls, read-retirement protected!).
 //  - Post-processing / A-B split / HDR scope mode renders directly via a fused
 //    QSGMaterialShader (luma_post.frag.qsb) into Qt's main swapchain render pass,
 //    eliminating QML's ShaderEffectSource + ShaderEffect extra FBO copy as well!
@@ -135,6 +138,7 @@ public:
     void notifyRenderReady();
     void notifyRenderBackendKind(int kind);
     void notifyStatsUpdated();
+    void scheduleBackoffRetry(int delayMs);
 
 signals:
     void renderReadyChanged();
@@ -145,6 +149,7 @@ signals:
 
 public slots:
     void onMpvUpdateRequested();
+    void onBackoffRetryTriggered();
 
 protected:
     QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;

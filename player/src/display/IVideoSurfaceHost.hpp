@@ -73,6 +73,11 @@ struct SurfaceHostStats {
     uint64_t renderFailures = 0;
     QString lastRenderError;
     QString interopFallbackReason;
+    uint64_t busyBackpressureCount = 0;
+    uint64_t fenceTimeoutCount = 0;
+    uint64_t deviceLostCount = 0;
+    uint64_t retiredFrameSeq = 0;
+    QString fallbackReason;
 };
 
 // Abstract presentation host decoupling video decoding/rendering from Qt QML & windowing.

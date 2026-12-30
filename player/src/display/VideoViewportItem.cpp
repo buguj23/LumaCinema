@@ -21,6 +21,7 @@
 #include <QSGMaterial>
 #include <QSGMaterialShader>
 #include <QSGTexture>
+#include <QTimer>
 #include <QVulkanInstance>
 #include <GL/gl.h>
 
@@ -195,7 +196,7 @@ QRhiTexture::Format ringFormatToRhi(VulkanRingInterop::SurfaceFormat f) {
 }
 
 // Root scenegraph node owned by Qt Quick's render thread.
-// Manages either 2-slot VulkanRingInterop OR 2-slot OpenGL FBO ring + direct QSGImageNode
+// Manages either 3-slot VulkanRingInterop OR 3-slot OpenGL FBO ring + direct QSGImageNode
 // (passthrough) or fused QSGGeometryNode + VideoPostMaterial (post-processing) — 0 extra FBOs!
 class VideoStageNode final : public QSGNode {
 public:
@@ -217,8 +218,14 @@ public:
         QRhi *rhi = win->rhi();
         if (!rhi) return;
 
+        // Multi-window / graphics context recreation safety: release all GPU/FD objects tied
+        // to the previous QRhi before initializing against a new QRhi / VkDevice!
+        if (m_rhi && m_rhi != rhi) {
+            cleanupGraphicsResources();
+        }
         m_rhi = rhi;
         m_isVulkan = (rhi->backend() == QRhi::Vulkan);
+
         const bool sharesQtGlContext = rhi->backend() == QRhi::OpenGLES2;
         if (sharesQtGlContext) {
             win->beginExternalCommands();
@@ -241,6 +248,7 @@ public:
                 win->endExternalCommands();
             }
         });
+
         const int backendKind = m_isVulkan ? 1 : ((rhi->backend() == QRhi::OpenGLES2) ? 2 : 3);
         if (m_lastBackendKind != backendKind) {
             m_lastBackendKind = backendKind;
@@ -251,34 +259,58 @@ public:
             }
         }
 
-        attachWindowSwapHook(win);
+        attachWindowHooks(win);
 
         const QSize pxSize(std::max(1, qRound(logicalSize.width() * dpr)),
                            std::max(1, qRound(logicalSize.height() * dpr)));
 
-        const bool surfaceOk = m_isVulkan ? ensureVulkanRing(pxSize) : ensureGlRing(pxSize);
-        if (!surfaceOk) {
-            // Software Vulkan (lavapipe / Asahi M3 / headless CI) lacks hardware DMA-BUF interop:
-            // fall back cleanly to MPV_RENDER_API_TYPE_SW -> QSGTexture upload so Vulkan shaders &
-            // frame decoding still work 100% end-to-end with zero stalls!
-            m_useSwFallback = true;
-            if (!renderMpvSwFrame(win, pxSize) || !m_swQsgTexture) return;
-            const bool usePost = post.enabled
-                                 && QFile::exists(QStringLiteral(":/luma/luma_post.vert.qsb"))
-                                 && QFile::exists(QStringLiteral(":/luma/luma_post.frag.qsb"));
-            if (!usePost) ensurePassthroughNode(win, m_swQsgTexture, logicalSize);
-            else ensurePostNode(m_swQsgTexture, logicalSize, pxSize, post);
+        if (rhi->isDeviceLost()) {
+            const QString lostReason = QStringLiteral("Qt QRhi reported device lost");
+            if (m_isVulkan && m_vkRing && !m_vkRing->isDeviceLost()) {
+                m_vkRing->notifyDeviceLost(lostReason);
+            }
+            degradeToSoftwareFallback(lostReason);
             publishStats(pxSize);
             return;
         }
 
-        const int renderedSlot = renderMpvFrame(pxSize);
-        const int displaySlot = (renderedSlot >= 0) ? renderedSlot : m_activeReadSlot;
-        if (displaySlot < 0 || displaySlot >= kRingSlots) return;
-        m_activeReadSlot = displaySlot;
+        const bool surfaceOk = m_isVulkan ? ensureVulkanRing(pxSize) : ensureGlRing(pxSize);
+        if (!surfaceOk) {
+            // Software Vulkan (lavapipe / headless CI) or device-lost fallback:
+            // degrade cleanly to MPV_RENDER_API_TYPE_SW -> QSGTexture upload with zero FD/VRAM leaks!
+            presentSoftwareFallback(win, pxSize, logicalSize, post);
+            return;
+        }
 
-        QSGTexture *tex = ensureSlotQsgTexture(win, displaySlot, pxSize);
-        if (!tex) return;
+        const QSize renderSize = (m_isVulkan && m_vkRing) ? m_vkRing->size() : pxSize;
+        int renderedSlot = -1;
+        const FrameRenderOutcome outcome = renderMpvFrame(renderSize, &renderedSlot);
+        if (outcome == FrameRenderOutcome::DeviceLost) {
+            const QString reason = (m_vkRing && !m_vkRing->fallbackReason().isEmpty())
+                                       ? m_vkRing->fallbackReason()
+                                       : QStringLiteral("Vulkan interop device lost");
+            degradeToSoftwareFallback(reason);
+            presentSoftwareFallback(win, pxSize, logicalSize, post);
+            return;
+        }
+
+        const int displaySlot = (outcome == FrameRenderOutcome::RenderedSlot)
+                                    ? renderedSlot
+                                    : m_activeReadSlot;
+        if (displaySlot < 0 || displaySlot >= kRingSlots) {
+            publishStats(pxSize);
+            return;
+        }
+        m_activeReadSlot = displaySlot;
+        if (m_isVulkan && m_vkRing) {
+            m_vkRing->markSlotPresented(displaySlot);
+        }
+
+        QSGTexture *tex = ensureSlotQsgTexture(win, displaySlot, renderSize);
+        if (!tex) {
+            publishStats(pxSize);
+            return;
+        }
 
         // Inform QRhi of external GL write so QRhi emits exact layout/memory barrier on main swapchain pass!
         if (m_isVulkan && m_slotRhiTextures[static_cast<size_t>(displaySlot)]) {
@@ -291,19 +323,23 @@ public:
         if (!usePost) {
             ensurePassthroughNode(win, tex, logicalSize);
         } else {
-            ensurePostNode(tex, logicalSize, pxSize, post);
+            ensurePostNode(tex, logicalSize, renderSize, post);
         }
 
         publishStats(pxSize);
     }
 
 private:
-    void attachWindowSwapHook(QQuickWindow *win) {
+    enum class FrameRenderOutcome {
+        RenderedSlot,
+        ReusedSlot,
+        DeviceLost,
+        Failed,
+    };
+
+    void attachWindowHooks(QQuickWindow *win) {
         if (win == m_attachedWindow) return;
-        if (m_swapConn) {
-            QObject::disconnect(m_swapConn);
-            m_swapConn = {};
-        }
+        disconnectWindowHooks();
         m_attachedWindow = win;
         if (win) {
             m_swapConn = QObject::connect(win, &QQuickWindow::frameSwapped, win, [this]() {
@@ -311,7 +347,144 @@ private:
                     mpv_render_context_report_swap(m_renderCtx);
                 }
             }, Qt::DirectConnection);
+
+            // Real frame-read lifecycle hook: runs on Qt's render thread right AFTER QRhi::endFrame()
+            // submits the swapchain command buffer to the Vulkan graphics queue!
+            m_afterFrameEndConn = QObject::connect(win, &QQuickWindow::afterFrameEnd, win, [this]() {
+                onWindowFrameEnded();
+            }, Qt::DirectConnection);
+
+            // Guarantees Vulkan child resources are freed BEFORE Qt tears down QRhi/VkDevice.
+            m_sgInvalidatedConn = QObject::connect(win, &QQuickWindow::sceneGraphInvalidated, win, [this]() {
+                cleanupGraphicsResources();
+            }, Qt::DirectConnection);
         }
+    }
+
+    void disconnectWindowHooks() {
+        if (m_swapConn) {
+            QObject::disconnect(m_swapConn);
+            m_swapConn = {};
+        }
+        if (m_afterFrameEndConn) {
+            QObject::disconnect(m_afterFrameEndConn);
+            m_afterFrameEndConn = {};
+        }
+        if (m_sgInvalidatedConn) {
+            QObject::disconnect(m_sgInvalidatedConn);
+            m_sgInvalidatedConn = {};
+        }
+        m_attachedWindow = nullptr;
+    }
+
+    void onWindowFrameEnded() {
+        if (m_isVulkan && m_vkRing) {
+            const RingFrameEndResult frameRes = m_vkRing->onFrameEnded();
+            if (m_vkRing->isDeviceLost() || frameRes.retryAction == RetryScheduleAction::FallbackRequired) {
+                captureRingTelemetryBeforeTeardown();
+                if (m_bridge) {
+                    m_bridge->backpressureActive.store(false, std::memory_order_release);
+                    if (m_bridge->emitter && !m_bridge->updateQueued.exchange(true, std::memory_order_acq_rel)) {
+                        m_bridge->emitter->post([](VideoViewportItem *item) { item->onMpvUpdateRequested(); });
+                    }
+                }
+                return;
+            }
+            if (frameRes.retryAction == RetryScheduleAction::WakeNextFrame) {
+                if (m_bridge) {
+                    m_bridge->backpressureActive.store(false, std::memory_order_release);
+                    if (m_bridge->emitter && !m_bridge->updateQueued.exchange(true, std::memory_order_acq_rel)) {
+                        m_bridge->emitter->post([](VideoViewportItem *item) { item->onMpvUpdateRequested(); });
+                    }
+                }
+            } else if (frameRes.retryAction == RetryScheduleAction::BackoffTimer) {
+                // Slow GPU still holds all slots: schedule ONE bounded backoff timer on GUI thread
+                // instead of an immediate GUI retry busy-loop!
+                const int delayMs = frameRes.backoffDelayMs;
+                if (m_bridge && m_bridge->emitter) {
+                    m_bridge->emitter->post([delayMs](VideoViewportItem *item) {
+                        item->scheduleBackoffRetry(delayMs);
+                    });
+                }
+            }
+            return;
+        }
+        ++m_nonVkRetiredFrameSeq;
+    }
+
+    void captureRingTelemetryBeforeTeardown() {
+        if (!m_vkRing) return;
+        const auto t = m_vkRing->telemetry();
+        m_latchedBusyBackpressureCount = std::max(m_latchedBusyBackpressureCount, t.busyBackpressureCount);
+        m_latchedFenceTimeoutCount = std::max(m_latchedFenceTimeoutCount, t.fenceTimeoutCount);
+        m_latchedDeviceLostCount = std::max(m_latchedDeviceLostCount, t.deviceLostCount);
+        m_latchedRetiredFrameSeq = std::max(m_latchedRetiredFrameSeq, t.retiredFrameSeq);
+        if (!t.fallbackReason.isEmpty()) {
+            m_interopFallbackReason = t.fallbackReason;
+        }
+    }
+
+    void freeMpvRenderContext() {
+        if (!m_renderCtx) return;
+        mpv_render_context_set_update_callback(m_renderCtx, nullptr, nullptr);
+        const bool needEglMakeCurrent = (!m_renderCtxIsSw && m_isVulkan && m_vkRing
+                                         && !m_vkRing->isDeviceLost());
+        if (needEglMakeCurrent) {
+            m_vkRing->makeCurrent();
+        }
+        mpv_render_context_free(m_renderCtx);
+        m_renderCtx = nullptr;
+        m_renderCtxIsSw = false;
+        if (needEglMakeCurrent && m_vkRing) {
+            m_vkRing->doneCurrent();
+        }
+        delete m_cbCtx;
+        m_cbCtx = nullptr;
+    }
+
+    void degradeToSoftwareFallback(const QString &reason) {
+        captureRingTelemetryBeforeTeardown();
+        if (!reason.isEmpty()) {
+            m_interopFallbackReason = reason;
+        }
+        dropQsgTextures();
+        if (m_renderCtx && !m_renderCtxIsSw) {
+            freeMpvRenderContext();
+        }
+        if (m_vkRing) {
+            m_vkRing->shutdown();
+            m_vkRing.reset();
+        }
+        m_vkFailed = true;
+        m_useSwFallback = true;
+        m_mpvFailed = false;
+        m_activeReadSlot = -1;
+        m_lastRenderedSize = QSize();
+        if (m_bridge) {
+            m_bridge->backpressureActive.store(false, std::memory_order_release);
+            m_bridge->backoffWakeQueued.store(false, std::memory_order_release);
+        }
+    }
+
+    void presentSoftwareFallback(QQuickWindow *win,
+                                 const QSize &pxSize,
+                                 const QSizeF &logicalSize,
+                                 const VideoPostParams &post) {
+        m_useSwFallback = true;
+        if (!m_rhi || m_rhi->isDeviceLost()) {
+            publishStats(pxSize);
+            return;
+        }
+        if (!renderMpvSwFrame(win, pxSize) || !m_swQsgTexture) {
+            publishStats(pxSize);
+            return;
+        }
+        const bool usePost = post.enabled
+                             && QFile::exists(QStringLiteral(":/luma/luma_post.vert.qsb"))
+                             && QFile::exists(QStringLiteral(":/luma/luma_post.frag.qsb"));
+        if (!usePost) ensurePassthroughNode(win, m_swQsgTexture, logicalSize);
+        else ensurePostNode(m_swQsgTexture, logicalSize, pxSize, post);
+        publishStats(pxSize);
     }
 
     void dropQsgTextures() {
@@ -333,6 +506,7 @@ private:
             delete m_slotQsgTextures[static_cast<size_t>(i)];
             m_slotQsgTextures[static_cast<size_t>(i)] = nullptr;
             m_slotRhiTextures[static_cast<size_t>(i)] = nullptr; // non-owning observer
+            m_slotGen[static_cast<size_t>(i)] = 0;
         }
         delete m_swQsgTexture;
         m_swQsgTexture = nullptr;
@@ -340,33 +514,38 @@ private:
 
     bool ensureVulkanRing(const QSize &size) {
         if (m_vkFailed) return false;
+        const QSize clamped(std::max(128, size.width()), std::max(128, size.height()));
         if (!m_vkRing) {
             auto *nh = const_cast<QRhiVulkanNativeHandles *>(
                 static_cast<const QRhiVulkanNativeHandles *>(m_rhi->nativeHandles()));
             if (!nh || nh->dev == VK_NULL_HANDLE || nh->physDev == VK_NULL_HANDLE || !nh->inst) {
-                m_vkFailed = true;
-                m_interopFallbackReason = QStringLiteral("Qt Vulkan device handles unavailable");
+                degradeToSoftwareFallback(QStringLiteral("Qt Vulkan device handles unavailable"));
                 return false;
             }
             m_vkRing = std::make_unique<VulkanRingInterop>();
+            const int rhiFramesInFlight = m_rhi ? m_rhi->resourceLimit(QRhi::FramesInFlight) : 2;
+            m_vkRing->setMaxFramesInFlight(std::max(2, rhiFramesInFlight));
             const auto hints = m_bridge ? m_bridge->scanoutFormatHints() : QVector<WaylandDmabufFormat>{};
             QString err;
             if (!m_vkRing->initialize(nh->inst->vkInstance(), nh->physDev, nh->dev,
-                                      nh->gfxQueueFamilyIdx, nh->gfxQueueIdx, size, hints, &err)) {
-                m_vkFailed = true;
-                m_interopFallbackReason = err;
-                m_vkRing.reset();
+                                      nh->gfxQueueFamilyIdx, nh->gfxQueueIdx, clamped, hints, &err)) {
+                degradeToSoftwareFallback(err);
                 return false;
             }
             m_ringGeneration = m_vkRing->generation();
             return true;
         }
-        if (m_vkRing->size() != size) {
+        if (m_vkRing->isDeviceLost()) {
+            degradeToSoftwareFallback(m_vkRing->fallbackReason());
+            return false;
+        }
+        if (m_vkRing->size() != clamped) {
             dropQsgTextures();
+            m_activeReadSlot = -1;
+            m_lastRenderedSize = QSize();
             QString err;
-            if (!m_vkRing->resize(size, &err)) {
-                m_vkFailed = true;
-                m_interopFallbackReason = err;
+            if (!m_vkRing->resize(clamped, &err)) {
+                degradeToSoftwareFallback(err);
                 return false;
             }
             m_ringGeneration = m_vkRing->generation();
@@ -379,6 +558,8 @@ private:
             return true;
         }
         dropQsgTextures();
+        m_activeReadSlot = -1;
+        m_lastRenderedSize = QSize();
         for (auto &fbo : m_glFbos) {
             if (fbo && QOpenGLContext::currentContext()) {
                 delete fbo;
@@ -420,14 +601,19 @@ private:
     }
 
     bool ensureMpvContext() {
-        if (m_renderCtx) return true;
+        if (m_renderCtx && !m_renderCtxIsSw) return true;
+        if (m_renderCtx && m_renderCtxIsSw) {
+            freeMpvRenderContext();
+        }
         if (m_mpvFailed || !m_bridge) return false;
         mpv_handle *mpv = m_bridge->mpv.load(std::memory_order_acquire);
         if (!mpv) return false;
 
         if (m_isVulkan) {
-            if (!m_vkRing || !m_vkRing->makeCurrent()) {
-                m_mpvFailed = true;
+            if (!m_vkRing || m_vkRing->isDeviceLost() || !m_vkRing->makeCurrent()) {
+                if (!m_vkRing || !m_vkRing->isDeviceLost()) {
+                    m_mpvFailed = true;
+                }
                 return false;
             }
         } else if (!QOpenGLContext::currentContext()) {
@@ -450,6 +636,7 @@ private:
             m_vkRing->doneCurrent();
         }
         if (rc >= 0) {
+            m_renderCtxIsSw = false;
             m_cbCtx = new CallbackContext{m_bridge};
             mpv_render_context_set_update_callback(m_renderCtx, onMpvRenderUpdate, m_cbCtx);
             if (m_bridge->emitter) {
@@ -464,7 +651,10 @@ private:
     }
 
     bool ensureMpvSwContext() {
-        if (m_renderCtx) return true;
+        if (m_renderCtx && m_renderCtxIsSw) return true;
+        if (m_renderCtx && !m_renderCtxIsSw) {
+            freeMpvRenderContext();
+        }
         if (m_mpvFailed || !m_bridge) return false;
         mpv_handle *mpv = m_bridge->mpv.load(std::memory_order_acquire);
         if (!mpv) return false;
@@ -476,6 +666,7 @@ private:
         };
         const int rc = mpv_render_context_create(&m_renderCtx, mpv, params);
         if (rc >= 0) {
+            m_renderCtxIsSw = true;
             m_cbCtx = new CallbackContext{m_bridge};
             mpv_render_context_set_update_callback(m_renderCtx, onMpvRenderUpdate, m_cbCtx);
             if (m_bridge->emitter) {
@@ -541,12 +732,22 @@ private:
         return true;
     }
 
-    int renderMpvFrame(const QSize &size) {
+    FrameRenderOutcome renderMpvFrame(const QSize &size, int *renderedSlotOut) {
+        if (renderedSlotOut) *renderedSlotOut = -1;
+        if (m_isVulkan && (!m_vkRing || m_vkRing->isDeviceLost())) {
+            return FrameRenderOutcome::DeviceLost;
+        }
         if (!ensureMpvContext() || !m_renderCtx || !m_bridge
             || !m_bridge->alive.load(std::memory_order_acquire)) {
-            return -1;
+            if (m_isVulkan && m_vkRing && m_vkRing->isDeviceLost()) {
+                return FrameRenderOutcome::DeviceLost;
+            }
+            return FrameRenderOutcome::Failed;
         }
-        if (m_isVulkan && (!m_vkRing || !m_vkRing->makeCurrent())) return -1;
+        if (m_isVulkan && !m_vkRing->makeCurrent()) {
+            return m_vkRing->isDeviceLost() ? FrameRenderOutcome::DeviceLost : FrameRenderOutcome::Failed;
+        }
+
         const uint64_t flags = mpv_render_context_update(m_renderCtx);
         // The callback only requests update(); only UPDATE_FRAME authorizes a
         // new frame. Administrative wakeups must not rerender paused textures.
@@ -554,7 +755,7 @@ private:
         if (!isFreshFrame && m_activeReadSlot >= 0 && m_lastRenderedSize == size) {
             ++m_reusedRenderFrames;
             if (m_isVulkan) m_vkRing->doneCurrent();
-            return -1;
+            return FrameRenderOutcome::ReusedSlot;
         }
 
         int slotIdx = -1;
@@ -563,19 +764,31 @@ private:
         int depth = 8;
 
         if (m_isVulkan) {
-            const auto slot = m_vkRing->acquireWriteSlot();
-            if (slot.index < 0 || slot.glFramebuffer == 0) {
+            const auto acq = m_vkRing->acquireWriteSlot();
+            if (acq.status == VulkanRingInterop::AcquireStatus::DeviceLost) {
                 m_vkRing->doneCurrent();
-                return -1;
+                return FrameRenderOutcome::DeviceLost;
             }
-            slotIdx = slot.index;
-            glFbo = slot.glFramebuffer;
-            glInternalFmt = slot.glInternalFormat;
-            depth = slot.bitDepth;
+            if (acq.status == VulkanRingInterop::AcquireStatus::Busy) {
+                // Slow GPU / all 3 slots in flight: NEVER overwrite an in-flight slot and
+                // NEVER spin in an immediate GUI retry loop! Reuse last ready texture and
+                // let afterFrameEnd() schedule the next wake cleanly.
+                m_vkRing->doneCurrent();
+                return FrameRenderOutcome::ReusedSlot;
+            }
+            if (acq.status != VulkanRingInterop::AcquireStatus::Acquired
+                || acq.slot.index < 0 || acq.slot.glFramebuffer == 0) {
+                m_vkRing->doneCurrent();
+                return FrameRenderOutcome::Failed;
+            }
+            slotIdx = acq.slot.index;
+            glFbo = acq.slot.glFramebuffer;
+            glInternalFmt = acq.slot.glInternalFormat;
+            depth = acq.slot.bitDepth;
         } else {
             slotIdx = m_glNextWrite;
             auto *fbo = m_glFbos[static_cast<size_t>(slotIdx)];
-            if (!fbo) return -1;
+            if (!fbo) return FrameRenderOutcome::Failed;
             glFbo = fbo->handle();
             glInternalFmt = m_glInternalFmt;
             depth = (glInternalFmt == GL_RGBA16F) ? 16 : 8;
@@ -598,19 +811,30 @@ private:
         };
 
         if (!renderMpvInto(params, size)) {
-            if (m_isVulkan) m_vkRing->doneCurrent();
-            return -1;
+            if (m_isVulkan) {
+                m_vkRing->abortWriteSlot(slotIdx);
+                m_vkRing->doneCurrent();
+            }
+            return FrameRenderOutcome::Failed;
         }
         traceRenderTarget(glFbo, size);
 
         if (m_isVulkan) {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             // Zero-glFinish explicit GPU sync commit + non-blocking GPU queue wait!
-            m_vkRing->commitWriteSlot(slotIdx);
+            const bool committed = m_vkRing->commitWriteSlot(slotIdx);
             m_vkRing->doneCurrent();
-            m_vkRing->submitGpuWaitForSlot(slotIdx);
+            if (!committed || m_vkRing->isDeviceLost()) {
+                return FrameRenderOutcome::DeviceLost;
+            }
+            const bool waited = m_vkRing->submitGpuWaitForSlot(slotIdx);
+            if (!waited || m_vkRing->isDeviceLost()) {
+                return m_vkRing->isDeviceLost() ? FrameRenderOutcome::DeviceLost
+                                                : FrameRenderOutcome::Failed;
+            }
+            m_bridge->backpressureActive.store(false, std::memory_order_release);
         } else {
-            // Zero glFinish(): same GL context / ring FBO flush + Qt state reset
+            // Zero glFinish(): same GL context / 3-slot ring FBO flush + Qt state reset
             glFlush();
             m_glNextWrite = (slotIdx + 1) % kRingSlots;
         }
@@ -626,7 +850,8 @@ private:
         if (!m_bridge->paused.load(std::memory_order_relaxed)) {
             m_bridge->notifyFramePresented(isFreshFrame);
         }
-        return slotIdx;
+        if (renderedSlotOut) *renderedSlotOut = slotIdx;
+        return FrameRenderOutcome::RenderedSlot;
     }
 
     void traceRenderTarget(unsigned int framebuffer, const QSize &size) {
@@ -698,7 +923,7 @@ private:
         int nativeLayout = 0;
 
         if (m_isVulkan && m_vkRing) {
-            const auto slot = m_vkRing->latestReadSlot();
+            const auto slot = m_vkRing->slotInfo(slotIdx);
             if (slot.index != slotIdx || slot.vkImage == VK_NULL_HANDLE) return nullptr;
             rhiFmt = ringFormatToRhi(m_vkRing->surfaceFormat());
             nativeHandle = quint64(slot.vkImage);
@@ -796,7 +1021,9 @@ private:
                          ? InteropSyncMode::None
                          : ((m_isVulkan && m_vkRing) ? m_vkRing->syncMode() : InteropSyncMode::GlFenceRing);
         s.fboCopiesPerFrame = 0; // Direct QSGImageNode / fused QSGMaterialShader!
-        s.ringSlotCount = m_useSwFallback ? 1 : kRingSlots;
+        s.ringSlotCount = m_useSwFallback
+                              ? 1
+                              : ((m_isVulkan && m_vkRing) ? m_vkRing->telemetry().ringSlotCount : kRingSlots);
         s.surfacePixelSize = pxSize;
         s.pixelFormatName = m_useSwFallback
                                 ? QStringLiteral("RGBA8-SW")
@@ -811,31 +1038,46 @@ private:
         s.reusedRenderFrames = m_reusedRenderFrames;
         s.renderFailures = m_renderFailures;
         s.lastRenderError = m_lastRenderError;
-        s.interopFallbackReason = m_interopFallbackReason;
+
+        if (m_isVulkan && m_vkRing) {
+            const auto t = m_vkRing->telemetry();
+            s.busyBackpressureCount = std::max(m_latchedBusyBackpressureCount, t.busyBackpressureCount);
+            s.fenceTimeoutCount = std::max(m_latchedFenceTimeoutCount, t.fenceTimeoutCount);
+            s.deviceLostCount = std::max(m_latchedDeviceLostCount, t.deviceLostCount);
+            s.retiredFrameSeq = std::max(m_latchedRetiredFrameSeq, t.retiredFrameSeq);
+            const QString reason = !t.fallbackReason.isEmpty() ? t.fallbackReason : m_interopFallbackReason;
+            s.interopFallbackReason = reason;
+            s.fallbackReason = reason;
+        } else {
+            s.busyBackpressureCount = m_latchedBusyBackpressureCount;
+            s.fenceTimeoutCount = m_latchedFenceTimeoutCount;
+            s.deviceLostCount = m_latchedDeviceLostCount;
+            s.retiredFrameSeq = std::max(m_latchedRetiredFrameSeq, m_nonVkRetiredFrameSeq);
+            s.interopFallbackReason = m_interopFallbackReason;
+            s.fallbackReason = m_interopFallbackReason;
+        }
+
+        const bool notifyNeeded = !m_notifiedInitialStats
+                                  || (s.syncMode != m_lastPublishedSyncMode)
+                                  || (s.deviceLostCount != m_lastPublishedDeviceLostCount)
+                                  || (s.fallbackReason != m_lastPublishedFallbackReason);
         m_bridge->updateStats(s);
 
-        if (!m_notifiedInitialStats && m_bridge->emitter) {
+        if (notifyNeeded && m_bridge->emitter) {
             m_notifiedInitialStats = true;
+            m_lastPublishedSyncMode = s.syncMode;
+            m_lastPublishedDeviceLostCount = s.deviceLostCount;
+            m_lastPublishedFallbackReason = s.fallbackReason;
             m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyStatsUpdated(); });
         }
     }
 
-    void cleanupAll() {
-        if (m_swapConn) {
-            QObject::disconnect(m_swapConn);
-            m_swapConn = {};
-        }
+    void cleanupGraphicsResources() {
+        captureRingTelemetryBeforeTeardown();
         dropQsgTextures();
-        if (m_renderCtx) {
-            mpv_render_context_set_update_callback(m_renderCtx, nullptr, nullptr);
-            if (m_isVulkan && m_vkRing) {
-                m_vkRing->makeCurrent();
-            }
-            mpv_render_context_free(m_renderCtx);
-            m_renderCtx = nullptr;
-        }
+        freeMpvRenderContext();
         if (m_vkRing) {
-            m_vkRing->doneCurrent();
+            m_vkRing->shutdown();
             m_vkRing.reset();
         }
         for (auto &fbo : m_glFbos) {
@@ -844,8 +1086,22 @@ private:
             }
             fbo = nullptr;
         }
-        delete m_cbCtx;
-        m_cbCtx = nullptr;
+        m_vkFailed = false;
+        m_useSwFallback = false;
+        m_mpvFailed = false;
+        m_activeReadSlot = -1;
+        m_glNextWrite = 0;
+        m_lastRenderedSize = QSize();
+        m_rhi = nullptr;
+        if (m_bridge) {
+            m_bridge->backpressureActive.store(false, std::memory_order_release);
+            m_bridge->backoffWakeQueued.store(false, std::memory_order_release);
+        }
+    }
+
+    void cleanupAll() {
+        disconnectWindowHooks();
+        cleanupGraphicsResources();
     }
 
     std::shared_ptr<VideoRenderBridge> m_bridge;
@@ -853,6 +1109,9 @@ private:
     bool m_isVulkan = false;
     int m_lastBackendKind = -1;
     bool m_notifiedInitialStats = false;
+    InteropSyncMode m_lastPublishedSyncMode = InteropSyncMode::None;
+    uint64_t m_lastPublishedDeviceLostCount = 0;
+    QString m_lastPublishedFallbackReason;
 
     std::unique_ptr<VulkanRingInterop> m_vkRing;
     bool m_vkFailed = false;
@@ -875,14 +1134,22 @@ private:
     VideoPostMaterial *m_postMat = nullptr;
 
     mpv_render_context *m_renderCtx = nullptr;
+    bool m_renderCtxIsSw = false;
     bool m_mpvFailed = false;
     CallbackContext *m_cbCtx = nullptr;
     QQuickWindow *m_attachedWindow = nullptr;
     QMetaObject::Connection m_swapConn;
+    QMetaObject::Connection m_afterFrameEndConn;
+    QMetaObject::Connection m_sgInvalidatedConn;
     std::atomic<bool> m_pendingSwapReport{false};
     uint64_t m_presentedFrames = 0;
     uint64_t m_reusedRenderFrames = 0;
     uint64_t m_renderFailures = 0;
+    uint64_t m_latchedBusyBackpressureCount = 0;
+    uint64_t m_latchedFenceTimeoutCount = 0;
+    uint64_t m_latchedDeviceLostCount = 0;
+    uint64_t m_latchedRetiredFrameSeq = 0;
+    uint64_t m_nonVkRetiredFrameSeq = 0;
     int m_traceFramesRemaining = 0;
     bool m_traceInheritedCull = false;
     QString m_lastRenderError;
@@ -1036,12 +1303,46 @@ void VideoViewportItem::notifyStatsUpdated() {
     emit statsChanged();
 }
 
+void VideoViewportItem::scheduleBackoffRetry(int delayMs) {
+    if (!m_bridge || !m_bridge->alive.load(std::memory_order_acquire)) return;
+    const int clampedMs = std::clamp(delayMs, VulkanRingLifecycle::kMinBackoffMs,
+                                     VulkanRingLifecycle::kMaxBackoffMs);
+    if (m_bridge->backoffWakeQueued.exchange(true, std::memory_order_acq_rel)) {
+        return; // Coalesced: never stack multiple timers on a slow GPU.
+    }
+    m_bridge->backpressureActive.store(true, std::memory_order_release);
+    auto weakEmitter = std::weak_ptr<SafeEmitter<VideoViewportItem>>(m_bridge->emitter);
+    QTimer::singleShot(clampedMs, this, [weakEmitter]() {
+        if (auto emitter = weakEmitter.lock()) {
+            emitter->post([](VideoViewportItem *item) { item->onBackoffRetryTriggered(); });
+        }
+    });
+}
+
 void VideoViewportItem::onMpvUpdateRequested() {
     m_bridge->updateQueued.store(false, std::memory_order_release);
+    if (m_bridge->backpressureActive.load(std::memory_order_acquire)) {
+        // Defer wakeup while a bounded GPU-backpressure backoff timer is armed (ZERO GUI busy-loop!).
+        m_bridge->pendingMpvWakeWhileBusy.store(true, std::memory_order_release);
+        return;
+    }
     if (isVisible()) {
         update();
     }
     emit frameReady();
+}
+
+void VideoViewportItem::onBackoffRetryTriggered() {
+    m_bridge->backoffWakeQueued.store(false, std::memory_order_release);
+    m_bridge->backpressureActive.store(false, std::memory_order_release);
+    const bool hadPendingMpvWake =
+        m_bridge->pendingMpvWakeWhileBusy.exchange(false, std::memory_order_acq_rel);
+    if (isVisible()) {
+        update();
+    }
+    if (hadPendingMpvWake) {
+        emit frameReady();
+    }
 }
 
 QSGNode *VideoViewportItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {

@@ -784,6 +784,9 @@ void testPipelineDiagnosticsSchemaV1() {
                && fallbackLevel.value(QStringLiteral("reason")).toString() == sharing.video.interopFallbackReason,
            "Interop fallback preserves the actual identity failure and cannot claim activation");
     sharing.system.gpu.dmabufZeroCopy = false;
+    // Isolate the legacy boolean-only capability path: real hardware probes now populate
+    // detailed chroma/bit-depth profiles, which legitimately include 12-bit HEVC on some GPUs.
+    sharing.system.gpu.vulkanVideo = VulkanVideoCodecCaps{};
     sharing.system.gpu.vulkanVideo.hevc10 = true;
     sharing.system.gpu.vaapiAvailable = false;
     sharing.system.gpu.nvdecAvailable = false;

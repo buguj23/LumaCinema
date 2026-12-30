@@ -549,6 +549,37 @@ if(BUILD_TESTING)
         target_link_options(luma_bottom_layer_tests PRIVATE ${LUMA_SANITIZER_FLAGS})
     endif()
     add_test(NAME luma_bottom_layer_tests COMMAND luma_bottom_layer_tests)
+
+    add_executable(luma_decode_probe_tests
+        tests/decode_probe_tests.cpp
+        src/gpu/VulkanTelemetry.hpp
+        src/gpu/VulkanTelemetry.cpp
+    )
+    target_link_libraries(luma_decode_probe_tests PRIVATE luma-core)
+    target_compile_options(luma_decode_probe_tests PRIVATE -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+    if(LUMA_SANITIZER_FLAGS)
+        target_link_options(luma_decode_probe_tests PRIVATE ${LUMA_SANITIZER_FLAGS})
+    endif()
+    add_test(NAME luma_decode_probe_tests COMMAND luma_decode_probe_tests)
+
+    add_executable(luma_vulkan_ring_tests
+        tests/vulkan_ring_tests.cpp
+        src/display/VideoViewportItem.hpp
+        src/display/VideoViewportItem.cpp
+        src/gpu/VulkanRingInterop.hpp
+        src/gpu/VulkanRingInterop.cpp
+    )
+    target_link_libraries(luma_vulkan_ring_tests PRIVATE
+        luma-core Qt6::OpenGL Qt6::GuiPrivate ${LUMA_EGL_LIBRARY} ${LUMA_GL_LIBRARY})
+    target_compile_options(luma_vulkan_ring_tests PRIVATE
+        -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+    if(LUMA_SANITIZER_FLAGS)
+        target_link_options(luma_vulkan_ring_tests PRIVATE ${LUMA_SANITIZER_FLAGS})
+    endif()
+    add_test(NAME luma_vulkan_ring_tests COMMAND luma_vulkan_ring_tests)
+    set_tests_properties(luma_vulkan_ring_tests PROPERTIES
+                         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
     add_executable(luma_frame_pacer_benchmark tests/frame_pacer_benchmark.cpp)
     target_link_libraries(luma_frame_pacer_benchmark PRIVATE luma-core)
     target_compile_options(luma_frame_pacer_benchmark PRIVATE -Wall -Wextra ${LUMA_SANITIZER_FLAGS})
