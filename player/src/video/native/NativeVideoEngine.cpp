@@ -631,6 +631,7 @@ QVariantMap NativeVideoEngine::diagnostics() const {
     result.insert(QStringLiteral("position"), position());
     result.insert(QStringLiteral("clockSource"), m_audio && !m_audioClockFinished ? QStringLiteral("estimated_pipewire_audible") : QStringLiteral("monotonic"));
     result.insert(QStringLiteral("cpuDecode"), true);
+    if (!m_info.sourceColor.isEmpty()) result.insert(QStringLiteral("sourceColor"), m_info.sourceColor);
     result.insert(QStringLiteral("outputColorSpace"), QStringLiteral("rec709_bt1886_100nits_sdr"));
     result.insert(QStringLiteral("physicalHdrActive"), false);
     result.insert(QStringLiteral("lastError"), m_error);

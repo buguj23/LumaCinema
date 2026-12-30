@@ -35,6 +35,7 @@ struct NativeAudioChunk {
 
 struct NativeMediaInfo {
     VideoStreamSpec video;
+    QVariantMap sourceColor;
     QVariantMap mediaInfo;
     QVariantList audioTracks;
     QVariantList subtitleTracks;

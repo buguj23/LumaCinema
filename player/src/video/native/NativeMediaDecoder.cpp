@@ -399,6 +399,12 @@ bool NativeMediaDecoder::open(const MediaOpenRequest &request) {
         : (parameters->color_trc == AVCOL_TRC_ARIB_STD_B67 ? QStringLiteral("hlg") : QStringLiteral("bt.1886"));
     video.isHdr = video.gamma == QLatin1String("pq") || video.gamma == QLatin1String("hlg");
     video.hdrFormat = video.isHdr ? (video.gamma == QLatin1String("pq") ? QStringLiteral("HDR10") : QStringLiteral("HLG")) : QString();
+    state.info.sourceColor = {
+        {QStringLiteral("primaries"), QString::fromLatin1(av_color_primaries_name(parameters->color_primaries))},
+        {QStringLiteral("transfer"), QString::fromLatin1(av_color_transfer_name(parameters->color_trc))},
+        {QStringLiteral("matrix"), QString::fromLatin1(av_color_space_name(parameters->color_space))},
+        {QStringLiteral("range"), QString::fromLatin1(av_color_range_name(parameters->color_range))},
+    };
     state.info.mediaInfo = {
         {QStringLiteral("videoCodec"), video.codec}, {QStringLiteral("width"), video.width},
         {QStringLiteral("height"), video.height}, {QStringLiteral("fps"), video.fps},

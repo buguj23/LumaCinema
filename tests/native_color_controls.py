@@ -145,9 +145,12 @@ def main() -> int:
 
                 video = pipeline()["video"]
                 source = {key: video.get(key) for key in ("codec", "pixFmt", "bitDepth", "hdrFormat", "outputTransfer")}
+                source["sourceColor"] = video.get("nativeEngine", {}).get("playback", {}).get("sourceColor")
                 print(f"Native color pipeline {json.dumps(source, sort_keys=True)}", flush=True)
                 expected = {"codec": "ffv1", "pixFmt": "yuv444p10le", "bitDepth": 10,
-                            "hdrFormat": "HDR10", "outputTransfer": "bt.1886"}
+                            "hdrFormat": "HDR10", "outputTransfer": "bt.1886",
+                            "sourceColor": {"primaries": "bt2020", "transfer": "smpte2084",
+                                            "matrix": "bt2020nc", "range": "tv"}}
                 if source != expected:
                     raise AssertionError(f"Unexpected native color pipeline {source!r}, expected {expected!r}")
 
