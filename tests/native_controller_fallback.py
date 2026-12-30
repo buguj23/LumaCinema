@@ -12,6 +12,30 @@ import subprocess
 import tempfile
 import time
 
+from fixtures import detect_ffmpeg_encoders
+
+
+def create_video_fixture(directory: Path) -> tuple[Path, str, str]:
+    encoders = detect_ffmpeg_encoders()
+    if "libx264" in encoders:
+        codec, encoder, container = "h264", "libx264", "mp4"
+        options = ["-preset", "ultrafast"]
+    elif "libvpx-vp9" in encoders:
+        codec, encoder, container = "vp9", "libvpx-vp9", "webm"
+        options = ["-deadline", "realtime", "-cpu-used", "8"]
+    else:
+        raise RuntimeError("The controller fallback fixture requires libx264 or libvpx-vp9")
+
+    media = directory / f"fallback-{codec}.{container}"
+    print(f"Controller fallback fixture: codec={codec}, encoder={encoder}, container={container}", flush=True)
+    subprocess.run(
+        ["ffmpeg", "-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+         "testsrc2=size=320x180:rate=24:duration=10", "-an", "-c:v", encoder,
+         *options, "-pix_fmt", "yuv420p", str(media)],
+        check=True, timeout=30,
+    )
+    return media, codec, encoder
+
 
 def rpc(socket_path: Path, method: str, params: dict | None = None, timeout: float = 4.0) -> dict:
     request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
@@ -70,13 +94,7 @@ def main() -> int:
             if not display_number.isdigit():
                 raise RuntimeError(f"Xvfb returned invalid display {display_number!r}")
 
-            media = directory / "fallback-h264.mp4"
-            subprocess.run(
-                ["ffmpeg", "-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-                 "testsrc2=size=320x180:rate=24:duration=10", "-an", "-c:v", "libx264",
-                 "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(media)],
-                check=True, timeout=30,
-            )
+            media, codec, encoder = create_video_fixture(directory)
             verify_socket = directory / "verify.sock"
             environment = os.environ.copy()
             environment.update(
@@ -185,6 +203,8 @@ def main() -> int:
             if (status.get("aspectMode") != "fill" or status.get("subFont") != "DejaVu Sans"):
                 raise AssertionError(f"Queued mpv-only settings were not applied after fallback: {status}")
             print(json.dumps({
+                "fixtureCodec": codec,
+                "fixtureEncoder": encoder,
                 "nativeInitiallyPresented": initial["pipeline"]["video"]["nativeEngine"]["playback"]["presentedFrames"],
                 "fallbackEngine": video["engine"],
                 "fallbackSessionPhase": video["sessionPhase"],

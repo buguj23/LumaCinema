@@ -72,9 +72,9 @@ NativeVideoEngine::NativeVideoEngine(std::shared_ptr<NativeVideoBridge> bridge, 
             if (owner && owner->m_generation == generation && owner->m_hasMedia) owner->fail(reason);
         }, Qt::QueuedConnection);
     });
-    m_bridge->setPresentationCallback([owner](uint64_t generation, uint64_t serial) {
-        if (owner) QMetaObject::invokeMethod(owner, [owner, generation, serial] {
-            if (owner) owner->framePresented(generation, serial);
+    m_bridge->setPresentationCallback([owner](uint64_t generation, uint64_t, bool freshFrame) {
+        if (owner) QMetaObject::invokeMethod(owner, [owner, generation, freshFrame] {
+            if (owner) owner->framePresented(generation, freshFrame);
         }, Qt::QueuedConnection);
     });
 }
@@ -472,10 +472,12 @@ void NativeVideoEngine::issueFrame(std::shared_ptr<const NativeVideoFrame> frame
     emit frameRequested();
 }
 
-void NativeVideoEngine::framePresented(uint64_t generation, uint64_t) {
+void NativeVideoEngine::framePresented(uint64_t generation, bool freshFrame) {
     if (!m_hasMedia || generation != m_generation) return;
-    ++m_presentedFrames;
-    emit presentationChanged();
+    if (freshFrame) {
+        ++m_presentedFrames;
+        emit presentationChanged();
+    }
     if (m_eof) return;
     if (m_seekPending) { m_seekPending = false; emit seekCompleted(m_position); }
     scheduleAt(0);

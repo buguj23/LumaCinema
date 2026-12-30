@@ -1,10 +1,10 @@
 # Experimental native FFmpeg/libplacebo engine
 
-**PAUSED:** Ana's latest 13:04 instruction stops cloud development. Preserve the
-in-flight application integration as a checkpoint, verify/update handoff and push
-only refactor/bottom-layer-v2, then stop. No new modules or linux.do work.
-folia-major integration/absorption is on hold. Earlier implementation-order notes
-are not authorization to continue during the pause. HDR-01 remains open/WIP.
+HDR-01 remains an experimental, default-off second engine. As of the 2026-12-30
+local checkpoint, application selection, capability diagnostics, a persisted QML
+switch, and a production controller fallback test are connected. The evidence
+below distinguishes local software-GPU coverage from hardware and distribution
+qualification. folia-major remains on hold.
 
 ## Contract and implementation order
 
@@ -26,7 +26,7 @@ objects on Qt's wl_surface. No upstream fork or GPL implementation copy is used.
 
 NativeMediaDecoder calls FFmpeg demux/decode APIs directly, owns codec/demux/packet
 objects with deterministic destruction, and returns reference-owned AVFrames.
-The worker will be the sole owner of this synchronous decoder; no FFmpeg decode
+The worker is the sole owner of this synchronous decoder; no FFmpeg decode
 work belongs on the GUI or render thread. Decode concurrency is at most two.
 
 Inputs are local media or an explicitly marked, loopback HTTP hub proxy. Direct
@@ -139,16 +139,16 @@ explicit startup/execution deadlines, and gives test processes a credential-free
 environment. Cross-distro and sanitizer jobs install actual FFmpeg, font and GPU
 test prerequisites. Existing transport/decoder leak gates remain enabled; GPU
 ASan/UBSan tests do not claim whole-process LeakSanitizer certification.
-The playback class, PCM output, controller routing and startup switch are still
-separate integration modules; rendering alone is not HDR-01 end-to-end completion.
+The playback class, PCM output, controller routing and startup switch are separate
+integration modules; rendering alone is not HDR-01 end-to-end completion.
 
 Local Qt 6.7.3 / FFmpeg 6.1 / libplacebo 6.338.2 evidence: 802 renderer checks,
 192 native OpenGL surface checks and 196 native Vulkan surface checks pass.
 Surface tests exercise 24 real decoded frames, correctly oriented quadrants,
 post transitions, paused reuse/resize, seek generations, invalidation/rebuild,
 one failure notification and genuine new-generation recovery. Warm FD counts
-are 10 to 10 (OpenGL) and 8 to 8 (Vulkan). The complete player build and all
-11 CTest targets pass, as does the retained independent legacy mpv pixel/state
+are 10 to 10 (OpenGL) and 8 to 8 (Vulkan). The earlier complete player build and all
+11 CTest targets passed, as did the retained independent legacy mpv pixel/state
 pollution/paused/resize driver. These are software-GPU ownership and pixel
 tests, not physical display/hardware/power certification. New-SHA cloud
 Qt 6.7/6.12, cross-distro and GPU sanitizer results remain to be reconciled.
@@ -182,10 +182,10 @@ for unity, half gain and mute. Paused output has zero settled process callbacks;
 a 250 ms resume advances the estimated clock by about 259 ms. EOF drain,
 timestamp discontinuity rejection, target/server loss and twelve create/destroy
 cycles (FD 5 to 5) pass. New strict ASan/UBSan/LSan and cross-distro runtime gates
-are registered, not yet claimed as successful. Controller lease routing, startup
-switch and end-to-end fallback remain to be completed. Later WAV capture and real
-registry target-loss checks preserve the same signal tolerance across PipeWire
-graph versions.
+are registered, not yet claimed as successful. Later WAV capture and real registry
+target-loss checks preserve the same signal tolerance across PipeWire graph versions.
+The production application now routes controller playback and fallback through this
+engine, and a persisted default-off setting is connected.
 
 ## Native scheduling and session-control module
 
@@ -224,7 +224,8 @@ real stalled loopback HTTP cancels in about 110 ms. Actual PCM/ASS/track/seek an
 0.35-second audio offsets are tested. Scheduler tests deliberately acknowledge
 frames with a surface fixture: these are not combined renderer/controller E2E.
 The new Fast engine target enables ASan/UBSan/LSan but awaits cloud verification.
-The app still defaults to mpv and has no native user switch/controller routing yet.
+The app still defaults to mpv. Application switch and controller evidence is
+recorded in the later integration section.
 
 ## Actual Qt runtime surface capability probe
 
@@ -249,21 +250,30 @@ bridge suite passes 807 checks. Complete build/all 14 CTest/legacy mpv pixels,
 polluted GL, pause/resize pass. Fast and distro jobs retain JSON/pixel evidence.
 These new-SHA cloud results are pending; 25f493d's Fast/cross-distro/headless
 already pass, including the separate engine ASan/UBSan/LSan step. Application
-selection, proxy/fallback, startup switch and combined E2E are still separate.
+selection and fallback were added in a later integration block. The 14-test
+count and the other local counts here are historical snapshots.
 
-## Paused application-integration checkpoint
+## Application-integration checkpoint
 
-The in-flight MpvPlayerNative.cpp/.hpp responsibilities are preserved rather than
-discarded. The app now has the default-off --native-video-engine flag and
+The app has the default-off --native-video-engine flag and
 LUMA_NATIVE_VIDEO_ENGINE=1 opt-in, startup-shared Vulkan lifetime and an actual
 probe-only Qt host that cannot acknowledge media frames. The controller waits for
 a unique mpv stop reply before native playback and retains the current resolved
-target/proxy lease for attempted fallback. Native presentation acknowledgement,
-basic controls, mpv-compatible public track IDs and separated capability/playback
-diagnostics are connected. Leaving the opt-in unset retains the old mpv path;
-there is no QML settings toggle or native-option persistence yet.
+target/proxy lease for fallback. Native presentation acknowledgement, basic
+controls, mpv-compatible public track IDs, runtime compatibility guards and
+separated capability/playback diagnostics are connected. The QML settings toggle
+persists through Hub settings, and an unset preference keeps native playback
+disabled. The earlier UI is independently recoverable by reverting the UI commit.
+Settings restore applies saved playback preferences before the persisted engine
+switch, so saved shader/display/audio settings are evaluated before native starts.
+Vulkan opt-in requires the startup-shared device. If a running Vulkan scenegraph
+cannot share that device, restart with `--native-video-engine` to opt in at startup.
+Native tone/gamut changes are sent to libplacebo. The UI values `bt.2390` and
+`bt.2446a` translate to libplacebo identifiers `bt2390` and `bt2446a` at the
+renderer boundary.
 
-Local full build and all 14 CTest targets pass. The actual production app renders
+At the earlier checkpoint, the full local build and all 14 CTest targets passed.
+The production app rendered
 FFV1 through native OpenGL (11 presented frames) and shared-queue Vulkan
 (8 presented frames, engine libplacebo_native, shared_vulkan_queue). Default-off
 H.264 self-test reports libmpv_gl_interop, 38 decoded/10 rendered frames and no
@@ -271,13 +281,20 @@ native request/probe/selection/activity. The retained mpv real-pixel, polluted-G
 pause/reuse/resize regression also passes. These are short llvmpipe tests, not
 performance, physical HDR, hardware decode or zero-copy certification.
 
-The real controller H.264 test verifies native playback and paused seek to 0.35s.
-**Speed-triggered fallback is not verified successful:** native selection and
-transition clear and deferredActionCount becomes zero, but sessionPhase becomes
-error and hasVideoFrame does not recover within the 8-second check. The failure
-evidence remains in build/resume-evidence/paused-controller-fallback.log and
-paused-controller-fallback-last-state.json. Do not infer fallback success from
-true JSON invariants or successful independent scheduler/surface tests.
+The first controller fallback attempt exposed a stale mpv END_FILE event and
+failed to restore presentation. The controller now isolates stale mpv events,
+waits for the real mpv render context before fallback load, retries one failed
+load, and preserves the native paused seek position through an exact mpv seek.
+The production H.264 E2E verifies native presentation, tone/gamut changes that
+remain native, no-op aspect writes, pause, seek to 3 seconds, queued mpv-only aspect,
+subtitle-font and speed settings, mpv presentation recovery, paused state, and
+position preservation after fallback. The latest full native-ON run passed 15/15
+CTest targets and the latest native-OFF run passed 7/7. OFF validation uses the
+switch-path configuration on a host where libmpv-dev still supplies native
+development dependencies. The ArtCNN preset triggered an internal `copy_image`
+assertion in the older libmpv during fallback load. Native shader admission checks
+resolved files and size budgets. Renderer validation checks the hook stages.
+The ArtCNN failure remains open for reproduction on supported libmpv builds.
 
 The initial local CTest failure was a missing ffmpeg executable; installing the
 matching FFmpeg 6.1 command-line prerequisite permits the unchanged tests to pass.
@@ -285,8 +302,13 @@ The tested old mpv internal Matroska demux rejects the FFV1 fixture's V_FFV1
 CodecID; that failed default-path evidence is retained separately from successful
 H.264 default-path validation, not hidden by altering native FFV1 tests.
 
-Remaining WIP includes complete runtime picture/subtitle/interpolation/HDR and
-professional-audio fallback guards, QML configuration, authenticated hub lease
-and full controller PCM E2E, compile-OFF build and long-run soak. All four 7dd0a56
-workflows pass, but the new checkpoint needs independent CI. The pause does not
-close HDR-01 or authorize continuing these remaining items.
+The controller fixture selects H.264/MP4 when the FFmpeg CLI exposes libx264 and
+VP9/WebM when it exposes libvpx-vp9 without libx264. Both codecs passed the same
+native presentation and mpv fallback assertions on the local setup.
+
+Remaining WIP includes a complete audit of every runtime preference and native
+operation, authenticated hub-proxy same-lease end-to-end verification, full
+controller PCM integration, a build without native development packages, sanitizer coverage for
+the changed controller path, long-run soak, and hardware HDR qualification.
+Physical HDR scanout, Dolby Vision RPU/FEL, hardware decode, decode-to-display
+zero-copy and movie-performance claims remain unverified.

@@ -209,6 +209,15 @@ void exercise(bool openGl, const QString &path, const QString &output, bool full
     auto *surface = new PollutedViewport(window.contentItem(), openGl);
     surface->setSize(QSizeF(192, 128));
     surface->setPausedState(true);
+    std::atomic<int> bridgePresented{0};
+    std::atomic<int> bridgeReadyAgain{0};
+    std::atomic<bool> statsBeforeReady{true};
+    bridge->setPresentationCallback([&](uint64_t, uint64_t, bool freshFrame) {
+        const auto seenFrames = freshFrame ? bridgePresented.fetch_add(1) + 1 : bridgePresented.load();
+        if (surface->stats().presentedFrames != static_cast<uint64_t>(seenFrames) || !bridge->renderReady())
+            statsBeforeReady.store(false);
+        if (!freshFrame) bridgeReadyAgain.fetch_add(1);
+    });
     surface->attachNativeBridge(bridge);
     std::atomic<int> presented{0};
     surface->setFramePresentedCallback([&](bool fresh) { if (fresh) presented.fetch_add(1); });
@@ -227,7 +236,8 @@ void exercise(bool openGl, const QString &path, const QString &output, bool full
                                   capture.height() * (quadrant < 2 ? 1 : 3) / 4);
     }
     require(initial && failures.load() == 0 && calibrated(capture), "Native Qt surface contains real, correctly oriented FFmpeg/libplacebo pixels");
-    require(presented.load() == 1 && surface->stats().presentedFrames == 1, "Ready/presentation follows actual texture import");
+    require(presented.load() == 1 && bridgePresented.load() == 1 && surface->stats().presentedFrames == 1, "Ready/presentation follows actual texture import");
+    require(statsBeforeReady.load(), "First readiness callback observes published import stats outside the bridge lock");
     require(surface->stats().rendererName == (openGl ? QStringLiteral("libplacebo_opengl") : QStringLiteral("libplacebo_vulkan")), "Native backend identity is real");
     require(surface->stats().syncMode == (openGl ? luma::InteropSyncMode::SharedOpenGlContext : luma::InteropSyncMode::SharedVulkanQueue), "Shared context/queue synchronization is explicit");
     if (full) {
@@ -260,7 +270,7 @@ void exercise(bool openGl, const QString &path, const QString &output, bool full
             require(waitUntil([&] { return bridge->renderedSerial() == frame->serial || failures.load() > 0; }), "Actual native frames advance through GPU retirement");
             require(failures.load() == 0, "Native frame ring never overwrites a busy slot");
         }
-        require(surface->stats().presentedFrames == 24 && presented.load() == 24, "Every native decoded frame is truly imported once");
+        require(surface->stats().presentedFrames == 24 && presented.load() == 24 && bridgePresented.load() == 24, "Every native decoded frame is truly imported once");
         require(decoder.seek(0.5), "Native seek changes the decoder generation");
         const auto oldFrame = bridge->snapshot().frame;
         bridge->reset(2, true);
@@ -279,9 +289,17 @@ void exercise(bool openGl, const QString &path, const QString &output, bool full
         window.hide();
         window.releaseResources();
         require(waitUntil([&] { return !window.isSceneGraphInitialized(); }), "Native scenegraph invalidation deterministically retires resources");
+        require(!bridge->renderReady(), "Invalidated scenegraph revokes import readiness");
         window.show();
-        require(waitUntil([&] { surface->requestFrameUpdate(); return calibrated(window.grabWindow()) || failures.load() > 0; }), "Native surface reinitializes after hide/show");
+        require(waitUntil([&] {
+            surface->requestFrameUpdate();
+            const auto image = window.grabWindow();
+            return (bridge->renderReady() && calibrated(image)) || failures.load() > 0;
+        }), "Native surface reinitializes after hide/show");
         require(failures.load() == 0, "Native reinitialization preserves ownership");
+        require(surface->stats().presentedFrames == 25 && presented.load() == 25 && bridgePresented.load() == 25,
+                "Reimporting the held frame after scenegraph rebuild does not publish a second presentation");
+        require(bridgeReadyAgain.load() == 1 && statsBeforeReady.load(), "A rebuilt surface wakes the engine with current stats");
         luma::NativeRenderSettings invalidSettings;
         invalidSettings.shaderPaths = {output + QStringLiteral("/missing-native-shader.glsl")};
         bridge->setSettings(invalidSettings);

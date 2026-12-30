@@ -881,6 +881,12 @@ def main() -> int:
         )
         print("      Real authenticated Range playback: cold external, embedded return, seek, external switch and release passed")
 
+        from native_proxy_fallback import verify_native_proxy_fallback
+        evidence["measurements"]["nativeProxyFallback"] = verify_native_proxy_fallback(
+            unix_rpc, hub_sock, PLAYER_BIN, runtime_dir, verify_out, fixtures["ab"],
+        )
+        print("      Native presentation and mpv fallback retained the same authenticated Hub proxy lease")
+
         print("[8/9] Checking ZERO QML runtime errors/warnings (TypeError / ReferenceError / ShaderEffect / Row anchors / Window) on stderr ...")
         evidence["pipeline"] = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]
         assert evidence["pipeline"]["process"]["qmlErrorCount"] == 0, evidence["pipeline"]["process"]

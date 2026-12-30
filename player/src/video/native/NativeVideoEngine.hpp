@@ -67,7 +67,7 @@ private:
     void requestSeek(double seconds);
     bool feedAudio(const std::shared_ptr<Work> &work);
     void issueFrame(std::shared_ptr<const NativeVideoFrame> frame);
-    void framePresented(uint64_t generation, uint64_t serial);
+    void framePresented(uint64_t generation, bool freshFrame);
     void scheduleAt(int milliseconds);
 
     std::shared_ptr<NativeVideoBridge> m_bridge;

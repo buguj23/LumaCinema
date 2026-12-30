@@ -3,6 +3,7 @@
 #include "NativeMediaDecoder.hpp"
 
 #include <functional>
+#include <limits>
 #include <mutex>
 
 namespace luma {
@@ -60,6 +61,7 @@ public:
         m_snapshot.active = active;
         m_renderReady = false;
         m_renderedSerial = 0;
+        m_lastPresentedSerial = std::numeric_limits<uint64_t>::max();
     }
 
     void setFrame(std::shared_ptr<const NativeVideoFrame> frame) {
@@ -171,23 +173,28 @@ public:
         m_renderedSerial = 0;
     }
 
-    bool reportRendered(uint64_t generation, uint64_t serial, VideoEngineKind kind) {
-        std::function<void(uint64_t, uint64_t)> callback;
+    bool reportRendered(uint64_t generation, uint64_t serial, VideoEngineKind kind,
+                        const std::function<void(bool)> &publishImportStats = {}) {
+        std::function<void(uint64_t, uint64_t, bool)> callback;
         bool becameReady;
+        bool freshFrame;
         {
             std::lock_guard lock(m_mutex);
             if (generation != m_snapshot.generation || !m_snapshot.active) return false;
             becameReady = !m_renderReady;
-            if (becameReady || serial != m_renderedSerial) callback = m_presented;
+            freshFrame = serial != m_lastPresentedSerial;
             m_engineKind = kind;
             m_renderReady = true;
             m_renderedSerial = serial;
+            m_lastPresentedSerial = serial;
+            if (publishImportStats) publishImportStats(freshFrame);
+            if (becameReady || freshFrame) callback = m_presented;
         }
-        if (callback) callback(generation, serial);
+        if (callback) callback(generation, serial, freshFrame);
         return becameReady;
     }
 
-    void setPresentationCallback(std::function<void(uint64_t, uint64_t)> callback) {
+    void setPresentationCallback(std::function<void(uint64_t, uint64_t, bool)> callback) {
         std::lock_guard lock(m_mutex);
         m_presented = std::move(callback);
     }
@@ -220,10 +227,11 @@ private:
     NativeSurfaceCapability m_surfaceCapability;
     std::function<void(const NativeSurfaceCapability &)> m_probeChanged;
     std::function<void(uint64_t, const QString &)> m_failure;
-    std::function<void(uint64_t, uint64_t)> m_presented;
+    std::function<void(uint64_t, uint64_t, bool)> m_presented;
     VideoEngineKind m_engineKind = VideoEngineKind::PlaceboVulkanNative;
     bool m_renderReady = false;
     uint64_t m_renderedSerial = 0;
+    uint64_t m_lastPresentedSerial = std::numeric_limits<uint64_t>::max();
 };
 
 } // namespace luma

@@ -58,6 +58,15 @@ struct VideoRenderBridge {
         m_stats = s;
     }
 
+    void updateNativeStats(SurfaceHostStats &stats, bool presented = false, bool reused = false) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (presented) ++m_nativePresentedFrames;
+        if (reused) ++m_nativeReusedFrames;
+        stats.presentedFrames = m_nativePresentedFrames;
+        stats.reusedRenderFrames = m_nativeReusedFrames;
+        m_stats = stats;
+    }
+
     SurfaceHostStats stats() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_stats;
@@ -78,6 +87,8 @@ private:
     QVector<WaylandDmabufFormat> m_scanoutHints;
     FrameCallback m_frameCb;
     SurfaceHostStats m_stats;
+    uint64_t m_nativePresentedFrames = 0;
+    uint64_t m_nativeReusedFrames = 0;
     std::shared_ptr<NativeVideoBridge> m_nativeBridge;
 };
 

@@ -458,7 +458,7 @@ private:
         if (m_bridge->emitter) m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyStatsUpdated(); });
     }
 
-    void publishNativeStats(const QSize &size) {
+    void publishNativeStats(const QSize &size, bool presented = false, bool reused = false) {
         SurfaceHostStats stats;
         stats.hostKind = SurfaceHostKind::UnifiedSceneGraph;
         stats.syncMode = m_isVulkan ? InteropSyncMode::SharedVulkanQueue : InteropSyncMode::SharedOpenGlContext;
@@ -467,8 +467,6 @@ private:
         stats.pixelFormatName = (m_isVulkan || m_glInternalFmt == GL_RGBA16F) ? QStringLiteral("RGBA16F") : QStringLiteral("RGBA8");
         stats.rendererName = m_isVulkan ? QStringLiteral("libplacebo_vulkan") : QStringLiteral("libplacebo_opengl");
         stats.modifierInfo = m_isVulkan ? QStringLiteral("same-device-native-image") : QStringLiteral("same-context-native-fbo");
-        stats.presentedFrames = m_presentedFrames;
-        stats.reusedRenderFrames = m_reusedRenderFrames;
         stats.renderFailures = m_renderFailures;
         stats.lastRenderError = m_lastRenderError;
         if (m_nativeVulkanRing) {
@@ -479,7 +477,7 @@ private:
             stats.retiredFrameSeq = telemetry.retiredFrameSeq;
             stats.fallbackReason = telemetry.fallbackReason;
         }
-        m_bridge->updateStats(stats);
+        m_bridge->updateNativeStats(stats, presented, reused);
         const bool notifyNeeded = !m_notifiedInitialStats
             || stats.syncMode != m_lastPublishedSyncMode
             || stats.deviceLostCount != m_lastPublishedDeviceLostCount
@@ -616,14 +614,19 @@ private:
                 else ensurePassthroughNode(window, texture, logicalSize);
                 if (m_nativeVulkanRing) m_nativeVulkanRing->markPresented(m_activeReadSlot);
                 if (m_nativeGeneration == snapshot.generation && m_nativeFailedGeneration != snapshot.generation) {
-                    if (rendered && fresh) {
-                        ++m_presentedFrames;
-                        m_bridge->notifyFramePresented(true);
-                    } else ++m_reusedRenderFrames;
+                    bool presented = false;
+                    bool published = false;
                     const bool becameReady = native->reportRendered(snapshot.generation, m_nativeLastSerial,
-                        m_isVulkan ? VideoEngineKind::PlaceboVulkanNative : VideoEngineKind::PlaceboOpenGlNative);
+                        m_isVulkan ? VideoEngineKind::PlaceboVulkanNative : VideoEngineKind::PlaceboOpenGlNative,
+                        [&](bool freshFrame) {
+                            presented = freshFrame;
+                            publishNativeStats(size, freshFrame, !freshFrame);
+                            published = true;
+                        });
+                    if (presented) m_bridge->notifyFramePresented(true);
                     if (becameReady && m_bridge->emitter)
                         m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyRenderReady(); });
+                    if (published) return;
                 }
             }
         }
