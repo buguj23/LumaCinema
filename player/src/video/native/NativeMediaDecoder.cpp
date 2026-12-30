@@ -474,6 +474,11 @@ NativeMediaDecoder::Result NativeMediaDecoder::next(NativeVideoFrame &video, Nat
                 return Result::Error;
             } else if (state.receiving == state.videoCodec) {
                 video = {};
+                if (av_frame_get_side_data(frame.get(), AV_FRAME_DATA_DOVI_RPU_BUFFER)
+                    || av_frame_get_side_data(frame.get(), AV_FRAME_DATA_DOVI_METADATA)) {
+                    state.fail(QStringLiteral("Native Dolby Vision layer/RPU path requires mpv gpu-next"));
+                    return Result::Error;
+                }
                 video.frame = std::move(frame);
                 video.bytes = frameBytes(video.frame.get());
                 if (video.bytes > maxFrameBytes || video.frame->width > 8192 || video.frame->height > 8192
