@@ -6,6 +6,7 @@ import QtQuick.Dialogs
 // LumaCinema v0.7 Settings View — Responsive Layout + Live Search + Display Color Management + On-Demand Hardware Telemetry
 Item {
     id: settingsView
+    objectName: "settingsView"
     property string activeSection: "appearance"
     property string filterText: ""
     property bool nativeWindowFrame: false
@@ -176,6 +177,7 @@ Item {
                             Item {
                                 id: catBtn
                                 required property var modelData
+                                objectName: "settingsSection_" + modelData.id
                                 readonly property bool sel: !settingsView.searching && settingsView.activeSection === modelData.id
                                 width: parent.width; height: 36
                                 activeFocusOnTab: true
@@ -183,7 +185,6 @@ Item {
                                 Accessible.name: modelData.label
                                 function activateSection() {
                                     setSearch.text = ""
-                                    settingsView.activeSection = modelData.id
                                     settingsView.sectionSelected(modelData.id)
                                     if (!Theme.reducedMotion) settingsSwapAnim.restart()
                                 }

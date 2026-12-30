@@ -43,6 +43,13 @@ real default-off FFmpeg/libplacebo second engine through the existing seams,
 retain mpv and diagnose capability/runtime fallback. HDR-01 remains open
 until native decoding, clock, rendering and ownership are integrated and tested.
 
+FE-05 now removes the imperative assignment to the bound SettingsView property
+and retains Main as its state owner through the existing sectionSelected signal.
+Real E2E verifies mouse category selection followed by warm-route sub-section
+changes using a snapshot of both actual production properties. Python syntax
+passes locally; new-SHA Qt 6.7/6.12 E2E verification is still pending. This
+frontend-only fix and its verification hooks form an independently revertible commit.
+
 ---
 
 ## 1. Actionable Escalations for Wave 3B (Genuinely Open / Partially Fixed P0 & P1 Defects at `b108697`)

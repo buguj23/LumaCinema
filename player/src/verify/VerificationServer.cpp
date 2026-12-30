@@ -212,6 +212,31 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
         }
         return m_player ? PipelineDiagnostics::serialize(m_player->collectDiagnosticsReport()) : QJsonObject{};
     }
+    if (method == QStringLiteral("dump_ui_state")) {
+        if (!m_window) return QJsonObject{{QStringLiteral("ok"), false}};
+        QJsonObject out{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("route"), m_window->property("currentRoute").toString()},
+            {QStringLiteral("settingsSection"), m_window->property("activeSettingsSection").toString()},
+        };
+        const auto *settings = m_window->findChild<QQuickItem *>(QStringLiteral("settingsView"));
+        out[QStringLiteral("settingsLoaded")] = settings != nullptr;
+        if (settings) {
+            out[QStringLiteral("viewSettingsSection")] = settings->property("activeSection").toString();
+            QJsonObject categories;
+            for (const auto *item : settings->findChildren<QQuickItem *>()) {
+                const QString name = item->objectName();
+                if (!name.startsWith(QStringLiteral("settingsSection_"))) continue;
+                const QPointF center = item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0));
+                categories[name.mid(16)] = QJsonObject{
+                    {QStringLiteral("x"), center.x()}, {QStringLiteral("y"), center.y()},
+                    {QStringLiteral("visible"), item->isVisible()},
+                };
+            }
+            out[QStringLiteral("settingsCategories")] = categories;
+        }
+        return out;
+    }
     if (method == QStringLiteral("dump_process_stats")) {
         const ProcStats st = readProcessStats();
         QJsonObject out{
