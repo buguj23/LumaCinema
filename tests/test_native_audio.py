@@ -37,7 +37,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="lc-pw-") as directory:
         runtime = Path(directory)
         runtime.chmod(0o700)
-        environment.update(XDG_RUNTIME_DIR=directory, XDG_CONFIG_HOME=directory, XDG_CACHE_HOME=directory)
+        pw_conf = runtime / "pipewire" / "pipewire.conf.d"
+        pw_conf.mkdir(parents=True, exist_ok=True)
+        (pw_conf / "99-luma-test.conf").write_text(
+            "context.properties = {\n"
+            "    default.clock.rate = 48000\n"
+            "    default.clock.allowed-rates = [ 48000 ]\n"
+            "}\n"
+        )
+        environment.update(HOME=directory, XDG_RUNTIME_DIR=directory, XDG_CONFIG_HOME=directory, XDG_CACHE_HOME=directory)
         processes = []
         logs = []
 
@@ -68,7 +76,7 @@ def main():
 
         def create_sink():
             properties = {"factory.name": "support.null-audio-sink", "node.name": "luma-native-test-output",
-                "media.class": "Audio/Sink", "object.linger": True, "audio.channels": 2,
+                "media.class": "Audio/Sink", "object.linger": True, "audio.rate": 48000, "audio.channels": 2,
                 "audio.position": ["FL", "FR"], "priority.session": 2000}
             run(["pw-cli", "create-node", "adapter", json.dumps(properties)])
             wait_until(lambda: find_node("luma-native-test-output"))

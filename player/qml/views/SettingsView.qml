@@ -764,6 +764,7 @@ Item {
                                 }
                             }
                             ToggleSwitch {
+                                objectName: "nativeEngineToggle"
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 checked: Player.nativeVideoEngineEnabled
                                 onToggled: function(v) {

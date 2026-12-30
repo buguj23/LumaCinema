@@ -1,4 +1,5 @@
 #include "verify/VerificationServer.hpp"
+#include "audio/PipeWireController.hpp"
 #include "backend/MpvPlayerController.hpp"
 #include "core/UrlSanitizer.hpp"
 
@@ -235,6 +236,13 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
                         {QStringLiteral("x"), center.x()}, {QStringLiteral("y"), center.y()},
                         {QStringLiteral("visible"), item->isVisible()},
                     };
+                } else if (name == QLatin1String("nativeEngineToggle")) {
+                    const QPointF center = item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0));
+                    out[QStringLiteral("nativeEngineToggle")] = QJsonObject{
+                        {QStringLiteral("x"), center.x()}, {QStringLiteral("y"), center.y()},
+                        {QStringLiteral("visible"), item->isVisible()},
+                        {QStringLiteral("checked"), item->property("checked").toBool()},
+                    };
                 }
                 for (const auto *child : item->childItems()) collect(child);
             };
@@ -334,8 +342,20 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             m_player->cycleAbLoop();
         } else if (action == QStringLiteral("set_aspect_mode")) {
             m_player->setAspectMode(params.value(QStringLiteral("mode")).toString());
+        } else if (action == QStringLiteral("select_audio")) {
+            m_player->selectAudioTrack(params.value(QStringLiteral("id")).toInt());
         } else if (action == QStringLiteral("select_sub")) {
             m_player->selectSubtitleTrack(params.value(QStringLiteral("id")).toInt());
+        } else if (action == QStringLiteral("set_native_video_engine")) {
+            m_player->setNativeVideoEngineEnabled(params.value(QStringLiteral("enabled")).toBool());
+        } else if (action == QStringLiteral("set_night_mode")) {
+            if (auto *pw = m_player->pipewireController()) {
+                pw->setNightModeEnabled(params.value(QStringLiteral("enabled")).toBool());
+            }
+        } else if (action == QStringLiteral("set_soxr")) {
+            if (auto *pw = m_player->pipewireController()) {
+                pw->setSoxrEnabled(params.value(QStringLiteral("enabled")).toBool());
+            }
         } else if (action == QStringLiteral("set_sub_font")) {
             m_player->setSubFont(params.value(QStringLiteral("value")).toString());
         } else if (action == QStringLiteral("tone_mapping")) {
@@ -453,6 +473,10 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             {QStringLiteral("engineActive"), m_player->engineActive()},
             {QStringLiteral("hasMedia"), m_player->hasMedia()},
             {QStringLiteral("hasVideoFrame"), m_player->hasVideoFrame()},
+            {QStringLiteral("eofReached"), m_player->eofReached()},
+            {QStringLiteral("nativeVideoEngineEnabled"), m_player->nativeVideoEngineEnabled()},
+            {QStringLiteral("nativeVideoEngineSelected"), m_player->nativePlaybackSelected()},
+            {QStringLiteral("nightModeEnabled"), m_player->pipewireController() ? m_player->pipewireController()->nightModeEnabled() : false},
             {QStringLiteral("lastError"), UrlSanitizer::redact(m_player->lastError())},
             {QStringLiteral("paused"), m_player->paused()},
             {QStringLiteral("position"), m_player->position()},

@@ -318,3 +318,45 @@ native development packages, sanitizer coverage for
 the changed controller path, long-run soak, and hardware HDR qualification.
 Physical HDR scanout, Dolby Vision RPU/FEL, hardware decode, decode-to-display
 zero-copy and movie-performance claims remain unverified.
+
+## Wrap-up hardening and real RTX 4060 hardware evidence (2026-12-30)
+
+- **Exact entry-scoped fallback suppression & CLI precedence**: `MpvPlayerNative`
+  replaces the 250 ms blind event-suppression timer with exact `activeFallbackEntry`
+  entry filtering so real `MPV_EVENT_END_FILE` / reconfig events for the fallback
+  mpv session are never swallowed, re-validates native compatibility right before
+  startup, and preserves `--native-video-engine` CLI opt-in (`cliOverride`) across
+  Hub preference restore while letting explicit UI toggles override it.
+- **Runtime setter & PipeWire DSP guards**: `MpvPlayerController` validates the
+  new shader preset / custom shader budget before mutating state, rejects
+  `toneMode="detail"` during transitions, and routes PipeWire DSP/exclusive/passthrough
+  activation during native playback through `deferNativeUnsupported` instead of
+  writing silently to dormant `m_mpv`.
+- **PipeWire 1.6.12 transient relink resilience**: `NativeAudioOutput` adds a
+  300 ms `pw_loop_add_timer` grace debounce (zero extra threads, zero RT callback
+  allocations) so transient desktop WirePlumber `STREAMING -> PAUSED -> STREAMING`
+  quantum renegotiations do not abort playback, while permanent route loss
+  (<= 300 ms) and `onGlobalRemoved` still fail promptly. `test_native_audio.py`
+  now isolates `HOME` and pins its test PipeWire graph/null-sink to 48 kHz so
+  host audiophile 44.1 kHz configs do not trigger resampler phase drift (verified
+  bit-exact `10000 / 5000 / 0` peaks across 3 consecutive runs).
+- **Real hardware validation (CachyOS / Linux 7.4.0 / RTX 4060 Laptop 620.85.02 /
+  KWin Wayland / PipeWire 1.6.12 / Qt 6.12.1 / FFmpeg n9.1 / libplacebo 7.387.0)**:
+  - `scripts/luma-hil-check.sh --renderers native --leak-cycles 5`: 6/6 pass
+    (`RHI: vulkan`, `interopSyncMode: external_semaphore_fd`, `FBO Copies: 0`,
+    `Per-Codec Caps: vk:9 va:0 nvdec:14 v4l2:0`, 5/5 leak cycles exited 0).
+  - Production `--native-video-engine --self-test --media h264_sdr_720p30.mkv`:
+    `engine: libplacebo_native`, `backend: libplacebo_vulkan`, `softwareDevice: false`,
+    `fboCopies: 0`, `renderedFrames: 80`, `presentedFrames: 80`, `droppedFrames: 0`,
+    `audio.backend: pipewire_native_pcm`, `consumedFrames: 127800`,
+    `estimatedDelayMs: 13.47`, `underruns: 0`, `position == clockPosition == 2.64852s`.
+  - Full local suite: CTest `15/15`, Rust `luma-hub` `118/118`, isolated E2E
+    `verify_e2e.py` `9/9` (including audible 440/880 Hz dual-track authenticated
+    proxy switch + fallback and real mouse click on `nativeEngineToggle`).
+- **Licensing & native-OFF gate**: Per-package licensing and LGPL compliance are
+  documented in `docs/LICENSING_AND_COMPLIANCE.md`; `.github/workflows/ci-fast.yml`
+  (`cpp-native-off`) enforces zero native `DT_NEEDED` ELF linkage via `readelf -d`
+  and runtime `--self-test` verification (`compiled == false`). Physical HDR
+  scanout, Dolby Vision RPU/FEL, native hardware zero-copy decode, `aarch64`
+  packaging, and deep audiophile DAC/exclusive qualification remain explicitly
+  out of scope for this milestone.

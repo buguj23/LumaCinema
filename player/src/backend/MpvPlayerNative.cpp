@@ -72,6 +72,7 @@ QVariantMap MpvPlayerController::nativeVideoEngineDiagnostics() const {
     QVariantMap result = m_native->bridge->surfaceCapability().diagnostics();
     result.insert(QStringLiteral("compiled"), bool(LUMA_HAS_NATIVE_PLACEBO));
     result.insert(QStringLiteral("requested"), nativeVideoEngineEnabled());
+    result.insert(QStringLiteral("cliOverride"), m_native->cliOverride);
     result.insert(QStringLiteral("selected"), nativePlaybackSelected());
     result.insert(QStringLiteral("active"), nativeVideoEngineActive());
     result.insert(QStringLiteral("transitionPending"), nativeTransitionPending());
@@ -128,7 +129,38 @@ void MpvPlayerController::ensureNativeProbeSurface() {
     m_native->probeSurface = surface;
 }
 
+void MpvPlayerController::setNativeVideoEngineCliOverride(bool enabled) {
+    if (!m_native) return;
+    m_native->cliOverride = enabled;
+    if (m_native->requested == enabled) {
+        emit nativeVideoEngineChanged();
+        return;
+    }
+    m_native->requested = enabled;
+    if (enabled && m_native->selected) m_native->mpvContextReady = false;
+    m_native->bridge->setProbeEnabled(enabled && LUMA_HAS_NATIVE_PLACEBO);
+    ensureNativeProbeSurface();
+    if (!enabled && (nativePlaybackSelected() || m_native->pendingNative))
+        requestNativeFallback(QStringLiteral("Native engine disabled; returning to mpv"));
+    else if (enabled && hasMedia() && !m_directHdrActive && !nativeTransitionPending()) {
+        auto request = m_session.request();
+        request.resumeSec = std::max(0.0, m_position);
+        tryNativePlayback(request, m_paused);
+    }
+    if (m_viewportItem) m_viewportItem->requestFrameUpdate();
+    emit nativeVideoEngineChanged();
+    emit backendChanged();
+}
+
+void MpvPlayerController::restoreNativeVideoEnginePreference(bool enabled) {
+    if (!m_native) return;
+    if (m_native->cliOverride) return;
+    setNativeVideoEngineEnabled(enabled);
+}
+
 void MpvPlayerController::setNativeVideoEngineEnabled(bool enabled) {
+    if (!m_native) return;
+    m_native->cliOverride = false;
     if (m_native->requested == enabled) return;
     m_native->requested = enabled;
     if (enabled && m_native->selected) m_native->mpvContextReady = false;
@@ -209,6 +241,7 @@ bool MpvPlayerController::tryNativePlayback(const PlaybackSession::Request &requ
     m_native->desiredPaused = paused;
     m_native->fallbackRetryUsed = false;
     m_native->fallbackReason.clear();
+    m_native->activeFallbackEntry = -1;
     m_native->suppressMpv = true;
     m_paused = paused;
     m_native->deadline.start();
@@ -242,6 +275,7 @@ void MpvPlayerController::cancelNativePlayback() {
     m_native->actions.clear();
     m_native->startingMpv = false;
     m_native->startSeen = false;
+    m_native->activeFallbackEntry = -1;
     m_native->deadline.stop();
     if (selected) m_native->suppressMpv = true;
     if (m_viewportItem) m_viewportItem->requestFrameUpdate();
@@ -280,6 +314,7 @@ void MpvPlayerController::requestNativeFallback(const QString &reason) {
     m_native->pendingNative.reset();
     m_native->pendingMpv = request;
     m_native->generation = m_session.generation();
+    m_native->activeFallbackEntry = -1;
     m_native->suppressMpv = true;
     if (m_native->fallbackReason.isEmpty()) m_native->fallbackReason = reason.left(512);
     m_native->fallbackPosition = request.resumeSec;
@@ -319,6 +354,11 @@ void MpvPlayerController::continueNativeTransition() {
             requestNativeFallback(capability.reason);
             return;
         }
+        const QString incompatibility = nativeCompatibilityReason(*m_native->pendingNative);
+        if (!incompatibility.isEmpty()) {
+            requestNativeFallback(incompatibility);
+            return;
+        }
         startNativePlayback(*m_native->pendingNative);
     } else if (m_native->pendingMpv && (m_renderContextReady || m_native->pendingMpv->audioOnly)) {
         if (!m_native->pendingMpv->audioOnly && !m_native->mpvContextReady) return;
@@ -349,7 +389,24 @@ bool MpvPlayerController::filterNativeMpvEvent(const mpv_event &event) {
         return true;
     }
     if (!m_native->suppressMpv) return false;
-    if (!m_native->startingMpv) return true;
+    if (!m_native->startingMpv) {
+        if (m_native->activeFallbackEntry <= 0) return true;
+        if (event.event_id == MPV_EVENT_END_FILE) {
+            const auto *ended = static_cast<const mpv_event_end_file *>(event.data);
+            if (!ended || ended->playlist_entry_id != m_native->activeFallbackEntry) return true;
+            m_native->suppressMpv = false;
+            m_native->startSeen = false;
+            m_native->playlistEntry = -1;
+            m_native->activeFallbackEntry = -1;
+            return false;
+        }
+        if (event.event_id == MPV_EVENT_START_FILE) {
+            const auto *started = static_cast<const mpv_event_start_file *>(event.data);
+            return !started || started->playlist_entry_id != m_native->activeFallbackEntry;
+        }
+        if (event.event_id == MPV_EVENT_FILE_LOADED) return true;
+        return false;
+    }
     if (m_native->startingMpv && event.event_id == MPV_EVENT_START_FILE) {
         const auto *started = static_cast<const mpv_event_start_file *>(event.data);
         m_native->startSeen = started != nullptr;
@@ -392,11 +449,12 @@ void MpvPlayerController::nativeFallbackFileLoaded() {
     if (!m_native->startingMpv) return;
     m_native->deadline.stop();
     m_native->startingMpv = false;
-    // Keep dormant/stale mpv notifications isolated until the current event
-    // drain finishes. A failed pre-render-context load can enqueue END_FILE
-    // behind FILE_LOADED; handling that old event would incorrectly move the
-    // newly admitted fallback session to Error.
-    m_native->suppressMpv = true;
+    // Isolate only stale pre-fallback START_FILE/END_FILE entries queued behind
+    // this FILE_LOADED in the current drain pass; events matching
+    // activeFallbackEntry (including PLAYBACK_RESTART and real fast EOF/error)
+    // are never suppressed.
+    m_native->activeFallbackEntry = m_native->playlistEntry;
+    m_native->suppressMpv = (m_native->activeFallbackEntry > 0);
     m_native->loadReply = 0;
     int mute = m_muted ? 1 : 0;
     mpv_set_property_async(m_mpv, 0, "mute", MPV_FORMAT_FLAG, &mute);
@@ -426,12 +484,13 @@ void MpvPlayerController::nativeFallbackFileLoaded() {
         if (generation != m_session.generation()) break;
         action.execute();
     }
-    QTimer::singleShot(250, this, [this, generation] {
+    QTimer::singleShot(0, this, [this, generation] {
         if (!m_native || generation != m_session.generation() || m_native->selected
             || m_native->pendingMpv || m_native->startingMpv) return;
         m_native->suppressMpv = false;
         m_native->startSeen = false;
         m_native->playlistEntry = -1;
+        m_native->activeFallbackEntry = -1;
         emit nativeVideoEngineChanged();
         emit backendChanged();
     });

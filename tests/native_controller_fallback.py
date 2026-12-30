@@ -15,7 +15,7 @@ import time
 from fixtures import detect_ffmpeg_encoders
 
 
-def create_video_fixture(directory: Path) -> tuple[Path, str, str]:
+def create_video_fixture(directory: Path, name: str = "fallback", duration: float = 10.0) -> tuple[Path, str, str]:
     encoders = detect_ffmpeg_encoders()
     if "libx264" in encoders:
         codec, encoder, container = "h264", "libx264", "mp4"
@@ -26,11 +26,11 @@ def create_video_fixture(directory: Path) -> tuple[Path, str, str]:
     else:
         raise RuntimeError("The controller fallback fixture requires libx264 or libvpx-vp9")
 
-    media = directory / f"fallback-{codec}.{container}"
-    print(f"Controller fallback fixture: codec={codec}, encoder={encoder}, container={container}", flush=True)
+    media = directory / f"{name}-{codec}.{container}"
+    print(f"Controller fallback fixture ({name}): codec={codec}, encoder={encoder}, container={container}, duration={duration}s", flush=True)
     subprocess.run(
         ["ffmpeg", "-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-         "testsrc2=size=320x180:rate=24:duration=10", "-an", "-c:v", encoder,
+         f"testsrc2=size=320x180:rate=24:duration={duration}", "-an", "-c:v", encoder,
          *options, "-pix_fmt", "yuv420p", str(media)],
         check=True, timeout=30,
     )
@@ -94,8 +94,12 @@ def main() -> int:
             if not display_number.isdigit():
                 raise RuntimeError(f"Xvfb returned invalid display {display_number!r}")
 
-            media, codec, encoder = create_video_fixture(directory)
+            media, codec, encoder = create_video_fixture(directory, "fallback", 10.0)
+            short_media, _, _ = create_video_fixture(directory, "short-eof", 1.5)
             verify_socket = directory / "verify.sock"
+            (directory / "xdg-config").mkdir(exist_ok=True)
+            (directory / "xdg-data").mkdir(exist_ok=True)
+            (directory / "xdg-cache").mkdir(exist_ok=True)
             environment = os.environ.copy()
             environment.update(
                 DISPLAY=f":{display_number}",
@@ -103,6 +107,10 @@ def main() -> int:
                 QSG_RHI_BACKEND="opengl",
                 LIBGL_ALWAYS_SOFTWARE="1",
                 LP_NUM_THREADS="2",
+                XDG_CONFIG_HOME=str(directory / "xdg-config"),
+                XDG_DATA_HOME=str(directory / "xdg-data"),
+                XDG_CACHE_HOME=str(directory / "xdg-cache"),
+                LUMA_NO_AUTOSPAWN_HUB="1",
                 LUMA_VERIFY_OUT_DIR=str(directory / "captures"),
             )
             app = subprocess.Popen(
@@ -202,6 +210,62 @@ def main() -> int:
                 raise AssertionError(f"Fallback reason was not retained: {video['nativeEngine']}")
             if (status.get("aspectMode") != "fill" or status.get("subFont") != "DejaVu Sans"):
                 raise AssertionError(f"Queued mpv-only settings were not applied after fallback: {status}")
+
+            # Phase 2: Runtime PipeWire DSP change (Night Mode) during active native playback
+            # must trigger clean ordered fallback to mpv (never silently ignored).
+            call("player_command", {"action": "stop"})
+            call("player_command", {"action": "set_speed", "value": 1.0})
+            call("player_command", {"action": "set_aspect_mode", "mode": "auto"})
+            call("player_command", {"action": "set_sub_font", "value": "Noto Sans CJK SC"})
+            call("player_command", {"action": "set_native_video_engine", "enabled": True})
+            call("player_command", {"action": "load", "path": str(media)})
+            wait_for(native_presenting, "native presentation for Phase 2 DSP check", 20)
+            call("player_command", {"action": "set_night_mode", "enabled": True})
+            dsp_recovered = wait_for(mpv_recovered, "mpv fallback after PipeWire Night Mode DSP", 18)
+            dsp_status = wait_for(
+                lambda: (cur if cur.get("hasVideoFrame") and cur.get("nightModeEnabled") else None)
+                if (cur := call("player_command", {"action": "status"})) else None,
+                "mpv frame and Night Mode active after DSP fallback", 10)
+            dsp_reason = dsp_recovered["pipeline"]["video"]["nativeEngine"].get("fallbackReason", "")
+            if "audio DSP" not in dsp_reason:
+                raise AssertionError(f"Expected audio DSP fallback reason, got: {dsp_recovered['pipeline']['video']['nativeEngine']}")
+            call("player_command", {"action": "set_night_mode", "enabled": False})
+
+            # Phase 3: Fast EOF after fallback on a 1.5s clip proves activeFallbackEntry
+            # event filtering NEVER swallows real MPV_EVENT_END_FILE.
+            call("player_command", {"action": "stop"})
+            call("player_command", {"action": "load", "path": str(short_media)})
+            wait_for(native_presenting, "native presentation on short 1.5s clip", 20)
+            call("player_command", {"action": "set_speed", "value": 2.0})
+            wait_for(mpv_recovered, "mpv fallback on short 1.5s clip", 15)
+            eof_state = wait_for(
+                lambda: (cur if cur.get("eofReached") else None)
+                if (cur := call("player_command", {"action": "status"})) else None,
+                "real EOF delivery after fallback on short clip", 10)
+
+            # Phase 4: Rapid media reload mid-fallback transition proves generation isolation
+            # and clean settlement with zero error and zero hung transitionPending.
+            call("player_command", {"action": "stop"})
+            call("player_command", {"action": "set_speed", "value": 1.0})
+            call("player_command", {"action": "load", "path": str(media)})
+            wait_for(native_presenting, "native presentation for Phase 4 reload race", 20)
+            call("player_command", {"action": "set_aspect_mode", "mode": "stretch"})
+            call("player_command", {"action": "load", "path": str(short_media)})
+            settled = wait_for(
+                lambda: (
+                    {"pipeline": rep, "status": cur}
+                    if (
+                        not rep["video"]["nativeEngine"].get("transitionPending")
+                        and cur.get("currentPath") == str(short_media)
+                        and cur.get("hasVideoFrame")
+                        and not cur.get("lastError")
+                    )
+                    else None
+                )
+                if (rep := pipeline()) and (cur := call("player_command", {"action": "status"}))
+                else None,
+                "clean settlement after rapid reload mid-fallback", 20)
+
             print(json.dumps({
                 "fixtureCodec": codec,
                 "fixtureEncoder": encoder,
@@ -213,6 +277,11 @@ def main() -> int:
                 "nativePositionBeforeFallback": native_position,
                 "positionAfterFallback": status["position"],
                 "fallbackReason": video["nativeEngine"]["fallbackReason"],
+                "dspFallbackReason": dsp_reason,
+                "dspNightModeActive": dsp_status["nightModeEnabled"],
+                "shortClipEofReached": eof_state["eofReached"],
+                "rapidReloadSettledPath": settled["status"]["currentPath"],
+                "rapidReloadTransitionPending": settled["pipeline"]["video"]["nativeEngine"]["transitionPending"],
             }, sort_keys=True))
             return 0
         except Exception as error:

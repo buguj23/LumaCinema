@@ -387,7 +387,7 @@ Window {
         PipeWire.dialogueBoostDb = isNaN(db) ? 0.0 : db
 
         Player.endSettingsRestore()
-        if (nativeEnginePreference.length > 0) Player.setNativeVideoEngineEnabled(nativeEnginePreference === "1")
+        if (nativeEnginePreference.length > 0) Player.restoreNativeVideoEnginePreference(nativeEnginePreference === "1")
     }
 
     Timer {

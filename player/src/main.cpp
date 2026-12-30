@@ -512,7 +512,11 @@ int main(int argc, char *argv[]) {
     player.setWaylandBridge(&waylandBridge);
     player.setEnvironmentCapabilities(envCaps);
     player.setNativeVideoVulkanContext(nativeVulkanContext);
-    player.setNativeVideoEngineEnabled(nativeVideoRequested);
+    if (nativeVideoRequested) {
+        player.setNativeVideoEngineCliOverride(true);
+    } else {
+        player.setNativeVideoEngineEnabled(false);
+    }
 
     // Single-owner IdleInhibitCoordinator (enforces ADR-001 noDoubleInhibit invariant!)
     luma::IdleInhibitCoordinator idleInhibit(&app);

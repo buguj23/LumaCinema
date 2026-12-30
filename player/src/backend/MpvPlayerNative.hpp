@@ -44,11 +44,13 @@ struct NativePlaybackState {
     uint64_t stopReply = 0;
     uint64_t loadReply = 0;
     int64_t playlistEntry = -1;
+    int64_t activeFallbackEntry = -1;
     int fallbackAudio = -2;
     int fallbackSubtitle = -2;
     int pendingAudioSelection = -2;
     int pendingSubtitleSelection = -2;
     bool requested = false;
+    bool cliOverride = false;
     bool selected = false;
     bool suppressMpv = false;
     bool startingMpv = false;

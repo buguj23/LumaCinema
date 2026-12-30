@@ -37,6 +37,7 @@ struct NativeAudioOutput::State {
             pw_thread_loop_stop(loop);
         }
         if (stream) { spa_hook_remove(&listener); pw_stream_destroy(stream); stream = nullptr; }
+        if (routeLossTimer && loop) { pw_loop_destroy_source(pw_thread_loop_get_loop(loop), routeLossTimer); routeLossTimer = nullptr; }
         if (registry) { spa_hook_remove(&registryListener); pw_proxy_destroy(reinterpret_cast<pw_proxy *>(registry)); registry = nullptr; }
         if (core) { spa_hook_remove(&coreListener); pw_core_disconnect(core); core = nullptr; }
         if (context) { pw_context_destroy(context); context = nullptr; }
@@ -58,17 +59,42 @@ struct NativeAudioOutput::State {
         { std::lock_guard lock(mutex); callback = stateChanged; }
         if (callback) callback();
     }
+    void armRouteLossTimer() noexcept {
+        if (!loop || !routeLossTimer) return;
+        struct timespec timeout{};
+        timeout.tv_sec = 0;
+        timeout.tv_nsec = 300000000; // 300 ms grace for transient WirePlumber sink relink / quantum renegotiation
+        pw_loop_update_timer(pw_thread_loop_get_loop(loop), routeLossTimer, &timeout, nullptr, false);
+    }
+    void disarmRouteLossTimer() noexcept {
+        if (!loop || !routeLossTimer) return;
+        pw_loop_update_timer(pw_thread_loop_get_loop(loop), routeLossTimer, nullptr, nullptr, false);
+    }
+    static void onRouteLossTimeout(void *opaque, uint64_t) {
+        auto &state = *static_cast<State *>(opaque);
+        if (state.closing.load(std::memory_order_acquire)
+            || state.paused.load(std::memory_order_acquire)
+            || state.ended.load(std::memory_order_acquire)) return;
+        if (state.streamState.load(std::memory_order_acquire) == PW_STREAM_STATE_PAUSED) {
+            state.fail(QStringLiteral("Native PipeWire active output lost its graph route"));
+        }
+    }
     static void onStateChanged(void *opaque, pw_stream_state previous, pw_stream_state current, const char *error) {
         auto &state = *static_cast<State *>(opaque);
         state.streamState.store(current, std::memory_order_release);
         if (!state.closing.load(std::memory_order_acquire)) {
-            if (current == PW_STREAM_STATE_ERROR) state.fail(QStringLiteral("Native PipeWire stream failed: %1").arg(QString::fromUtf8(error ? error : "unknown")));
-            else if (current == PW_STREAM_STATE_UNCONNECTED && previous >= PW_STREAM_STATE_PAUSED)
+            if (current == PW_STREAM_STATE_STREAMING) state.disarmRouteLossTimer();
+            if (current == PW_STREAM_STATE_ERROR) {
+                state.disarmRouteLossTimer();
+                state.fail(QStringLiteral("Native PipeWire stream failed: %1").arg(QString::fromUtf8(error ? error : "unknown")));
+            } else if (current == PW_STREAM_STATE_UNCONNECTED && previous >= PW_STREAM_STATE_PAUSED) {
+                state.disarmRouteLossTimer();
                 state.fail(QStringLiteral("Native PipeWire stream disconnected"));
-            else if (current == PW_STREAM_STATE_PAUSED && previous == PW_STREAM_STATE_STREAMING
-                && !state.paused.load(std::memory_order_acquire) && !state.ended.load(std::memory_order_acquire))
-                state.fail(QStringLiteral("Native PipeWire active output lost its graph route"));
-            else state.notify();
+            } else if (current == PW_STREAM_STATE_PAUSED && previous == PW_STREAM_STATE_STREAMING
+                && !state.paused.load(std::memory_order_acquire) && !state.ended.load(std::memory_order_acquire)) {
+                if (state.routeLossTimer) state.armRouteLossTimer();
+                else state.fail(QStringLiteral("Native PipeWire active output lost its graph route"));
+            } else state.notify();
         }
     }
     static void onGlobal(void *opaque, uint32_t identifier, uint32_t, const char *type, uint32_t, const spa_dict *properties) {
@@ -186,6 +212,7 @@ struct NativeAudioOutput::State {
     pw_core *core = nullptr;
     pw_registry *registry = nullptr;
     pw_stream *stream = nullptr;
+    spa_source *routeLossTimer = nullptr;
     spa_hook listener{};
     spa_hook coreListener{};
     spa_hook registryListener{};
@@ -233,6 +260,7 @@ bool NativeAudioOutput::open(const QString &target) {
     state.targetBytes = target.toUtf8();
     state.loop = pw_thread_loop_new("luma-native-audio", nullptr);
     if (!state.loop) return state.fail(QStringLiteral("Native PipeWire loop creation failed"));
+    state.routeLossTimer = pw_loop_add_timer(pw_thread_loop_get_loop(state.loop), State::onRouteLossTimeout, &state);
     state.context = pw_context_new(pw_thread_loop_get_loop(state.loop), nullptr, 0);
     if (!state.context) return state.fail(QStringLiteral("Native PipeWire context creation failed"));
     state.core = pw_context_connect(state.context, nullptr, 0);
@@ -300,6 +328,7 @@ bool NativeAudioOutput::setPaused(bool paused) {
     const int result = pw_stream_set_active(state.stream, !paused);
     if (result >= 0) {
         if (paused) {
+            state.disarmRouteLossTimer();
             double position = 0.0;
             state.readClock(position);
             state.frozenPtsNs.store(static_cast<int64_t>(std::llround(position * nanosecondsPerSecond)), std::memory_order_release);

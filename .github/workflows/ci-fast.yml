@@ -183,12 +183,37 @@ jobs:
             exit 1
           fi
           ctest --test-dir build-ci-native-off --output-on-failure
+      - name: Verify native OFF ELF isolation and runtime self-test contract
+        run: |
+          if compgen -G 'build-ci-native-off/player/libluma-placebo-libav.so*' > /dev/null; then
+            echo 'Private libav helper should not exist when native engine is disabled' >&2
+            exit 1
+          fi
+          if readelf -d build-ci-native-off/player/luma-cinema | grep -E 'NEEDED.*(libluma-placebo-libav|libplacebo|libavcodec|libavformat|libswresample|libass)'; then
+            echo 'luma-cinema unexpectedly links native-only libraries with ENABLE_NATIVE_PLACEBO_ENGINE=OFF' >&2
+            exit 1
+          fi
+          LIBGL_ALWAYS_SOFTWARE=1 QSG_RHI_BACKEND=opengl QT_QPA_PLATFORM=xcb \
+            xvfb-run -a -s '-screen 0 1280x800x24' \
+            build-ci-native-off/player/luma-cinema --self-test --self-test-profile probe-only --dump-pipeline-json build-ci-native-off/native-off-probe.json
+          python3 - <<'PY'
+          import json
+          with open("build-ci-native-off/native-off-probe.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          native = data["video"]["nativeEngine"]
+          assert native["compiled"] is False, native
+          assert native["available"] is False, native
+          assert data["invariants"]["zeroCrash"] is True, data["invariants"]
+          print("Native OFF ELF isolation + runtime self-test verified:", native)
+          PY
       - name: Retain native OFF test evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: native-off-qt-6.12.1
-          path: build-ci-native-off/Testing/Temporary/LastTest.log
+          path: |
+            build-ci-native-off/Testing/Temporary/LastTest.log
+            build-ci-native-off/native-off-probe.json
           if-no-files-found: warn
           retention-days: 14
 

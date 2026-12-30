@@ -1,5 +1,18 @@
 # LumaCinema 最终完整体路线与仓库审计（2026-12-30）
 
+## 2026-12-30 收尾检查点
+
+在 `3148a13` 四条云端 workflow 全绿的基础上，本轮收尾修复已补齐 `P1-01`、`P1-02`、`P2-01`、`P2-02`、`P2-04`、`P2-05`、`P2-08` 的关键工程与测试闭环，并在真机 NVIDIA RTX 4060 Laptop + KWin Wayland + PipeWire 1.6.12 上完成 HIL 与原生 `libplacebo_vulkan` 实播验收。下方保留原始审计基线以作对照。
+
+| 审计项 | 本轮收尾已验证证据 | 保留的明确边界 |
+| --- | --- | --- |
+| P1-01 回退可靠性 | 精确 `activeFallbackEntry` 条目作用域事件抑制替代 250 ms 定时盲压；新增 4 阶段控制器回退测试（暂停 3s seek、运行期 DSP Night Mode 回退、1.5s 短片真实 `eofReached=true`、回退中快速 reload 竞态），本机 CTest `15/15` 全通过。 | 历史旧版 `libmpv` ArtCNN `copy_image` 断言继续保留记录，待上游/目标发行版单独复现。 |
+| P1-02、P2-01 设置生效 | 修复 `setShaderPreset`、`setToneMode("detail")`、`toggleCustomShader`/`applyCustomShaders` 与 `applyPipeWireAudioConfig` 在 native/transition 期的校验与 `deferNativeUnsupported` 回退；`NativeAudioOutput` 新增 300 ms PipeWire 瞬态重连防抖并在真机实播验证通过。 | 物理 HDR 像素色彩仪测量仍待专业硬件认证。 |
+| P2-02、P2-03 组合 E2E 与真机资源 | `native_proxy_fallback.py` 升级为 440 Hz + 880 Hz 可听双音轨认证 WebDAV Range 夹具，验证 native 实时切 2 号音轨 → 1.25× 回退保轨保租约 → stop 归零；真机 RTX 4060 HIL `6/6` + 5 轮泄漏复测通过，真机 `libplacebo_vulkan` 实播 `80/80` 帧零丢帧、零 underrun。 | 4K 数小时长时 soak 与 VRAM 细粒度采集留作后续专项。 |
+| P2-04、P2-07 CI | `ci-fast.yml` 的 `cpp-native-off` 新增 `readelf -d` 零 native 依赖检查与 `--self-test` 断言；`3148a13` 四条云端 workflow 全绿，本收尾提交推送后即时核验新 SHA 四条云端结果。 | `libmpv-dev` 宿主机仍可能传递安装部分媒体头文件，故采用 ELF `DT_NEEDED` 机械验证兜底。 |
+| P2-05 许可与安装 | 新增 `docs/LICENSING_AND_COMPLIANCE.md` 逐包审阅 7 类发行产物的许可、notices、LGPL 替换/重链接路径及发版前对应源码清单。 | 正式打 tag 公开分发前需完成对应源码链接归档与 Arch `PKGBUILD` SHA256 钉定（P3-03）。 |
+| P2-06、P2-08 输出说明与设置 | 修复 CLI `--native-video-engine`（`cliOverride`）不被 Hub `"0"` 覆盖；`verify_e2e.py` 新增真实鼠标点击 `nativeEngineToggle` 与 Hub `"1"`/`"0"` 往返持久化验证（`9/9` E2E 全绿）；`qmllint` 0 警告。 | native 输出保持 Rec.709/BT.1886/100 nits SDR 契约，不宣称物理 HDR 扫描输出；`aarch64` 与音频深水区继续单列。 |
+
 ## 2026-12-30 暂停检查点
 
 本轮修复已汇入 `6b7376f`，当时本地与 `origin/refactor/bottom-layer-v2` 一致，工作树干净。下方保留原始审计基线。恢复时以本节、交接文档和对应提交的 CI 为准。

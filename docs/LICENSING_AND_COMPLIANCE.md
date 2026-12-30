@@ -1,0 +1,46 @@
+# LumaCinema Per-Package Licensing, Notices & LGPL Compliance Matrix
+
+> Scope: Auditable licensing, notice delivery, corresponding source, and LGPL replacement/relinking boundaries for all `LumaCinema` distribution artifacts on branch `refactor/bottom-layer-v2`.
+> Notice: LumaCinema's own C++/Rust/QML source code is MIT-licensed (`LICENSE`), **never** advertise any combined binary package as "MIT-only" — the combined binary inherits the license terms of its dynamically linked or bundled third-party components.
+
+## 1. Component License Inventory
+
+| Component | Role in LumaCinema | Upstream License | Linkage / Delivery | Notice / License Files Installed |
+| --- | --- | --- | --- | --- |
+| **LumaCinema (`luma-cinema`, `luma-hub`)** | Core C++23/Qt6 player + Rust hub daemon | MIT | First-party source | `LICENSE` -> `${datadir}/licenses/lumacinema/LICENSE` |
+| **Private LGPL libav helper (`libluma-placebo-libav.so.1`)** | Isolated C translation unit (`player/src/video/native/NativeLibav.c`, version script `NativeLibav.map`) exposing ONLY `pl_map_avframe_ex` & `pl_unmap_avframe` | LGPL-2.1-or-later | **Dynamic shared library** (`SOVERSION 1`) installed in `${libdir}/lumacinema/` (built ONLY when `ENABLE_NATIVE_PLACEBO_ENGINE=ON`) | `LICENSES/LGPL-2.1-or-later.txt` + `LICENSES/THIRD_PARTY/libplacebo-LGPL-2.1-or-later.txt` |
+| **libplacebo** | Native experimental HDR-01 renderer (`>= 6.338.2`; Flatpak pinned `v7.387.0` commit `275f7dea...`) | LGPL-2.1-or-later | System shared library (native packages) / bundled shared library (Flatpak, AppImage) | `LICENSES/THIRD_PARTY/libplacebo-LGPL-2.1-or-later.txt` |
+| **FFmpeg (`libavcodec`, `libavformat`, `libavutil`, `libswresample`)** | Native experimental decoder (`>= 6.x`) | LGPL-2.1-or-later or GPL-2.0+/GPL-3.0+ depending on distro build flags | System shared library (native packages) / Freedesktop runtime & `codecs-extra` (Flatpak) / bundled shared library (AppImage) | `LICENSES/THIRD_PARTY/FFmpeg-LGPL-2.1-n6.1.1.txt` |
+| **libass** | Native experimental ASS subtitle rasterizer (`>= 0.17`) | ISC | System shared library (native packages) / bundled shared library (Flatpak, AppImage) | `LICENSES/THIRD_PARTY/libass-ISC.txt` |
+| **libmpv (`mpv`)** | Default playback engine (`vo=libmpv` + Direct HDR `gpu-next`) | GPL-2.0-or-later (typical distro build) / LGPL-2.1-or-later (if built `--enable-lgpl`) | System shared library (native packages) / bundled shared library (Flatpak `mpv 0.42.0`, AppImage) | `LICENSES/THIRD_PARTY/mpv-Copyright-0.42.0.txt` |
+| **Qt 6 (`Qt6Core`, `Qt6Quick`, `Qt6DBus`, `Qt6Multimedia`, `Qt6WaylandClient`)** | UI, scene graph, Wayland/X11 QPA, D-Bus | LGPL-3.0-or-later | System shared libraries (Debian 13, Fedora 42, openSUSE, Arch, Flatpak KDE 6.12) / private shared libraries in `/usr/lib/lumacinema/qt6/lib` (Ubuntu 24.04 `.deb`, AppImage) | `LICENSES/LGPL-3.0-or-later.txt` |
+| **Bundled Neural GLSL Shaders (`shaders/presets/`)** | ArtCNN, CuNNy, FSRCNNX, CfL_Prediction, SSimDownscaler | Mixed MIT / LGPL-3.0-or-later | Data files installed in `${datadir}/lumacinema/shaders/` | `shaders/presets/UPSTREAM_LICENSES.md` -> `${datadir}/licenses/lumacinema/UPSTREAM_LICENSES.md` |
+| **CamillaDSP companion (`luma-camilladsp`)** | Optional managed sidecar DSP process (pinned upstream tag `v4.1.0`, commit `0f5d56a9d5d393e81ab065292827629dcc500ba9`, binary reports `4.1.0-alpha.1`) | MPL-2.0 + GPL-3.0-or-later (due to ALSA + PipeWire feature set; **NOT MIT**) | Separate process executable in `/usr/libexec/lumacinema/luma-camilladsp` (or `/usr/lib/lumacinema/luma-camilladsp` on Arch) | Fail-closed mandatory install of `LICENSE_MPL2.0.txt`, `LICENSE_GLPv3.txt`, `SOURCE.txt` in all 5 native packages + AppImage |
+| **PipeWire (`libpipewire-0.3`), ALSA (`libasound`), Wayland, Vulkan** | OS multimedia/graphics ABI | MIT / LGPL-2.1-or-later / Apache-2.0 | Always dynamically linked to host system libraries (explicitly excluded from AppImage bundling) | Provided by host OS distribution |
+
+## 2. Per-Package Distribution Matrix
+
+| Artifact | Primary / Secondary | Native Engine (`libluma-placebo-libav.so.1`) | Qt 6 Linkage | CamillaDSP Companion & Notices | LGPL Replacement / Relink Mechanism | Corresponding Source Obligation |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Debian 13 (`trixie`) `.deb`** | Track 1 Primary | Dynamic (`/usr/lib/.../lumacinema/libluma-placebo-libav.so.1`) linking distro `libplacebo`/`libav*`/`libass` | Distro system Qt 6.8 | Bundled + mandatory `/usr/share/doc/lumacinema/camilladsp/{LICENSE_MPL2.0.txt,LICENSE_GLPv3.txt,SOURCE.txt}` | Users can replace system `libplacebo`/`libav*`/`libqt6*` via `apt` or override `libluma-placebo-libav.so.1` via `LD_LIBRARY_PATH` / in-place shared-object replacement | LumaCinema Git repo + distro source packages + pinned CamillaDSP commit in `SOURCE.txt` |
+| **Ubuntu 24.04 (`noble`) `.deb`** | Track 1 Primary | Dynamic linking distro `libplacebo`/`libav*`/`libass` | Private shared Qt 6.7.3 in `/usr/lib/lumacinema/qt6/lib` | Bundled + mandatory `camilladsp/{LICENSE_MPL2.0.txt,LICENSE_GLPv3.txt,SOURCE.txt}` | Private Qt 6.7.3 & `libluma-placebo-libav.so.1` are dynamically linked `.so` files (not statically linked); users can replace any `.so` in `/usr/lib/lumacinema/qt6/lib` or override via `LD_LIBRARY_PATH` | Publish matching Qt 6.7.3 upstream source reference + LumaCinema repo + CamillaDSP pinned commit before public release |
+| **Fedora 42 `.rpm`** | Track 1 Primary | Dynamic linking distro `libplacebo`/`ffmpeg-free`/`libass` | Distro system Qt 6.x | Bundled (`--with bundled_camilladsp`) + mandatory `%license` & `SOURCE.txt` | Standard dynamic RPM shared-library linkage; `rpmlint` enforced without blanket `|| true` | SRPM / Git repo + distro SRPMs + CamillaDSP `SOURCE.txt` |
+| **openSUSE Tumbleweed `.rpm`** | Track 1 Primary | Dynamic linking distro `libplacebo`/`ffmpeg`/`libass` | Distro system Qt 6.x | Bundled (`--with bundled_camilladsp`) + mandatory `%license` & `SOURCE.txt` | Standard dynamic RPM shared-library linkage | SRPM / Git repo + distro SRPMs + CamillaDSP `SOURCE.txt` |
+| **Arch / CachyOS `.pkg.tar.zst`** | Track 1 Primary | Dynamic linking distro `libplacebo`/`ffmpeg`/`libass` | Distro system Qt 6.x | Bundled + mandatory `/usr/share/licenses/lumacinema/camilladsp/{LICENSE_MPL2.0.txt,LICENSE_GLPv3.txt,SOURCE.txt}` | Standard dynamic `pacman` shared-library linkage; `namcap` `E:` errors fail CI | `PKGBUILD` + Git repo + CamillaDSP `SOURCE.txt` (note `P3-03`: pin exact release tarball SHA256 when cutting tagged release) |
+| **Flatpak (`io.github.buguj23.LumaCinema`)** | Track 2 Secondary | Dynamic linking Flatpak-built `libplacebo 7.387.0` + runtime FFmpeg/`codecs-extra` + `libass` | `org.kde.Platform//6.12` shared runtime | Optional (not bundled in Flatpak sandbox due to Flathub `/dev/snd` policy) | Flatpak manifest builds every bundled LGPL/GPL module (`libplacebo`, `mpv`) as shared libraries with upstream license files & build revision metadata (`613207a`) | `packaging/flatpak/io.github.buguj23.LumaCinema.yml` + pinned commit/tarball SHA256s + Flathub build metadata |
+| **Portable AppImage (`x86_64`)** | Track 2 Secondary | Dynamic linking bundled `libluma-placebo-libav.so.1`, `libplacebo`, `libav*`, `libass`, `libmpv` (host GPU/Vulkan/Wayland/PipeWire/ALSA excluded) | Bundled shared Qt 6.7.3 `.so` inside `AppDir/usr/lib` | Bundled + mandatory `camilladsp/{LICENSE_MPL2.0.txt,LICENSE_GLPv3.txt,SOURCE.txt}` | AppImage supports `--appimage-extract` -> replace any shared `.so` (Qt, `libplacebo`, `libav*`, `libluma-placebo-libav.so.1`, `libmpv`) -> re-run via `AppRun` | Before public GitHub Release publication, attach/mirror exact corresponding source archive URLs for bundled Ubuntu 24.04 LGPL/GPL `.so`s + Qt 6.7.3 + CamillaDSP commit |
+
+## 3. Verifying LGPL ABI Isolation (`libluma-placebo-libav.so.1`)
+
+When `ENABLE_NATIVE_PLACEBO_ENGINE=ON`, `player/CMakeLists.txt` compiles `player/src/video/native/NativeLibav.c` as a separate shared library with symbol version script `player/src/video/native/NativeLibav.map`:
+
+- Exported symbols are mechanically verified in `.github/workflows/ci-fast.yml` to contain **only**:
+  - `pl_map_avframe_ex`
+  - `pl_unmap_avframe`
+- When `ENABLE_NATIVE_PLACEBO_ENGINE=OFF`, `ci-fast.yml` (`cpp-native-off`) mechanically verifies via `readelf -d` that `luma-cinema` has **zero** `DT_NEEDED` dependencies on `libluma-placebo-libav`, `libplacebo`, `libavcodec`, `libavformat`, `libswresample`, or `libass`, and that `--self-test --dump-pipeline-json` reports `nativeEngine.compiled == false`.
+
+## 4. Pre-Release Governance Checklist (Before Cutting Any Public Tag)
+
+1. Do **not** cut a public GitHub Release tag until corresponding source links / exact binary-package versions are archived for any bundled binary artifact (Ubuntu 24.04 private Qt 6.7.3, AppImage bundled Ubuntu 24.04 media libraries, Flatpak `mpv`/`libplacebo`, and CamillaDSP `0f5d56a9d5d393e81ab065292827629dcc500ba9`).
+2. Replace `SKIP` checksums in `packaging/arch/PKGBUILD` with exact release tarball SHA256s when preparing an AUR/tagged release (`P3-03`).
+3. Keep `aarch64` explicitly marked as **unbuilt / uncertified** until real ARM64 CI runners build and test the artifacts.

@@ -4,9 +4,40 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
+import tempfile
 
+from fixtures import detect_ffmpeg_encoders
 from native_controller_fallback import wait_for
 from stream_transport_checks import authenticated_range_source
+
+
+def create_audible_dual_track_fixture(directory: Path) -> Path:
+    encoders = detect_ffmpeg_encoders()
+    if "libx264" in encoders:
+        encoder, container, v_opts = "libx264", "mp4", ["-preset", "ultrafast"]
+    elif "libvpx-vp9" in encoders:
+        encoder, container, v_opts = "libvpx-vp9", "webm", ["-deadline", "realtime", "-cpu-used", "8"]
+    else:
+        raise RuntimeError("Audible dual-track fixture requires libx264 or libvpx-vp9")
+    audio_codec = "aac" if container == "mp4" else "libopus"
+    out = directory / f"native-audible-dual.{container}"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=8",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=8",
+            "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
+            "-c:v", encoder, *v_opts, "-pix_fmt", "yuv420p",
+            "-c:a", audio_codec, "-b:a", "128k",
+            "-metadata:s:a:0", "title=Tone440",
+            "-metadata:s:a:1", "title=Tone880",
+            str(out),
+        ],
+        check=True,
+        timeout=30,
+    )
+    return out
 
 
 def verify_native_proxy_fallback(rpc, hub_socket: Path, player_binary: Path,
@@ -17,23 +48,25 @@ def verify_native_proxy_fallback(rpc, hub_socket: Path, player_binary: Path,
     child_env = dict(environment, LUMA_HUB_SOCKET=str(hub_socket), LUMA_NO_AUTOSPAWN_HUB="1",
                      LUMA_MPV_LOG="0", QT_QPA_PLATFORM="xcb", QSG_RHI_BACKEND="opengl",
                      LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="2")
-    with authenticated_range_source(rpc, hub_socket, media_path) as source:
-        source.allow_probe.set()
-        player = subprocess.Popen(
-            [str(player_binary), "--new-instance", "--enable-verify", "--verify-sock",
-             str(verify_socket), "--native-video-engine"],
-            env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        try:
-            return check_proxy_playback(rpc, hub_socket, player, verify_socket, source)
-        finally:
-            if player.poll() is None:
-                player.terminate()
-                try:
-                    player.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    player.kill()
-                    player.wait(timeout=5)
+    with tempfile.TemporaryDirectory(prefix="luma-native-audible-") as tmp_dir:
+        audible_media = create_audible_dual_track_fixture(Path(tmp_dir))
+        with authenticated_range_source(rpc, hub_socket, audible_media) as source:
+            source.allow_probe.set()
+            player = subprocess.Popen(
+                [str(player_binary), "--new-instance", "--enable-verify", "--verify-sock",
+                 str(verify_socket), "--native-video-engine"],
+                env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                return check_proxy_playback(rpc, hub_socket, player, verify_socket, source)
+            finally:
+                if player.poll() is None:
+                    player.terminate()
+                    try:
+                        player.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        player.kill()
+                        player.wait(timeout=5)
 
 
 def check_proxy_playback(rpc, hub_socket, player, verify_socket, source):
@@ -57,6 +90,8 @@ def check_proxy_playback(rpc, hub_socket, player, verify_socket, source):
         return verify_socket.is_socket() and command("status")["settingsRestored"]
 
     wait_for(ready, "player connected to Hub and restored preferences", 20)
+    pre_load_native = call("pipeline_json")["video"]["nativeEngine"]
+    assert pre_load_native["requested"] is True and pre_load_native.get("cliOverride") is True, pre_load_native
     assert active_streams() == 0, "Previous transport retained a lease"
     command("ui_route", route="player")
     command("load", path=source.url, sourceId=source.source_id)
@@ -84,7 +119,23 @@ def check_proxy_playback(rpc, hub_socket, player, verify_socket, source):
     pcm = initial["audio"]["nativePcm"]
     assert (pcm["sampleRate"], pcm["channels"], pcm["sampleFormat"]) == (48000, 2, "s16")
     assert not pcm["failed"] and pcm["writtenFrames"] >= pcm["consumedFrames"]
-    assert state["activeAudioTrack"] > 0
+    assert state["activeAudioTrack"] == 1, state
+    # Live native audio track switch (440 Hz track 1 -> 880 Hz track 2) must stay
+    # native and then preserve track 2 across the mpv speed fallback.
+    command("select_audio", id=2)
+    wait_for(
+        lambda: (
+            cur if (cur["activeAudioTrack"] == 2 and cur["nativeVideoEngineSelected"]) else None
+        )
+        if (cur := command("status")) else None,
+        "native audio track switch to track 2 (880 Hz)", 10)
+    switched_pcm = wait_for(
+        lambda: (
+            p if (p.get("ready") and p.get("clockValid") and p.get("consumedFrames", 0) > 0) else None
+        )
+        if (p := call("pipeline_json")["audio"].get("nativePcm", {})) else None,
+        "native PCM active on track 2", 10)
+    state = command("status")
     command("set_speed", value=1.25)
 
     def mpv_playing():
@@ -117,5 +168,8 @@ def check_proxy_playback(rpc, hub_socket, player, verify_socket, source):
         "metadataProbes": counts["metadataProbes"], "authenticatedRanges": counts["rangeReads"],
         "unauthenticatedRequests": counts["unauthenticated"],
         "nativePcmConsumedFrames": pcm["consumedFrames"], "nativeClockSeconds": pcm["clockPosition"],
+        "switchedAudioTrack": state["activeAudioTrack"],
+        "switchedTrackPcmConsumedFrames": switched_pcm["consumedFrames"],
+        "cliOverridePreservedOverHubZero": pre_load_native.get("cliOverride") is True,
         "fallbackSpeed": recovered["speed"],
     }

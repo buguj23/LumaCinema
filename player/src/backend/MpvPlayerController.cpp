@@ -3208,7 +3208,7 @@ void MpvPlayerController::setToneMode(const QString &mode) {
         norm = QStringLiteral("standard");
     }
     if (m_toneMode == norm) return;
-    if (norm != QLatin1String("standard") && norm != QLatin1String("detail")
+    if (norm != QLatin1String("standard")
         && deferNativeUnsupported(QStringLiteral("tone detail mode"), [this, norm] { setToneMode(norm); })) return;
     m_toneMode = norm;
     applyCinemaToneCurve();
@@ -3439,7 +3439,12 @@ void MpvPlayerController::setShaderPreset(const QString &preset) {
     }
     if (m_shaderPreset == norm) return;
     if (nativePlaybackSelected() || nativeTransitionPending()) {
-        QStringList shaderPaths = resolvePresetShaderPaths(m_vulkan && m_vulkan->dp4aSupported());
+        ShaderChainRequest sreq;
+        sreq.preset = norm;
+        sreq.searchDirs = ShaderChainManager::defaultSearchDirs(QCoreApplication::applicationDirPath());
+        sreq.rendererSupportsDp4a = (m_vulkan && m_vulkan->dp4aSupported());
+        sreq.highVramHeadroom = (!m_vulkan || !m_vulkan->initialized() || m_vulkan->heavyAiAllowed());
+        QStringList shaderPaths = ShaderChainManager::resolve(sreq).shaderPaths;
         for (const QString &path : resolveActiveCustomShaderPaths()) {
             if (!shaderPaths.contains(path)) shaderPaths.append(path);
         }
@@ -3681,8 +3686,31 @@ void MpvPlayerController::toggleCustomShader(const QString &name) {
         refreshCustomShaders();
         if (!m_availableCustomShaders.contains(name)) return;
     }
+    const bool disabling = m_activeCustomShaders.contains(name);
+    if (!disabling && (nativePlaybackSelected() || nativeTransitionPending())) {
+        const QDir dir(customShadersDir());
+        const QFileInfo info(dir.filePath(name));
+        QStringList combined = resolvePresetShaderPaths(m_vulkan && m_vulkan->dp4aSupported());
+        for (const QString &p : resolveActiveCustomShaderPaths()) {
+            if (!combined.contains(p)) combined.append(p);
+        }
+        const QString canon = info.canonicalFilePath();
+        if (!canon.isEmpty() && !combined.contains(canon)) combined.append(canon);
+        size_t totalBytes = 0;
+        bool valid = info.isFile() && info.isReadable() && info.size() <= 1024 * 1024;
+        for (const QString &p : combined) {
+            const QFileInfo fi(p);
+            if (!fi.isFile() || !fi.isReadable() || fi.size() > 1024 * 1024) { valid = false; break; }
+            totalBytes += static_cast<size_t>(fi.size());
+        }
+        if (!valid || combined.size() > 16 || totalBytes > 4 * 1024 * 1024) {
+            deferNativeUnsupported(QStringLiteral("custom shader unsupported by native budget"),
+                [this, name] { toggleCustomShader(name); });
+            return;
+        }
+    }
     m_selectedShaderExtension.clear();
-    if (m_activeCustomShaders.contains(name)) {
+    if (disabling) {
         m_activeCustomShaders.removeAll(name);
         showOsd(QStringLiteral("已停用着色器：%1").arg(name));
     } else {
@@ -3755,6 +3783,7 @@ QStringList MpvPlayerController::resolveActiveCustomShaderPaths() const {
 
 void MpvPlayerController::applyCustomShaders() {
     if (nativePlaybackSelected()) { m_native->shaderOverride.reset(); applyNativeRenderSettings(); return; }
+    if (nativeTransitionPending()) { m_native->shaderOverride.reset(); return; }
     if (m_directHdrActive) {
         QStringList combined = resolvePresetShaderPaths(m_vulkan && m_vulkan->dp4aSupported());
         for (const QString &cp : resolveActiveCustomShaderPaths()) {
@@ -3907,6 +3936,21 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
     if (!m_pipewire) return;
     const StreamAudioSpec audioSpec = buildCurrentStreamAudioSpec();
     m_pipewire->setCurrentStreamSpec(audioSpec);
+    if (nativePlaybackSelected() || nativeTransitionPending()) {
+        const bool requiresMpvAudio = (m_pipewire->sessionMode() != QLatin1String("standard-pcm")
+                                       || m_pipewire->passthroughEnabled()
+                                       || m_pipewire->camillaDspEnabled()
+                                       || !m_pipewire->buildMpvAudioFilter().isEmpty()
+                                       || !m_pipewire->buildMpvResamplerOption().isEmpty());
+        if (requiresMpvAudio) {
+            deferNativeUnsupported(QStringLiteral("audio DSP/exclusive/passthrough"),
+                                   [this] { applyPipeWireAudioConfig(); });
+            return;
+        }
+        m_lastAudioRoute = m_pipewire->planCurrentRoute();
+        m_lastDspCompile = m_pipewire->compileCurrentDsp();
+        return;
+    }
     m_lastAudioRoute = hasMedia() ? m_pipewire->activateCurrentRoute() : m_pipewire->planCurrentRoute();
     m_lastDspCompile = m_pipewire->compileCurrentDsp();
 

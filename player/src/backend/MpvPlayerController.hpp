@@ -459,6 +459,11 @@ public:
     QString nativeVideoEngineReason() const;
     QVariantMap nativeVideoEngineDiagnostics() const;
     Q_INVOKABLE void setNativeVideoEngineEnabled(bool enabled);
+    void setNativeVideoEngineCliOverride(bool enabled);
+    Q_INVOKABLE void restoreNativeVideoEnginePreference(bool enabled);
+    PipeWireController *pipewireController() const { return m_pipewire; }
+    bool nativePlaybackSelected() const;
+    bool nativeTransitionPending() const;
     void setNativeVideoVulkanContext(std::shared_ptr<NativeVulkanContext> context);
     void setNativeVideoWindow(QQuickWindow *window);
     bool openMedia(const MediaOpenRequest &request) override;
@@ -634,8 +639,6 @@ private:
     void initializeNativePlayback();
     void ensureNativeProbeSurface();
     void cancelNativePlayback();
-    bool nativePlaybackSelected() const;
-    bool nativeTransitionPending() const;
     QString nativeCompatibilityReason(const PlaybackSession::Request &request) const;
     bool tryNativePlayback(const PlaybackSession::Request &request, bool paused = false);
     void startNativePlayback(PlaybackSession::Request request);
