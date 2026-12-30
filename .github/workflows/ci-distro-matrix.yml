@@ -149,13 +149,14 @@ jobs:
           ctest --test-dir build-distro --output-on-failure
           cmake --install build-distro --prefix /tmp/luma-stage
 
-      - name: Retain native playback/PCM evidence (including failures)
+      - name: Retain native playback, PCM and color evidence (including failures)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: native-playback-${{ matrix.distro }}
           path: |
             build-distro/native-audio-evidence/
+            build-distro/native-color-evidence/
             build-distro/native-engine-evidence/
             build-distro/native-surface-*-evidence/
             build-distro/Testing/Temporary/LastTest.log
