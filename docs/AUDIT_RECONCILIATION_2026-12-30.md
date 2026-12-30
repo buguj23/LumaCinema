@@ -80,6 +80,16 @@ fallback E2E. Native output is Rec.709/BT.1886/100 nits SDR, with real HDR10/HLG
 tone mapping; physical HDR/Dolby Vision RPU/FEL/hardware decode are not claimed.
 The former deferral is superseded, not a reason to leave a stub.
 
+The native bridge now has a real opt-in Qt render-thread capability probe: actual
+libplacebo initialization plus target allocation/QRhi import/QSG wrapping, strict
+same-device/queue Vulkan identity, default-off dormancy, revision-safe invalidation
+and explicit late-Vulkan restart refusal. GL/Vulkan 210/226 checks and all 14 CTest
+pass locally; warm FD 10 to 10/9 to 9. Probe availability is deliberately separate
+from renderReady and active playback. Application controller/startup selection
+remains open. Fast 52680577026 on 25f493d verifies the previous engine module's
+ASan/UBSan/LSan gate; cross-distro 52680576947/headless 52680577038 also pass.
+The new surface-probe SHA still needs cloud verification, not inherited green status.
+
 ---
 
 ## 1. Actionable Escalations for Wave 3B (Genuinely Open / Partially Fixed P0 & P1 Defects at `b108697`)

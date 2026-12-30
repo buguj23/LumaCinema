@@ -24,6 +24,26 @@ struct NativeRenderSnapshot {
     std::shared_ptr<NativeVulkanContext> vulkan;
     uint64_t generation = 0;
     bool active = false;
+    uint64_t probeRevision = 0;
+    bool probeEnabled = false;
+};
+
+struct NativeSurfaceCapability {
+    uint64_t revision = 0;
+    bool enabled = false;
+    bool probed = false;
+    bool available = false;
+    VideoEngineKind kind = VideoEngineKind::PlaceboOpenGlNative;
+    QString reason = QStringLiteral("Experimental native engine is disabled");
+    QVariantMap details;
+
+    QVariantMap diagnostics() const {
+        return {{QStringLiteral("revision"), static_cast<qulonglong>(revision)},
+            {QStringLiteral("enabled"), enabled}, {QStringLiteral("probed"), probed},
+            {QStringLiteral("available"), available}, {QStringLiteral("reason"), reason},
+            {QStringLiteral("backend"), available ? videoEngineKindToString(kind) : QStringLiteral("none")},
+            {QStringLiteral("details"), details}};
+    }
 };
 
 class NativeVideoBridge {
@@ -54,8 +74,78 @@ public:
     }
 
     void setVulkanContext(std::shared_ptr<NativeVulkanContext> context) {
+        std::function<void(const NativeSurfaceCapability &)> callback;
+        NativeSurfaceCapability capability;
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_snapshot.vulkan == context) return;
+            m_snapshot.vulkan = std::move(context);
+            if (!m_snapshot.probeEnabled) return;
+            ++m_snapshot.probeRevision;
+            resetSurfaceCapability(QStringLiteral("Native Vulkan context changed; surface probe required"));
+            capability = m_surfaceCapability;
+            callback = m_probeChanged;
+        }
+        if (callback) callback(capability);
+    }
+
+    void setProbeEnabled(bool enabled) {
+        std::function<void(const NativeSurfaceCapability &)> callback;
+        NativeSurfaceCapability capability;
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_snapshot.probeEnabled == enabled) return;
+            m_snapshot.probeEnabled = enabled;
+            ++m_snapshot.probeRevision;
+            resetSurfaceCapability(enabled ? QStringLiteral("Waiting for actual Qt surface capability probe")
+                : QStringLiteral("Experimental native engine is disabled"));
+            capability = m_surfaceCapability;
+            callback = m_probeChanged;
+        }
+        if (callback) callback(capability);
+    }
+
+    void invalidateSurfaceCapability() {
+        std::function<void(const NativeSurfaceCapability &)> callback;
+        NativeSurfaceCapability capability;
+        {
+            std::lock_guard lock(m_mutex);
+            if (!m_snapshot.probeEnabled) return;
+            ++m_snapshot.probeRevision;
+            resetSurfaceCapability(QStringLiteral("Qt surface invalidated; capability probe required"));
+            capability = m_surfaceCapability;
+            callback = m_probeChanged;
+        }
+        if (callback) callback(capability);
+    }
+
+    bool reportSurfaceCapability(uint64_t revision, bool available, VideoEngineKind kind,
+                                 const QString &reason, QVariantMap details = {}) {
+        std::function<void(const NativeSurfaceCapability &)> callback;
+        NativeSurfaceCapability capability;
+        {
+            std::lock_guard lock(m_mutex);
+            if (!m_snapshot.probeEnabled || revision != m_snapshot.probeRevision) return false;
+            m_surfaceCapability.probed = true;
+            m_surfaceCapability.available = available;
+            m_surfaceCapability.kind = kind;
+            m_surfaceCapability.reason = reason.left(512);
+            m_surfaceCapability.details = std::move(details);
+            capability = m_surfaceCapability;
+            callback = m_probeChanged;
+        }
+        if (callback) callback(capability);
+        return true;
+    }
+
+    NativeSurfaceCapability surfaceCapability() const {
         std::lock_guard lock(m_mutex);
-        m_snapshot.vulkan = std::move(context);
+        return m_surfaceCapability;
+    }
+
+    void setSurfaceCapabilityCallback(std::function<void(const NativeSurfaceCapability &)> callback) {
+        std::lock_guard lock(m_mutex);
+        m_probeChanged = std::move(callback);
     }
 
     void setFailureCallback(std::function<void(uint64_t, const QString &)> callback) {
@@ -118,8 +208,17 @@ public:
     }
 
 private:
+    void resetSurfaceCapability(const QString &reason) {
+        m_surfaceCapability = {};
+        m_surfaceCapability.revision = m_snapshot.probeRevision;
+        m_surfaceCapability.enabled = m_snapshot.probeEnabled;
+        m_surfaceCapability.reason = reason;
+    }
+
     mutable std::mutex m_mutex;
     NativeRenderSnapshot m_snapshot;
+    NativeSurfaceCapability m_surfaceCapability;
+    std::function<void(const NativeSurfaceCapability &)> m_probeChanged;
     std::function<void(uint64_t, const QString &)> m_failure;
     std::function<void(uint64_t, uint64_t)> m_presented;
     VideoEngineKind m_engineKind = VideoEngineKind::PlaceboVulkanNative;

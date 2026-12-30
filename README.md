@@ -9,11 +9,14 @@ LumaCinema pairs a darkroom and ivory gallery interface (**「光影暗房 · Ci
 
 The current branch prioritizes the capability-driven framework, real engine/surface
 interfaces, bounded frame/cache processing and evidence-based diagnostics.
-`VideoViewportItem` uses a direct Qt scene-graph node and a two-slot interop ring;
+`VideoViewportItem` uses a direct Qt scene-graph node and a three-slot interop ring;
 stock embedded libmpv is still an OpenGL renderer, not a native Vulkan/libplacebo
-engine. External mpv remains the real HDR alternative. Native libplacebo/subsurface
-playback, extended audio tuning and lyric animation are future milestones, not
-implemented placeholders. Native packages bundle a separately licensed managed
+engine. External mpv remains the default HDR alternative. The native FFmpeg/libplacebo
+decoder, GL/Vulkan surface, scheduling/ordinary PCM and real runtime surface probe
+are implemented modules; application selection/fallback E2E is still open, with mpv
+unchanged by default. Native output currently tone-maps HDR10/HLG to Rec.709 SDR;
+physical HDR/subsurface, extended audio tuning and lyrics remain future milestones.
+See [native engine boundaries](docs/NATIVE_PLACEBO_ENGINE.md). Native packages bundle a separately licensed managed
 CamillaDSP companion; Flatpak and AppImage are secondary tracks. See the
 [ADR](docs/ARCHITECTURE_BOTTOM_LAYER.md),
 [reference/license matrix](docs/REFERENCES_BOTTOM_LAYER.md) and

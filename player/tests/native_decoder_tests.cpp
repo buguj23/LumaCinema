@@ -56,6 +56,24 @@ void testClockAndBridge() {
     clock.setPaused(true, origin + std::chrono::seconds(4));
     expect(clock.position(origin + std::chrono::hours(2)) == 6.0, "Long pause causes no drift");
     luma::NativeVideoBridge bridge;
+    expect(!bridge.surfaceCapability().enabled && !bridge.surfaceCapability().available, "Native surface capability defaults disabled, not dependency-based availability");
+    int capabilityChanges = 0;
+    bridge.setSurfaceCapabilityCallback([&](const luma::NativeSurfaceCapability &capability) {
+        ++capabilityChanges;
+        expect(bridge.surfaceCapability().revision == capability.revision, "Capability callback can reenter the bridge without holding its mutex");
+    });
+    bridge.setProbeEnabled(true);
+    const auto probeRevision = bridge.snapshot().probeRevision;
+    expect(capabilityChanges == 1 && !bridge.surfaceCapability().probed, "Opt-in requests a real probe, not immediate availability");
+    expect(bridge.reportSurfaceCapability(probeRevision, true, luma::VideoEngineKind::PlaceboOpenGlNative, {}), "Current probe revision can publish a result");
+    expect(bridge.surfaceCapability().available && !bridge.renderReady() && !bridge.snapshot().active, "Capability availability never means playback or presentation is active");
+    bridge.invalidateSurfaceCapability();
+    expect(!bridge.surfaceCapability().probed && !bridge.surfaceCapability().available, "Surface invalidation revokes prior availability");
+    expect(!bridge.reportSurfaceCapability(probeRevision, true, luma::VideoEngineKind::PlaceboOpenGlNative, {}), "Late capability result cannot revive an invalidated surface");
+    bridge.setProbeEnabled(false);
+    const auto changesBefore = capabilityChanges;
+    bridge.invalidateSurfaceCapability();
+    expect(capabilityChanges == changesBefore && !bridge.surfaceCapability().enabled, "Disabled probe has no invalidation notifications or availability");
     bridge.reset(2, true);
     auto stale = std::make_shared<luma::NativeVideoFrame>();
     stale->generation = 1;

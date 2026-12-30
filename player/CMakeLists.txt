@@ -604,7 +604,8 @@ if(BUILD_TESTING)
         foreach(native_backend IN ITEMS opengl vulkan)
             add_test(NAME luma_native_surface_${native_backend} COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_SOURCE_DIR}/tests/run_xvfb_test.py --xvfb ${LUMA_XVFB_EXECUTABLE}
-                --timeout 170 -- $<TARGET_FILE:luma_native_surface_integration> ${native_backend})
+                --timeout 170 -- $<TARGET_FILE:luma_native_surface_integration> ${native_backend}
+                ${CMAKE_BINARY_DIR}/native-surface-${native_backend}-evidence)
             set_tests_properties(luma_native_surface_${native_backend} PROPERTIES TIMEOUT 180
                 ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;QT_QPA_PLATFORM=xcb;MALLOC_PERTURB_=1")
         endforeach()

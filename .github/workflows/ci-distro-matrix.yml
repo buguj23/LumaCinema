@@ -157,6 +157,7 @@ jobs:
           path: |
             build-distro/native-audio-evidence/
             build-distro/native-engine-evidence/
+            build-distro/native-surface-*-evidence/
             build-distro/Testing/Temporary/LastTest.log
           retention-days: 14
       - name: Verify ELF SONAME hygiene, relocatable install & mpv version compatibility

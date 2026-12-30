@@ -203,3 +203,28 @@ real stalled loopback HTTP cancels in about 110 ms. Actual PCM/ASS/track/seek an
 frames with a surface fixture: these are not combined renderer/controller E2E.
 The new Fast engine target enables ASan/UBSan/LSan but awaits cloud verification.
 The app still defaults to mpv and has no native user switch/controller routing yet.
+
+## Actual Qt runtime surface capability probe
+
+Opt-in bridge state separates enabled, probed, available and playback readiness.
+Default-off does not initialize a native renderer. A render-thread probe uses
+the actual Qt OpenGL context or checks the identical Vulkan physical device,
+logical device and graphics queue installed before scenegraph startup. It
+initializes libplacebo, allocates a small real target and verifies QRhi import
+and QSG wrapping, without a fabricated media frame or presentation count.
+Repeated repaint does not reprobe. Invalidation/rebuild revokes the old revision;
+stale asynchronous results cannot revive it. Late Vulkan opt-in without the
+shared startup device reports the restart requirement instead of changing WSI.
+Probe availability is not successful playback, physical HDR or decode zero-copy.
+
+The probe test exposed double ownership after createTextureFromRhiTexture.
+The returned QSGTexture owns the QRhiTexture, as documented by Qt, so the local
+QRhi owner releases only after successful wrapping; failure retains RAII cleanup.
+No test or assertion was removed. Actual GL/Vulkan tests pass 210/226 checks,
+including dormant default-off, real resource imports, late-Vulkan denial and
+rebuild reprobe; warm FD counts remain 10 to 10 and 9 to 9. The updated decoder
+bridge suite passes 807 checks. Complete build/all 14 CTest/legacy mpv pixels,
+polluted GL, pause/resize pass. Fast and distro jobs retain JSON/pixel evidence.
+These new-SHA cloud results are pending; 25f493d's Fast/cross-distro/headless
+already pass, including the separate engine ASan/UBSan/LSan step. Application
+selection, proxy/fallback, startup switch and combined E2E are still separate.

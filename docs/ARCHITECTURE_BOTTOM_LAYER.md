@@ -164,23 +164,28 @@ frame scheduling and power, bounded cache/memory, configuration/extensions, then
 diagnostics and the experience layer. Preserve completed audio work; further
 audio tuning is deferred, not silently claimed complete.
 
-- `MpvPlayerController` is the implemented `IVideoEngine`; `VideoViewportItem`
-  is the implemented `IVideoSurfaceHost`. `MpvVideoEngine`,
-  `PlaceboCinemaEngine` and `SubsurfaceDirectHost` above describe design names,
-  not three independently implemented classes. Native in-process Vulkan
-  decoding/rendering, Dolby Vision P7 FEL and automatic output-mode switching
-  require further implementation and HIL verification.
+- `MpvPlayerController` and `NativeVideoEngine` implement `IVideoEngine`;
+  `VideoViewportItem` implements `IVideoSurfaceHost`. `MpvVideoEngine`,
+  `PlaceboCinemaEngine` and `SubsurfaceDirectHost` above are historical design
+  names. The native FFmpeg/libplacebo decoder, GL/Vulkan Qt surface, bounded
+  scheduling/ordinary PCM and actual opt-in surface capability probe are
+  implemented. Application selection/proxy/fallback integration is still open;
+  mpv remains the default. Native output is Rec.709/BT.1886/100 nits SDR, with
+  real HDR10/HLG tone mapping, not physical HDR, Dolby Vision P7 FEL/RPU or
+  hardware decode/scanout zero-copy. See NATIVE_PLACEBO_ENGINE.md for evidence.
 - [mpv #18343](https://github.com/mpv-player/mpv/issues/18343) is closed
   `not_planned`; [PR #16818](https://github.com/mpv-player/mpv/pull/16818)
   is **closed unmerged** as of 2026-11-22. Stock caller-owned libmpv render API
   still provides no Vulkan API. External `gpu-next` is the implemented
-  libplacebo route; engine identity uses observed `current-vo`.
+  default HDR libplacebo route; external identity uses observed `current-vo`.
 - Replace external full-state polling with property observations and reconnect
   subscriptions. Frame statistics have no query-time heap allocation. Protocol
   feedback is not equivalent to the hardware-clock flag.
 - Diagnostic schema v1 adds `capabilities` with available/selected/active/reason.
   Shared DMA-BUF frames, compositor direct scanout, HDR output transfer and WSI
-  explicit sync are separate facts. Native Placebo is explicitly unavailable.
+  explicit sync are separate facts. Native capability probing is distinct from
+  requested selection and successful texture-ready playback; application
+  diagnostics must use those real fields when controller selection is wired.
 - Reference designs/licenses are recorded in
   [REFERENCES_BOTTOM_LAYER.md](REFERENCES_BOTTOM_LAYER.md); actual benchmark
   scope and cloud status are in

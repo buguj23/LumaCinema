@@ -219,8 +219,21 @@ public:
                        qreal dpr,
                        const VideoPostParams &post) {
         if (!win) return;
+        attachWindowHooks(win);
         QRhi *rhi = win->rhi();
-        if (!rhi) return;
+        if (!rhi) {
+#if LUMA_HAS_NATIVE_PLACEBO
+            if (const auto native = m_bridge->nativeBridge()) {
+                const auto snapshot = native->snapshot();
+                if (snapshot.probeEnabled && m_nativeProbeRevision != snapshot.probeRevision) {
+                    native->reportSurfaceCapability(snapshot.probeRevision, false, VideoEngineKind::PlaceboOpenGlNative,
+                        QStringLiteral("Native engine requires a usable Qt OpenGL or shared Vulkan RHI"));
+                    m_nativeProbeRevision = snapshot.probeRevision;
+                }
+            }
+#endif
+            return;
+        }
 
         // Multi-window / graphics context recreation safety: release all GPU/FD objects tied
         // to the previous QRhi before initializing against a new QRhi / VkDevice!
@@ -271,6 +284,8 @@ public:
 #if LUMA_HAS_NATIVE_PLACEBO
         if (const auto native = m_bridge->nativeBridge()) {
             const auto snapshot = native->snapshot();
+            if (snapshot.probeEnabled && (m_nativeProbeRevision != snapshot.probeRevision || m_nativeProbeRhi != rhi))
+                probeNativeSurface(win, native, snapshot);
             if (snapshot.active) {
                 renderNativeFrame(win, logicalSize, pxSize, post, native, snapshot);
                 return;
@@ -353,6 +368,86 @@ private:
     };
 
 #if LUMA_HAS_NATIVE_PLACEBO
+    void probeNativeSurface(QQuickWindow *window, const std::shared_ptr<NativeVideoBridge> &native,
+                            const NativeRenderSnapshot &snapshot) {
+        m_nativeProbeRevision = snapshot.probeRevision;
+        m_nativeProbeRhi = m_rhi;
+        const auto kind = m_isVulkan ? VideoEngineKind::PlaceboVulkanNative : VideoEngineKind::PlaceboOpenGlNative;
+        const auto unavailable = [&](const QString &reason) {
+            native->reportSurfaceCapability(snapshot.probeRevision, false, kind, reason);
+        };
+        if (m_rhi->isDeviceLost()) { unavailable(QStringLiteral("Qt RHI device is lost")); return; }
+        if (m_isVulkan) {
+            const auto *handles = static_cast<const QRhiVulkanNativeHandles *>(m_rhi->nativeHandles());
+            if (!snapshot.vulkan || !snapshot.vulkan->ready() || !handles
+                || snapshot.vulkan->vulkan()->device != handles->dev
+                || snapshot.vulkan->vulkan()->phys_device != handles->physDev
+                || snapshot.vulkan->vulkan()->queue_graphics.index != handles->gfxQueueFamilyIdx
+                || handles->gfxQueueIdx != 0 || snapshot.vulkan->queue() != handles->gfxQueue) {
+                unavailable(QStringLiteral("Native Vulkan requires the actual shared device at startup; restart with --native-video-engine"));
+                return;
+            }
+        } else if (m_rhi->backend() != QRhi::OpenGLES2 || !QOpenGLContext::currentContext()) {
+            unavailable(QStringLiteral("Native engine requires a current Qt OpenGL or shared Vulkan RHI"));
+            return;
+        }
+        NativePlaceboRenderer renderer;
+        if (!(m_isVulkan ? renderer.initializeVulkan(snapshot.vulkan) : renderer.initializeOpenGl())) {
+            unavailable(renderer.error());
+            return;
+        }
+        std::unique_ptr<NativeVulkanRing> vulkanProbe;
+        std::unique_ptr<QOpenGLFramebufferObject> openGlProbe;
+        QRhiTexture::Format format = QRhiTexture::RGBA16F;
+        quint64 handle = 0;
+        const QSize size(16, 16);
+        if (m_isVulkan) {
+            vulkanProbe = std::make_unique<NativeVulkanRing>(snapshot.vulkan);
+            if (!vulkanProbe->ensure(size, m_rhi->resourceLimit(QRhi::FramesInFlight))) {
+                unavailable(vulkanProbe->error());
+                return;
+            }
+            handle = quint64(vulkanProbe->image(0));
+        } else {
+            QOpenGLFramebufferObjectFormat parameters;
+            parameters.setAttachment(QOpenGLFramebufferObject::NoAttachment);
+            parameters.setInternalTextureFormat(GL_RGBA16F);
+            openGlProbe = std::make_unique<QOpenGLFramebufferObject>(size, parameters);
+            if (!openGlProbe->isValid()) {
+                parameters.setInternalTextureFormat(GL_RGBA8);
+                openGlProbe = std::make_unique<QOpenGLFramebufferObject>(size, parameters);
+                format = QRhiTexture::RGBA8;
+            }
+            if (!openGlProbe->isValid()) { unavailable(QStringLiteral("Native Qt OpenGL target allocation failed")); return; }
+            handle = openGlProbe->texture();
+        }
+        std::unique_ptr<QRhiTexture> imported(m_rhi->newTexture(format, size, 1, {}));
+        if (!handle || !imported || !imported->createFrom({handle, m_isVulkan ? int(VK_IMAGE_LAYOUT_UNDEFINED) : 0})) {
+            unavailable(QStringLiteral("Native target cannot be imported into actual Qt RHI"));
+            return;
+        }
+        std::unique_ptr<QSGTexture> texture(window->createTextureFromRhiTexture(imported.get(), QQuickWindow::TextureIsOpaque));
+        if (!texture) { unavailable(QStringLiteral("Native target cannot be wrapped by actual Qt scenegraph")); return; }
+        imported.release();
+        auto details = renderer.diagnostics();
+        details.insert(QStringLiteral("textureImportProbed"), true);
+        details.insert(QStringLiteral("outputColorSpace"), QStringLiteral("rec709_bt1886_100nits_sdr"));
+        details.insert(QStringLiteral("physicalHdrAvailable"), false);
+        if (snapshot.vulkan) {
+            details.insert(QStringLiteral("deviceName"), snapshot.vulkan->deviceName());
+            details.insert(QStringLiteral("deviceUuid"), QString::fromLatin1(snapshot.vulkan->deviceUuid().toHex()));
+            details.insert(QStringLiteral("softwareDevice"), snapshot.vulkan->softwareDevice());
+        } else {
+            const auto *name = glGetString(GL_RENDERER);
+            const auto *vendor = glGetString(GL_VENDOR);
+            const auto *version = glGetString(GL_VERSION);
+            details.insert(QStringLiteral("deviceName"), name ? QString::fromLatin1(reinterpret_cast<const char *>(name)) : QString());
+            details.insert(QStringLiteral("vendor"), vendor ? QString::fromLatin1(reinterpret_cast<const char *>(vendor)) : QString());
+            details.insert(QStringLiteral("apiVersion"), version ? QString::fromLatin1(reinterpret_cast<const char *>(version)) : QString());
+        }
+        native->reportSurfaceCapability(snapshot.probeRevision, true, kind, QString(), std::move(details));
+    }
+
     void nativeFailure(const std::shared_ptr<NativeVideoBridge> &native, uint64_t generation, const QString &reason) {
         if (m_nativeFailedGeneration == generation) return;
         m_nativeFailedGeneration = generation;
@@ -428,7 +523,9 @@ private:
                 const auto *handles = static_cast<const QRhiVulkanNativeHandles *>(m_rhi->nativeHandles());
                 if (!snapshot.vulkan || !snapshot.vulkan->ready() || !handles
                     || snapshot.vulkan->vulkan()->device != handles->dev
-                    || snapshot.vulkan->vulkan()->phys_device != handles->physDev) {
+                    || snapshot.vulkan->vulkan()->phys_device != handles->physDev
+                    || snapshot.vulkan->vulkan()->queue_graphics.index != handles->gfxQueueFamilyIdx
+                    || handles->gfxQueueIdx != 0 || snapshot.vulkan->queue() != handles->gfxQueue) {
                     nativeFailure(native, snapshot.generation, QStringLiteral("Native Vulkan requires an opted-in shared device at startup; restart with --native-video-engine"));
                     publishNativeStats(size);
                     return;
@@ -1294,6 +1391,9 @@ private:
 
     void cleanupGraphicsResources() {
 #if LUMA_HAS_NATIVE_PLACEBO
+        if (const auto native = m_bridge->nativeBridge()) native->invalidateSurfaceCapability();
+        m_nativeProbeRevision = 0;
+        m_nativeProbeRhi = nullptr;
         cleanupNativeResources();
 #endif
         captureRingTelemetryBeforeTeardown();
@@ -1331,6 +1431,8 @@ private:
 #if LUMA_HAS_NATIVE_PLACEBO
     std::unique_ptr<NativePlaceboRenderer> m_nativeRenderer;
     std::unique_ptr<NativeVulkanRing> m_nativeVulkanRing;
+    uint64_t m_nativeProbeRevision = 0;
+    QRhi *m_nativeProbeRhi = nullptr;
     uint64_t m_nativeLastSerial = 0;
     uint64_t m_nativeGeneration = 0;
     uint64_t m_nativeSettingsRevision = 0;

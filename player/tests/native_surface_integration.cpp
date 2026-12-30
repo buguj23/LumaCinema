@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QImage>
+#include <QJsonDocument>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QQuickWindow>
@@ -108,6 +109,71 @@ std::shared_ptr<luma::NativeVideoFrame> nextFrame(luma::NativeMediaDecoder &deco
     require(decoder.next(*frame, audio) == luma::NativeMediaDecoder::Result::Video, "Native surface uses actual FFmpeg decoded frame");
     frame->generation = generation;
     return frame;
+}
+
+void probeSurface(bool openGl, bool sharedVulkan, const QString &output) {
+    std::shared_ptr<luma::NativeVulkanContext> context;
+    if (!openGl && sharedVulkan) context = std::make_shared<luma::NativeVulkanContext>();
+    auto bridge = std::make_shared<luma::NativeVideoBridge>();
+    bridge->setVulkanContext(context);
+    std::atomic<int> changes{0};
+    std::atomic<bool> callbackReentrant{true};
+    bridge->setSurfaceCapabilityCallback([&](const luma::NativeSurfaceCapability &capability) {
+        if (bridge->surfaceCapability().revision < capability.revision) callbackReentrant.store(false, std::memory_order_release);
+        changes.fetch_add(1, std::memory_order_release);
+    });
+    QQuickWindow window;
+    window.setPersistentSceneGraph(false);
+    window.setPersistentGraphics(false);
+    window.resize(192, 128);
+    if (context) require(context->prepareForWindow(&window, {}), "Probe uses actual preinstalled libplacebo Vulkan device");
+    auto *surface = new PollutedViewport(window.contentItem(), openGl);
+    surface->setSize(QSizeF(192, 128));
+    surface->attachNativeBridge(bridge);
+    window.show();
+    require(waitUntil([&] { window.grabWindow(); return surface->synchronized.load() > 0; }), "Dormant bridge is synchronized against an actual Qt window");
+    require(!bridge->surfaceCapability().enabled && !bridge->surfaceCapability().probed && changes.load() == 0, "Default-off surface does not initialize or advertise native capability");
+    bridge->setProbeEnabled(true);
+    surface->requestFrameUpdate();
+    require(waitUntil([&] { window.grabWindow(); return bridge->surfaceCapability().probed && changes.load() >= 2; }), "Opt-in runs an actual render-thread surface capability probe");
+    require(callbackReentrant.load(std::memory_order_acquire), "Actual capability callback reenters the bridge outside its mutex");
+    const auto capability = bridge->surfaceCapability();
+    require(capability.available == (openGl || sharedVulkan), "Availability requires the real GL context or same Vulkan device/queue");
+    require(!bridge->renderReady() && !bridge->snapshot().active && !bridge->snapshot().frame
+        && surface->stats().presentedFrames == 0, "Probe never fabricates a playback frame or active surface");
+    if (capability.available) {
+        require(capability.details.value(QStringLiteral("textureImportProbed")).toBool(), "Actual native target is imported into Qt RHI and wrapped by QSG");
+        require(capability.details.value(QStringLiteral("renderedFrames")).toULongLong() == 0, "Capability initialization is not reported as rendering");
+        require(!capability.details.value(QStringLiteral("deviceName")).toString().isEmpty(), "Probe reports the actual graphics device");
+        require(capability.kind == (openGl ? luma::VideoEngineKind::PlaceboOpenGlNative : luma::VideoEngineKind::PlaceboVulkanNative), "Probed engine identity follows actual Qt graphics API");
+    } else require(capability.reason.contains(QStringLiteral("startup")), "Late Vulkan opt-in reports the shared-device startup boundary");
+    QFile evidence(output + (openGl ? QStringLiteral("/probe-opengl.json")
+        : sharedVulkan ? QStringLiteral("/probe-vulkan.json") : QStringLiteral("/probe-vulkan-late.json")));
+    require(evidence.open(QIODevice::WriteOnly), "Actual capability evidence opens");
+    require(evidence.write(QJsonDocument::fromVariant(capability.diagnostics()).toJson()) > 0, "Actual capability evidence is written");
+    const auto changesBefore = changes.load();
+    for (int repaint = 0; repaint < 6; ++repaint) { surface->requestFrameUpdate(); window.grabWindow(); QCoreApplication::processEvents(); }
+    require(changes.load() == changesBefore, "Repeated repaint does not rerun the capability probe");
+    bridge->setProbeEnabled(false);
+    surface->requestFrameUpdate();
+    window.grabWindow();
+    require(!bridge->surfaceCapability().available && !bridge->surfaceCapability().probed, "Runtime opt-out revokes native capability without reconfiguring Qt");
+    if (capability.available) {
+        bridge->setProbeEnabled(true);
+        surface->requestFrameUpdate();
+        require(waitUntil([&] { window.grabWindow(); return bridge->surfaceCapability().available; }), "Runtime opt-in probes the current surface again");
+        const auto previousRevision = bridge->surfaceCapability().revision;
+        window.hide();
+        window.releaseResources();
+        require(waitUntil([&] { return !window.isSceneGraphInitialized(); }), "Probe resources retire before Qt device teardown");
+        require(bridge->surfaceCapability().revision > previousRevision && !bridge->surfaceCapability().available, "Scenegraph invalidation revokes the old probe generation");
+        window.show();
+        require(waitUntil([&] { surface->requestFrameUpdate(); window.grabWindow(); return bridge->surfaceCapability().available; }), "Scenegraph rebuild obtains a new actual capability result");
+    }
+    bridge->setSurfaceCapabilityCallback({});
+    window.hide();
+    window.releaseResources();
+    waitUntil([&] { return !window.isSceneGraphInitialized(); });
 }
 
 void exercise(bool openGl, const QString &path, const QString &output, bool full) {
@@ -255,6 +321,8 @@ int main(int argc, char **argv) {
         require(QDir().mkpath(output), "Native surface evidence directory exists");
         const QString path = temporary.filePath(QStringLiteral("native.mkv"));
         writeFixture(path);
+        probeSurface(openGl, true, output);
+        if (!openGl) probeSurface(false, false, output);
         exercise(openGl, path, output, true);
         const auto descriptorCount = [] { return QDir(QStringLiteral("/proc/self/fd")).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size(); };
         const auto before = descriptorCount();
