@@ -33,7 +33,11 @@ public:
     QString error() const;
     QString deviceName() const { return m_deviceName; }
     QByteArray deviceUuid() const { return m_deviceUuid; }
-    bool softwareDevice() const { return m_software; }
+    bool softwareDevice() const { return m_deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; }
+    bool hardwareDevice() const {
+        return m_deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+            || m_deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    }
     void markDeviceLost(const QString &reason);
 
 private:
@@ -46,7 +50,7 @@ private:
     VkQueue m_queue = VK_NULL_HANDLE;
     QString m_deviceName;
     QByteArray m_deviceUuid;
-    bool m_software = false;
+    VkPhysicalDeviceType m_deviceType = VK_PHYSICAL_DEVICE_TYPE_OTHER;
     std::atomic<bool> m_deviceLost{false};
     std::atomic<bool> m_prepared{false};
     QPointer<QQuickWindow> m_window;

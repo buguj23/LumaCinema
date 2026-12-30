@@ -549,18 +549,23 @@ if check_native_hdr:
         engine = report_section(video, "nativeEngine")
         details = report_section(engine, "details")
         playback = report_section(engine, "playback")
+        source_color = report_section(playback, "sourceColor")
         bit_depth = video.get("bitDepth")
         frames = playback.get("presentedFrames")
         checks = {
             "player completed with valid diagnostics": probe["exitCode"] == 0
                 and not probe["timedOut"] and pipeline.get("schemaVersion") == 1,
             "HDR source detected": video.get("hdrFormat") == "HDR10"
-                and type(bit_depth) is int and bit_depth >= 10,
+                and type(bit_depth) is int and bit_depth >= 10
+                and source_color.get("primaries") == "bt2020"
+                and source_color.get("transfer") == "smpte2084",
             "native Vulkan engine presented without fallback": video.get("engine") == "libplacebo_native"
                 and engine.get("active") is True and engine.get("selected") is True
                 and details.get("backend") == "libplacebo_vulkan" and engine.get("fallbackReason") == ""
+                and video.get("interopSyncMode") == "shared_vulkan_queue"
                 and type(frames) is int and frames > 0,
-            "hardware GPU confirmed": details.get("softwareDevice") is False,
+            "hardware GPU confirmed": details.get("hardwareDevice") is True
+                and details.get("softwareDevice") is False,
             "native SDR output confirmed": playback.get("outputColorSpace") == "rec709_bt1886_100nits_sdr"
                 and playback.get("physicalHdrActive") is False,
         }
@@ -570,8 +575,12 @@ if check_native_hdr:
             "probe": probe,
             "sourceHdrFormat": video.get("hdrFormat"),
             "sourceBitDepth": bit_depth,
+            "sourceColor": source_color,
             "engine": video.get("engine"),
+            "interopSyncMode": video.get("interopSyncMode"),
             "deviceName": details.get("deviceName"),
+            "deviceUuid": details.get("deviceUuid"),
+            "hardwareDevice": details.get("hardwareDevice"),
             "softwareDevice": details.get("softwareDevice"),
             "presentedFrames": frames,
             "fallbackReason": engine.get("fallbackReason"),
@@ -680,6 +689,8 @@ if native_hdr is not None:
         "",
         f"- **Passed**: {fmt(native_hdr['passed'])}",
         f"- **Device**: {fmt(native_hdr.get('deviceName'))}",
+        f"- **Hardware GPU**: {fmt(native_hdr.get('hardwareDevice'))}",
+        f"- **Interop synchronization**: {fmt(native_hdr.get('interopSyncMode'))}",
         f"- **Presented frames**: {fmt(native_hdr.get('presentedFrames'))}",
         f"- **Output color space**: {fmt(native_hdr.get('outputColorSpace'))}",
     ])

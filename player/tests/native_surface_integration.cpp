@@ -145,6 +145,13 @@ void probeSurface(bool openGl, bool sharedVulkan, const QString &output) {
         require(capability.details.value(QStringLiteral("textureImportProbed")).toBool(), "Actual native target is imported into Qt RHI and wrapped by QSG");
         require(capability.details.value(QStringLiteral("renderedFrames")).toULongLong() == 0, "Capability initialization is not reported as rendering");
         require(!capability.details.value(QStringLiteral("deviceName")).toString().isEmpty(), "Probe reports the actual graphics device");
+        if (context) {
+            require(capability.details.value(QStringLiteral("hardwareDevice")) == QVariant(context->hardwareDevice())
+                && capability.details.value(QStringLiteral("softwareDevice")) == QVariant(context->softwareDevice()),
+                "Vulkan probe reports both hardware and software device classification");
+        } else {
+            require(!capability.details.contains(QStringLiteral("hardwareDevice")), "OpenGL probe has no Vulkan device classification");
+        }
         require(capability.kind == (openGl ? luma::VideoEngineKind::PlaceboOpenGlNative : luma::VideoEngineKind::PlaceboVulkanNative), "Probed engine identity follows actual Qt graphics API");
     } else require(capability.reason.contains(QStringLiteral("startup")), "Late Vulkan opt-in reports the shared-device startup boundary");
     QFile evidence(output + (openGl ? QStringLiteral("/probe-opengl.json")

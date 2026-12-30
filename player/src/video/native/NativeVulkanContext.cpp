@@ -93,7 +93,7 @@ bool NativeVulkanContext::prepareForWindow(QQuickWindow *window, const QByteArra
     vkGetPhysicalDeviceProperties2(m_vulkan->phys_device, &properties);
     m_deviceName = QString::fromUtf8(properties.properties.deviceName);
     m_deviceUuid = QByteArray(reinterpret_cast<const char *>(identity.deviceUUID), VK_UUID_SIZE);
-    m_software = properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    m_deviceType = properties.properties.deviceType;
     window->setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(
         m_vulkan->phys_device, m_vulkan->device, static_cast<int>(m_vulkan->queue_graphics.index), 0));
     m_prepared.store(true, std::memory_order_release);

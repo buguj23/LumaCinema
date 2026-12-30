@@ -434,10 +434,11 @@ private:
         details.insert(QStringLiteral("textureImportProbed"), true);
         details.insert(QStringLiteral("outputColorSpace"), QStringLiteral("rec709_bt1886_100nits_sdr"));
         details.insert(QStringLiteral("physicalHdrAvailable"), false);
-        if (snapshot.vulkan) {
+        if (m_isVulkan) {
             details.insert(QStringLiteral("deviceName"), snapshot.vulkan->deviceName());
             details.insert(QStringLiteral("deviceUuid"), QString::fromLatin1(snapshot.vulkan->deviceUuid().toHex()));
             details.insert(QStringLiteral("softwareDevice"), snapshot.vulkan->softwareDevice());
+            details.insert(QStringLiteral("hardwareDevice"), snapshot.vulkan->hardwareDevice());
         } else {
             const auto *name = glGetString(GL_RENDERER);
             const auto *vendor = glGetString(GL_VENDOR);
