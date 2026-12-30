@@ -14,6 +14,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
@@ -389,6 +390,23 @@ bool NativeMediaDecoder::open(const MediaOpenRequest &request) {
         return state.fail(QStringLiteral("Native container rotation requires mpv"));
     state.videoCodec = state.openCodec(state.videoIndex);
     if (!state.videoCodec) return false;
+    const auto *decoder = state.videoCodec->codec;
+    QVariantList hardwareConfigs;
+    for (int index = 0; const auto *config = avcodec_get_hw_config(decoder, index); ++index) {
+        hardwareConfigs.append(QVariantMap{
+            {QStringLiteral("deviceType"), QString::fromLatin1(av_hwdevice_get_type_name(config->device_type))},
+            {QStringLiteral("pixelFormat"), QString::fromLatin1(av_get_pix_fmt_name(config->pix_fmt))},
+            {QStringLiteral("deviceContext"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)},
+            {QStringLiteral("framesContext"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX)},
+            {QStringLiteral("internal"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_INTERNAL)},
+            {QStringLiteral("adHoc"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_AD_HOC)},
+        });
+    }
+    state.info.videoDecoder = {
+        {QStringLiteral("name"), QString::fromLatin1(decoder->name)},
+        {QStringLiteral("mode"), QStringLiteral("software")},
+        {QStringLiteral("hardwareConfigs"), hardwareConfigs},
+    };
     state.packet = av_packet_alloc();
     if (!state.packet) return state.fail(QStringLiteral("Native packet allocation failed"));
     state.origin = state.format->start_time == AV_NOPTS_VALUE ? 0.0

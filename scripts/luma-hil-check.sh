@@ -550,6 +550,7 @@ if check_native_hdr:
         details = report_section(engine, "details")
         render_settings = report_section(engine, "renderSettings")
         playback = report_section(engine, "playback")
+        decoder = report_section(playback, "videoDecoder")
         source_color = report_section(playback, "sourceColor")
         frame_color = report_section(render_settings, "sceneGraphFrameColor")
         bit_depth = video.get("bitDepth")
@@ -572,6 +573,10 @@ if check_native_hdr:
                 and type(frames) is int and frames > 0,
             "hardware GPU confirmed": details.get("hardwareDevice") is True
                 and details.get("softwareDevice") is False,
+            "current decode path documented": playback.get("cpuDecode") is True
+                and decoder.get("mode") == "software"
+                and isinstance(decoder.get("name"), str) and bool(decoder["name"])
+                and isinstance(decoder.get("hardwareConfigs"), list),
             "native SDR output confirmed": playback.get("outputColorSpace") == "rec709_bt1886_100nits_sdr"
                 and playback.get("physicalHdrActive") is False,
         }
@@ -593,6 +598,7 @@ if check_native_hdr:
             "presentedFrames": frames,
             "fallbackReason": engine.get("fallbackReason"),
             "cpuDecode": playback.get("cpuDecode"),
+            "videoDecoder": decoder,
             "outputColorSpace": playback.get("outputColorSpace"),
             "physicalHdrActive": playback.get("physicalHdrActive"),
         }

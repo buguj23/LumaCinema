@@ -48,6 +48,12 @@ container rotation, interlaced input, and Dolby Vision requiring a layer/RPU pat
 are explicitly rejected at this stage. These are fallback boundaries, not native
 capabilities. HDR10/HLG color metadata is retained in the AVFrame for libplacebo.
 
+`playback.videoDecoder` records the FFmpeg decoder name, the configured software
+mode and the hardware configurations advertised by that decoder. Configuration
+entries describe FFmpeg interfaces. Device availability and successful hardware
+decoding require separate runtime evidence. The native Vulkan HIL probe records
+the decoder alongside the GPU that presented the frame.
+
 NativePlaybackClock anchors to std::chrono::steady_clock, maintains pause/speed
 continuity, and rejects nonfinite values. NativeVideoBridge retains a shared
 frame only for the active generation, dropping stale producer results after

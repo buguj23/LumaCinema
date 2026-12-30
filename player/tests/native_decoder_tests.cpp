@@ -95,6 +95,11 @@ void testDecoder(const QString &fixture) {
     expect(decoder.open(request), "Real FFmpeg fixture opens");
     if (!decoder.error().isEmpty()) std::cerr << decoder.error().toStdString() << '\n';
     expect(decoder.info().video.width == 96 && decoder.info().video.height == 64, "Video dimensions match decoded source");
+    const auto &videoDecoder = decoder.info().videoDecoder;
+    expect(videoDecoder.value(QStringLiteral("name")).toString() == QStringLiteral("ffv1")
+        && videoDecoder.value(QStringLiteral("mode")).toString() == QStringLiteral("software")
+        && videoDecoder.value(QStringLiteral("hardwareConfigs")).typeId() == QMetaType::QVariantList,
+        "Diagnostics identify the opened FFmpeg decoder, software mode and advertised hardware configurations");
     expect(decoder.info().hasAudio && decoder.info().audioTracks.size() == 1, "Real audio stream enumerated");
     expect(std::abs(decoder.info().duration - 2.0) < 0.05, "Demux duration is real");
     int videoFrames = 0;
