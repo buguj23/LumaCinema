@@ -553,11 +553,19 @@ jobs:
                 AppDir/usr/lib/libpipewire-*.so* AppDir/usr/lib/libasound*.so* \
                 AppDir/usr/lib/libc.so* AppDir/usr/lib/libm.so* AppDir/usr/lib/libpthread.so*
 
+          python3 packaging/appimage/media-provenance.py record AppDir
+
           curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
             -o /tmp/appimagetool
           chmod +x /tmp/appimagetool
           ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run AppDir dist-appimage/LumaCinema-x86_64.AppImage
           chmod +x dist-appimage/LumaCinema-x86_64.AppImage
+      - name: Verify media provenance in the packaged AppImage
+        run: |
+          extracted="$(mktemp -d)"
+          trap 'rm -rf -- "$extracted"' EXIT
+          (cd "$extracted" && "$GITHUB_WORKSPACE/dist-appimage/LumaCinema-x86_64.AppImage" --appimage-extract >/dev/null)
+          python3 packaging/appimage/media-provenance.py verify "$extracted/squashfs-root"
       - name: Cross-distro AppImage smoke test (Debian 13 & Fedora 42 containers)
         run: |
           docker run --rm -v "${PWD}/dist-appimage:/dist:ro" debian:trixie bash -euxo pipefail -c '
