@@ -10,6 +10,9 @@ if (( ${#queue[@]} == 0 )); then
     echo 'Missing deployed libmpv in AppDir' >&2
     exit 1
 fi
+for helper in "$libdir"/lumacinema/libluma-placebo-libav.so.*; do
+    [[ -e $helper ]] && queue+=("$helper")
+done
 declare -A seen=()
 while (( ${#queue[@]} > 0 )); do
     library=${queue[-1]}
