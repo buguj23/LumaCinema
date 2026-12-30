@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Verify live native tone/gamut controls against composed production pixels."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from collections.abc import Callable
+
+from native_controller_fallback import rpc, wait_for
+
+
+Rgb = tuple[int, int, int]
+Bars = tuple[Rgb, ...]
+
+
+def create_hdr_fixture(path: Path) -> None:
+    width = 320
+    height = 180
+    bars = (
+        (344, 512, 512), (454, 512, 512), (560, 512, 512), (676, 512, 512),
+        (345, 369, 908), (454, 739, 215), (476, 285, 601), (476, 600, 703),
+    )
+    frame = b"".join(
+        b"".join(value.to_bytes(2, "little") * (width // len(bars)) for value in plane) * height
+        for plane in zip(*bars)
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-v", "error",
+            "-f", "rawvideo", "-pixel_format", "yuv444p10le",
+            "-video_size", f"{width}x{height}", "-framerate", "8", "-i", "pipe:",
+            "-vf", "loop=loop=159:size=1:start=0", "-threads", "1",
+            "-c:v", "ffv1", "-color_primaries", "bt2020",
+            "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
+            "-color_range", "tv", str(path),
+        ],
+        input=frame, check=True, timeout=30,
+    )
+
+
+def sample_video_bars(image: Path, width: int, height: int) -> Bars:
+    row = subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-threads", "1", "-filter_threads", "1",
+            "-i", str(image), "-vf", f"crop={width}:1:0:{height // 2}",
+            "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ],
+        check=True, capture_output=True, timeout=12,
+    ).stdout
+    if len(row) != width * 3:
+        raise AssertionError(f"Expected one RGB row from {image}, received {len(row)} bytes")
+    return tuple(
+        tuple(row[x * 3:x * 3 + 3])
+        for x in ((2 * index + 1) * width // 16 for index in range(8))
+    )
+
+
+def max_pixel_delta(first: Rgb, second: Rgb) -> int:
+    return max(abs(a - b) for a, b in zip(first, second))
+
+
+def max_bar_delta(first: Bars, second: Bars) -> int:
+    return max(max_pixel_delta(a, b) for a, b in zip(first, second))
+
+
+def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--player", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    player = args.player.resolve()
+    output = args.output.resolve()
+    if not player.is_file():
+        raise FileNotFoundError(player)
+    output.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="luma-native-color-") as temporary:
+        directory = Path(temporary)
+        media = directory / "pq-color-bars.mkv"
+        verify_socket = directory / "verify.sock"
+        create_hdr_fixture(media)
+        environment = os.environ.copy()
+        environment.update(
+            QSG_RHI_BACKEND="opengl",
+            LUMA_VERIFY_OUT_DIR=str(output),
+            LUMA_NO_AUTOSPAWN_HUB="1",
+        )
+        with (output / "player.log").open("wb") as log:
+            app = subprocess.Popen(
+                [
+                    str(player), "--new-instance", "--enable-verify",
+                    "--verify-sock", str(verify_socket), "--native-video-engine",
+                ],
+                env=environment, stdout=log, stderr=subprocess.STDOUT,
+            )
+            try:
+                def call(method: str, params: dict | None = None) -> dict:
+                    if app.poll() is not None:
+                        raise AssertionError(f"Player exited early with {app.returncode}")
+                    return rpc(verify_socket, method, params, timeout=8)
+
+                def command(action: str, **params: object) -> dict:
+                    return call("player_command", {"action": action, **params})
+
+                def pipeline() -> dict:
+                    return call("pipeline_json")
+
+                def native_state() -> dict:
+                    return pipeline().get("video", {}).get("nativeEngine", {})
+
+                wait_for(verify_socket.exists, "verification socket", 20)
+                command("ui_route", route="player")
+                command("load", path=str(media))
+                state = wait_for(
+                    lambda: current if (current := native_state()).get("active")
+                    or current.get("fallbackReason") else None,
+                    "native presentation or a diagnostic failure", 25,
+                )
+                if not state.get("active"):
+                    raise AssertionError(f"Native HDR test fixture did not present: {state}")
+                status = wait_for(
+                    lambda: current if (current := command("status")).get("hasVideoFrame") else None,
+                    "a composed video frame", 8,
+                )
+                if status.get("paused") is not True:
+                    command("pause")
+                    wait_for(lambda: command("status").get("paused"), "paused playback", 5)
+
+                def capture(name: str) -> Bars:
+                    response = call("capture_composited_frame", {"filename": f"{name}.png"})
+                    if response.get("ok") is not True:
+                        raise AssertionError(f"Frame capture failed for {name}: {response}")
+                    current = native_state()
+                    if not current.get("active") or current.get("fallbackReason"):
+                        raise AssertionError(f"Native playback left active state during {name}: {current}")
+                    return sample_video_bars(Path(response["path"]), response["width"], response["height"])
+
+                def capture_when(name: str, matches: Callable[[Bars], bool]) -> Bars:
+                    last_pixels: Bars = ()
+
+                    def sample() -> Bars | None:
+                        nonlocal last_pixels
+                        last_pixels = capture(name)
+                        return last_pixels if matches(last_pixels) else None
+
+                    try:
+                        return wait_for(sample, f"expected composed pixels for {name}", 6, interval=0.15)
+                    except AssertionError as error:
+                        raise AssertionError(f"{error}; last sampled RGB: {last_pixels}") from error
+
+                # The opening curtain and the pause animation can cover the video
+                # after the native engine has acknowledged its first frame.
+                baseline = capture_when("spline-perceptual", lambda bars: bars[4][0] >= 180)
+                if not all(baseline[index][0] < baseline[index + 1][0] for index in range(3)):
+                    raise AssertionError(f"Neutral HDR bars did not map monotonically: {baseline[:4]}")
+
+                results = {"spline/perceptual": baseline}
+                previous = baseline
+                for curve in ("bt.2390", "bt.2446a", "st2094-40"):
+                    command("tone_mapping", curve=curve)
+                    mapped = capture_when(f"tone-{curve}", lambda bars: (
+                        max_bar_delta(bars[:4], previous[:4]) >= 4
+                        and max_bar_delta(bars[:4], baseline[:4]) >= 4
+                    ))
+                    observed = call("inspect_color_pipeline")
+                    if observed.get("toneMapping") != curve:
+                        raise AssertionError(f"Tone mapping state mismatch for {curve}: {observed}")
+                    gray = tuple(pixel[0] for pixel in mapped[:4])
+                    if not all(gray[index] < gray[index + 1] for index in range(3)):
+                        raise AssertionError(f"Tone mapping {curve} broke gray-bar order: {gray}")
+                    results[f"{curve}/perceptual"] = mapped
+                    previous = mapped
+
+                command("tone_mapping", curve="spline")
+                capture_when("tone-spline-restored", lambda bars: max_bar_delta(bars, baseline) <= 2)
+
+                previous = baseline
+                for mode in ("clip", "relative", "saturation"):
+                    command("gamut_mapping", mode=mode)
+                    mapped = capture_when(f"gamut-{mode}", lambda bars: (
+                        max_bar_delta(bars[4:], previous[4:]) >= 8
+                        and max_bar_delta(bars[4:], baseline[4:]) >= 8
+                    ))
+                    observed = call("inspect_color_pipeline")
+                    if observed.get("gamutMode") != mode:
+                        raise AssertionError(f"Gamut mapping state mismatch for {mode}: {observed}")
+                    for index in range(4):
+                        if max_pixel_delta(mapped[index], baseline[index]) > 4:
+                            raise AssertionError(f"Gamut mapping {mode} unexpectedly shifted neutral bar {index}")
+                    results[f"spline/{mode}"] = mapped
+                    previous = mapped
+
+                command("gamut_mapping", mode="perceptual")
+                capture_when("spline-perceptual-restored", lambda bars: max_bar_delta(bars, baseline) <= 2)
+
+                report = {
+                    "fixture": "BT.2020/PQ 10-bit FFV1 eight-bar frame",
+                    "nativeStayedActive": True,
+                    "paused": command("status").get("paused"),
+                    "sampledRgb": results,
+                    "toneCurves": ["spline", "bt.2390", "bt.2446a", "st2094-40"],
+                    "gamutModes": ["perceptual", "clip", "relative", "saturation"],
+                }
+                (output / "color-controls.json").write_text(json.dumps(report, indent=2) + "\n")
+                print(json.dumps(report, sort_keys=True))
+                return 0
+            except Exception as error:
+                log.flush()
+                try:
+                    detail = (output / "player.log").read_text(errors="replace")[-12000:]
+                except OSError:
+                    detail = ""
+                print(f"{error}\nPlayer log tail:\n{detail}")
+                return 1
+            finally:
+                if app.poll() is None:
+                    app.terminate()
+                    try:
+                        app.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        app.kill()
+                        app.wait(timeout=4)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

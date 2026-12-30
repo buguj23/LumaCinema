@@ -178,7 +178,7 @@ jobs:
         run: cmake --build build-ci-native-off --parallel 2
       - name: Run all tests registered with native engine disabled
         run: |
-          if ctest --test-dir build-ci-native-off -N | grep -Eq 'native_(surface|renderer|decoder|engine|controller|audio)'; then
+          if ctest --test-dir build-ci-native-off -N | grep -Eq 'native_(surface|renderer|decoder|engine|controller|audio|color)'; then
             echo 'Native-only tests were registered while the engine is disabled' >&2
             exit 1
           fi
