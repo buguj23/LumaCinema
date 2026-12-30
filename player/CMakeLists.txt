@@ -51,6 +51,9 @@ if(ENABLE_NATIVE_PLACEBO_ENGINE)
             src/video/native/NativeMediaDecoder.hpp
             src/video/native/NativeMediaDecoder.cpp
             src/video/native/NativeLibav.c
+            src/video/native/NativePlaybackBuffers.hpp
+            src/video/native/NativeAudioOutput.hpp
+            src/video/native/NativeAudioOutput.cpp
             src/video/native/NativeVulkanContext.hpp
             src/video/native/NativeVulkanContext.cpp
             src/video/native/NativePlaceboRenderer.hpp
@@ -60,8 +63,18 @@ if(ENABLE_NATIVE_PLACEBO_ENGINE)
         )
         target_include_directories(luma-native-video PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(luma-native-video PUBLIC Qt6::Core Qt6::Gui Qt6::Quick Qt6::OpenGL Qt6::Multimedia
-            Vulkan::Vulkan luma-vulkan-lifecycle PkgConfig::NATIVE_PLACEBO PkgConfig::NATIVE_FFMPEG PkgConfig::NATIVE_ASS)
+            Vulkan::Vulkan luma-vulkan-lifecycle PkgConfig::NATIVE_PLACEBO PkgConfig::NATIVE_FFMPEG PkgConfig::NATIVE_ASS PkgConfig::PIPEWIRE)
         if(BUILD_TESTING)
+            add_executable(luma_native_audio_integration tests/native_audio_integration.cpp)
+            target_link_libraries(luma_native_audio_integration PRIVATE luma-native-video)
+            add_test(NAME luma_native_audio_integration COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/tests/test_native_audio.py --driver $<TARGET_FILE:luma_native_audio_integration>
+                --output ${CMAKE_BINARY_DIR}/native-audio-evidence)
+            set_tests_properties(luma_native_audio_integration PROPERTIES TIMEOUT 90)
+            add_executable(luma_native_buffer_tests tests/native_buffer_tests.cpp)
+            target_link_libraries(luma_native_buffer_tests PRIVATE luma-native-video)
+            add_test(NAME luma_native_buffer_tests COMMAND luma_native_buffer_tests)
+            set_tests_properties(luma_native_buffer_tests PROPERTIES TIMEOUT 30)
             add_executable(luma_native_decoder_tests tests/native_decoder_tests.cpp)
             target_link_libraries(luma_native_decoder_tests PRIVATE luma-native-video)
             add_test(NAME luma_native_decoder_tests COMMAND luma_native_decoder_tests)

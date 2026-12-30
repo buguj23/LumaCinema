@@ -56,7 +56,7 @@ jobs:
             qml6-module-qtqml-workerscript qml6-module-qtquick qml6-module-qtquick-window \
             qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-templates \
             qml6-module-qtquick-shapes qml6-module-qtquick-effects qml6-module-qtquick-dialogs qml6-module-qttest \
-            libmpv-dev mpv libpipewire-0.3-dev libasound2-dev \
+            libmpv-dev mpv libpipewire-0.3-dev libasound2-dev pipewire-bin wireplumber dbus-daemon \
             libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
@@ -73,7 +73,7 @@ jobs:
             rust cargo python3 file util-linux \
             qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
             qt6-qtmultimedia-devel qt6-qtshadertools-devel \
-            mpv mpv-devel pipewire-devel alsa-lib-devel \
+            mpv mpv-devel pipewire-devel alsa-lib-devel pipewire pipewire-utils wireplumber dbus-daemon dbus-tools \
             libplacebo-devel libass-devel libavcodec-free-devel libavformat-free-devel libavutil-free-devel libswresample-free-devel \
             vulkan-headers vulkan-loader-devel mesa-libGL-devel mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel plasma-wayland-protocols-devel \
@@ -87,7 +87,7 @@ jobs:
           pacman -Syu --noconfirm --needed \
             base-devel cmake ninja pkgconf ccache rust python file util-linux \
             qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-svg \
-            mpv pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
+            mpv pipewire pipewire-audio wireplumber alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
             wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
             liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp vapoursynth ttf-dejavu \
             libplacebo libass vulkan-swrast xorg-server-xvfb mesa
@@ -103,7 +103,7 @@ jobs:
             qt6-base-devel qt6-base-private-devel qt6-declarative-devel \
             qt6-multimedia-devel qt6-shadertools-devel \
             qt6-declarative-tools qt6-declarative-imports libQt6Svg6 \
-            mpv mpv-devel pipewire-devel alsa-devel libplacebo-devel libass-devel \
+            mpv mpv-devel pipewire-devel pipewire pipewire-tools wireplumber dbus-1 alsa-devel libplacebo-devel libass-devel \
             ffmpeg-7-libavcodec-devel ffmpeg-7-libavformat-devel ffmpeg-7-libavutil-devel ffmpeg-7-libswresample-devel \
             vulkan-devel Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \

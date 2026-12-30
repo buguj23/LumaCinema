@@ -118,7 +118,7 @@ environment. Cross-distro and sanitizer jobs install actual FFmpeg, font and GPU
 test prerequisites. Existing transport/decoder leak gates remain enabled; GPU
 ASan/UBSan tests do not claim whole-process LeakSanitizer certification.
 The playback class, PCM output, controller routing and startup switch are still
-the next module; rendering alone is not HDR-01 end-to-end completion.
+separate integration modules; rendering alone is not HDR-01 end-to-end completion.
 
 Local Qt 6.7.3 / FFmpeg 6.1 / libplacebo 6.338.2 evidence: 802 renderer checks,
 192 native OpenGL surface checks and 196 native Vulkan surface checks pass.
@@ -130,3 +130,35 @@ are 10 to 10 (OpenGL) and 8 to 8 (Vulkan). The complete player build and all
 pollution/paused/resize driver. These are software-GPU ownership and pixel
 tests, not physical display/hardware/power certification. New-SHA cloud
 Qt 6.7/6.12, cross-distro and GPU sanitizer results remain to be reconciled.
+
+## Bounded playback buffers and ordinary PCM
+
+NativeFrameBudget provides a pre-decode reservation and shared lifetime lease
+with exact byte/frame retirement, including ownership retained by a consumer.
+The subsequent engine must carry that lease into its queue, bridge and renderer;
+the buffer module alone does not prove whole-engine or whole-process accounting.
+The default decoded ownership limits are 192 MiB and ten reference-owned frames.
+NativePcmRing is a fixed-capacity lock-free SPSC ring of 96000 stereo frames
+(384000 bytes, two seconds). Neither a slow consumer nor a diagnostic reader can
+overwrite unretired samples or report capacity underflow.
+
+NativeAudioOutput uses real PipeWire 48 kHz stereo S16 output. Its own realtime
+process callback has no allocation, mutex, or Qt signal, and it never invokes
+process-global pw_deinit. Format readiness follows actual negotiation rather
+than an inactive connection. Volume/mute operate on submitted samples. Pause
+deactivates the stream and freezes its clock; seek/track changes must recreate
+output rather than reset indices under a live realtime reader. The audible clock
+estimate accounts for graph delay, queued/buffered stream frames and accumulated
+paused time. Unsupported PCM discontinuities and target/server loss are explicit
+failures for the engine's fallback boundary. This is not professional DSP,
+exclusive/bit-perfect/DSD/HBR output, physical DAC timing or daemon reconnection.
+
+Local tests pass 1999 buffer checks, including 250000 actual concurrent PCM
+frames, consumer-held reservations and concurrent snapshot reads. The real
+isolated D-Bus/PipeWire/null-sink capture measures peaks 10000, 5000 and zero
+for unity, half gain and mute. Paused output has zero settled process callbacks;
+a 250 ms resume advances the estimated clock by about 259 ms. EOF drain,
+timestamp discontinuity rejection, target/server loss and twelve create/destroy
+cycles (FD 5 to 5) pass. New strict ASan/UBSan/LSan and cross-distro runtime gates
+are registered, not yet claimed as successful. The scheduling class, controller
+lease routing, startup switch and end-to-end fallback remain to be completed.
