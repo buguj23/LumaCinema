@@ -92,8 +92,9 @@ Recommends:     libsecret
 
 %description
 LumaCinema is a Linux-first Wayland/Vulkan HDR cinema player and local media
-library combining Qt 6 Quick, a media playback client library, PipeWire + ALSA Exclusive
-output with managed CamillaDSP support, formula-verified 4-gamut Oklab color
+library combining Qt 6 Quick, a media playback client library, PipeWire and
+ALSA Exclusive output with managed CamillaDSP support, formula-verified
+4-gamut Oklab color
 processing, and a hardened Rust SQLite WAL media hub daemon.
 
 %prep

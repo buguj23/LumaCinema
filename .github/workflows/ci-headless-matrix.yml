@@ -88,6 +88,8 @@ jobs:
             vulkan-headers vulkan-loader-devel mesa-libGL-devel mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel plasma-wayland-protocols-devel \
             libX11-devel libXrandr-devel
+      - name: Install native GPU test launcher (also for pre-baked images)
+        run: dnf -y install --setopt=install_weak_deps=False xorg-x11-server-Xvfb
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
