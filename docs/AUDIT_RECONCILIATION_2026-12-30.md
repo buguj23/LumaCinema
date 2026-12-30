@@ -47,8 +47,11 @@ FE-05 now removes the imperative assignment to the bound SettingsView property
 and retains Main as its state owner through the existing sectionSelected signal.
 Real E2E verifies mouse category selection followed by warm-route sub-section
 changes using a snapshot of both actual production properties. Python syntax
-passes locally; new-SHA Qt 6.7/6.12 E2E verification is still pending. This
-frontend-only fix and its verification hooks form an independently revertible commit.
+passes locally. Fast 52666277726 on `987c14a` passes both Qt 6.7/6.12 real E2E
+jobs, including the mouse and warm-route state assertions. FE-05's binding
+defect is verified fixed in these environments. The frontend-only fix and its
+verification hooks form an independently revertible commit. The historical
+table/counts below remain a `b108697` snapshot, not current closure counts.
 
 ---
 
