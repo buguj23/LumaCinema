@@ -146,13 +146,15 @@ def main() -> int:
 
                 report = pipeline()
                 video = report["video"]
+                native = video.get("nativeEngine", {})
                 source = {key: video.get(key) for key in ("codec", "pixFmt", "bitDepth", "hdrFormat", "outputTransfer")}
-                source["sourceColor"] = video.get("nativeEngine", {}).get("playback", {}).get("sourceColor")
+                source["sourceColor"] = native.get("playback", {}).get("sourceColor")
+                source["sceneGraphFrameColor"] = native.get("renderSettings", {}).get("sceneGraphFrameColor")
+                pq_color = {"primaries": "bt2020", "transfer": "smpte2084", "matrix": "bt2020nc", "range": "tv"}
                 print(f"Native color pipeline {json.dumps(source, sort_keys=True)}", flush=True)
                 expected = {"codec": "ffv1", "pixFmt": "yuv444p10le", "bitDepth": 10,
                             "hdrFormat": "HDR10", "outputTransfer": "bt.1886",
-                            "sourceColor": {"primaries": "bt2020", "transfer": "smpte2084",
-                                            "matrix": "bt2020nc", "range": "tv"}}
+                            "sourceColor": pq_color, "sceneGraphFrameColor": pq_color}
                 if source != expected:
                     raise AssertionError(f"Unexpected native color pipeline {source!r}, expected {expected!r}")
 
@@ -180,6 +182,8 @@ def main() -> int:
                         and before.get("requestedRevision") == revision
                         and before.get("sceneGraphRevision") == revision
                         and last_render_settings.get("sceneGraphRevision") == revision
+                        and before.get("sceneGraphFrameColor") == pq_color
+                        and last_render_settings.get("sceneGraphFrameColor") == pq_color
                         and last_render_settings.get("requestedToneMapping") == tone
                         and last_render_settings.get("requestedGamutMapping") == gamut
                     )

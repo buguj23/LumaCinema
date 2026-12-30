@@ -194,7 +194,11 @@ void exercise(bool openGl, const QString &path, const QString &output, bool full
     auto bridge = std::make_shared<luma::NativeVideoBridge>();
     bridge->setVulkanContext(context);
     bridge->reset(1, true);
-    bridge->setFrame(nextFrame(decoder, 1));
+    const auto firstFrame = nextFrame(decoder, 1);
+    const auto firstColor = firstFrame->color().diagnostics();
+    bridge->setFrame(firstFrame);
+    const auto frameColorKey = QStringLiteral("sceneGraphFrameColor");
+    require(!bridge->renderSettingsDiagnostics().contains(frameColorKey), "Decoded frame alone has no presentation metadata");
     std::atomic<int> failures{0};
     std::mutex errorMutex;
     QString failure;
@@ -244,6 +248,8 @@ void exercise(bool openGl, const QString &path, const QString &output, bool full
     }
     require(initial && failures.load() == 0 && calibrated(capture), "Native Qt surface contains real, correctly oriented FFmpeg/libplacebo pixels");
     require(presented.load() == 1 && bridgePresented.load() == 1 && surface->stats().presentedFrames == 1, "Ready/presentation follows actual texture import");
+    require(bridge->renderSettingsDiagnostics().value(frameColorKey).toMap() == firstColor,
+            "Native Qt texture import publishes the decoded AVFrame color labels");
     require(statsBeforeReady.load(), "First readiness callback observes published import stats outside the bridge lock");
     require(surface->stats().rendererName == (openGl ? QStringLiteral("libplacebo_opengl") : QStringLiteral("libplacebo_vulkan")), "Native backend identity is real");
     require(surface->stats().syncMode == (openGl ? luma::InteropSyncMode::SharedOpenGlContext : luma::InteropSyncMode::SharedVulkanQueue), "Shared context/queue synchronization is explicit");
@@ -283,6 +289,7 @@ void exercise(bool openGl, const QString &path, const QString &output, bool full
         bridge->reset(2, true);
         bridge->setFrame(oldFrame);
         require(!bridge->snapshot().frame && !bridge->renderReady(), "Seek rejects stale render-held frames");
+        require(!bridge->renderSettingsDiagnostics().contains(frameColorKey), "Seek revokes the prior generation's frame color labels");
         bridge->setFrame(nextFrame(decoder, 2));
         surface->requestFrameUpdate();
         require(waitUntil([&] { return bridge->renderReady() || failures.load() > 0; }), "New generation becomes ready only after actual import");
@@ -297,6 +304,7 @@ void exercise(bool openGl, const QString &path, const QString &output, bool full
         window.releaseResources();
         require(waitUntil([&] { return !window.isSceneGraphInitialized(); }), "Native scenegraph invalidation deterministically retires resources");
         require(!bridge->renderReady(), "Invalidated scenegraph revokes import readiness");
+        require(!bridge->renderSettingsDiagnostics().contains(frameColorKey), "Invalidated scenegraph revokes presented frame color labels");
         window.show();
         require(waitUntil([&] {
             surface->requestFrameUpdate();
@@ -313,6 +321,7 @@ void exercise(bool openGl, const QString &path, const QString &output, bool full
         surface->requestFrameUpdate();
         require(waitUntil([&] { return failures.load() > 0; }), "Native renderer failure reaches the engine bridge");
         require(!bridge->renderReady(), "A failed redraw cannot re-publish the old texture as a ready native engine");
+        require(!bridge->renderSettingsDiagnostics().contains(frameColorKey), "A failed redraw revokes presented frame color labels");
         const auto failuresBefore = failures.load();
         for (int repaint = 0; repaint < 5; ++repaint) {
             surface->requestFrameUpdate();

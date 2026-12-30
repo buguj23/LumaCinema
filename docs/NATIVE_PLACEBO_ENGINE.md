@@ -133,6 +133,13 @@ pretending to decode another frame. Failure reports are bounded per generation,
 cannot republish an old texture as native readiness, and permit a genuinely new
 generation to recover. The dormant native bridge leaves the default mpv path intact.
 
+Diagnostics expose the FFmpeg stream labels in `playback.sourceColor` and the
+decoded frame labels for the confirmed texture in `renderSettings.sceneGraphFrameColor`.
+Vulkan backpressure keeps those labels tied to the reused texture. A failed
+render, scene graph invalidation or playback generation change clears the
+presentation evidence. The color regression checks both sources of labels,
+and the Vulkan HIL probe requires BT.2020/PQ labels on the confirmed frame.
+
 The dedicated tests require real Mesa OpenGL and Vulkan, not mock render success.
 The portable in-tree Xvfb launcher uses displayfd, blocks TCP listening, has
 explicit startup/execution deadlines, and gives test processes a credential-free

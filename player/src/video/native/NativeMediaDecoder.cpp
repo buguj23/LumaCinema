@@ -54,6 +54,19 @@ struct FrameLeaseOwner {
 };
 }
 
+QVariantMap NativeFrameColor::diagnostics() const {
+    return {
+        {QStringLiteral("primaries"), QString::fromLatin1(av_color_primaries_name(static_cast<AVColorPrimaries>(primaries)))},
+        {QStringLiteral("transfer"), QString::fromLatin1(av_color_transfer_name(static_cast<AVColorTransferCharacteristic>(transfer)))},
+        {QStringLiteral("matrix"), QString::fromLatin1(av_color_space_name(static_cast<AVColorSpace>(matrix)))},
+        {QStringLiteral("range"), QString::fromLatin1(av_color_range_name(static_cast<AVColorRange>(range)))},
+    };
+}
+
+NativeFrameColor NativeVideoFrame::color() const {
+    return {frame->color_primaries, frame->color_trc, frame->colorspace, frame->color_range};
+}
+
 bool NativeVideoFrame::attachLease(std::shared_ptr<NativeFrameBudget::Lease> value) {
     if (!frame || !value || frame->opaque_ref) return false;
     auto *owner = new (std::nothrow) FrameLeaseOwner{value};
@@ -399,12 +412,8 @@ bool NativeMediaDecoder::open(const MediaOpenRequest &request) {
         : (parameters->color_trc == AVCOL_TRC_ARIB_STD_B67 ? QStringLiteral("hlg") : QStringLiteral("bt.1886"));
     video.isHdr = video.gamma == QLatin1String("pq") || video.gamma == QLatin1String("hlg");
     video.hdrFormat = video.isHdr ? (video.gamma == QLatin1String("pq") ? QStringLiteral("HDR10") : QStringLiteral("HLG")) : QString();
-    state.info.sourceColor = {
-        {QStringLiteral("primaries"), QString::fromLatin1(av_color_primaries_name(parameters->color_primaries))},
-        {QStringLiteral("transfer"), QString::fromLatin1(av_color_transfer_name(parameters->color_trc))},
-        {QStringLiteral("matrix"), QString::fromLatin1(av_color_space_name(parameters->color_space))},
-        {QStringLiteral("range"), QString::fromLatin1(av_color_range_name(parameters->color_range))},
-    };
+    state.info.sourceColor = NativeFrameColor{parameters->color_primaries, parameters->color_trc,
+        parameters->color_space, parameters->color_range}.diagnostics();
     state.info.mediaInfo = {
         {QStringLiteral("videoCodec"), video.codec}, {QStringLiteral("width"), video.width},
         {QStringLiteral("height"), video.height}, {QStringLiteral("fps"), video.fps},

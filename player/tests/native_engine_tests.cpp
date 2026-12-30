@@ -89,7 +89,7 @@ struct SurfaceObserver {
                 if (!frame.subtitle.isNull()) ++subtitleFrames;
             }
             engine.bridge()->reportRendered(snapshot.generation, frame.serial, snapshot.settings.revision,
-                                            luma::VideoEngineKind::PlaceboOpenGlNative);
+                                            luma::VideoEngineKind::PlaceboOpenGlNative, frame.color());
         });
     }
 };
@@ -159,10 +159,11 @@ void videoLifecycle(const QString &path) {
         engine.bridge()->reportInvalidated(endSnapshot.generation);
         const auto invalidatedSettings = engine.bridge()->renderSettingsDiagnostics();
         expect(!invalidatedSettings.contains(QStringLiteral("sceneGraphEngine"))
-            && !invalidatedSettings.contains(QStringLiteral("sceneGraphRevision")),
+            && !invalidatedSettings.contains(QStringLiteral("sceneGraphRevision"))
+            && !invalidatedSettings.contains(QStringLiteral("sceneGraphFrameColor")),
             "Invalidated surface clears scene graph presentation diagnostics");
         engine.bridge()->reportRendered(endSnapshot.generation, endSnapshot.frame->serial, endSnapshot.settings.revision,
-                                        luma::VideoEngineKind::PlaceboOpenGlNative);
+                                        luma::VideoEngineKind::PlaceboOpenGlNative, endSnapshot.frame->color());
         idleWait(30);
     }
     expect(finished == 1 && !engine.diagnostics().value(QStringLiteral("schedulerTimerActive")).toBool(), "Late surface acknowledgement cannot repeat EOF or rearm its timer");

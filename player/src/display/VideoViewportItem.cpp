@@ -559,7 +559,10 @@ private:
         if (redraw) {
             int slot = -1;
             if (m_isVulkan) {
-                if (m_nativeVulkanRing->size() != size) { dropQsgTextures(); m_activeReadSlot = -1; }
+                if (m_nativeVulkanRing->size() != size) {
+                    dropQsgTextures();
+                    m_activeReadSlot = -1;
+                }
                 if (!m_nativeVulkanRing->ensure(size, m_rhi->resourceLimit(QRhi::FramesInFlight))) {
                     nativeFailure(native, snapshot.generation, m_nativeVulkanRing->error());
                     publishNativeStats(size);
@@ -567,6 +570,7 @@ private:
                 }
                 const auto acquired = m_nativeVulkanRing->acquire(slot);
                 if (acquired == RingAcquireStatus::Busy) {
+                    if (m_activeReadSlot < 0) native->reportInvalidated(m_nativeGeneration);
                     if (m_bridge->emitter) m_bridge->emitter->post([](VideoViewportItem *item) { item->scheduleBackoffRetry(4); });
                 } else if (acquired == RingAcquireStatus::Acquired) {
                     rendered = m_nativeVulkanRing->releaseForRender(slot)
@@ -599,6 +603,7 @@ private:
                 m_nativeLastSerial = snapshot.frame->serial;
                 m_nativeGeneration = snapshot.generation;
                 m_nativeSettingsRevision = snapshot.settings.revision;
+                m_nativeFrameColor = snapshot.frame->color();
                 m_nativeLastSize = size;
                 m_lastRenderError.clear();
             }
@@ -620,6 +625,7 @@ private:
                     const bool becameReady = native->reportRendered(snapshot.generation, m_nativeLastSerial,
                         m_nativeSettingsRevision,
                         m_isVulkan ? VideoEngineKind::PlaceboVulkanNative : VideoEngineKind::PlaceboOpenGlNative,
+                        m_nativeFrameColor,
                         [&](bool freshFrame) {
                             presented = freshFrame;
                             publishNativeStats(size, freshFrame, !freshFrame);
@@ -1451,6 +1457,7 @@ private:
     uint64_t m_nativeLastSerial = 0;
     uint64_t m_nativeGeneration = 0;
     uint64_t m_nativeSettingsRevision = 0;
+    NativeFrameColor m_nativeFrameColor{};
     uint64_t m_nativeFailedGeneration = 0;
     QSize m_nativeLastSize;
 #endif

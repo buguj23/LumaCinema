@@ -15,6 +15,14 @@ struct AVFrame;
 
 namespace luma {
 
+struct NativeFrameColor {
+    int primaries;
+    int transfer;
+    int matrix;
+    int range;
+    QVariantMap diagnostics() const;
+};
+
 struct NativeVideoFrame {
     std::shared_ptr<AVFrame> frame;
     std::shared_ptr<NativeFrameBudget::Lease> lease;
@@ -26,6 +34,7 @@ struct NativeVideoFrame {
     QImage subtitle;
     QRect subtitleRect;
     bool attachLease(std::shared_ptr<NativeFrameBudget::Lease> value);
+    NativeFrameColor color() const;
 };
 
 struct NativeAudioChunk {

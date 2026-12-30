@@ -551,6 +551,7 @@ if check_native_hdr:
         render_settings = report_section(engine, "renderSettings")
         playback = report_section(engine, "playback")
         source_color = report_section(playback, "sourceColor")
+        frame_color = report_section(render_settings, "sceneGraphFrameColor")
         bit_depth = video.get("bitDepth")
         frames = playback.get("presentedFrames")
         checks = {
@@ -560,6 +561,9 @@ if check_native_hdr:
                 and type(bit_depth) is int and bit_depth >= 10
                 and source_color.get("primaries") == "bt2020"
                 and source_color.get("transfer") == "smpte2084",
+            "presented frame has BT.2020 PQ labels": frame_color.get("primaries") == "bt2020"
+                and frame_color.get("transfer") == "smpte2084"
+                and frame_color.get("matrix") == "bt2020nc",
             "native Vulkan engine presented without fallback": video.get("engine") == "libplacebo_native"
                 and engine.get("active") is True and engine.get("selected") is True
                 and details.get("backend") == "libplacebo_vulkan" and engine.get("fallbackReason") == ""
@@ -578,6 +582,7 @@ if check_native_hdr:
             "sourceHdrFormat": video.get("hdrFormat"),
             "sourceBitDepth": bit_depth,
             "sourceColor": source_color,
+            "sceneGraphFrameColor": frame_color,
             "engine": video.get("engine"),
             "sceneGraphEngine": render_settings.get("sceneGraphEngine"),
             "interopSyncMode": video.get("interopSyncMode"),

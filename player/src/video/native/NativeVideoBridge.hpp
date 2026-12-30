@@ -174,6 +174,7 @@ public:
     }
 
     bool reportRendered(uint64_t generation, uint64_t serial, uint64_t settingsRevision, VideoEngineKind kind,
+                        NativeFrameColor frameColor,
                         const std::function<void(bool)> &publishImportStats = {}) {
         std::function<void(uint64_t, uint64_t, bool)> callback;
         bool becameReady;
@@ -187,6 +188,7 @@ public:
             m_renderReady = true;
             m_renderedSerial = serial;
             m_renderedSettingsRevision = settingsRevision;
+            m_renderedFrameColor = frameColor;
             m_lastPresentedSerial = serial;
             if (publishImportStats) publishImportStats(freshFrame);
             if (becameReady || freshFrame) callback = m_presented;
@@ -225,6 +227,7 @@ public:
         if (m_renderReady) {
             result.insert(QStringLiteral("sceneGraphRevision"), static_cast<qulonglong>(m_renderedSettingsRevision));
             result.insert(QStringLiteral("sceneGraphEngine"), videoEngineKindToString(m_engineKind));
+            result.insert(QStringLiteral("sceneGraphFrameColor"), m_renderedFrameColor.diagnostics());
         }
         return result;
     }
@@ -247,6 +250,7 @@ private:
     bool m_renderReady = false;
     uint64_t m_renderedSerial = 0;
     uint64_t m_renderedSettingsRevision = 0;
+    NativeFrameColor m_renderedFrameColor{};
     uint64_t m_lastPresentedSerial = std::numeric_limits<uint64_t>::max();
 };
 
