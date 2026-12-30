@@ -21,6 +21,7 @@ VERSION="${LUMA_VERSION:-}"
 DISTRO_TAG="${LUMA_DISTRO_TAG:-}"
 ARCH="$(dpkg --print-architecture)"
 BUNDLE_QT_DIR=""
+RECORD_QT_SDK_SOURCE=0
 
 usage() {
     cat <<EOF
@@ -31,6 +32,7 @@ Options:
   --hub-bin <path>         Path to release luma-hub binary (default: ${HUB_BIN})
   --camilladsp-bin <path>  Optional bundled camilladsp binary to install as luma-camilladsp
   --bundle-qt-dir <dir>    Optional private Qt prefix (e.g. Ubuntu 24.04 Qt 6.7) installed under /usr/lib/lumacinema/qt6
+  --record-qt-sdk-source   Package the pinned Qt 6.7.3 SDK source record (requires --bundle-qt-dir)
   --version <ver>          Package version (default: parsed from CMakeLists.txt)
   --distro-tag <tag>       Suffix tag for filename (e.g. debian13, ubuntu2404)
   --out-dir <dir>          Output directory for .deb (default: ${OUT_DIR})
@@ -44,6 +46,7 @@ while [[ $# -gt 0 ]]; do
         --hub-bin) HUB_BIN="$2"; shift 2 ;;
         --camilladsp-bin) CAMILLADSP_BIN="$2"; shift 2 ;;
         --bundle-qt-dir) BUNDLE_QT_DIR="$2"; shift 2 ;;
+        --record-qt-sdk-source) RECORD_QT_SDK_SOURCE=1; shift ;;
         --version) VERSION="$2"; shift 2 ;;
         --distro-tag) DISTRO_TAG="$2"; shift 2 ;;
         --out-dir) OUT_DIR="$2"; shift 2 ;;
@@ -51,6 +54,10 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
     esac
 done
+if [[ ${RECORD_QT_SDK_SOURCE} -eq 1 && -z "${BUNDLE_QT_DIR}" ]]; then
+    echo '[ERROR] --record-qt-sdk-source requires --bundle-qt-dir' >&2
+    exit 1
+fi
 
 if [[ -z "$VERSION" ]]; then
     VERSION="$(sed -n 's/^project(LumaCinema VERSION \([0-9][0-9.]*\).*/\1/p' "${ROOT_DIR}/CMakeLists.txt" | head -n 1)"
@@ -197,6 +204,9 @@ if [[ -n "${QT_DST}" ]]; then
             chmod 0644 "$qt_file"
         fi
     done < <(find "${QT_DST}" -type f -print0)
+    if [[ ${RECORD_QT_SDK_SOURCE} -eq 1 ]]; then
+        python3 "${ROOT_DIR}/packaging/ci/qt-sdk-source.py" record "${PKG_ROOT}" usr/lib/lumacinema/qt6/lib
+    fi
 fi
 
 for elf in "${ELFS[@]}"; do

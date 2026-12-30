@@ -16,6 +16,8 @@ Packaging 从校验过的成品清单读取 mpv、FFmpeg、libplacebo 和 libass
 
 现有的 tag 发布任务会先上传 Ubuntu 媒体源码归档和覆盖两份成品的 SHA-256 清单，再上传 AppImage。工作分支不触发发布，本轮没有创建 tag。Qt、ICU、其他传递库和 CamillaDSP 的完整对应源码交付，以及不同构建的兼容性实测仍待审阅。
 
+Ubuntu 24.04 `.deb` 和 AppImage 现附带 `usr/share/doc/lumacinema/qt-sdk/SOURCE.txt`。记录包含 Qt 6.7.3 官方源码下载地址及其公布的 SHA-256，以及随包 QtCore 的 SHA-256。CI 从已安装的 `.deb` 和解包的 AppImage 重新核对 QtCore 版本、文件摘要及 LGPL 文本是否存在。记录尚未覆盖 ICU、Qt 所捆绑的其他依赖或 Qt SDK 的发行构建材料。完整归档与 CI 验收待完成。
+
 ## 2026-12-30 收尾检查点（阶段性暂停，`110284a` 4/4 CI 全绿）
 
 在 `3148a13` 四条云端 workflow 全绿的基础上，本轮收尾修复已汇入业务提交 `110284a`（`110284a54e7208cd0b54c0073a681bfabff8c3a2`），补齐了 `P1-01`、`P1-02`、`P2-01`、`P2-02`、`P2-04`、`P2-05`、`P2-08` 的关键工程与测试闭环，并在真机 NVIDIA RTX 4060 Laptop + KWin Wayland + PipeWire 1.6.12 上完成 HIL 与原生 `libplacebo_vulkan` 实播验收。`110284a` 的四条云端 GitHub Actions 已全部实测通过（29/29 job 全绿）：[CI Fast 52784091128](https://github.com/buguj23/LumaCinema/actions/runs/52784091128)、[Cross-Distro 52784091044](https://github.com/buguj23/LumaCinema/actions/runs/52784091044)、[Headless 52784090965](https://github.com/buguj23/LumaCinema/actions/runs/52784090965)、[Packaging 52784091206](https://github.com/buguj23/LumaCinema/actions/runs/52784091206)。当前按指令阶段性暂停。下方保留原始审计基线以作对照。
