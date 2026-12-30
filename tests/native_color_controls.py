@@ -137,13 +137,17 @@ def main() -> int:
                     command("pause")
                     wait_for(lambda: command("status").get("paused"), "paused playback", 5)
 
+                last_render_settings: dict = {}
+
                 def capture(name: str) -> Bars:
+                    nonlocal last_render_settings
                     response = call("capture_composited_frame", {"filename": f"{name}.png"})
                     if response.get("ok") is not True:
                         raise AssertionError(f"Frame capture failed for {name}: {response}")
                     current = native_state()
                     if not current.get("active") or current.get("fallbackReason"):
                         raise AssertionError(f"Native playback left active state during {name}: {current}")
+                    last_render_settings = current.get("renderSettings", {})
                     pixels = sample_video_bars(Path(response["path"]), response["width"], response["height"])
                     samples.write(json.dumps({
                         "capture": name,
@@ -151,6 +155,7 @@ def main() -> int:
                         "width": response["width"],
                         "height": response["height"],
                         "rgb": pixels,
+                        "renderSettings": last_render_settings,
                     }) + "\n")
                     return pixels
 
@@ -174,7 +179,10 @@ def main() -> int:
                     try:
                         return wait_for(sample, f"expected composed pixels for {name}", 6, interval=0.15)
                     except AssertionError as error:
-                        raise AssertionError(f"{error}; last sampled RGB: {last_pixels}") from error
+                        raise AssertionError(
+                            f"{error}; last sampled RGB: {last_pixels}; "
+                            f"render settings: {last_render_settings}"
+                        ) from error
 
                 # The opening curtain and the pause animation can cover the video
                 # after the native engine has acknowledged its first frame.

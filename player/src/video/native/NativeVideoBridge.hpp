@@ -173,7 +173,7 @@ public:
         m_renderedSerial = 0;
     }
 
-    bool reportRendered(uint64_t generation, uint64_t serial, VideoEngineKind kind,
+    bool reportRendered(uint64_t generation, uint64_t serial, uint64_t settingsRevision, VideoEngineKind kind,
                         const std::function<void(bool)> &publishImportStats = {}) {
         std::function<void(uint64_t, uint64_t, bool)> callback;
         bool becameReady;
@@ -186,6 +186,7 @@ public:
             m_engineKind = kind;
             m_renderReady = true;
             m_renderedSerial = serial;
+            m_renderedSettingsRevision = settingsRevision;
             m_lastPresentedSerial = serial;
             if (publishImportStats) publishImportStats(freshFrame);
             if (becameReady || freshFrame) callback = m_presented;
@@ -214,6 +215,19 @@ public:
         return m_renderedSerial;
     }
 
+    QVariantMap renderSettingsDiagnostics() const {
+        std::lock_guard lock(m_mutex);
+        QVariantMap result{
+            {QStringLiteral("requestedRevision"), static_cast<qulonglong>(m_snapshot.settings.revision)},
+            {QStringLiteral("requestedToneMapping"), m_snapshot.settings.toneMapping},
+            {QStringLiteral("requestedGamutMapping"), m_snapshot.settings.gamutMapping},
+        };
+        if (m_renderReady) {
+            result.insert(QStringLiteral("sceneGraphRevision"), static_cast<qulonglong>(m_renderedSettingsRevision));
+        }
+        return result;
+    }
+
 private:
     void resetSurfaceCapability(const QString &reason) {
         m_surfaceCapability = {};
@@ -231,6 +245,7 @@ private:
     VideoEngineKind m_engineKind = VideoEngineKind::PlaceboVulkanNative;
     bool m_renderReady = false;
     uint64_t m_renderedSerial = 0;
+    uint64_t m_renderedSettingsRevision = 0;
     uint64_t m_lastPresentedSerial = std::numeric_limits<uint64_t>::max();
 };
 

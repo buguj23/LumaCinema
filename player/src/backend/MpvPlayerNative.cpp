@@ -83,6 +83,9 @@ QVariantMap MpvPlayerController::nativeVideoEngineDiagnostics() const {
     const auto capability = m_native->bridge->surfaceCapability();
     result.insert(QStringLiteral("configurationReady"), nativeVideoEngineEnabled()
         && capability.probed && capability.available && m_native->fallbackReason.isEmpty());
+    if (nativePlaybackSelected()) {
+        result.insert(QStringLiteral("renderSettings"), m_native->bridge->renderSettingsDiagnostics());
+    }
 #if LUMA_HAS_NATIVE_PLACEBO
     if (m_native->engine) result.insert(QStringLiteral("playback"), m_native->engine->diagnostics());
 #endif

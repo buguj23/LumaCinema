@@ -88,7 +88,8 @@ struct SurfaceObserver {
                 }
                 if (!frame.subtitle.isNull()) ++subtitleFrames;
             }
-            engine.bridge()->reportRendered(snapshot.generation, frame.serial, luma::VideoEngineKind::PlaceboOpenGlNative);
+            engine.bridge()->reportRendered(snapshot.generation, frame.serial, snapshot.settings.revision,
+                                            luma::VideoEngineKind::PlaceboOpenGlNative);
         });
     }
 };
@@ -116,6 +117,20 @@ void videoLifecycle(const QString &path) {
     expect(still.value(QStringLiteral("schedulerWakeups")) == paused.value(QStringLiteral("schedulerWakeups")), "Paused native engine does not poll the GUI");
     expect(still.value(QStringLiteral("decodedFrames")) == paused.value(QStringLiteral("decodedFrames")), "Paused worker does not keep decoding");
     expect(engine.bridge()->snapshot().frame == pausedFrame && std::abs(engine.position() - paused.value(QStringLiteral("position")).toDouble()) < 0.001, "Pause retains one real frame and a continuous frozen clock");
+    const auto beforeSettings = engine.bridge()->renderSettingsDiagnostics();
+    luma::NativeRenderSettings settings;
+    settings.toneMapping = QStringLiteral("bt2390");
+    engine.setRenderSettings(settings);
+    const auto afterSettings = engine.bridge()->renderSettingsDiagnostics();
+    expect(afterSettings.value(QStringLiteral("requestedToneMapping")).toString() == settings.toneMapping
+        && afterSettings.value(QStringLiteral("requestedRevision")).toULongLong()
+            == beforeSettings.value(QStringLiteral("requestedRevision")).toULongLong() + 1
+        && afterSettings.value(QStringLiteral("sceneGraphRevision"))
+            == afterSettings.value(QStringLiteral("requestedRevision")),
+        "A settings redraw acknowledges the new revision on a paused frame");
+    expect(engine.diagnostics().value(QStringLiteral("presentedFrames"))
+            == still.value(QStringLiteral("presentedFrames")),
+        "Recoloring a paused frame does not count as a new video frame");
     const auto oldGeneration = engine.bridge()->snapshot().generation;
     engine.seekAbsolute(1.25);
     expect(waitUntil([&] { return sought == 1 && engine.bridge()->renderReady(); }), "Paused seek decodes and acknowledges a real preview");
@@ -140,7 +155,8 @@ void videoLifecycle(const QString &path) {
     {
         const auto endSnapshot = engine.bridge()->snapshot();
         engine.bridge()->reportInvalidated(endSnapshot.generation);
-        engine.bridge()->reportRendered(endSnapshot.generation, endSnapshot.frame->serial, luma::VideoEngineKind::PlaceboOpenGlNative);
+        engine.bridge()->reportRendered(endSnapshot.generation, endSnapshot.frame->serial, endSnapshot.settings.revision,
+                                        luma::VideoEngineKind::PlaceboOpenGlNative);
         idleWait(30);
     }
     expect(finished == 1 && !engine.diagnostics().value(QStringLiteral("schedulerTimerActive")).toBool(), "Late surface acknowledgement cannot repeat EOF or rearm its timer");

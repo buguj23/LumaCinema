@@ -617,6 +617,7 @@ private:
                     bool presented = false;
                     bool published = false;
                     const bool becameReady = native->reportRendered(snapshot.generation, m_nativeLastSerial,
+                        m_nativeSettingsRevision,
                         m_isVulkan ? VideoEngineKind::PlaceboVulkanNative : VideoEngineKind::PlaceboOpenGlNative,
                         [&](bool freshFrame) {
                             presented = freshFrame;
