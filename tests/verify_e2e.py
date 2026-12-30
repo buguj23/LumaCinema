@@ -883,7 +883,7 @@ def main() -> int:
 
         from native_proxy_fallback import verify_native_proxy_fallback
         evidence["measurements"]["nativeProxyFallback"] = verify_native_proxy_fallback(
-            unix_rpc, hub_sock, PLAYER_BIN, runtime_dir, verify_out, fixtures["ab"],
+            unix_rpc, hub_sock, PLAYER_BIN, env, fixtures["ab"],
         )
         print("      Native presentation and mpv fallback retained the same authenticated Hub proxy lease")
 

@@ -411,7 +411,11 @@ public:
 
     // Silent settings restore bracket (prevents OSD popups & redundant mpv writes on startup)
     Q_INVOKABLE void beginSettingsRestore() { m_suppressOsd = true; }
-    Q_INVOKABLE void endSettingsRestore() { m_suppressOsd = false; }
+    Q_INVOKABLE void endSettingsRestore() {
+        m_suppressOsd = false;
+        m_settingsRestored = true;
+    }
+    bool settingsRestored() const { return m_settingsRestored; }
 
     // Playback commands (httpHeaders passed strictly in-memory via mpv http-header-fields!)
     Q_INVOKABLE void loadMedia(const QString &pathOrUrl,
@@ -554,6 +558,7 @@ public:
 
     // Bottom-layer Wave 2B integration hooks
     void setHubClient(HubClient *hub) { m_hubClient = hub; }
+    uint64_t activeProxyRevision() const { return m_activeProxyToken.isEmpty() ? 0 : m_proxyRevision; }
     void setWaylandBridge(WaylandNativeBridge *bridge);
     void setEnvironmentCapabilities(const EnvironmentCapabilities &env) { m_envCaps = env; }
     FramePacer *framePacer() { return &m_framePacer; }
@@ -707,6 +712,7 @@ private:
     ColorPipelineDecision m_lastColorDecision;
     int m_lastCacheBudgetMB = 64;
     QString m_activeProxyToken;
+    uint64_t m_proxyRevision = 0;
     std::atomic<uint64_t> m_presentedFrames{0};
     bool m_firstFrameEmittedForLoad = false;
     bool m_sdrEscapeOverride = false;
@@ -715,6 +721,7 @@ private:
     bool m_engineActive = false;
     bool m_renderContextReady = false;
     bool m_suppressOsd = false;
+    bool m_settingsRestored = false;
     QString m_currentPath;
     int m_currentSourceId = 0;
     struct PendingScreenshot {

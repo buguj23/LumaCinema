@@ -1331,7 +1331,10 @@ bool MpvPlayerController::resolveSessionStream(const PlaybackSession::Request &r
             effective.sourceId = resolved.sourceId;
             effective.httpHeaders = resolved.proxied ? QStringList{} : resolved.httpHeaders;
             effective.confinedProxy = resolved.proxied;
-            if (resolved.proxied && !resolved.proxyToken.isEmpty()) m_activeProxyToken = resolved.proxyToken;
+            if (resolved.proxied && !resolved.proxyToken.isEmpty()) {
+                m_activeProxyToken = resolved.proxyToken;
+                ++m_proxyRevision;
+            }
             m_session.request() = effective;
             m_session.setPhase(PlaybackSession::Phase::Loading);
             m_currentSourceId = effective.sourceId;

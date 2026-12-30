@@ -262,8 +262,8 @@ a unique mpv stop reply before native playback and retains the current resolved
 target/proxy lease for fallback. Native presentation acknowledgement, basic
 controls, mpv-compatible public track IDs, runtime compatibility guards and
 separated capability/playback diagnostics are connected. The QML settings toggle
-persists through Hub settings, and an unset preference keeps native playback
-disabled. The earlier UI is independently recoverable by reverting the UI commit.
+persists through Hub settings. An unset preference preserves the startup choice,
+which defaults to mpv. Revert 71b9eeb to restore the earlier settings UI.
 Settings restore applies saved playback preferences before the persisted engine
 switch, so saved shader/display/audio settings are evaluated before native starts.
 Vulkan opt-in requires the startup-shared device. If a running Vulkan scenegraph
@@ -306,9 +306,15 @@ The controller fixture selects H.264/MP4 when the FFmpeg CLI exposes libx264 and
 VP9/WebM when it exposes libvpx-vp9 without libx264. Both codecs passed the same
 native presentation and mpv fallback assertions on the local setup.
 
+The Fast E2E now exercises native PCM and speed-triggered mpv fallback through an
+authenticated Range source. The player reports a local admission counter while
+the lease is held. The test checks that counter, one metadata probe, the active
+stream count, progress and release at stop. The silent AAC fixture covers PCM
+consumption and clock progression. Runtime results are tracked in the handoff.
+
 Remaining WIP includes a complete audit of every runtime preference and native
-operation, authenticated hub-proxy same-lease end-to-end verification, full
-controller PCM integration, a build without native development packages, sanitizer coverage for
+operation, controller waveform capture and track changes, a build without
+native development packages, sanitizer coverage for
 the changed controller path, long-run soak, and hardware HDR qualification.
 Physical HDR scanout, Dolby Vision RPU/FEL, hardware decode, decode-to-display
 zero-copy and movie-performance claims remain unverified.

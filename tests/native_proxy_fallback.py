@@ -1,217 +1,121 @@
-"""Exercise native playback and mpv fallback on one authenticated Hub proxy lease."""
+"""Production native PCM playback and mpv fallback over one authenticated Hub lease."""
 
 from __future__ import annotations
 
-import base64
-import http.server
-import json
-import os
 from pathlib import Path
-import secrets
-import socket
 import subprocess
-import threading
-import time
 
-
-def ensure_player_ready(player, verify_socket: Path):
-    if player.poll() is not None:
-        raise AssertionError(f"Native proxy player exited with {player.returncode}")
-    return verify_socket.exists()
+from native_controller_fallback import wait_for
+from stream_transport_checks import authenticated_range_source
 
 
 def verify_native_proxy_fallback(rpc, hub_socket: Path, player_binary: Path,
-                                 runtime_dir: Path, evidence_dir: Path,
-                                 media_path: Path) -> dict:
-    payload = media_path.read_bytes()
-    password = secrets.token_urlsafe(24)
-    expected_auth = "Basic " + base64.b64encode(f"native:{password}".encode()).decode()
-    counts = {"metadataProbes": 0, "authenticatedRanges": 0, "unauthenticatedRequests": 0}
-    authorization_lock = threading.Lock()
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *_args):
-            pass
-
-        def authorized(self):
-            if self.headers.get("Authorization") == expected_auth:
-                return True
-            with authorization_lock:
-                counts["unauthenticatedRequests"] += 1
-            self.send_response(401)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return False
-
-        def do_HEAD(self):
-            if self.authorized():
-                with authorization_lock:
-                    counts["metadataProbes"] += 1
-                self.respond(False)
-
-        def do_PROPFIND(self):
-            if not self.authorized():
-                return
-            body = (
-                '<?xml version="1.0" encoding="utf-8"?>'
-                '<D:multistatus xmlns:D="DAV:"><D:response><D:href>/</D:href>'
-                '<D:propstat><D:prop><D:resourcetype><D:collection/>'
-                '</D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status>'
-                '</D:propstat></D:response></D:multistatus>'
-            ).encode()
-            self.send_response(207)
-            self.send_header("Content-Type", "application/xml")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_GET(self):
-            if self.authorized():
-                self.respond(True)
-
-        def respond(self, body):
-            start, end = 0, len(payload) - 1
-            requested = self.headers.get("Range")
-            if requested:
-                prefix, interval = requested.split("=", 1)
-                first, last = interval.split("-", 1)
-                start = int(first)
-                end = min(end, int(last)) if last else end
-                if prefix != "bytes" or start >= len(payload):
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{len(payload)}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                with authorization_lock:
-                    counts["authenticatedRanges"] += int(body)
-            self.send_response(206 if requested else 200)
-            self.send_header("Content-Type", "video/x-matroska")
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(end - start + 1))
-            if requested:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
-            self.end_headers()
-            if body:
-                try:
-                    self.wfile.write(payload[start:end + 1])
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    server_thread.start()
-    base_url = f"http://127.0.0.1:{server.server_port}"
-    media_url = f"{base_url}/dav/native-fallback.mkv"
-
-    verify_socket = runtime_dir / "native-proxy-verify.sock"
-    player_log_path = evidence_dir / "native-proxy-fallback.log"
-    player_log = player_log_path.open("w", encoding="utf-8")
-    environment = os.environ.copy()
-    environment.update(
-        XDG_RUNTIME_DIR=str(runtime_dir),
-        LUMA_NO_AUTOSPAWN_HUB="1",
-        LUMA_VERIFY_OUT_DIR=str(evidence_dir),
-        QT_QPA_PLATFORM="xcb",
-        QSG_RHI_BACKEND="opengl",
-        LIBGL_ALWAYS_SOFTWARE="1",
-        LP_NUM_THREADS="2",
-    )
-    player = None
-
-    def call(method, params=None):
-        if player is not None and player.poll() is not None:
-            raise AssertionError(f"Native proxy player exited with {player.returncode}")
-        return rpc(str(verify_socket), method, params or {})["result"]
-
-    def wait_for(predicate, description, timeout=25):
-        deadline = time.monotonic() + timeout
-        last = None
-        while time.monotonic() < deadline:
-            last = predicate()
-            if last:
-                return last
-            time.sleep(0.1)
-        raise AssertionError(f"Timed out waiting for {description}, last value={last}")
-
-    def proxy_stats():
-        return rpc(str(hub_socket), "sources.proxy_stats")["result"]
-
-    try:
+                                 environment: dict, media_path: Path) -> dict:
+    verify_socket = hub_socket.parent / "native-proxy-verify.sock"
+    # Keep the parent E2E's isolated XDG data and PipeWire graph. A verbose mpv
+    # log can include the ephemeral loopback URL, so retain numeric evidence only.
+    child_env = dict(environment, LUMA_HUB_SOCKET=str(hub_socket), LUMA_NO_AUTOSPAWN_HUB="1",
+                     LUMA_MPV_LOG="0", QT_QPA_PLATFORM="xcb", QSG_RHI_BACKEND="opengl",
+                     LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="2")
+    with authenticated_range_source(rpc, hub_socket, media_path) as source:
+        source.allow_probe.set()
         player = subprocess.Popen(
             [str(player_binary), "--new-instance", "--enable-verify", "--verify-sock",
              str(verify_socket), "--native-video-engine"],
-            env=environment, stdout=player_log, stderr=subprocess.STDOUT,
+            env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        wait_for(lambda: ensure_player_ready(player, verify_socket), "native player's verification socket")
-        call("player_command", {"action": "ui_route", "route": "player"})
-        source_url = base_url + "/dav"
-        source = rpc(str(hub_socket), "sources.add", {
-            "name": "Native fallback lease", "protocol": "webdav", "url": source_url,
-            "username": "native", "secret": password,
-        })["result"]
-        if not source.get("ok"):
-            raise AssertionError(f"Could not register native fallback source: {source}")
-        if source.get("online") is not True:
-            raise AssertionError(f"Authenticated WebDAV source probe failed: {source}")
-        call("player_command", {"action": "load", "path": media_url, "sourceId": source["id"]})
+        try:
+            return check_proxy_playback(rpc, hub_socket, player, verify_socket, source)
+        finally:
+            if player.poll() is None:
+                player.terminate()
+                try:
+                    player.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    player.kill()
+                    player.wait(timeout=5)
 
-        def native_active():
-            video = call("pipeline_json")["video"]
-            native = video.get("nativeEngine", {})
-            if native.get("selected") and native.get("active"):
-                return video
-            if native.get("fallbackReason") or video.get("lastRenderError"):
-                raise AssertionError(f"Native proxy playback failed: {json.dumps(video, sort_keys=True)}")
-            return None
 
-        initial_video = wait_for(native_active, "native presentation on authenticated proxy")
-        before = proxy_stats()
-        if not initial_video.get("streamProxyActive") or before.get("activeStreams") != 1:
-            raise AssertionError(f"Native playback did not retain one proxy lease: {initial_video}, {before}")
-        call("player_command", {"action": "set_speed", "value": 1.25})
+def check_proxy_playback(rpc, hub_socket, player, verify_socket, source):
+    def call(method, params=None):
+        if player.poll() is not None:
+            raise AssertionError(f"Native proxy player exited with {player.returncode}")
+        return rpc(str(verify_socket), method, params or {})["result"]
 
-        def mpv_fallback():
-            video = call("pipeline_json")["video"]
-            state = call("player_command", {"action": "status"})
-            if (not video.get("nativeEngine", {}).get("selected")
-                    and video.get("engine") == "libmpv_gl_interop"
-                    and video.get("sessionPhase") in ("playing", "paused")
-                    and state.get("hasVideoFrame")):
-                return video
-            return None
+    def command(action, **params):
+        result = call("player_command", {"action": action, **params})
+        if not result.get("ok"):
+            raise AssertionError(f"Player rejected {action}")
+        return result
 
-        fallback_video = wait_for(mpv_fallback, "mpv presentation through original proxy", timeout=30)
-        after = proxy_stats()
-        if not fallback_video.get("streamProxyActive") or after.get("activeStreams") != 1:
-            raise AssertionError(f"Native fallback lost or duplicated its proxy lease: {fallback_video}, {after}")
-        if (counts["metadataProbes"] != 1 or counts["authenticatedRanges"] == 0
-                or counts["unauthenticatedRequests"] != 0):
-            raise AssertionError(f"Proxy did not confine upstream credentials: {counts}")
+    def active_streams():
+        return rpc(str(hub_socket), "sources.proxy_stats")["result"]["activeStreams"]
 
-        call("player_command", {"action": "stop"})
-        wait_for(lambda: proxy_stats().get("activeStreams") == 0, "proxy lease release after stop")
-        return {
-            "nativePresentation": True,
-            "mpvFallbackPresentation": True,
-            "activeLeasesBeforeFallback": before["activeStreams"],
-            "activeLeasesAfterFallback": after["activeStreams"],
-            "activeLeasesAfterStop": 0,
-            **counts,
-        }
-    except Exception as error:
-        player_log.flush()
-        tail = player_log_path.read_text(encoding="utf-8", errors="replace")[-12000:]
-        raise AssertionError(f"{error}\nNative proxy player log tail:\n{tail}") from error
-    finally:
-        if player is not None and player.poll() is None:
-            player.terminate()
-            try:
-                player.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                player.kill()
-                player.wait(timeout=5)
-        player_log.close()
-        server.shutdown()
-        server.server_close()
-        server_thread.join(timeout=2)
+    def ready():
+        if player.poll() is not None:
+            raise AssertionError(f"Native proxy player exited with {player.returncode}")
+        return verify_socket.is_socket() and command("status")["settingsRestored"]
+
+    wait_for(ready, "player connected to Hub and restored preferences", 20)
+    assert active_streams() == 0, "Previous transport retained a lease"
+    command("ui_route", route="player")
+    command("load", path=source.url, sourceId=source.source_id)
+
+    def native_playing():
+        report = call("pipeline_json")
+        video = report["video"]
+        native = video["nativeEngine"]
+        if native.get("fallbackReason") or video.get("lastRenderError") or video["sessionPhase"] == "error":
+            raise AssertionError(f"Native proxy playback failed in phase {video['sessionPhase']}, "
+                                 f"selected={native['selected']}, available={native['available']}")
+        pcm = report["audio"].get("nativePcm", {})
+        if (native["selected"] and native["active"] and video["renderedFrames"] > 0
+                and pcm.get("ready") and pcm.get("clockValid") and pcm["consumedFrames"] > 0
+                and pcm["clockPosition"] > 0.05):
+            return report
+        return None
+
+    initial = wait_for(native_playing, "native video and PipeWire PCM on authenticated proxy", 25)
+    state = command("status")
+    revision = state["activeProxyRevision"]
+    assert revision > 0 and state["currentPath"] == source.url and state["hasVideoFrame"]
+    assert initial["video"]["streamProxyActive"] and active_streams() == 1
+    assert initial["sync"]["clockSource"] == "estimated_pipewire_audible"
+    pcm = initial["audio"]["nativePcm"]
+    assert (pcm["sampleRate"], pcm["channels"], pcm["sampleFormat"]) == (48000, 2, "s16")
+    assert not pcm["failed"] and pcm["writtenFrames"] >= pcm["consumedFrames"]
+    assert state["activeAudioTrack"] > 0
+    command("set_speed", value=1.25)
+
+    def mpv_playing():
+        video = call("pipeline_json")["video"]
+        native = video["nativeEngine"]
+        current = command("status")
+        if (current["activeProxyRevision"] != revision or not video["streamProxyActive"]
+                or current["currentPath"] != source.url):
+            raise AssertionError("Fallback replaced the admitted stream or changed the source")
+        if (not native["selected"] and not native["active"] and not native["transitionPending"]
+                and video["engine"] == "libmpv_gl_interop" and video["sessionPhase"] == "playing"
+                and current["hasVideoFrame"] and not current["paused"] and not current["lastError"]
+                and current["position"] > state["position"] and current["speed"] == 1.25):
+            assert "playback speed" in native["fallbackReason"] and native["deferredActionCount"] == 0
+            assert current["activeAudioTrack"] == state["activeAudioTrack"]
+            return current
+        return None
+
+    recovered = wait_for(mpv_playing, "mpv presentation through original proxy", 30)
+    assert active_streams() == 1, "Fallback duplicated the proxy lease"
+    command("stop")
+    wait_for(lambda: active_streams() == 0, "proxy lease release after stop", 20)
+    assert command("status")["activeProxyRevision"] == 0
+    counts = source.counts
+    assert counts["metadataProbes"] == 1 and counts["rangeReads"] > 0 and counts["unauthenticated"] == 0, counts
+    return {
+        "nativePresentation": True, "mpvFallbackPresentation": True,
+        "activeLeasesBeforeFallback": 1, "activeLeasesAfterFallback": 1, "activeLeasesAfterStop": 0,
+        "sameProxyRevision": revision == recovered["activeProxyRevision"],
+        "metadataProbes": counts["metadataProbes"], "authenticatedRanges": counts["rangeReads"],
+        "unauthenticatedRequests": counts["unauthenticated"],
+        "nativePcmConsumedFrames": pcm["consumedFrames"], "nativeClockSeconds": pcm["clockPosition"],
+        "fallbackSpeed": recovered["speed"],
+    }

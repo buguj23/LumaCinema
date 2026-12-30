@@ -1,5 +1,7 @@
 """Real hub/player/mpv transport checks, using authenticated HTTP Range media."""
 import base64
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 import http.server
 import re
 import secrets
@@ -8,11 +10,24 @@ import time
 from pathlib import Path
 
 
-def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_path):
+@dataclass
+class RangeSource:
+    url: str
+    source_id: int
+    counts: dict
+    probe_seen: threading.Event
+    allow_probe: threading.Event
+    password: str = field(repr=False)
+    expected_auth: str = field(repr=False)
+
+
+@contextmanager
+def authenticated_range_source(rpc, hub_socket, media_path):
     payload = Path(media_path).read_bytes()
     password = secrets.token_urlsafe(24)
     expected_auth = "Basic " + base64.b64encode(f"transport:{password}".encode()).decode()
-    counts = {"rangeReads": 0, "unauthenticated": 0}
+    counts = {"rangeReads": 0, "unauthenticated": 0, "metadataProbes": 0}
+    counts_lock = threading.Lock()
     probe_seen = threading.Event()
     allow_probe = threading.Event()
 
@@ -23,7 +38,8 @@ def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_p
         def authorized(self):
             if self.headers.get("Authorization") == expected_auth:
                 return True
-            counts["unauthenticated"] += 1
+            with counts_lock:
+                counts["unauthenticated"] += 1
             self.send_response(401)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -58,7 +74,11 @@ def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_p
                     return
                 start = int(match[1])
                 end = min(end, int(match[2])) if match[2] else end
-                counts["rangeReads"] += int(body)
+                with counts_lock:
+                    counts["rangeReads"] += int(body)
+            if not body:
+                with counts_lock:
+                    counts["metadataProbes"] += 1
             self.send_response(206 if range_header else 200)
             self.send_header("Content-Type", "video/x-matroska")
             self.send_header("Accept-Ranges", "bytes")
@@ -77,6 +97,29 @@ def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_p
     thread.start()
     base_url = f"http://127.0.0.1:{server.server_port}/media"
     url = base_url + "/calibration.mkv"
+    try:
+        source = rpc(str(hub_socket), "sources.add", {
+            "name": "Transport regression", "protocol": "webdav",
+            "url": base_url, "username": "transport", "secret": password,
+        })["result"]
+        assert source["ok"], "Cannot register authenticated transport fixture"
+        assert source["online"], "Authenticated WebDAV source probe failed"
+        yield RangeSource(url, source["id"], counts, probe_seen, allow_probe, password, expected_auth)
+    finally:
+        allow_probe.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_path):
+    with authenticated_range_source(rpc, hub_socket, media_path) as source:
+        return check_transport_switches(rpc, hub_socket, player_socket, player_pid, source)
+
+
+def check_transport_switches(rpc, hub_socket, player_socket, player_pid, source):
+    url, counts = source.url, source.counts
+    password, expected_auth = source.password, source.expected_auth
 
     def call(socket, method, params=None):
         return rpc(str(socket), method, params or {})["result"]
@@ -105,20 +148,15 @@ def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_p
         return call(hub_socket, "sources.proxy_stats")["activeStreams"]
 
     try:
-        source = call(hub_socket, "sources.add", {
-            "name": "Transport regression", "protocol": "webdav",
-            "url": base_url, "username": "transport", "secret": password,
-        })
-        assert source["ok"], "Cannot register authenticated transport fixture"
         command("stop")
         wait_for(lambda: active_count() == 0, "Previous proxy lease was not released")
         command("ui_route", route="player")
-        command("load", path=url, sourceId=source["id"], directHdr=True)
-        wait_for(probe_seen.is_set, "Hub did not probe the upstream media")
+        command("load", path=url, sourceId=source.source_id, directHdr=True)
+        wait_for(source.probe_seen.is_set, "Hub did not probe the upstream media")
         command("direct_hdr", enabled=True)
         video = call(player_socket, "pipeline_json")["video"]
         assert video["sessionPhase"] == "resolving", "External launch bypassed pending admission"
-        allow_probe.set()
+        source.allow_probe.set()
         wait_for(lambda: is_playing(True), "Cold external playback did not use the hub proxy")
         assert active_count() == 1, "Cold external playback leaked a proxy lease"
 
@@ -157,10 +195,5 @@ def verify_stream_transports(rpc, hub_socket, player_socket, player_pid, media_p
         return {**counts, "coldExternal": True, "returnEmbedded": True,
                 "switchExternal": True, "leasesAfterStop": 0}
     finally:
-        allow_probe.set()
-        try:
-            command("stop")
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
+        source.allow_probe.set()
+        command("stop")
