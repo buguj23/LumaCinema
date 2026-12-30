@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 
 from native_controller_fallback import rpc, wait_for
@@ -43,14 +44,17 @@ def create_hdr_fixture(path: Path) -> None:
 
 
 def sample_video_bars(image: Path, width: int, height: int) -> Bars:
-    row = subprocess.run(
+    result = subprocess.run(
         [
             "ffmpeg", "-v", "error", "-threads", "1", "-filter_threads", "1",
             "-i", str(image), "-vf", f"crop={width}:1:0:{height // 2}",
-            "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            "-frames:v", "1", "-threads:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
         ],
-        check=True, capture_output=True, timeout=12,
-    ).stdout
+        capture_output=True, timeout=12,
+    )
+    if result.returncode:
+        raise AssertionError(f"FFmpeg could not sample {image}: {result.stderr.decode(errors='replace').strip()}")
+    row = result.stdout
     if len(row) != width * 3:
         raise AssertionError(f"Expected one RGB row from {image}, received {len(row)} bytes")
     return tuple(
@@ -91,7 +95,8 @@ def main() -> int:
             LUMA_VERIFY_OUT_DIR=str(output),
             LUMA_NO_AUTOSPAWN_HUB="1",
         )
-        with (output / "player.log").open("wb") as log:
+        with (output / "player.log").open("wb") as log, (output / "samples.jsonl").open("w", encoding="utf-8", buffering=1) as samples:
+            started_at = time.monotonic()
             app = subprocess.Popen(
                 [
                     str(player), "--new-instance", "--enable-verify",
@@ -139,15 +144,32 @@ def main() -> int:
                     current = native_state()
                     if not current.get("active") or current.get("fallbackReason"):
                         raise AssertionError(f"Native playback left active state during {name}: {current}")
-                    return sample_video_bars(Path(response["path"]), response["width"], response["height"])
+                    pixels = sample_video_bars(Path(response["path"]), response["width"], response["height"])
+                    samples.write(json.dumps({
+                        "capture": name,
+                        "elapsedSeconds": round(time.monotonic() - started_at, 3),
+                        "width": response["width"],
+                        "height": response["height"],
+                        "rgb": pixels,
+                    }) + "\n")
+                    return pixels
 
-                def capture_when(name: str, matches: Callable[[Bars], bool]) -> Bars:
+                def capture_when(name: str, matches: Callable[[Bars], bool], *, stable_for: float = 0) -> Bars:
                     last_pixels: Bars = ()
+                    stable_pixels: Bars = ()
+                    stable_since = 0.0
 
                     def sample() -> Bars | None:
-                        nonlocal last_pixels
+                        nonlocal last_pixels, stable_pixels, stable_since
                         last_pixels = capture(name)
-                        return last_pixels if matches(last_pixels) else None
+                        if not matches(last_pixels):
+                            stable_pixels = ()
+                            return None
+                        now = time.monotonic()
+                        if not stable_pixels or max_bar_delta(last_pixels, stable_pixels) > 2:
+                            stable_pixels = last_pixels
+                            stable_since = now
+                        return last_pixels if now - stable_since >= stable_for else None
 
                     try:
                         return wait_for(sample, f"expected composed pixels for {name}", 6, interval=0.15)
@@ -156,7 +178,7 @@ def main() -> int:
 
                 # The opening curtain and the pause animation can cover the video
                 # after the native engine has acknowledged its first frame.
-                baseline = capture_when("spline-perceptual", lambda bars: bars[4][0] >= 180)
+                baseline = capture_when("spline-perceptual", lambda bars: bars[4][0] >= 180, stable_for=0.6)
                 if not all(baseline[index][0] < baseline[index + 1][0] for index in range(3)):
                     raise AssertionError(f"Neutral HDR bars did not map monotonically: {baseline[:4]}")
 
