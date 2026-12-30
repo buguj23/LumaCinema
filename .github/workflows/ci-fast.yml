@@ -117,6 +117,11 @@ jobs:
           else
             echo "[INFO] qmllint -M not supported in Qt ${{ matrix.qt }}; skipping module check"
           fi
+      - name: Preserve native helper SONAME chain for runtime jobs
+        run: |
+          helper_dir="${{ matrix.build_dir }}/player"
+          test -e "$helper_dir/libluma-placebo-libav.so.1"
+          (cd "$helper_dir" && tar -czf native-runtime-libs.tar.gz libluma-placebo-libav.so*)
       - name: Retain native playback and surface evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -133,6 +138,7 @@ jobs:
           path: |
             ${{ matrix.build_dir }}/player/luma-cinema
             ${{ matrix.build_dir }}/player/luma_video_surface_integration
+            ${{ matrix.build_dir }}/player/native-runtime-libs.tar.gz
             ${{ matrix.build_dir }}/player/shaders/**
           retention-days: 1
 
@@ -352,6 +358,10 @@ jobs:
         with:
           name: luma-cinema-ubuntu2404-qt-${{ matrix.qt }}
           path: build/player
+      - name: Restore native helper SONAME chain
+        run: |
+          tar -xzf build/player/native-runtime-libs.tar.gz -C build/player
+          test -e build/player/libluma-placebo-libav.so.1
       - name: Install headless runtime dependencies (Xvfb, Mesa, PipeWire, D-Bus, FFmpeg)
         run: |
           chmod +x hub/target/release/luma-hub build/player/luma-cinema build/player/luma_video_surface_integration
@@ -374,6 +384,7 @@ jobs:
           MALLOC_PERTURB_: '1'
         run: |
           set +e
+          export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/build/player${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
           timeout 90s xvfb-run -a -s "-screen 0 1280x800x24" \
             build/player/luma_video_surface_integration tests/artifacts/e2e/surface
           surface_status=$?
@@ -419,6 +430,7 @@ jobs:
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           trap 'rm -rf -- "$XDG_RUNTIME_DIR"' EXIT
           export XDG_CONFIG_HOME="$XDG_RUNTIME_DIR/config"
+          export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/build/player${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
           mkdir -p "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d"
           cat > "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/99-ci-null.conf" <<'EOF'
           context.objects = [

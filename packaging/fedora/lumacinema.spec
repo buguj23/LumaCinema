@@ -97,8 +97,6 @@ ALSA Exclusive output with managed CamillaDSP support, formula-verified
 4-gamut Oklab color
 processing, and a hardened Rust SQLite WAL media hub daemon.
 
-%debug_package
-
 %prep
 %autosetup -n LumaCinema-%{version}
 

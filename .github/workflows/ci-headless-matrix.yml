@@ -99,12 +99,18 @@ jobs:
         run: |
           cmake --preset ci-headless
           cmake --build --preset ci-headless --target luma-cinema -j"$(nproc)"
+      - name: Preserve native helper SONAME chain for compositor jobs
+        run: |
+          helper_dir=build-ci-headless/player
+          test -e "$helper_dir/libluma-placebo-libav.so.1"
+          (cd "$helper_dir" && tar -czf native-runtime-libs.tar.gz libluma-placebo-libav.so*)
       - name: Upload Fedora 42 luma-cinema artifact
         uses: actions/upload-artifact@v4
         with:
           name: luma-cinema-fedora42
           path: |
             build-ci-headless/player/luma-cinema
+            build-ci-headless/player/native-runtime-libs.tar.gz
             build-ci-headless/player/shaders/**
           retention-days: 1
 
@@ -143,6 +149,10 @@ jobs:
         with:
           name: luma-cinema-fedora42
           path: build-ci-headless/player
+      - name: Restore native helper SONAME chain
+        run: |
+          tar -xzf build-ci-headless/player/native-runtime-libs.tar.gz -C build-ci-headless/player
+          test -e build-ci-headless/player/libluma-placebo-libav.so.1
       - name: Download synthetic fixtures
         uses: actions/download-artifact@v4
         with:
@@ -150,6 +160,7 @@ jobs:
           path: /tmp/luma-ci-fixtures
       - name: Run headless multi-compositor verification (${{ matrix.compositor }})
         run: |
+          export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/build-ci-headless/player${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
           chmod +x build-ci-headless/player/luma-cinema
           python3 tests/headless_matrix.py \
             --compositor "${{ matrix.compositor }}" \
