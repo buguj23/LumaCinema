@@ -121,6 +121,7 @@ public:
     void attachMpvHandle(mpv_handle *mpv);
     void attachNativeBridge(std::shared_ptr<NativeVideoBridge> bridge);
     void setNativeProbeOnly(bool probeOnly);
+    void setMpvContextReadyCallback(std::function<void(bool)> callback);
     void setPausedState(bool paused);
     void setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints);
     void setFramePresentedCallback(std::function<void(bool freshFrame)> cb);
@@ -154,6 +155,7 @@ public:
     void notifyRenderReady();
     void notifyRenderBackendKind(int kind);
     void notifyStatsUpdated();
+    void notifyMpvContextReady(bool ready);
     void scheduleBackoffRetry(int delayMs);
 
 signals:
@@ -175,6 +177,7 @@ private:
     std::shared_ptr<VideoRenderBridge> m_bridge;
     VideoPostParams m_postParams;
     bool m_renderReady = false;
+    std::function<void(bool)> m_mpvContextReadyCallback;
 };
 
 } // namespace luma

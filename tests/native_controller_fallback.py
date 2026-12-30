@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Exercise a real native-to-mpv fallback in the production Qt application."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import tempfile
+import time
+
+
+def rpc(socket_path: Path, method: str, params: dict | None = None, timeout: float = 4.0) -> dict:
+    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(timeout)
+        connection.connect(str(socket_path))
+        connection.sendall(request.encode() + b"\n")
+        response = bytearray()
+        while b"\n" not in response:
+            chunk = connection.recv(65536)
+            if not chunk:
+                raise RuntimeError("verification socket closed before replying")
+            response.extend(chunk)
+    return json.loads(response.split(b"\n", 1)[0])["result"]
+
+
+def wait_for(predicate, description: str, timeout: float, interval: float = 0.1):
+    deadline = time.monotonic() + timeout
+    last_value = None
+    while time.monotonic() < deadline:
+        last_value = predicate()
+        if last_value:
+            return last_value
+        time.sleep(interval)
+    raise AssertionError(f"Timed out waiting for {description}; last value: {last_value}")
+
+
+def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--player", type=Path, required=True)
+    parser.add_argument("--xvfb", default="Xvfb")
+    arguments = parser.parse_args()
+    player = arguments.player.resolve()
+    if not player.is_file():
+        raise FileNotFoundError(player)
+
+    with tempfile.TemporaryDirectory(prefix="luma-native-fallback-") as temporary:
+        directory = Path(temporary)
+        display_reader, display_writer = os.pipe()
+        xvfb_log = (directory / "xvfb.log").open("wb")
+        xvfb = subprocess.Popen(
+            [arguments.xvfb, "-displayfd", str(display_writer), "-screen", "0",
+             "1280x800x24", "-nolisten", "tcp", "-ac"],
+            pass_fds=(display_writer,), stdout=xvfb_log, stderr=subprocess.STDOUT,
+        )
+        os.close(display_writer)
+        app = None
+        log = (directory / "player.log").open("wb")
+        try:
+            ready, _, _ = select.select([display_reader], [], [], 10)
+            if not ready:
+                raise RuntimeError("Xvfb did not publish a display")
+            display_number = os.read(display_reader, 32).strip().decode("ascii")
+            if not display_number.isdigit():
+                raise RuntimeError(f"Xvfb returned invalid display {display_number!r}")
+
+            media = directory / "fallback-h264.mp4"
+            subprocess.run(
+                ["ffmpeg", "-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                 "testsrc2=size=320x180:rate=24:duration=10", "-an", "-c:v", "libx264",
+                 "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(media)],
+                check=True, timeout=30,
+            )
+            verify_socket = directory / "verify.sock"
+            environment = os.environ.copy()
+            environment.update(
+                DISPLAY=f":{display_number}",
+                QT_QPA_PLATFORM="xcb",
+                QSG_RHI_BACKEND="opengl",
+                LIBGL_ALWAYS_SOFTWARE="1",
+                LP_NUM_THREADS="2",
+                LUMA_VERIFY_OUT_DIR=str(directory / "captures"),
+            )
+            app = subprocess.Popen(
+                [str(player), "--new-instance", "--enable-verify", "--verify-sock", str(verify_socket),
+                 "--native-video-engine"],
+                env=environment, stdout=log, stderr=subprocess.STDOUT,
+            )
+
+            def call(method: str, params: dict | None = None) -> dict:
+                if app is not None and app.poll() is not None:
+                    raise AssertionError(f"Player exited early with {app.returncode}")
+                return rpc(verify_socket, method, params)
+
+            wait_for(lambda: verify_socket.exists(), "verification socket", 20)
+            rpc(verify_socket, "player_command", {"action": "ui_route", "route": "player"})
+            call("player_command", {"action": "load", "path": str(media)})
+
+            def pipeline() -> dict:
+                return call("pipeline_json")
+
+            def native_presenting() -> dict | None:
+                report = pipeline()
+                video = report.get("video", {})
+                native = video.get("nativeEngine", {})
+                status = call("player_command", {"action": "status"})
+                if native.get("selected") and native.get("active"):
+                    return {"pipeline": report, "status": status}
+                if report.get("video", {}).get("lastRenderError") or native.get("fallbackReason"):
+                    return {"pipeline": report, "status": status}
+                return None
+
+            initial = wait_for(native_presenting, "native presentation", 25)
+            if not initial["pipeline"].get("video", {}).get("nativeEngine", {}).get("selected"):
+                raise AssertionError(f"Native playback did not reach presentation: {json.dumps(initial, sort_keys=True)}")
+            call("player_command", {"action": "tone_mapping", "curve": "bt.2446a"})
+            call("player_command", {"action": "gamut_mapping", "mode": "relative"})
+            tone_gamut_state = wait_for(
+                lambda: (snapshot if snapshot.get("video", {}).get("nativeEngine", {}).get("selected")
+                         else {"unexpectedFallback": snapshot}) if (snapshot := pipeline()) else None,
+                "native render settings remain selected after supported tone/gamut changes", 4)
+            if "unexpectedFallback" in tone_gamut_state:
+                raise AssertionError(f"Supported tone/gamut change left native playback: {json.dumps(tone_gamut_state, sort_keys=True)}")
+            current_status = call("player_command", {"action": "status"})
+            current_aspect = current_status.get("aspectMode")
+            call("player_command", {"action": "set_aspect_mode", "mode": current_aspect})
+            same_aspect_state = pipeline()
+            if not same_aspect_state.get("video", {}).get("nativeEngine", {}).get("selected"):
+                raise AssertionError(f"Unchanged aspect setting triggered fallback: {json.dumps(same_aspect_state, sort_keys=True)}")
+            if call("player_command", {"action": "pause"}).get("ok") is not True:
+                raise AssertionError("Could not pause native playback")
+            wait_for(lambda: pipeline().get("video", {}).get("nativeEngine", {}).get("playback", {}).get("paused"),
+                     "native pause", 5)
+            call("player_command", {"action": "seek", "position": 3.0})
+
+            def paused_seek_complete() -> dict | None:
+                report = pipeline()
+                video = report.get("video", {})
+                native = video.get("nativeEngine", {})
+                playback = native.get("playback", {})
+                if native.get("selected") and playback.get("paused") and abs(playback.get("position", -1) - 3.0) < 0.12:
+                    return report
+                return None
+
+            native_seek = wait_for(paused_seek_complete, "paused native seek to 3 seconds", 8)
+            native_position = native_seek["video"]["nativeEngine"]["playback"]["position"]
+            call("player_command", {"action": "set_aspect_mode", "mode": "fill"})
+            call("player_command", {"action": "set_sub_font", "value": "DejaVu Sans"})
+            call("player_command", {"action": "set_speed", "value": 1.25})
+
+            last_fallback_observation: dict = {}
+
+            def mpv_recovered() -> dict | None:
+                report = pipeline()
+                status = call("player_command", {"action": "status"})
+                video = report.get("video", {})
+                native = video.get("nativeEngine", {})
+                last_fallback_observation.clear()
+                last_fallback_observation.update({"video": video, "status": status})
+                if (not native.get("selected") and not native.get("transitionPending")
+                        and video.get("engine") == "libmpv_gl_interop"
+                        and video.get("sessionPhase") in ("paused", "playing")):
+                    return {"pipeline": report, "status": status}
+                return None
+
+            try:
+                recovered = wait_for(mpv_recovered, "mpv fallback session", 18)
+            except AssertionError as error:
+                raise AssertionError(f"{error}; last diagnostics: {json.dumps(last_fallback_observation, sort_keys=True)}")
+            status = recovered["status"]
+            status = wait_for(lambda: (current if current.get("hasVideoFrame") else None)
+                              if (current := call("player_command", {"action": "status"})) else None,
+                              "mpv rendered frame after fallback", 10)
+            video = recovered["pipeline"]["video"]
+            if not status.get("paused") or abs(status.get("position", -1) - native_position) > 0.8:
+                raise AssertionError(f"Fallback did not preserve paused seek position: native={native_position}, mpv={status}")
+            if "aspect mode" not in video["nativeEngine"].get("fallbackReason", ""):
+                raise AssertionError(f"Fallback reason was not retained: {video['nativeEngine']}")
+            if (status.get("aspectMode") != "fill" or status.get("subFont") != "DejaVu Sans"):
+                raise AssertionError(f"Queued mpv-only settings were not applied after fallback: {status}")
+            print(json.dumps({
+                "nativeInitiallyPresented": initial["pipeline"]["video"]["nativeEngine"]["playback"]["presentedFrames"],
+                "fallbackEngine": video["engine"],
+                "fallbackSessionPhase": video["sessionPhase"],
+                "hasVideoFrameAfterFallback": status["hasVideoFrame"],
+                "pausedAfterFallback": status["paused"],
+                "nativePositionBeforeFallback": native_position,
+                "positionAfterFallback": status["position"],
+                "fallbackReason": video["nativeEngine"]["fallbackReason"],
+            }, sort_keys=True))
+            return 0
+        except Exception as error:
+            log.flush()
+            log_path = directory / "player.log"
+            try:
+                detail = log_path.read_text(errors="replace")[-12000:]
+            except OSError:
+                detail = ""
+            print(f"{error}\nPlayer log tail:\n{detail}")
+            return 1
+        finally:
+            if app is not None and app.poll() is None:
+                app.terminate()
+                try:
+                    app.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    app.kill()
+                    app.wait(timeout=4)
+            if xvfb.poll() is None:
+                xvfb.terminate()
+                try:
+                    xvfb.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    xvfb.kill()
+                    xvfb.wait(timeout=3)
+            log.close()
+            xvfb_log.close()
+            os.close(display_reader)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

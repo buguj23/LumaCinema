@@ -336,11 +336,15 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             m_player->setAspectMode(params.value(QStringLiteral("mode")).toString());
         } else if (action == QStringLiteral("select_sub")) {
             m_player->selectSubtitleTrack(params.value(QStringLiteral("id")).toInt());
+        } else if (action == QStringLiteral("set_sub_font")) {
+            m_player->setSubFont(params.value(QStringLiteral("value")).toString());
         } else if (action == QStringLiteral("tone_mapping")) {
             const QString curve = params.contains(QStringLiteral("curve"))
                                       ? params.value(QStringLiteral("curve")).toString()
                                       : params.value(QStringLiteral("mode")).toString();
             m_player->setToneMapping(curve);
+        } else if (action == QStringLiteral("gamut_mapping")) {
+            m_player->setGamutMode(params.value(QStringLiteral("mode")).toString());
         } else if (action == QStringLiteral("direct_hdr")) {
             if (params.value(QStringLiteral("enabled")).toBool(true)) m_player->launchCinemaDirectHdr();
             else m_player->stopCinemaDirectHdr();
@@ -456,6 +460,9 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             {QStringLiteral("title"), m_player->mediaTitle()},
             {QStringLiteral("currentPath"), UrlSanitizer::redact(m_player->currentPath())},
             {QStringLiteral("activeSubtitleTrack"), m_player->activeSubtitleTrack()},
+            {QStringLiteral("shaderPreset"), m_player->shaderPreset()},
+            {QStringLiteral("aspectMode"), m_player->aspectMode()},
+            {QStringLiteral("subFont"), m_player->subFont()},
             {QStringLiteral("toneMode"), m_player->toneMode()},
             {QStringLiteral("toneLiftFactor"), m_player->toneLiftFactor()},
         };

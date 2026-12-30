@@ -46,12 +46,18 @@ struct NativePlaybackState {
     int64_t playlistEntry = -1;
     int fallbackAudio = -2;
     int fallbackSubtitle = -2;
+    int pendingAudioSelection = -2;
+    int pendingSubtitleSelection = -2;
     bool requested = false;
     bool selected = false;
     bool suppressMpv = false;
     bool startingMpv = false;
     bool startSeen = false;
     bool desiredPaused = false;
+    bool mpvContextReady = true;
+    bool fallbackRetryUsed = false;
+    double fallbackPosition = 0.0;
+    bool pauseAfterFallbackSeek = false;
 };
 
 }

@@ -639,6 +639,7 @@ private:
     bool deferNativeUnsupported(const QString &key, std::function<void()> action);
     bool filterNativeMpvEvent(const mpv_event &event);
     void nativeFallbackFileLoaded();
+    int mpvTrackIdForNativeStream(const QVariantList &tracks, int streamIndex) const;
     void refreshNativeMetadata();
     void applyNativeRenderSettings();
     std::unique_ptr<NativePlaybackState> m_native;

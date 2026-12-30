@@ -736,6 +736,9 @@ private:
 
     void freeMpvRenderContext() {
         if (!m_renderCtx) return;
+        if (m_bridge && m_bridge->emitter) {
+            m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyMpvContextReady(false); });
+        }
         mpv_render_context_set_update_callback(m_renderCtx, nullptr, nullptr);
         const bool needEglMakeCurrent = (!m_renderCtxIsSw && m_isVulkan && m_vkRing
                                          && !m_vkRing->isDeviceLost());
@@ -950,7 +953,10 @@ private:
             m_cbCtx = new CallbackContext{m_bridge};
             mpv_render_context_set_update_callback(m_renderCtx, onMpvRenderUpdate, m_cbCtx);
             if (m_bridge->emitter) {
-                m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyRenderReady(); });
+                m_bridge->emitter->post([](VideoViewportItem *item) {
+                    item->notifyRenderReady();
+                    item->notifyMpvContextReady(true);
+                });
             }
             return true;
         }
@@ -980,7 +986,10 @@ private:
             m_cbCtx = new CallbackContext{m_bridge};
             mpv_render_context_set_update_callback(m_renderCtx, onMpvRenderUpdate, m_cbCtx);
             if (m_bridge->emitter) {
-                m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyRenderReady(); });
+                m_bridge->emitter->post([](VideoViewportItem *item) {
+                    item->notifyRenderReady();
+                    item->notifyMpvContextReady(true);
+                });
             }
             return true;
         }
@@ -1523,6 +1532,14 @@ void VideoViewportItem::attachNativeBridge(std::shared_ptr<NativeVideoBridge> br
 void VideoViewportItem::setNativeProbeOnly(bool probeOnly) {
     m_bridge->probeOnly.store(probeOnly, std::memory_order_release);
     update();
+}
+
+void VideoViewportItem::setMpvContextReadyCallback(std::function<void(bool)> callback) {
+    m_mpvContextReadyCallback = std::move(callback);
+}
+
+void VideoViewportItem::notifyMpvContextReady(bool ready) {
+    if (m_mpvContextReadyCallback) m_mpvContextReadyCallback(ready);
 }
 
 void VideoViewportItem::setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints) {

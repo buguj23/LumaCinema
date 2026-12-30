@@ -907,6 +907,22 @@ void MpvPlayerController::attachViewport(QObject *viewportObj) {
         if (m_viewportItem) m_viewportItem->attachMpvHandle(m_mpv);
     });
     m_viewportItem->attachMpvHandle(m_mpv);
+    const QPointer<MpvPlayerController> owner(this);
+    m_viewportItem->setMpvContextReadyCallback([owner](bool ready) {
+        if (!owner || !owner->m_native) return;
+        owner->m_native->mpvContextReady = ready;
+        if (!ready && owner->m_viewportItem) owner->m_viewportItem->requestFrameUpdate();
+        if (ready && owner->m_native->startingMpv && owner->m_native->startSeen) {
+            const uint64_t generation = owner->m_native->generation;
+            QTimer::singleShot(0, owner, [owner, generation] {
+                if (!owner || !owner->m_native || generation != owner->m_session.generation()
+                    || !owner->m_native->startingMpv || !owner->m_native->startSeen) return;
+                const auto request = owner->m_session.request();
+                owner->loadMediaDirectToMpv(request, true, false);
+            });
+        }
+        if (ready) owner->continueNativeTransition();
+    });
     m_viewportItem->attachNativeBridge(m_native->bridge);
     if (m_viewportItem->renderReady()) {
         setRenderContextReady(true);
@@ -1777,13 +1793,26 @@ void MpvPlayerController::selectAudioTrack(int trackId) {
     if (nativePlaybackSelected()) {
         if (trackId < 0 || trackId > m_audioTracks.size()) return;
         const int stream = trackId == 0 ? -1 : m_audioTracks[trackId - 1].toMap().value(QStringLiteral("nativeStreamIndex")).toInt();
-        m_activeAudioTrack = trackId;
-        if (!m_native->engine->selectAudioTrack(stream))
+        if (!m_native->engine->selectAudioTrack(stream)) {
+            m_native->pendingAudioSelection = trackId;
             deferNativeUnsupported(QStringLiteral("audio track"), [this, trackId] { selectAudioTrack(trackId); });
+            return;
+        }
+        m_activeAudioTrack = trackId;
         emit tracksChanged();
         return;
     }
 #endif
+    if (trackId < 0 || trackId > m_audioTracks.size()) return;
+    if (nativeTransitionPending()) {
+        const int nativeStream = trackId == 0 ? -1
+            : m_audioTracks[trackId - 1].toMap().value(QStringLiteral("nativeStreamIndex")).toInt();
+        deferNativeUnsupported(QStringLiteral("audio track"), [this, nativeStream] {
+            selectAudioTrack(nativeStream < 0 ? 0 : mpvTrackIdForNativeStream(m_audioTracks, nativeStream));
+        });
+        return;
+    }
+    if (trackId == m_activeAudioTrack) return;
     if (deferNativeUnsupported(QStringLiteral("audio track"), [this, trackId] { selectAudioTrack(trackId); })) return;
     if (m_directHdrActive) {
         if (trackId <= 0) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("aid"), QStringLiteral("no")});
@@ -1794,6 +1823,7 @@ void MpvPlayerController::selectAudioTrack(int trackId) {
         return;
     }
     if (!m_mpv) return;
+    m_activeAudioTrack = std::max(0, trackId);
     const QByteArray idStr = trackId <= 0 ? QByteArray("no") : QByteArray::number(trackId);
     mpv_set_property_string(m_mpv, "aid", idStr.constData());
     if (trackId <= 0) {
@@ -1808,13 +1838,26 @@ void MpvPlayerController::selectSubtitleTrack(int trackId) {
     if (nativePlaybackSelected()) {
         if (trackId < 0 || trackId > m_subtitleTracks.size()) return;
         const int stream = trackId == 0 ? -1 : m_subtitleTracks[trackId - 1].toMap().value(QStringLiteral("nativeStreamIndex")).toInt();
-        m_activeSubtitleTrack = trackId;
-        if (!m_native->engine->selectSubtitleTrack(stream))
+        if (!m_native->engine->selectSubtitleTrack(stream)) {
+            m_native->pendingSubtitleSelection = trackId;
             deferNativeUnsupported(QStringLiteral("subtitle track"), [this, trackId] { selectSubtitleTrack(trackId); });
+            return;
+        }
+        m_activeSubtitleTrack = trackId;
         emit tracksChanged();
         return;
     }
 #endif
+    if (trackId < 0 || trackId > m_subtitleTracks.size()) return;
+    if (nativeTransitionPending()) {
+        const int nativeStream = trackId == 0 ? -1
+            : m_subtitleTracks[trackId - 1].toMap().value(QStringLiteral("nativeStreamIndex")).toInt();
+        deferNativeUnsupported(QStringLiteral("subtitle track"), [this, nativeStream] {
+            selectSubtitleTrack(nativeStream < 0 ? 0 : mpvTrackIdForNativeStream(m_subtitleTracks, nativeStream));
+        });
+        return;
+    }
+    if (trackId == m_activeSubtitleTrack) return;
     if (deferNativeUnsupported(QStringLiteral("subtitle track"), [this, trackId] { selectSubtitleTrack(trackId); })) return;
     if (m_directHdrActive) {
         if (trackId <= 0) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sid"), QStringLiteral("no")});
@@ -1825,6 +1868,7 @@ void MpvPlayerController::selectSubtitleTrack(int trackId) {
         return;
     }
     if (!m_mpv) return;
+    m_activeSubtitleTrack = std::max(0, trackId);
     const QByteArray idStr = trackId <= 0 ? QByteArray("no") : QByteArray::number(trackId);
     mpv_set_property_string(m_mpv, "sid", idStr.constData());
     if (trackId <= 0) {
@@ -1877,6 +1921,7 @@ void MpvPlayerController::addExternalSubtitle(const QString &path) {
 void MpvPlayerController::setSubDelay(double sec) {
     const double clamped = std::clamp(sec, -30.0, 30.0);
     if (qFuzzyCompare(m_subDelay + 100.0, clamped + 100.0)) return;
+    if (deferNativeUnsupported(QStringLiteral("subtitle timing offset"), [this, clamped] { setSubDelay(clamped); })) return;
     m_subDelay = clamped;
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-delay"), m_subDelay});
@@ -1892,6 +1937,7 @@ void MpvPlayerController::adjustSubDelay(double delta) { setSubDelay(m_subDelay 
 void MpvPlayerController::setAudioDelay(double sec) {
     const double clamped = std::clamp(sec, -10.0, 10.0);
     if (qFuzzyCompare(m_audioDelay + 100.0, clamped + 100.0)) return;
+    if (deferNativeUnsupported(QStringLiteral("audio timing offset"), [this, clamped] { setAudioDelay(clamped); })) return;
     m_audioDelay = clamped;
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-delay"), m_audioDelay});
@@ -1907,6 +1953,7 @@ void MpvPlayerController::adjustAudioDelay(double delta) { setAudioDelay(m_audio
 void MpvPlayerController::setSubScale(double scale) {
     const double clamped = std::clamp(scale, 0.4, 2.5);
     if (qFuzzyCompare(m_subScale, clamped)) return;
+    if (deferNativeUnsupported(QStringLiteral("subtitle scale"), [this, clamped] { setSubScale(clamped); })) return;
     m_subScale = clamped;
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-scale"), m_subScale});
@@ -1920,6 +1967,7 @@ void MpvPlayerController::setSubScale(double scale) {
 void MpvPlayerController::setSubPos(int pos) {
     const int clamped = std::clamp(pos, 10, 100);
     if (m_subPos == clamped) return;
+    if (deferNativeUnsupported(QStringLiteral("subtitle position"), [this, clamped] { setSubPos(clamped); })) return;
     m_subPos = clamped;
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-pos"), m_subPos});
@@ -1932,14 +1980,17 @@ void MpvPlayerController::setSubPos(int pos) {
 
 void MpvPlayerController::setSubFont(const QString &fontFamily) {
     if (m_subFont == fontFamily) return;
+    if (deferNativeUnsupported(QStringLiteral("subtitle font"), [this, fontFamily] { setSubFont(fontFamily); })) return;
     m_subFont = fontFamily;
     applySubtitleStyle();
     emit timingOffsetChanged();
 }
 
 void MpvPlayerController::setSubColor(const QString &hexColor) {
-    if (m_subColor == hexColor || hexColor.trimmed().isEmpty()) return;
-    m_subColor = hexColor.trimmed();
+    const QString normalized = hexColor.trimmed();
+    if (m_subColor == normalized || normalized.isEmpty()) return;
+    if (deferNativeUnsupported(QStringLiteral("subtitle color"), [this, normalized] { setSubColor(normalized); })) return;
+    m_subColor = normalized;
     applySubtitleStyle();
     emit timingOffsetChanged();
 }
@@ -1947,6 +1998,7 @@ void MpvPlayerController::setSubColor(const QString &hexColor) {
 void MpvPlayerController::setSubBorderSize(double px) {
     const double clamped = std::clamp(px, 0.0, 6.0);
     if (qFuzzyCompare(m_subBorderSize + 1.0, clamped + 1.0)) return;
+    if (deferNativeUnsupported(QStringLiteral("subtitle border style"), [this, clamped] { setSubBorderSize(clamped); })) return;
     m_subBorderSize = clamped;
     applySubtitleStyle();
     emit timingOffsetChanged();
@@ -1955,6 +2007,7 @@ void MpvPlayerController::setSubBorderSize(double px) {
 void MpvPlayerController::setSubBgOpacity(double opacity) {
     const double clamped = std::clamp(opacity, 0.0, 0.9);
     if (qFuzzyCompare(m_subBgOpacity + 1.0, clamped + 1.0)) return;
+    if (deferNativeUnsupported(QStringLiteral("subtitle background style"), [this, clamped] { setSubBgOpacity(clamped); })) return;
     m_subBgOpacity = clamped;
     applySubtitleStyle();
     emit timingOffsetChanged();
@@ -1962,6 +2015,7 @@ void MpvPlayerController::setSubBgOpacity(double opacity) {
 
 void MpvPlayerController::setSubAssPreserve(bool preserve) {
     if (m_subAssPreserve == preserve) return;
+    if (deferNativeUnsupported(QStringLiteral("ASS subtitle style override"), [this, preserve] { setSubAssPreserve(preserve); })) return;
     m_subAssPreserve = preserve;
     applySubtitleStyle();
     emit timingOffsetChanged();
@@ -1970,6 +2024,7 @@ void MpvPlayerController::setSubAssPreserve(bool preserve) {
 
 void MpvPlayerController::setSecondarySubPos(const QString &posMode) {
     if (m_secondarySubPos == posMode) return;
+    if (deferNativeUnsupported(QStringLiteral("secondary subtitle position"), [this, posMode] { setSecondarySubPos(posMode); })) return;
     m_secondarySubPos = posMode;
     applySubtitleStyle();
     emit timingOffsetChanged();
@@ -1984,6 +2039,7 @@ void MpvPlayerController::setSeekStepSec(int sec) {
 
 void MpvPlayerController::setAspectMode(const QString &mode) {
     if (m_aspectMode == mode) return;
+    if (deferNativeUnsupported(QStringLiteral("aspect mode"), [this, mode] { setAspectMode(mode); })) return;
     m_aspectMode = mode;
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("keepaspect"), mode != QStringLiteral("stretch")});
@@ -2019,6 +2075,7 @@ void MpvPlayerController::setAspectMode(const QString &mode) {
 void MpvPlayerController::setVideoZoom(double zoom) {
     const double clamped = std::clamp(zoom, -0.5, 1.5);
     if (qFuzzyCompare(m_videoZoom + 2.0, clamped + 2.0)) return;
+    if (deferNativeUnsupported(QStringLiteral("video zoom"), [this, clamped] { setVideoZoom(clamped); })) return;
     m_videoZoom = clamped;
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-zoom"), m_videoZoom});
@@ -2032,6 +2089,7 @@ void MpvPlayerController::setVideoZoom(double zoom) {
 void MpvPlayerController::setVideoRotate(int deg) {
     const int norm = ((deg % 360) + 360) % 360;
     if (m_videoRotate == norm) return;
+    if (deferNativeUnsupported(QStringLiteral("video rotation"), [this, norm] { setVideoRotate(norm); })) return;
     m_videoRotate = norm;
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-rotate"), m_videoRotate});
@@ -2063,6 +2121,7 @@ void MpvPlayerController::setScreenshotDir(const QString &dir) {
 
 void MpvPlayerController::setDeinterlace(bool enabled) {
     if (m_deinterlace == enabled) return;
+    if (enabled && deferNativeUnsupported(QStringLiteral("deinterlacing"), [this, enabled] { setDeinterlace(enabled); })) return;
     m_deinterlace = enabled;
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("deinterlace"), enabled ? QStringLiteral("yes") : QStringLiteral("no")});
@@ -2076,6 +2135,7 @@ void MpvPlayerController::setDeinterlace(bool enabled) {
 void MpvPlayerController::setBrightness(int v) {
     const int c = std::clamp(v, -100, 100);
     if (m_brightness == c) return;
+    if (deferNativeUnsupported(QStringLiteral("brightness adjustment"), [this, c] { setBrightness(c); })) return;
     m_brightness = c;
     if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("brightness"), c});
     else if (m_mpv) mpv_set_property_string(m_mpv, "brightness", QByteArray::number(c).constData());
@@ -2085,6 +2145,7 @@ void MpvPlayerController::setBrightness(int v) {
 void MpvPlayerController::setContrast(int v) {
     const int c = std::clamp(v, -100, 100);
     if (m_contrast == c) return;
+    if (deferNativeUnsupported(QStringLiteral("contrast adjustment"), [this, c] { setContrast(c); })) return;
     m_contrast = c;
     if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("contrast"), c});
     else if (m_mpv) mpv_set_property_string(m_mpv, "contrast", QByteArray::number(c).constData());
@@ -2094,6 +2155,7 @@ void MpvPlayerController::setContrast(int v) {
 void MpvPlayerController::setSaturation(int v) {
     const int c = std::clamp(v, -100, 100);
     if (m_saturation == c) return;
+    if (deferNativeUnsupported(QStringLiteral("saturation adjustment"), [this, c] { setSaturation(c); })) return;
     m_saturation = c;
     if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("saturation"), c});
     else if (m_mpv) mpv_set_property_string(m_mpv, "saturation", QByteArray::number(c).constData());
@@ -2103,6 +2165,7 @@ void MpvPlayerController::setSaturation(int v) {
 void MpvPlayerController::setHue(int v) {
     const int c = std::clamp(v, -100, 100);
     if (m_hue == c) return;
+    if (deferNativeUnsupported(QStringLiteral("hue adjustment"), [this, c] { setHue(c); })) return;
     m_hue = c;
     if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hue"), c});
     else if (m_mpv) mpv_set_property_string(m_mpv, "hue", QByteArray::number(c).constData());
@@ -2112,6 +2175,7 @@ void MpvPlayerController::setHue(int v) {
 void MpvPlayerController::setGammaAdjust(int v) {
     const int c = std::clamp(v, -100, 100);
     if (m_gammaAdjust == c) return;
+    if (deferNativeUnsupported(QStringLiteral("gamma adjustment"), [this, c] { setGammaAdjust(c); })) return;
     m_gammaAdjust = c;
     if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("gamma"), c});
     else if (m_mpv) mpv_set_property_string(m_mpv, "gamma", QByteArray::number(c).constData());
@@ -2152,6 +2216,7 @@ void MpvPlayerController::frameStepBackward() {
 void MpvPlayerController::setSubCodepage(const QString &cp) {
     const QString clean = cp.trimmed().isEmpty() ? QStringLiteral("auto") : cp.trimmed();
     if (m_subCodepage == clean) return;
+    if (deferNativeUnsupported(QStringLiteral("subtitle codepage"), [this, clean] { setSubCodepage(clean); })) return;
     m_subCodepage = clean;
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-codepage"), m_subCodepage});
@@ -2167,6 +2232,7 @@ void MpvPlayerController::setSubCodepage(const QString &cp) {
 void MpvPlayerController::setPreferredAudioLang(const QString &langs) {
     const QString clean = langs.trimmed().isEmpty() ? QStringLiteral("ja,jpn,zh,chi,en,eng") : langs.trimmed();
     if (m_preferredAudioLang == clean) return;
+    if (deferNativeUnsupported(QStringLiteral("preferred audio language"), [this, clean] { setPreferredAudioLang(clean); })) return;
     m_preferredAudioLang = clean;
     if (m_mpv) mpv_set_property_string(m_mpv, "alang", m_preferredAudioLang.toUtf8().constData());
     emit audioStateChanged();
@@ -2175,6 +2241,7 @@ void MpvPlayerController::setPreferredAudioLang(const QString &langs) {
 void MpvPlayerController::setPreferredSubLang(const QString &langs) {
     const QString clean = langs.trimmed().isEmpty() ? QStringLiteral("zh,chi,chs,cht,zho,en,eng") : langs.trimmed();
     if (m_preferredSubLang == clean) return;
+    if (deferNativeUnsupported(QStringLiteral("preferred subtitle language"), [this, clean] { setPreferredSubLang(clean); })) return;
     m_preferredSubLang = clean;
     if (m_mpv) mpv_set_property_string(m_mpv, "slang", m_preferredSubLang.toUtf8().constData());
     emit timingOffsetChanged();
@@ -2611,6 +2678,14 @@ void MpvPlayerController::stopDirectPlayback(bool waitSynchronously) {
 }
 
 void MpvPlayerController::applyCinemaToneCurve() {
+    if (nativePlaybackSelected()) {
+        if (m_toneMode != QLatin1String("standard")) {
+            requestNativeFallback(QStringLiteral("tone detail mode requires mpv"));
+        } else {
+            applyNativeRenderSettings();
+        }
+        return;
+    }
     const double knee = (m_toneMode == QStringLiteral("detail")) ? 1.6 : 1.0;
     const double contrast = (m_toneMode == QStringLiteral("detail")) ? 0.3 : 0.0;
     if (m_directHdrActive) {
@@ -3130,6 +3205,8 @@ void MpvPlayerController::setToneMode(const QString &mode) {
         norm = QStringLiteral("standard");
     }
     if (m_toneMode == norm) return;
+    if (norm != QLatin1String("standard") && norm != QLatin1String("detail")
+        && deferNativeUnsupported(QStringLiteral("tone detail mode"), [this, norm] { setToneMode(norm); })) return;
     m_toneMode = norm;
     applyCinemaToneCurve();
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
@@ -3137,15 +3214,23 @@ void MpvPlayerController::setToneMode(const QString &mode) {
 }
 
 void MpvPlayerController::setToneMapping(const QString &curve) {
-    if (m_toneMapping == curve) return;
-    m_toneMapping = curve;
+    const QString normalized = curve.trimmed().toLower();
+    static const QSet<QString> allowed{QStringLiteral("bt.2390"), QStringLiteral("bt.2446a"),
+        QStringLiteral("spline"), QStringLiteral("st2094-40")};
+    const QString next = allowed.contains(normalized) ? normalized : QStringLiteral("spline");
+    if (m_toneMapping == next) return;
+    m_toneMapping = next;
     applyCinemaToneCurve();
     emit enhanceChanged();
 }
 
 void MpvPlayerController::setGamutMode(const QString &mode) {
-    if (m_gamutMode == mode) return;
-    m_gamutMode = mode;
+    const QString normalized = mode.trimmed().toLower();
+    static const QSet<QString> allowed{QStringLiteral("perceptual"), QStringLiteral("relative"),
+        QStringLiteral("saturation"), QStringLiteral("clip")};
+    const QString next = allowed.contains(normalized) ? normalized : QStringLiteral("perceptual");
+    if (m_gamutMode == next) return;
+    m_gamutMode = next;
     applyCinemaToneCurve();
     emit enhanceChanged();
     emit colorManagementChanged();
@@ -3220,7 +3305,12 @@ QString MpvPlayerController::colorPipelineSummary() const {
 }
 
 void MpvPlayerController::applyColorManagement() {
-    if (nativePlaybackSelected()) { applyNativeRenderSettings(); return; }
+    if (nativePlaybackSelected()) {
+        const QString incompatibility = nativeCompatibilityReason(m_session.request());
+        if (!incompatibility.isEmpty()) requestNativeFallback(incompatibility);
+        else applyNativeRenderSettings();
+        return;
+    }
     m_lastColorDecision = computeColorDecision(/*surfaceSupportsHdr=*/m_directHdrActive);
     const QString &csHint = m_lastColorDecision.targetColorspaceHint;
     const QString &iccProfile = m_lastColorDecision.iccProfilePath;
@@ -3254,6 +3344,7 @@ void MpvPlayerController::setDisplayColorMode(const QString &mode) {
         norm = QStringLiteral("auto");
     }
     if (m_displayColorMode == norm) return;
+    if (deferNativeUnsupported(QStringLiteral("display color mode"), [this, norm] { setDisplayColorMode(norm); })) return;
     m_displayColorMode = norm;
     applyColorManagement();
     emit colorManagementChanged();
@@ -3266,6 +3357,7 @@ void MpvPlayerController::setDisplayPrimaries(const QString &prim) {
     };
     const QString norm = kAllowed.contains(prim) ? prim : QStringLiteral("auto");
     if (m_displayPrimaries == norm) return;
+    if (deferNativeUnsupported(QStringLiteral("display primaries"), [this, norm] { setDisplayPrimaries(norm); })) return;
     m_displayPrimaries = norm;
     applyColorManagement();
     emit colorManagementChanged();
@@ -3278,6 +3370,7 @@ void MpvPlayerController::setDisplayTrc(const QString &trc) {
     };
     const QString norm = kAllowed.contains(trc) ? trc : QStringLiteral("auto");
     if (m_displayTrc == norm) return;
+    if (deferNativeUnsupported(QStringLiteral("display transfer function"), [this, norm] { setDisplayTrc(norm); })) return;
     m_displayTrc = norm;
     applyColorManagement();
     emit colorManagementChanged();
@@ -3289,6 +3382,7 @@ void MpvPlayerController::setCustomIccPath(const QString &path) {
         clean = QUrl(clean).toLocalFile();
     }
     if (m_customIccPath == clean) return;
+    if (deferNativeUnsupported(QStringLiteral("custom display ICC profile"), [this, clean] { setCustomIccPath(clean); })) return;
     m_customIccPath = clean;
     applyColorManagement();
     emit colorManagementChanged();
@@ -3300,6 +3394,7 @@ void MpvPlayerController::setFilmGamutMode(const QString &mode) {
         norm = QStringLiteral("reference");
     }
     if (m_filmGamutMode == norm) return;
+    if (deferNativeUnsupported(QStringLiteral("film gamut mode"), [this, norm] { setFilmGamutMode(norm); })) return;
     m_filmGamutMode = norm;
     applyColorManagement();
     emit colorManagementChanged();
@@ -3318,6 +3413,7 @@ void MpvPlayerController::setSourcePrimariesOverride(const QString &prim) {
     };
     const QString norm = kAllowed.contains(prim) ? prim : QStringLiteral("auto");
     if (m_sourcePrimariesOverride == norm) return;
+    if (deferNativeUnsupported(QStringLiteral("source primaries override"), [this, norm] { setSourcePrimariesOverride(norm); })) return;
     m_sourcePrimariesOverride = norm;
     applyColorManagement();
     emit colorManagementChanged();
@@ -3339,6 +3435,27 @@ void MpvPlayerController::setShaderPreset(const QString &preset) {
         norm = QStringLiteral("none");
     }
     if (m_shaderPreset == norm) return;
+    if (nativePlaybackSelected() || nativeTransitionPending()) {
+        QStringList shaderPaths = resolvePresetShaderPaths(m_vulkan && m_vulkan->dp4aSupported());
+        for (const QString &path : resolveActiveCustomShaderPaths()) {
+            if (!shaderPaths.contains(path)) shaderPaths.append(path);
+        }
+        size_t totalBytes = 0;
+        for (const QString &path : shaderPaths) {
+            const QFileInfo info(path);
+            if (!info.isFile() || !info.isReadable() || info.size() > 1024 * 1024) {
+                deferNativeUnsupported(QStringLiteral("shader preset unsupported by native engine"),
+                    [this, norm] { setShaderPreset(norm); });
+                return;
+            }
+            totalBytes += static_cast<size_t>(info.size());
+        }
+        if (shaderPaths.size() > 16 || totalBytes > 4 * 1024 * 1024) {
+            deferNativeUnsupported(QStringLiteral("shader preset exceeds native budget"),
+                [this, norm] { setShaderPreset(norm); });
+            return;
+        }
+    }
     m_shaderPreset = norm;
     applyShaderPreset();
     emit enhanceChanged();
@@ -3375,6 +3492,8 @@ void MpvPlayerController::setInterpolationMode(const QString &mode) {
         norm = QStringLiteral("oversample");
     }
     if (m_interpolationMode == norm) return;
+    if (norm != QLatin1String("off")
+        && deferNativeUnsupported(QStringLiteral("frame interpolation"), [this, norm] { setInterpolationMode(norm); })) return;
     m_interpolationMode = norm;
     applyInterpolationMode();
     emit enhanceChanged();
@@ -3396,6 +3515,7 @@ void MpvPlayerController::setInterpolationMode(const QString &mode) {
 void MpvPlayerController::setHdrAnalysisMode(int mode) {
     mode = std::clamp(mode, 0, 3);
     if (m_hdrAnalysisMode == mode) return;
+    if (mode != 0 && deferNativeUnsupported(QStringLiteral("HDR analysis overlay"), [this, mode] { setHdrAnalysisMode(mode); })) return;
     m_hdrAnalysisMode = mode;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -3403,6 +3523,7 @@ void MpvPlayerController::setHdrAnalysisMode(int mode) {
 
 void MpvPlayerController::setAbSplitEnabled(bool enabled) {
     if (m_abSplitEnabled == enabled) return;
+    if (enabled && deferNativeUnsupported(QStringLiteral("A/B comparison view"), [this, enabled] { setAbSplitEnabled(enabled); })) return;
     m_abSplitEnabled = enabled;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -3410,6 +3531,7 @@ void MpvPlayerController::setAbSplitEnabled(bool enabled) {
 
 void MpvPlayerController::setAbSplitPos(double pos) {
     pos = std::clamp(pos, 0.05, 0.95);
+    if (m_abSplitEnabled && deferNativeUnsupported(QStringLiteral("A/B comparison view"), [this, pos] { setAbSplitPos(pos); })) return;
     if (qFuzzyCompare(m_abSplitPos, pos)) return;
     m_abSplitPos = pos;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
@@ -3418,6 +3540,7 @@ void MpvPlayerController::setAbSplitPos(double pos) {
 
 void MpvPlayerController::setEnhanceEnabled(bool enabled) {
     if (m_enhanceEnabled == enabled) return;
+    if (enabled && deferNativeUnsupported(QStringLiteral("enhancement controls"), [this, enabled] { setEnhanceEnabled(enabled); })) return;
     m_enhanceEnabled = enabled;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -3426,6 +3549,7 @@ void MpvPlayerController::setEnhanceEnabled(bool enabled) {
 void MpvPlayerController::setEnhanceStrength(double strength) {
     strength = std::clamp(strength, 0.0, 1.0);
     if (qFuzzyCompare(m_enhanceStrength, strength)) return;
+    if (m_enhanceEnabled && deferNativeUnsupported(QStringLiteral("enhancement strength"), [this, strength] { setEnhanceStrength(strength); })) return;
     m_enhanceStrength = strength;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -3433,6 +3557,7 @@ void MpvPlayerController::setEnhanceStrength(double strength) {
 
 void MpvPlayerController::setSdrToHdrEnabled(bool enabled) {
     if (m_sdrToHdrEnabled == enabled) return;
+    if (enabled && deferNativeUnsupported(QStringLiteral("SDR-to-HDR output"), [this, enabled] { setSdrToHdrEnabled(enabled); })) return;
     m_sdrToHdrEnabled = enabled;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     if (m_directHdrActive && !m_mediaInfo.value(QStringLiteral("isHdr")).toBool()) {
@@ -3444,6 +3569,7 @@ void MpvPlayerController::setSdrToHdrEnabled(bool enabled) {
 void MpvPlayerController::setSdrToHdrPeak(int nits) {
     nits = std::clamp(nits, 200, 1000);
     if (m_sdrToHdrPeak == nits) return;
+    if (m_sdrToHdrEnabled && deferNativeUnsupported(QStringLiteral("SDR-to-HDR peak level"), [this, nits] { setSdrToHdrPeak(nits); })) return;
     m_sdrToHdrPeak = nits;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -3452,6 +3578,10 @@ void MpvPlayerController::setSdrToHdrPeak(int nits) {
 void MpvPlayerController::setHdrSaturation(int pct) {
     pct = std::clamp(pct, 0, 30);
     if (m_hdrSaturation == pct) return;
+    if (pct != 0 && (nativePlaybackSelected() || nativeTransitionPending())
+        && deferNativeUnsupported(QStringLiteral("HDR saturation control"), [this, pct] { setHdrSaturation(pct); })) return;
+    if ((m_displayTrc == QLatin1String("pq") || m_displayTrc == QLatin1String("hlg"))
+        && deferNativeUnsupported(QStringLiteral("HDR saturation control"), [this, pct] { setHdrSaturation(pct); })) return;
     m_hdrSaturation = pct;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -3459,6 +3589,9 @@ void MpvPlayerController::setHdrSaturation(int pct) {
 
 void MpvPlayerController::setHdrSubtitleDim(bool enabled) {
     if (m_hdrSubtitleDim == enabled) return;
+    if (nativePlaybackSelected() || nativeTransitionPending()) {
+        if (deferNativeUnsupported(QStringLiteral("HDR subtitle peak"), [this, enabled] { setHdrSubtitleDim(enabled); })) return;
+    }
     m_hdrSubtitleDim = enabled;
     applySubtitleStyle();
     emit enhanceChanged();
@@ -3466,6 +3599,7 @@ void MpvPlayerController::setHdrSubtitleDim(bool enabled) {
 
 void MpvPlayerController::setSdrEscapeOverride(bool enabled) {
     if (m_sdrEscapeOverride == enabled) return;
+    if (enabled && deferNativeUnsupported(QStringLiteral("SDR escape override"), [this, enabled] { setSdrEscapeOverride(enabled); })) return;
     m_sdrEscapeOverride = enabled;
     applyColorManagement();
     emit colorManagementChanged();
@@ -3945,6 +4079,14 @@ void MpvPlayerController::drainMpvEvents() {
         case MPV_EVENT_VIDEO_RECONFIG:
         case MPV_EVENT_AUDIO_RECONFIG:
         case MPV_EVENT_PLAYBACK_RESTART: {
+            if (m_native && m_native->pauseAfterFallbackSeek
+                && ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+                m_native->pauseAfterFallbackSeek = false;
+                int pause = 1;
+                mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause);
+                m_paused = true;
+                m_session.setPhase(PlaybackSession::Phase::Paused);
+            }
             if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART && m_seekPending) {
                 m_seekPending = false;
                 if (m_seekPendingGuardTimer) m_seekPendingGuardTimer->stop();
@@ -3962,6 +4104,7 @@ void MpvPlayerController::drainMpvEvents() {
             break;
         }
         case MPV_EVENT_END_FILE: {
+            if (m_native && m_native->suppressMpv) break;
             if (m_session.phase() == PlaybackSession::Phase::Resolving) break;
             if (m_seekPending) {
                 m_seekPending = false;
