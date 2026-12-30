@@ -140,50 +140,59 @@ impl HttpByteSource {
         let mut etag: Option<String> = None;
         let mut need_range_probe = true;
 
-        if let Ok(resp) = client
+        match client
             .head(&self.url)
             .headers(self.headers.clone())
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()
             .await
         {
-            let status = resp.status();
-            if status.is_success() {
-                validate_identity_encoding(&resp)?;
-                if let Some(cl) = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    validate_identity_encoding(&resp)?;
+                    if let Some(cl) = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                    {
+                        total_size = Some(cl);
+                    }
+                    if let Some(ct) = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        content_type = ct.trim().to_string();
+                    }
+                    if let Some(ar) = resp
+                        .headers()
+                        .get(reqwest::header::ACCEPT_RANGES)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        supports_ranges = ar.to_ascii_lowercase().contains("bytes");
+                    }
+                    if let Some(et) = resp
+                        .headers()
+                        .get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        etag = Some(et.trim().to_string());
+                    }
+                    if total_size.is_some() && supports_ranges {
+                        need_range_probe = false;
+                    }
+                } else if status.as_u16() == 401 || status.as_u16() == 403 || status.as_u16() == 404
                 {
-                    total_size = Some(cl);
+                    return Err(format!("远程媒体请求失败: HTTP {status}"));
                 }
-                if let Some(ct) = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    content_type = ct.trim().to_string();
+            }
+            Err(err) => {
+                let sanitized = err.without_url().to_string();
+                if sanitized.contains("Blocked SSRF") || sanitized.contains("Blocked redirect") {
+                    return Err(format!("远程媒体安全校验失败: {sanitized}"));
                 }
-                if let Some(ar) = resp
-                    .headers()
-                    .get(reqwest::header::ACCEPT_RANGES)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    supports_ranges = ar.to_ascii_lowercase().contains("bytes");
-                }
-                if let Some(et) = resp
-                    .headers()
-                    .get(reqwest::header::ETAG)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    etag = Some(et.trim().to_string());
-                }
-                if total_size.is_some() && supports_ranges {
-                    need_range_probe = false;
-                }
-            } else if status.as_u16() == 401 || status.as_u16() == 403 || status.as_u16() == 404 {
-                return Err(format!("远程媒体请求失败: HTTP {status}"));
             }
         }
 

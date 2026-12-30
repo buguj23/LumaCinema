@@ -1,10 +1,147 @@
+use crate::media_io::memory_budget::CacheMemoryBudget;
 use std::ffi::{CStr, c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DECODE_DIM: usize = 8192;
 const MAX_DECODE_PIXELS: usize = 33_554_432;
+const MAX_IMAGE_DECODE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+const MIN_HOST_IMAGE_DECODE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImageDecodeMemoryStats {
+    pub budget_bytes: usize,
+    pub in_flight_bytes: usize,
+    pub peak_bytes: usize,
+    pub active_decodes: usize,
+    pub rejected_count: u64,
+}
+
+struct ImageDecodeBudgetTracker {
+    budget_bytes: usize,
+    in_flight_bytes: AtomicUsize,
+    peak_bytes: AtomicUsize,
+    active_decodes: AtomicUsize,
+    rejected_count: AtomicU64,
+}
+
+impl ImageDecodeBudgetTracker {
+    fn from_system_budget(mem: CacheMemoryBudget) -> Self {
+        let host_budget = mem
+            .host_available_bytes
+            .map(|avail| (avail / 16).min(MAX_IMAGE_DECODE_BUDGET_BYTES as u64) as usize)
+            .unwrap_or(MAX_IMAGE_DECODE_BUDGET_BYTES)
+            .clamp(
+                MIN_HOST_IMAGE_DECODE_BUDGET_BYTES,
+                MAX_IMAGE_DECODE_BUDGET_BYTES,
+            );
+        let mut budget = mem
+            .cgroup_headroom_bytes
+            .map(|avail| {
+                host_budget.min((avail / 4).min(MAX_IMAGE_DECODE_BUDGET_BYTES as u64) as usize)
+            })
+            .unwrap_or(host_budget);
+        if let Some(cgroup_limit) = mem.cgroup_limit_bytes {
+            budget =
+                budget.min((cgroup_limit / 4).min(MAX_IMAGE_DECODE_BUDGET_BYTES as u64) as usize);
+        }
+        Self::with_budget(budget)
+    }
+
+    fn with_budget(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            in_flight_bytes: AtomicUsize::new(0),
+            peak_bytes: AtomicUsize::new(0),
+            active_decodes: AtomicUsize::new(0),
+            rejected_count: AtomicU64::new(0),
+        }
+    }
+
+    fn try_reserve(&self, bytes: usize) -> Option<ImageDecodeReservation<'_>> {
+        if bytes == 0 {
+            return Some(ImageDecodeReservation {
+                tracker: self,
+                bytes: 0,
+            });
+        }
+        let mut current = self.in_flight_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                self.rejected_count.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            if next > self.budget_bytes {
+                self.rejected_count.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            match self.in_flight_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.active_decodes.fetch_add(1, Ordering::AcqRel);
+                    let mut peak = self.peak_bytes.load(Ordering::Relaxed);
+                    while next > peak {
+                        match self.peak_bytes.compare_exchange_weak(
+                            peak,
+                            next,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => peak = actual,
+                        }
+                    }
+                    return Some(ImageDecodeReservation {
+                        tracker: self,
+                        bytes,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn stats(&self) -> ImageDecodeMemoryStats {
+        ImageDecodeMemoryStats {
+            budget_bytes: self.budget_bytes,
+            in_flight_bytes: self.in_flight_bytes.load(Ordering::Acquire),
+            peak_bytes: self.peak_bytes.load(Ordering::Acquire),
+            active_decodes: self.active_decodes.load(Ordering::Acquire),
+            rejected_count: self.rejected_count.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct ImageDecodeReservation<'a> {
+    tracker: &'a ImageDecodeBudgetTracker,
+    bytes: usize,
+}
+
+impl Drop for ImageDecodeReservation<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.tracker
+                .in_flight_bytes
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+            self.tracker.active_decodes.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn global_image_decode_tracker() -> &'static ImageDecodeBudgetTracker {
+    static TRACKER: OnceLock<ImageDecodeBudgetTracker> = OnceLock::new();
+    TRACKER.get_or_init(|| ImageDecodeBudgetTracker::from_system_budget(CacheMemoryBudget::probe()))
+}
+
+pub fn image_decode_memory_stats() -> ImageDecodeMemoryStats {
+    global_image_decode_tracker().stats()
+}
 
 /// Pure in-process image decoder returning a downsampled RGB24 buffer of size `target_w * target_h * 3`.
 /// Supports JPEG (`libturbojpeg` with hardware SIMD IDCT scaling, <0.5 ms), PNG (`libpng16`),
@@ -21,6 +158,7 @@ pub fn decode_image_to_small_rgb24(
     if !meta.is_file() || meta.len() < 12 || meta.len() > MAX_IMAGE_FILE_BYTES {
         return None;
     }
+    let _file_budget = global_image_decode_tracker().try_reserve(meta.len() as usize)?;
     let data = std::fs::read(path).ok()?;
     decode_bytes_to_small_rgb24(&data, target_w, target_h)
 }
@@ -55,6 +193,7 @@ struct DecodedRgb {
     width: usize,
     height: usize,
     rgb: Vec<u8>,
+    _budget: ImageDecodeReservation<'static>,
 }
 
 fn area_downsample_rgb24(
@@ -293,7 +432,9 @@ fn decode_jpeg_rgb(data: &[u8], min_w: usize, min_h: usize) -> Option<DecodedRgb
     if out_w == 0 || out_h == 0 || out_w.saturating_mul(out_h) > MAX_DECODE_PIXELS {
         return None;
     }
-    let mut rgb = vec![0u8; out_w * out_h * 3];
+    let rgb_len = out_w.checked_mul(out_h)?.checked_mul(3)?;
+    let budget_guard = global_image_decode_tracker().try_reserve(rgb_len)?;
+    let mut rgb = vec![0u8; rgb_len];
     let rc2 = unsafe {
         (api.decompress2)(
             handle,
@@ -314,6 +455,7 @@ fn decode_jpeg_rgb(data: &[u8], min_w: usize, min_h: usize) -> Option<DecodedRgb
         width: out_w,
         height: out_h,
         rgb,
+        _budget: budget_guard,
     })
 }
 
@@ -449,7 +591,9 @@ fn decode_png_rgb(data: &[u8]) -> Option<DecodedRgb> {
         green: 0,
         blue: 0,
     };
-    let mut rgb = vec![0u8; w * h * 3];
+    let rgb_len = w.checked_mul(h)?.checked_mul(3)?;
+    let budget_guard = global_image_decode_tracker().try_reserve(rgb_len)?;
+    let mut rgb = vec![0u8; rgb_len];
     let ok2 = unsafe {
         (api.finish_read)(
             &mut g.img,
@@ -466,6 +610,7 @@ fn decode_png_rgb(data: &[u8]) -> Option<DecodedRgb> {
         width: w,
         height: h,
         rgb,
+        _budget: budget_guard,
     })
 }
 
@@ -533,6 +678,10 @@ fn decode_webp_rgb(data: &[u8]) -> Option<DecodedRgb> {
     {
         return None;
     }
+    let est_rgb_len = (iw as usize).checked_mul(ih as usize)?.checked_mul(3)?;
+    // Reserve for both libwebp's temporary decode buffer and our owned RGB copy before decoding.
+    let copy_guard = global_image_decode_tracker().try_reserve(est_rgb_len)?;
+    let _temp_webp_guard = global_image_decode_tracker().try_reserve(est_rgb_len)?;
     let mut w: c_int = 0;
     let mut h: c_int = 0;
     let ptr = unsafe { (api.decode_rgb)(data.as_ptr(), data.len(), &mut w, &mut h) };
@@ -548,6 +697,7 @@ fn decode_webp_rgb(data: &[u8]) -> Option<DecodedRgb> {
         width: w as usize,
         height: h as usize,
         rgb,
+        _budget: copy_guard,
     })
 }
 
@@ -614,5 +764,40 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+        let stats = image_decode_memory_stats();
+        assert!(stats.budget_bytes > 0);
+        assert_eq!(stats.in_flight_bytes, 0);
+        assert!(stats.peak_bytes > 0);
+    }
+
+    #[test]
+    fn image_decode_budget_enforces_cap_tracks_peak_and_releases_on_drop() {
+        let tracker = ImageDecodeBudgetTracker::with_budget(1024);
+        assert_eq!(tracker.stats().in_flight_bytes, 0);
+
+        let g1 = tracker.try_reserve(600).expect("600 <= 1024");
+        assert_eq!(tracker.stats().in_flight_bytes, 600);
+        assert_eq!(tracker.stats().active_decodes, 1);
+        assert_eq!(tracker.stats().peak_bytes, 600);
+
+        // Second allocation exceeding cap is rejected cleanly without modifying in_flight_bytes
+        assert!(tracker.try_reserve(500).is_none());
+        assert_eq!(tracker.stats().in_flight_bytes, 600);
+        assert_eq!(tracker.stats().rejected_count, 1);
+
+        let g2 = tracker.try_reserve(424).expect("600 + 424 == 1024");
+        assert_eq!(tracker.stats().in_flight_bytes, 1024);
+        assert_eq!(tracker.stats().peak_bytes, 1024);
+        assert_eq!(tracker.stats().active_decodes, 2);
+
+        drop(g1);
+        assert_eq!(tracker.stats().in_flight_bytes, 424);
+        assert_eq!(tracker.stats().active_decodes, 1);
+        drop(g2);
+        let done = tracker.stats();
+        assert_eq!(done.in_flight_bytes, 0);
+        assert_eq!(done.active_decodes, 0);
+        assert_eq!(done.peak_bytes, 1024);
+        assert_eq!(done.rejected_count, 1);
     }
 }

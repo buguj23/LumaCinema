@@ -6,7 +6,9 @@
 //! outside `luma-hub`.
 
 use crate::media_io::memory_budget::CacheMemoryBudget;
-use crate::media_io::range_cache::{ConcurrentRangeCache, RangeCacheConfig, RangeCacheStats};
+use crate::media_io::range_cache::{
+    ChunkAccounting, ConcurrentRangeCache, RangeCacheConfig, RangeCacheStats,
+};
 use crate::media_io::{MediaByteSource, StreamMetadata};
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -86,9 +88,25 @@ pub struct RegisteredStream {
     pub cache_profile: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ProxyAggregateStats {
+    pub active_streams: usize,
+    pub reserved_cache_bytes: usize,
+    pub aggregate_cache_budget_bytes: usize,
+    pub cached_bytes: usize,
+    pub consumer_pinned_bytes: usize,
+    pub evicted_pinned_bytes: usize,
+    pub retained_bytes: usize,
+    pub active_request_leases: usize,
+    pub active_slice_leases: usize,
+    pub active_leases: usize,
+    pub pending_fetches: usize,
+}
+
 pub struct MediaStreamProxy {
     port: u16,
     streams: Arc<RwLock<HashMap<String, StreamEntry>>>,
+    detached_accountings: Arc<StdMutex<Vec<Arc<ChunkAccounting>>>>,
     ttl: Duration,
     memory_budget: CacheMemoryBudget,
     accept_handle: tokio::task::AbortHandle,
@@ -103,10 +121,11 @@ impl Drop for MediaStreamProxy {
     }
 }
 
+static SHARED_PROXY: OnceCell<Arc<MediaStreamProxy>> = OnceCell::const_new();
+
 /// Process-wide lazily-started loopback streaming proxy shared by `api/mod.rs` RPC handlers.
 pub async fn shared_stream_proxy() -> Result<Arc<MediaStreamProxy>, String> {
-    static SHARED: OnceCell<Arc<MediaStreamProxy>> = OnceCell::const_new();
-    SHARED
+    SHARED_PROXY
         .get_or_try_init(|| async {
             MediaStreamProxy::start()
                 .await
@@ -114,6 +133,41 @@ pub async fn shared_stream_proxy() -> Result<Arc<MediaStreamProxy>, String> {
         })
         .await
         .map(Arc::clone)
+}
+
+/// Returns the shared proxy if it has already been initialized, without starting a listener.
+pub fn try_shared_stream_proxy() -> Option<Arc<MediaStreamProxy>> {
+    SHARED_PROXY.get().map(Arc::clone)
+}
+
+fn track_detached_accounting(
+    detached: &StdMutex<Vec<Arc<ChunkAccounting>>>,
+    accounting: Arc<ChunkAccounting>,
+) {
+    if accounting.retained_bytes() == 0 && accounting.active_slice_leases() == 0 {
+        return;
+    }
+    let mut guard = detached.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|acc| acc.retained_bytes() > 0 || acc.active_slice_leases() > 0);
+    guard.push(accounting);
+}
+
+fn summarize_detached_accountings(
+    detached: &StdMutex<Vec<Arc<ChunkAccounting>>>,
+) -> (usize, usize, usize, usize) {
+    let mut guard = detached.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|acc| acc.retained_bytes() > 0 || acc.active_slice_leases() > 0);
+    let mut retained = 0usize;
+    let mut pinned = 0usize;
+    let mut evicted_pinned = 0usize;
+    let mut leases = 0usize;
+    for acc in guard.iter() {
+        retained = retained.saturating_add(acc.retained_bytes());
+        pinned = pinned.saturating_add(acc.consumer_pinned_bytes());
+        evicted_pinned = evicted_pinned.saturating_add(acc.evicted_pinned_bytes());
+        leases = leases.saturating_add(acc.active_slice_leases());
+    }
+    (retained, pinned, evicted_pinned, leases)
 }
 
 fn generate_csprng_token() -> Result<String, String> {
@@ -228,10 +282,13 @@ impl MediaStreamProxy {
         let port = listener.local_addr()?.port();
         let streams: Arc<RwLock<HashMap<String, StreamEntry>>> =
             Arc::new(RwLock::new(HashMap::new()));
+        let detached_accountings: Arc<StdMutex<Vec<Arc<ChunkAccounting>>>> =
+            Arc::new(StdMutex::new(Vec::new()));
         let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
         let expiry_changed = Arc::new(Notify::new());
         let expiry_handle = tokio::spawn(reap_expired_streams(
             Arc::clone(&streams),
+            Arc::clone(&detached_accountings),
             ttl,
             Arc::clone(&expiry_changed),
         ));
@@ -273,6 +330,7 @@ impl MediaStreamProxy {
         Ok(Arc::new(Self {
             port,
             streams,
+            detached_accountings,
             ttl,
             memory_budget,
             accept_handle: handle.abort_handle(),
@@ -336,13 +394,20 @@ impl MediaStreamProxy {
                 .collect();
             for k in expired {
                 if let Some(rem) = map.remove(&k) {
+                    track_detached_accounting(
+                        &self.detached_accountings,
+                        Arc::clone(rem.cache.accounting()),
+                    );
                     evicted.push(rem.cache);
                 }
             }
-            reserved_bytes = map
+            let active_reserved = map
                 .values()
                 .map(|entry| entry.cache.cache_budget_bytes())
                 .sum::<usize>();
+            let (detached_retained, _, _, _) =
+                summarize_detached_accountings(&self.detached_accountings);
+            reserved_bytes = active_reserved.saturating_add(detached_retained);
             accepted = map.len() < MAX_REGISTERED_STREAMS
                 && cache.cache_budget_bytes()
                     <= self
@@ -392,10 +457,19 @@ impl MediaStreamProxy {
     pub async fn unregister(&self, token: &str) -> bool {
         let removed = {
             let mut map = self.streams.write().await;
-            map.remove(token)
+            let rem = map.remove(token);
+            if let Some(ref entry) = rem {
+                track_detached_accounting(
+                    &self.detached_accountings,
+                    Arc::clone(entry.cache.accounting()),
+                );
+            }
+            rem
         };
         if let Some(entry) = removed {
             entry.cache.cancel_all_prefetches().await;
+            // Prune immediately if no consumer slices remain pinned after clearing LRU.
+            let _ = summarize_detached_accountings(&self.detached_accountings);
             self.expiry_changed.notify_one();
             true
         } else {
@@ -403,21 +477,83 @@ impl MediaStreamProxy {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn active_stream_count(&self) -> usize {
         self.streams.read().await.len()
     }
 
+    #[allow(dead_code)]
     pub async fn cache_budget_stats(&self) -> (usize, usize) {
         let map = self.streams.read().await;
-        let reserved = map
+        let active_reserved: usize = map
             .values()
             .map(|entry| entry.cache.cache_budget_bytes())
             .sum();
-        (reserved, self.memory_budget.cache_bytes)
+        let (detached_retained, _, _, _) =
+            summarize_detached_accountings(&self.detached_accountings);
+        (
+            active_reserved.saturating_add(detached_retained),
+            self.memory_budget.cache_bytes,
+        )
     }
 
     pub fn memory_budget(&self) -> CacheMemoryBudget {
         self.memory_budget
+    }
+
+    pub async fn aggregate_stats(&self) -> ProxyAggregateStats {
+        let entries: Vec<StreamEntry> = {
+            let map = self.streams.read().await;
+            map.values().cloned().collect()
+        };
+        let mut reserved_cache_bytes = 0usize;
+        let mut cached_bytes = 0usize;
+        let mut consumer_pinned_bytes = 0usize;
+        let mut evicted_pinned_bytes = 0usize;
+        let mut retained_bytes = 0usize;
+        let mut active_request_leases = 0usize;
+        let mut active_slice_leases = 0usize;
+        let mut pending_fetches = 0usize;
+
+        for entry in &entries {
+            reserved_cache_bytes =
+                reserved_cache_bytes.saturating_add(entry.cache.cache_budget_bytes());
+            let st = entry.cache.stats().await;
+            cached_bytes = cached_bytes.saturating_add(st.cached_bytes);
+            consumer_pinned_bytes = consumer_pinned_bytes.saturating_add(st.consumer_pinned_bytes);
+            evicted_pinned_bytes = evicted_pinned_bytes.saturating_add(st.evicted_pinned_bytes);
+            retained_bytes = retained_bytes.saturating_add(st.retained_bytes);
+            active_slice_leases = active_slice_leases.saturating_add(st.active_slice_leases);
+            pending_fetches = pending_fetches.saturating_add(st.inflight_chunks);
+            let req_leases = entry
+                .activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_requests;
+            active_request_leases = active_request_leases.saturating_add(req_leases);
+        }
+
+        let (detached_retained, detached_pinned, detached_evicted_pinned, detached_slice_leases) =
+            summarize_detached_accountings(&self.detached_accountings);
+        reserved_cache_bytes = reserved_cache_bytes.saturating_add(detached_retained);
+        consumer_pinned_bytes = consumer_pinned_bytes.saturating_add(detached_pinned);
+        evicted_pinned_bytes = evicted_pinned_bytes.saturating_add(detached_evicted_pinned);
+        retained_bytes = retained_bytes.saturating_add(detached_retained);
+        active_slice_leases = active_slice_leases.saturating_add(detached_slice_leases);
+
+        ProxyAggregateStats {
+            active_streams: entries.len(),
+            reserved_cache_bytes,
+            aggregate_cache_budget_bytes: self.memory_budget.cache_bytes,
+            cached_bytes,
+            consumer_pinned_bytes,
+            evicted_pinned_bytes,
+            retained_bytes,
+            active_request_leases,
+            active_slice_leases,
+            active_leases: active_request_leases.saturating_add(active_slice_leases),
+            pending_fetches,
+        }
     }
 
     pub async fn stream_stats(&self, token: &str) -> Option<(String, RangeCacheStats)> {
@@ -431,6 +567,7 @@ impl MediaStreamProxy {
 
 async fn reap_expired_streams(
     streams: Arc<RwLock<HashMap<String, StreamEntry>>>,
+    detached_accountings: Arc<StdMutex<Vec<Arc<ChunkAccounting>>>>,
     ttl: Duration,
     expiry_changed: Arc<Notify>,
 ) {
@@ -446,6 +583,10 @@ async fn reap_expired_streams(
                     return true;
                 };
                 if expiry <= now {
+                    track_detached_accounting(
+                        &detached_accountings,
+                        Arc::clone(entry.cache.accounting()),
+                    );
                     expired.push(Arc::clone(&entry.cache));
                     return false;
                 }
@@ -457,6 +598,7 @@ async fn reap_expired_streams(
         for cache in expired {
             cache.cancel_all_prefetches().await;
         }
+        let _ = summarize_detached_accountings(&detached_accountings);
         match next_expiry {
             Some(expiry) => {
                 tokio::select! {
@@ -1147,7 +1289,7 @@ mod tests {
         let (up_port, _, up_srv) =
             spawn_authenticated_upstream_server(payload.clone(), "Basic YTpz", "video/x-matroska")
                 .await;
-        let source = Arc::new(HttpByteSource::new(
+        let source: Arc<dyn MediaByteSource> = Arc::new(HttpByteSource::new(
             format!("http://127.0.0.1:{up_port}/film.mkv"),
             &["Authorization: Basic YTpz".into()],
             false,
@@ -1182,7 +1324,7 @@ mod tests {
         let (up_port, _, up_srv) =
             spawn_authenticated_upstream_server(payload.clone(), "Basic YTpz", "video/x-matroska")
                 .await;
-        let source = Arc::new(HttpByteSource::new(
+        let source: Arc<dyn MediaByteSource> = Arc::new(HttpByteSource::new(
             format!("http://127.0.0.1:{up_port}/film.mkv"),
             &["Authorization: Basic YTpz".into()],
             false,
@@ -1333,6 +1475,94 @@ mod tests {
         let resp = client.head(&reg.url).send().await.unwrap();
         assert_eq!(resp.status().as_u16(), 404);
 
+        up_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn detached_consumer_pinned_slices_count_against_aggregate_proxy_budget() {
+        let payload = vec![55u8; 16 * 1024];
+        let (up_port, _, up_srv) =
+            spawn_authenticated_upstream_server(payload.clone(), "Basic YTpz", "video/x-matroska")
+                .await;
+        let source: Arc<dyn MediaByteSource> = Arc::new(HttpByteSource::new(
+            format!("http://127.0.0.1:{up_port}/film.mkv"),
+            &["Authorization: Basic YTpz".into()],
+            false,
+        ));
+        let proxy = MediaStreamProxy::start_with_budget(
+            DEFAULT_STREAM_TTL,
+            CacheMemoryBudget::fixed_with_cgroup(8192, Some(65536)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proxy.memory_budget().cgroup_limit_bytes, Some(65536));
+
+        let cfg = RangeCacheConfig {
+            chunk_size: 4096,
+            max_cached_bytes: 8192,
+            readahead_chunks: 0,
+            max_concurrent_fetches: 1,
+            audio_ram_preload_cap_bytes: 0,
+        };
+        let stream = proxy
+            .register_source(Arc::clone(&source), Some(cfg.clone()), None)
+            .await
+            .unwrap();
+
+        // Grab an active request lease and pin one 4096-byte consumer slice directly.
+        let lease = lookup_stream_constant_time(
+            &proxy.streams,
+            &stream.token,
+            DEFAULT_STREAM_TTL,
+            &proxy.expiry_changed,
+        )
+        .await
+        .unwrap();
+        let slice = lease.read_chunk_slice(0, 1024).await.unwrap();
+        assert_eq!(&*slice, &payload[..1024]);
+
+        let agg_active = proxy.aggregate_stats().await;
+        assert_eq!(agg_active.active_streams, 1);
+        assert_eq!(agg_active.cached_bytes, 4096);
+        assert_eq!(agg_active.consumer_pinned_bytes, 4096);
+        assert_eq!(agg_active.active_request_leases, 1);
+        assert_eq!(agg_active.active_slice_leases, 1);
+        assert_eq!(agg_active.active_leases, 2);
+
+        // Unregister the stream while the slow reader STILL holds `slice`!
+        drop(lease);
+        assert!(proxy.unregister(&stream.token).await);
+
+        let agg_detached = proxy.aggregate_stats().await;
+        assert_eq!(agg_detached.active_streams, 0);
+        assert_eq!(agg_detached.cached_bytes, 0);
+        assert_eq!(agg_detached.consumer_pinned_bytes, 4096);
+        assert_eq!(agg_detached.evicted_pinned_bytes, 4096);
+        assert_eq!(agg_detached.retained_bytes, 4096);
+        assert_eq!(agg_detached.reserved_cache_bytes, 4096);
+        assert_eq!(agg_detached.active_slice_leases, 1);
+
+        // Attempting to register a new 8192-byte stream MUST be rejected because 4096 bytes
+        // are still consumer-pinned (4096 + 8192 > 8192 aggregate budget)!
+        let blocked = proxy
+            .register_source(Arc::clone(&source), Some(cfg.clone()), None)
+            .await
+            .unwrap_err();
+        assert!(blocked.contains("容量已满"), "{blocked}");
+
+        // Once the slow reader drops `slice`, pinned memory returns to 0 and registration succeeds!
+        drop(slice);
+        let agg_clean = proxy.aggregate_stats().await;
+        assert_eq!(agg_clean.consumer_pinned_bytes, 0);
+        assert_eq!(agg_clean.retained_bytes, 0);
+        assert_eq!(agg_clean.reserved_cache_bytes, 0);
+        assert_eq!(agg_clean.active_leases, 0);
+
+        let replacement = proxy
+            .register_source(source, Some(cfg), None)
+            .await
+            .unwrap();
+        assert!(proxy.unregister(&replacement.token).await);
         up_srv.abort();
     }
 }

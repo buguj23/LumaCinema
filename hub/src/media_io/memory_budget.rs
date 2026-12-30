@@ -10,6 +10,7 @@ const MAX_KERNEL_FILE_BYTES: u64 = 256 * 1024;
 pub struct CacheMemoryBudget {
     pub cache_bytes: usize,
     pub host_available_bytes: Option<u64>,
+    pub cgroup_limit_bytes: Option<u64>,
     pub cgroup_headroom_bytes: Option<u64>,
 }
 
@@ -18,15 +19,29 @@ impl CacheMemoryBudget {
         let host_available_bytes = available_memory(&read_kernel_file(Path::new("/proc/meminfo")));
         let membership = read_kernel_file(Path::new("/proc/self/cgroup"));
         let mounts = read_kernel_file(Path::new("/proc/self/mountinfo"));
-        let cgroup_headroom_bytes = cgroup_locations(&membership, &mounts)
-            .iter()
-            .filter_map(cgroup_headroom)
-            .min();
-        Self::from_observations(host_available_bytes, cgroup_headroom_bytes)
+        let locations = cgroup_locations(&membership, &mounts);
+        let mut cgroup_limit_bytes: Option<u64> = None;
+        let mut cgroup_headroom_bytes: Option<u64> = None;
+        for location in &locations {
+            let (limit, headroom) = cgroup_limit_and_headroom(location);
+            if let Some(lim) = limit {
+                cgroup_limit_bytes = Some(cgroup_limit_bytes.map_or(lim, |prev| prev.min(lim)));
+            }
+            if let Some(avail) = headroom {
+                cgroup_headroom_bytes =
+                    Some(cgroup_headroom_bytes.map_or(avail, |prev| prev.min(avail)));
+            }
+        }
+        Self::from_observations(
+            host_available_bytes,
+            cgroup_limit_bytes,
+            cgroup_headroom_bytes,
+        )
     }
 
     fn from_observations(
         host_available_bytes: Option<u64>,
+        cgroup_limit_bytes: Option<u64>,
         cgroup_headroom_bytes: Option<u64>,
     ) -> Self {
         let host_budget = host_available_bytes
@@ -39,6 +54,7 @@ impl CacheMemoryBudget {
         Self {
             cache_bytes,
             host_available_bytes,
+            cgroup_limit_bytes,
             cgroup_headroom_bytes,
         }
     }
@@ -48,8 +64,37 @@ impl CacheMemoryBudget {
         Self {
             cache_bytes,
             host_available_bytes: None,
+            cgroup_limit_bytes: None,
             cgroup_headroom_bytes: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn fixed_with_cgroup(cache_bytes: usize, cgroup_limit_bytes: Option<u64>) -> Self {
+        Self {
+            cache_bytes,
+            host_available_bytes: None,
+            cgroup_limit_bytes,
+            cgroup_headroom_bytes: cgroup_limit_bytes,
+        }
+    }
+}
+
+/// Reads current process resident set size (RSS) in bytes from `/proc/self/statm` on Linux.
+pub fn process_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let content = read_kernel_file(Path::new("/proc/self/statm"));
+        let resident_pages = content.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return None;
+        }
+        resident_pages.checked_mul(page_size as u64)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -167,7 +212,8 @@ fn byte_limit(content: &str, unified: bool) -> Option<u64> {
     }
 }
 
-fn cgroup_headroom(location: &CgroupLocation) -> Option<u64> {
+fn cgroup_limit_and_headroom(location: &CgroupLocation) -> (Option<u64>, Option<u64>) {
+    let mut min_limit = None;
     let mut headroom = None;
     for directory in location.leaf.ancestors() {
         if !directory.starts_with(&location.mount) {
@@ -185,6 +231,7 @@ fn cgroup_headroom(location: &CgroupLocation) -> Option<u64> {
             })
             .min();
         if let Some(limit) = limit {
+            min_limit = Some(min_limit.map_or(limit, |previous: u64| previous.min(limit)));
             let usage_file = if location.unified {
                 "memory.current"
             } else {
@@ -198,7 +245,12 @@ fn cgroup_headroom(location: &CgroupLocation) -> Option<u64> {
             headroom = Some(headroom.map_or(available, |previous: u64| previous.min(available)));
         }
     }
-    headroom
+    (min_limit, headroom)
+}
+
+#[cfg(test)]
+fn cgroup_headroom(location: &CgroupLocation) -> Option<u64> {
+    cgroup_limit_and_headroom(location).1
 }
 
 #[cfg(test)]
@@ -235,24 +287,26 @@ mod tests {
             Some(1024 * 1024 * 1024)
         );
         assert_eq!(
-            CacheMemoryBudget::from_observations(Some(1024 * 1024 * 1024), None).cache_bytes,
+            CacheMemoryBudget::from_observations(Some(1024 * 1024 * 1024), None, None).cache_bytes,
             128 * 1024 * 1024
         );
         assert_eq!(
-            CacheMemoryBudget::from_observations(Some(0), None).cache_bytes,
+            CacheMemoryBudget::from_observations(Some(0), None, None).cache_bytes,
             MIN_HOST_CACHE_BYTES
         );
         assert_eq!(
-            CacheMemoryBudget::from_observations(None, None).cache_bytes,
+            CacheMemoryBudget::from_observations(None, None, None).cache_bytes,
             MAX_CACHE_BYTES
         );
-        assert_eq!(
-            CacheMemoryBudget::from_observations(Some(u64::MAX), Some(32 * 1024 * 1024))
-                .cache_bytes,
-            4 * 1024 * 1024
+        let limited = CacheMemoryBudget::from_observations(
+            Some(u64::MAX),
+            Some(64 * 1024 * 1024),
+            Some(32 * 1024 * 1024),
         );
+        assert_eq!(limited.cache_bytes, 4 * 1024 * 1024);
+        assert_eq!(limited.cgroup_limit_bytes, Some(64 * 1024 * 1024));
         assert_eq!(
-            CacheMemoryBudget::from_observations(None, Some(0)).cache_bytes,
+            CacheMemoryBudget::from_observations(None, Some(1024), Some(0)).cache_bytes,
             0
         );
         for invalid in [
@@ -315,6 +369,7 @@ mod tests {
             leaf: leaf.clone(),
             unified: true,
         };
+        assert_eq!(cgroup_limit_and_headroom(&location), (Some(400), Some(200)));
         assert_eq!(cgroup_headroom(&location), Some(200));
         fs::write(leaf.join("memory.current"), "450").unwrap();
         assert_eq!(cgroup_headroom(&location), Some(0));
@@ -335,10 +390,13 @@ mod tests {
             "9223372036854771712",
         )
         .unwrap();
-        assert_eq!(cgroup_headroom(&location), None);
+        assert_eq!(cgroup_limit_and_headroom(&location), (None, None));
         fs::write(fixture.0.join("memory.limit_in_bytes"), "1024").unwrap();
         fs::write(fixture.0.join("memory.usage_in_bytes"), "256").unwrap();
-        assert_eq!(cgroup_headroom(&location), Some(768));
+        assert_eq!(
+            cgroup_limit_and_headroom(&location),
+            (Some(1024), Some(768))
+        );
     }
 
     #[test]

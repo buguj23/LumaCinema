@@ -10,23 +10,93 @@ pub use crate::providers::iptv::{fetch_text_url, validate_public_fetch_url};
 pub use crate::providers::webdav::parse_webdav_multistatus;
 #[allow(unused_imports)]
 pub use crate::providers::{
-    RemoteEntry, StreamHandle, auth_headers_for_source, browse_source, should_bypass_proxy,
-    test_source,
+    RemoteEntry, StreamHandle, StreamResolveError, auth_headers_for_source, browse_source,
+    should_bypass_proxy, test_source,
 };
 
 use crate::media_io::http_source::HttpByteSource;
 use crate::media_io::stream_proxy::shared_stream_proxy;
-use crate::media_io::{detect_is_audio_stream, detect_is_live_stream, filename_hint_from_url};
+use crate::media_io::{
+    ConfinementMode, StreamKind, detect_is_audio_stream, detect_is_dash_stream,
+    detect_is_hls_stream, filename_hint_from_url, redact_sensitive_headers,
+    url_has_credential_query, url_has_embedded_userinfo, validate_http_headers,
+};
 use std::sync::Arc;
 use url::Url;
 
-/// Resolves a remote media URL into a `StreamHandle`.
+fn reject_unsafe(reason: &str, message: impl Into<String>) -> StreamResolveError {
+    StreamResolveError {
+        confinement_mode: ConfinementMode::RejectedUnsafe.as_str().into(),
+        confinement_reason: reason.into(),
+        message: message.into(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_direct_http_handle(
+    parsed: &Url,
+    source_id: i64,
+    upstream_headers: Vec<String>,
+    stream_kind: StreamKind,
+    cache_profile: &str,
+    confinement_reason: &str,
+    content_type: String,
+    total_size: Option<u64>,
+    supports_ranges: bool,
+    require_proxy: bool,
+) -> Result<StreamHandle, StreamResolveError> {
+    if require_proxy {
+        return Err(reject_unsafe(
+            "proxy_required_for_non_range_or_live_stream",
+            "该媒体流无法通过本地 Range 代理传输，且调用方要求强制代理隔离",
+        ));
+    }
+    if url_has_credential_query(parsed) {
+        return Err(reject_unsafe(
+            "direct_url_contains_query_credentials",
+            "已拦截包含查询凭据的直连流 URL；请使用受托管的源凭据或支持 Range 代理的端点",
+        ));
+    }
+    let redacted_headers = redact_sensitive_headers(&upstream_headers);
+    Ok(StreamHandle {
+        source_id,
+        play_url: parsed.to_string(),
+        http_headers: upstream_headers,
+        redacted_headers,
+        credentials_redacted: true,
+        proxied: false,
+        confinement_mode: ConfinementMode::DirectRedactedHeaders.as_str().into(),
+        confinement_reason: confinement_reason.into(),
+        stream_kind: stream_kind.as_str().into(),
+        cache_profile: cache_profile.into(),
+        content_type,
+        total_size,
+        supports_ranges,
+        proxy_token: String::new(),
+    })
+}
+
+fn is_unsafe_probe_error(err: &str) -> bool {
+    err.contains("SSRF")
+        || err.contains("Blocked redirect")
+        || err.contains("非 identity")
+        || err.contains("不匹配的字节范围")
+        || err.contains("缺少有效 Content-Range")
+        || err.contains("拒绝了非空媒体的 Range 探测")
+}
+
+/// Resolves a remote media URL into a `StreamHandle` with explicit confinement diagnostics.
 ///
 /// - Seekable `http`/`https` files (WebDAV, Jellyfin, Emby, HTTP) are registered with the
-///   ephemeral CSPRNG-token loopback `MediaStreamProxy` backed by `ConcurrentRangeCache`,
-///   keeping upstream credentials strictly inside `luma-hub` (`http_headers: []`).
-/// - Live streams / HLS / DASH manifests, non-Range servers, or explicit `prefer_proxy=false`
-///   bypass cleanly to direct playback so ABR streaming stays native in `libmpv`/FFmpeg.
+///   ephemeral CSPRNG-token loopback `MediaStreamProxy` backed by `ConcurrentRangeCache`
+///   (`confinement_mode = "loopback_range_proxy"`, `http_headers = []`).
+/// - Non-Range HTTP, HLS (`.m3u8`), DASH (`.mpd`), and live streams stay direct with explicit
+///   `confinement_mode = "direct_redacted_headers"` ONLY when credential-safe (no embedded
+///   userinfo, no credential query parameters, no CRLF header injection, and `!require_proxy`).
+/// - Unsafe schemes, embedded URL credentials, header smuggling, SSRF/range corruption, or
+///   non-proxyable streams under `require_proxy = true` are rejected with
+///   `confinement_mode = "rejected_unsafe"`.
+#[allow(dead_code)]
 pub async fn resolve_playback_stream(
     target_url: &str,
     source_id: i64,
@@ -34,20 +104,88 @@ pub async fn resolve_playback_stream(
     prefer_proxy: bool,
     live_hint: bool,
     audio_hint: bool,
-) -> Result<StreamHandle, String> {
+) -> Result<StreamHandle, StreamResolveError> {
+    resolve_playback_stream_with_policy(
+        target_url,
+        source_id,
+        upstream_headers,
+        prefer_proxy,
+        live_hint,
+        audio_hint,
+        false,
+    )
+    .await
+}
+
+pub async fn resolve_playback_stream_with_policy(
+    target_url: &str,
+    source_id: i64,
+    upstream_headers: Vec<String>,
+    prefer_proxy: bool,
+    live_hint: bool,
+    audio_hint: bool,
+    require_proxy: bool,
+) -> Result<StreamHandle, StreamResolveError> {
     let trimmed = target_url.trim();
     if trimmed.is_empty() {
-        return Err("缺少目标媒体 URL".into());
+        return Err(reject_unsafe("empty_url", "缺少目标媒体 URL"));
     }
+    if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
+        return Err(reject_unsafe(
+            "control_chars_in_url",
+            "媒体 URL 包含非法控制字符",
+        ));
+    }
+
+    let clean_headers = validate_http_headers(&upstream_headers)
+        .map_err(|msg| reject_unsafe("unsafe_http_header", msg))?;
 
     let parsed = match Url::parse(trimmed) {
         Ok(u) if matches!(u.scheme(), "http" | "https") => u,
-        _ => {
+        Ok(u) if u.scheme() == "file" => {
+            if url_has_embedded_userinfo(&u) {
+                return Err(reject_unsafe(
+                    "url_contains_userinfo_credentials",
+                    "媒体 URL 不允许内嵌凭据",
+                ));
+            }
             return Ok(StreamHandle {
                 source_id,
                 play_url: trimmed.to_string(),
                 http_headers: Vec::new(),
+                redacted_headers: Vec::new(),
+                credentials_redacted: true,
                 proxied: false,
+                confinement_mode: ConfinementMode::DirectRedactedHeaders.as_str().into(),
+                confinement_reason: "local_file_direct".into(),
+                stream_kind: StreamKind::Local.as_str().into(),
+                cache_profile: "direct".into(),
+                content_type: String::new(),
+                total_size: None,
+                supports_ranges: false,
+                proxy_token: String::new(),
+            });
+        }
+        Ok(u) => {
+            return Err(reject_unsafe(
+                "unsupported_uri_scheme",
+                format!("已拦截不支持的媒体 URI 协议 '{}'", u.scheme()),
+            ));
+        }
+        Err(_) => {
+            if trimmed.contains("://") {
+                return Err(reject_unsafe("malformed_url", "无效的媒体 URL"));
+            }
+            return Ok(StreamHandle {
+                source_id,
+                play_url: trimmed.to_string(),
+                http_headers: Vec::new(),
+                redacted_headers: Vec::new(),
+                credentials_redacted: true,
+                proxied: false,
+                confinement_mode: ConfinementMode::DirectRedactedHeaders.as_str().into(),
+                confinement_reason: "local_path_direct".into(),
+                stream_kind: StreamKind::Local.as_str().into(),
                 cache_profile: "direct".into(),
                 content_type: String::new(),
                 total_size: None,
@@ -57,80 +195,125 @@ pub async fn resolve_playback_stream(
         }
     };
 
-    if !prefer_proxy || live_hint || detect_is_live_stream(trimmed, "") {
-        return Ok(StreamHandle {
+    if url_has_embedded_userinfo(&parsed) {
+        return Err(reject_unsafe(
+            "url_contains_userinfo_credentials",
+            "已拦截包含内嵌用户名或密码的 HTTP URL；请使用受托管的源凭据",
+        ));
+    }
+
+    let is_hls = detect_is_hls_stream(trimmed, "");
+    let is_dash = detect_is_dash_stream(trimmed, "");
+    if !prefer_proxy || live_hint || is_hls || is_dash {
+        let (stream_kind, cache_profile, reason) = if is_hls {
+            (StreamKind::Hls, "direct-live", "hls_manifest_direct")
+        } else if is_dash {
+            (StreamKind::Dash, "direct-live", "dash_manifest_direct")
+        } else if live_hint {
+            (StreamKind::Live, "direct-live", "live_stream_direct")
+        } else {
+            (StreamKind::HttpNonRange, "direct", "proxy_disabled_direct")
+        };
+        return build_direct_http_handle(
+            &parsed,
             source_id,
-            play_url: parsed.to_string(),
-            http_headers: upstream_headers,
-            proxied: false,
-            cache_profile: if live_hint || detect_is_live_stream(trimmed, "") {
-                "direct-live".into()
-            } else {
-                "direct".into()
-            },
-            content_type: String::new(),
-            total_size: None,
-            supports_ranges: false,
-            proxy_token: String::new(),
-        });
+            clean_headers,
+            stream_kind,
+            cache_profile,
+            reason,
+            String::new(),
+            None,
+            false,
+            require_proxy,
+        );
     }
 
     let force_audio = audio_hint || detect_is_audio_stream(trimmed, "");
     let http_src = Arc::new(HttpByteSource::new(
         parsed.to_string(),
-        &upstream_headers,
+        &clean_headers,
         force_audio,
     ));
 
-    // Probe upstream metadata via HttpByteSource; if upstream is live or lacks Range support,
-    // degrade gracefully to direct URL + headers instead of failing playback!
+    // Probe upstream metadata via HttpByteSource; reject SSRF / corrupt Range responses loudly,
+    // and degrade clean non-Range or unreachable endpoints to direct_redacted_headers only when safe.
     let meta = match crate::media_io::MediaByteSource::metadata(http_src.as_ref()).await {
         Ok(m) => m,
-        Err(_) => {
-            return Ok(StreamHandle {
+        Err(err) => {
+            if is_unsafe_probe_error(&err) {
+                return Err(reject_unsafe(
+                    "upstream_safety_or_range_validation_failed",
+                    err,
+                ));
+            }
+            return build_direct_http_handle(
+                &parsed,
                 source_id,
-                play_url: parsed.to_string(),
-                http_headers: upstream_headers,
-                proxied: false,
-                cache_profile: "direct-fallback".into(),
-                content_type: String::new(),
-                total_size: None,
-                supports_ranges: false,
-                proxy_token: String::new(),
-            });
+                clean_headers,
+                StreamKind::HttpNonRange,
+                "direct-fallback",
+                "probe_fallback_direct",
+                String::new(),
+                None,
+                false,
+                require_proxy,
+            );
         }
     };
 
     if meta.is_live || !meta.supports_ranges || meta.total_size.is_none() {
-        return Ok(StreamHandle {
-            source_id,
-            play_url: parsed.to_string(),
-            http_headers: upstream_headers,
-            proxied: false,
-            cache_profile: if meta.is_live {
-                "direct-live".into()
+        let (stream_kind, cache_profile, reason) =
+            if detect_is_hls_stream(trimmed, &meta.content_type) {
+                (StreamKind::Hls, "direct-live", "hls_manifest_direct")
+            } else if detect_is_dash_stream(trimmed, &meta.content_type) {
+                (StreamKind::Dash, "direct-live", "dash_manifest_direct")
+            } else if meta.is_live {
+                (StreamKind::Live, "direct-live", "live_stream_direct")
             } else {
-                "direct-nonrange".into()
-            },
-            content_type: meta.content_type,
-            total_size: meta.total_size,
-            supports_ranges: meta.supports_ranges,
-            proxy_token: String::new(),
-        });
+                (
+                    StreamKind::HttpNonRange,
+                    "direct-nonrange",
+                    "non_range_upstream_direct",
+                )
+            };
+        return build_direct_http_handle(
+            &parsed,
+            source_id,
+            clean_headers,
+            stream_kind,
+            cache_profile,
+            reason,
+            meta.content_type,
+            meta.total_size,
+            meta.supports_ranges,
+            require_proxy,
+        );
     }
 
-    let proxy = shared_stream_proxy().await?;
+    let proxy = shared_stream_proxy()
+        .await
+        .map_err(|msg| reject_unsafe("proxy_startup_failed", msg))?;
     let hint = filename_hint_from_url(trimmed);
     let reg = proxy
         .register_source(http_src, None, hint.as_deref())
-        .await?;
+        .await
+        .map_err(|msg| reject_unsafe("proxy_admission_failed", msg))?;
 
     Ok(StreamHandle {
         source_id,
         play_url: reg.url,
         // Upstream auth headers NEVER leave luma-hub when proxied!
         http_headers: Vec::new(),
+        redacted_headers: Vec::new(),
+        credentials_redacted: true,
         proxied: true,
+        confinement_mode: ConfinementMode::LoopbackRangeProxy.as_str().into(),
+        confinement_reason: if reg.cache_profile == "audio-ram-preload" {
+            "audio_ram_preload_proxied".into()
+        } else {
+            "seekable_http_range_proxied".into()
+        },
+        stream_kind: StreamKind::HttpRange.as_str().into(),
         cache_profile: reg.cache_profile,
         content_type: reg.metadata.content_type,
         total_size: reg.metadata.total_size,
@@ -517,5 +700,209 @@ mod tests {
             raw_req.starts_with("PROPFIND /webdav/ HTTP/"),
             "Expected origin-form direct PROPFIND request, got: {raw_req}"
         );
+    }
+
+    #[tokio::test]
+    async fn non_range_hls_dash_confinement_modes_and_credential_redaction() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Mock server serving a non-Range HTTP file (ignores Range, returns 200 OK without Accept-Ranges)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let method = first.split_whitespace().next().unwrap_or("GET");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    if path.contains("corrupt-encoding") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nAccept-Ranges: bytes\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if method == "HEAD" {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        // Ignore Range and answer 200 OK (non-Range server)
+                        let body = vec![7u8; 1024];
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = s.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let auth = vec![
+            "Authorization: Basic c2VjcmV0OnBhc3M=".to_string(),
+            "User-Agent: LumaTest".to_string(),
+        ];
+
+        // 1. Non-Range HTTP -> direct_redacted_headers + redacted diagnostic headers
+        let non_range = resolve_playback_stream_with_policy(
+            &format!("http://127.0.0.1:{port}/nonrange.mp4"),
+            1,
+            auth.clone(),
+            true,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!non_range.proxied);
+        assert_eq!(non_range.confinement_mode, "direct_redacted_headers");
+        assert_eq!(non_range.stream_kind, "http-non-range");
+        assert_eq!(non_range.cache_profile, "direct-nonrange");
+        assert!(non_range.credentials_redacted);
+        assert_eq!(
+            non_range.redacted_headers,
+            vec!["Authorization: <redacted>", "User-Agent: LumaTest"]
+        );
+
+        // 2. HLS (.m3u8) & DASH (.mpd) -> direct_redacted_headers with explicit streamKind
+        let hls = resolve_playback_stream_with_policy(
+            &format!("http://127.0.0.1:{port}/live/master.m3u8"),
+            1,
+            auth.clone(),
+            true,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hls.confinement_mode, "direct_redacted_headers");
+        assert_eq!(hls.stream_kind, "hls");
+        assert_eq!(hls.cache_profile, "direct-live");
+        assert!(hls.redacted_headers[0].contains("<redacted>"));
+
+        let dash = resolve_playback_stream_with_policy(
+            &format!("http://127.0.0.1:{port}/live/manifest.mpd"),
+            1,
+            auth.clone(),
+            true,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dash.confinement_mode, "direct_redacted_headers");
+        assert_eq!(dash.stream_kind, "dash");
+        assert_eq!(dash.cache_profile, "direct-live");
+
+        // 3. Unsafe cases -> rejected_unsafe with ZERO credential leakage in errors
+        for unsafe_url in [
+            format!("http://alice:TopSecretPass@127.0.0.1:{port}/live.m3u8"),
+            format!("http://127.0.0.1:{port}/live/master.m3u8?api_key=TopSecretKey99"),
+            format!("http://127.0.0.1:{port}/live/manifest.mpd?token=TopSecretTok88"),
+            format!("http://127.0.0.1:{port}/nonrange.mp4?password=TopSecretPwd77"),
+            "gopher://127.0.0.1:6379/_INFO".to_string(),
+            "javascript:alert(1)".to_string(),
+            format!("http://127.0.0.1:{port}/corrupt-encoding.mkv"),
+        ] {
+            let err = resolve_playback_stream_with_policy(
+                &unsafe_url,
+                1,
+                auth.clone(),
+                true,
+                false,
+                false,
+                false,
+            )
+            .await
+            .expect_err(&format!("Expected rejected_unsafe for {unsafe_url}"));
+            assert_eq!(err.confinement_mode, "rejected_unsafe");
+            assert!(
+                !err.message.contains("TopSecret")
+                    && !err.message.contains("api_key")
+                    && !err.message.contains("c2VjcmV0"),
+                "Credential leaked in rejection message: {}",
+                err.message
+            );
+        }
+
+        // 4. CRLF header injection -> rejected_unsafe
+        let crlf_err = resolve_playback_stream_with_policy(
+            &format!("http://127.0.0.1:{port}/live/master.m3u8"),
+            1,
+            vec!["Authorization: Basic abc\r\nX-Injected: evil".into()],
+            true,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(crlf_err.confinement_mode, "rejected_unsafe");
+
+        // 5. require_proxy=true on HLS / non-Range -> rejected_unsafe (no silent downgrade)
+        let req_proxy_err = resolve_playback_stream_with_policy(
+            &format!("http://127.0.0.1:{port}/live/master.m3u8"),
+            1,
+            auth,
+            true,
+            false,
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(req_proxy_err.confinement_mode, "rejected_unsafe");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_reqwest_errors_never_leak_url_or_query_credentials() {
+        // TCP listener that immediately closes the connection to force a reqwest transport error
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((sock, _)) = listener.accept().await {
+                    drop(sock);
+                }
+            }
+        });
+
+        let secret_url = format!("http://{addr}/media?api_key=ProviderSecret999&token=Tok888");
+        for protocol in ["http", "webdav", "jellyfin"] {
+            let src = RemoteSource {
+                id: 99,
+                name: "Secret Test".into(),
+                protocol: protocol.into(),
+                url: secret_url.clone(),
+                username: "alice".into(),
+                secret: "SuperPass123".into(),
+                has_secret: true,
+                secret_storage: "memory".into(),
+                online: false,
+                last_error: String::new(),
+            };
+            let err = test_source(&src).await.unwrap_err();
+            assert!(
+                !err.contains("ProviderSecret999")
+                    && !err.contains("Tok888")
+                    && !err.contains("api_key")
+                    && !err.contains("SuperPass123"),
+                "{protocol} provider error leaked credentials: {err}"
+            );
+        }
+        srv.abort();
     }
 }

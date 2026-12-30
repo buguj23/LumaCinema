@@ -42,12 +42,30 @@ pub struct StreamHandle {
     pub source_id: i64,
     pub play_url: String,
     pub http_headers: Vec<String>,
+    pub redacted_headers: Vec<String>,
+    pub credentials_redacted: bool,
     pub proxied: bool,
+    pub confinement_mode: String,
+    pub confinement_reason: String,
+    pub stream_kind: String,
     pub cache_profile: String,
     pub content_type: String,
     pub total_size: Option<u64>,
     pub supports_ranges: bool,
     pub proxy_token: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamResolveError {
+    pub confinement_mode: String,
+    pub confinement_reason: String,
+    pub message: String,
+}
+
+/// Strips request URL (including any query-string credentials) from `reqwest::Error`
+/// before returning or logging provider/media errors.
+pub fn format_reqwest_error(err: reqwest::Error) -> String {
+    err.without_url().to_string()
 }
 
 /// Pluggable remote source provider trait (implemented by WebDAV, Jellyfin/Emby, HTTP;
@@ -75,7 +93,11 @@ impl MediaProvider for HttpProvider {
         Box::pin(async move {
             let base = src.url.trim_end_matches('/');
             let client = client_for_url(base);
-            let resp = client.head(base).send().await.map_err(|e| e.to_string())?;
+            let resp = client
+                .head(base)
+                .send()
+                .await
+                .map_err(format_reqwest_error)?;
             if resp.status().is_success() || resp.status().as_u16() == 405 {
                 Ok("HTTP 源可达".into())
             } else {
@@ -333,7 +355,7 @@ pub async fn read_body_bounded(
         ));
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = resp.chunk().await.map_err(format_reqwest_error)? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!("远程响应体超过 {max_bytes} bytes 上限"));
         }

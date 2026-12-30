@@ -4,8 +4,8 @@ use crate::db::RemoteSource;
 use crate::media_io::BoxFuture;
 use crate::providers::{
     MAX_HTTP_RESPONSE_BYTES, MediaProvider, RemoteEntry, client_for_url, encode_subpath_segments,
-    format_http_status_err, is_path_under_base, is_private_or_loopback_host, normalize_url_path,
-    read_body_bounded, strip_base_prefix,
+    format_http_status_err, format_reqwest_error, is_path_under_base, is_private_or_loopback_host,
+    normalize_url_path, read_body_bounded, strip_base_prefix,
 };
 use base64::Engine;
 use reqwest::Method;
@@ -40,7 +40,7 @@ impl MediaProvider for WebDavProvider {
             if !src.username.is_empty() || !src.secret.is_empty() {
                 req = req.basic_auth(&src.username, Some(&src.secret));
             }
-            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let resp = req.send().await.map_err(format_reqwest_error)?;
             if resp.status().is_success() || resp.status().as_u16() == 207 {
                 Ok("WebDAV 连接正常 (207 Multi-Status)".into())
             } else {
@@ -69,7 +69,7 @@ impl MediaProvider for WebDavProvider {
             if !src.username.is_empty() || !src.secret.is_empty() {
                 req = req.basic_auth(&src.username, Some(&src.secret));
             }
-            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let resp = req.send().await.map_err(format_reqwest_error)?;
             if !resp.status().is_success() && resp.status().as_u16() != 207 {
                 return Err(format_http_status_err(
                     "WebDAV PROPFIND failed:",

@@ -110,29 +110,102 @@ async fn read_rpc_line_bounded<R: AsyncBufRead + Unpin>(
     }
 }
 
+async fn bind_private_unix_socket(sock_path: &Path) -> std::io::Result<UnixListener> {
+    if let Some(parent) = sock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+            if !parent.exists() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            let pmeta = std::fs::symlink_metadata(parent)?;
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to bind Unix RPC socket under symlink or non-directory {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            let my_uid = std::fs::metadata("/proc/self")
+                .map(|m| m.uid())
+                .unwrap_or_else(|_| unsafe { libc::geteuid() });
+            if pmeta.uid() != my_uid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to bind Unix RPC socket in directory not owned by current user: {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            let verified_mode = std::fs::symlink_metadata(parent)?.mode() & 0o777;
+            if verified_mode != 0o700 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Failed to enforce 0700 permissions on Unix socket directory {} (mode {:o})",
+                        parent.display(),
+                        verified_mode
+                    ),
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    // Refuse to clobber a live running luma-hub instance!
+    if let Ok(existing) = std::fs::symlink_metadata(sock_path) {
+        if existing.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to unlink symlink at Unix RPC socket path {}",
+                    sock_path.display()
+                ),
+            ));
+        }
+        if UnixStream::connect(sock_path).await.is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("luma-hub is already running on {}", sock_path.display()),
+            ));
+        }
+        std::fs::remove_file(sock_path)?;
+    }
+
+    let listener = UnixListener::bind(sock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) =
+            std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))
+        {
+            drop(listener);
+            let _ = std::fs::remove_file(sock_path);
+            return Err(err);
+        }
+    }
+    Ok(listener)
+}
+
 pub async fn run_unix_rpc_server(
     sock_path: PathBuf,
     db: LibraryDb,
     thumb_dir: PathBuf,
     mcp_info: McpRuntimeInfo,
 ) -> std::io::Result<()> {
-    // Refuse to clobber a live running luma-hub instance!
-    if sock_path.exists() {
-        if UnixStream::connect(&sock_path).await.is_ok() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AddrInUse,
-                format!("luma-hub is already running on {}", sock_path.display()),
-            ));
-        }
-        let _ = std::fs::remove_file(&sock_path);
-    }
-
-    let listener = UnixListener::bind(&sock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
-    }
+    let listener = bind_private_unix_socket(&sock_path).await?;
     eprintln!(
         "[luma-hub] Unix JSON-RPC listening on {}",
         sock_path.display()
@@ -449,6 +522,50 @@ async fn dispatch_rpc_value(
                 "tokenPath": mcp_info.token_path,
                 "token": mcp_info.token,
                 "readOnly": mcp_info.read_only.load(Ordering::Acquire)
+            })
+        }
+        "hub.memory_stats" => {
+            let (memory_budget, agg) =
+                if let Some(proxy) = crate::media_io::stream_proxy::try_shared_stream_proxy() {
+                    let budget = proxy.memory_budget();
+                    let agg = proxy.aggregate_stats().await;
+                    (budget, agg)
+                } else {
+                    let budget = tokio::task::spawn_blocking(
+                        crate::media_io::memory_budget::CacheMemoryBudget::probe,
+                    )
+                    .await
+                    .unwrap_or_else(|_| crate::media_io::memory_budget::CacheMemoryBudget::probe());
+                    let agg = crate::media_io::stream_proxy::ProxyAggregateStats {
+                        aggregate_cache_budget_bytes: budget.cache_bytes,
+                        ..Default::default()
+                    };
+                    (budget, agg)
+                };
+            let img = crate::scanner::imgdecode::image_decode_memory_stats();
+            let rss_bytes = crate::media_io::memory_budget::process_rss_bytes();
+            json!({
+                "ok": true,
+                "cgroupLimitBytes": memory_budget.cgroup_limit_bytes,
+                "cgroupHeadroomBytesAtStart": memory_budget.cgroup_headroom_bytes,
+                "hostAvailableBytesAtStart": memory_budget.host_available_bytes,
+                "aggregateCacheBudgetBytes": agg.aggregate_cache_budget_bytes,
+                "reservedCacheBytes": agg.reserved_cache_bytes,
+                "cachedBytes": agg.cached_bytes,
+                "consumerPinnedBytes": agg.consumer_pinned_bytes,
+                "evictedPinnedBytes": agg.evicted_pinned_bytes,
+                "retainedCacheBytes": agg.retained_bytes,
+                "activeStreams": agg.active_streams,
+                "activeLeases": agg.active_leases,
+                "activeRequestLeases": agg.active_request_leases,
+                "activeSliceLeases": agg.active_slice_leases,
+                "pendingFetches": agg.pending_fetches,
+                "imageDecodeBudgetBytes": img.budget_bytes,
+                "imageDecodeInFlightBytes": img.in_flight_bytes,
+                "imageDecodePeakBytes": img.peak_bytes,
+                "imageDecodeActiveOps": img.active_decodes,
+                "imageDecodeRejectedCount": img.rejected_count,
+                "processRssBytes": rss_bytes
             })
         }
         "library.thumb_status" => {
@@ -2065,6 +2182,11 @@ async fn dispatch_rpc_value(
                 .get("isAudio")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let require_proxy = params
+                .get("requireProxy")
+                .or_else(|| params.get("strictConfinement"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
             let db_c = db.clone();
             let path_for_hdrs = path.clone();
@@ -2074,13 +2196,14 @@ async fn dispatch_rpc_value(
             .await
             .unwrap_or((source_id, Vec::new()));
 
-            match vfs::resolve_playback_stream(
+            match vfs::resolve_playback_stream_with_policy(
                 &path,
                 resolved_sid,
                 headers,
                 prefer_proxy,
                 live_hint,
                 audio_hint,
+                require_proxy,
             )
             .await
             {
@@ -2089,14 +2212,24 @@ async fn dispatch_rpc_value(
                     "sourceId": handle.source_id,
                     "playUrl": handle.play_url,
                     "httpHeaders": handle.http_headers,
+                    "redactedHeaders": handle.redacted_headers,
+                    "credentialsRedacted": handle.credentials_redacted,
                     "proxied": handle.proxied,
+                    "confinementMode": handle.confinement_mode,
+                    "confinementReason": handle.confinement_reason,
+                    "streamKind": handle.stream_kind,
                     "cacheProfile": handle.cache_profile,
                     "contentType": handle.content_type,
                     "totalSize": handle.total_size,
                     "supportsRanges": handle.supports_ranges,
                     "proxyToken": handle.proxy_token
                 }),
-                Err(e) => json!({ "ok": false, "error": e }),
+                Err(e) => json!({
+                    "ok": false,
+                    "confinementMode": e.confinement_mode,
+                    "confinementReason": e.confinement_reason,
+                    "error": e.message
+                }),
             }
         }
         "sources.release_stream" => {
@@ -2126,19 +2259,28 @@ async fn dispatch_rpc_value(
                 .to_string();
             match crate::media_io::stream_proxy::shared_stream_proxy().await {
                 Ok(proxy) => {
-                    let active = proxy.active_stream_count().await;
-                    let (reserved_bytes, budget_bytes) = proxy.cache_budget_stats().await;
+                    let agg = proxy.aggregate_stats().await;
                     let memory_budget = proxy.memory_budget();
+                    let img = crate::scanner::imgdecode::image_decode_memory_stats();
                     if !token.is_empty()
                         && let Some((profile, st)) = proxy.stream_stats(&token).await
                     {
                         json!({
                             "ok": true,
-                            "activeStreams": active,
-                            "reservedCacheBytes": reserved_bytes,
-                            "proxyCacheBudgetBytes": budget_bytes,
+                            "activeStreams": agg.active_streams,
+                            "activeLeases": agg.active_leases,
+                            "activeRequestLeases": agg.active_request_leases,
+                            "activeSliceLeases": st.active_slice_leases,
+                            "aggregateSliceLeases": agg.active_slice_leases,
+                            "pendingFetches": agg.pending_fetches,
+                            "reservedCacheBytes": agg.reserved_cache_bytes,
+                            "proxyCacheBudgetBytes": agg.aggregate_cache_budget_bytes,
+                            "aggregateCacheBudgetBytes": agg.aggregate_cache_budget_bytes,
+                            "cgroupLimitBytes": memory_budget.cgroup_limit_bytes,
                             "hostAvailableBytesAtStart": memory_budget.host_available_bytes,
                             "cgroupHeadroomBytesAtStart": memory_budget.cgroup_headroom_bytes,
+                            "imageDecodeBudgetBytes": img.budget_bytes,
+                            "imageDecodeInFlightBytes": img.in_flight_bytes,
                             "cacheProfile": profile,
                             "cacheHits": st.cache_hits,
                             "cacheMisses": st.cache_misses,
@@ -2146,16 +2288,37 @@ async fn dispatch_rpc_value(
                             "upstreamFetches": st.upstream_fetches,
                             "cancelledPrefetches": st.cancelled_prefetches,
                             "cachedBytes": st.cached_bytes,
+                            "aggregateCachedBytes": agg.cached_bytes,
+                            "consumerPinnedBytes": st.consumer_pinned_bytes,
+                            "aggregateConsumerPinnedBytes": agg.consumer_pinned_bytes,
+                            "evictedPinnedBytes": st.evicted_pinned_bytes,
+                            "retainedCacheBytes": st.retained_bytes,
                             "cachedChunks": st.cached_chunks,
                             "cacheBudgetBytes": st.cache_budget_bytes,
                             "inflightChunks": st.inflight_chunks,
                             "audioPreloaded": st.audio_preloaded
                         })
                     } else {
-                        json!({ "ok": true, "activeStreams": active,
-                            "reservedCacheBytes": reserved_bytes, "proxyCacheBudgetBytes": budget_bytes,
+                        json!({
+                            "ok": true,
+                            "activeStreams": agg.active_streams,
+                            "activeLeases": agg.active_leases,
+                            "activeRequestLeases": agg.active_request_leases,
+                            "activeSliceLeases": agg.active_slice_leases,
+                            "pendingFetches": agg.pending_fetches,
+                            "reservedCacheBytes": agg.reserved_cache_bytes,
+                            "proxyCacheBudgetBytes": agg.aggregate_cache_budget_bytes,
+                            "aggregateCacheBudgetBytes": agg.aggregate_cache_budget_bytes,
+                            "cachedBytes": agg.cached_bytes,
+                            "consumerPinnedBytes": agg.consumer_pinned_bytes,
+                            "evictedPinnedBytes": agg.evicted_pinned_bytes,
+                            "retainedCacheBytes": agg.retained_bytes,
+                            "cgroupLimitBytes": memory_budget.cgroup_limit_bytes,
                             "hostAvailableBytesAtStart": memory_budget.host_available_bytes,
-                            "cgroupHeadroomBytesAtStart": memory_budget.cgroup_headroom_bytes })
+                            "cgroupHeadroomBytesAtStart": memory_budget.cgroup_headroom_bytes,
+                            "imageDecodeBudgetBytes": img.budget_bytes,
+                            "imageDecodeInFlightBytes": img.in_flight_bytes
+                        })
                     }
                 }
                 Err(e) => json!({ "ok": false, "error": e }),
@@ -2288,18 +2451,146 @@ async fn dispatch_rpc_value(
         }
         "settings.get" => {
             let db_c = db.clone();
-            match tokio::task::spawn_blocking(move || db_c.try_get_all_settings()).await {
-                Ok(Ok(settings)) => {
-                    json!({ "ok": true, "schemaVersion": crate::config::SCHEMA_VERSION, "settings": settings })
+            match tokio::task::spawn_blocking(move || {
+                let settings = db_c.try_get_all_settings()?;
+                let migration = db_c.config_migration_info()?;
+                Ok::<_, rusqlite::Error>((settings, migration))
+            })
+            .await
+            {
+                Ok(Ok((settings, migration))) => {
+                    json!({
+                        "ok": true,
+                        "schemaVersion": crate::config::SCHEMA_VERSION,
+                        "settings": settings,
+                        "migration": migration
+                    })
                 }
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string(), "settings": {} }),
                 Err(e) => json!({ "ok": false, "error": e.to_string(), "settings": {} }),
             }
         }
         "settings.schema" => crate::config::schema(),
+        "settings.export" => {
+            let include_defaults = params
+                .get("includeDefaults")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let db_c = db.clone();
+            match tokio::task::spawn_blocking(move || {
+                let settings = db_c.try_get_all_settings()?;
+                let migration = db_c.config_migration_info()?;
+                Ok::<_, rusqlite::Error>((settings, migration))
+            })
+            .await
+            {
+                Ok(Ok((settings, migration))) => {
+                    crate::config::build_export_document(&settings, &migration, include_defaults)
+                }
+                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
+        }
+        "settings.import" => {
+            let requested_dry_run = params
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match crate::config::compile_import(&params) {
+                Err(failure) => json!({
+                    "ok": false,
+                    "dryRun": requested_dry_run,
+                    "applied": false,
+                    "rolledBack": false,
+                    "schemaVersion": crate::config::SCHEMA_VERSION,
+                    "error": failure.message,
+                    "fieldErrors": failure.field_errors
+                }),
+                Ok(compiled) => {
+                    let count = compiled.entries.len();
+                    let mode_str = compiled.mode.as_str();
+                    if compiled.dry_run {
+                        json!({
+                            "ok": true,
+                            "dryRun": true,
+                            "applied": false,
+                            "schemaVersion": compiled.schema_version,
+                            "migrated": compiled.migrated,
+                            "migratedFrom": compiled.migrated_from,
+                            "migrationsApplied": compiled.migrations_applied,
+                            "mode": mode_str,
+                            "validatedCount": count,
+                            "normalizedSettings": compiled.normalized_settings,
+                            "fieldErrors": []
+                        })
+                    } else {
+                        let read_only = compiled
+                            .entries
+                            .iter()
+                            .find(|(key, _)| key == "mcp_read_only")
+                            .map(|(_, value)| value == "1");
+                        let clear_existing = compiled.mode == crate::config::ImportMode::Replace;
+                        let entries = compiled.entries;
+                        let db_c = db.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            db_c.replace_all_settings(&entries, clear_existing)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                if clear_existing {
+                                    mcp_info
+                                        .read_only
+                                        .store(read_only.unwrap_or(false), Ordering::Release);
+                                } else if let Some(ro) = read_only {
+                                    mcp_info.read_only.store(ro, Ordering::Release);
+                                }
+                                json!({
+                                    "ok": true,
+                                    "dryRun": false,
+                                    "applied": true,
+                                    "schemaVersion": compiled.schema_version,
+                                    "migrated": compiled.migrated,
+                                    "migratedFrom": compiled.migrated_from,
+                                    "migrationsApplied": compiled.migrations_applied,
+                                    "mode": mode_str,
+                                    "appliedCount": count,
+                                    "normalizedSettings": compiled.normalized_settings,
+                                    "fieldErrors": []
+                                })
+                            }
+                            Ok(Err(error)) => json!({
+                                "ok": false,
+                                "dryRun": false,
+                                "applied": false,
+                                "rolledBack": true,
+                                "schemaVersion": compiled.schema_version,
+                                "error": error.to_string(),
+                                "fieldErrors": []
+                            }),
+                            Err(error) => json!({
+                                "ok": false,
+                                "dryRun": false,
+                                "applied": false,
+                                "rolledBack": true,
+                                "schemaVersion": compiled.schema_version,
+                                "error": error.to_string(),
+                                "fieldErrors": []
+                            }),
+                        }
+                    }
+                }
+            }
+        }
         "settings.apply" | "settings.apply_profile" => {
-            match crate::config::compile_update(&params, method == "settings.apply_profile") {
-                Ok(values) => {
+            match crate::config::compile_update_detailed(
+                &params,
+                method == "settings.apply_profile",
+            ) {
+                Ok(compiled) => {
+                    let applied_count = compiled.entries.len();
+                    let profile = compiled.profile;
+                    let values = compiled.entries;
                     let read_only = values
                         .iter()
                         .find(|(key, _)| key == "mcp_read_only")
@@ -2310,13 +2601,36 @@ async fn dispatch_rpc_value(
                             if let Some(read_only) = read_only {
                                 mcp_info.read_only.store(read_only, Ordering::Release);
                             }
-                            json!({ "ok": true, "schemaVersion": crate::config::SCHEMA_VERSION })
+                            let mut resp = json!({
+                                "ok": true,
+                                "schemaVersion": crate::config::SCHEMA_VERSION,
+                                "appliedCount": applied_count,
+                                "fieldErrors": []
+                            });
+                            if let Some(p) = profile {
+                                resp["profile"] = json!(p);
+                            }
+                            resp
                         }
-                        Ok(Err(error)) => json!({ "ok": false, "error": error.to_string() }),
-                        Err(error) => json!({ "ok": false, "error": error.to_string() }),
+                        Ok(Err(error)) => json!({
+                            "ok": false,
+                            "rolledBack": true,
+                            "error": error.to_string(),
+                            "fieldErrors": []
+                        }),
+                        Err(error) => json!({
+                            "ok": false,
+                            "rolledBack": true,
+                            "error": error.to_string(),
+                            "fieldErrors": []
+                        }),
                     }
                 }
-                Err(error) => json!({ "ok": false, "error": error }),
+                Err(failure) => json!({
+                    "ok": false,
+                    "error": failure.message,
+                    "fieldErrors": failure.field_errors
+                }),
             }
         }
         "settings.set" => {
@@ -2325,12 +2639,18 @@ async fn dispatch_rpc_value(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            match crate::config::normalize_setting(
+            match crate::config::normalize_setting_detailed(
                 &key,
                 params.get("value").unwrap_or(&Value::Null),
+                false,
+                false,
             ) {
-                Err(error) => json!({ "ok": false, "error": error }),
-                Ok(value) => {
+                Err(err) => json!({
+                    "ok": false,
+                    "error": err.message,
+                    "fieldErrors": [err]
+                }),
+                Ok((value, _)) => {
                     let db_c = db.clone();
                     let key_c = key.clone();
                     let val_c = value.clone();
@@ -2346,6 +2666,211 @@ async fn dispatch_rpc_value(
                             }
                             json!({ "ok": true })
                         }
+                        Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                    }
+                }
+            }
+        }
+        "extensions.list" => {
+            let ext_root = crate::config::resolve_extensions_root(thumb_dir);
+            let db_c = db.clone();
+            match tokio::task::spawn_blocking(move || {
+                let statuses = db_c.list_extension_statuses().unwrap_or_default();
+                let report = crate::config::list_shader_extensions_in_root(&ext_root, &statuses);
+                (report, statuses)
+            })
+            .await
+            {
+                Ok((report, statuses)) => {
+                    let mut recorded: Vec<_> = statuses.into_values().collect();
+                    recorded.sort_by(|a, b| a.id.cmp(&b.id));
+                    json!({
+                        "ok": true,
+                        "extensionsDir": report.extensions_dir,
+                        "extensions": report.extensions,
+                        "invalidManifests": report.invalid_manifests,
+                        "recordedStatuses": recorded
+                    })
+                }
+                Err(e) => json!({ "ok": false, "error": e.to_string(), "extensions": [] }),
+            }
+        }
+        "extensions.validate" => {
+            let ext_root = crate::config::resolve_extensions_root(thumb_dir);
+            let manifest_opt = params
+                .get("manifest")
+                .or_else(|| params.get("manifestPath"))
+                .or_else(|| params.get("path"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let id_opt = params
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let db_c = db.clone();
+            match tokio::task::spawn_blocking(move || {
+                let target_spec = if let Some(m) = manifest_opt {
+                    m
+                } else if let Some(ext_id) = id_opt {
+                    if !crate::config::is_safe_extension_id(&ext_id) {
+                        return Err(crate::config::ExtensionValidationError {
+                            code: "invalid_id".into(),
+                            message: "Invalid shader extension id".into(),
+                            manifest_file: ext_id,
+                            field_errors: vec![crate::config::FieldError {
+                                key: "id".into(),
+                                code: "invalid_id".into(),
+                                message: "Extension id must match ^[a-z0-9][a-z0-9._-]{0,63}$"
+                                    .into(),
+                                expected: None,
+                            }],
+                        });
+                    }
+                    let direct = format!("{ext_id}.json");
+                    if ext_root.join(&direct).exists() {
+                        direct
+                    } else {
+                        let report = crate::config::list_shader_extensions_in_root(
+                            &ext_root,
+                            &std::collections::HashMap::new(),
+                        );
+                        if let Some(found) = report
+                            .extensions
+                            .into_iter()
+                            .find(|e| e.extension.id == ext_id)
+                        {
+                            found.extension.manifest_file
+                        } else {
+                            direct
+                        }
+                    }
+                } else {
+                    return Err(crate::config::ExtensionValidationError {
+                        code: "missing_field".into(),
+                        message: "Missing 'manifest' or 'id' parameter".into(),
+                        manifest_file: String::new(),
+                        field_errors: vec![crate::config::FieldError {
+                            key: "manifest".into(),
+                            code: "missing_field".into(),
+                            message: "Provide 'manifest' filename or 'id'".into(),
+                            expected: None,
+                        }],
+                    });
+                };
+                let validated =
+                    crate::config::validate_shader_extension_in_root(&ext_root, &target_spec)?;
+                let status = db_c.get_extension_status(&validated.id).ok().flatten();
+                Ok((validated, status))
+            })
+            .await
+            {
+                Ok(Ok((ext, status_rec))) => json!({
+                    "ok": true,
+                    "valid": true,
+                    "extension": ext,
+                    "status": status_rec.as_ref().map(|r| r.status.as_str()).unwrap_or("validated"),
+                    "statusReason": status_rec.as_ref().map(|r| r.reason.as_str()).unwrap_or(""),
+                    "compileLog": status_rec.as_ref().map(|r| r.compile_log.as_str()).unwrap_or(""),
+                    "fieldErrors": []
+                }),
+                Ok(Err(err)) => json!({
+                    "ok": false,
+                    "valid": false,
+                    "code": err.code,
+                    "error": err.message,
+                    "manifestFile": err.manifest_file,
+                    "fieldErrors": err.field_errors
+                }),
+                Err(e) => json!({ "ok": false, "valid": false, "error": e.to_string() }),
+            }
+        }
+        "extensions.remove" => {
+            let ext_root = crate::config::resolve_extensions_root(thumb_dir);
+            let ext_id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string());
+            let manifest = params
+                .get("manifest")
+                .or_else(|| params.get("manifestPath"))
+                .or_else(|| params.get("path"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string());
+            let remove_shaders = params
+                .get("removeShaders")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let db_c = db.clone();
+            match tokio::task::spawn_blocking(move || {
+                let report = crate::config::remove_shader_extension_in_root(
+                    &ext_root,
+                    ext_id.as_deref(),
+                    manifest.as_deref(),
+                    remove_shaders,
+                )?;
+                if !report.id.is_empty() {
+                    let rec = crate::config::ExtensionStatusRecord {
+                        id: report.id.clone(),
+                        manifest_file: report.removed_manifest.clone(),
+                        status: "removed".into(),
+                        reason: "Removed via extensions.remove".into(),
+                        compile_log: String::new(),
+                        shader_file: String::new(),
+                        updated_at: chrono::Utc::now().to_rfc3339(),
+                    };
+                    let _ = db_c.upsert_extension_status(&rec);
+                }
+                Ok::<_, crate::config::ExtensionValidationError>(report)
+            })
+            .await
+            {
+                Ok(Ok(report)) => json!({
+                    "ok": true,
+                    "removed": true,
+                    "id": report.id,
+                    "removedManifest": report.removed_manifest,
+                    "removedShaders": report.removed_shaders,
+                    "retainedSharedShaders": report.retained_shared_shaders
+                }),
+                Ok(Err(err)) => json!({
+                    "ok": false,
+                    "removed": false,
+                    "code": err.code,
+                    "error": err.message,
+                    "manifestFile": err.manifest_file,
+                    "fieldErrors": err.field_errors
+                }),
+                Err(e) => json!({ "ok": false, "removed": false, "error": e.to_string() }),
+            }
+        }
+        "extensions.record_status" => {
+            match crate::config::validate_extension_status_update(&params) {
+                Err(failure) => json!({
+                    "ok": false,
+                    "error": failure.message,
+                    "fieldErrors": failure.field_errors
+                }),
+                Ok(record) => {
+                    let db_c = db.clone();
+                    let rec_clone = record.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        db_c.upsert_extension_status(&rec_clone)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => json!({
+                            "ok": true,
+                            "id": record.id,
+                            "manifestFile": record.manifest_file,
+                            "status": record.status,
+                            "reason": record.reason,
+                            "compileLog": record.compile_log,
+                            "shaderFile": record.shader_file,
+                            "updatedAt": record.updated_at
+                        }),
                         Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
                         Err(e) => json!({ "ok": false, "error": e.to_string() }),
                     }
@@ -3951,6 +4476,98 @@ mod tests {
         assert_eq!(hls["result"]["ok"], true);
         assert_eq!(hls["result"]["proxied"], false);
         assert_eq!(hls["result"]["cacheProfile"], "direct-live");
+        assert_eq!(hls["result"]["confinementMode"], "direct_redacted_headers");
+        assert_eq!(hls["result"]["streamKind"], "hls");
+        assert_eq!(vid["result"]["confinementMode"], "loopback_range_proxy");
+        assert_eq!(aud["result"]["confinementMode"], "loopback_range_proxy");
+
+        // 4. DASH (.mpd) -> direct_redacted_headers with redacted auth header diagnostics
+        let dash = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "sources.resolve_stream",
+                "params": {
+                    "path": format!("http://127.0.0.1:{up_port}/dav/live/stream.mpd"),
+                    "sourceId": sid
+                }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(dash["result"]["ok"], true);
+        assert_eq!(dash["result"]["proxied"], false);
+        assert_eq!(dash["result"]["confinementMode"], "direct_redacted_headers");
+        assert_eq!(dash["result"]["streamKind"], "dash");
+        assert_eq!(dash["result"]["credentialsRedacted"], true);
+        assert_eq!(
+            dash["result"]["redactedHeaders"][0],
+            "Authorization: <redacted>"
+        );
+
+        // 5. Unsafe credential-bearing HLS URL -> rejected_unsafe with zero credential leak
+        let unsafe_hls = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "sources.resolve_stream",
+                "params": {
+                    "path": format!("http://127.0.0.1:{up_port}/dav/live/master.m3u8?api_key=MustNotLeakRpc"),
+                    "sourceId": sid
+                }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(unsafe_hls["result"]["ok"], false);
+        assert_eq!(unsafe_hls["result"]["confinementMode"], "rejected_unsafe");
+        let err_msg = unsafe_hls["result"]["error"].as_str().unwrap_or("");
+        assert!(!err_msg.contains("MustNotLeakRpc") && !err_msg.contains("api_key"));
+
+        // 6. Enriched sources.proxy_stats & unified hub.memory_stats report all 9 required metrics
+        let vid_tok = vid["result"]["proxyToken"].as_str().unwrap();
+        let pstats = dispatch_rpc_value(
+            json!({ "id": 7, "method": "sources.proxy_stats", "params": { "proxyToken": vid_tok } }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        let mstats = dispatch_rpc_value(
+            json!({ "id": 8, "method": "hub.memory_stats" }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        for payload in [&pstats["result"], &mstats["result"]] {
+            assert_eq!(payload["ok"], true);
+            for field in [
+                "cgroupLimitBytes",
+                "aggregateCacheBudgetBytes",
+                "cachedBytes",
+                "consumerPinnedBytes",
+                "activeStreams",
+                "activeLeases",
+                "pendingFetches",
+                "imageDecodeBudgetBytes",
+                "imageDecodeInFlightBytes",
+            ] {
+                assert!(
+                    payload.get(field).is_some(),
+                    "missing required telemetry field '{field}' in {payload}"
+                );
+            }
+            assert!(payload["aggregateCacheBudgetBytes"].as_u64().unwrap() > 0);
+            assert!(payload["imageDecodeBudgetBytes"].as_u64().unwrap() > 0);
+            assert!(payload["activeStreams"].as_u64().unwrap() >= 2);
+        }
 
         // Cleanup registered proxy tokens
         if let Ok(proxy) = crate::media_io::stream_proxy::shared_stream_proxy().await {
@@ -3964,5 +4581,479 @@ mod tests {
         srv.abort();
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "luma_cfg_import_export_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("lib.db");
+        let db = LibraryDb::open(&db_path).unwrap();
+        let td = dir.join("thumbs");
+        let mcp = test_mcp_info();
+
+        // 1. Apply battery profile and export snapshot
+        let apply = dispatch_rpc_value(
+            json!({ "id": 1, "method": "settings.apply_profile", "params": { "schemaVersion": 1, "profile": "battery" } }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(apply["result"]["ok"], true);
+        assert_eq!(apply["result"]["profile"], "battery");
+
+        let exported = dispatch_rpc_value(
+            json!({ "id": 2, "method": "settings.export", "params": {} }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(exported["result"]["ok"], true);
+        assert_eq!(exported["result"]["schemaVersion"], 1);
+        assert_eq!(exported["result"]["profile"], "battery");
+        assert_eq!(exported["result"]["settings"]["localCacheMB"], 32);
+        assert_eq!(exported["result"]["settings"]["enhanceEnabled"], false);
+
+        // 2. Dry-run import of unversioned v0 config migrates aliases WITHOUT touching DB
+        let dry = dispatch_rpc_value(
+            json!({
+                "id": 3,
+                "method": "settings.import",
+                "params": {
+                    "dryRun": true,
+                    "settings": {
+                        "shaderPreset": "cfl",
+                        "nightMode": "True",
+                        "localCacheMB": 128,
+                        "homeShell": "legacy"
+                    }
+                }
+            }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(dry["result"]["ok"], true);
+        assert_eq!(dry["result"]["dryRun"], true);
+        assert_eq!(dry["result"]["applied"], false);
+        assert_eq!(dry["result"]["migrated"], true);
+        assert_eq!(dry["result"]["migratedFrom"], 0);
+        assert_eq!(
+            dry["result"]["normalizedSettings"]["shaderPreset"],
+            "chroma"
+        );
+        assert_eq!(dry["result"]["normalizedSettings"]["nightMode"], true);
+        assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("32"));
+        assert_eq!(db.get_setting("homeShell"), None);
+
+        // 3. Invalid multi-field import returns structured per-field errors & performs ZERO writes
+        let bad = dispatch_rpc_value(
+            json!({
+                "id": 4,
+                "method": "settings.import",
+                "params": {
+                    "schemaVersion": 1,
+                    "settings": {
+                        "localCacheMB": 256,
+                        "remoteCacheMB": 999999,
+                        "shaderPreset": "imaginary",
+                        "mcp_read_only": true
+                    }
+                }
+            }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(bad["result"]["ok"], false);
+        assert_eq!(bad["result"]["applied"], false);
+        let errs = bad["result"]["fieldErrors"].as_array().unwrap();
+        assert_eq!(errs.len(), 2);
+        assert!(
+            errs.iter()
+                .any(|e| e["key"] == "remoteCacheMB" && e["code"] == "out_of_range")
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e["key"] == "shaderPreset" && e["code"] == "invalid_choice")
+        );
+        assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("32"));
+        assert!(!mcp.read_only.load(Ordering::Acquire));
+
+        // 4. Future schemaVersion rejected cleanly without modifying DB
+        let future = dispatch_rpc_value(
+            json!({
+                "id": 5,
+                "method": "settings.import",
+                "params": {
+                    "schemaVersion": 42,
+                    "settings": { "localCacheMB": 128 }
+                }
+            }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(future["result"]["ok"], false);
+        assert_eq!(
+            future["result"]["fieldErrors"][0]["code"],
+            "unsupported_schema_version"
+        );
+        assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("32"));
+
+        // 5. Real replace-mode v0 import commits atomically & updates mcp_read_only
+        let applied = dispatch_rpc_value(
+            json!({
+                "id": 6,
+                "method": "settings.import",
+                "params": {
+                    "mode": "replace",
+                    "settings": {
+                        "shaderPreset": "anime4k-fast",
+                        "mcp_read_only": true,
+                        "localCacheMB": 128,
+                        "homeShell": "legacy"
+                    }
+                }
+            }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(applied["result"]["ok"], true);
+        assert_eq!(applied["result"]["applied"], true);
+        assert_eq!(applied["result"]["migrated"], true);
+        assert_eq!(db.get_setting("shaderPreset").as_deref(), Some("artcnn"));
+        assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("128"));
+        assert_eq!(db.get_setting("homeShell").as_deref(), Some("legacy"));
+        // Old battery-profile-only key cleared in replace mode
+        assert_eq!(db.get_setting("remoteCacheMB"), None);
+        assert!(mcp.read_only.load(Ordering::Acquire));
+
+        // 6. Round-trip exported document back into import cleanly
+        let exp2 = dispatch_rpc_value(
+            json!({ "id": 7, "method": "settings.export", "params": { "includeDefaults": false } }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        let rt = dispatch_rpc_value(
+            json!({
+                "id": 8,
+                "method": "settings.import",
+                "params": {
+                    "mode": "replace",
+                    "document": exp2["result"]
+                }
+            }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(rt["result"]["ok"], true);
+        assert_eq!(rt["result"]["migrated"], false);
+        assert_eq!(db.get_setting("shaderPreset").as_deref(), Some("artcnn"));
+
+        // 7. SQLite trigger abort mid-import (replace mode) rolls back atomically & preserves mcp_read_only
+        {
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TRIGGER reject_import_key BEFORE INSERT ON app_settings WHEN NEW.key = 'trigger_fail_key' BEGIN SELECT RAISE(ABORT, 'sqlite trigger rollback'); END;",
+            )
+            .unwrap();
+        }
+        let aborted = dispatch_rpc_value(
+            json!({
+                "id": 9,
+                "method": "settings.import",
+                "params": {
+                    "schemaVersion": 1,
+                    "mode": "replace",
+                    "settings": {
+                        "localCacheMB": 32,
+                        "mcp_read_only": false,
+                        "trigger_fail_key": "boom"
+                    }
+                }
+            }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(aborted["result"]["ok"], false);
+        assert_eq!(aborted["result"]["applied"], false);
+        assert_eq!(aborted["result"]["rolledBack"], true);
+        // Existing settings AND mcp_read_only remain intact after rolled-back replace import!
+        assert_eq!(db.get_setting("shaderPreset").as_deref(), Some("artcnn"));
+        assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("128"));
+        assert!(mcp.read_only.load(Ordering::Acquire));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shader_extension_lifecycle_rpcs_enforce_confinement_and_status_reporting() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "luma_ext_rpc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "luma_ext_outside_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
+        let td = dir.join("thumbs");
+        let shaders_dir = dir.join("shaders");
+        std::fs::create_dir_all(&shaders_dir).unwrap();
+        let mcp = test_mcp_info();
+
+        // Populate a valid extension, a shared shader extension, and a symlink escape attempt
+        std::fs::write(shaders_dir.join("shared.glsl"), "//!HOOK MAIN\n").unwrap();
+        std::fs::write(shaders_dir.join("private.glsl"), "//!HOOK MAIN\n").unwrap();
+        std::fs::write(
+            shaders_dir.join("local.keep.json"),
+            r#"{"schemaVersion":1,"kind":"shader-chain","id":"local.keep","name":"Keep","permissions":["gpu-shader"],"shaders":["shared.glsl"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            shaders_dir.join("local.drop.json"),
+            r#"{"schemaVersion":1,"kind":"shader-chain","id":"local.drop","name":"Drop","permissions":["gpu-shader"],"shaders":["shared.glsl","private.glsl"]}"#,
+        )
+        .unwrap();
+        let outside_manifest = outside.join("escape.json");
+        std::fs::write(
+            &outside_manifest,
+            r#"{"schemaVersion":1,"kind":"shader-chain","id":"evil.escape","name":"Escape","permissions":["gpu-shader"],"shaders":["shared.glsl"]}"#,
+        )
+        .unwrap();
+        symlink(&outside_manifest, shaders_dir.join("escape.json")).unwrap();
+
+        // 1. Validate legitimate manifest
+        let val_ok = dispatch_rpc_value(
+            json!({ "id": 1, "method": "extensions.validate", "params": { "manifest": "local.keep.json" } }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(val_ok["result"]["ok"], true);
+        assert_eq!(val_ok["result"]["valid"], true);
+        assert_eq!(val_ok["result"]["extension"]["id"], "local.keep");
+
+        // 2. Validate symlink escape & traversal -> rejected
+        let val_sym = dispatch_rpc_value(
+            json!({ "id": 2, "method": "extensions.validate", "params": { "manifest": "escape.json" } }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(val_sym["result"]["ok"], false);
+        assert_eq!(val_sym["result"]["code"], "symlink_rejected");
+
+        let val_trav = dispatch_rpc_value(
+            json!({ "id": 3, "method": "extensions.validate", "params": { "manifest": "../escape.json" } }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(val_trav["result"]["ok"], false);
+        assert_eq!(val_trav["result"]["code"], "confinement_violation");
+
+        // 3. Record compile_failed diagnostic status -> persists and surfaces in list & validate
+        let rec_ok = dispatch_rpc_value(
+            json!({
+                "id": 4,
+                "method": "extensions.record_status",
+                "params": {
+                    "id": "local.keep",
+                    "manifestFile": "local.keep.json",
+                    "status": "compile_failed",
+                    "reason": "GLSL syntax error at line 12",
+                    "compileLog": "ERROR: 0:12: undeclared identifier 'foo'",
+                    "shaderFile": "shared.glsl"
+                }
+            }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(rec_ok["result"]["ok"], true);
+        assert_eq!(rec_ok["result"]["status"], "compile_failed");
+
+        let rec_bad = dispatch_rpc_value(
+            json!({
+                "id": 5,
+                "method": "extensions.record_status",
+                "params": { "id": "../bad", "status": "bogus_status" }
+            }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(rec_bad["result"]["ok"], false);
+        assert_eq!(
+            rec_bad["result"]["fieldErrors"].as_array().unwrap().len(),
+            2
+        );
+
+        // 4. List extensions -> 2 valid (with recorded compile_failed status) + 1 invalid symlink
+        let listed = dispatch_rpc_value(
+            json!({ "id": 6, "method": "extensions.list" }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(listed["result"]["ok"], true);
+        assert_eq!(listed["result"]["extensions"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            listed["result"]["invalidManifests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let keep_item = listed["result"]["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "local.keep")
+            .unwrap();
+        assert_eq!(keep_item["status"], "compile_failed");
+        assert_eq!(keep_item["failedShader"], "shared.glsl");
+
+        // 5. Remove refuses symlink escape and leaves outside file intact
+        let rem_sym = dispatch_rpc_value(
+            json!({ "id": 7, "method": "extensions.remove", "params": { "manifest": "escape.json", "removeShaders": true } }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(rem_sym["result"]["ok"], false);
+        assert_eq!(rem_sym["result"]["code"], "symlink_rejected");
+        assert!(outside_manifest.exists());
+
+        // 6. Remove valid extension deletes unshared shader, preserves shared shader, records removed status
+        let rem_ok = dispatch_rpc_value(
+            json!({ "id": 8, "method": "extensions.remove", "params": { "id": "local.drop", "removeShaders": true } }),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(rem_ok["result"]["ok"], true);
+        assert_eq!(rem_ok["result"]["removed"], true);
+        assert_eq!(rem_ok["result"]["removedShaders"], json!(["private.glsl"]));
+        assert_eq!(
+            rem_ok["result"]["retainedSharedShaders"],
+            json!(["shared.glsl"])
+        );
+        assert!(shaders_dir.join("shared.glsl").exists());
+        assert!(!shaders_dir.join("private.glsl").exists());
+        assert!(!shaders_dir.join("local.drop.json").exists());
+        assert_eq!(
+            db.get_extension_status("local.drop")
+                .unwrap()
+                .unwrap()
+                .status,
+            "removed"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qual_05_unix_socket_enforces_0700_dir_and_0600_socket() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = std::env::temp_dir().join(format!(
+            "luma_qual05_sock_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sock_dir = base.join("run");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        // Start with overly permissive 0755 directory to verify tightening to 0700 before bind
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sock_path = sock_dir.join("lumacinema-hub.sock");
+        let listener = bind_private_unix_socket(&sock_path).await.unwrap();
+
+        let dir_mode = std::fs::symlink_metadata(&sock_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = std::fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "socket parent dir must be tightened to 0700"
+        );
+        assert_eq!(sock_mode, 0o600, "Unix RPC socket must be 0600");
+
+        // Second bind against a live listener must fail with AddrInUse
+        let dup_err = bind_private_unix_socket(&sock_path).await.unwrap_err();
+        assert_eq!(dup_err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(listener);
+
+        // Symlink parent directory must be refused cleanly
+        let sym_dir = base.join("sym_run");
+        symlink(&sock_dir, &sym_dir).unwrap();
+        let sym_err = bind_private_unix_socket(&sym_dir.join("hub.sock"))
+            .await
+            .unwrap_err();
+        assert_eq!(sym_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

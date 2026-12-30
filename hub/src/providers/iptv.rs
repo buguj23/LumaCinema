@@ -1,8 +1,8 @@
 //! SSRF-hardened IPTV M3U / public playlist fetcher with DNS-rebinding defense.
 
 use crate::providers::{
-    MAX_HTTP_RESPONSE_BYTES, is_private_or_loopback_host, is_restricted_hostname, is_restricted_ip,
-    read_body_bounded,
+    MAX_HTTP_RESPONSE_BYTES, format_reqwest_error, is_private_or_loopback_host,
+    is_restricted_hostname, is_restricted_ip, read_body_bounded,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -115,7 +115,11 @@ pub fn validate_public_fetch_url(url: &str) -> Result<Url, String> {
 pub async fn fetch_text_url(url: &str) -> Result<String, String> {
     let parsed = validate_public_fetch_url(url)?;
     let client = public_fetch_client();
-    let resp = client.get(parsed).send().await.map_err(|e| e.to_string())?;
+    let resp = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(format_reqwest_error)?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }

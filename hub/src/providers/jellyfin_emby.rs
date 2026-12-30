@@ -4,7 +4,7 @@ use crate::db::RemoteSource;
 use crate::media_io::BoxFuture;
 use crate::providers::{
     MAX_HTTP_RESPONSE_BYTES, MediaProvider, RemoteEntry, client_for_url, format_http_status_err,
-    read_body_bounded,
+    format_reqwest_error, read_body_bounded,
 };
 
 pub struct JellyfinEmbyProvider {
@@ -106,7 +106,7 @@ impl MediaProvider for JellyfinEmbyProvider {
                 .header("Authorization", &auth)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(format_reqwest_error)?;
             if me_resp.status().is_success() {
                 return Ok(format!(
                     "{} 鉴权通过，服务器在线",
@@ -125,7 +125,7 @@ impl MediaProvider for JellyfinEmbyProvider {
                 .header("Authorization", &auth)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(format_reqwest_error)?;
             if info_resp.status().is_success() {
                 Ok(format!(
                     "{} 鉴权通过，服务器在线",
@@ -177,7 +177,7 @@ impl MediaProvider for JellyfinEmbyProvider {
                     .header("Authorization", jellyfin_auth_header_value(&src.secret))
                     .send()
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(format_reqwest_error)?;
                 if !resp.status().is_success() {
                     return Err(format!("Jellyfin/Emby HTTP {}", resp.status()));
                 }

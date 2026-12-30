@@ -472,9 +472,27 @@ struct MediaQueryOpts<'a> {
     force_like_fallback: bool,
 }
 
+fn recover_poisoned_conn<'a>(
+    poisoned: std::sync::PoisonError<MutexGuard<'a, Connection>>,
+    role: &str,
+) -> MutexGuard<'a, Connection> {
+    let guard = poisoned.into_inner();
+    if !guard.is_autocommit() {
+        eprintln!(
+            "[luma-hub] Warning: recovering poisoned SQLite {role} mutex with active transaction; executing ROLLBACK"
+        );
+        if let Err(err) = guard.execute_batch("ROLLBACK;") {
+            eprintln!("[luma-hub] Warning: SQLite {role} ROLLBACK after poison failed: {err}");
+        }
+    }
+    guard
+}
+
 impl LibraryDb {
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+        self.conn
+            .lock()
+            .unwrap_or_else(|e| recover_poisoned_conn(e, "writer"))
     }
 
     fn lock_reader(&self) -> MutexGuard<'_, Connection> {
@@ -485,18 +503,24 @@ impl LibraryDb {
         let start = self.read_rr.fetch_add(1, Ordering::Relaxed) % n;
         // Prefer an uncontended reader connection before blocking behind a slow query
         for step in 0..n {
-            if let Ok(guard) = self.read_pool[(start + step) % n].try_lock() {
-                return guard;
+            match self.read_pool[(start + step) % n].try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    return recover_poisoned_conn(p, "reader");
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
             }
         }
         self.read_pool[start]
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| recover_poisoned_conn(e, "reader"))
     }
 
     fn lock_slow_reader(&self) -> MutexGuard<'_, Connection> {
         if let Some(sr) = self.slow_reader.as_ref() {
-            return sr.lock().unwrap_or_else(|e| e.into_inner());
+            return sr
+                .lock()
+                .unwrap_or_else(|e| recover_poisoned_conn(e, "slow_reader"));
         }
         self.lock_reader()
     }
@@ -580,6 +604,9 @@ impl LibraryDb {
             }
         }
         let mut conn = Connection::open(db_path)?;
+        // Read-only guard BEFORE any PRAGMA/DDL mutation: reject unknown future config schema
+        // versions cleanly without modifying a single row or header byte in SQLite.
+        check_future_config_schema_version(&conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "journal_size_limit", 67108864i64)?; // 64 MiB WAL cap
@@ -695,6 +722,21 @@ impl LibraryDb {
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS config_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS extension_statuses (
+                extension_id TEXT PRIMARY KEY,
+                manifest_file TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                compile_log TEXT NOT NULL DEFAULT '',
+                shader_file TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS subtitle_cues (
@@ -854,6 +896,8 @@ impl LibraryDb {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
+
+        migrate_config_schema_on_conn(&mut conn)?;
 
         // Create all media_items indexes AFTER versioned ALTER TABLE migrations so legacy v0.1..v0.4 DBs upgrade cleanly!
         conn.execute_batch(
@@ -3845,6 +3889,9 @@ impl LibraryDb {
         let mut map = HashMap::new();
         for row in rows {
             let (k, v) = row?;
+            if k == crate::config::CONFIG_SCHEMA_VERSION_KEY {
+                continue;
+            }
             map.insert(k, v);
         }
         Ok(map)
@@ -3870,8 +3917,19 @@ impl LibraryDb {
     }
 
     pub fn apply_settings(&self, values: &[(String, String)]) -> rusqlite::Result<()> {
+        self.replace_all_settings(values, false)
+    }
+
+    pub fn replace_all_settings(
+        &self,
+        values: &[(String, String)],
+        clear_existing: bool,
+    ) -> rusqlite::Result<()> {
         let mut conn = self.lock_conn();
         let transaction = conn.transaction()?;
+        if clear_existing {
+            transaction.execute("DELETE FROM app_settings", [])?;
+        }
         {
             let mut statement = transaction.prepare_cached(
                 "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -3880,8 +3938,251 @@ impl LibraryDb {
                 statement.execute(params![key, value])?;
             }
         }
+        transaction.execute(
+            "INSERT INTO config_meta (key, value) VALUES ('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![crate::config::SCHEMA_VERSION.to_string()],
+        )?;
         transaction.commit()
     }
+
+    pub fn config_migration_info(&self) -> rusqlite::Result<crate::config::ConfigMigrationInfo> {
+        let conn = self.lock_reader();
+        let schema_version = conn
+            .query_row(
+                "SELECT value FROM config_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(crate::config::SCHEMA_VERSION);
+        let migrated_from = conn
+            .query_row(
+                "SELECT value FROM config_meta WHERE key = 'migrated_from'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(schema_version);
+        let warnings = conn
+            .query_row(
+                "SELECT value FROM config_meta WHERE key = 'migration_warnings'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default();
+        Ok(crate::config::ConfigMigrationInfo {
+            schema_version,
+            migrated_from,
+            warnings,
+        })
+    }
+
+    pub fn upsert_extension_status(
+        &self,
+        rec: &crate::config::ExtensionStatusRecord,
+    ) -> rusqlite::Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            r#"
+            INSERT INTO extension_statuses
+                (extension_id, manifest_file, status, reason, compile_log, shader_file, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(extension_id) DO UPDATE SET
+                manifest_file = CASE WHEN excluded.manifest_file != '' THEN excluded.manifest_file ELSE extension_statuses.manifest_file END,
+                status = excluded.status,
+                reason = excluded.reason,
+                compile_log = excluded.compile_log,
+                shader_file = excluded.shader_file,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                rec.id,
+                rec.manifest_file,
+                rec.status,
+                rec.reason,
+                rec.compile_log,
+                rec.shader_file,
+                rec.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_extension_status(
+        &self,
+        extension_id: &str,
+    ) -> rusqlite::Result<Option<crate::config::ExtensionStatusRecord>> {
+        let conn = self.lock_reader();
+        match conn.query_row(
+            "SELECT extension_id, manifest_file, status, reason, compile_log, shader_file, updated_at FROM extension_statuses WHERE extension_id = ?1",
+            params![extension_id],
+            |r| {
+                Ok(crate::config::ExtensionStatusRecord {
+                    id: r.get(0)?,
+                    manifest_file: r.get(1)?,
+                    status: r.get(2)?,
+                    reason: r.get(3)?,
+                    compile_log: r.get(4)?,
+                    shader_file: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            },
+        ) {
+            Ok(rec) => Ok(Some(rec)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn list_extension_statuses(
+        &self,
+    ) -> rusqlite::Result<HashMap<String, crate::config::ExtensionStatusRecord>> {
+        let conn = self.lock_reader();
+        let mut stmt = conn.prepare(
+            "SELECT extension_id, manifest_file, status, reason, compile_log, shader_file, updated_at FROM extension_statuses",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::config::ExtensionStatusRecord {
+                id: r.get(0)?,
+                manifest_file: r.get(1)?,
+                status: r.get(2)?,
+                reason: r.get(3)?,
+                compile_log: r.get(4)?,
+                shader_file: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let rec = row?;
+            map.insert(rec.id.clone(), rec);
+        }
+        Ok(map)
+    }
+}
+
+fn sqlite_table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        params![table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn config_schema_error(msg: String) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        msg,
+    )))
+}
+
+fn check_future_config_schema_version(conn: &Connection) -> rusqlite::Result<()> {
+    if sqlite_table_exists(conn, "config_meta")
+        && let Ok(raw) = conn.query_row(
+            "SELECT value FROM config_meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+    {
+        crate::config::validate_stored_schema_version(&raw).map_err(config_schema_error)?;
+    }
+    if sqlite_table_exists(conn, "app_settings")
+        && let Ok(raw) = conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![crate::config::CONFIG_SCHEMA_VERSION_KEY],
+            |r| r.get::<_, String>(0),
+        )
+    {
+        crate::config::validate_stored_schema_version(&raw).map_err(config_schema_error)?;
+    }
+    Ok(())
+}
+
+fn migrate_config_schema_on_conn(conn: &mut Connection) -> rusqlite::Result<()> {
+    let meta_ver = conn
+        .query_row(
+            "SELECT value FROM config_meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    let legacy_ver = conn
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![crate::config::CONFIG_SCHEMA_VERSION_KEY],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+
+    let mut current_ver: Option<u64> = None;
+    for raw in [meta_ver.as_deref(), legacy_ver.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let parsed =
+            crate::config::validate_stored_schema_version(raw).map_err(config_schema_error)?;
+        current_ver = Some(current_ver.map_or(parsed, |prev| prev.max(parsed)));
+    }
+
+    if current_ver == Some(crate::config::SCHEMA_VERSION)
+        && meta_ver.is_some()
+        && legacy_ver.is_none()
+    {
+        return Ok(());
+    }
+
+    let from_ver = current_ver.unwrap_or(0);
+    let tx = conn.transaction()?;
+    let mut warnings = Vec::new();
+    if from_ver < crate::config::SCHEMA_VERSION {
+        let mut raw_map = HashMap::new();
+        {
+            let mut stmt = tx.prepare("SELECT key, value FROM app_settings")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (k, v) = row?;
+                if k != crate::config::CONFIG_SCHEMA_VERSION_KEY {
+                    raw_map.insert(k, v);
+                }
+            }
+        }
+        let outcome = crate::config::migrate_stored_v0_to_v1(&raw_map);
+        if !outcome.updated.is_empty() {
+            let mut upd = tx.prepare(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            for (k, v) in &outcome.updated {
+                upd.execute(params![k, v])?;
+            }
+        }
+        warnings = outcome.warnings;
+    }
+    if legacy_ver.is_some() {
+        tx.execute(
+            "DELETE FROM app_settings WHERE key = ?1",
+            params![crate::config::CONFIG_SCHEMA_VERSION_KEY],
+        )?;
+    }
+    let warnings_json = serde_json::to_string(&warnings).unwrap_or_else(|_| "[]".into());
+    tx.execute(
+        "INSERT INTO config_meta (key, value) VALUES ('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![crate::config::SCHEMA_VERSION.to_string()],
+    )?;
+    tx.execute(
+        "INSERT INTO config_meta (key, value) VALUES ('migrated_from', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![from_ver.to_string()],
+    )?;
+    tx.execute(
+        "INSERT INTO config_meta (key, value) VALUES ('migration_warnings', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![warnings_json],
+    )?;
+    tx.commit()
 }
 
 fn escape_like(s: &str) -> String {
@@ -5464,8 +5765,184 @@ mod tests {
         );
         assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("64"));
         assert_eq!(db.get_setting("reject"), None);
+
+        // Replace mode must also roll back its DELETE + INSERTs atomically on DB error!
+        assert!(
+            db.replace_all_settings(
+                &[
+                    ("localCacheMB".into(), "128".into()),
+                    ("reject".into(), "boom".into())
+                ],
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("64"));
+        assert_eq!(db.get_setting("reject"), None);
+
         drop(db);
         cleanup_db(&path);
+    }
+
+    #[test]
+    fn config_schema_migrates_v0_to_v1_and_rejects_unknown_future_versions_without_corruption() {
+        let path = std::env::temp_dir().join(format!(
+            "luma-cfg-migrate-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        cleanup_db(&path);
+
+        // 1. Seed a legacy unversioned (v0) DB with legacy shader alias, string bool, and custom key
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(
+                r#"
+                CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO app_settings (key, value) VALUES
+                    ('shaderPreset', 'cfl'),
+                    ('nightMode', 'True'),
+                    ('localCacheMB', '064'),
+                    ('homeShell', 'legacy');
+                "#,
+            )
+            .unwrap();
+        }
+        let db = LibraryDb::open(&path).unwrap();
+        assert_eq!(db.get_setting("shaderPreset").as_deref(), Some("chroma"));
+        assert_eq!(db.get_setting("nightMode").as_deref(), Some("1"));
+        assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("64"));
+        assert_eq!(db.get_setting("homeShell").as_deref(), Some("legacy"));
+        let info = db.config_migration_info().unwrap();
+        assert_eq!(info.schema_version, crate::config::SCHEMA_VERSION);
+        assert_eq!(info.migrated_from, 0);
+        assert!(info.warnings.is_empty());
+        drop(db);
+
+        // 2. Simulate a future schemaVersion (99) written to config_meta -> open MUST fail without
+        //    mutating ANY existing setting or metadata!
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute(
+                "UPDATE config_meta SET value = '99' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('futureFeature', 'enabled')",
+                [],
+            )
+            .unwrap();
+        }
+        let err = match LibraryDb::open(&path) {
+            Ok(_) => panic!("Future config schemaVersion 99 MUST be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("99") || err.to_string().contains("future"),
+            "unexpected error: {err}"
+        );
+        // Verify SQLite state is 100% untouched after rejected open
+        {
+            let raw = Connection::open(&path).unwrap();
+            let ver: String = raw
+                .query_row(
+                    "SELECT value FROM config_meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let feat: String = raw
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key = 'futureFeature'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ver, "99");
+            assert_eq!(feat, "enabled");
+        }
+        cleanup_db(&path);
+
+        // 3. Also test legacy `_config_schema_version` future marker in app_settings
+        let path2 =
+            std::env::temp_dir().join(format!("luma-cfg-future-legacy-{}.db", std::process::id()));
+        cleanup_db(&path2);
+        {
+            let raw = Connection::open(&path2).unwrap();
+            raw.execute_batch(
+                r#"
+                CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO app_settings (key, value) VALUES
+                    ('_config_schema_version', '2'),
+                    ('localCacheMB', '128');
+                "#,
+            )
+            .unwrap();
+        }
+        assert!(LibraryDb::open(&path2).is_err());
+        let raw = Connection::open(&path2).unwrap();
+        let val: String = raw
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'localCacheMB'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(val, "128");
+        drop(raw);
+        cleanup_db(&path2);
+
+        // 4. Failed v0->v1 migration mid-transaction MUST roll back without advancing config_meta
+        let path3 =
+            std::env::temp_dir().join(format!("luma-cfg-migrate-abort-{}.db", std::process::id()));
+        cleanup_db(&path3);
+        {
+            let raw = Connection::open(&path3).unwrap();
+            raw.execute_batch(
+                r#"
+                CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO app_settings (key, value) VALUES
+                    ('shaderPreset', 'cfl'),
+                    ('nightMode', 'True');
+                CREATE TRIGGER abort_cfg_upgrade BEFORE UPDATE ON app_settings
+                    WHEN NEW.key = 'shaderPreset'
+                    BEGIN SELECT RAISE(ABORT, 'simulated disk error'); END;
+                "#,
+            )
+            .unwrap();
+        }
+        assert!(LibraryDb::open(&path3).is_err());
+        {
+            let raw = Connection::open(&path3).unwrap();
+            let preset: String = raw
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key = 'shaderPreset'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let night: String = raw
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key = 'nightMode'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let meta_count: i64 = raw
+                .query_row("SELECT COUNT(*) FROM config_meta", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(preset, "cfl");
+            assert_eq!(night, "True");
+            assert_eq!(
+                meta_count, 0,
+                "failed config migration must not commit config_meta.schema_version"
+            );
+        }
+        cleanup_db(&path3);
     }
 
     #[test]
@@ -5509,6 +5986,71 @@ mod tests {
         assert!(db.search_dialogue("海边放映", 10).unwrap().is_empty());
         // 2-char CJK still hits via isolated slow_reader
         assert_eq!(db.search_dialogue("灰尘", 10).unwrap().len(), 1);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn be_12_poisoned_mutex_recovery_rolls_back_uncommitted_transaction() {
+        let (db, path) = temp_db("be12_poison_rollback");
+        db.set_setting("localCacheMB", "64").unwrap();
+
+        // Simulate a thread panicking mid-transaction on the writer mutex while leaving
+        // SQLite out of autocommit mode (!is_autocommit()).
+        let db_writer = db.clone();
+        let writer_panic = std::thread::spawn(move || {
+            let conn = db_writer.lock_conn();
+            conn.execute_batch(
+                "BEGIN IMMEDIATE; INSERT INTO app_settings (key, value) VALUES ('uncommitted_leak', 'bad');",
+            )
+            .unwrap();
+            assert!(!conn.is_autocommit());
+            panic!("simulated panic inside uncommitted SQLite transaction");
+        })
+        .join();
+        assert!(writer_panic.is_err());
+
+        // Next transactional write MUST recover cleanly via ROLLBACK instead of failing with
+        // "cannot start a transaction within a transaction"!
+        db.apply_settings(&[("localCacheMB".into(), "128".into())])
+            .expect("subsequent transaction must succeed after poisoned-mutex rollback");
+        assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("128"));
+        assert_eq!(
+            db.get_setting("uncommitted_leak"),
+            None,
+            "uncommitted row from panicked transaction must have been rolled back"
+        );
+
+        // Also simulate a panic while holding a read transaction on a reader connection
+        if !db.read_pool.is_empty() {
+            let db_reader = db.clone();
+            let reader_panic = std::thread::spawn(move || {
+                let conn = db_reader.read_pool[0].lock().unwrap();
+                conn.execute_batch("BEGIN DEFERRED;").unwrap();
+                let _: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM app_settings", [], |r| r.get(0))
+                    .unwrap();
+                assert!(!conn.is_autocommit());
+                panic!("simulated reader panic inside read transaction");
+            })
+            .join();
+            assert!(reader_panic.is_err());
+
+            for _ in 0..db.read_pool.len().max(1) {
+                let settings = db.try_get_all_settings().unwrap();
+                assert_eq!(
+                    settings.get("localCacheMB").map(String::as_str),
+                    Some("128")
+                );
+            }
+            assert!(
+                db.read_pool[0]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_autocommit()
+            );
+        }
 
         drop(db);
         cleanup_db(&path);

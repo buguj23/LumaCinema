@@ -967,10 +967,9 @@ async fn run_ffmpeg_thumb_inner(
                 return true;
             }
         }
-        // Scale BEFORE zscale/tonemap (20x-256x fewer pixels tone-mapped vs full 4K float RGB!)
-        let vf_cpu_tm = format!(
-            "{thumb_prefix}scale={width}:-2:flags=bilinear,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=pc,format=yuv420p"
-        );
+        // Linearize PQ/HLG before spatial downscaling (TM-05), then downscale in linear float
+        // before mobius tonemap for fast, ringing-free CPU HDR fallback.
+        let vf_cpu_tm = cpu_hdr_tonemap_vf(thumb_prefix, width);
         if run_once(vf_cpu_tm).await {
             return true;
         }
@@ -984,6 +983,38 @@ async fn run_ffmpeg_thumb_inner(
     let vf_sdr =
         format!("{thumb_prefix}scale={width}:-2:flags={scale_flags}:out_range=pc,format=yuv420p");
     run_once(vf_sdr).await
+}
+
+/// Builds the CPU HDR tonemap fallback video filter graph.
+/// Linearizes PQ/HLG input (`zscale=t=linear:npl=100,format=gbrpf32le`) STRICTLY BEFORE
+/// spatial downscaling (`scale=...`) to prevent nonlinear PQ downscale ringing (TM-05),
+/// while still downscaling in linear float before `tonemap=mobius`.
+fn cpu_hdr_tonemap_vf(thumb_prefix: &str, width: u32) -> String {
+    format!(
+        "{thumb_prefix}zscale=t=linear:npl=100,format=gbrpf32le,scale={width}:-2:flags=bilinear,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=pc,format=yuv420p"
+    )
+}
+
+fn barcode_hdr_fps_vf(rate: f64, w: usize, h: usize) -> String {
+    format!(
+        "fps={rate:.6},zscale=t=linear:npl=100,format=gbrpf32le,scale={w}:{h}:flags=fast_bilinear,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=pc,format=rgb24"
+    )
+}
+
+fn barcode_hdr_concat_filter_complex(n: usize, w: usize, h: usize) -> String {
+    let mut fc = String::with_capacity(n * 120 + 256);
+    for i in 0..n {
+        fc.push_str(&format!(
+            "[{i}:v]trim=end_frame=1,setpts=PTS-STARTPTS,zscale=t=linear:npl=100,format=gbrpf32le,scale={w}:{h}:flags=fast_bilinear[v{i}];"
+        ));
+    }
+    for i in 0..n {
+        fc.push_str(&format!("[v{i}]"));
+    }
+    fc.push_str(&format!(
+        "concat=n={n}:v=1:a=0,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=pc,format=rgb24[out]"
+    ));
+    fc
 }
 
 /// Computes mean sRGB relative luminance (0.0..1.0) of a decoded small thumbnail in-process.
@@ -2119,9 +2150,7 @@ async fn barcode_single_pass_fps(
     let safe_dur = dur.max(0.5);
     let rate = (slices as f64) / safe_dur;
     let vf = if is_hdr {
-        format!(
-            "fps={rate:.6},scale={w}:{h}:flags=fast_bilinear,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=pc,format=rgb24"
-        )
+        barcode_hdr_fps_vf(rate, w, h)
     } else {
         format!("fps={rate:.6},scale={w}:{h}:flags=area")
     };
@@ -2202,22 +2231,21 @@ async fn barcode_batch_seeks(
         ]);
     }
     let n = timestamps.len();
-    let mut fc = String::with_capacity(n * 64 + 256);
-    for i in 0..n {
-        fc.push_str(&format!(
-            "[{i}:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale={w}:{h}:flags=fast_bilinear[v{i}];"
-        ));
-    }
-    for i in 0..n {
-        fc.push_str(&format!("[v{i}]"));
-    }
-    if is_hdr {
-        fc.push_str(&format!(
-            "concat=n={n}:v=1:a=0,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=pc,format=rgb24[out]"
-        ));
+    let fc = if is_hdr {
+        barcode_hdr_concat_filter_complex(n, w, h)
     } else {
-        fc.push_str(&format!("concat=n={n}:v=1:a=0,format=rgb24[out]"));
-    }
+        let mut s = String::with_capacity(n * 64 + 128);
+        for i in 0..n {
+            s.push_str(&format!(
+                "[{i}:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale={w}:{h}:flags=fast_bilinear[v{i}];"
+            ));
+        }
+        for i in 0..n {
+            s.push_str(&format!("[v{i}]"));
+        }
+        s.push_str(&format!("concat=n={n}:v=1:a=0,format=rgb24[out]"));
+        s
+    };
     cmd.args([
         "-filter_complex",
         &fc,
@@ -3762,5 +3790,65 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tm_05_cpu_hdr_tonemap_linearizes_before_downscaling() {
+        let still_vf = cpu_hdr_tonemap_vf("thumbnail=n=18,", 640);
+        let barcode_fps = barcode_hdr_fps_vf(0.5, 32, 18);
+        let barcode_concat = barcode_hdr_concat_filter_complex(3, 32, 18);
+
+        for (label, graph) in [
+            ("still_vf", &still_vf),
+            ("barcode_fps", &barcode_fps),
+            ("barcode_concat", &barcode_concat),
+        ] {
+            let lin_pos = graph
+                .find("zscale=t=linear:npl=100")
+                .unwrap_or_else(|| panic!("{label} missing linearize stage: {graph}"));
+            let float_pos = graph
+                .find("format=gbrpf32le")
+                .unwrap_or_else(|| panic!("{label} missing gbrpf32le stage: {graph}"));
+            let scale_pos = graph
+                .find(",scale=")
+                .unwrap_or_else(|| panic!("{label} missing scale stage: {graph}"));
+            let tonemap_pos = graph
+                .find("tonemap=tonemap=mobius")
+                .unwrap_or_else(|| panic!("{label} missing tonemap stage: {graph}"));
+            assert!(
+                lin_pos < float_pos && float_pos < scale_pos && scale_pos < tonemap_pos,
+                "{label} must run linearize -> gbrpf32le -> scale -> tonemap (got: {graph})"
+            );
+            assert!(
+                graph.contains("r=pc"),
+                "{label} must preserve full-range r=pc output: {graph}"
+            );
+        }
+
+        // Execute the exact CPU HDR tonemap graph on a real synthetic PQ BT.2020 HDR frame via ffmpeg
+        let vf = cpu_hdr_tonemap_vf("", 160);
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:s=320x180:d=0.1,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+                "-vf",
+                &vf,
+                "-frames:v",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ])
+            .status()
+            .expect("ffmpeg must be installed");
+        assert!(
+            status.success(),
+            "CPU HDR linear-before-scale filter graph failed in ffmpeg"
+        );
     }
 }
