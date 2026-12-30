@@ -149,6 +149,16 @@ jobs:
           ctest --test-dir build-distro --output-on-failure
           cmake --install build-distro --prefix /tmp/luma-stage
 
+      - name: Retain native playback/PCM evidence (including failures)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-playback-${{ matrix.distro }}
+          path: |
+            build-distro/native-audio-evidence/
+            build-distro/native-engine-evidence/
+            build-distro/Testing/Temporary/LastTest.log
+          retention-days: 14
       - name: Verify ELF SONAME hygiene, relocatable install & mpv version compatibility
         run: |
           test -x /tmp/luma-stage/bin/luma-cinema

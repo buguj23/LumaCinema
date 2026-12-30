@@ -140,6 +140,7 @@ def main():
             status(process)
             ready = status(process, lambda item: item.get("ready") or item.get("failed"))
             assert ready["ready"], ready
+            assert ready["targetObserved"], ready
             wait_until(lambda: snapshot(process)["clockValid"])
             capture(process, "unity", 100, False)
             capture(process, "half-gain", 50, False)

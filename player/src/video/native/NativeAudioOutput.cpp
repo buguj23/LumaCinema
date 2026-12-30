@@ -37,14 +37,19 @@ struct NativeAudioOutput::State {
             pw_thread_loop_stop(loop);
         }
         if (stream) { spa_hook_remove(&listener); pw_stream_destroy(stream); stream = nullptr; }
+        if (registry) { spa_hook_remove(&registryListener); pw_proxy_destroy(reinterpret_cast<pw_proxy *>(registry)); registry = nullptr; }
         if (core) { spa_hook_remove(&coreListener); pw_core_disconnect(core); core = nullptr; }
         if (context) { pw_context_destroy(context); context = nullptr; }
         if (loop) { pw_thread_loop_destroy(loop); loop = nullptr; }
         loopStarted = false;
     }
     bool fail(const QString &reason) {
-        { std::lock_guard lock(mutex); lastError = reason.left(512); }
-        errorFlag.store(true, std::memory_order_release);
+        {
+            std::lock_guard lock(mutex);
+            if (errorFlag.load(std::memory_order_acquire)) return false;
+            lastError = reason.left(512);
+            errorFlag.store(true, std::memory_order_release);
+        }
         notify();
         return false;
     }
@@ -60,8 +65,25 @@ struct NativeAudioOutput::State {
             if (current == PW_STREAM_STATE_ERROR) state.fail(QStringLiteral("Native PipeWire stream failed: %1").arg(QString::fromUtf8(error ? error : "unknown")));
             else if (current == PW_STREAM_STATE_UNCONNECTED && previous >= PW_STREAM_STATE_PAUSED)
                 state.fail(QStringLiteral("Native PipeWire stream disconnected"));
+            else if (current == PW_STREAM_STATE_PAUSED && previous == PW_STREAM_STATE_STREAMING
+                && !state.paused.load(std::memory_order_acquire) && !state.ended.load(std::memory_order_acquire))
+                state.fail(QStringLiteral("Native PipeWire active output lost its graph route"));
             else state.notify();
         }
+    }
+    static void onGlobal(void *opaque, uint32_t identifier, uint32_t, const char *type, uint32_t, const spa_dict *properties) {
+        auto &state = *static_cast<State *>(opaque);
+        if (!type || std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0 || !properties
+            || state.targetBytes.isEmpty() || state.targetBytes == "auto") return;
+        const char *name = spa_dict_lookup(properties, PW_KEY_NODE_NAME);
+        const char *serial = spa_dict_lookup(properties, PW_KEY_OBJECT_SERIAL);
+        if ((name && state.targetBytes == name) || (serial && state.targetBytes == serial))
+            state.targetNode.store(identifier, std::memory_order_release);
+    }
+    static void onGlobalRemoved(void *opaque, uint32_t identifier) {
+        auto &state = *static_cast<State *>(opaque);
+        if (identifier == state.targetNode.load(std::memory_order_acquire) && !state.closing.load(std::memory_order_acquire))
+            state.fail(QStringLiteral("Native PipeWire selected output device disappeared"));
     }
     static void onParamChanged(void *opaque, uint32_t identifier, const spa_pod *parameter) {
         auto &state = *static_cast<State *>(opaque);
@@ -162,12 +184,16 @@ struct NativeAudioOutput::State {
     pw_thread_loop *loop = nullptr;
     pw_context *context = nullptr;
     pw_core *core = nullptr;
+    pw_registry *registry = nullptr;
     pw_stream *stream = nullptr;
     spa_hook listener{};
     spa_hook coreListener{};
+    spa_hook registryListener{};
     bool loopStarted = false;
     NativePcmRing ring;
     QString target;
+    QByteArray targetBytes;
+    std::atomic<uint32_t> targetNode{PW_ID_ANY};
     mutable std::mutex mutex;
     QString lastError;
     std::function<void()> stateChanged;
@@ -200,9 +226,11 @@ NativeAudioOutput::~NativeAudioOutput() = default;
 
 bool NativeAudioOutput::open(const QString &target) {
     auto &state = *m_state;
-    if (state.loop || target.size() > 512 || target.contains(QLatin1Char('\n')) || target.contains(QLatin1Char('\r')))
+    if (state.loop || target.size() > 512 || target.contains(QChar::Null)
+        || target.contains(QLatin1Char('\n')) || target.contains(QLatin1Char('\r')))
         return state.fail(QStringLiteral("Invalid/already opened native PCM output"));
     state.target = target;
+    state.targetBytes = target.toUtf8();
     state.loop = pw_thread_loop_new("luma-native-audio", nullptr);
     if (!state.loop) return state.fail(QStringLiteral("Native PipeWire loop creation failed"));
     state.context = pw_context_new(pw_thread_loop_get_loop(state.loop), nullptr, 0);
@@ -216,6 +244,16 @@ bool NativeAudioOutput::open(const QString &target) {
         return result;
     }();
     pw_core_add_listener(state.core, &state.coreListener, &coreEvents, &state);
+    state.registry = pw_core_get_registry(state.core, PW_VERSION_REGISTRY, 0);
+    if (!state.registry) return state.fail(QStringLiteral("Native PipeWire device registry creation failed"));
+    static const pw_registry_events registryEvents = [] {
+        pw_registry_events result{};
+        result.version = PW_VERSION_REGISTRY_EVENTS;
+        result.global = State::onGlobal;
+        result.global_remove = State::onGlobalRemoved;
+        return result;
+    }();
+    pw_registry_add_listener(state.registry, &state.registryListener, &registryEvents, &state);
     auto *properties = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback",
         PW_KEY_MEDIA_ROLE, "Movie", PW_KEY_APP_NAME, "LumaCinema", PW_KEY_NODE_NAME, "luma-native-video-audio",
         PW_KEY_NODE_LATENCY, "1024/48000", nullptr);
@@ -324,6 +362,7 @@ QVariantMap NativeAudioOutput::diagnostics() const {
         {QStringLiteral("state"), QString::fromLatin1(pw_stream_state_as_string(m_state->streamState.load(std::memory_order_acquire)))},
         {QStringLiteral("sampleRate"), 48000}, {QStringLiteral("channels"), 2}, {QStringLiteral("sampleFormat"), QStringLiteral("s16")},
         {QStringLiteral("target"), m_state->target}, {QStringLiteral("queueCapacityFrames"), static_cast<qulonglong>(NativePcmRing::capacityFrames)},
+        {QStringLiteral("targetObserved"), m_state->targetNode.load(std::memory_order_acquire) != PW_ID_ANY},
         {QStringLiteral("queuedFrames"), static_cast<qulonglong>(m_state->ring.availableFrames())},
         {QStringLiteral("writtenFrames"), static_cast<qulonglong>(m_state->ring.writtenFrames())},
         {QStringLiteral("consumedFrames"), static_cast<qulonglong>(m_state->ring.consumedFrames())},
