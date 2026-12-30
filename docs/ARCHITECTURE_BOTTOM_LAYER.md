@@ -145,7 +145,7 @@ Because local developer hardware is a single rolling distro (CachyOS/Arch, 15 Gi
      * **Arch / CachyOS `.pkg.tar.zst`**: `packaging/arch/PKGBUILD` + `makepkg` + `namcap` in `archlinux:latest`.
      * **Bundled `camilladsp` companion build job**: cached Rust build of pinned `camilladsp` (`--features pipewire-backend` + ALSA) packaged into native releases without slowing fast PR CI.
    - **Track 2 (SECONDARY — Optional Sandbox / Portable)**:
-     * **Flatpak**: `packaging/flatpak/io.lumacinema.LumaCinema.yml` + `flatpak-builder-lint` + in-sandbox `--self-test` verifying Landlock `/app` + `$XDG_RUNTIME_DIR/doc` + Portal Secret fallback.
+     * **Flatpak**: `packaging/flatpak/io.github.buguj23.LumaCinema.yml` + `flatpak-builder-lint` + in-sandbox `--self-test` verifying Landlock `/app` + `$XDG_RUNTIME_DIR/doc` + Portal Secret fallback.
      * **Portable AppImage**: `ubuntu-24.04` (glibc 2.39) + Qt `6.7.3` + `bundled-sqlite`, cross-distro smoke-tested inside `debian:trixie` & `fedora:42` containers.
 5. **`ci-images.yml`**: Weekly GHCR base image refresh (`ghcr.io/buguj23/lumacinema-ci:fedora42`) to keep PR matrix runs fast.
 

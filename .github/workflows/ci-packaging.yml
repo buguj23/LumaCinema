@@ -410,11 +410,11 @@ jobs:
         run: |
           flatpak-builder-lint \
             --exceptions --user-exceptions packaging/flatpak/flathub-lint-exceptions.json \
-            manifest packaging/flatpak/io.lumacinema.LumaCinema.yml
+            manifest packaging/flatpak/io.github.buguj23.LumaCinema.yml
       - name: Build Flatpak bundle
         uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
-          manifest-path: packaging/flatpak/io.lumacinema.LumaCinema.yml
+          manifest-path: packaging/flatpak/io.github.buguj23.LumaCinema.yml
           bundle: LumaCinema-x86_64.flatpak
           repository-name: flathub
           repository-url: https://dl.flathub.org/repo/flathub.flatpakrepo

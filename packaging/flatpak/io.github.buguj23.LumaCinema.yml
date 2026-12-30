@@ -1,4 +1,4 @@
-# Flathub-ready Flatpak Manifest for LumaCinema
+# Flatpak Manifest for LumaCinema
 # Runtime: org.kde.Platform//6.12 (Freedesktop 26.08 base + Qt 6.12 + GuiPrivate + PipeWire + Wayland)
 #
 # Offline Cargo build:

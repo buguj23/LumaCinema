@@ -205,8 +205,9 @@ jobs:
       - name: Validate YAML workflows, Flatpak manifest & packaging lint configs
         run: |
           python3 -c '
-          import glob, json, py_compile, yaml
-          files = sorted(glob.glob(".github/workflows/*.yml") + ["packaging/flatpak/io.lumacinema.LumaCinema.yml"])
+          import glob, json, pathlib, py_compile, yaml
+          manifest = "packaging/flatpak/io.github.buguj23.LumaCinema.yml"
+          files = sorted(glob.glob(".github/workflows/*.yml") + [manifest])
           for f in files:
               with open(f, "r", encoding="utf-8") as fh:
                   data = yaml.safe_load(fh)
@@ -214,7 +215,10 @@ jobs:
               print(f"[OK] {f}")
           with open("packaging/flatpak/flathub-lint-exceptions.json", "r", encoding="utf-8") as fh:
               exc = json.load(fh)
-          assert isinstance(exc, dict) and "io.lumacinema.LumaCinema" in exc, "Invalid flatpak lint exceptions JSON"
+          with open(manifest, "r", encoding="utf-8") as fh:
+              app_id = yaml.safe_load(fh)["app-id"]
+          assert pathlib.Path(manifest).stem == app_id, "Flatpak app ID and manifest filename differ"
+          assert isinstance(exc, dict) and app_id in exc, "Invalid flatpak lint exceptions JSON"
           print("[OK] packaging/flatpak/flathub-lint-exceptions.json")
           py_compile.compile("packaging/fedora/lumacinema.rpmlintrc", doraise=True)
           print("[OK] packaging/fedora/lumacinema.rpmlintrc")
