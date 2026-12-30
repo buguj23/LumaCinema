@@ -1015,17 +1015,21 @@ ColorPipelineDecision MpvPlayerController::computeColorDecision(bool surfaceSupp
     user.sdrToHdrEnabled = m_sdrToHdrEnabled;
     user.sdrToHdrPeakNits = m_sdrToHdrPeak;
     user.hdrSubtitleDim = m_hdrSubtitleDim;
-    if (nativePlaybackSelected()) {
-        user.displayPrimaries = QStringLiteral("bt.709");
-        user.displayTrc = QStringLiteral("bt.1886");
+    const bool nativePlayback = nativePlaybackSelected();
+    if (nativePlayback) {
         user.filmGamutMode = QStringLiteral("reference");
         user.sdrToHdrEnabled = false;
-        surfaceSupportsHdr = false;
     }
-    return ColorPipelineController::resolve(
+    auto decision = ColorPipelineController::resolve(
         disp, buildCurrentVideoStreamSpec(), user,
-        /*engineSupportsLibplacebo=*/m_directHdrActive || nativePlaybackSelected(),
-        surfaceSupportsHdr);
+        /*engineSupportsLibplacebo=*/m_directHdrActive || nativePlayback,
+        surfaceSupportsHdr && !nativePlayback);
+    if (nativePlayback && decision.iccProfilePath.isEmpty()) {
+        decision.effectiveTargetPrimaries = QStringLiteral("bt.709");
+        decision.targetTrc = decision.transfer = QStringLiteral("bt.1886");
+        decision.shaderOutPrimariesIndex = ColorPipelineController::primariesToShaderIndex(decision.effectiveTargetPrimaries);
+    }
+    return decision;
 }
 
 void MpvPlayerController::applyHwDecRouting(const QString &codec) {

@@ -97,6 +97,7 @@ def main() -> int:
         create_hdr_fixture(media)
         environment = os.environ.copy()
         environment.update(
+            DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={directory / 'no-system-bus'}",
             QSG_RHI_BACKEND="opengl",
             LUMA_VERIFY_OUT_DIR=str(output),
             LUMA_NO_AUTOSPAWN_HUB="1",
@@ -143,7 +144,8 @@ def main() -> int:
                     command("pause")
                     wait_for(lambda: command("status").get("paused"), "paused playback", 5)
 
-                video = pipeline()["video"]
+                report = pipeline()
+                video = report["video"]
                 source = {key: video.get(key) for key in ("codec", "pixFmt", "bitDepth", "hdrFormat", "outputTransfer")}
                 source["sourceColor"] = video.get("nativeEngine", {}).get("playback", {}).get("sourceColor")
                 print(f"Native color pipeline {json.dumps(source, sort_keys=True)}", flush=True)
@@ -153,6 +155,12 @@ def main() -> int:
                                             "matrix": "bt2020nc", "range": "tv"}}
                 if source != expected:
                     raise AssertionError(f"Unexpected native color pipeline {source!r}, expected {expected!r}")
+
+                display = report.get("displayColor", {})
+                if (display.get("effectiveTargetPrimaries") != "bt.709"
+                        or display.get("transfer") != "bt.1886"
+                        or display.get("hdrPassThroughActive") is not False):
+                    raise AssertionError(f"Unexpected native SDR target in display diagnostics: {display!r}")
 
                 last_render_settings: dict = {}
 
