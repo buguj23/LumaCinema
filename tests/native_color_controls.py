@@ -137,6 +137,14 @@ def main() -> int:
                     command("pause")
                     wait_for(lambda: command("status").get("paused"), "paused playback", 5)
 
+                video = pipeline()["video"]
+                source = {key: video.get(key) for key in ("codec", "pixFmt", "bitDepth", "hdrFormat", "outputTransfer")}
+                print(f"Native color pipeline {json.dumps(source, sort_keys=True)}", flush=True)
+                expected = {"codec": "ffv1", "pixFmt": "yuv444p10le", "bitDepth": 10,
+                            "hdrFormat": "HDR10", "outputTransfer": "bt.1886"}
+                if source != expected:
+                    raise AssertionError(f"Unexpected native color pipeline {source!r}, expected {expected!r}")
+
                 last_render_settings: dict = {}
 
                 def capture(name: str) -> Bars:
@@ -187,6 +195,7 @@ def main() -> int:
                 # The opening curtain and the pause animation can cover the video
                 # after the native engine has acknowledged its first frame.
                 baseline = capture_when("spline-perceptual", lambda bars: bars[4][0] >= 180, stable_for=0.6)
+                print(f"Spline/perceptual RGB {baseline!r}, render settings {last_render_settings!r}", flush=True)
                 if not all(baseline[index][0] < baseline[index + 1][0] for index in range(3)):
                     raise AssertionError(f"Neutral HDR bars did not map monotonically: {baseline[:4]}")
 
@@ -194,13 +203,13 @@ def main() -> int:
                 previous = baseline
                 for curve in ("bt.2390", "bt.2446a", "st2094-40"):
                     command("tone_mapping", curve=curve)
+                    observed = call("inspect_color_pipeline")
+                    if observed.get("toneMapping") != curve:
+                        raise AssertionError(f"Tone mapping state mismatch for {curve}: {observed}")
                     mapped = capture_when(f"tone-{curve}", lambda bars: (
                         max_bar_delta(bars[:4], previous[:4]) >= 4
                         and max_bar_delta(bars[:4], baseline[:4]) >= 4
                     ))
-                    observed = call("inspect_color_pipeline")
-                    if observed.get("toneMapping") != curve:
-                        raise AssertionError(f"Tone mapping state mismatch for {curve}: {observed}")
                     gray = tuple(pixel[0] for pixel in mapped[:4])
                     if not all(gray[index] < gray[index + 1] for index in range(3)):
                         raise AssertionError(f"Tone mapping {curve} broke gray-bar order: {gray}")
@@ -231,6 +240,7 @@ def main() -> int:
 
                 report = {
                     "fixture": "BT.2020/PQ 10-bit FFV1 eight-bar frame",
+                    "pipeline": source,
                     "nativeStayedActive": True,
                     "paused": command("status").get("paused"),
                     "sampledRgb": results,
