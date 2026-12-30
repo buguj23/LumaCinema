@@ -1,5 +1,36 @@
 # Bottom-layer framework verification
 
+## Final handoff checkpoint (December 30)
+
+The latest user instruction stops new feature development and requests only a
+handoff. See [HANDOFF_2026-12-30.md](HANDOFF_2026-12-30.md) for the module inventory,
+remaining risks, measured evidence, package artifacts and local continuation
+commands. This documentation update changes no production code or test gates.
+
+Actual code HEAD is 01912499c006eb616b162e4b52457b441a5dba3e, clean at takeover.
+All four branch workflows on this exact code SHA are confirmed successful:
+[Fast 52639222697](https://github.com/buguj23/LumaCinema/actions/runs/52639222697),
+[Cross-Distro 52639222917](https://github.com/buguj23/LumaCinema/actions/runs/52639222917),
+[Headless 52639222815](https://github.com/buguj23/LumaCinema/actions/runs/52639222815),
+and [Packaging 52639222796](https://github.com/buguj23/LumaCinema/actions/runs/52639222796).
+Fast includes both real-pixel surface regressions and authenticated
+external/embedded stream transitions. Packaging confirms all five native packages,
+Flatpak and AppImage, with real companion signal evidence for each native distro.
+Tag-only publication did not run; no tag or release was created. The separate
+ci-images.yml workflow is not registered in the queried GitHub workflows API and
+has no verified branch run. A new documentation push will have its own runs;
+these code-SHA results must not be relabeled as results of that new SHA.
+
+The f7e958a/28797ed/223bcd7 Fast failures below are historical and remain useful
+evidence. The scaler correction at 9d6e3c9 passed all four workflows and the current
+code SHA passes them again. This closes those reported cloud regression failures
+in the tested environments, not physical-GPU ring synchronization, native HDR,
+DAC accuracy, whole-application leak checks or measured idle power. The ignored
+50 ms ring fence timeouts and completion of subsequent Qt sampling remain open.
+Existing nonblocking package lint and sanitizer coverage limits are documented
+honestly in the handoff. Further audio tuning and frontend/lyric expansion remain
+deferred. No further cloud development starts after the handoff is pushed.
+
 ## Scope and execution order
 
 The December 30 user amendment supersedes audio-first work. Preserve the managed
