@@ -8,9 +8,9 @@ Release:        1%{?dist}
 Summary:        Linux-first Wayland/Vulkan HDR cinema player and local media library
 
 %if %{with bundled_camilladsp}
-License:        MIT AND LGPL-3.0-or-later AND MPL-2.0 AND GPL-3.0-or-later
+License:        MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND MPL-2.0 AND GPL-3.0-or-later
 %else
-License:        MIT AND LGPL-3.0-or-later
+License:        MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later
 %endif
 URL:            https://github.com/buguj23/LumaCinema
 Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
@@ -116,8 +116,13 @@ cmake --build build-rpm %{?_smp_mflags}
 DESTDIR=%{buildroot} cmake --install build-rpm
 # Owned via %license below so license texts are never listed twice in the RPM manifest
 rm -f %{buildroot}%{_datadir}/licenses/lumacinema/LICENSE \
+      %{buildroot}%{_datadir}/licenses/lumacinema/LGPL-2.1-or-later.txt \
       %{buildroot}%{_datadir}/licenses/lumacinema/LGPL-3.0-or-later.txt \
       %{buildroot}%{_datadir}/licenses/lumacinema/UPSTREAM_LICENSES.md
+rm -f %{buildroot}%{_datadir}/licenses/lumacinema/third-party/*.txt
+if [ -d %{buildroot}%{_datadir}/licenses/lumacinema/third-party ]; then
+    rmdir --ignore-fail-on-non-empty %{buildroot}%{_datadir}/licenses/lumacinema/third-party
+fi
 if [ -d %{buildroot}%{_datadir}/licenses/lumacinema ]; then
     rmdir --ignore-fail-on-non-empty %{buildroot}%{_datadir}/licenses/lumacinema
 fi
@@ -158,7 +163,7 @@ dbus-run-session -- python3 tests/test_camilladsp_route.py \
 %endif
 
 %files
-%license LICENSE LICENSES/LGPL-3.0-or-later.txt shaders/presets/UPSTREAM_LICENSES.md
+%license LICENSE LICENSES/LGPL-2.1-or-later.txt LICENSES/LGPL-3.0-or-later.txt shaders/presets/UPSTREAM_LICENSES.md LICENSES/THIRD_PARTY/libplacebo-LGPL-2.1-or-later.txt LICENSES/THIRD_PARTY/libass-ISC.txt LICENSES/THIRD_PARTY/FFmpeg-LGPL-2.1-n6.1.1.txt LICENSES/THIRD_PARTY/mpv-Copyright-0.42.0.txt
 %doc README.md
 %{_bindir}/luma-cinema
 %{_bindir}/luma-hub

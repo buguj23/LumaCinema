@@ -47,10 +47,20 @@ if(ENABLE_NATIVE_PLACEBO_ENGINE)
     if(NATIVE_PLACEBO_FOUND AND NATIVE_FFMPEG_FOUND AND NATIVE_ASS_FOUND)
         set(LUMA_HAS_NATIVE_PLACEBO 1)
         enable_language(C)
+        add_library(luma-placebo-libav SHARED src/video/native/NativeLibav.c)
+        set_target_properties(luma-placebo-libav PROPERTIES
+            OUTPUT_NAME luma-placebo-libav
+            VERSION 1.0.0
+            SOVERSION 1
+        )
+        target_link_libraries(luma-placebo-libav PRIVATE PkgConfig::NATIVE_PLACEBO PkgConfig::NATIVE_FFMPEG)
+        target_link_options(luma-placebo-libav PRIVATE
+            "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/video/native/NativeLibav.map")
+        set_property(TARGET luma-placebo-libav APPEND PROPERTY LINK_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/video/native/NativeLibav.map")
         add_library(luma-native-video STATIC
             src/video/native/NativeMediaDecoder.hpp
             src/video/native/NativeMediaDecoder.cpp
-            src/video/native/NativeLibav.c
             src/video/native/NativePlaybackBuffers.hpp
             src/video/native/NativeAudioOutput.hpp
             src/video/native/NativeAudioOutput.cpp
@@ -65,6 +75,7 @@ if(ENABLE_NATIVE_PLACEBO_ENGINE)
         )
         set_target_properties(luma-native-video PROPERTIES AUTOMOC ON)
         target_include_directories(luma-native-video PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(luma-native-video PUBLIC luma-placebo-libav)
         target_link_libraries(luma-native-video PUBLIC Qt6::Core Qt6::Gui Qt6::Quick Qt6::OpenGL Qt6::Multimedia
             Vulkan::Vulkan luma-vulkan-lifecycle PkgConfig::NATIVE_PLACEBO PkgConfig::NATIVE_FFMPEG PkgConfig::NATIVE_ASS PkgConfig::PIPEWIRE)
         if(BUILD_TESTING)
@@ -550,6 +561,11 @@ endif()
 
 # Relocatable standard GNUInstallDirs install rules
 install(TARGETS luma-cinema RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(TARGET luma-placebo-libav)
+    install(TARGETS luma-placebo-libav LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/lumacinema)
+    set_property(TARGET luma-cinema APPEND PROPERTY INSTALL_RPATH
+        "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}/lumacinema")
+endif()
 install(FILES
         "${CMAKE_SOURCE_DIR}/shaders/luma_direct_pipeline.glsl"
         "${CMAKE_SOURCE_DIR}/shaders/luma_mvtools_interp.vpy"
@@ -567,9 +583,16 @@ install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.lumacinema.LumaCinema.metainfo.x
         DESTINATION "${CMAKE_INSTALL_DATADIR}/metainfo")
 install(FILES
         "${CMAKE_SOURCE_DIR}/LICENSE"
+        "${CMAKE_SOURCE_DIR}/LICENSES/LGPL-2.1-or-later.txt"
         "${CMAKE_SOURCE_DIR}/LICENSES/LGPL-3.0-or-later.txt"
         "${CMAKE_SOURCE_DIR}/shaders/presets/UPSTREAM_LICENSES.md"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/lumacinema")
+install(FILES
+        "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/libplacebo-LGPL-2.1-or-later.txt"
+        "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/libass-ISC.txt"
+        "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/FFmpeg-LGPL-2.1-n6.1.1.txt"
+        "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/mpv-Copyright-0.42.0.txt"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/lumacinema/third-party")
 
 # C++ Unit Tests (CTest)
 option(LUMA_BUILD_AUDIO_PROBE "Build the managed audio integration test driver" OFF)

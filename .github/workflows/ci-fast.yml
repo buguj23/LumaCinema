@@ -96,6 +96,14 @@ jobs:
         run: cmake --preset ${{ matrix.preset }} -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }} -j"$(nproc)"
+      - name: Verify LGPL libav helper ABI is isolated
+        run: |
+          helper="${{ matrix.build_dir }}/player/libluma-placebo-libav.so.1.0.0"
+          test -s "$helper"
+          readelf -d "$helper" | grep -Fq 'Library soname: [libluma-placebo-libav.so.1]'
+          actual="$(nm -D --defined-only "$helper" | awk '$2 ~ /^[A-Z]$/ && $3 ~ /^pl_/ { print $3 }' | sort)"
+          expected=$'pl_map_avframe_ex\npl_unmap_avframe'
+          test "$actual" = "$expected"
       - name: Run CTest (C++ unit tests + QtQuickTest QML suite)
         run: ctest --preset ${{ matrix.preset }}
       - name: Report allocation-free frame statistics measurement
@@ -127,6 +135,56 @@ jobs:
             ${{ matrix.build_dir }}/player/luma_video_surface_integration
             ${{ matrix.build_dir }}/player/shaders/**
           retention-days: 1
+
+  cpp-native-off:
+    name: Qt 6.12 Native Engine OFF Compatibility Build (switch-path check)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt 6.12.1
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.12.1'
+          cache: true
+          modules: 'qtmultimedia qtshadertools'
+      - name: Install baseline player dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config g++ ffmpeg xvfb mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core \
+            libmpv-dev libpipewire-0.3-dev libasound2-dev pipewire-bin wireplumber dbus-daemon \
+            libvulkan-dev libgl-dev libegl-dev libdrm-dev \
+            libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
+            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 python3
+      - name: Configure with native engine explicitly disabled
+        run: |
+          cmake -S . -B build-ci-native-off -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBUILD_TESTING=ON \
+            -DENABLE_NATIVE_PLACEBO_ENGINE=OFF \
+            -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=OFF
+          grep -q '^ENABLE_NATIVE_PLACEBO_ENGINE:BOOL=OFF$' build-ci-native-off/CMakeCache.txt
+          if cmake --build build-ci-native-off --target help | grep -Eq 'luma_native_|luma-placebo-libav'; then
+            echo 'Native-only build targets were generated while the engine is disabled' >&2
+            exit 1
+          fi
+      - name: Build the complete player and all non-native targets
+        run: cmake --build build-ci-native-off --parallel 2
+      - name: Run all tests registered with native engine disabled
+        run: |
+          if ctest --test-dir build-ci-native-off -N | grep -Eq 'native_(surface|renderer|decoder|engine|controller|audio)'; then
+            echo 'Native-only tests were registered while the engine is disabled' >&2
+            exit 1
+          fi
+          ctest --test-dir build-ci-native-off --output-on-failure
+      - name: Retain native OFF test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-off-qt-6.12.1
+          path: build-ci-native-off/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 14
 
   cpp-nvof-asan:
     name: C++ NVOF Plugin + ASan/UBSan Unit Tests

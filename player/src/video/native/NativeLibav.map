@@ -1,0 +1,6 @@
+{
+    global:
+        pl_map_avframe_ex;
+        pl_unmap_avframe;
+    local: *;
+};

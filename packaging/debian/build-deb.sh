@@ -275,7 +275,32 @@ EOF
     sed 's/^$/./; s/^/ /' "${ROOT_DIR}/LICENSE"
     cat <<'EOF'
 
-Files: usr/share/lumacinema/shaders/presets/*
+Files: player/src/video/native/NativeLibav.c
+Copyright: LumaCinema Contributors and libplacebo contributors
+License: LGPL-2.1-or-later
+ This source translation unit includes the public libplacebo libav helper
+ implementation. The complete license text is installed at
+ /usr/share/licenses/lumacinema/third-party/libplacebo-LGPL-2.1-or-later.txt.
+
+Files: LICENSES/THIRD_PARTY/libass-ISC.txt
+Copyright: libass contributors
+License: ISC
+
+Files: LICENSES/THIRD_PARTY/FFmpeg-LGPL-2.1-n6.1.1.txt
+Copyright: FFmpeg contributors
+License: LGPL-2.1-or-later
+ This notice applies to the identified upstream release. Effective licenses
+ for distribution FFmpeg binaries must be checked against their build options.
+
+Files: LICENSES/THIRD_PARTY/mpv-Copyright-0.42.0.txt
+Copyright: mpv contributors
+License: GPL-2+ or LGPL-2.1+ depending on the build
+ This is the upstream notice for mpv 0.42.0. The effective system libmpv
+ license depends on its build configuration and linked libraries.
+EOF
+    cat <<'EOF'
+
+Files: shaders/presets/*
 Copyright: Upstream GLSL shader authors (see /usr/share/licenses/lumacinema/UPSTREAM_LICENSES.md)
 License: MIT and LGPL-3.0-or-later
  On Debian systems, the LGPL version 3 is installed at
@@ -330,8 +355,13 @@ for required_license in \
     "${PKG_ROOT}/usr/share/doc/lumacinema/copyright" \
     "${PKG_ROOT}/usr/share/doc/lumacinema/changelog.Debian.gz" \
     "${PKG_ROOT}/usr/share/licenses/lumacinema/LICENSE" \
+    "${PKG_ROOT}/usr/share/licenses/lumacinema/LGPL-2.1-or-later.txt" \
     "${PKG_ROOT}/usr/share/licenses/lumacinema/LGPL-3.0-or-later.txt" \
-    "${PKG_ROOT}/usr/share/licenses/lumacinema/UPSTREAM_LICENSES.md"; do
+    "${PKG_ROOT}/usr/share/licenses/lumacinema/UPSTREAM_LICENSES.md" \
+    "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/libplacebo-LGPL-2.1-or-later.txt" \
+    "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/libass-ISC.txt" \
+    "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/FFmpeg-LGPL-2.1-n6.1.1.txt" \
+    "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/mpv-Copyright-0.42.0.txt"; do
     if [[ ! -s "${required_license}" ]]; then
         echo "[ERROR] Missing or empty mandatory license/doc file: ${required_license}" >&2
         exit 1

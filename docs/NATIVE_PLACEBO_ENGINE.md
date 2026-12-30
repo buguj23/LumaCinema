@@ -63,11 +63,27 @@ The Flatpak pins libplacebo 7.387.0 from upstream. NativeLibav.c includes the
 upstream LGPL public libav helper implementation in a C translation unit; it
 does not vendor or relabel that implementation as MIT.
 
-Luma-owned glue is MIT. libplacebo is LGPL-2.1-or-later, libass ISC, and FFmpeg's
-effective license depends on its distribution build; the existing system mpv
-may be GPL. Final binary distribution must satisfy the applicable combined
-licenses, notices, corresponding source and replacement/relink obligations.
-Do not advertise the combined application binary as MIT-only.
+Luma-owned code is MIT unless the applicable source file says otherwise. The
+`NativeLibav.c` translation unit defines `PL_LIBAV_IMPLEMENTATION=1` and includes
+libplacebo's public LGPL-2.1-or-later libav helper implementation. The shared
+`libluma-placebo-libav.so.1` helper exports only `pl_map_avframe_ex` and
+`pl_unmap_avframe`, the two functions used by the renderer. The application is
+consequently not accurately described by its own MIT license alone. Runtime
+libplacebo is LGPL-2.1-or-later and libass is ISC. FFmpeg and libmpv effective
+binary licenses depend on each distribution's build choices. CMake installs the
+complete LGPL-2.1 text and upstream libplacebo, libass, FFmpeg 6.1.1 and mpv 0.42.0
+notice files. Debian, Fedora and Arch metadata now declare the LGPL-2.1 helper
+implementation. These changes are notice/metadata coverage, not a completed
+per-artifact legal review.
+
+System-package builds dynamically link distribution libraries, which must be
+matched against their source packages and archive license records. Flatpak pins
+private libplacebo, libass and mpv source revisions, while FFmpeg is supplied by
+its runtime/SDK. The bundle still needs an auditable exact-build source and
+replace/relink route. AppImage copies the media-library dependency closure from
+its Ubuntu build host, so its included notices and corresponding-source records
+must match those exact binaries. Neither the Flatpak nor AppImage obligations
+are proven complete here. No package is advertised as MIT-only.
 
 ## Current evidence
 

@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Linux-first Wayland/Vulkan HDR cinema player and local media library"
 arch=('x86_64' 'aarch64')
 url="https://github.com/buguj23/LumaCinema"
-license=('MIT' 'LGPL-3.0-or-later')
+license=('MIT' 'LGPL-2.1-or-later' 'LGPL-3.0-or-later')
 if [[ -n "${LUMA_CAMILLADSP_BIN:-}" ]]; then
   license+=('MPL-2.0' 'GPL-3.0-or-later')
 fi
