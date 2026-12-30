@@ -143,7 +143,7 @@ jobs:
           retention-days: 1
 
   cpp-native-off:
-    name: Qt 6.12 Native Engine OFF Compatibility Build (switch-path check)
+    name: Qt 6.12 Native Engine OFF Compatibility Build without Native Development Packages
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -158,10 +158,36 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config g++ ffmpeg xvfb mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core \
-            libmpv-dev libpipewire-0.3-dev libasound2-dev pipewire-bin wireplumber dbus-daemon \
+            libmpv2 libpipewire-0.3-dev libasound2-dev pipewire-bin wireplumber dbus-daemon \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
             libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 python3
+      - name: Stage Ubuntu libmpv headers and check development dependency isolation
+        shell: bash
+        run: |
+          mkdir -p build-ci-native-off
+          dpkg-query -W -f='${db:Status-Status} ${binary:Package} ${Version}\n' \
+            > build-ci-native-off/dependency-packages.txt
+          if awk '$1 == "installed" { print $2 }' build-ci-native-off/dependency-packages.txt |
+            grep -E '^lib(mpv|placebo|ass|avcodec|avformat|avutil|avfilter|avdevice|swresample|swscale|postproc)-dev(:|$)'; then
+            echo 'Unexpected media development packages on native OFF runner' >&2
+            exit 1
+          fi
+          for module in libplacebo libass libavcodec libavformat libavutil libswresample; do
+            if pkg-config --exists "$module"; then
+              echo "Unexpected pkg-config module on native OFF runner: $module" >&2
+              exit 1
+            fi
+          done
+          archive_dir=$(mktemp -d "$RUNNER_TEMP/libmpv-dev.XXXXXX")
+          version=$(dpkg-query -W -f='${Version}' libmpv2)
+          (cd "$archive_dir" && apt-get download "libmpv-dev=$version")
+          archives=("$archive_dir"/libmpv-dev_*.deb)
+          test "${#archives[@]}" -eq 1
+          test -f "${archives[0]}"
+          stage="$RUNNER_TEMP/luma-libmpv"
+          bash .github/scripts/stage-ubuntu-libmpv.sh "${archives[0]}" "$stage"
+          echo "PKG_CONFIG_PATH=$stage/usr/lib/$(gcc -print-multiarch)/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
       - name: Configure with native engine explicitly disabled
         run: |
           cmake -S . -B build-ci-native-off -G Ninja \
@@ -214,6 +240,7 @@ jobs:
           path: |
             build-ci-native-off/Testing/Temporary/LastTest.log
             build-ci-native-off/native-off-probe.json
+            build-ci-native-off/dependency-packages.txt
           if-no-files-found: warn
           retention-days: 14
 

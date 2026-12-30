@@ -1,5 +1,9 @@
 # LumaCinema 最终完整体路线与仓库审计（2026-12-30）
 
+## P2-04 无 native 开发包的 CI 构建
+
+Fast 的 native OFF 任务使用 Ubuntu 的 libmpv2 运行库，并从同版本 libmpv-dev 发行包提取真实公开头文件。任务在配置前检查系统包与 pkg-config，确认 FFmpeg、libplacebo、libass 的相关开发依赖不可用。工作流保留完整构建、CTest、ELF 依赖断言和播放器自检，并归档系统包清单。此变更的云端验证待确认。
+
 ## P2-05 AppImage 媒体库来源记录
 
 打包时按 ELF SONAME 和 build ID 将入包的 mpv、FFmpeg、libplacebo 和 libass 库匹配到构建机上的 Ubuntu 软件包。成品中的 `usr/share/doc/lumacinema/appimage-media/` 保存精确二进制包和源码包版本、库文件 SHA-256、发行版版权文件及其引用的通用许可证。Packaging CI 在现有发行版启动检查之前，提取成品并逐项校验清单、库文件和版权文本。
