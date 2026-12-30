@@ -1,5 +1,22 @@
 # LumaCinema 最终完整体路线与仓库审计（2026-12-30）
 
+## 2026-12-30 暂停检查点
+
+本轮修复已汇入 `6b7376f`，当时本地与 `origin/refactor/bottom-layer-v2` 一致，工作树干净。下方保留原始审计基线。恢复时以本节、交接文档和对应提交的 CI 为准。
+
+| 审计项 | 已提交与已验证 | 仍待验收 |
+| --- | --- | --- |
+| P1-01 回退可靠性 | `49b7dbf` 修复生产控制器和 viewport 接线。Qt 6.7.3 本机 native ON 15/15、OFF 7/7 CTest 通过。生产回退用例在暂停 seek 到 3 秒后恢复 mpv 画面、暂停状态和位置。H.264 与 VP9 夹具均有本地通过记录。 | `6b7376f` 的跨发行版复跑，以及 EOF、失败重载和快速换片竞态矩阵。 |
+| P1-02、P2-01 设置生效 | `49b7dbf` 接入 native tone/gamut 实时更新，mpv 专属字幕样式变更走回退。生产用例覆盖 tone/gamut 调整后保持 native，以及回退后应用排队的字幕字体和画面比例。 | 各控制项的行为矩阵，HDR 像素与字幕可视结果。 |
+| P2-02、P2-03 组合 E2E 与资源 | `6b7376f` 将认证 WebDAV HTTP Range 播放、native → mpv 回退期间单活动租约和停止后释放接入 Fast E2E。 | 新用例的实际联调结果，生产控制器 PCM、轨道、失败清理和长时资源回收。 |
+| P2-04、P2-07 CI | `73c856d` 增加 native OFF 构建和 CTest。Fast 已在 `71b9eeb` 验证该开关路径。 | 环境仍通过 `libmpv-dev` 安装 native 开发依赖。无这些开发包时的构建和新 SHA 矩阵结果待验证。 |
+| P2-05 许可与安装 | `73c856d` 拆出版本化 LGPL helper 并安装许可证。`613207a` 增加 Flatpak 上游许可与构建版本记录，`7c14ec6` 补充 AppImage helper 依赖收集。`71b9eeb` 的 Packaging 全部构建任务通过，包括 Flatpak 沙箱检查、AppImage 跨发行版 smoke 和 Fedora/openSUSE RPM。 | 各产物的完整对应源码交付与 LGPL 替换或重链接审阅。 |
+| P2-06、P2-08 输出说明与设置 | `71b9eeb` 增加默认关闭、可独立 revert 的实验设置页，区分 native SDR 输出与显示器 HDR。本机 Qt 6.7.3 的 QML 编译和 QML 测试通过。 | 鼠标操作、跨进程设置恢复及 CLI 参数矩阵。物理 HDR 仍待硬件认证。 |
+
+`71b9eeb` 的 Fast、Headless 和 Packaging 已通过，Cross-Distro 在 Fedora 42 与 openSUSE Tumbleweed 的播放器测试步骤失败。对应提交的工作流记录为 [Fast](https://github.com/buguj23/LumaCinema/actions/runs/52765881510)、[Headless](https://github.com/buguj23/LumaCinema/actions/runs/52765881606)、[Packaging](https://github.com/buguj23/LumaCinema/actions/runs/52765881738) 和 [Cross-Distro](https://github.com/buguj23/LumaCinema/actions/runs/52765881530)。
+
+`6b7376f` 已提交 VP9 备用夹具、认证代理 E2E 和 native 帧呈现身份修复。收尾核对时四条工作流均进行中，恢复时优先核对 [Fast](https://github.com/buguj23/LumaCinema/actions/runs/52772414435)、[Cross-Distro](https://github.com/buguj23/LumaCinema/actions/runs/52772414496)、[Headless](https://github.com/buguj23/LumaCinema/actions/runs/52772414430) 和 [Packaging](https://github.com/buguj23/LumaCinema/actions/runs/52772414480)。
+
 ## 范围、基线与判定口径
 
 本文件按当前工作树做只读审计和后续路线规划。审阅范围包括应用与 hub 源码、QML、测试、`docs/HANDOFF_2026-12-30.md`、`docs/AUDIT_RECONCILIATION_2026-12-30.md`、`docs/NATIVE_PLACEBO_ENGINE.md`、CMake/Cargo、GitHub Actions 和发行包配置。结论以源码和可复核测试证据为准，历史审计表只作索引。
