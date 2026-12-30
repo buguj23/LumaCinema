@@ -1,8 +1,8 @@
 # LumaCinema 最终完整体路线与仓库审计（2026-12-30）
 
-## 2026-12-30 收尾检查点
+## 2026-12-30 收尾检查点（阶段性暂停，`110284a` 4/4 CI 全绿）
 
-在 `3148a13` 四条云端 workflow 全绿的基础上，本轮收尾修复已补齐 `P1-01`、`P1-02`、`P2-01`、`P2-02`、`P2-04`、`P2-05`、`P2-08` 的关键工程与测试闭环，并在真机 NVIDIA RTX 4060 Laptop + KWin Wayland + PipeWire 1.6.12 上完成 HIL 与原生 `libplacebo_vulkan` 实播验收。下方保留原始审计基线以作对照。
+在 `3148a13` 四条云端 workflow 全绿的基础上，本轮收尾修复已汇入业务提交 `110284a`（`110284a54e7208cd0b54c0073a681bfabff8c3a2`），补齐了 `P1-01`、`P1-02`、`P2-01`、`P2-02`、`P2-04`、`P2-05`、`P2-08` 的关键工程与测试闭环，并在真机 NVIDIA RTX 4060 Laptop + KWin Wayland + PipeWire 1.6.12 上完成 HIL 与原生 `libplacebo_vulkan` 实播验收。`110284a` 的四条云端 GitHub Actions 已全部实测通过（29/29 job 全绿）：[CI Fast 52784091128](https://github.com/buguj23/LumaCinema/actions/runs/52784091128)、[Cross-Distro 52784091044](https://github.com/buguj23/LumaCinema/actions/runs/52784091044)、[Headless 52784090965](https://github.com/buguj23/LumaCinema/actions/runs/52784090965)、[Packaging 52784091206](https://github.com/buguj23/LumaCinema/actions/runs/52784091206)。当前按指令阶段性暂停。下方保留原始审计基线以作对照。
 
 | 审计项 | 本轮收尾已验证证据 | 保留的明确边界 |
 | --- | --- | --- |
