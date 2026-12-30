@@ -25,6 +25,7 @@ class NativeVideoBridge;
 // Lock-free / mutex-safe render bridge shared between GUI-thread VideoViewportItem,
 // Qt Quick render-thread VideoStageNode, and mpv's internal wakeup thread.
 struct VideoRenderBridge {
+    std::atomic<bool> probeOnly{false};
     std::atomic<mpv_handle *> mpv{nullptr};
     std::atomic<bool> alive{true};
     std::atomic<bool> paused{true};
@@ -119,6 +120,7 @@ public:
     // Decoupled C++ engine hooks (zero circular dependency on MpvPlayerController)
     void attachMpvHandle(mpv_handle *mpv);
     void attachNativeBridge(std::shared_ptr<NativeVideoBridge> bridge);
+    void setNativeProbeOnly(bool probeOnly);
     void setPausedState(bool paused);
     void setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints);
     void setFramePresentedCallback(std::function<void(bool freshFrame)> cb);

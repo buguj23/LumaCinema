@@ -1,5 +1,11 @@
 # Experimental native FFmpeg/libplacebo engine
 
+**PAUSED:** Ana's latest 13:04 instruction stops cloud development. Preserve the
+in-flight application integration as a checkpoint, verify/update handoff and push
+only refactor/bottom-layer-v2, then stop. No new modules or linux.do work.
+folia-major integration/absorption is on hold. Earlier implementation-order notes
+are not authorization to continue during the pause. HDR-01 remains open/WIP.
+
 ## Contract and implementation order
 
 HDR-01 now requires a real second in-process engine, not an mpv option alias or
@@ -228,3 +234,43 @@ polluted GL, pause/resize pass. Fast and distro jobs retain JSON/pixel evidence.
 These new-SHA cloud results are pending; 25f493d's Fast/cross-distro/headless
 already pass, including the separate engine ASan/UBSan/LSan step. Application
 selection, proxy/fallback, startup switch and combined E2E are still separate.
+
+## Paused application-integration checkpoint
+
+The in-flight MpvPlayerNative.cpp/.hpp responsibilities are preserved rather than
+discarded. The app now has the default-off --native-video-engine flag and
+LUMA_NATIVE_VIDEO_ENGINE=1 opt-in, startup-shared Vulkan lifetime and an actual
+probe-only Qt host that cannot acknowledge media frames. The controller waits for
+a unique mpv stop reply before native playback and retains the current resolved
+target/proxy lease for attempted fallback. Native presentation acknowledgement,
+basic controls, mpv-compatible public track IDs and separated capability/playback
+diagnostics are connected. Leaving the opt-in unset retains the old mpv path;
+there is no QML settings toggle or native-option persistence yet.
+
+Local full build and all 14 CTest targets pass. The actual production app renders
+FFV1 through native OpenGL (11 presented frames) and shared-queue Vulkan
+(8 presented frames, engine libplacebo_native, shared_vulkan_queue). Default-off
+H.264 self-test reports libmpv_gl_interop, 38 decoded/10 rendered frames and no
+native request/probe/selection/activity. The retained mpv real-pixel, polluted-GL,
+pause/reuse/resize regression also passes. These are short llvmpipe tests, not
+performance, physical HDR, hardware decode or zero-copy certification.
+
+The real controller H.264 test verifies native playback and paused seek to 0.35s.
+**Speed-triggered fallback is not verified successful:** native selection and
+transition clear and deferredActionCount becomes zero, but sessionPhase becomes
+error and hasVideoFrame does not recover within the 8-second check. The failure
+evidence remains in build/resume-evidence/paused-controller-fallback.log and
+paused-controller-fallback-last-state.json. Do not infer fallback success from
+true JSON invariants or successful independent scheduler/surface tests.
+
+The initial local CTest failure was a missing ffmpeg executable; installing the
+matching FFmpeg 6.1 command-line prerequisite permits the unchanged tests to pass.
+The tested old mpv internal Matroska demux rejects the FFV1 fixture's V_FFV1
+CodecID; that failed default-path evidence is retained separately from successful
+H.264 default-path validation, not hidden by altering native FFV1 tests.
+
+Remaining WIP includes complete runtime picture/subtitle/interpolation/HDR and
+professional-audio fallback guards, QML configuration, authenticated hub lease
+and full controller PCM E2E, compile-OFF build and long-run soak. All four 7dd0a56
+workflows pass, but the new checkpoint needs independent CI. The pause does not
+close HDR-01 or authorize continuing these remaining items.

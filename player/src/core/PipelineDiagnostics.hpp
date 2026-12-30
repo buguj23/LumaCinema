@@ -53,6 +53,7 @@ struct VideoPipelineTelemetry {
     uint64_t longFrameIntervalCount = 0;
     uint64_t outOfOrderFeedbackCount = 0;
     QString frameTimingSource = QStringLiteral("none");
+    QJsonObject nativeEngine;
     bool zeroGlFinishStall = true;
 
     QJsonObject toJson() const;

@@ -347,6 +347,8 @@ qt_add_executable(luma-cinema
     src/backend/MpvVideoItem.cpp
     src/backend/MpvPlayerController.hpp
     src/backend/MpvPlayerController.cpp
+    src/backend/MpvPlayerNative.hpp
+    src/backend/MpvPlayerNative.cpp
     src/ui/RhineArchiveItem.hpp
     src/ui/RhineArchiveItem.cpp
     src/audio/PipeWireController.hpp

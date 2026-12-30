@@ -49,6 +49,7 @@ QJsonObject VideoPipelineTelemetry::toJson() const {
         {QStringLiteral("longFrameIntervalCount"), static_cast<qint64>(longFrameIntervalCount)},
         {QStringLiteral("outOfOrderFeedbackCount"), static_cast<qint64>(outOfOrderFeedbackCount)},
         {QStringLiteral("frameTimingSource"), frameTimingSource},
+        {QStringLiteral("nativeEngine"), nativeEngine},
     };
 }
 
@@ -207,10 +208,11 @@ QJsonObject PipelineDiagnostics::capabilityLevels(const PipelineDiagnosticReport
     const auto &wayland = report.system.wayland;
     const auto &video = report.video;
     const bool external = video.surfaceHost == QLatin1String("external_window");
+    const bool native = video.nativeEngine.value(QStringLiteral("selected")).toBool();
     const bool hardware = DecodePolicyEngine::isHardwareBackend(video.hwdecActive);
     const bool decodeAvailable = hardware || gpu.vulkanVideo.supports(video.codec, video.bitDepth) || gpu.vaapiAvailable
         || gpu.nvdecAvailable || gpu.v4l2DecodeAvailable;
-    const bool dmaSelected = !external && gpu.rhiBackend == QLatin1String("vulkan") && gpu.dmabufZeroCopy;
+    const bool dmaSelected = !external && !native && gpu.rhiBackend == QLatin1String("vulkan") && gpu.dmabufZeroCopy;
     const bool dmaActive = dmaSelected && video.surfaceReady && video.sharedGpuFrames && video.lastRenderError.isEmpty()
         && video.interopFallbackReason.isEmpty()
         && video.interopSyncMode != QLatin1String("none");
@@ -219,6 +221,11 @@ QJsonObject PipelineDiagnostics::capabilityLevels(const PipelineDiagnosticReport
     const bool hdrSelected = external && report.displayColor.hdrPassThroughActive;
     const bool hdrActive = hdrSelected && video.decodedFrames > 0
         && (video.outputTransfer == QLatin1String("pq") || video.outputTransfer == QLatin1String("hlg"));
+    auto nativeLevel = level(video.nativeEngine.value(QStringLiteral("available")).toBool(), native,
+        video.nativeEngine.value(QStringLiteral("active")).toBool(), video.nativeEngine.value(QStringLiteral("reason")).toString(
+            QStringLiteral("Native engine has not been probed on an actual Qt surface")));
+    for (const auto *key : {"compiled", "requested", "probed"})
+        nativeLevel.insert(QString::fromLatin1(key), video.nativeEngine.value(QString::fromLatin1(key)).toBool());
     return QJsonObject{
         {QStringLiteral("hardwareDecode"), level(decodeAvailable, !video.hwdecSelected.isEmpty() && video.hwdecSelected != QLatin1String("no"),
             hardware, video.fallbackReason)},
@@ -239,8 +246,7 @@ QJsonObject PipelineDiagnostics::capabilityLevels(const PipelineDiagnosticReport
             report.desktopSection.value(QStringLiteral("idleInhibitActive")).toBool(),
             report.desktopSection.value(QStringLiteral("idleInhibitActive")).toBool(),
             report.desktopSection.value(QStringLiteral("idleInhibitBackend")).toString())},
-        {QStringLiteral("nativePlaceboEngine"), level(false, false, false,
-            QStringLiteral("Reserved engine seam; no native libplacebo engine is implemented"))}};
+        {QStringLiteral("nativePlaceboEngine"), nativeLevel}};
 }
 
 QJsonObject PipelineDiagnostics::serialize(const PipelineDiagnosticReport &report) {

@@ -27,6 +27,7 @@ public:
         bool liveStream = false;
         bool audioOnly = false;
         bool explicitTitle = false;
+        bool confinedProxy = false;
     };
 
     struct PendingRequest {

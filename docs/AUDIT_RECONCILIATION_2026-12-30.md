@@ -12,6 +12,35 @@
 
 ## 0. Post-Wave 3A Closure Update
 
+### Current pause checkpoint — HDR-01 stays open
+
+Ana's latest 13:04 instruction supersedes the earlier continuous-development
+mandate: pause cloud development, preserve and verify in-flight changes, update
+handoff, commit/push only refactor/bottom-layer-v2, then stop. No new module or
+linux.do work; folia-major integration/absorption is explicitly on hold.
+
+The previously uncommitted controller/startup integration is preserved as WIP:
+default-off CLI/environment selection, actual Qt probe host, mpv stop acknowledgement,
+native controls, proxy-lease routing and separate native diagnostics. Local full
+build/all 14 CTest targets pass without weaker assertions; actual application
+GL/Vulkan native playback, default-off H.264 mpv and retained legacy pixel/state/
+pause/resize regression are verified. The first CTest attempt lacked the ffmpeg
+executable; installing the matching verification prerequisite fixes that environment.
+
+The actual H.264 controller test verifies native playback and paused seek to 0.35s,
+but speed-triggered native-to-mpv fallback fails: selection/transition/actions clear,
+yet sessionPhase becomes error and hasVideoFrame does not recover within 8s.
+True JSON invariants do not establish successful fallback. Runtime unsupported
+setters/DSP guards, configuration UI, authenticated-proxy/PCM controller E2E,
+compile-OFF build and soak remain open. HDR-01 is not closed or fully delivered.
+Native output remains Rec.709/BT.1886/100 nits SDR, not physical HDR certification.
+
+All four workflows on 7dd0a567d9bc61d686e5a194cc4b7d5319410868 are independently
+verified completed/success (Fast 52682067646, distro 52682067744, headless
+52682067636, packaging 52682067621). The pause-checkpoint SHA needs its own CI
+results; those prior green runs do not certify the newly preserved integration.
+The following implementation records and tables retain their historical baselines.
+
 Wave 3A changes are now committed on `refactor/bottom-layer-v2` (see `git log` after `b108697`). Escalations above that were addressed in Wave 3A:
 - `HANDOFF §6 #6` (Vulkan ring 3-slot read retirement, timeout backpressure, device-loss teardown) — **fixed** in `fix(vulkan): protect 3-slot hardware ring reads...` with `player/tests/vulkan_ring_tests.cpp` (329 checks, dual-GPU RTX 4060 + Intel UHD, Qt 6.7/6.12, ASan/UBSan).
 - `BE-12` (poisoned-mutex SQLite ROLLBACK), `QUAL-05` (private Unix socket dir/mode), `TM-05` (CPU HDR linearize before scale) — **fixed** in `feat(hub): add config migration...` with regression tests.

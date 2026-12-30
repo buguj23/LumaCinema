@@ -56,6 +56,7 @@ signals:
     void finished();
     void failure(const QString &reason);
     void frameRequested();
+    void presentationChanged();
 
 private:
     struct Work;

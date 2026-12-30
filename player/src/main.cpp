@@ -1,6 +1,9 @@
 #include "audio/PipeWireController.hpp"
 #include "audio/TicketAudioPlayer.hpp"
 #include "backend/MpvPlayerController.hpp"
+#if LUMA_HAS_NATIVE_PLACEBO
+#include "video/native/NativeVulkanContext.hpp"
+#endif
 #include "backend/MpvVideoItem.hpp"
 #include "core/AppFonts.hpp"
 #include "core/DesktopBridge.hpp"
@@ -320,6 +323,7 @@ int main(int argc, char *argv[]) {
     }
 
     QGuiApplication app(argc, argv);
+    std::shared_ptr<luma::NativeVulkanContext> nativeVulkanContext;
 #ifdef Q_OS_UNIX
     UnixSignalGuard unixSignalGuard(app);
 #endif
@@ -393,6 +397,8 @@ int main(int argc, char *argv[]) {
 
     QCommandLineOption directHdrOpt(QStringLiteral("direct-hdr"),
                                     QStringLiteral("Launch opened file directly in Wayland/Vulkan gpu-next HDR mode"));
+    QCommandLineOption nativeVideoOpt(QStringLiteral("native-video-engine"),
+                                     QStringLiteral("Enable experimental FFmpeg/libplacebo video engine (default off, diagnosed mpv fallback)"));
     QCommandLineOption newInstanceOpt(QStringLiteral("new-instance"),
                                       QStringLiteral("Launch an independent window instead of forwarding to an existing instance"));
     QCommandLineOption enableVerifyOpt(QStringLiteral("enable-verify"),
@@ -420,6 +426,7 @@ int main(int argc, char *argv[]) {
                                  QStringLiteral("Do not mute audio during --self-test"));
 
     parser.addOption(directHdrOpt);
+    parser.addOption(nativeVideoOpt);
     parser.addOption(newInstanceOpt);
     parser.addOption(enableVerifyOpt);
     parser.addOption(verifySockOpt);
@@ -431,6 +438,10 @@ int main(int argc, char *argv[]) {
     parser.addOption(unmuteOpt);
     parser.addPositionalArgument(QStringLiteral("media"), QStringLiteral("Optional media file or URL to play immediately"));
     parser.process(app);
+    const bool nativeVideoRequested = parser.isSet(nativeVideoOpt) || qEnvironmentVariableIntValue("LUMA_NATIVE_VIDEO_ENGINE") == 1;
+#if LUMA_HAS_NATIVE_PLACEBO
+    if (nativeVideoRequested && rhiChoice == RhiChoice::Vulkan) nativeVulkanContext = std::make_shared<luma::NativeVulkanContext>();
+#endif
 
     const bool selfTestMode = parser.isSet(selfTestOpt);
     const QString dumpJsonPath = parser.value(dumpPipelineJsonOpt);
@@ -500,6 +511,8 @@ int main(int argc, char *argv[]) {
     player.setHubClient(&hub);
     player.setWaylandBridge(&waylandBridge);
     player.setEnvironmentCapabilities(envCaps);
+    player.setNativeVideoVulkanContext(nativeVulkanContext);
+    player.setNativeVideoEngineEnabled(nativeVideoRequested);
 
     // Single-owner IdleInhibitCoordinator (enforces ADR-001 noDoubleInhibit invariant!)
     luma::IdleInhibitCoordinator idleInhibit(&app);
@@ -599,6 +612,10 @@ int main(int argc, char *argv[]) {
                 }
                 gfxCfg.setDeviceExtensions(exts);
                 win->setGraphicsConfiguration(gfxCfg);
+#if LUMA_HAS_NATIVE_PLACEBO
+                if (nativeVulkanContext && !nativeVulkanContext->prepareForWindow(win, exts))
+                    qWarning().noquote() << "[LumaCinema] Native Vulkan startup unavailable:" << nativeVulkanContext->error();
+#endif
                 qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: Vulkan; device extensions:"
                                   << exts.join(", ");
             } else if (rhiChoice == RhiChoice::OpenGL) {
@@ -608,6 +625,7 @@ int main(int argc, char *argv[]) {
             }
 
             displayColor.attachWindow(win);
+            player.setNativeVideoWindow(win);
             waylandBridge.attachWindow(win);
             if (fallbackDisplayAdapter) {
                 fallbackDisplayAdapter->attachWindow(win);

@@ -286,6 +286,7 @@ public:
             const auto snapshot = native->snapshot();
             if (snapshot.probeEnabled && (m_nativeProbeRevision != snapshot.probeRevision || m_nativeProbeRhi != rhi))
                 probeNativeSurface(win, native, snapshot);
+            if (m_bridge->probeOnly.load(std::memory_order_acquire)) return;
             if (snapshot.active) {
                 renderNativeFrame(win, logicalSize, pxSize, post, native, snapshot);
                 return;
@@ -1516,6 +1517,11 @@ void VideoViewportItem::setPausedState(bool paused) {
 
 void VideoViewportItem::attachNativeBridge(std::shared_ptr<NativeVideoBridge> bridge) {
     m_bridge->setNativeBridge(std::move(bridge));
+    update();
+}
+
+void VideoViewportItem::setNativeProbeOnly(bool probeOnly) {
+    m_bridge->probeOnly.store(probeOnly, std::memory_order_release);
     update();
 }
 

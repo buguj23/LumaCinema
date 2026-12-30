@@ -36,11 +36,14 @@
 #include <vector>
 
 struct mpv_handle;
+struct mpv_event;
 class QTimer;
 
 namespace luma {
 
 class HubClient;
+struct NativePlaybackState;
+class NativeVulkanContext;
 
 // Lock-guarded render-thread frame-interval ring buffer shared with MpvRhiRenderer.
 // Records CPU clocks near the end of render(), keeps the last 300 intervals, and ignores
@@ -114,6 +117,11 @@ class MpvPlayerController : public QObject, public IVideoEngine {
     Q_PROPERTY(QString mediaTitle READ mediaTitle NOTIFY mediaStateChanged)
     Q_PROPERTY(QString backendMode READ backendMode NOTIFY backendChanged)
     Q_PROPERTY(bool directHdrActive READ directHdrActive NOTIFY backendChanged)
+    Q_PROPERTY(bool nativeVideoEngineEnabled READ nativeVideoEngineEnabled WRITE setNativeVideoEngineEnabled NOTIFY nativeVideoEngineChanged)
+    Q_PROPERTY(bool nativeVideoEngineAvailable READ nativeVideoEngineAvailable NOTIFY nativeVideoEngineChanged)
+    Q_PROPERTY(bool nativeVideoEngineActive READ nativeVideoEngineActive NOTIFY nativeVideoEngineChanged)
+    Q_PROPERTY(QString nativeVideoEngineReason READ nativeVideoEngineReason NOTIFY nativeVideoEngineChanged)
+    Q_PROPERTY(QVariantMap nativeVideoEngineDiagnostics READ nativeVideoEngineDiagnostics NOTIFY nativeVideoEngineChanged)
     Q_PROPERTY(bool hwdecEnabled READ hwdecEnabled WRITE setHwdecEnabled NOTIFY mediaInfoChanged)
     Q_PROPERTY(QString endAction READ endAction WRITE setEndAction NOTIFY playbackStateChanged)
     Q_PROPERTY(QString screenshotMode READ screenshotMode WRITE setScreenshotMode NOTIFY playbackStateChanged)
@@ -264,6 +272,7 @@ public:
     int currentSourceId() const { return m_currentSourceId; }
     QString mediaTitle() const { return m_mediaTitle; }
     QString backendMode() const {
+        if (nativePlaybackSelected()) return engineName();
         if (m_directHdrActive) return QStringLiteral("cinema-direct-waylandvk");
         switch (m_embeddedBackendKind.load(std::memory_order_acquire)) {
         case 1:
@@ -436,10 +445,18 @@ public:
     Q_INVOKABLE void seekAbsolute(double seconds) override;
     VideoEngineKind engineKind() const override;
     bool supportsLibplacebo() const override {
-        return m_directHdrActive && m_directLauncher->activeVideoOutput() == QLatin1String("gpu-next");
+        return nativePlaybackSelected() || (m_directHdrActive && m_directLauncher->activeVideoOutput() == QLatin1String("gpu-next"));
     }
     bool supportsDolbyVisionP7() const override { return false; }
-    bool supportsVulkanDirectSurface() const override { return supportsLibplacebo(); }
+    bool supportsVulkanDirectSurface() const override;
+    bool nativeVideoEngineEnabled() const;
+    bool nativeVideoEngineAvailable() const;
+    bool nativeVideoEngineActive() const;
+    QString nativeVideoEngineReason() const;
+    QVariantMap nativeVideoEngineDiagnostics() const;
+    Q_INVOKABLE void setNativeVideoEngineEnabled(bool enabled);
+    void setNativeVideoVulkanContext(std::shared_ptr<NativeVulkanContext> context);
+    void setNativeVideoWindow(QQuickWindow *window);
     bool openMedia(const MediaOpenRequest &request) override;
     void applyHwdecOption(const QString &hwdecOption) override;
     void applyShaderChain(const QStringList &shaderPaths, bool linearDownscaling) override;
@@ -572,6 +589,7 @@ public:
     QString shaderPath(const QString &filename) const;
 
 signals:
+    void nativeVideoEngineChanged();
     void engineStateChanged();
     void mediaStateChanged();
     void resumeHintChanged();
@@ -608,6 +626,22 @@ private slots:
     void applyPipeWireAudioConfig();
 
 private:
+    void initializeNativePlayback();
+    void ensureNativeProbeSurface();
+    void cancelNativePlayback();
+    bool nativePlaybackSelected() const;
+    bool nativeTransitionPending() const;
+    QString nativeCompatibilityReason(const PlaybackSession::Request &request) const;
+    bool tryNativePlayback(const PlaybackSession::Request &request, bool paused = false);
+    void startNativePlayback(PlaybackSession::Request request);
+    void continueNativeTransition();
+    void requestNativeFallback(const QString &reason);
+    bool deferNativeUnsupported(const QString &key, std::function<void()> action);
+    bool filterNativeMpvEvent(const mpv_event &event);
+    void nativeFallbackFileLoaded();
+    void refreshNativeMetadata();
+    void applyNativeRenderSettings();
+    std::unique_ptr<NativePlaybackState> m_native;
     void initMpv();
     void syncTimers();
     void applyCinemaToneCurve();
@@ -633,7 +667,7 @@ private:
     void refreshTracksAndChapters();
     void refreshVideoRect();
     void applyHwDecRouting(const QString &codec);
-    void loadMediaDirectToMpv(const PlaybackSession::Request &req);
+    void loadMediaDirectToMpv(const PlaybackSession::Request &req, bool preciseResume = false, std::optional<bool> paused = {});
     bool resolveSessionStream(const PlaybackSession::Request &req, bool directHdr);
     void stopDirectPlayback(bool waitSynchronously = false);
     StreamAudioSpec buildCurrentStreamAudioSpec() const;

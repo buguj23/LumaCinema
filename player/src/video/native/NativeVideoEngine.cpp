@@ -475,6 +475,7 @@ void NativeVideoEngine::issueFrame(std::shared_ptr<const NativeVideoFrame> frame
 void NativeVideoEngine::framePresented(uint64_t generation, uint64_t) {
     if (!m_hasMedia || generation != m_generation) return;
     ++m_presentedFrames;
+    emit presentationChanged();
     if (m_eof) return;
     if (m_seekPending) { m_seekPending = false; emit seekCompleted(m_position); }
     scheduleAt(0);
