@@ -427,14 +427,33 @@ jobs:
       - name: Smoke-test inside Flatpak sandbox (Landlock /app + shaders + probe-only self-test)
         run: |
           flatpak install --system -y --bundle LumaCinema-x86_64.flatpak
+          flatpak run --system --command=sh io.github.buguj23.LumaCinema -ec '
+            cd /app/share/licenses/io.github.buguj23.LumaCinema
+            for notice in libplacebo/LICENSE libass/COPYING libXpresent/COPYING \
+                          mpv/Copyright mpv/LICENSE.GPL mpv/LICENSE.LGPL; do
+              test -s "$notice"
+            done
+          '
           flatpak run --system --env=QT_QPA_PLATFORM=offscreen --command=luma-cinema io.github.buguj23.LumaCinema --version
           flatpak run --system --env=QT_QPA_PLATFORM=offscreen --command=luma-cinema \
             io.github.buguj23.LumaCinema --self-test --dump-pipeline-json - --self-test-profile probe-only
+      - name: Record the Flatpak build and runtime revisions
+        run: |
+          printf 'LumaCinema source commit %s\n' "$GITHUB_SHA" > flatpak-build-revisions.txt
+          sha256sum packaging/flatpak/io.github.buguj23.LumaCinema.yml >> flatpak-build-revisions.txt
+          for ref in io.github.buguj23.LumaCinema org.kde.Platform//6.12 org.kde.Sdk//6.12 \
+                     org.freedesktop.Sdk.Extension.rust-stable//26.08; do
+            commit=$(flatpak info --system --show-commit "$ref")
+            test -n "$commit"
+            printf '%s %s\n' "$ref" "$commit" >> flatpak-build-revisions.txt
+          done
       - name: Upload Flatpak bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: pkg-flatpak-x86_64
-          path: LumaCinema-x86_64.flatpak
+          path: |
+            LumaCinema-x86_64.flatpak
+            flatpak-build-revisions.txt
           if-no-files-found: error
           retention-days: 14
 
@@ -614,14 +633,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: pkg-flatpak-x86_64
-      - name: Upload Flatpak and checksum
+      - name: Upload Flatpak, build revisions and checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          sha256sum LumaCinema-x86_64.flatpak > SHA256SUMS-flatpak
-          gh release upload "$TAG_NAME" LumaCinema-x86_64.flatpak SHA256SUMS-flatpak --clobber
+          sha256sum LumaCinema-x86_64.flatpak flatpak-build-revisions.txt > SHA256SUMS-flatpak
+          gh release upload "$TAG_NAME" LumaCinema-x86_64.flatpak flatpak-build-revisions.txt SHA256SUMS-flatpak --clobber
 
   release-appimage:
     name: Publish Optional AppImage

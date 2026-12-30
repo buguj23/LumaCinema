@@ -40,6 +40,8 @@ cleanup:
 
 modules:
   - name: libplacebo
+    license-files:
+      - LICENSE
     buildsystem: meson
     config-opts:
       - -Ddemos=false
@@ -57,6 +59,8 @@ modules:
         commit: 275f7dea27924cdd34ab2e6c20e448b6bc4fab65
 
   - name: libass
+    license-files:
+      - COPYING
     buildsystem: autotools
     config-opts:
       - --disable-static
@@ -66,6 +70,8 @@ modules:
         sha256: eae425da50f0015c21f7b3a9c7262a910f0218af469e22e2931462fed3c50959
 
   - name: libXpresent
+    license-files:
+      - COPYING
     buildsystem: autotools
     config-opts:
       - --disable-static
@@ -75,6 +81,10 @@ modules:
         sha256: b964df9e5a066daa5e08d2dc82692c57ca27d00b8cc257e8e960c9f1cf26231b
 
   - name: mpv
+    license-files:
+      - Copyright
+      - LICENSE.GPL
+      - LICENSE.LGPL
     buildsystem: meson
     config-opts:
       - -Dlibmpv=true
