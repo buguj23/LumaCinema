@@ -146,6 +146,12 @@ render, scene graph invalidation or playback generation change clears the
 presentation evidence. The color regression checks both sources of labels,
 and the Vulkan HIL probe requires BT.2020/PQ labels on the confirmed frame.
 
+Run the Vulkan HIL probe with a readable local HDR10 file using
+`scripts/luma-hil-check.sh --check-native-hdr --native-hdr-media '/path/to/clip.mkv'`.
+Omit `--native-hdr-media` to use the synthetic HDR10 fixture. The evidence
+JSON and scorecard record the input kind, and the regular HIL matrix runs with
+its synthetic fixtures in both cases.
+
 The dedicated tests require real Mesa OpenGL and Vulkan, not mock render success.
 The portable in-tree Xvfb launcher uses displayfd, blocks TCP listening, has
 explicit startup/execution deadlines, and gives test processes a credential-free

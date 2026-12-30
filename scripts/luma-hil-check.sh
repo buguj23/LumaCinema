@@ -29,6 +29,7 @@ RENDERERS="native"
 SKIP_WAKEUP_PROBE=0
 CHECK_HOST_ONLY=0
 CHECK_NATIVE_HDR=0
+NATIVE_HDR_MEDIA=""
 
 usage() {
     cat <<EOF
@@ -45,6 +46,7 @@ Options:
   --renderers <list>            Comma-separated renderers (default: ${RENDERERS})
   --skip-wakeup-probe           Skip dedicated idle/playback /proc wakeup sampling
   --check-native-hdr            Require HDR source playback through the experimental Vulkan engine on a hardware GPU
+  --native-hdr-media <file>      Use a readable local HDR10 file for --check-native-hdr (default: synthetic fixture)
   --check-host-only             Record host GPU/Wayland/PipeWire inventory only (no player run)
   -h, --help                    Show this help
 EOF
@@ -92,6 +94,14 @@ while [[ $# -gt 0 ]]; do
             CHECK_NATIVE_HDR=1
             shift
             ;;
+        --native-hdr-media)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "--native-hdr-media requires a local filename" >&2
+                exit 2
+            fi
+            NATIVE_HDR_MEDIA="$2"
+            shift 2
+            ;;
         --check-host-only)
             CHECK_HOST_ONLY=1
             shift
@@ -111,6 +121,18 @@ done
 if [[ "${CHECK_HOST_ONLY}" -eq 1 && "${CHECK_NATIVE_HDR}" -eq 1 ]]; then
     echo "--check-host-only and --check-native-hdr are mutually exclusive" >&2
     exit 2
+fi
+
+if [[ -n "${NATIVE_HDR_MEDIA}" ]]; then
+    if [[ "${CHECK_NATIVE_HDR}" -ne 1 ]]; then
+        echo "--native-hdr-media requires --check-native-hdr" >&2
+        exit 2
+    fi
+    if [[ ! -f "${NATIVE_HDR_MEDIA}" || ! -r "${NATIVE_HDR_MEDIA}" ]]; then
+        echo "--native-hdr-media requires a readable local regular file" >&2
+        exit 2
+    fi
+    NATIVE_HDR_MEDIA="$(realpath -e -- "${NATIVE_HDR_MEDIA}")"
 fi
 
 mkdir -p "${OUT_DIR}"
@@ -256,7 +278,8 @@ python3 - \
     "${LEAK_CYCLES}" \
     "${SKIP_WAKEUP_PROBE}" \
     "${CHECK_NATIVE_HDR}" \
-    "${MATRIX_JSON}" <<'PY'
+    "${MATRIX_JSON}" \
+    "${NATIVE_HDR_MEDIA}" <<'PY'
 import json
 import os
 import subprocess
@@ -277,6 +300,7 @@ leak_cycles = int(sys.argv[9])
 skip_wakeup_probe = int(sys.argv[10]) == 1
 check_native_hdr = int(sys.argv[11]) == 1
 matrix_json_path = Path(sys.argv[12])
+native_hdr_media = Path(sys.argv[13]) if sys.argv[13] else None
 
 host_info = json.loads(host_json_path.read_text(encoding="utf-8")) if host_json_path.is_file() else {}
 
@@ -540,10 +564,12 @@ hdr_fixture = fixtures_dir / "hevc_hdr10_10bit.mkv"
 
 native_hdr = None
 if check_native_hdr:
-    if not hdr_fixture.is_file():
-        native_hdr = {"passed": False, "failures": ["HDR fixture unavailable"]}
+    media_path = native_hdr_media if native_hdr_media is not None else hdr_fixture
+    input_kind = "local_file" if native_hdr_media is not None else "synthetic_fixture"
+    if not media_path.is_file():
+        native_hdr = {"passed": False, "inputKind": input_kind, "failures": ["HDR media unavailable"]}
     else:
-        probe = run_sampled_probe("native_hdr", "hdr", hdr_fixture, playback_ms, native_vulkan=True)
+        probe = run_sampled_probe("native_hdr", "hdr", media_path, playback_ms, native_vulkan=True)
         pipeline = load_pipeline_report(Path(probe["pipelineJson"])) if probe["pipelineJson"] else {}
         video = report_section(pipeline, "video")
         engine = report_section(video, "nativeEngine")
@@ -582,6 +608,7 @@ if check_native_hdr:
         }
         native_hdr = {
             "passed": all(checks.values()),
+            "inputKind": input_kind,
             "failures": [check for check, passed in checks.items() if not passed],
             "probe": probe,
             "sourceHdrFormat": video.get("hdrFormat"),
@@ -702,6 +729,7 @@ if native_hdr is not None:
         "#### Experimental Vulkan Engine and HDR Source Playback",
         "",
         f"- **Passed**: {fmt(native_hdr['passed'])}",
+        f"- **Input**: {fmt(native_hdr['inputKind'])}",
         f"- **Device**: {fmt(native_hdr.get('deviceName'))}",
         f"- **Hardware GPU**: {fmt(native_hdr.get('hardwareDevice'))}",
         f"- **Interop synchronization**: {fmt(native_hdr.get('interopSyncMode'))}",
