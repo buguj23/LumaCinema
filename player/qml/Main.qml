@@ -419,6 +419,17 @@ Window {
         PipeWire.nightModeEnabled = (Hub.getSetting("nightMode", "0") === "1")
         PipeWire.loudnormEnabled = (Hub.getSetting("loudnorm", "0") === "1")
         PipeWire.soxrEnabled = (Hub.getSetting("soxr", "0") === "1")
+        PipeWire.camillaDspEnabled = (Hub.getSetting("camillaDspEnabled", "0") === "1")
+        PipeWire.camillaCrossoverEnabled = (Hub.getSetting("camillaCrossoverEnabled", "0") === "1")
+        PipeWire.camillaCrossoverFamily = Hub.getSetting("camillaCrossoverFamily", "linkwitz-riley") || "linkwitz-riley"
+        var xoverOrder = parseInt(Hub.getSetting("camillaCrossoverOrder", "4"), 10)
+        PipeWire.camillaCrossoverOrder = isNaN(xoverOrder) ? 4 : xoverOrder
+        var xoverFreq = parseFloat(Hub.getSetting("camillaCrossoverFreqHz", "80"))
+        PipeWire.camillaCrossoverFreqHz = isNaN(xoverFreq) ? 80.0 : xoverFreq
+        PipeWire.camillaDitherEnabled = (Hub.getSetting("camillaDitherEnabled", "0") === "1")
+        PipeWire.camillaDitherType = Hub.getSetting("camillaDitherType", "lipshitz") || "lipshitz"
+        var ditherBits = parseInt(Hub.getSetting("camillaDitherBits", "24"), 10)
+        PipeWire.camillaDitherBits = isNaN(ditherBits) ? 24 : ditherBits
         PipeWire.spectrumEnabled = (Hub.getSetting("audioSpectrumEnabled", "1") !== "0")
         win.nativeWindowFrame = (Hub.getSetting("nativeWindowFrame", "0") === "1")
         var db = parseFloat(Hub.getSetting("dialogueBoostDb", "0.0"))

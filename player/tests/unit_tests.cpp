@@ -1907,6 +1907,39 @@ void testPipeWireBs1770Lufs() {
     pw.setSoxrEnabled(false);
     expect(pw.buildMpvResamplerOption().isEmpty(),
            "LNX-04 PipeWireController::buildMpvResamplerOption is empty when SoXR disabled");
+
+    // PR #18 follow-up: CamillaDSP active crossover & noise-shaping dither QML properties -> DspConfigSnapshot
+    pw.setCamillaCrossoverEnabled(true);
+    pw.setCamillaCrossoverFamily(QStringLiteral("butterworth"));
+    pw.setCamillaCrossoverOrder(4);
+    pw.setCamillaCrossoverFreqHz(100.0);
+    pw.setCamillaDitherEnabled(true);
+    pw.setCamillaDitherType(QStringLiteral("shibata"));
+    pw.setCamillaDitherBits(16);
+    const auto dspSnap = pw.dspPipeline()->currentConfig();
+    expect(dspSnap
+               && dspSnap->crossover.enabled
+               && dspSnap->crossover.family == CrossoverFilterFamily::Butterworth
+               && dspSnap->crossover.order == 4u
+               && dspSnap->crossover.splitFrequenciesHz.size() == 1
+               && std::abs(dspSnap->crossover.splitFrequenciesHz.first() - 100.0) < 1e-6
+               && dspSnap->dither.enabled
+               && dspSnap->dither.type == DitherType::Shibata
+               && dspSnap->dither.bits == 16u,
+           "PipeWireController propagates CamillaDSP crossover and dither settings into DspConfigSnapshot");
+    CamillaBackendConfig camillaBackend;
+    camillaBackend.sampleRateHz = 44100;
+    camillaBackend.captureSampleRateHz = 44100;
+    const QString camillaYaml = CamillaDspManager::generateConfigYaml(*dspSnap, camillaBackend);
+    expect(camillaYaml.contains(QStringLiteral("type: ButterworthLowpass"))
+               && camillaYaml.contains(QStringLiteral("type: ButterworthHighpass"))
+               && camillaYaml.contains(QStringLiteral("type: Shibata441"))
+               && camillaYaml.contains(QStringLiteral("bits: 16")),
+           "PipeWireController crossover and dither settings compile into deterministic CamillaDSP YAML");
+    pw.clearCustomDsp();
+    const auto clearedSnap = pw.dspPipeline()->currentConfig();
+    expect(clearedSnap && !clearedSnap->crossover.enabled && !clearedSnap->dither.enabled,
+           "PipeWireController::clearCustomDsp disables crossover and dither cleanly");
 }
 
 void testBatch6ThumbDrainAtomicSortPreParseDropAndHwdec() {

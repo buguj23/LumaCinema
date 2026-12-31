@@ -1501,8 +1501,15 @@ impl LibraryDb {
             };
 
             if allow_prune {
+                let claimed_backing: HashSet<&str> = items
+                    .iter()
+                    .filter(|i| !i.backing_path.is_empty())
+                    .map(|i| i.backing_path.as_str())
+                    .collect();
                 for (id, path) in candidates {
-                    if !seen.contains(&path) && !Path::new(&path).exists() {
+                    if !seen.contains(&path)
+                        && (!Path::new(&path).exists() || claimed_backing.contains(path.as_str()))
+                    {
                         stale_ids.push(id);
                     }
                 }
@@ -2246,8 +2253,14 @@ impl LibraryDb {
 
     pub fn delete_media(&self, path: &str) -> rusqlite::Result<()> {
         let clean = redact_url_credentials(path);
+        if clean.is_empty() {
+            return Ok(());
+        }
         let conn = self.lock_conn();
-        conn.execute("DELETE FROM media_items WHERE path = ?1", params![&clean])?;
+        conn.execute(
+            "DELETE FROM media_items WHERE path = ?1 OR backing_path = ?1",
+            params![&clean],
+        )?;
         self.refresh_cached_item_count_with(&conn);
         Ok(())
     }

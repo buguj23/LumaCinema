@@ -2,6 +2,7 @@
 /**
  * Automated WCAG 2.2 A/AA verification for LumaCinema public static site.
  * Serves site/public/ locally and verifies all 4 pages at 320x568, 390x844, and 1280x800.
+ * See site/README.md for CDN vs. offline / enterprise audit expectations and self-hosting steps.
  */
 
 import fs from "node:fs";

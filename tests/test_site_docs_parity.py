@@ -17,6 +17,11 @@ SITE_DIR = REPO_ROOT / "site/public"
 CI_PACKAGING = REPO_ROOT / ".github/workflows/ci-packaging.yml"
 BUILD_DEB_SH = REPO_ROOT / "packaging/debian/build-deb.sh"
 CMAKE_LISTS = REPO_ROOT / "CMakeLists.txt"
+HUB_CARGO_TOML = REPO_ROOT / "hub/Cargo.toml"
+ARCH_PKGBUILD = REPO_ROOT / "packaging/arch/PKGBUILD"
+RPM_SPEC = REPO_ROOT / "packaging/fedora/lumacinema.spec"
+METAINFO_XML = REPO_ROOT / "packaging/io.lumacinema.LumaCinema.metainfo.xml"
+SITE_README = REPO_ROOT / "site/README.md"
 README_MD = REPO_ROOT / "README.md"
 LICENSING_MD = REPO_ROOT / "docs/LICENSING_AND_COMPLIANCE.md"
 
@@ -386,6 +391,58 @@ class TestSiteDocsParity(unittest.TestCase):
             self.assertIn("unbuilt / uncertified", text, f"site/public/{page_name} missing unbuilt/uncertified notice")
         for page_name, (text, _) in self.site_pages.items():
             self.assertIn("NOT MIT-only", text, f"site/public/{page_name} missing NOT MIT-only disclaimer")
+
+    def test_release_version_single_source_of_truth(self) -> None:
+        cargo_match = re.search(
+            r'^\s*version\s*=\s*"([0-9]+(?:\.[0-9]+)+)"\s*$',
+            HUB_CARGO_TOML.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(cargo_match, "Could not parse version in hub/Cargo.toml")
+        self.assertEqual(cargo_match.group(1), self.version, "hub/Cargo.toml version drifted from CMakeLists.txt")
+
+        pkgbuild_match = re.search(
+            r"^pkgver=([0-9]+(?:\.[0-9]+)+)\s*$",
+            ARCH_PKGBUILD.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(pkgbuild_match, "Could not parse pkgver in packaging/arch/PKGBUILD")
+        self.assertEqual(pkgbuild_match.group(1), self.version, "PKGBUILD pkgver drifted from CMakeLists.txt")
+
+        spec_match = re.search(
+            r"^Version:\s*([0-9]+(?:\.[0-9]+)+)\s*$",
+            RPM_SPEC.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(spec_match, "Could not parse Version in packaging/fedora/lumacinema.spec")
+        self.assertEqual(spec_match.group(1), self.version, "RPM spec Version drifted from CMakeLists.txt")
+
+        metainfo_match = re.search(
+            r'<release\s+version="([0-9]+(?:\.[0-9]+)+)"',
+            METAINFO_XML.read_text(encoding="utf-8"),
+        )
+        self.assertIsNotNone(metainfo_match, "Could not parse latest <release version=...> in metainfo.xml")
+        self.assertEqual(
+            metainfo_match.group(1),
+            self.version,
+            "AppStream metainfo latest release version drifted from CMakeLists.txt",
+        )
+
+        expected_badge = f"v{self.version}"
+        for page_name, (text, _) in self.site_pages.items():
+            self.assertIn(
+                expected_badge,
+                text,
+                f"site/public/{page_name} missing release version badge {expected_badge!r}",
+            )
+
+    def test_site_cdn_offline_policy_documented(self) -> None:
+        self.assertTrue(SITE_README.is_file(), "Missing site/README.md documenting CDN vs. offline WCAG audit policy")
+        policy_text = SITE_README.read_text(encoding="utf-8")
+        self.assertIn("cdn.tailwindcss.com", policy_text)
+        self.assertIn("fonts.googleapis.com", policy_text)
+        self.assertIn("verify:wcag22", policy_text)
+        self.assertIn("offline", policy_text.lower())
 
 
 if __name__ == "__main__":

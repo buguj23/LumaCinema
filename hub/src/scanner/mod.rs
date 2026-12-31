@@ -4204,4 +4204,69 @@ FILE "Album.flac" WAVE
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn scan_directory_cue_rescan_prunes_claimed_backing_and_delete_cleans_linked_tracks() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "luma_cue_rescan_delete_{}_{nanos}",
+            std::process::id()
+        ));
+        let album_dir = base.join("Album");
+        let thumb_dir = base.join("thumbs");
+        std::fs::create_dir_all(&album_dir).unwrap();
+
+        let flac_path = album_dir.join("Album.flac");
+        std::fs::write(&flac_path, b"fLaC00000000").unwrap();
+
+        let db_path = base.join("library.db");
+        let db = LibraryDb::open(&db_path).unwrap();
+
+        // 1. Initial scan without .cue indexes standalone Album.flac
+        let r1 = scan_directory(&db, &album_dir, &thumb_dir).unwrap();
+        assert_eq!(r1.indexed, 1);
+        assert!(
+            db.get_media_by_path(&flac_path.to_string_lossy())
+                .unwrap()
+                .is_some()
+        );
+
+        // 2. Adding Album.cue and rescanning prunes stale standalone Album.flac and indexes tracks
+        let cue_path = album_dir.join("Album.cue");
+        std::fs::write(
+            &cue_path,
+            "TITLE \"Rescan Test\"\nFILE \"Album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Two\"\n    INDEX 01 02:00:00\n",
+        )
+        .unwrap();
+        let r2 = scan_directory(&db, &album_dir, &thumb_dir).unwrap();
+        assert_eq!(r2.indexed, 2);
+        assert_eq!(r2.pruned, 1);
+        assert!(
+            db.get_media_by_path(&flac_path.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.list_media(None, None, None, 50, 0).unwrap().len(), 2);
+
+        // 3. delete_media on the backing FLAC path removes all linked virtual CUE tracks
+        db.delete_media("").unwrap();
+        assert_eq!(db.list_media(None, None, None, 50, 0).unwrap().len(), 2);
+        db.delete_media(&flac_path.to_string_lossy()).unwrap();
+        assert_eq!(db.list_media(None, None, None, 50, 0).unwrap().len(), 0);
+
+        // 4. Removing Album.cue and rescanning restores standalone Album.flac
+        std::fs::remove_file(&cue_path).unwrap();
+        let r3 = scan_directory(&db, &album_dir, &thumb_dir).unwrap();
+        assert_eq!(r3.indexed, 1);
+        assert!(
+            db.get_media_by_path(&flac_path.to_string_lossy())
+                .unwrap()
+                .is_some()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
