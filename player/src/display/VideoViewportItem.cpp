@@ -463,6 +463,13 @@ private:
         SurfaceHostStats stats;
         stats.hostKind = SurfaceHostKind::UnifiedSceneGraph;
         stats.syncMode = m_isVulkan ? InteropSyncMode::SharedVulkanQueue : InteropSyncMode::SharedOpenGlContext;
+        const int activeOverlayPasses = m_bridge
+            ? m_bridge->offscreenOverlayPasses.load(std::memory_order_acquire)
+            : 0;
+        stats.fboCopiesPerFrame = computeSurfaceFboCopiesPerFrame(
+            /*useSwFallback=*/false, /*directSceneGraphNode=*/true, activeOverlayPasses);
+        stats.zeroGlFinishStall = computeSurfaceZeroGlFinishStall(
+            stats.syncMode, /*useSwFallback=*/false, /*usedGlFinishFallback=*/false);
         stats.ringSlotCount = kRingSlots;
         stats.surfacePixelSize = size;
         stats.pixelFormatName = (m_isVulkan || m_glInternalFmt == GL_RGBA16F) ? QStringLiteral("RGBA16F") : QStringLiteral("RGBA8");
@@ -481,11 +488,15 @@ private:
         m_bridge->updateNativeStats(stats, presented, reused);
         const bool notifyNeeded = !m_notifiedInitialStats
             || stats.syncMode != m_lastPublishedSyncMode
+            || stats.fboCopiesPerFrame != m_lastPublishedFboCopies
+            || stats.zeroGlFinishStall != m_lastPublishedZeroGlFinishStall
             || stats.deviceLostCount != m_lastPublishedDeviceLostCount
             || stats.fallbackReason != m_lastPublishedFallbackReason;
         if (notifyNeeded && m_bridge->emitter) {
             m_notifiedInitialStats = true;
             m_lastPublishedSyncMode = stats.syncMode;
+            m_lastPublishedFboCopies = stats.fboCopiesPerFrame;
+            m_lastPublishedZeroGlFinishStall = stats.zeroGlFinishStall;
             m_lastPublishedDeviceLostCount = stats.deviceLostCount;
             m_lastPublishedFallbackReason = stats.fallbackReason;
             m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyStatsUpdated(); });
@@ -1151,7 +1162,7 @@ private:
             .h = size.height(),
             .internal_format = glInternalFmt,
         };
-        // Render with flipY = 0 (matching MpvVideoItem.cpp): in libmpv's OpenGL render API,
+        // Render with flipY = 0: in libmpv's OpenGL render API,
         // flipY = 0 matches upright top-down QSG UVs (0.0=top .. 1.0=bottom) on both Vulkan
         // dma-buf (VulkanRingInterop) and OpenGL FBO paths; flipY = 1 upside-downs the video.
         int flipY = 0;
@@ -1379,8 +1390,13 @@ private:
         s.hostKind = SurfaceHostKind::UnifiedSceneGraph;
         s.syncMode = m_useSwFallback
                          ? InteropSyncMode::None
-                         : ((m_isVulkan && m_vkRing) ? m_vkRing->syncMode() : InteropSyncMode::GlFenceRing);
-        s.fboCopiesPerFrame = 0; // Direct QSGImageNode / fused QSGMaterialShader!
+                         : (m_isVulkan
+                                ? (m_vkRing ? m_vkRing->syncMode() : InteropSyncMode::None)
+                                : InteropSyncMode::GlFenceRing);
+        const bool directSceneGraphNode = !m_useSwFallback && (m_imageNode != nullptr || m_postNode != nullptr || !m_isVulkan || m_vkRing != nullptr);
+        const int activeOverlayPasses = m_bridge->offscreenOverlayPasses.load(std::memory_order_acquire);
+        s.fboCopiesPerFrame = computeSurfaceFboCopiesPerFrame(
+            m_useSwFallback, directSceneGraphNode, activeOverlayPasses);
         s.ringSlotCount = m_useSwFallback
                               ? 1
                               : ((m_isVulkan && m_vkRing) ? m_vkRing->telemetry().ringSlotCount : kRingSlots);
@@ -1393,7 +1409,8 @@ private:
         s.modifierInfo = m_useSwFallback
                              ? QStringLiteral("sw-vulkan-upload")
                              : ((m_isVulkan && m_vkRing) ? m_vkRing->modifierInfo() : QStringLiteral("gl-ring-fbo"));
-        s.zeroGlFinishStall = true;
+        s.zeroGlFinishStall = computeSurfaceZeroGlFinishStall(
+            s.syncMode, m_useSwFallback, /*usedGlFinishFallback=*/false);
         s.presentedFrames = m_presentedFrames;
         s.reusedRenderFrames = m_reusedRenderFrames;
         s.renderFailures = m_renderFailures;
@@ -1419,6 +1436,8 @@ private:
 
         const bool notifyNeeded = !m_notifiedInitialStats
                                   || (s.syncMode != m_lastPublishedSyncMode)
+                                  || (s.fboCopiesPerFrame != m_lastPublishedFboCopies)
+                                  || (s.zeroGlFinishStall != m_lastPublishedZeroGlFinishStall)
                                   || (s.deviceLostCount != m_lastPublishedDeviceLostCount)
                                   || (s.fallbackReason != m_lastPublishedFallbackReason);
         m_bridge->updateStats(s);
@@ -1426,6 +1445,8 @@ private:
         if (notifyNeeded && m_bridge->emitter) {
             m_notifiedInitialStats = true;
             m_lastPublishedSyncMode = s.syncMode;
+            m_lastPublishedFboCopies = s.fboCopiesPerFrame;
+            m_lastPublishedZeroGlFinishStall = s.zeroGlFinishStall;
             m_lastPublishedDeviceLostCount = s.deviceLostCount;
             m_lastPublishedFallbackReason = s.fallbackReason;
             m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyStatsUpdated(); });
@@ -1488,6 +1509,8 @@ private:
     int m_lastBackendKind = -1;
     bool m_notifiedInitialStats = false;
     InteropSyncMode m_lastPublishedSyncMode = InteropSyncMode::None;
+    int m_lastPublishedFboCopies = -1;
+    bool m_lastPublishedZeroGlFinishStall = true;
     uint64_t m_lastPublishedDeviceLostCount = 0;
     QString m_lastPublishedFallbackReason;
 
@@ -1714,6 +1737,16 @@ void VideoViewportItem::setVideoRect(const QRectF &r) {
     update();
 }
 
+void VideoViewportItem::setOffscreenOverlayPasses(int count) {
+    const int clamped = std::max(0, count);
+    if (m_offscreenOverlayPasses == clamped) return;
+    m_offscreenOverlayPasses = clamped;
+    const int effectivePasses = m_offscreenOverlayPasses + (isTextureProvider() ? 1 : 0);
+    m_bridge->offscreenOverlayPasses.store(effectivePasses, std::memory_order_release);
+    emit offscreenOverlayPassesChanged();
+    update();
+}
+
 void VideoViewportItem::notifyRenderReady() {
     if (!m_renderReady) {
         m_renderReady = true;
@@ -1780,6 +1813,9 @@ QSGNode *VideoViewportItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDat
         delete oldNode;
         return nullptr;
     }
+
+    const int effectivePasses = m_offscreenOverlayPasses + (isTextureProvider() ? 1 : 0);
+    m_bridge->offscreenOverlayPasses.store(effectivePasses, std::memory_order_release);
 
     auto *stageNode = static_cast<VideoStageNode *>(oldNode);
     if (!stageNode) {

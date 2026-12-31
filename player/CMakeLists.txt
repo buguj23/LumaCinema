@@ -360,16 +360,12 @@ qt_add_executable(luma-cinema
     src/ipc/MprisService.cpp
     src/gpu/VulkanTelemetry.hpp
     src/gpu/VulkanTelemetry.cpp
-    src/gpu/VulkanExternalVideo.hpp
-    src/gpu/VulkanExternalVideo.cpp
     src/gpu/VulkanRingInterop.hpp
     src/gpu/VulkanRingInterop.cpp
     src/display/VideoViewportItem.hpp
     src/display/VideoViewportItem.cpp
     src/backend/DirectHdrLauncher.hpp
     src/backend/DirectHdrLauncher.cpp
-    src/backend/MpvVideoItem.hpp
-    src/backend/MpvVideoItem.cpp
     src/backend/MpvPlayerController.hpp
     src/backend/MpvPlayerController.cpp
     src/backend/MpvPlayerNative.hpp
@@ -404,7 +400,6 @@ qt_add_qml_module(luma-cinema
         src/audio/TicketAudioPlayer.hpp
         src/ipc/HubClient.hpp
         src/backend/MpvPlayerController.hpp
-        src/backend/MpvVideoItem.hpp
         src/display/VideoViewportItem.hpp
         src/ui/RhineArchiveItem.hpp
         src/verify/VerificationServer.hpp

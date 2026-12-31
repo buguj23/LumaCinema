@@ -556,7 +556,7 @@ Item {
         clip: true
 
         // LAZY Route B VideoViewportItem Loader: direct QSGImageNode / fused QSGMaterialShader
-        // over 2-slot VulkanRingInterop (0 glFinish stalls, 0 intermediate QQuickRhiItem/ShaderEffectSource FBOs!)
+        // over 3-slot VulkanRingInterop (0 glFinish stalls, 0 intermediate QQuickRhiItem/ShaderEffectSource FBOs!)
         Loader {
             id: videoLoader
             anchors.fill: parent

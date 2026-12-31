@@ -35,6 +35,7 @@ struct VideoRenderBridge {
     std::atomic<bool> pendingMpvWakeWhileBusy{false};
     std::atomic<bool> mpvContextReadyReconfirmRequested{false};
     std::atomic<bool> sceneGraphFailed{false};
+    std::atomic<int> offscreenOverlayPasses{0};
     std::shared_ptr<SafeEmitter<class VideoViewportItem>> emitter;
 
     void setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints) {
@@ -118,6 +119,7 @@ class VideoViewportItem : public QQuickItem, public IVideoSurfaceHost {
     Q_PROPERTY(QRectF videoRect READ videoRect WRITE setVideoRect NOTIFY postParamsChanged)
     Q_PROPERTY(QString interopSyncMode READ interopSyncMode NOTIFY statsChanged)
     Q_PROPERTY(int fboCopiesPerFrame READ fboCopiesPerFrame NOTIFY statsChanged)
+    Q_PROPERTY(int offscreenOverlayPasses READ offscreenOverlayPasses WRITE setOffscreenOverlayPasses NOTIFY offscreenOverlayPassesChanged)
 
 public:
     explicit VideoViewportItem(QQuickItem *parent = nullptr);
@@ -153,6 +155,7 @@ public:
     QRectF videoRect() const { return m_postParams.videoRect; }
     QString interopSyncMode() const;
     int fboCopiesPerFrame() const;
+    int offscreenOverlayPasses() const { return m_offscreenOverlayPasses; }
 
     void setPostEnabled(bool v);
     void setAbSplitEnabled(bool v);
@@ -164,6 +167,7 @@ public:
     void setHdrAnalysisMode(int v);
     void setOutPrimaries(int v);
     void setVideoRect(const QRectF &r);
+    void setOffscreenOverlayPasses(int count);
 
     std::shared_ptr<VideoRenderBridge> bridge() const { return m_bridge; }
     void notifyRenderReady();
@@ -176,6 +180,7 @@ signals:
     void renderReadyChanged();
     void renderBackendKindChanged(int kind);
     void postParamsChanged();
+    void offscreenOverlayPassesChanged();
     void statsChanged();
     void frameReady();
 
@@ -190,6 +195,7 @@ protected:
 private:
     std::shared_ptr<VideoRenderBridge> m_bridge;
     VideoPostParams m_postParams;
+    int m_offscreenOverlayPasses = 0;
     bool m_renderReady = false;
     QMetaObject::Connection m_windowSgErrorConn;
     std::function<void(bool)> m_mpvContextReadyCallback;

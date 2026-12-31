@@ -4,7 +4,6 @@
 #if LUMA_HAS_NATIVE_PLACEBO
 #include "video/native/NativeVulkanContext.hpp"
 #endif
-#include "backend/MpvVideoItem.hpp"
 #include "core/AppFonts.hpp"
 #include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
@@ -294,6 +293,7 @@ extern void qml_register_types_LumaCinema();
 int main(int argc, char *argv[]) {
     QElapsedTimer startupTimer;
     startupTimer.start();
+    luma::StartupLatencyLatch startupLatencyLatch;
 
 #ifdef __GLIBC__
     ::mallopt(M_ARENA_MAX, 4);
@@ -835,6 +835,14 @@ int main(int argc, char *argv[]) {
                                  }
                              });
 
+            // Latch cold-start latency once on the first presented window frame swap so
+            // repeated diagnostics queries report initial presentation latency rather than uptime.
+            QObject::connect(win, &QQuickWindow::frameSwapped, &app,
+                             [&startupLatencyLatch, &startupTimer]() {
+                                 startupLatencyLatch.latchOnce(startupTimer.elapsed());
+                             },
+                             Qt::DirectConnection);
+
             // LNX-19: Main.qml starts with visible: false so QQuickWindow::setGraphicsConfiguration()
             // and all window bridges are installed strictly BEFORE the first show() call.
             win->show();
@@ -856,7 +864,7 @@ int main(int argc, char *argv[]) {
         const QJsonObject desktopObj = mpris.toDesktopJson(&portalAdapter, -1);
         auto rep = player.collectDiagnosticsReport(
             desktopObj,
-            startupTimer.elapsed(),
+            startupLatencyLatch.valueOr(startupTimer.elapsed()),
             firstFrameMs,
             qmlErrorCount);
         if (rhiChoice == RhiChoice::Vulkan) {
