@@ -17,11 +17,11 @@ Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
 
 ExclusiveArch:  x86_64 aarch64
 
-BuildRequires:  cmake >= 3.24
+BuildRequires:  cmake >= 3.25
 BuildRequires:  gcc-c++ >= 13
 BuildRequires:  pkgconfig
-BuildRequires:  cargo >= 1.85
-BuildRequires:  rust >= 1.85
+BuildRequires:  cargo >= 1.88
+BuildRequires:  rust >= 1.88
 BuildRequires:  mpv-devel
 BuildRequires:  libplacebo-devel
 BuildRequires:  libass-devel

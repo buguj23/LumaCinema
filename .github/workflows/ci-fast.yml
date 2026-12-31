@@ -45,6 +45,46 @@ jobs:
         run: cargo test streaming_cache_reuses_payload_storage -- --nocapture
       - name: Verify portable bundled-sqlite feature compiles
         run: cargo check --features bundled-sqlite --bin luma-hub
+      - name: Verify declared Rust MSRV (Cargo.lock metadata + cargo check --locked)
+        run: |
+          MSRV="$(python3 - <<'PY'
+          import json, re, subprocess
+          from pathlib import Path
+
+          def parse_ver(ver: str) -> tuple[int, ...]:
+              parts = [int(x) for x in ver.split(".")]
+              while len(parts) < 3:
+                  parts.append(0)
+              return tuple(parts)
+
+          cargo_toml = Path("Cargo.toml").read_text(encoding="utf-8")
+          match = re.search(r'^\s*rust-version\s*=\s*"([0-9]+(?:\.[0-9]+)+)"', cargo_toml, re.MULTILINE)
+          assert match, "Missing rust-version in hub/Cargo.toml"
+          declared = match.group(1)
+          declared_tuple = parse_ver(declared)
+
+          for flags in ([], ["--all-features"]):
+              out = subprocess.check_output(
+                  ["cargo", "metadata", "--locked", "--format-version", "1", *flags],
+                  text=True,
+              )
+              meta = json.loads(out)
+              violators = []
+              for pkg in meta["packages"]:
+                  rv = pkg.get("rust_version")
+                  if rv and parse_ver(rv) > declared_tuple:
+                      violators.append(f"{pkg['name']} {pkg['version']} (requires {rv})")
+              assert not violators, (
+                  f"Locked dependencies exceed hub/Cargo.toml rust-version={declared} "
+                  f"(flags={flags}): {', '.join(violators)}"
+              )
+          print(declared)
+          PY
+          )"
+          echo "Verifying declared Rust MSRV: ${MSRV}"
+          rustup toolchain install "${MSRV}" --profile minimal --no-self-update
+          cargo +"${MSRV}" check --locked --all-targets
+          cargo +"${MSRV}" check --locked --features bundled-sqlite --bin luma-hub
       - name: Build release luma-hub
         run: cargo build --release --bin luma-hub
       - name: Upload luma-hub artifact

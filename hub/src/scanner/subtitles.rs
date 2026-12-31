@@ -396,14 +396,18 @@ pub fn parse_subtitle_file(path: &Path) -> Vec<SubtitleCue> {
     // Support UTF-8 and UTF-16LE/BE (common for Windows-exported .srt/.ass files)
     let content = if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         String::from_utf16_lossy(&u16s)
     } else if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
             .collect();
         String::from_utf16_lossy(&u16s)
     } else {
@@ -618,7 +622,7 @@ pub fn extract_palette_5_from_rgb(rgb: &[u8]) -> Vec<String> {
     let mut sa = [0.0f64; CELLS];
     let mut sb = [0.0f64; CELLS];
 
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         let (l, a, b) = super::rgb_u8_to_oklab(px[0], px[1], px[2]);
         let chroma = (a * a + b * b).sqrt();
         let l_band = if l < 0.36 {
