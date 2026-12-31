@@ -497,8 +497,8 @@ def run_self_test_case(
                 renderer=renderer,
                 case_name=case_name,
                 profile=profile,
-                passed=True,
-                skipped=True,
+                passed=False,
+                skipped=False,
                 errors=["Mesa lavapipe ICD (lvp_icd*.json) not installed"],
             )
         env["VK_ICD_FILENAMES"] = icd
