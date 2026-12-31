@@ -579,7 +579,8 @@ void MpvPlayerController::applyHwdecOption(const QString &hwdecOption) {
         QStringLiteral("auto-safe"), QStringLiteral("auto-copy"), QStringLiteral("auto-copy-safe"),
         QStringLiteral("vulkan"), QStringLiteral("vulkan-copy"), QStringLiteral("vaapi"),
         QStringLiteral("vaapi-copy"), QStringLiteral("nvdec"), QStringLiteral("nvdec-copy"),
-        QStringLiteral("drm"), QStringLiteral("v4l2m2m"), QStringLiteral("v4l2m2m-copy")};
+        QStringLiteral("drm"), QStringLiteral("v4l2request"), QStringLiteral("v4l2request-copy"),
+        QStringLiteral("v4l2m2m"), QStringLiteral("v4l2m2m-copy")};
     if (!allowed.contains(hwdecOption)) return;
     const bool nativeSupported = (hwdecOption == QLatin1String("no")
         || hwdecOption == QLatin1String("auto")
