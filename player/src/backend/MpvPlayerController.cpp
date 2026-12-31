@@ -569,9 +569,20 @@ void MpvPlayerController::applyHwdecOption(const QString &hwdecOption) {
         QStringLiteral("vaapi-copy"), QStringLiteral("nvdec"), QStringLiteral("nvdec-copy"),
         QStringLiteral("drm"), QStringLiteral("v4l2m2m"), QStringLiteral("v4l2m2m-copy")};
     if (!allowed.contains(hwdecOption)) return;
-    if (hwdecOption != QLatin1String("no") && deferNativeUnsupported(QStringLiteral("hardware decoding"),
+    const bool nativeSupported = (hwdecOption == QLatin1String("no")
+        || hwdecOption == QLatin1String("auto")
+        || hwdecOption == QLatin1String("vaapi"));
+    if (!nativeSupported && deferNativeUnsupported(QStringLiteral("hardware decoding"),
         [this, hwdecOption] { applyHwdecOption(hwdecOption); })) return;
-    if (nativePlaybackSelected()) return;
+    if (nativePlaybackSelected()) {
+#if LUMA_HAS_NATIVE_PLACEBO
+        if (m_native->engine) {
+            m_native->engine->applyHwdecOption(hwdecOption);
+            refreshNativeMetadata();
+        }
+#endif
+        return;
+    }
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hwdec"), hwdecOption});
     } else if (m_mpv) {
@@ -1776,8 +1787,18 @@ void MpvPlayerController::setSpeed(double spd) {
 
 void MpvPlayerController::setHwdecEnabled(bool enabled) {
     if (m_hwdecEnabled == enabled) return;
-    if (enabled && deferNativeUnsupported(QStringLiteral("hardware decoding"), [this, enabled] { setHwdecEnabled(enabled); })) return;
     m_hwdecEnabled = enabled;
+    if (nativePlaybackSelected()) {
+#if LUMA_HAS_NATIVE_PLACEBO
+        if (m_native->engine) {
+            m_native->engine->applyHwdecOption(enabled ? QStringLiteral("auto") : QStringLiteral("no"));
+            refreshNativeMetadata();
+        }
+#endif
+        emit mediaInfoChanged();
+        showOsd(enabled ? QStringLiteral("已开启硬件解码") : QStringLiteral("已切换为 CPU 软解"));
+        return;
+    }
     applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
     emit mediaInfoChanged();
     showOsd(enabled ? QStringLiteral("已开启硬件解码") : QStringLiteral("已切换为 CPU 软解"));
@@ -4839,8 +4860,16 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
 #if LUMA_HAS_NATIVE_PLACEBO
     if (nativePlaybackSelected()) {
         const auto playback = m_native->engine->diagnostics();
-        rep.video.requestedTier = rep.video.activeTier = static_cast<int>(DecodeTier::Tier3Software);
-        rep.video.hwdecSelected = rep.video.hwdecActive = QStringLiteral("no");
+        const auto videoDecoder = playback.value(QStringLiteral("videoDecoder")).toMap();
+        const bool vaapiZeroCopy = playback.value(QStringLiteral("zeroCopy")).toBool()
+            && videoDecoder.value(QStringLiteral("mode")).toString() == QLatin1String("vaapi_dmabuf");
+        const QString requestedHwdec = playback.value(QStringLiteral("hwdecOption"), QStringLiteral("no")).toString();
+        rep.video.requestedTier = static_cast<int>(requestedHwdec == QLatin1String("no")
+            ? DecodeTier::Tier3Software : DecodeTier::Tier1ZeroCopyAlt);
+        rep.video.activeTier = static_cast<int>(vaapiZeroCopy
+            ? DecodeTier::Tier1ZeroCopyAlt : DecodeTier::Tier3Software);
+        rep.video.hwdecSelected = requestedHwdec;
+        rep.video.hwdecActive = vaapiZeroCopy ? QStringLiteral("vaapi") : QStringLiteral("no");
         rep.video.fallbackReason = m_native->fallbackReason.isEmpty() ? m_hwdecReason : m_native->fallbackReason;
         rep.video.outputTransfer = QStringLiteral("bt.1886");
         rep.video.renderedFrames = playback.value(QStringLiteral("presentedFrames")).toULongLong();

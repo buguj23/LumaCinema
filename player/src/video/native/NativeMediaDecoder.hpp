@@ -31,6 +31,7 @@ struct NativeVideoFrame {
     uint64_t generation = 0;
     uint64_t serial = 0;
     size_t bytes = 0;
+    bool hardwareSurface = false;
     QImage subtitle;
     QRect subtitleRect;
     bool attachLease(std::shared_ptr<NativeFrameBudget::Lease> value);
@@ -60,6 +61,11 @@ struct NativeMediaInfo {
 class NativeMediaDecoder {
 public:
     enum class Result { Video, Audio, End, Cancelled, Error };
+    enum class HwdecPolicy { Disabled, Auto, Vaapi };
+    struct HwdecOptions {
+        HwdecPolicy policy = HwdecPolicy::Disabled;
+        QString vaapiDevice;
+    };
     static constexpr size_t maxFrameBytes = 64 * 1024 * 1024;
     static constexpr int audioSampleRate = 48000;
     static constexpr int audioChannels = 2;
@@ -70,7 +76,12 @@ public:
     NativeMediaDecoder(const NativeMediaDecoder &) = delete;
     NativeMediaDecoder &operator=(const NativeMediaDecoder &) = delete;
 
+    static QString hwdecPolicyName(HwdecPolicy policy);
+    static int selectPixelFormat(const int *formats, bool vaapiEnabled);
+
     bool open(const MediaOpenRequest &request);
+    bool open(const MediaOpenRequest &request, const HwdecOptions &hwdec);
+    bool reconfigureVideoHwdec(const HwdecOptions &hwdec);
     Result next(NativeVideoFrame &video, NativeAudioChunk &audio);
     bool seek(double seconds);
     bool selectAudio(int streamIndex);

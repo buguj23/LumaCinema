@@ -10,6 +10,7 @@
 #include <vector>
 
 extern "C" {
+#include <libavutil/pixdesc.h>
 #include <libplacebo/filters.h>
 #include <libplacebo/opengl.h>
 #include <libplacebo/shaders/custom.h>
@@ -70,6 +71,8 @@ struct NativePlaceboRenderer::State {
         gpu = nullptr;
         source = {};
         generation = serial = settingsRevision = 0;
+        lastFrameZeroCopyImport = false;
+        lastFramePixelFormat.clear();
         retained.reset();
     }
     bool setupRenderer() {
@@ -147,13 +150,48 @@ struct NativePlaceboRenderer::State {
         retained.reset();
         source = {};
         if (generation != snapshot.generation) pl_renderer_flush_cache(renderer);
+        const AVFrame *avFrame = snapshot.frame->frame.get();
+        const bool isHardwareImport = avFrame->format == AV_PIX_FMT_VAAPI || avFrame->format == AV_PIX_FMT_DRM_PRIME;
+        if (isHardwareImport && !(gpu->import_caps.tex & PL_HANDLE_DMA_BUF)) {
+            lastFrameZeroCopyImport = false;
+            return fail(QStringLiteral("Native libplacebo GPU lacks DMA-BUF texture import capability"));
+        }
         pl_avframe_params parameters{};
-        parameters.frame = snapshot.frame->frame.get();
-        parameters.tex = sourceTextures.data();
+        parameters.frame = avFrame;
+        parameters.tex = isHardwareImport ? nullptr : sourceTextures.data();
         parameters.map_dovi = false;
-        if (!pl_map_avframe_ex(gpu, &source, &parameters))
-            return fail(QStringLiteral("Native libplacebo AVFrame upload/format mapping failed"));
+        if (!pl_map_avframe_ex(gpu, &source, &parameters)) {
+            lastFrameZeroCopyImport = false;
+            return fail(isHardwareImport
+                ? QStringLiteral("Native libplacebo VA-API DMA-BUF zero-copy import failed")
+                : QStringLiteral("Native libplacebo AVFrame upload/format mapping failed"));
+        }
         mapped = true;
+        bool zeroCopy = false;
+        if (isHardwareImport) {
+            zeroCopy = source.num_planes > 0;
+            for (int plane = 0; plane < source.num_planes; ++plane) {
+                const pl_tex tex = source.planes[plane].texture;
+                if (!tex || tex->params.import_handle != PL_HANDLE_DMA_BUF
+                    || tex == sourceTextures[static_cast<size_t>(plane)]) {
+                    zeroCopy = false;
+                    break;
+                }
+            }
+            if (!zeroCopy) {
+                pl_unmap_avframe(gpu, &source);
+                mapped = false;
+                source = {};
+                lastFrameZeroCopyImport = false;
+                return fail(QStringLiteral("Native libplacebo VA-API frame did not import via zero-copy DMA-BUF"));
+            }
+        }
+        lastFrameZeroCopyImport = zeroCopy;
+        if (const char *pixFmtName = av_get_pix_fmt_name(static_cast<AVPixelFormat>(avFrame->format))) {
+            lastFramePixelFormat = QString::fromLatin1(pixFmtName);
+        } else {
+            lastFramePixelFormat.clear();
+        }
         if (!pl_color_transfer_is_hdr(source.color.transfer) && source.color.hdr.max_luma == 0.0f)
             source.color.hdr.max_luma = 100.0f;
         retained = snapshot.frame;
@@ -250,6 +288,8 @@ struct NativePlaceboRenderer::State {
     unsigned int glTargetFramebuffer = 0;
     bool mapped = false;
     bool settingsApplied = false;
+    bool lastFrameZeroCopyImport = false;
+    QString lastFramePixelFormat;
 };
 
 NativePlaceboRenderer::NativePlaceboRenderer() : m_state(std::make_unique<State>()) {}
@@ -282,11 +322,19 @@ bool NativePlaceboRenderer::initializeVulkan(std::shared_ptr<NativeVulkanContext
 bool NativePlaceboRenderer::initializeOffscreenVulkan(bool allowSoftware) {
     auto &state = *m_state;
     if (state.renderer) return state.ownedVulkan != nullptr;
+    static const std::array<const char *, 4> kDmaBufExtensions = {
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
+    };
     pl_vulkan_params parameters = pl_vulkan_default_params;
     parameters.allow_software = allowSoftware;
     parameters.async_compute = false;
     parameters.async_transfer = false;
     parameters.queue_count = 1;
+    parameters.opt_extensions = kDmaBufExtensions.data();
+    parameters.num_opt_extensions = static_cast<int>(kDmaBufExtensions.size());
     state.ownedVulkan = pl_vulkan_create(state.log, &parameters);
     state.gpu = state.ownedVulkan ? state.ownedVulkan->gpu : nullptr;
     return state.setupRenderer();
@@ -296,6 +344,7 @@ bool NativePlaceboRenderer::ready() const { return m_state->renderer && m_state-
 bool NativePlaceboRenderer::isVulkan() const { return m_state->sharedVulkan || m_state->ownedVulkan; }
 pl_gpu NativePlaceboRenderer::gpu() const { return m_state->gpu; }
 QString NativePlaceboRenderer::error() const { return m_state->error(); }
+bool NativePlaceboRenderer::lastFrameZeroCopyImport() const { return m_state->lastFrameZeroCopyImport; }
 void NativePlaceboRenderer::reset() { m_state = std::make_unique<State>(); }
 void NativePlaceboRenderer::invalidateTargets() {
     if (!m_state->gpu) return;
@@ -360,6 +409,9 @@ QVariantMap NativePlaceboRenderer::diagnostics() const {
         {QStringLiteral("outputColorSpace"), QStringLiteral("bt709_bt1886_100nits")},
         {QStringLiteral("hdrScanout"), false}, {QStringLiteral("iccApplied"), state.targetIcc != nullptr},
         {QStringLiteral("shaderHookCount"), static_cast<int>(state.hooks.size())},
+        {QStringLiteral("dmaBufImportSupported"), state.gpu != nullptr && (state.gpu->import_caps.tex & PL_HANDLE_DMA_BUF) != 0},
+        {QStringLiteral("zeroCopyImport"), state.lastFrameZeroCopyImport},
+        {QStringLiteral("lastFramePixelFormat"), state.lastFramePixelFormat},
         {QStringLiteral("lastError"), state.error()},
     };
 }
