@@ -11,6 +11,7 @@
 #include <QTemporaryDir>
 #include <QThread>
 
+#include <clocale>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -187,9 +188,9 @@ void testGaplessPreQueueAndClearBehaviors() {
     const QString t0 = tmp.filePath(QStringLiteral("01_track.wav"));
     const QString t1 = tmp.filePath(QStringLiteral("02_track.wav"));
     const QString t2 = tmp.filePath(QStringLiteral("03_track.wav"));
-    expect(writeSilentWav(t0, 350), "Generated 01_track.wav fixture");
-    expect(writeSilentWav(t1, 800), "Generated 02_track.wav fixture");
-    expect(writeSilentWav(t2, 800), "Generated 03_track.wav fixture");
+    expect(writeSilentWav(t0, 600), "Generated 01_track.wav fixture");
+    expect(writeSilentWav(t1, 4000), "Generated 02_track.wav fixture");
+    expect(writeSilentWav(t2, 4000), "Generated 03_track.wav fixture");
 
     PipeWireController pipewire(nullptr);
     AudioCapabilitySnapshot nullCaps;
@@ -206,17 +207,21 @@ void testGaplessPreQueueAndClearBehaviors() {
                          finishedPaths.append(path);
                      });
 
-    // 1. Load a 3-track pure-audio local queue and verify loadfile ... append pre-queueing
+    // 1. Load a 3-track pure-audio local queue paused first so fast/slow CI runners cannot race past t0
+    // before loadfile ... append is observed, then unpause to test natural gapless EOF advance.
     ctrl.setQueue({t0, t1, t2}, {QStringLiteral("Track 1"), QStringLiteral("Track 2"), QStringLiteral("Track 3")}, 0);
     ctrl.loadMedia(t0, 0.0, QStringLiteral("Track 1"));
+    ctrl.setPaused(true);
 
     const bool preQueuedTrack1 = waitForCondition([&]() {
-        return mpvInt(ctrl.rawHandle(), "playlist-count") == 2
+        return ctrl.currentPath() == t0
+               && mpvInt(ctrl.rawHandle(), "playlist-count") == 2
                && mpvString(ctrl.rawHandle(), "playlist/1/filename") == t1;
     }, 5000);
     expect(preQueuedTrack1, "Pure-audio queue pre-queues next local track with loadfile ... append");
 
     // 2. Let track 0 reach natural EOF and verify gapless advance + queueIndex sync without double-advance
+    ctrl.setPaused(false);
     const bool advancedToTrack1 = waitForCondition([&]() {
         return ctrl.queueIndex() == 1
                && ctrl.currentPath() == t1
@@ -226,15 +231,15 @@ void testGaplessPreQueueAndClearBehaviors() {
     expect(finishedPaths.size() == 1 && finishedPaths.first() == t0,
            "playbackFinished emitted exactly once for completed Track 1");
 
+    // Pause Track 2 immediately so manual clear checks are deterministic on loaded CI runners.
+    ctrl.setPaused(true);
+    waitForCondition([&]() { return ctrl.paused(); }, 2000);
+
     const bool preQueuedTrack2 = waitForCondition([&]() {
         return mpvInt(ctrl.rawHandle(), "playlist-count") == 2
                && mpvString(ctrl.rawHandle(), "playlist/1/filename") == t2;
     }, 4000);
     expect(preQueuedTrack2, "After gapless advance to Track 2, Track 3 is pre-queued automatically");
-
-    // Pause Track 2 so manual clear checks are deterministic and cannot hit EOF mid-check
-    ctrl.setPaused(true);
-    waitForCondition([&]() { return ctrl.paused(); }, 2000);
 
     // 3. Loop-one clears pre-queued entry; switching back to 'off' re-queues it
     ctrl.setQueueLoopMode(QStringLiteral("one"));
@@ -309,6 +314,7 @@ void testGaplessPreQueueAndClearBehaviors() {
 
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
+    std::setlocale(LC_NUMERIC, "C");
     testRuntimeAoAndAlsaReleaseSignals();
     testGaplessPreQueueAndClearBehaviors();
 

@@ -1519,9 +1519,34 @@ VideoViewportItem::VideoViewportItem(QQuickItem *parent)
     : QQuickItem(parent), m_bridge(std::make_shared<VideoRenderBridge>()) {
     m_bridge->emitter = std::make_shared<SafeEmitter<VideoViewportItem>>(this);
     setFlag(ItemHasContents, true);
+    connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *win) {
+        if (m_windowSgErrorConn) {
+            QObject::disconnect(m_windowSgErrorConn);
+            m_windowSgErrorConn = {};
+        }
+        if (win) {
+            m_bridge->sceneGraphFailed.store(false, std::memory_order_release);
+            m_windowSgErrorConn = connect(
+                win, &QQuickWindow::sceneGraphError, this,
+                [this](QQuickWindow::SceneGraphError /*error*/, const QString &message) {
+                    m_bridge->sceneGraphFailed.store(true, std::memory_order_release);
+                    SurfaceHostStats s = m_bridge->stats();
+                    s.lastRenderError = message.trimmed();
+                    if (s.interopFallbackReason.isEmpty()) {
+                        s.interopFallbackReason = QStringLiteral("sceneGraphError fallback: %1").arg(s.lastRenderError);
+                    }
+                    m_bridge->updateStats(s);
+                    emit statsChanged();
+                });
+        }
+    });
 }
 
 VideoViewportItem::~VideoViewportItem() {
+    if (m_windowSgErrorConn) {
+        QObject::disconnect(m_windowSgErrorConn);
+        m_windowSgErrorConn = {};
+    }
     m_bridge->alive.store(false, std::memory_order_release);
     if (m_bridge->emitter) {
         m_bridge->emitter->invalidate();
@@ -1696,6 +1721,9 @@ void VideoViewportItem::scheduleBackoffRetry(int delayMs) {
 
 void VideoViewportItem::onMpvUpdateRequested() {
     m_bridge->updateQueued.store(false, std::memory_order_release);
+    if (m_bridge->sceneGraphFailed.load(std::memory_order_acquire)) {
+        return;
+    }
     if (m_bridge->backpressureActive.load(std::memory_order_acquire)) {
         // Defer wakeup while a bounded GPU-backpressure backoff timer is armed (ZERO GUI busy-loop!).
         m_bridge->pendingMpvWakeWhileBusy.store(true, std::memory_order_release);
@@ -1722,7 +1750,7 @@ void VideoViewportItem::onBackoffRetryTriggered() {
 
 QSGNode *VideoViewportItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
     QQuickWindow *win = window();
-    if (!win || width() <= 0.0 || height() <= 0.0) {
+    if (!win || width() <= 0.0 || height() <= 0.0 || m_bridge->sceneGraphFailed.load(std::memory_order_acquire)) {
         delete oldNode;
         return nullptr;
     }

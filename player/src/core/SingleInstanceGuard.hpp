@@ -29,6 +29,9 @@ public:
     // Starts listening as the primary instance, removing any stale socket first.
     bool startPrimary();
 
+    // Releases the primary socket and lock so a fallback relaunch can take over cleanly.
+    void releasePrimary();
+
     // Normalizes a CLI file/URI argument against the caller's working directory
     // so the primary instance resolves relative paths accurately.
     static QString normalizeMediaArg(const QString &rawArg);

@@ -1195,7 +1195,6 @@ Window {
                 activeFilter: win.activeLibFilter
                 customBackdropEnabled: false
                 customBackdropColor: Theme.darkMode ? "#11181b" : "#e8e5e1"
-                backdropSourceItem: routeStage
                 overDarkHero: win.currentRoute === "library"
                               && !(libItem && libItem.storyboardOpen)
                               && (Theme.homeShell === "legacy"

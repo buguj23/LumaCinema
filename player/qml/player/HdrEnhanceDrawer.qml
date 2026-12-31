@@ -9,11 +9,6 @@ GlassIsland {
     width: 376
     height: Math.min(620, Math.min(parent ? Math.max(240, parent.height - 178) : 620, contentCol.implicitHeight + 32))
     radius: 16
-    // Colour grading controls sit over saturated HDR frames: keep a stable dark scrim by
-    // default and treat the live frosted blur as a restrained appearance layer.
-    backdropBlur: 0.55
-    backdropBrightness: 0.78
-    liveOverlayColor: Qt.rgba(0.035, 0.041, 0.055, 0.86)
 
     onVisibleChanged: {
         if (visible) {

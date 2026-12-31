@@ -311,7 +311,7 @@ jobs:
             zypper --non-interactive --no-gpg-checks install "$PWD/$package"
           fi
           QT_QPA_PLATFORM=offscreen luma-cinema --version
-          camilladsp_bin="$(rpm -ql lumacinema | awk '/\/luma-camilladsp$/ {print; exit}')"
+          camilladsp_bin="$(rpm -ql lumacinema | awk '/\/luma-camilladsp$/ {if (!found) {found=1; print}}')"
           python3 packaging/ci/verify-package-compliance.py / \
             --camilladsp-bin "${camilladsp_bin}" \
             --camilladsp-notice-dir /usr/share/licenses/lumacinema/camilladsp \
