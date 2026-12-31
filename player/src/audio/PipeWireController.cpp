@@ -3,6 +3,7 @@
 #include <pipewire/pipewire.h>
 #include <spa/utils/dict.h>
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QMap>
@@ -10,6 +11,8 @@
 #include <QVariantMap>
 #include <algorithm>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 namespace luma {
 
@@ -62,6 +65,29 @@ SpatialMode parseSpatialProfile(const QString &profile) {
 
 } // namespace
 
+struct PipeWireController::ProbeWorkerState {
+    std::mutex mutex;
+    bool running = false;
+    bool pending = false;
+    bool cancelled = false;
+    bool sandboxed = false;
+    bool probeStaticDeps = true;
+    QString appDir;
+    QString camillaIdentity;
+    uint64_t requestedGen = 0;
+};
+
+struct PipeWireController::AudioProbeResult {
+    AudioCapabilitySnapshot capabilities;
+    CamillaBinaryProbeResult camilla;
+    bool camillaUnchanged = false;
+    LavfiCapabilities lavfi;
+    bool hasLavfi = false;
+    QString sofaPath;
+    bool hasSofa = false;
+    uint64_t generation = 0;
+};
+
 // Lightweight background PipeWire registry listener strictly for live Audio/Sink hot-plug notifications.
 // All RT metering lives in AudioMeterTap; all device capability probing lives in AudioCapabilityProbe.
 struct PipeWireController::HotplugImpl {
@@ -74,8 +100,10 @@ struct PipeWireController::HotplugImpl {
     QMap<uint32_t, QVariantMap> sinksById;
     std::shared_ptr<SafeEmitter<PipeWireController>> emitter;
     bool connected = false;
+    int initialSyncSeq = 0;
+    bool initialSyncDone = false;
 
-    void notifyHotplug() const {
+    void notifyHotplug(bool scheduleRefresh) const {
         if (!emitter) return;
         QVariantList list;
         list.reserve(sinksById.size());
@@ -83,12 +111,22 @@ struct PipeWireController::HotplugImpl {
             list.append(it.value());
         }
         const bool ok = connected;
-        emitter->post([ok, list = std::move(list)](PipeWireController *self) {
+        emitter->post([ok, scheduleRefresh, list = std::move(list)](PipeWireController *self) {
             self->m_available = ok;
             self->m_audioSinks = list;
-            self->scheduleHotplugRefresh();
+            if (scheduleRefresh) {
+                self->scheduleHotplugRefresh();
+            }
             emit self->stateChanged();
         });
+    }
+
+    static void onCoreDone(void *data, uint32_t id, int seq) {
+        auto *hp = static_cast<HotplugImpl *>(data);
+        if (!hp) return;
+        if (id == PW_ID_CORE && seq == hp->initialSyncSeq) {
+            hp->initialSyncDone = true;
+        }
     }
 
     static void onRegistryGlobal(void *data, uint32_t id, uint32_t /*permissions*/,
@@ -112,14 +150,14 @@ struct PipeWireController::HotplugImpl {
         entry[QStringLiteral("description")] = desc ? QString::fromUtf8(desc)
                                                     : (nick ? QString::fromUtf8(nick) : entry[QStringLiteral("name")]);
         hp->sinksById.insert(id, entry);
-        hp->notifyHotplug();
+        hp->notifyHotplug(hp->initialSyncDone);
     }
 
     static void onRegistryGlobalRemove(void *data, uint32_t id) {
         auto *hp = static_cast<HotplugImpl *>(data);
         if (!hp) return;
         if (hp->sinksById.remove(id) > 0) {
-            hp->notifyHotplug();
+            hp->notifyHotplug(hp->initialSyncDone);
         }
     }
 
@@ -127,8 +165,10 @@ struct PipeWireController::HotplugImpl {
         auto *hp = static_cast<HotplugImpl *>(data);
         if (!hp) return;
         hp->connected = false;
+        hp->initialSyncDone = false;
+        hp->initialSyncSeq = 0;
         hp->sinksById.clear();
-        hp->notifyHotplug();
+        hp->notifyHotplug(false);
         if (hp->emitter) {
             hp->emitter->post([](PipeWireController *self) {
                 self->scheduleReconnect();
@@ -148,11 +188,9 @@ bool PipeWireController::hasLavfiFilter(const char *filterName) {
 PipeWireController::PipeWireController(QObject *parent)
     : QObject(parent),
       m_arbiter(this),
-      m_lavfiCaps(LavfiCapabilities::probeRuntime()),
       m_hotplug(std::make_unique<HotplugImpl>()),
-      m_sofaPath(probeSystemSofaHrtf()),
+      m_probeState(std::make_shared<ProbeWorkerState>()),
       m_emitter(std::make_shared<SafeEmitter<PipeWireController>>(this)) {
-    pw_init(nullptr, nullptr);
     if (const char *ver = pw_get_library_version()) {
         m_runtimeVersion = QString::fromUtf8(ver);
         m_available = true;
@@ -165,7 +203,6 @@ PipeWireController::PipeWireController(QObject *parent)
     if (inSandbox) {
         m_arbiter.setSandboxed(true, !qEnvironmentVariableIsEmpty("SNAP") ? QStringLiteral("snap") : QStringLiteral("flatpak"));
     }
-    m_arbiter.setMpvClientApiVersion(AudioCapabilityProbe::probeMpvClientApiVersion());
 
     connect(m_arbiter.meterTap(), &AudioMeterTap::meterUpdated, this, &PipeWireController::meterUpdated);
     connect(m_arbiter.reserver(), &AlsaDeviceReserver::stateChanged, this, [this](ReserveDeviceState) {
@@ -187,6 +224,7 @@ PipeWireController::PipeWireController(QObject *parent)
     m_reconnectTimer->setSingleShot(true);
     m_reconnectTimer->setInterval(2000);
     connect(m_reconnectTimer, &QTimer::timeout, this, [this]() {
+        if (!m_audioSubsystemInitialized) return;
         stopHotplugLoop();
         startHotplugLoop();
         if (!m_hotplug || !m_hotplug->connected) {
@@ -198,16 +236,19 @@ PipeWireController::PipeWireController(QObject *parent)
     m_hotplugDebounceTimer->setSingleShot(true);
     m_hotplugDebounceTimer->setInterval(120);
     connect(m_hotplugDebounceTimer, &QTimer::timeout, this, [this]() {
-        m_arbiter.refreshCapabilities();
+        requestAsyncProbe();
     });
 
     publishDspSnapshot();
-    m_arbiter.refreshCapabilities();
-    startHotplugLoop();
 }
 
 PipeWireController::~PipeWireController() {
     m_emitter->invalidate();
+    if (m_probeState) {
+        std::lock_guard<std::mutex> lock(m_probeState->mutex);
+        m_probeState->cancelled = true;
+        m_probeState->pending = false;
+    }
     if (m_reconnectTimer) m_reconnectTimer->stop();
     if (m_hotplugDebounceTimer) m_hotplugDebounceTimer->stop();
     m_arbiter.releaseExclusiveResources();
@@ -215,9 +256,158 @@ PipeWireController::~PipeWireController() {
     m_hotplug.reset();
 }
 
+void PipeWireController::ensureAudioSubsystemInitialized() {
+    if (m_audioSubsystemInitialized) return;
+    m_audioSubsystemInitialized = true;
+    startHotplugLoop();
+    requestAsyncProbe();
+}
+
+void PipeWireController::requestAsyncProbe() {
+    if (!m_probeState) return;
+    const QString appDir = QCoreApplication::instance() ? QCoreApplication::applicationDirPath() : QString();
+    {
+        std::lock_guard<std::mutex> lock(m_probeState->mutex);
+        if (m_probeState->cancelled) return;
+        m_probeState->sandboxed = m_arbiter.isSandboxed();
+        if (m_probeState->appDir.isEmpty() && !appDir.isEmpty()) {
+            m_probeState->appDir = appDir;
+        }
+        ++m_probeState->requestedGen;
+        if (m_probeState->running) {
+            m_probeState->pending = true;
+            return;
+        }
+        m_probeState->running = true;
+        m_probeState->pending = false;
+    }
+
+    auto state = m_probeState;
+    auto emitter = m_emitter;
+    std::thread([state = std::move(state), emitter = std::move(emitter)]() {
+        for (;;) {
+            bool sandboxed = false;
+            bool needStatic = false;
+            QString localAppDir;
+            QString camillaId;
+            uint64_t gen = 0;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (state->cancelled) {
+                    state->running = false;
+                    state->pending = false;
+                    return;
+                }
+                sandboxed = state->sandboxed;
+                needStatic = state->probeStaticDeps;
+                localAppDir = state->appDir;
+                camillaId = state->camillaIdentity;
+                gen = state->requestedGen;
+                state->pending = false;
+            }
+
+            AudioProbeResult result;
+            result.generation = gen;
+            result.capabilities = AudioCapabilityProbe::probeAll(sandboxed);
+
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (state->cancelled) {
+                    state->running = false;
+                    state->pending = false;
+                    return;
+                }
+            }
+
+            result.camilla = CamillaDspManager::probeBinarySnapshot(localAppDir, camillaId, &result.camillaUnchanged);
+
+            if (needStatic) {
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    if (state->cancelled) {
+                        state->running = false;
+                        state->pending = false;
+                        return;
+                    }
+                }
+                result.lavfi = LavfiCapabilities::probeRuntime();
+                result.hasLavfi = true;
+                result.sofaPath = probeSystemSofaHrtf();
+                result.hasSofa = true;
+            }
+
+            bool runAgain = false;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (state->cancelled) {
+                    state->running = false;
+                    state->pending = false;
+                    return;
+                }
+                if (!result.camillaUnchanged) {
+                    state->camillaIdentity = result.camilla.identity;
+                }
+                if (needStatic) {
+                    state->probeStaticDeps = false;
+                }
+                runAgain = state->pending;
+                if (!runAgain) {
+                    state->running = false;
+                }
+            }
+
+            if (emitter) {
+                emitter->post([res = std::move(result)](PipeWireController *self) {
+                    self->applyAsyncProbeResult(res);
+                });
+            }
+
+            if (!runAgain) {
+                return;
+            }
+        }
+    }).detach();
+}
+
+void PipeWireController::applyAsyncProbeResult(const AudioProbeResult &result) {
+    QString prevAf;
+    if (m_playbackActive) {
+        prevAf = m_arbiter.dspPipeline()->compileForMpv(m_streamSpec, m_lavfiCaps).mpvAf;
+    }
+
+    bool dspInputsChanged = false;
+    if (result.hasLavfi) {
+        m_lavfiCaps = result.lavfi;
+        dspInputsChanged = true;
+    }
+    if (result.hasSofa && m_sofaPath != result.sofaPath) {
+        m_sofaPath = result.sofaPath;
+        publishDspSnapshot();
+        dspInputsChanged = true;
+    }
+
+    if (!result.camillaUnchanged) {
+        m_arbiter.camillaDsp()->applyBinaryProbeResult(result.camilla);
+    }
+    m_arbiter.setCapabilities(result.capabilities);
+    m_initialProbeCompleted = true;
+
+    if (m_playbackActive && dspInputsChanged) {
+        const QString newAf = m_arbiter.dspPipeline()->compileForMpv(m_streamSpec, m_lavfiCaps).mpvAf;
+        if (newAf != prevAf) {
+            emit audioConfigChanged();
+        }
+    }
+    emit capabilitiesProbed();
+}
+
 void PipeWireController::startHotplugLoop() {
     if (!m_hotplug) return;
+    static std::once_flag pwInitOnce;
+    std::call_once(pwInitOnce, []() { pw_init(nullptr, nullptr); });
     m_hotplug->emitter = m_emitter;
+    m_hotplug->initialSyncDone = false;
+    m_hotplug->initialSyncSeq = 0;
     m_hotplug->loop = pw_thread_loop_new("luma-pw-hotplug", nullptr);
     if (!m_hotplug->loop) {
         scheduleReconnect();
@@ -239,6 +429,7 @@ void PipeWireController::startHotplugLoop() {
     static const pw_core_events kCoreEvents = []() {
         pw_core_events ev{};
         ev.version = PW_VERSION_CORE_EVENTS;
+        ev.done = &HotplugImpl::onCoreDone;
         ev.error = &HotplugImpl::onCoreError;
         return ev;
     }();
@@ -253,6 +444,7 @@ void PipeWireController::startHotplugLoop() {
         return ev;
     }();
     pw_registry_add_listener(m_hotplug->registry, &m_hotplug->registryListener, &kRegistryEvents, m_hotplug.get());
+    m_hotplug->initialSyncSeq = pw_core_sync(m_hotplug->core, PW_ID_CORE, 0);
 
     m_hotplug->connected = true;
     if (pw_thread_loop_start(m_hotplug->loop) < 0) {
@@ -380,8 +572,11 @@ bool PipeWireController::sofaHrtfAvailable() const {
 }
 
 void PipeWireController::applyEnvironment(const EnvironmentCapabilities &env) {
+    const bool wasSandboxed = m_arbiter.isSandboxed();
     m_arbiter.applyEnvironment(env);
-    m_arbiter.refreshCapabilities();
+    if (m_audioSubsystemInitialized && wasSandboxed != m_arbiter.isSandboxed()) {
+        requestAsyncProbe();
+    }
     emit stateChanged();
 }
 
@@ -394,6 +589,7 @@ AudioRoutePlan PipeWireController::planCurrentRoute() const {
 }
 
 AudioRoutePlan PipeWireController::activateCurrentRoute() {
+    ensureAudioSubsystemInitialized();
     publishDspSnapshot();
     const AudioRoutePlan plan = m_arbiter.activateRoute(m_streamSpec);
     emit stateChanged();
@@ -401,6 +597,7 @@ AudioRoutePlan PipeWireController::activateCurrentRoute() {
 }
 
 DspCompileResult PipeWireController::compileCurrentDsp() const {
+    const_cast<PipeWireController *>(this)->ensureAudioSubsystemInitialized();
     if (m_arbiter.camillaDsp()->isActive()) {
         // Avoid double-DSP when managed CamillaDSP owns the processing chain
         DspCompileResult empty;
@@ -417,6 +614,9 @@ QJsonObject PipeWireController::audioTelemetryJson() const {
 }
 
 void PipeWireController::setPlaybackActive(bool active) {
+    if (active) {
+        ensureAudioSubsystemInitialized();
+    }
     if (m_playbackActive == active) return;
     m_playbackActive = active;
     m_arbiter.notifyPlaybackState(active);
@@ -440,6 +640,10 @@ void PipeWireController::setSpectrumActive(bool active) {
 }
 
 void PipeWireController::refreshSinks() {
+    if (!m_audioSubsystemInitialized) {
+        ensureAudioSubsystemInitialized();
+        return;
+    }
     if (!m_hotplug || !m_hotplug->loop || !m_hotplug->core) {
         startHotplugLoop();
     } else {
@@ -447,7 +651,7 @@ void PipeWireController::refreshSinks() {
         pw_core_sync(m_hotplug->core, PW_ID_CORE, 0);
         pw_thread_loop_unlock(m_hotplug->loop);
     }
-    m_arbiter.refreshCapabilities();
+    requestAsyncProbe();
 }
 
 void PipeWireController::setPassthroughEnabled(bool enabled) {

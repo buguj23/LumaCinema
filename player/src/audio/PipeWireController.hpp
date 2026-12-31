@@ -40,7 +40,7 @@ class PipeWireController : public QObject {
     Q_PROPERTY(bool loudnormEnabled READ loudnormEnabled WRITE setLoudnormEnabled NOTIFY stateChanged)
     Q_PROPERTY(bool soxrEnabled READ soxrEnabled WRITE setSoxrEnabled NOTIFY stateChanged)
     Q_PROPERTY(QString selectedSink READ selectedSink WRITE setSelectedSink NOTIFY stateChanged)
-    Q_PROPERTY(bool sofaHrtfAvailable READ sofaHrtfAvailable CONSTANT)
+    Q_PROPERTY(bool sofaHrtfAvailable READ sofaHrtfAvailable NOTIFY stateChanged)
 
     // ADR-002: Managed CamillaDSP sidecar QML status & control
     Q_PROPERTY(bool camillaDspAvailable READ camillaDspAvailable NOTIFY stateChanged)
@@ -111,10 +111,14 @@ public:
     Q_INVOKABLE void setPlaybackActive(bool active);
     Q_INVOKABLE void setSpectrumEnabled(bool enabled);
     Q_INVOKABLE void setSpectrumActive(bool active);
+    Q_INVOKABLE void ensureAudioSubsystemInitialized();
     Q_INVOKABLE void refreshSinks();
     Q_INVOKABLE bool loadAutoEqText(const QString &autoEqText);
     Q_INVOKABLE bool loadFirImpulseFile(const QString &wavPath);
     Q_INVOKABLE void clearCustomDsp();
+
+    bool audioSubsystemInitialized() const { return m_audioSubsystemInitialized; }
+    bool audioProbeReady() const { return m_initialProbeCompleted; }
 
     // --- Backward-compatible mpv option builders (now backed by AudioDspPipeline + AudioOutputArbiter) ---
     QString buildMpvAudioFilter() const;
@@ -149,13 +153,18 @@ signals:
     void spectrumEnabledChanged();
     void spectrumActiveChanged();
     void meterUpdated();
+    void capabilitiesProbed();
 
 private:
     struct HotplugImpl;
+    struct ProbeWorkerState;
+    struct AudioProbeResult;
     void startHotplugLoop();
     void stopHotplugLoop();
     void scheduleReconnect();
     void scheduleHotplugRefresh();
+    void requestAsyncProbe();
+    void applyAsyncProbeResult(const AudioProbeResult &result);
     void publishDspSnapshot();
     void syncDeviceListsFromArbiter();
 
@@ -189,7 +198,10 @@ private:
 
     bool m_playbackActive = false;
     bool m_spectrumActive = false;
+    bool m_audioSubsystemInitialized = false;
+    bool m_initialProbeCompleted = false;
 
+    std::shared_ptr<ProbeWorkerState> m_probeState;
     std::shared_ptr<SafeEmitter<PipeWireController>> m_emitter;
 };
 

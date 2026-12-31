@@ -37,6 +37,9 @@ public:
     void setSandboxed(bool sandboxed, const QString &sandboxName = QString());
     void applyEnvironment(const EnvironmentCapabilities &env) {
         setSandboxed(env.isSandboxed(), sandboxKindToString(env.sandboxKind));
+        if (env.hasPipeWireSocket && !m_caps.pipewireAvailable) {
+            m_caps.pipewireAvailable = true;
+        }
     }
     bool isSandboxed() const { return m_sandboxed; }
 

@@ -46,6 +46,7 @@
 #include <QStandardPaths>
 #include <QSurfaceFormat>
 #include <QTimer>
+#include <functional>
 #include <QVariantMap>
 #include <qqml.h>
 
@@ -886,15 +887,34 @@ int main(int argc, char *argv[]) {
     // =========================================================================
     if (selfTestMode) {
         vulkan.ensureInitialized();
-        pipewire.refreshSinks();
+        pipewire.ensureAudioSubsystemInitialized();
         if (!selfTestUnmute) {
             player.setMuted(true);
             player.setVolume(0.0);
         }
 
         auto finalized = std::make_shared<bool>(false);
-        auto finishSelfTest = [&, finalized](int forcedExitCode) {
+        auto deferredForAudio = std::make_shared<bool>(false);
+        auto finishSelfTestFn = std::make_shared<std::function<void(int)>>();
+        *finishSelfTestFn = [&, finalized, deferredForAudio, finishSelfTestFn](int forcedExitCode) {
             if (*finalized) return;
+            if (forcedExitCode != 3 && !pipewire.audioProbeReady() && !*deferredForAudio) {
+                *deferredForAudio = true;
+                auto conn = std::make_shared<QMetaObject::Connection>();
+                *conn = QObject::connect(
+                    &pipewire,
+                    &luma::PipeWireController::capabilitiesProbed,
+                    &app,
+                    [finishSelfTestFn, forcedExitCode, conn]() {
+                        QObject::disconnect(*conn);
+                        (*finishSelfTestFn)(forcedExitCode);
+                    });
+                QTimer::singleShot(1500, &app, [finishSelfTestFn, forcedExitCode, conn]() {
+                    QObject::disconnect(*conn);
+                    (*finishSelfTestFn)(forcedExitCode);
+                });
+                return;
+            }
             *finalized = true;
 
             const auto rep = buildFullReport();
@@ -922,6 +942,9 @@ int main(int argc, char *argv[]) {
             }
             player.stop();
             QCoreApplication::exit(exitCode);
+        };
+        auto finishSelfTest = [finishSelfTestFn](int forcedExitCode) {
+            (*finishSelfTestFn)(forcedExitCode);
         };
 
         // Safety watchdog timeout -> exit 3

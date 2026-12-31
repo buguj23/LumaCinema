@@ -11,7 +11,10 @@ GlassIsland {
     radius: 16
 
     onVisibleChanged: {
-        if (visible) Vulkan.ensureInitialized()
+        if (visible) {
+            Vulkan.ensureInitialized()
+            PipeWire.ensureAudioSubsystemInitialized()
+        }
     }
 
     property string activeTab: "picture" // "picture" | "shaders"
