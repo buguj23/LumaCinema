@@ -23,6 +23,12 @@ BuildRequires:  pkgconfig
 BuildRequires:  cargo >= 1.85
 BuildRequires:  rust >= 1.85
 BuildRequires:  mpv-devel
+BuildRequires:  libplacebo-devel
+BuildRequires:  libass-devel
+BuildRequires:  pkgconfig(libavcodec) >= 60
+BuildRequires:  pkgconfig(libavformat) >= 60
+BuildRequires:  pkgconfig(libavutil) >= 58
+BuildRequires:  pkgconfig(libswresample) >= 4
 BuildRequires:  pipewire-devel
 BuildRequires:  libdrm-devel
 BuildRequires:  wayland-devel
@@ -109,6 +115,7 @@ cmake -S . -B build-rpm -G Ninja \
     -DCMAKE_INSTALL_LIBDIR=%{_libdir} \
     -DBUILD_TESTING=OFF \
     -DLUMA_BUILD_AUDIO_PROBE=ON \
+    -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON \
     -DENABLE_NVOF_PLUGIN=OFF
 cmake --build build-rpm %{?_smp_mflags}
 

@@ -338,10 +338,12 @@ jobs:
         run: python3 tests/test_vector_icons.py
       - name: PipeWire snapshot and update decoder regression tests
         run: python3 tests/test_pipewire_snapshot.py
+      - name: Package compliance verification script unit tests
+        run: python3 tests/test_package_compliance.py
       - name: Real mpv property observation, pause, seek and reconnect
         run: python3 tests/test_mpv_observation.py
       - name: Python & VapourSynth syntax check
-        run: python3 -m py_compile shaders/*.vpy tests/*.py
+        run: python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py
       - name: Shell script lint (shellcheck + bash -n)
         run: |
           bash -n scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
