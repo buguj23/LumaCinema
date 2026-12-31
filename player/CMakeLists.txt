@@ -627,6 +627,11 @@ if(BUILD_TESTING OR LUMA_BUILD_AUDIO_PROBE)
 endif()
 
 if(BUILD_TESTING)
+    add_test(NAME luma_camilladsp_live_reload
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_camilladsp_live_reload.py
+            --driver $<TARGET_FILE:luma_camilladsp_integration>)
+    set_tests_properties(luma_camilladsp_live_reload PROPERTIES TIMEOUT 60)
+
     if(LUMA_HAS_NATIVE_PLACEBO)
         add_executable(luma_native_surface_integration
             tests/native_surface_integration.cpp

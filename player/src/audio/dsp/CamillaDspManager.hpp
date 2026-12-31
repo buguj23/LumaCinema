@@ -60,6 +60,8 @@ struct CamillaDspStatus {
     QString routeSource;
     QString routeTarget;
     bool routeTargetAvailable = false;
+    qint64 sidecarPid = 0;
+    uint64_t liveReloadCount = 0;
 
     QJsonObject toJson() const {
         return QJsonObject{
@@ -81,6 +83,8 @@ struct CamillaDspStatus {
             {QStringLiteral("routeSource"), routeSource},
             {QStringLiteral("routeTarget"), routeTarget},
             {QStringLiteral("routeTargetAvailable"), routeTargetAvailable},
+            {QStringLiteral("pid"), sidecarPid},
+            {QStringLiteral("liveReloadCount"), static_cast<qint64>(liveReloadCount)},
         };
     }
 };
@@ -120,12 +124,18 @@ public:
     // --- Pure deterministic YAML & latency calculators (unit-testable without camilladsp binary!) ---
     static QString generateConfigYaml(const DspConfigSnapshot &dsp, const CamillaBackendConfig &backend);
     static double computeGroupDelayMs(const DspConfigSnapshot &dsp, const CamillaBackendConfig &backend);
+    static uint32_t effectivePlaybackChannels(const DspConfigSnapshot &dsp, const CamillaBackendConfig &backend);
+    static QString buildStructuralDeviceKey(const DspConfigSnapshot &dsp, const CamillaBackendConfig &backend);
+    static QString buildDspPipelineKey(const DspConfigSnapshot &dsp, const CamillaBackendConfig &backend);
+    static bool isPreampOnlyDiff(const DspConfigSnapshot &a, const DspConfigSnapshot &b);
     static QString escapeYamlSingleQuoted(const QString &raw);
     static QString normalizeAlsaFormatV4(const QString &raw);
 
     // --- Managed Sidecar Lifecycle ---
     // Writes YAML atomically (0600) and starts or hot-reloads the managed camilladsp process.
     bool applyAndStart(const DspConfigSnapshot &dsp, const CamillaBackendConfig &backend);
+    // Sends a live CamillaDSP SetVolume command over the active loopback WebSocket.
+    bool setLiveVolume(double volumeDb);
     // Suspends (stops) the sidecar atomically during Bit-Perfect / HBR / DSD modes so it never
     // injects noise or holds ALSA hardware locks.
     void setBypassSuspended(bool suspended);
@@ -141,9 +151,12 @@ public:
     // Returns a non-owning shared_ptr view safe to pass to AudioDspPipeline::setExternalBridge().
     std::shared_ptr<IExternalDspBridge> asExternalBridge();
 
-    // RFC 6455 helpers (exposed for unit tests)
+    // RFC 6455 & CamillaDSP WebSocket command helpers (exposed for unit tests)
     static QByteArray buildWebSocketTextFrame(const QByteArray &payload, const uint8_t maskKey[4]);
     static bool tryParseWebSocketFrame(QByteArray &inBuffer, uint8_t *opcodeOut, QByteArray *payloadOut);
+    static QByteArray buildSetConfigCommand(const QString &yaml);
+    static QByteArray buildSetVolumeCommand(double volumeDb);
+    void handleWsTextMessage(const QByteArray &msg);
 
 signals:
     void statusChanged(const luma::CamillaDspStatus &status);
@@ -154,12 +167,20 @@ private:
     static quint16 pickEphemeralLoopbackPort();
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
     void cleanupConfigFile();
+    bool sendLiveConfigReload(const QString &yaml,
+                              const QString &fullKey,
+                              const QString &structuralKey,
+                              const QString &pipelineKey,
+                              const DspConfigSnapshot &dsp,
+                              double delayMs,
+                              bool delayChanged);
+    void flushPendingLiveReload();
+    void scheduleControlledRestartFallback();
     void startWebSocketConnect();
     void resetWebSocket();
     void sendWebSocketJson(const QByteArray &jsonText);
     void onWsConnected();
     void onWsReadyRead();
-    void handleWsTextMessage(const QByteArray &msg);
     void pollTelemetry();
     void emitStatus();
 
@@ -183,13 +204,31 @@ private:
     QTimer *m_wsRetryTimer = nullptr;
     QTimer *m_pollTimer = nullptr;
     QTimer *m_routeTimer = nullptr;
+    QTimer *m_liveReloadTimer = nullptr;
     QElapsedTimer m_routeElapsed;
+    QElapsedTimer m_lastLiveReloadElapsed;
     CamillaPipeWireRoute m_route;
     QString m_nodePrefix;
     QString m_runningYaml;
+    QString m_runningStructuralKey;
+    QString m_runningPipelineKey;
+    DspConfigSnapshot m_runningDsp;
+    bool m_hasRunningDsp = false;
     QString m_failedYaml;
     QString m_probeIdentity;
     uint64_t m_launchGen = 0;
+
+    bool m_hasPendingLiveReload = false;
+    QString m_pendingLiveYaml;
+    QString m_pendingLiveFullKey;
+    QString m_pendingLiveStructuralKey;
+    QString m_pendingLivePipelineKey;
+    DspConfigSnapshot m_pendingLiveDsp;
+    double m_pendingLiveDelayMs = 0.0;
+    bool m_pendingLiveReloadAck = false;
+    bool m_liveReloadFallbackAttempted = false;
+    bool m_forceRestartNextApply = false;
+    bool m_pendingRestartFallback = false;
 };
 
 } // namespace luma
