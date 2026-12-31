@@ -1192,34 +1192,7 @@ async fn handle_mcp_jsonrpc(
                     let db_c = db.clone();
                     let res = tokio::task::spawn_blocking(
                         move || -> rusqlite::Result<Vec<crate::db::MediaItem>> {
-                            let all = db_c.list_media_with_accent()?;
-                            let seed = if hex.starts_with('#') && hex.len() >= 7 {
-                                hex
-                            } else {
-                                db_c.get_media_accent_by_path(&ref_path).unwrap_or_default()
-                            };
-                            if !seed.starts_with('#') || seed.len() < 7 {
-                                return Ok(Vec::new());
-                            }
-                            let mut scored: Vec<(f64, crate::db::MediaItem)> = all
-                                .into_iter()
-                                .filter(|m| {
-                                    m.path != ref_path
-                                        && m.accent_color.starts_with('#')
-                                        && m.accent_color.len() >= 7
-                                })
-                                .map(|m| {
-                                    let d = scanner::subtitles::oklab_distance_hex(
-                                        &seed,
-                                        &m.accent_color,
-                                    );
-                                    (d, m)
-                                })
-                                .collect();
-                            scored.sort_by(|a, b| {
-                                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                            });
-                            Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
+                            crate::api::find_similar_color_media(&db_c, &ref_path, &hex, limit)
                         },
                     )
                     .await;
@@ -1750,6 +1723,84 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(msg_txt.contains("#1b3a5c") && msg_txt.contains("neon rain"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_curate_by_color_preserves_response_shape_and_ranking() {
+        let dir = std::env::temp_dir().join(format!(
+            "luma_mcp_curate_color_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
+        let td = dir.join("thumbs");
+        let ro = Arc::new(AtomicBool::new(false));
+
+        let items = vec![
+            crate::db::MediaItem {
+                path: "/mcpcolor/ref.mkv".into(),
+                title: "Reference".into(),
+                container: "mkv".into(),
+                folder_root: "/mcpcolor".into(),
+                accent_color: "#d4a853".into(),
+                ..Default::default()
+            },
+            crate::db::MediaItem {
+                path: "/mcpcolor/close.mkv".into(),
+                title: "Close Match".into(),
+                container: "mkv".into(),
+                badges: vec!["4K".into()],
+                genres: vec!["Drama".into()],
+                folder_root: "/mcpcolor".into(),
+                accent_color: "#d5a954".into(),
+                ..Default::default()
+            },
+            crate::db::MediaItem {
+                path: "/mcpcolor/far.mkv".into(),
+                title: "Far Match".into(),
+                container: "mkv".into(),
+                folder_root: "/mcpcolor".into(),
+                accent_color: "#1122aa".into(),
+                ..Default::default()
+            },
+        ];
+        db.batch_sync_folder("/mcpcolor", &items).unwrap();
+
+        let resp = handle_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "curate_by_color",
+                    "arguments": {
+                        "referencePath": "/mcpcolor/ref.mkv",
+                        "limit": 2
+                    }
+                }
+            }),
+            &db,
+            Path::new(""),
+            &td,
+            &ro,
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], false);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        let returned = payload["items"].as_array().unwrap();
+        assert_eq!(returned.len(), 2);
+        assert_eq!(returned[0]["path"], "/mcpcolor/close.mkv");
+        assert_eq!(returned[0]["genres"], json!(["Drama"]));
+        assert_eq!(returned[1]["path"], "/mcpcolor/far.mkv");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

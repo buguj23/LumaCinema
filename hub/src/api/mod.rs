@@ -29,6 +29,95 @@ const REMOTE_SYNC_DEBOUNCE_WINDOW: Duration = Duration::from_secs(5);
 const REMOTE_SYNC_SEEK_DELTA_SEC: f64 = 30.0;
 const MAX_REMOTE_SYNC_TRACKED_KEYS: usize = 512;
 
+#[derive(Debug, Clone, Copy)]
+struct ScoredColorCandidate {
+    distance_sq: f64,
+    scan_order: usize,
+    id: i64,
+}
+
+impl PartialEq for ScoredColorCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.distance_sq.to_bits() == other.distance_sq.to_bits()
+            && self.scan_order == other.scan_order
+            && self.id == other.id
+    }
+}
+
+impl Eq for ScoredColorCandidate {}
+
+impl PartialOrd for ScoredColorCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScoredColorCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Max-heap ordering: the worst candidate (largest squared distance, or later
+        // scan_order on ties to preserve stable `is_extra ASC, id DESC` tie-breaking)
+        // sits at the heap root so we can evict it in O(log K).
+        self.distance_sq
+            .total_cmp(&other.distance_sq)
+            .then_with(|| self.scan_order.cmp(&other.scan_order))
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+/// Shared top-K Oklab color similarity lookup used by both JSON-RPC `library.similar_color`
+/// and MCP `curate_by_color`.
+///
+/// Parses the seed color to Oklab once, streams narrow `(id, path, accent_color)` tuples from
+/// the covering index, tracks at most `limit` winners in a bounded `BinaryHeap` (`O(N log K)`
+/// time, `O(K)` memory), and hydrates only the final winning rows by primary key.
+pub(crate) fn find_similar_color_media(
+    db: &LibraryDb,
+    target_path: &str,
+    target_hex: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<crate::db::MediaItem>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let seed_hex = if target_hex.starts_with('#') && target_hex.len() >= 7 {
+        target_hex.to_string()
+    } else {
+        db.get_media_accent_by_path(target_path).unwrap_or_default()
+    };
+    if !seed_hex.starts_with('#') || seed_hex.len() < 7 {
+        return Ok(Vec::new());
+    }
+
+    let seed_oklab = scanner::hex_to_oklab_pub(&seed_hex);
+    let mut heap: std::collections::BinaryHeap<ScoredColorCandidate> =
+        std::collections::BinaryHeap::with_capacity(limit);
+    let mut scan_order: usize = 0;
+
+    db.for_each_accent_candidate(|id, path, accent_color| {
+        if path == target_path || !accent_color.starts_with('#') || accent_color.len() < 7 {
+            return;
+        }
+        let distance_sq = scanner::subtitles::oklab_distance_sq_from_seed(seed_oklab, accent_color);
+        let candidate = ScoredColorCandidate {
+            distance_sq,
+            scan_order,
+            id,
+        };
+        scan_order += 1;
+
+        if heap.len() < limit {
+            heap.push(candidate);
+        } else if let Some(mut worst) = heap.peek_mut()
+            && candidate < *worst
+        {
+            *worst = candidate;
+        }
+    })?;
+
+    let winner_ids: Vec<i64> = heap.into_sorted_vec().into_iter().map(|c| c.id).collect();
+    db.hydrate_media_by_ids(&winner_ids)
+}
+
 #[derive(Debug, Clone)]
 struct RemoteSyncDebounceEntry {
     last_sent_at: std::time::Instant,
@@ -2158,32 +2247,7 @@ async fn dispatch_rpc_value(
             let db_c = db.clone();
             let res = tokio::task::spawn_blocking(
                 move || -> rusqlite::Result<Vec<crate::db::MediaItem>> {
-                    let all = db_c.list_media_with_accent()?;
-                    let seed_hex = if target_hex.starts_with('#') && target_hex.len() >= 7 {
-                        target_hex
-                    } else {
-                        db_c.get_media_accent_by_path(&target_path)
-                            .unwrap_or_default()
-                    };
-                    if !seed_hex.starts_with('#') || seed_hex.len() < 7 {
-                        return Ok(Vec::new());
-                    }
-                    let mut scored: Vec<(f64, crate::db::MediaItem)> = all
-                        .into_iter()
-                        .filter(|m| {
-                            m.path != target_path
-                                && m.accent_color.starts_with('#')
-                                && m.accent_color.len() >= 7
-                        })
-                        .map(|m| {
-                            let d =
-                                scanner::subtitles::oklab_distance_hex(&seed_hex, &m.accent_color);
-                            (d, m)
-                        })
-                        .collect();
-                    scored
-                        .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                    Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
+                    find_similar_color_media(&db_c, &target_path, &target_hex, limit)
                 },
             )
             .await;
@@ -6208,5 +6272,273 @@ mod tests {
         jf_srv.abort();
         hang_srv.abort();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn baseline_similar_color(
+        db: &LibraryDb,
+        target_path: &str,
+        target_hex: &str,
+        limit: usize,
+    ) -> Vec<crate::db::MediaItem> {
+        let all = db.list_media_with_accent().unwrap();
+        let seed_hex = if target_hex.starts_with('#') && target_hex.len() >= 7 {
+            target_hex.to_string()
+        } else {
+            db.get_media_accent_by_path(target_path).unwrap_or_default()
+        };
+        if !seed_hex.starts_with('#') || seed_hex.len() < 7 {
+            return Vec::new();
+        }
+        let mut scored: Vec<(f64, crate::db::MediaItem)> = all
+            .into_iter()
+            .filter(|m| {
+                m.path != target_path
+                    && m.accent_color.starts_with('#')
+                    && m.accent_color.len() >= 7
+            })
+            .map(|m| {
+                let d = scanner::subtitles::oklab_distance_hex(&seed_hex, &m.accent_color);
+                (d, m)
+            })
+            .collect();
+        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.into_iter().take(limit).map(|(_, m)| m).collect()
+    }
+
+    #[tokio::test]
+    async fn similar_color_topk_matches_baseline_and_skips_discarded_hydration() {
+        let dir = std::env::temp_dir().join(format!(
+            "luma_similar_color_topk_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
+        let td = dir.join("thumbs");
+        let mcp = McpRuntimeInfo {
+            endpoint: "http://127.0.0.1:0/mcp".into(),
+            token_path: dir.join("tok").to_string_lossy().into(),
+            token: "test-tok".into(),
+            read_only: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Seed 1,250 local accented items including intentional color ties, extras,
+        // and rich JSON columns (badges, genres, actors) to exercise tie-breaking and hydration.
+        let mut items = Vec::with_capacity(1250);
+        for i in 0..1250usize {
+            let color = match i {
+                // Exact seed color ties across normal films and an extra
+                12 | 417 | 999 => "#d4a853".to_string(),
+                // Near-seed ties
+                50 | 750 => "#d5a954".to_string(),
+                // Seed reference film itself
+                600 => "#d4a853".to_string(),
+                _ => {
+                    let r = ((i * 53 + 17) % 256) as u8;
+                    let g = ((i * 97 + 41) % 256) as u8;
+                    let b = ((i * 131 + 73) % 256) as u8;
+                    format!("#{r:02x}{g:02x}{b:02x}")
+                }
+            };
+            items.push(crate::db::MediaItem {
+                path: format!("/colorlib/film_{i:04}.mkv"),
+                title: format!("Color Film {i:04}"),
+                year: Some(1970 + (i % 55) as i32),
+                container: "mkv".into(),
+                badges: vec!["4K".into(), "HDR10".into(), "FLAC".into()],
+                genres: vec!["Drama".into(), "Mystery".into()],
+                actors: vec!["Lead One".into(), "Lead Two".into()],
+                overview: format!("Detailed synopsis for film {i:04}"),
+                size_bytes: 1_000_000 + i as i64,
+                folder_root: "/colorlib".into(),
+                is_extra: i == 999 || i % 37 == 0,
+                accent_color: color,
+                ..Default::default()
+            });
+        }
+        db.batch_sync_folder("/colorlib", &items).unwrap();
+
+        // Add remote accented item that must never appear in results
+        db.batch_sync_folder(
+            "__remote__",
+            &[crate::db::MediaItem {
+                path: "http://remote.example/exact.mkv".into(),
+                title: "Remote Exact".into(),
+                container: "mkv".into(),
+                folder_root: "__remote__".into(),
+                accent_color: "#d4a853".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        let ref_path = "/colorlib/film_0600.mkv";
+
+        // 1. Compare top-5 and top-24 by explicit hex and by reference path against baseline
+        for (path_arg, hex_arg, limit) in [
+            (ref_path, "#d4a853", 5usize),
+            (ref_path, "", 5usize),
+            ("", "#3388cc", 24usize),
+            (ref_path, "#d4a853", 24usize),
+        ] {
+            let expected = baseline_similar_color(&db, path_arg, hex_arg, limit);
+
+            crate::db::reset_map_media_row_calls();
+            let actual = find_similar_color_media(&db, path_arg, hex_arg, limit).unwrap();
+            let hydrated_rows = crate::db::map_media_row_calls();
+
+            assert_eq!(
+                hydrated_rows,
+                actual.len(),
+                "discarded candidate rows must never be passed through map_media_row"
+            );
+            assert_eq!(actual.len(), expected.len());
+            let actual_ids: Vec<i64> = actual.iter().map(|m| m.id).collect();
+            let expected_ids: Vec<i64> = expected.iter().map(|m| m.id).collect();
+            assert_eq!(
+                actual_ids, expected_ids,
+                "top-K ranking/tie-breaking diverged for path={path_arg:?} hex={hex_arg:?} limit={limit}"
+            );
+            for (a, e) in actual.iter().zip(expected.iter()) {
+                assert_eq!(a.path, e.path);
+                assert_eq!(a.accent_color, e.accent_color);
+                assert_eq!(a.badges, e.badges);
+                assert_eq!(a.genres, e.genres);
+                assert_eq!(a.actors, e.actors);
+            }
+        }
+
+        // 2. Verify JSON-RPC `library.similar_color` response shape & exact parity
+        let expected_rpc = baseline_similar_color(&db, ref_path, "#d4a853", 5);
+        let rpc = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "library.similar_color",
+                "params": { "path": ref_path, "hex": "#d4a853", "limit": 5 }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(rpc["result"]["ok"], true);
+        let rpc_items = rpc["result"]["items"].as_array().unwrap();
+        assert_eq!(rpc_items.len(), 5);
+        for (got, exp) in rpc_items.iter().zip(expected_rpc.iter()) {
+            assert_eq!(got["id"], exp.id);
+            assert_eq!(got["path"], exp.path);
+            assert_eq!(got["accentColor"], exp.accent_color);
+        }
+
+        // 3. Invalid seed returns empty without scanning/hydrating any rows
+        crate::db::reset_map_media_row_calls();
+        let empty = find_similar_color_media(&db, "/missing.mkv", "invalid", 5).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(crate::db::map_media_row_calls(), 0);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "performance benchmark run manually with --release -- --ignored --nocapture"]
+    fn bench_similar_color_10k_before_vs_after() {
+        let dir = std::env::temp_dir().join(format!(
+            "luma_similar_color_bench10k_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = LibraryDb::open(&dir.join("bench10k.db")).unwrap();
+
+        let mut items = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            let r = ((i * 37 + 13) % 256) as u8;
+            let g = ((i * 73 + 29) % 256) as u8;
+            let b = ((i * 109 + 59) % 256) as u8;
+            items.push(crate::db::MediaItem {
+                path: format!("/bench10k/movie_{i:05}.mkv"),
+                title: format!("Benchmark Cinema Title {i:05}"),
+                year: Some(1960 + (i % 66) as i32),
+                container: "mkv".into(),
+                badges: vec![
+                    "4K".into(),
+                    "DV".into(),
+                    "HDR10+".into(),
+                    "ATMOS".into(),
+                    "HEVC".into(),
+                ],
+                genres: vec!["Drama".into(), "Thriller".into(), "Sci-Fi".into()],
+                actors: vec![
+                    "Actor Alpha".into(),
+                    "Actor Beta".into(),
+                    "Actor Gamma".into(),
+                    "Actor Delta".into(),
+                ],
+                director: format!("Director {:03}", i % 200),
+                studio: format!("Studio {:02}", i % 50),
+                overview: format!(
+                    "An atmospheric feature film exploring memory, light, and color in chapter {i:05} with rich archival restoration notes."
+                ),
+                size_bytes: 25_000_000_000 + i as i64,
+                folder_root: "/bench10k".into(),
+                accent_color: format!("#{r:02x}{g:02x}{b:02x}"),
+                ..Default::default()
+            });
+        }
+        db.batch_sync_folder("/bench10k", &items).unwrap();
+
+        let ref_path = "/bench10k/movie_04200.mkv";
+        let seed_hex = "#d4a853";
+        let limit = 5usize;
+        let iters = 30usize;
+
+        // Warmup & parity check
+        let exp = baseline_similar_color(&db, ref_path, seed_hex, limit);
+        let got = find_similar_color_media(&db, ref_path, seed_hex, limit).unwrap();
+        assert_eq!(
+            exp.iter().map(|m| m.id).collect::<Vec<_>>(),
+            got.iter().map(|m| m.id).collect::<Vec<_>>()
+        );
+
+        let mut before_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let res = baseline_similar_color(&db, ref_path, seed_hex, limit);
+            std::hint::black_box(&res);
+            before_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut after_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let res = find_similar_color_media(&db, ref_path, seed_hex, limit).unwrap();
+            std::hint::black_box(&res);
+            after_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        before_ms.sort_by(|a, b| a.total_cmp(b));
+        after_ms.sort_by(|a, b| a.total_cmp(b));
+        let before_med = before_ms[iters / 2];
+        let after_med = after_ms[iters / 2];
+        let before_mean = before_ms.iter().sum::<f64>() / iters as f64;
+        let after_mean = after_ms.iter().sum::<f64>() / iters as f64;
+        println!(
+            "BENCH_10K_LIMIT_{limit}: before_median={before_med:.2}ms before_mean={before_mean:.2}ms | after_median={after_med:.2}ms after_mean={after_mean:.2}ms | speedup={:.2}x",
+            before_med / after_med
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

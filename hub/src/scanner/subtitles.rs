@@ -681,11 +681,22 @@ pub fn extract_palette_5_from_rgb(rgb: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Squared perceptual Oklab Euclidean distance from a precomputed seed `(L, a, b)`
+/// to a candidate `#rrggbb` hex color. Avoids re-parsing the invariant seed color
+/// per row and omits the monotonic `sqrt` when only relative ranking is needed.
+pub fn oklab_distance_sq_from_seed(seed: (f64, f64, f64), candidate_hex: &str) -> f64 {
+    let (l2, a2, b2) = super::hex_to_oklab_pub(candidate_hex);
+    let dl = seed.0 - l2;
+    let da = seed.1 - a2;
+    let db = seed.2 - b2;
+    dl * dl + da * da + db * db
+}
+
 /// Perceptual Oklab Euclidean distance between two `#rrggbb` hex colors.
+#[allow(dead_code)]
 pub fn oklab_distance_hex(hex1: &str, hex2: &str) -> f64 {
-    let (l1, a1, b1) = super::hex_to_oklab_pub(hex1);
-    let (l2, a2, b2) = super::hex_to_oklab_pub(hex2);
-    ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt()
+    let seed = super::hex_to_oklab_pub(hex1);
+    oklab_distance_sq_from_seed(seed, hex2).sqrt()
 }
 
 #[cfg(test)]
@@ -775,5 +786,23 @@ mod tests {
         assert_eq!(pal.len(), 5);
         assert!(pal.iter().all(|c| c.starts_with('#') && c.len() == 7));
         assert!(oklab_distance_hex(&pal[0], &pal[4]) > 0.3);
+    }
+
+    #[test]
+    fn oklab_distance_sq_from_seed_matches_squared_oklab_distance_hex() {
+        let seed_hex = "#d4a853";
+        let seed = super::super::hex_to_oklab_pub(seed_hex);
+        for candidate in [
+            "#d4a853", "#d5a954", "#112233", "#ff0055", "#000000", "#ffffff",
+        ] {
+            let d_sq = oklab_distance_sq_from_seed(seed, candidate);
+            let d = oklab_distance_hex(seed_hex, candidate);
+            assert!(
+                (d_sq.sqrt() - d).abs() < 1e-12,
+                "mismatch for {candidate}: d_sq.sqrt()={} vs d={}",
+                d_sq.sqrt(),
+                d
+            );
+        }
     }
 }
