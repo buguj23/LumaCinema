@@ -21,6 +21,8 @@ depends=(
   'qt6-shadertools'
   'qt6-wayland'
   'mpv'
+  'libplacebo'
+  'libass'
   'pipewire'
   'alsa-lib'
   'vulkan-icd-loader'
@@ -87,6 +89,7 @@ build() {
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DBUILD_TESTING=OFF \
     -DLUMA_BUILD_AUDIO_PROBE=ON \
+    -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON \
     -DENABLE_NVOF_PLUGIN=ON
   cmake --build "${srcdir}/build"
 }

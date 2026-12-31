@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""Verify installed or extracted LumaCinema package trees for native engine and licensing compliance."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+
+DEFAULT_EXPECTED_LICENSE = "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later"
+HELPER_LIB_NAME = "libluma-placebo-libav.so.1"
+METAINFO_REL_PATH = Path("usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml")
+REQUIRED_CAMILLADSP_NOTICES = (
+    "LICENSE_MPL2.0.txt",
+    "LICENSE_GLPv3.txt",
+    "SOURCE.txt",
+)
+DEFAULT_CAMILLADSP_BIN_PATHS = (
+    Path("usr/libexec/lumacinema/luma-camilladsp"),
+    Path("usr/lib/lumacinema/luma-camilladsp"),
+    Path("usr/lib64/lumacinema/luma-camilladsp"),
+)
+DEFAULT_CAMILLADSP_NOTICE_DIRS = (
+    Path("usr/share/doc/lumacinema/camilladsp"),
+    Path("usr/share/licenses/lumacinema/camilladsp"),
+)
+
+
+class ComplianceError(RuntimeError):
+    """Raised when a packaged artifact fails compliance verification."""
+
+
+def resolve_under_root(root: Path, candidate: str | Path) -> Path:
+    """Resolve candidate inside root without accidentally escaping an extracted tree."""
+    root_resolved = root.resolve()
+    path = Path(candidate)
+    if path.is_absolute():
+        try:
+            path.relative_to(root_resolved)
+            return path
+        except ValueError:
+            return root_resolved / path.relative_to("/")
+    return root_resolved / path
+
+
+def find_helper_lib(root: Path, explicit: str | Path | None = None) -> Path:
+    """Locate libluma-placebo-libav.so.1 under root."""
+    root_resolved = root.resolve()
+    if explicit is not None:
+        candidate = resolve_under_root(root_resolved, explicit)
+        if not candidate.exists() and not candidate.is_symlink():
+            raise ComplianceError(f"Missing native engine helper library: {candidate}")
+        return candidate
+
+    candidates = [
+        root_resolved / "usr/lib/lumacinema" / HELPER_LIB_NAME,
+        root_resolved / "usr/lib64/lumacinema" / HELPER_LIB_NAME,
+    ]
+    usr_lib = root_resolved / "usr/lib"
+    if usr_lib.is_dir():
+        candidates.extend(sorted(usr_lib.glob(f"*/lumacinema/{HELPER_LIB_NAME}")))
+
+    for candidate in candidates:
+        if candidate.exists() or candidate.is_symlink():
+            return candidate
+
+    raise ComplianceError(
+        f"Missing native engine helper library {HELPER_LIB_NAME} under {root_resolved}"
+    )
+
+
+def verify_helper_lib(root: Path, explicit: str | Path | None = None) -> Path:
+    """Verify libluma-placebo-libav.so.1 exists, resolves to a non-empty ELF file."""
+    helper_path = find_helper_lib(root, explicit=explicit)
+    try:
+        resolved = helper_path.resolve(strict=True)
+    except OSError as exc:
+        raise ComplianceError(
+            f"Native engine helper library is a broken symlink: {helper_path} ({exc})"
+        ) from exc
+
+    if not resolved.is_file():
+        raise ComplianceError(
+            f"Native engine helper library is not a regular file: {resolved}"
+        )
+
+    size = resolved.stat().st_size
+    if size <= 0:
+        raise ComplianceError(f"Native engine helper library is empty: {resolved}")
+
+    with resolved.open("rb") as fh:
+        magic = fh.read(4)
+    if magic != b"\x7fELF":
+        raise ComplianceError(
+            f"Native engine helper library is not a valid ELF binary: {resolved}"
+        )
+
+    return helper_path
+
+
+def find_camilladsp_bin(root: Path, explicit: str | Path | None = None) -> Path:
+    """Locate luma-camilladsp binary under root."""
+    root_resolved = root.resolve()
+    if explicit is not None:
+        candidate = resolve_under_root(root_resolved, explicit)
+        if not candidate.exists():
+            raise ComplianceError(f"Missing CamillaDSP binary: {candidate}")
+        return candidate
+
+    for rel in DEFAULT_CAMILLADSP_BIN_PATHS:
+        candidate = root_resolved / rel
+        if candidate.exists():
+            return candidate
+
+    raise ComplianceError(
+        f"Missing CamillaDSP binary under {root_resolved} "
+        f"(checked {', '.join(str(p) for p in DEFAULT_CAMILLADSP_BIN_PATHS)})"
+    )
+
+
+def verify_camilladsp_binary(
+    root: Path,
+    expected_version: str,
+    explicit_bin: str | Path | None = None,
+    ld_library_path: str | None = None,
+) -> tuple[Path, str]:
+    """Verify luma-camilladsp is executable and its --version matches expected_version."""
+    if not expected_version:
+        raise ComplianceError(
+            "Expected CamillaDSP version must be specified via --camilladsp-version "
+            "or CAMILLADSP_REPORTED_VERSION"
+        )
+
+    bin_path = find_camilladsp_bin(root, explicit=explicit_bin)
+    if not bin_path.is_file():
+        raise ComplianceError(f"CamillaDSP binary is not a regular file: {bin_path}")
+    if not os.access(bin_path, os.X_OK):
+        raise ComplianceError(f"CamillaDSP binary is not executable: {bin_path}")
+
+    env = os.environ.copy()
+    if ld_library_path:
+        existing = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = (
+            f"{ld_library_path}:{existing}" if existing else ld_library_path
+        )
+
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ComplianceError(
+            f"Failed to execute {bin_path} --version: {exc}"
+        ) from exc
+
+    if proc.returncode != 0:
+        raise ComplianceError(
+            f"{bin_path} --version exited with status {proc.returncode}: "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+
+    reported = proc.stdout.strip()
+    if expected_version not in reported:
+        raise ComplianceError(
+            f"{bin_path} --version reported {reported!r}, expected substring "
+            f"{expected_version!r}"
+        )
+
+    return bin_path, reported
+
+
+def find_camilladsp_notice_dir(root: Path, explicit: str | Path | None = None) -> Path:
+    """Locate the CamillaDSP notice directory under root."""
+    root_resolved = root.resolve()
+    if explicit is not None:
+        candidate = resolve_under_root(root_resolved, explicit)
+        if not candidate.is_dir():
+            raise ComplianceError(f"Missing CamillaDSP notice directory: {candidate}")
+        return candidate
+
+    for rel in DEFAULT_CAMILLADSP_NOTICE_DIRS:
+        candidate = root_resolved / rel
+        if candidate.is_dir():
+            return candidate
+
+    raise ComplianceError(
+        f"Missing CamillaDSP notice directory under {root_resolved} "
+        f"(checked {', '.join(str(p) for p in DEFAULT_CAMILLADSP_NOTICE_DIRS)})"
+    )
+
+
+def verify_camilladsp_notices(
+    root: Path,
+    expected_commit: str,
+    expected_version: str,
+    explicit_dir: str | Path | None = None,
+) -> Path:
+    """Verify mandatory CamillaDSP license and source notice files."""
+    if not expected_commit:
+        raise ComplianceError(
+            "Expected CamillaDSP commit must be specified via --camilladsp-commit "
+            "or CAMILLADSP_COMMIT"
+        )
+    if not expected_version:
+        raise ComplianceError(
+            "Expected CamillaDSP version must be specified via --camilladsp-version "
+            "or CAMILLADSP_REPORTED_VERSION"
+        )
+
+    notice_dir = find_camilladsp_notice_dir(root, explicit=explicit_dir)
+    for filename in REQUIRED_CAMILLADSP_NOTICES:
+        notice_path = notice_dir / filename
+        if not notice_path.is_file():
+            raise ComplianceError(f"Missing mandatory CamillaDSP notice: {notice_path}")
+        content = notice_path.read_text(encoding="utf-8")
+        if not content.strip():
+            raise ComplianceError(f"Empty mandatory CamillaDSP notice: {notice_path}")
+
+    source_path = notice_dir / "SOURCE.txt"
+    source_text = source_path.read_text(encoding="utf-8")
+    if expected_commit not in source_text:
+        raise ComplianceError(
+            f"{source_path} does not contain expected CamillaDSP commit {expected_commit!r}"
+        )
+    if expected_version not in source_text:
+        raise ComplianceError(
+            f"{source_path} does not contain expected CamillaDSP version {expected_version!r}"
+        )
+
+    return notice_dir
+
+
+def verify_metainfo(
+    root: Path,
+    expected_license: str = DEFAULT_EXPECTED_LICENSE,
+    explicit_metainfo: str | Path | None = None,
+) -> Path:
+    """Verify AppStream metainfo.xml declares the expected license fields."""
+    root_resolved = root.resolve()
+    metainfo_path = (
+        resolve_under_root(root_resolved, explicit_metainfo)
+        if explicit_metainfo is not None
+        else root_resolved / METAINFO_REL_PATH
+    )
+    if not metainfo_path.is_file():
+        raise ComplianceError(f"Missing AppStream metainfo file: {metainfo_path}")
+
+    try:
+        tree = ET.parse(metainfo_path)
+    except ET.ParseError as exc:
+        raise ComplianceError(
+            f"Malformed AppStream metainfo XML in {metainfo_path}: {exc}"
+        ) from exc
+
+    component = tree.getroot()
+    metadata_el = component.find("metadata_license")
+    if metadata_el is None or not (metadata_el.text or "").strip():
+        raise ComplianceError(
+            f"Missing or empty <metadata_license> in {metainfo_path}"
+        )
+
+    project_el = component.find("project_license")
+    if project_el is None or not (project_el.text or "").strip():
+        raise ComplianceError(
+            f"Missing or empty <project_license> in {metainfo_path}"
+        )
+
+    actual_license = project_el.text.strip()
+    if actual_license != expected_license:
+        raise ComplianceError(
+            f"Unexpected <project_license> in {metainfo_path}: "
+            f"got {actual_license!r}, expected {expected_license!r}"
+        )
+
+    return metainfo_path
+
+
+def verify_package_tree(
+    root: Path,
+    *,
+    camilladsp_version: str,
+    camilladsp_commit: str,
+    expected_license: str = DEFAULT_EXPECTED_LICENSE,
+    helper_lib: str | Path | None = None,
+    camilladsp_bin: str | Path | None = None,
+    camilladsp_notice_dir: str | Path | None = None,
+    metainfo: str | Path | None = None,
+    ld_library_path: str | None = None,
+) -> dict[str, str]:
+    """Run all compliance checks against an installed or extracted package tree."""
+    if not root.is_dir():
+        raise ComplianceError(f"Package root directory does not exist: {root}")
+
+    helper_path = verify_helper_lib(root, explicit=helper_lib)
+    cdsp_bin, reported_version = verify_camilladsp_binary(
+        root,
+        expected_version=camilladsp_version,
+        explicit_bin=camilladsp_bin,
+        ld_library_path=ld_library_path,
+    )
+    notice_dir = verify_camilladsp_notices(
+        root,
+        expected_commit=camilladsp_commit,
+        expected_version=camilladsp_version,
+        explicit_dir=camilladsp_notice_dir,
+    )
+    metainfo_path = verify_metainfo(
+        root,
+        expected_license=expected_license,
+        explicit_metainfo=metainfo,
+    )
+    return {
+        "helper_lib": str(helper_path),
+        "camilladsp_bin": str(cdsp_bin),
+        "camilladsp_version": reported_version,
+        "camilladsp_notice_dir": str(notice_dir),
+        "metainfo": str(metainfo_path),
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "root",
+        type=Path,
+        help="Installed package root (e.g. /) or extracted package tree (e.g. squashfs-root)",
+    )
+    parser.add_argument(
+        "--camilladsp-version",
+        default=os.environ.get("CAMILLADSP_REPORTED_VERSION", ""),
+        help="Expected substring in luma-camilladsp --version and SOURCE.txt (default: $CAMILLADSP_REPORTED_VERSION)",
+    )
+    parser.add_argument(
+        "--camilladsp-commit",
+        default=os.environ.get("CAMILLADSP_COMMIT", ""),
+        help="Expected pinned commit SHA in SOURCE.txt (default: $CAMILLADSP_COMMIT)",
+    )
+    parser.add_argument(
+        "--expected-license",
+        default=DEFAULT_EXPECTED_LICENSE,
+        help=f"Expected <project_license> value in metainfo.xml (default: {DEFAULT_EXPECTED_LICENSE!r})",
+    )
+    parser.add_argument(
+        "--helper-lib",
+        default=None,
+        help="Optional explicit path to libluma-placebo-libav.so.1",
+    )
+    parser.add_argument(
+        "--camilladsp-bin",
+        default=None,
+        help="Optional explicit path to luma-camilladsp",
+    )
+    parser.add_argument(
+        "--camilladsp-notice-dir",
+        default=None,
+        help="Optional explicit path to CamillaDSP notice directory",
+    )
+    parser.add_argument(
+        "--metainfo",
+        default=None,
+        help="Optional explicit path to io.lumacinema.LumaCinema.metainfo.xml",
+    )
+    parser.add_argument(
+        "--ld-library-path",
+        default=None,
+        help="Optional extra LD_LIBRARY_PATH entry when executing luma-camilladsp --version",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        result = verify_package_tree(
+            args.root,
+            camilladsp_version=args.camilladsp_version,
+            camilladsp_commit=args.camilladsp_commit,
+            expected_license=args.expected_license,
+            helper_lib=args.helper_lib,
+            camilladsp_bin=args.camilladsp_bin,
+            camilladsp_notice_dir=args.camilladsp_notice_dir,
+            metainfo=args.metainfo,
+            ld_library_path=args.ld_library_path,
+        )
+    except ComplianceError as exc:
+        print(f"[FAIL] Package compliance verification failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        "[OK] Package compliance verified: "
+        f"helper={result['helper_lib']} "
+        f"camilladsp={result['camilladsp_bin']} ({result['camilladsp_version']}) "
+        f"notices={result['camilladsp_notice_dir']} "
+        f"metainfo={result['metainfo']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
