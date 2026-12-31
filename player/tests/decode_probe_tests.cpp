@@ -369,7 +369,7 @@ void testChromaAndExtentAdmissionRejection() {
                && armH264_8k.rejectionCode == QLatin1String("exceeds_max_extent"),
            "ARM SoC V4L2 rejects 8K H.264 exceeding 4096x2304 V4L2 frame size bound");
 
-    // 8. ARM SoC copy-back (VapourSynth / OpenGL fallback) uses v4l2m2m-copy with strict extent enforcement
+    // 8. ARM SoC copy-back (VapourSynth / OpenGL fallback) uses v4l2request-copy for stateless V4L2 with strict extent enforcement
     DecodePolicyRequest armCopyReq = armReq;
     armCopyReq.filterNeedsCpuFrames = true;
     armCopyReq.stream.codec = QStringLiteral("hevc");
@@ -378,8 +378,8 @@ void testChromaAndExtentAdmissionRejection() {
     armCopyReq.stream.height = 2160;
     const DecodePlan armCopyOk = DecodePolicyEngine::decide(armGpu, armCopyReq);
     expect(armCopyOk.activeTier == DecodeTier::Tier2HwCopyBack
-               && armCopyOk.primaryBackend == QLatin1String("v4l2m2m-copy"),
-           "ARM SoC copy-back filter graph selects v4l2m2m-copy when V4L2 admits stream");
+               && armCopyOk.primaryBackend == QLatin1String("v4l2request-copy"),
+           "ARM SoC copy-back filter graph selects v4l2request-copy when stateless V4L2 admits stream");
     armCopyReq.stream.codec = QStringLiteral("h264");
     armCopyReq.stream.bitDepth = 8;
     armCopyReq.stream.width = 7680;
@@ -835,6 +835,291 @@ void testSharedVulkanInstanceAndDeferredProbes() {
     }
 }
 
+void testV4l2StatelessAndStatefulRouting() {
+    // 1. All 6 stateless V4L2 fourccs (S264, S265, VP8F, VP9F, AV1F, MG2S) route to drm + v4l2request + v4l2request-copy
+    V4l2RawFormatProbeInput statelessDev;
+    statelessDev.deviceNode = QStringLiteral("/dev/video10");
+    statelessDev.outputFormats = {
+        {fourcc('S', '2', '6', '4'), {48, 48, 4096, 2304, 0}},
+        {fourcc('S', '2', '6', '5'), {64, 64, 7680, 4320, 0}},
+        {fourcc('V', 'P', '8', 'F'), {48, 48, 1920, 1080, 0}},
+        {fourcc('V', 'P', '9', 'F'), {64, 64, 4096, 2160, 0}},
+        {fourcc('A', 'V', '1', 'F'), {64, 64, 4096, 2160, 0}},
+        {fourcc('M', 'G', '2', 'S'), {48, 48, 1920, 1080, 0}},
+    };
+    statelessDev.captureFourccs = {
+        fourcc('N', 'V', '1', '2'),
+        fourcc('P', '0', '1', '0'),
+    };
+    const QVector<CodecProfileEntry> statelessProfiles = CapabilityProbe::buildV4l2CodecProfiles(statelessDev);
+    expect(statelessProfiles.size() == 6,
+           "V4L2 builder emits profiles for all 6 stateless fourccs (S264/S265/VP8F/VP9F/AV1F/MG2S)");
+    for (const auto &p : statelessProfiles) {
+        expect(p.stateless, "Every probed stateless V4L2 fourcc sets entry.stateless = true");
+    }
+
+    struct CodecCase {
+        const char *codec;
+        int bitDepth;
+        int width;
+        int height;
+    };
+    const CodecCase allCodecs[] = {
+        {"h264", 8, 1920, 1080},
+        {"hevc", 10, 3840, 2160},
+        {"vp8", 8, 1280, 720},
+        {"vp9", 10, 3840, 2160},
+        {"av1", 10, 3840, 2160},
+        {"mpeg2", 8, 1920, 1080},
+    };
+    const QStringList armDrivers = {QStringLiteral("v3dv"), QStringLiteral("panvk"), QStringLiteral("turnip")};
+
+    for (const QString &driver : armDrivers) {
+        GpuCapabilities gpu;
+        gpu.driverIdName = driver;
+        gpu.v4l2DecodeAvailable = true;
+        gpu.v4l2Profiles = statelessProfiles;
+
+        for (const auto &tc : allCodecs) {
+            DecodePolicyRequest req;
+            req.hwdecEnabled = true;
+            req.renderApi = RenderApiTarget::VulkanNative;
+            req.stream.codec = QString::fromLatin1(tc.codec);
+            req.stream.bitDepth = tc.bitDepth;
+            req.stream.chroma = QStringLiteral("4:2:0");
+            req.stream.width = tc.width;
+            req.stream.height = tc.height;
+
+            const DecodePlan zc = DecodePolicyEngine::decide(gpu, req);
+            expect(zc.primaryBackend == QLatin1String("drm")
+                       && zc.candidateChain == QStringList({QStringLiteral("drm"),
+                                                            QStringLiteral("v4l2request"),
+                                                            QStringLiteral("v4l2request-copy"),
+                                                            QStringLiteral("software")})
+                       && zc.mpvHwdecOption == QLatin1String("drm,v4l2request,v4l2request-copy"),
+                   "ARM SoC stateless V4L2 zero-copy prefers drm, v4l2request, v4l2request-copy");
+
+            DecodePolicyRequest cpuFilterReq = req;
+            cpuFilterReq.filterNeedsCpuFrames = true;
+            const DecodePlan cbFilter = DecodePolicyEngine::decide(gpu, cpuFilterReq);
+            expect(cbFilter.activeTier == DecodeTier::Tier2HwCopyBack
+                       && cbFilter.primaryBackend == QLatin1String("v4l2request-copy")
+                       && cbFilter.candidateChain == QStringList({QStringLiteral("v4l2request-copy"),
+                                                                  QStringLiteral("software")})
+                       && cbFilter.mpvHwdecOption == QLatin1String("v4l2request-copy"),
+                   "ARM SoC stateless V4L2 copy-back (CPU filter) selects v4l2request-copy");
+
+            DecodePolicyRequest glFallbackReq = req;
+            glFallbackReq.renderApi = RenderApiTarget::OpenGlFallback;
+            const DecodePlan cbGl = DecodePolicyEngine::decide(gpu, glFallbackReq);
+            expect(cbGl.activeTier == DecodeTier::Tier2HwCopyBack
+                       && cbGl.primaryBackend == QLatin1String("v4l2request-copy")
+                       && cbGl.candidateChain == QStringList({QStringLiteral("v4l2request-copy"),
+                                                              QStringLiteral("software")})
+                       && cbGl.mpvHwdecOption == QLatin1String("v4l2request-copy"),
+                   "ARM SoC stateless V4L2 copy-back (OpenGL fallback) selects v4l2request-copy");
+        }
+    }
+
+    // 2. All 6 stateful V4L2 fourccs (H264, HEVC, VP80, VP90, AV01, MPG2) preserve v4l2m2m / v4l2m2m-copy
+    V4l2RawFormatProbeInput statefulDev;
+    statefulDev.deviceNode = QStringLiteral("/dev/video11");
+    statefulDev.outputFormats = {
+        {fourcc('H', '2', '6', '4'), {48, 48, 4096, 2304, 0}},
+        {fourcc('H', 'E', 'V', 'C'), {64, 64, 7680, 4320, 0}},
+        {fourcc('V', 'P', '8', '0'), {48, 48, 1920, 1080, 0}},
+        {fourcc('V', 'P', '9', '0'), {64, 64, 4096, 2160, 0}},
+        {fourcc('A', 'V', '0', '1'), {64, 64, 4096, 2160, 0}},
+        {fourcc('M', 'P', 'G', '2'), {48, 48, 1920, 1080, 0}},
+    };
+    statefulDev.captureFourccs = {
+        fourcc('N', 'V', '1', '2'),
+        fourcc('P', '0', '1', '0'),
+    };
+    const QVector<CodecProfileEntry> statefulProfiles = CapabilityProbe::buildV4l2CodecProfiles(statefulDev);
+    expect(statefulProfiles.size() == 6,
+           "V4L2 builder emits profiles for all 6 stateful fourccs (H264/HEVC/VP80/VP90/AV01/MPG2)");
+    for (const auto &p : statefulProfiles) {
+        expect(!p.stateless, "Every probed stateful V4L2 fourcc sets entry.stateless = false");
+    }
+
+    GpuCapabilities statefulGpu;
+    statefulGpu.driverIdName = QStringLiteral("turnip");
+    statefulGpu.v4l2DecodeAvailable = true;
+    statefulGpu.v4l2Profiles = statefulProfiles;
+
+    for (const auto &tc : allCodecs) {
+        DecodePolicyRequest req;
+        req.hwdecEnabled = true;
+        req.renderApi = RenderApiTarget::VulkanNative;
+        req.stream.codec = QString::fromLatin1(tc.codec);
+        req.stream.bitDepth = tc.bitDepth;
+        req.stream.chroma = QStringLiteral("4:2:0");
+        req.stream.width = tc.width;
+        req.stream.height = tc.height;
+
+        const DecodePlan zc = DecodePolicyEngine::decide(statefulGpu, req);
+        expect(zc.primaryBackend == QLatin1String("drm")
+                   && zc.candidateChain == QStringList({QStringLiteral("drm"),
+                                                        QStringLiteral("v4l2m2m"),
+                                                        QStringLiteral("v4l2m2m-copy"),
+                                                        QStringLiteral("software")})
+                   && zc.mpvHwdecOption == QLatin1String("drm,v4l2m2m,v4l2m2m-copy"),
+               "ARM SoC stateful V4L2 zero-copy preserves drm, v4l2m2m, v4l2m2m-copy");
+
+        req.filterNeedsCpuFrames = true;
+        const DecodePlan cb = DecodePolicyEngine::decide(statefulGpu, req);
+        expect(cb.activeTier == DecodeTier::Tier2HwCopyBack
+                   && cb.primaryBackend == QLatin1String("v4l2m2m-copy")
+                   && cb.candidateChain == QStringList({QStringLiteral("v4l2m2m-copy"),
+                                                        QStringLiteral("software")})
+                   && cb.mpvHwdecOption == QLatin1String("v4l2m2m-copy"),
+               "ARM SoC stateful V4L2 copy-back preserves v4l2m2m-copy");
+    }
+
+    // 3. Legacy boolean-only V4L2 probing (empty v4l2Profiles) preserves v4l2m2m / v4l2m2m-copy
+    GpuCapabilities legacyArm;
+    legacyArm.driverIdName = QStringLiteral("panvk");
+    legacyArm.v4l2DecodeAvailable = true;
+    DecodePolicyRequest legacyReq;
+    legacyReq.hwdecEnabled = true;
+    legacyReq.renderApi = RenderApiTarget::VulkanNative;
+    legacyReq.stream.codec = QStringLiteral("hevc");
+    legacyReq.stream.bitDepth = 10;
+    legacyReq.stream.chroma = QStringLiteral("4:2:0");
+    legacyReq.stream.width = 3840;
+    legacyReq.stream.height = 2160;
+    const DecodePlan legacyZc = DecodePolicyEngine::decide(legacyArm, legacyReq);
+    expect(legacyZc.candidateChain == QStringList({QStringLiteral("drm"),
+                                                   QStringLiteral("v4l2m2m"),
+                                                   QStringLiteral("v4l2m2m-copy"),
+                                                   QStringLiteral("software")}),
+           "Legacy boolean-only V4L2 zero-copy preserves drm, v4l2m2m, v4l2m2m-copy");
+    legacyReq.filterNeedsCpuFrames = true;
+    expect(DecodePolicyEngine::decide(legacyArm, legacyReq).primaryBackend == QLatin1String("v4l2m2m-copy"),
+           "Legacy boolean-only V4L2 copy-back preserves v4l2m2m-copy");
+
+    // 4. Mixed device: separate nodes with stateless HEVC (/dev/video10) and stateful H.264 (/dev/video11)
+    V4l2RawFormatProbeInput mixedStatelessNode;
+    mixedStatelessNode.deviceNode = QStringLiteral("/dev/video10");
+    mixedStatelessNode.outputFormats = {{fourcc('S', '2', '6', '5'), {64, 64, 4096, 2160, 0}}};
+    mixedStatelessNode.captureFourccs = {fourcc('N', 'V', '1', '2'), fourcc('P', '0', '1', '0')};
+
+    V4l2RawFormatProbeInput mixedStatefulNode;
+    mixedStatefulNode.deviceNode = QStringLiteral("/dev/video11");
+    mixedStatefulNode.outputFormats = {{fourcc('H', '2', '6', '4'), {48, 48, 4096, 2160, 0}}};
+    mixedStatefulNode.captureFourccs = {fourcc('N', 'V', '1', '2')};
+
+    GpuCapabilities mixedGpu;
+    mixedGpu.driverIdName = QStringLiteral("panvk");
+    mixedGpu.v4l2DecodeAvailable = true;
+    mixedGpu.v4l2Profiles = CapabilityProbe::buildV4l2CodecProfiles(mixedStatelessNode);
+    mixedGpu.v4l2Profiles.append(CapabilityProbe::buildV4l2CodecProfiles(mixedStatefulNode));
+
+    DecodePolicyRequest mixedHevcReq;
+    mixedHevcReq.hwdecEnabled = true;
+    mixedHevcReq.renderApi = RenderApiTarget::VulkanNative;
+    mixedHevcReq.stream.codec = QStringLiteral("hevc");
+    mixedHevcReq.stream.bitDepth = 10;
+    mixedHevcReq.stream.chroma = QStringLiteral("4:2:0");
+    mixedHevcReq.stream.width = 3840;
+    mixedHevcReq.stream.height = 2160;
+    expect(DecodePolicyEngine::decide(mixedGpu, mixedHevcReq).candidateChain
+               == QStringList({QStringLiteral("drm"),
+                               QStringLiteral("v4l2request"),
+                               QStringLiteral("v4l2request-copy"),
+                               QStringLiteral("software")}),
+           "Mixed device routes stateless HEVC node to v4l2request");
+    mixedHevcReq.filterNeedsCpuFrames = true;
+    expect(DecodePolicyEngine::decide(mixedGpu, mixedHevcReq).primaryBackend == QLatin1String("v4l2request-copy"),
+           "Mixed device routes stateless HEVC copy-back to v4l2request-copy");
+
+    DecodePolicyRequest mixedH264Req;
+    mixedH264Req.hwdecEnabled = true;
+    mixedH264Req.renderApi = RenderApiTarget::VulkanNative;
+    mixedH264Req.stream.codec = QStringLiteral("h264");
+    mixedH264Req.stream.bitDepth = 8;
+    mixedH264Req.stream.chroma = QStringLiteral("4:2:0");
+    mixedH264Req.stream.width = 1920;
+    mixedH264Req.stream.height = 1080;
+    expect(DecodePolicyEngine::decide(mixedGpu, mixedH264Req).candidateChain
+               == QStringList({QStringLiteral("drm"),
+                               QStringLiteral("v4l2m2m"),
+                               QStringLiteral("v4l2m2m-copy"),
+                               QStringLiteral("software")}),
+           "Mixed device routes stateful H.264 node to v4l2m2m");
+    mixedH264Req.filterNeedsCpuFrames = true;
+    expect(DecodePolicyEngine::decide(mixedGpu, mixedH264Req).primaryBackend == QLatin1String("v4l2m2m-copy"),
+           "Mixed device routes stateful H.264 copy-back to v4l2m2m-copy");
+
+    // 5. Mixed same-codec device with distinct extents: stateless 1080p + stateful 4K
+    V4l2RawFormatProbeInput sameCodecMixed;
+    sameCodecMixed.deviceNode = QStringLiteral("/dev/video12");
+    sameCodecMixed.outputFormats = {
+        {fourcc('S', '2', '6', '4'), {48, 48, 1920, 1080, 0}}, // stateless up to 1080p
+        {fourcc('H', '2', '6', '4'), {48, 48, 4096, 2160, 0}}, // stateful up to 4K
+    };
+    sameCodecMixed.captureFourccs = {fourcc('N', 'V', '1', '2')};
+
+    GpuCapabilities sameCodecGpu;
+    sameCodecGpu.driverIdName = QStringLiteral("v3dv");
+    sameCodecGpu.v4l2DecodeAvailable = true;
+    sameCodecGpu.v4l2Profiles = CapabilityProbe::buildV4l2CodecProfiles(sameCodecMixed);
+
+    DecodePolicyRequest req1080 = mixedH264Req;
+    req1080.filterNeedsCpuFrames = false;
+    req1080.stream.width = 1920;
+    req1080.stream.height = 1080;
+    expect(DecodePolicyEngine::decide(sameCodecGpu, req1080).candidateChain
+               == QStringList({QStringLiteral("drm"),
+                               QStringLiteral("v4l2request"),
+                               QStringLiteral("v4l2request-copy"),
+                               QStringLiteral("software")}),
+           "Mixed same-codec device prefers stateless v4l2request when stateless profile admits 1080p");
+
+    DecodePolicyRequest req4k = req1080;
+    req4k.stream.width = 3840;
+    req4k.stream.height = 2160;
+    expect(DecodePolicyEngine::decide(sameCodecGpu, req4k).candidateChain
+               == QStringList({QStringLiteral("drm"),
+                               QStringLiteral("v4l2m2m"),
+                               QStringLiteral("v4l2m2m-copy"),
+                               QStringLiteral("software")}),
+           "Mixed same-codec device falls back to stateful v4l2m2m when only stateful profile admits 4K");
+    req4k.filterNeedsCpuFrames = true;
+    expect(DecodePolicyEngine::decide(sameCodecGpu, req4k).primaryBackend == QLatin1String("v4l2m2m-copy"),
+           "Mixed same-codec device selects v4l2m2m-copy when only stateful profile admits 4K");
+
+    // 6. Watchdog stepwise demotion on stateless ARM SoC: drm -> v4l2request -> v4l2request-copy -> software
+    GpuCapabilities rpi5;
+    rpi5.driverIdName = QStringLiteral("v3dv");
+    rpi5.v4l2DecodeAvailable = true;
+    rpi5.v4l2Profiles = statelessProfiles;
+
+    DecodeFallbackWatchdog watchdog;
+    DecodePolicyRequest wdReq;
+    wdReq.hwdecEnabled = true;
+    wdReq.renderApi = RenderApiTarget::OpenGlInterop;
+    wdReq.stream.codec = QStringLiteral("hevc");
+    wdReq.stream.bitDepth = 10;
+    wdReq.stream.chroma = QStringLiteral("4:2:0");
+    wdReq.stream.width = 3840;
+    wdReq.stream.height = 2160;
+
+    const DecodePlan s0 = watchdog.selectForStream(rpi5, wdReq);
+    expect(s0.activeTier == DecodeTier::Tier0ZeroCopySameApi && s0.primaryBackend == QLatin1String("drm"),
+           "Stateless ARM SoC watchdog starts at Tier 0 drm");
+    const DecodePlan s1 = watchdog.demoteOnFailure(rpi5, wdReq, s0.primaryBackend, QStringLiteral("drm_import_err"));
+    expect(s1.activeTier == DecodeTier::Tier0ZeroCopySameApi && s1.primaryBackend == QLatin1String("v4l2request"),
+           "Stateless ARM SoC watchdog demotes drm -> v4l2request");
+    const DecodePlan s2 = watchdog.demoteOnFailure(rpi5, wdReq, s1.primaryBackend, QStringLiteral("v4l2req_err"));
+    expect(s2.activeTier == DecodeTier::Tier2HwCopyBack && s2.primaryBackend == QLatin1String("v4l2request-copy"),
+           "Stateless ARM SoC watchdog demotes v4l2request -> Tier 2 v4l2request-copy");
+    const DecodePlan s3 = watchdog.demoteOnFailure(rpi5, wdReq, s2.primaryBackend, QStringLiteral("v4l2req_copy_err"));
+    expect(s3.activeTier == DecodeTier::Tier3Software && s3.mpvHwdecOption == QLatin1String("no"),
+           "Stateless ARM SoC watchdog exhausts cleanly to Tier 3 software");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -842,6 +1127,7 @@ int main(int argc, char **argv) {
 
     testExactPrecisionAndChromaHelpers();
     testChromaAndExtentAdmissionRejection();
+    testV4l2StatelessAndStatefulRouting();
     testWatchdogDemotionAndCrossProfileIsolation();
     testAuthoritativeGpuIdentity();
     testLiveLocalHostHardwareProbe();

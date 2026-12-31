@@ -41,6 +41,7 @@ struct BackendAdmission {
     QString code;   // "ok", "unavailable", "unsupported_codec", "unsupported_bit_depth",
                     // "unsupported_chroma", "exceeds_max_extent", "below_min_extent", "exceeds_max_macroblocks"
     QString reason;
+    bool v4l2Stateless = false;
 };
 
 int rejectionPriority(const QString &code) {
@@ -110,11 +111,17 @@ BackendAdmission evaluateProfileListAdmission(const QString &backendTag,
                     .arg(chromaLabel)};
     }
 
+    bool anyAdmitted = false;
+    bool anyStateless = false;
     const CodecProfileEntry *bestExtentEntry = formatEntries.first();
     uint64_t bestArea = 0;
     for (const CodecProfileEntry *e : formatEntries) {
         if (e->extent.admitsExtent(width, height)) {
-            return {true, QStringLiteral("ok"), QString()};
+            anyAdmitted = true;
+            if (e->stateless) {
+                anyStateless = true;
+            }
+            continue;
         }
         const uint64_t area = static_cast<uint64_t>(e->extent.maxCodedWidth)
                               * static_cast<uint64_t>(e->extent.maxCodedHeight);
@@ -122,6 +129,9 @@ BackendAdmission evaluateProfileListAdmission(const QString &backendTag,
             bestArea = area;
             bestExtentEntry = e;
         }
+    }
+    if (anyAdmitted) {
+        return {true, QStringLiteral("ok"), QString(), anyStateless};
     }
 
     const auto &b = bestExtentEntry->extent;
@@ -535,7 +545,10 @@ BackendAdmission evaluateV4l2Admission(const GpuCapabilities &gpu,
         return {false, QStringLiteral("unavailable"), QStringLiteral("v4l2: unavailable")};
     }
     if (codec.isEmpty()) {
-        return {true, QStringLiteral("ok"), QString()};
+        const bool hasStateless = std::any_of(
+            gpu.v4l2Profiles.cbegin(), gpu.v4l2Profiles.cend(),
+            [](const CodecProfileEntry &entry) { return entry.stateless; });
+        return {true, QStringLiteral("ok"), QString(), hasStateless};
     }
     if (!gpu.v4l2Profiles.isEmpty()) {
         return evaluateProfileListAdmission(QStringLiteral("v4l2"), gpu.v4l2Profiles,
@@ -579,7 +592,8 @@ DecodeTier tierOfBackend(const QString &backend, RenderApiTarget api) {
         return DecodeTier::Tier1ZeroCopyAlt;
     }
     if (backend == QLatin1String("vaapi") || backend == QLatin1String("nvdec")
-        || backend == QLatin1String("drm") || backend == QLatin1String("v4l2m2m")) {
+        || backend == QLatin1String("drm") || backend == QLatin1String("v4l2m2m")
+        || backend == QLatin1String("v4l2request")) {
         return DecodeTier::Tier0ZeroCopySameApi;
     }
     return DecodeTier::Tier1ZeroCopyAlt;
@@ -865,7 +879,11 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
             if (vkCodecOk) pushUnique(QStringLiteral("vulkan-copy"));
         } else if (isArmSoc) {
             evaluatedBackends = {v4l2Adm, vkAdm};
-            if (v4l2CodecOk) pushUnique(QStringLiteral("v4l2m2m-copy"));
+            if (v4l2CodecOk) {
+                pushUnique(v4l2Adm.v4l2Stateless
+                               ? QStringLiteral("v4l2request-copy")
+                               : QStringLiteral("v4l2m2m-copy"));
+            }
             if (vkCodecOk) pushUnique(QStringLiteral("vulkan-copy"));
         } else {
             evaluatedBackends = {vaAdm, vkAdm};
@@ -915,9 +933,15 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
         evaluatedBackends = {v4l2Adm, vkAdm};
         if (v4l2CodecOk) {
             pushUnique(QStringLiteral("drm"));
-            pushUnique(QStringLiteral("v4l2m2m"));
-            pushUnique(QStringLiteral("v4l2m2m-copy"));
-            out.reason = QStringLiteral("ARM SoC V4L2-stateless / DRM DMABUF zero-copy decode");
+            if (v4l2Adm.v4l2Stateless) {
+                pushUnique(QStringLiteral("v4l2request"));
+                pushUnique(QStringLiteral("v4l2request-copy"));
+                out.reason = QStringLiteral("ARM SoC V4L2-stateless / DRM DMABUF zero-copy decode");
+            } else {
+                pushUnique(QStringLiteral("v4l2m2m"));
+                pushUnique(QStringLiteral("v4l2m2m-copy"));
+                out.reason = QStringLiteral("ARM SoC V4L2-M2M / DRM DMABUF zero-copy decode");
+            }
         }
         if (vkCodecOk && req.renderApi == RenderApiTarget::VulkanNative) {
             pushUnique(QStringLiteral("vulkan"));
