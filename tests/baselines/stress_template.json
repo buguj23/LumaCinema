@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "harness": "performance_stress",
+  "template": true,
+  "captured_at": "2026-12-31T00:00:00+0000",
+  "git_commit": "template",
+  "host": {
+    "os": "Linux",
+    "kernel": "6.8.0-template",
+    "platform": "Linux-6.8.0-x86_64-with-glibc2.39",
+    "arch": "x86_64",
+    "cpu_model": "Reference x86_64 CPU (replace via --write-baseline)",
+    "logical_cpus": 8,
+    "ram_total_mb": 16384.0,
+    "gpu_device": "llvmpipe (LLVM 17.0.6, 256 bits)",
+    "gpu_driver": "llvmpipe",
+    "renderer": "llvmpipe",
+    "is_software_rasterizer": true,
+    "software_decode": true,
+    "qt_version": "6.12.1",
+    "display_session": "xcb"
+  },
+  "metrics": {
+    "scenarios": {
+      "page100_c1": {
+        "p50_ms": 1.2,
+        "p95_ms": 2.5,
+        "p99_ms": 4.0,
+        "requests_per_second": 750.0,
+        "errors": 0
+      },
+      "page100_c32": {
+        "p50_ms": 8.5,
+        "p95_ms": 18.0,
+        "p99_ms": 28.0,
+        "requests_per_second": 3200.0,
+        "errors": 0
+      },
+      "mixed_read_write_c32": {
+        "p50_ms": 10.0,
+        "p95_ms": 24.0,
+        "p99_ms": 40.0,
+        "requests_per_second": 2600.0,
+        "errors": 0
+      }
+    },
+    "cold_start": {
+      "verify_ready_ms": 650.0,
+      "first_composited_frame_ms": 1100.0,
+      "engine_startup_ms": 650.0,
+      "engine_first_frame_ms": null,
+      "first_frame_status": "ok",
+      "first_frame_reason": null,
+      "probe_method": "capture_composited_frame"
+    },
+    "gui_routes": {
+      "route_count": 240,
+      "command_group_p50_ms": 40.0,
+      "command_group_p95_ms": 95.0,
+      "command_group_p99_ms": 120.0,
+      "rss_delta_mb": 75.0
+    },
+    "playback": {
+      "1080p60_avc": {
+        "p50_frame_ms": 16.7,
+        "p95_frame_ms": 22.0,
+        "p99_frame_ms": 28.0,
+        "steady_dropped_frames": 0,
+        "rss_peak_mb": 520.0
+      },
+      "4k30_hevc10": {
+        "p50_frame_ms": 33.3,
+        "p95_frame_ms": 40.0,
+        "p99_frame_ms": 48.0,
+        "steady_dropped_frames": 0,
+        "rss_peak_mb": 680.0
+      }
+    },
+    "blur_ab": {
+      "status": "matte_only",
+      "live_backdrop_blur_supported": false,
+      "surface_mode": "matte_only",
+      "reason": "GlassIsland and ProgressiveTopBar use matte surfaces on main (live MultiEffect blur disabled); A/B measures translucent-matte vs opaque-solid overlay delta.",
+      "fixture": "1080p60_avc",
+      "window_size": "1280x780",
+      "blur_on": {
+        "p50_frame_ms": 16.7,
+        "p95_frame_ms": 22.5,
+        "p99_frame_ms": 29.0,
+        "dropped_frames": 0,
+        "sample_count": 120
+      },
+      "blur_off": {
+        "p50_frame_ms": 16.7,
+        "p95_frame_ms": 22.0,
+        "p99_frame_ms": 28.5,
+        "dropped_frames": 0,
+        "sample_count": 120
+      },
+      "delta_p50_ms": 0.0,
+      "delta_p95_ms": 0.5,
+      "delta_p99_ms": 0.5
+    },
+    "soak": {
+      "mode": "in_process",
+      "cycles": 60,
+      "pid_constant": true,
+      "rss_start_mb": 465.0,
+      "rss_peak_mb": 786.0,
+      "rss_end_mb": 719.0,
+      "rss_delta_mb": 254.0,
+      "pss_start_mb": 390.0,
+      "pss_peak_mb": 690.0,
+      "pss_end_mb": 620.0,
+      "pss_delta_mb": 230.0,
+      "fd_start": 64,
+      "fd_peak": 92,
+      "fd_end": 68,
+      "fd_delta": 4,
+      "checkpoints": []
+    },
+    "frame_pacer_benchmark": {
+      "iterations": 10000,
+      "heapAllocations": 0,
+      "elapsedUs": 13500,
+      "checksum": 83633.3,
+      "callbackCopyAllocations": 10000,
+      "callbackSnapshotAllocations": 0,
+      "callbackCopyElapsedUs": 150,
+      "callbackSnapshotElapsedUs": 70
+    }
+  },
+  "thresholds": {
+    "max_latency_regression_pct": 20.0,
+    "max_rss_regression_pct": 15.0,
+    "max_rss_regression_mb": 64.0,
+    "max_fd_regression": 16,
+    "max_blur_delta_ms": 8.0,
+    "max_power_regression_pct": 15.0
+  },
+  "notes": [
+    "Reference template only: generate a host-specific baseline with `python3 tests/performance_stress.py --write-baseline <path>` before gating PRs or branches.",
+    "Cross-machine RSS and timing comparisons are rejected unless --allow-host-mismatch is explicitly supplied.",
+    "Results captured under llvmpipe or software decode cannot certify hardware performance or physical wattage.",
+    "player/tests/frame_pacer_benchmark.cpp remains the standalone C++ zero-allocation unit check; its stdout JSON shape is documented under metrics.frame_pacer_benchmark."
+  ]
+}

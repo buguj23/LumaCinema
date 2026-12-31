@@ -25,30 +25,51 @@ DURATION_MS=1500
 IDLE_DURATION_MS=2000
 PLAYBACK_DURATION_MS=2000
 LEAK_CYCLES=3
+IN_PROCESS_SOAK=0
+SOAK_CYCLES=60
 RENDERERS="native"
 SKIP_WAKEUP_PROBE=0
 CHECK_HOST_ONLY=0
 CHECK_NATIVE_HDR=0
 NATIVE_HDR_MEDIA=""
+COMPARE_BASELINE=""
+WRITE_BASELINE=""
+ALLOW_HOST_MISMATCH=0
+MAX_LATENCY_REGRESSION_PCT="20.0"
+MAX_RSS_REGRESSION_PCT="15.0"
+MAX_RSS_REGRESSION_MB="64.0"
+MAX_FD_REGRESSION="16"
+MAX_POWER_REGRESSION_PCT="15.0"
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
 Options:
-  --player <path>               Path to luma-cinema binary (default: ${PLAYER_BIN})
-  --fixtures-dir <dir>          Cached synthetic media dir (default: ${FIXTURES_DIR})
-  --out-dir <dir>               Scorecard & JSON output dir (default: ${OUT_DIR})
-  --duration-ms <ms>            Playback duration per matrix fixture (default: ${DURATION_MS})
-  --idle-duration-ms <ms>       Idle wakeup probe duration (default: ${IDLE_DURATION_MS})
-  --playback-duration-ms <ms>   Playback wakeup probe duration (default: ${PLAYBACK_DURATION_MS})
-  --leak-cycles <n>             Repeated load/unload leak-check cycles (default: ${LEAK_CYCLES})
-  --renderers <list>            Comma-separated renderers (default: ${RENDERERS})
-  --skip-wakeup-probe           Skip dedicated idle/playback /proc wakeup sampling
-  --check-native-hdr            Require HDR source playback through the experimental Vulkan engine on a hardware GPU
-  --native-hdr-media <file>      Use a readable local HDR10 file for --check-native-hdr (default: synthetic fixture)
-  --check-host-only             Record host GPU/Wayland/PipeWire inventory only (no player run)
-  -h, --help                    Show this help
+  --player <path>                     Path to luma-cinema binary (default: ${PLAYER_BIN})
+  --fixtures-dir <dir>                Cached synthetic media dir (default: ${FIXTURES_DIR})
+  --out-dir <dir>                     Scorecard & JSON output dir (default: ${OUT_DIR})
+  --duration-ms <ms>                  Playback duration per matrix fixture (default: ${DURATION_MS})
+  --idle-duration-ms <ms>             Idle wakeup probe duration (default: ${IDLE_DURATION_MS})
+  --playback-duration-ms <ms>         Playback wakeup probe duration (default: ${PLAYBACK_DURATION_MS})
+  --leak-cycles <n>                   Repeated short-process load/unload leak-check cycles (default: ${LEAK_CYCLES})
+  --in-process-soak                   Run sustained in-process soak keeping one player PID alive across all cycles
+  --soak-cycles <n>                   Cycle count for --in-process-soak (default: ${SOAK_CYCLES})
+  --renderers <list>                  Comma-separated renderers (default: ${RENDERERS})
+  --skip-wakeup-probe                 Skip dedicated idle/playback /proc wakeup sampling
+  --check-native-hdr                  Require HDR source playback through the experimental Vulkan engine on a hardware GPU
+  --native-hdr-media <file>           Use a readable local HDR10 file for --check-native-hdr (default: synthetic fixture)
+  --check-host-only                   Record host GPU/Wayland/PipeWire/RAPL inventory only (no player run)
+  --compare <baseline.json>           Compare HIL metrics against a versioned baseline JSON file
+  --write-baseline <path>             Write schema-validated HIL baseline JSON to this path
+  --allow-host-mismatch               Override strict host-mismatch refusal when comparing across different GPU/renderer/OS
+  --force-compare                     Alias for --allow-host-mismatch
+  --max-latency-regression-pct <pct>  Max allowed latency increase percentage (default: ${MAX_LATENCY_REGRESSION_PCT})
+  --max-rss-regression-pct <pct>      Max allowed RSS/PSS increase percentage (default: ${MAX_RSS_REGRESSION_PCT})
+  --max-rss-regression-mb <mb>        Max allowed RSS/PSS increase in MB (default: ${MAX_RSS_REGRESSION_MB})
+  --max-fd-regression <n>             Max allowed open FD count increase (default: ${MAX_FD_REGRESSION})
+  --max-power-regression-pct <pct>    Max allowed average power increase percentage (default: ${MAX_POWER_REGRESSION_PCT})
+  -h, --help                          Show this help
 EOF
 }
 
@@ -80,6 +101,55 @@ while [[ $# -gt 0 ]]; do
             ;;
         --leak-cycles)
             LEAK_CYCLES="$2"
+            shift 2
+            ;;
+        --in-process-soak)
+            IN_PROCESS_SOAK=1
+            shift
+            ;;
+        --soak-cycles)
+            SOAK_CYCLES="$2"
+            IN_PROCESS_SOAK=1
+            shift 2
+            ;;
+        --compare)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "--compare requires a baseline JSON path" >&2
+                exit 2
+            fi
+            COMPARE_BASELINE="$2"
+            shift 2
+            ;;
+        --write-baseline)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "--write-baseline requires an output JSON path" >&2
+                exit 2
+            fi
+            WRITE_BASELINE="$2"
+            shift 2
+            ;;
+        --allow-host-mismatch|--force-compare)
+            ALLOW_HOST_MISMATCH=1
+            shift
+            ;;
+        --max-latency-regression-pct)
+            MAX_LATENCY_REGRESSION_PCT="$2"
+            shift 2
+            ;;
+        --max-rss-regression-pct)
+            MAX_RSS_REGRESSION_PCT="$2"
+            shift 2
+            ;;
+        --max-rss-regression-mb)
+            MAX_RSS_REGRESSION_MB="$2"
+            shift 2
+            ;;
+        --max-fd-regression)
+            MAX_FD_REGRESSION="$2"
+            shift 2
+            ;;
+        --max-power-regression-pct)
+            MAX_POWER_REGRESSION_PCT="$2"
             shift 2
             ;;
         --renderers)
@@ -149,7 +219,7 @@ export XDG_DATA_HOME="${HIL_SANDBOX}/data"
 export LUMA_NO_AUTOSPAWN_HUB=1
 
 HOST_JSON="${OUT_DIR}/hil_host_inventory.json"
-python3 - "${HOST_JSON}" <<'PY'
+python3 - "${HOST_JSON}" "${ROOT_DIR}" <<'PY'
 import glob
 import json
 import os
@@ -160,6 +230,14 @@ import sys
 from pathlib import Path
 
 out_path = Path(sys.argv[1])
+root_dir = Path(sys.argv[2])
+sys.path.insert(0, str(root_dir / "tests"))
+
+from benchmark_utils import (  # noqa: E402
+    collect_host_metadata,
+    read_power_supply_snapshot,
+    read_rapl_snapshot,
+)
 
 def run_cmd(cmd: list[str], timeout: float = 5.0) -> str:
     if not shutil.which(cmd[0]):
@@ -190,15 +268,22 @@ render_nodes = sorted(glob.glob("/dev/dri/renderD*"))
 pw_ver = run_cmd(["pipewire", "--version"])
 vk_summary = run_cmd(["vulkaninfo", "--summary"])
 vk_devices = []
+vk_device_name = None
 for line in vk_summary.splitlines():
     stripped = line.strip()
     if stripped.startswith(("deviceName", "driverName", "driverInfo", "apiVersion", "deviceType")):
         vk_devices.append(stripped)
+        if stripped.startswith("deviceName") and "=" in stripped and not vk_device_name:
+            vk_device_name = stripped.split("=", 1)[1].strip()
 
 runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
 wl_display = os.environ.get("WAYLAND_DISPLAY", "")
 pw_socket = str(Path(runtime_dir) / "pipewire-0") if runtime_dir else ""
 wl_socket = str(Path(runtime_dir) / wl_display) if (runtime_dir and wl_display) else ""
+
+rapl_snap = read_rapl_snapshot()
+psu_snap = read_power_supply_snapshot()
+bench_host = collect_host_metadata(gpu_device=vk_device_name)
 
 inventory = {
     "kernel": platform.platform(),
@@ -213,6 +298,11 @@ inventory = {
     "drmRenderNodes": render_nodes,
     "drmCards": drm_cards,
     "vulkanSummaryLines": vk_devices[:32],
+    "raplAvailable": bool(rapl_snap.get("available")),
+    "raplReason": rapl_snap.get("reason"),
+    "powerSupplyAvailable": bool(psu_snap.get("available")),
+    "powerSupplyReason": psu_snap.get("reason"),
+    "benchmarkHost": bench_host,
 }
 out_path.write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
 PY
@@ -227,6 +317,80 @@ echo "       Output Dir: ${OUT_DIR}"
 if [[ "${CHECK_HOST_ONLY}" -eq 1 ]]; then
     cat "${HOST_JSON}"
     echo "[OK] Host inventory recorded cleanly in: ${HOST_JSON}"
+    if [[ -n "${WRITE_BASELINE}" || -n "${COMPARE_BASELINE}" ]]; then
+        python3 - \
+            "${ROOT_DIR}" \
+            "${HOST_JSON}" \
+            "${WRITE_BASELINE}" \
+            "${COMPARE_BASELINE}" \
+            "${ALLOW_HOST_MISMATCH}" \
+            "${MAX_LATENCY_REGRESSION_PCT}" \
+            "${MAX_RSS_REGRESSION_PCT}" \
+            "${MAX_RSS_REGRESSION_MB}" \
+            "${MAX_FD_REGRESSION}" \
+            "${MAX_POWER_REGRESSION_PCT}" <<'PY'
+import json
+import sys
+import time
+from pathlib import Path
+
+root_dir = Path(sys.argv[1])
+host_json_path = Path(sys.argv[2])
+write_baseline = Path(sys.argv[3]) if sys.argv[3] else None
+compare_baseline = Path(sys.argv[4]) if sys.argv[4] else None
+allow_host_mismatch = int(sys.argv[5]) == 1
+thresholds = {
+    "max_latency_regression_pct": float(sys.argv[6]),
+    "max_rss_regression_pct": float(sys.argv[7]),
+    "max_rss_regression_mb": float(sys.argv[8]),
+    "max_fd_regression": int(sys.argv[9]),
+    "max_power_regression_pct": float(sys.argv[10]),
+}
+sys.path.insert(0, str(root_dir / "tests"))
+from benchmark_utils import (  # noqa: E402
+    SCHEMA_VERSION,
+    compare_benchmarks,
+    detect_git_commit,
+    format_comparison_text,
+    validate_benchmark_document,
+)
+
+inv = json.loads(host_json_path.read_text(encoding="utf-8"))
+doc = {
+    "schema_version": SCHEMA_VERSION,
+    "harness": "luma_hil",
+    "template": False,
+    "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    "git_commit": detect_git_commit(root_dir),
+    "host": inv["benchmarkHost"],
+    "metrics": {
+        "power": {
+            "rapl_available": bool(inv.get("raplAvailable")),
+            "rapl_reason": inv.get("raplReason"),
+            "power_supply_available": bool(inv.get("powerSupplyAvailable")),
+            "power_supply_reason": inv.get("powerSupplyReason"),
+            "certification_eligible": False,
+            "certification_note": "Host-only inventory run; no playback/idle energy measurement captured.",
+            "phases": {},
+        }
+    },
+    "thresholds": thresholds,
+    "notes": ["Generated by scripts/luma-hil-check.sh --check-host-only."],
+}
+if write_baseline is not None:
+    errs = validate_benchmark_document(doc)
+    if errs:
+        print(f"WARNING: schema validation issues: {errs}", file=sys.stderr)
+    write_baseline.parent.mkdir(parents=True, exist_ok=True)
+    write_baseline.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    print(f"[INFO] Wrote HIL baseline to {write_baseline}")
+if compare_baseline is not None:
+    ref_doc = json.loads(compare_baseline.read_text(encoding="utf-8"))
+    comp = compare_benchmarks(doc, ref_doc, thresholds=thresholds, allow_host_mismatch=allow_host_mismatch)
+    print(format_comparison_text(comp))
+    sys.exit(int(comp["exit_code"]))
+PY
+    fi
     exit 0
 fi
 
@@ -236,7 +400,8 @@ if [[ ! -x "${PLAYER_BIN}" ]]; then
     exit 2
 fi
 
-if ! "${PLAYER_BIN}" --help 2>&1 | grep -q -- '--self-test'; then
+PLAYER_HELP="$("${PLAYER_BIN}" --help 2>&1 || true)"
+if [[ "${PLAYER_HELP}" != *"--self-test"* ]]; then
     echo "[ERROR] ${PLAYER_BIN} does not support --self-test (stale build binary)." >&2
     echo "Rebuild with: cmake --preset dev && cmake --build --preset dev --parallel 2" >&2
     exit 2
@@ -279,11 +444,24 @@ python3 - \
     "${SKIP_WAKEUP_PROBE}" \
     "${CHECK_NATIVE_HDR}" \
     "${MATRIX_JSON}" \
-    "${NATIVE_HDR_MEDIA}" <<'PY'
+    "${NATIVE_HDR_MEDIA}" \
+    "${ROOT_DIR}" \
+    "${IN_PROCESS_SOAK}" \
+    "${SOAK_CYCLES}" \
+    "${COMPARE_BASELINE}" \
+    "${WRITE_BASELINE}" \
+    "${ALLOW_HOST_MISMATCH}" \
+    "${MAX_LATENCY_REGRESSION_PCT}" \
+    "${MAX_RSS_REGRESSION_PCT}" \
+    "${MAX_RSS_REGRESSION_MB}" \
+    "${MAX_FD_REGRESSION}" \
+    "${MAX_POWER_REGRESSION_PCT}" <<'PY'
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -301,6 +479,36 @@ skip_wakeup_probe = int(sys.argv[10]) == 1
 check_native_hdr = int(sys.argv[11]) == 1
 matrix_json_path = Path(sys.argv[12])
 native_hdr_media = Path(sys.argv[13]) if sys.argv[13] else None
+root_dir = Path(sys.argv[14])
+in_process_soak_enabled = int(sys.argv[15]) == 1
+soak_cycles = int(sys.argv[16])
+compare_baseline_path = Path(sys.argv[17]) if sys.argv[17] else None
+write_baseline_path = Path(sys.argv[18]) if sys.argv[18] else None
+allow_host_mismatch = int(sys.argv[19]) == 1
+thresholds = {
+    "max_latency_regression_pct": float(sys.argv[20]),
+    "max_rss_regression_pct": float(sys.argv[21]),
+    "max_rss_regression_mb": float(sys.argv[22]),
+    "max_fd_regression": int(sys.argv[23]),
+    "max_power_regression_pct": float(sys.argv[24]),
+}
+
+sys.path.insert(0, str(root_dir / "tests"))
+from benchmark_utils import (  # noqa: E402
+    SCHEMA_VERSION,
+    collect_host_metadata,
+    compare_benchmarks,
+    compute_rapl_delta,
+    detect_git_commit,
+    format_comparison_markdown,
+    format_comparison_text,
+    read_power_supply_snapshot,
+    read_proc_smaps_rollup,
+    read_rapl_snapshot,
+    summarize_power_supply,
+    validate_benchmark_document,
+)
+from verify_e2e import unix_rpc  # noqa: E402
 
 host_info = json.loads(host_json_path.read_text(encoding="utf-8")) if host_json_path.is_file() else {}
 
@@ -334,6 +542,8 @@ def read_proc_snapshot(pid: int) -> dict[str, Any] | None:
         snap["fdCount"] = len(os.listdir(fd_dir))
     except OSError:
         snap["fdCount"] = None
+    smaps = read_proc_smaps_rollup(pid)
+    snap["pssMB"] = smaps.get("pss_mb")
     return snap
 
 
@@ -380,16 +590,22 @@ def run_sampled_probe(
         cmd.extend(["--media", str(media_path)])
 
     samples: list[dict[str, Any]] = []
+    psu_samples: list[dict[str, Any]] = []
+    rapl_start = read_rapl_snapshot()
     t0 = time.monotonic()
     timed_out = False
     json_out.unlink(missing_ok=True)
     with log_out.open("w", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(cmd, env=environment, stdout=log_fh, stderr=subprocess.STDOUT)
         deadline = t0 + timeout_sec
+        sample_idx = 0
         while proc.poll() is None:
             snap = read_proc_snapshot(proc.pid)
             if snap is not None:
                 samples.append(snap)
+            if sample_idx % 4 == 0:
+                psu_samples.append(read_power_supply_snapshot())
+            sample_idx += 1
             if time.monotonic() > deadline:
                 timed_out = True
                 proc.terminate()
@@ -402,8 +618,12 @@ def run_sampled_probe(
             time.sleep(0.08)
         rc = proc.returncode
     elapsed_sec = max(0.001, time.monotonic() - t0)
+    rapl_end = read_rapl_snapshot()
+    rapl_delta = compute_rapl_delta(rapl_start, rapl_end, elapsed_sec)
+    psu_summary = summarize_power_supply(psu_samples)
 
     rss_vals = [s["rssMB"] for s in samples if "rssMB" in s]
+    pss_vals = [s["pssMB"] for s in samples if s.get("pssMB") is not None]
     fd_vals = [s["fdCount"] for s in samples if s.get("fdCount") is not None]
     vol_vals = [(s["ts"], s["voluntaryCtxtSwitches"]) for s in samples if "voluntaryCtxtSwitches" in s]
     nonvol_vals = [(s["ts"], s["nonvoluntaryCtxtSwitches"]) for s in samples if "nonvoluntaryCtxtSwitches" in s]
@@ -445,11 +665,172 @@ def run_sampled_probe(
         "rssStartMB": rss_vals[0] if rss_vals else None,
         "rssPeakMB": max(rss_vals) if rss_vals else None,
         "rssEndMB": rss_vals[-1] if rss_vals else None,
+        "pssStartMB": pss_vals[0] if pss_vals else None,
+        "pssPeakMB": max(pss_vals) if pss_vals else None,
+        "pssEndMB": pss_vals[-1] if pss_vals else None,
         "fdStart": fd_vals[0] if fd_vals else None,
         "fdPeak": max(fd_vals) if fd_vals else None,
         "fdEnd": fd_vals[-1] if fd_vals else None,
+        "energy": {
+            "rapl": rapl_delta,
+            "powerSupply": psu_summary,
+        },
         "pipelineJson": str(json_out) if json_out.is_file() else None,
         "pipelineLoaded": bool(load_pipeline_report(json_out)),
+    }
+
+
+def run_in_process_soak(cycles: int, media_paths: list[Path]) -> dict[str, Any]:
+    """Run an in-process soak keeping ONE luma-cinema PID alive across all load/seek/pause cycles."""
+    if not media_paths:
+        return {
+            "mode": "unavailable",
+            "reason": "no media fixtures available for in-process soak",
+            "cycles": 0,
+            "pidConstant": False,
+            "allCompleted": False,
+        }
+    soak_sandbox = Path(tempfile.mkdtemp(prefix="luma_hil_soak_"))
+    run_dir = soak_sandbox / "run"
+    captures_dir = soak_sandbox / "captures"
+    run_dir.mkdir(mode=0o700)
+    captures_dir.mkdir(mode=0o700)
+    real_runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    for sock_name in filter(None, (os.environ.get("WAYLAND_DISPLAY"), "pipewire-0", "bus")):
+        src = real_runtime / sock_name
+        if src.exists():
+            try:
+                (run_dir / sock_name).symlink_to(src)
+            except OSError:
+                pass
+    env = dict(os.environ)
+    env.update({
+        "XDG_RUNTIME_DIR": str(run_dir),
+        "LUMA_NO_AUTOSPAWN_HUB": "1",
+        "LUMA_ENABLE_VERIFY": "1",
+        "LUMA_VERIFY_OUT_DIR": str(captures_dir),
+    })
+    verify_sock = run_dir / "lumacinema-verify.sock"
+    log_path = out_dir / "hil_in_process_soak.log"
+    rapl_start = read_rapl_snapshot()
+    psu_samples: list[dict[str, Any]] = []
+    t0 = time.monotonic()
+    proc: subprocess.Popen | None = None
+    checkpoints: list[dict[str, Any]] = []
+    rss_vals: list[float] = []
+    pss_vals: list[float] = []
+    fd_vals: list[int] = []
+    errors: list[str] = []
+    start_pid: int | None = None
+    pid_constant = True
+    completed_cycles = 0
+
+    try:
+        with log_path.open("w", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen(
+                [str(player_bin), "--enable-verify"],
+                env=env,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            start_pid = proc.pid
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"player exited before verify socket ready (rc={proc.returncode})")
+                if verify_sock.exists():
+                    break
+                time.sleep(0.05)
+            if not verify_sock.exists():
+                raise TimeoutError("timed out waiting for lumacinema-verify.sock")
+
+            def _rpc(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                resp = unix_rpc(str(verify_sock), method, params, timeout=20)
+                if resp.get("error"):
+                    raise RuntimeError(str(resp["error"]))
+                res = resp.get("result", {})
+                if isinstance(res, dict) and res.get("ok") is False:
+                    raise RuntimeError(str(res))
+                return res if isinstance(res, dict) else {}
+
+            def _record(label_cycle: int) -> None:
+                snap = read_proc_snapshot(proc.pid) or {}
+                if isinstance(snap.get("rssMB"), (int, float)):
+                    rss_vals.append(float(snap["rssMB"]))
+                if isinstance(snap.get("pssMB"), (int, float)):
+                    pss_vals.append(float(snap["pssMB"]))
+                if isinstance(snap.get("fdCount"), int):
+                    fd_vals.append(int(snap["fdCount"]))
+                psu_samples.append(read_power_supply_snapshot())
+                checkpoints.append({
+                    "cycle": label_cycle,
+                    "pid": proc.pid,
+                    "rssMB": snap.get("rssMB"),
+                    "pssMB": snap.get("pssMB"),
+                    "fdCount": snap.get("fdCount"),
+                    "threads": snap.get("threads"),
+                })
+
+            _rpc("player_command", {"action": "set_volume", "value": 0})
+            _record(0)
+            for idx in range(cycles):
+                clip = media_paths[idx % len(media_paths)]
+                _rpc("player_command", {"action": "load", "path": str(clip)})
+                time.sleep(0.15)
+                _rpc("player_command", {"action": "seek", "position": 1 + (idx % 5)})
+                _rpc("player_command", {"action": "toggle_pause"})
+                _rpc("player_command", {"action": "toggle_pause"})
+                completed_cycles = idx + 1
+                if proc.pid != start_pid or proc.poll() is not None:
+                    pid_constant = False
+                    break
+                if idx == 0 or (idx + 1) % 10 == 0 or (idx + 1) == cycles:
+                    _record(idx + 1)
+            _rpc("player_command", {"action": "stop"})
+            time.sleep(2.0)
+            _record(completed_cycles)
+    except Exception as exc:
+        errors.append(str(exc))
+        pid_constant = False
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=4.0)
+        shutil.rmtree(soak_sandbox, ignore_errors=True)
+
+    elapsed_sec = max(0.001, time.monotonic() - t0)
+    rapl_end = read_rapl_snapshot()
+    return {
+        "mode": "in_process",
+        "cycles": completed_cycles,
+        "targetCycles": cycles,
+        "pid": start_pid,
+        "pidConstant": pid_constant,
+        "allCompleted": (completed_cycles == cycles) and pid_constant and not errors,
+        "elapsedMs": round(elapsed_sec * 1000.0, 1),
+        "rssStartMB": round(rss_vals[0], 2) if rss_vals else None,
+        "rssPeakMB": round(max(rss_vals), 2) if rss_vals else None,
+        "rssEndMB": round(rss_vals[-1], 2) if rss_vals else None,
+        "rssDeltaMB": round(rss_vals[-1] - rss_vals[0], 2) if len(rss_vals) >= 2 else 0.0,
+        "pssStartMB": round(pss_vals[0], 2) if pss_vals else None,
+        "pssPeakMB": round(max(pss_vals), 2) if pss_vals else None,
+        "pssEndMB": round(pss_vals[-1], 2) if pss_vals else None,
+        "pssDeltaMB": round(pss_vals[-1] - pss_vals[0], 2) if len(pss_vals) >= 2 else 0.0,
+        "fdStart": fd_vals[0] if fd_vals else None,
+        "fdPeak": max(fd_vals) if fd_vals else None,
+        "fdEnd": fd_vals[-1] if fd_vals else None,
+        "fdDelta": (fd_vals[-1] - fd_vals[0]) if len(fd_vals) >= 2 else 0,
+        "checkpoints": checkpoints,
+        "errors": errors,
+        "energy": {
+            "rapl": compute_rapl_delta(rapl_start, rapl_end, elapsed_sec),
+            "powerSupply": summarize_power_supply(psu_samples),
+        },
     }
 
 
@@ -642,6 +1023,11 @@ if not skip_wakeup_probe:
                 run_sampled_probe(f"cycle_{idx:02d}", "video", h264_fixture, min(800, playback_ms))
             )
 
+in_process_soak: dict[str, Any] | None = None
+if in_process_soak_enabled:
+    soak_media = [p for p in (h264_fixture, hdr_fixture) if p.is_file()]
+    in_process_soak = run_in_process_soak(soak_cycles, soak_media)
+
 # Compute repeated-cycle RSS, FD, and context-switch deltas
 cycle_deltas: dict[str, Any] | None = None
 if cycle_probes:
@@ -692,16 +1078,173 @@ for jf in sorted(json_files):
         print(f"Invalid pipeline diagnostics in {p}: {error}", file=sys.stderr)
 
 any_sw = any(bool((c.get("gpu") or {}).get("isSoftwareRasterizer")) for c in hw_cases)
+any_sw_decode = any(
+    (c.get("decodePolicy") or {}).get("hwdecActive") is False
+    for c in hw_cases
+    if (c.get("decodePolicy") or {}).get("hwdecActive") is not None
+)
+
+power_phases: dict[str, Any] = {}
+for w in wakeup_probes:
+    energy = w.get("energy") or {}
+    rapl = energy.get("rapl") or {}
+    psu = energy.get("powerSupply") or {}
+    phase_status = "ok" if (rapl.get("status") == "ok" or psu.get("status") == "ok") else "unavailable"
+    power_phases[w["name"]] = {
+        "status": phase_status,
+        "duration_s": round(float(w["elapsedMs"]) / 1000.0, 3) if w.get("elapsedMs") is not None else None,
+        "rapl_joules": rapl.get("joules"),
+        "rapl_avg_watts": rapl.get("avgWatts"),
+        "power_supply_avg_watts": psu.get("avgWatts"),
+        "voluntary_ctxt_per_sec": (w.get("voluntaryCtxtSwitches") or {}).get("steadyPerSec"),
+        "rss_peak_mb": w.get("rssPeakMB"),
+        "pss_peak_mb": w.get("pssPeakMB"),
+        "fd_peak": w.get("fdPeak"),
+    }
+
+rapl_any_ok = any((w.get("energy") or {}).get("rapl", {}).get("status") == "ok" for w in wakeup_probes)
+psu_any_ok = any((w.get("energy") or {}).get("powerSupply", {}).get("status") == "ok" for w in wakeup_probes)
+rapl_reason = None if rapl_any_ok else (
+    next(((w.get("energy") or {}).get("rapl", {}).get("reason") for w in wakeup_probes if (w.get("energy") or {}).get("rapl", {}).get("reason")), None)
+    or host_info.get("raplReason")
+    or "RAPL unavailable"
+)
+psu_reason = None if psu_any_ok else (
+    next(((w.get("energy") or {}).get("powerSupply", {}).get("reason") for w in wakeup_probes if (w.get("energy") or {}).get("powerSupply", {}).get("reason")), None)
+    or host_info.get("powerSupplyReason")
+    or "power_supply unavailable"
+)
+cert_eligible = (not any_sw) and (not any_sw_decode) and (rapl_any_ok or psu_any_ok)
+cert_note = (
+    "Hardware GPU + readable power telemetry observed."
+    if cert_eligible
+    else "Not eligible for physical wattage certification (software rasterizer, software decode, or unreadable power sensors)."
+)
+power_telemetry = {
+    "raplAvailable": rapl_any_ok,
+    "raplReason": rapl_reason,
+    "powerSupplyAvailable": psu_any_ok,
+    "powerSupplyReason": psu_reason,
+    "certificationEligible": cert_eligible,
+    "certificationNote": cert_note,
+    "phases": power_phases,
+}
+
+bench_host = dict(host_info.get("benchmarkHost") or collect_host_metadata())
+if hw_cases:
+    g0 = hw_cases[0].get("gpu") or {}
+    if g0.get("vulkanDevice"):
+        bench_host["gpu_device"] = str(g0["vulkanDevice"])
+    if g0.get("rhiBackend"):
+        bench_host["renderer"] = str(g0["rhiBackend"])
+    if "isSoftwareRasterizer" in g0 and g0["isSoftwareRasterizer"] is not None:
+        bench_host["is_software_rasterizer"] = bool(g0["isSoftwareRasterizer"])
+if any_sw:
+    bench_host["is_software_rasterizer"] = True
+bench_host["software_decode"] = any_sw_decode if hw_cases else None
+
+soak_metric = None
+if in_process_soak is not None:
+    soak_metric = {
+        "mode": in_process_soak.get("mode", "in_process"),
+        "cycles": in_process_soak.get("cycles"),
+        "pid_constant": in_process_soak.get("pidConstant"),
+        "rss_start_mb": in_process_soak.get("rssStartMB"),
+        "rss_peak_mb": in_process_soak.get("rssPeakMB"),
+        "rss_end_mb": in_process_soak.get("rssEndMB"),
+        "rss_delta_mb": in_process_soak.get("rssDeltaMB"),
+        "pss_start_mb": in_process_soak.get("pssStartMB"),
+        "pss_peak_mb": in_process_soak.get("pssPeakMB"),
+        "pss_end_mb": in_process_soak.get("pssEndMB"),
+        "pss_delta_mb": in_process_soak.get("pssDeltaMB"),
+        "fd_start": in_process_soak.get("fdStart"),
+        "fd_peak": in_process_soak.get("fdPeak"),
+        "fd_end": in_process_soak.get("fdEnd"),
+        "fd_delta": in_process_soak.get("fdDelta"),
+        "checkpoints": in_process_soak.get("checkpoints") or [],
+    }
+elif cycle_deltas is not None:
+    soak_metric = {
+        "mode": "multi_process",
+        "cycles": cycle_deltas.get("cycles"),
+        "pid_constant": False,
+        "rss_start_mb": cycle_deltas.get("rssStartMB"),
+        "rss_peak_mb": cycle_deltas.get("rssMaxMB"),
+        "rss_end_mb": cycle_deltas.get("rssEndMB"),
+        "rss_delta_mb": cycle_deltas.get("rssDeltaMB"),
+        "fd_start": cycle_deltas.get("fdStart"),
+        "fd_peak": cycle_deltas.get("fdMax"),
+        "fd_end": cycle_deltas.get("fdEnd"),
+        "fd_delta": cycle_deltas.get("fdDelta"),
+        "checkpoints": [],
+    }
+
+hil_baseline_doc = {
+    "schema_version": SCHEMA_VERSION,
+    "harness": "luma_hil",
+    "template": False,
+    "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    "git_commit": detect_git_commit(root_dir),
+    "host": bench_host,
+    "metrics": {
+        "soak": soak_metric,
+        "power": {
+            "rapl_available": rapl_any_ok,
+            "rapl_reason": rapl_reason,
+            "power_supply_available": psu_any_ok,
+            "power_supply_reason": psu_reason,
+            "certification_eligible": cert_eligible,
+            "certification_note": cert_note,
+            "phases": power_phases,
+        },
+    },
+    "thresholds": thresholds,
+    "notes": [
+        "Generated by scripts/luma-hil-check.sh.",
+        "RAPL and power_supply metrics degrade to unavailable without failing when kernel permissions are absent.",
+    ],
+}
+
+if write_baseline_path is not None:
+    b_errs = validate_benchmark_document(hil_baseline_doc)
+    if b_errs:
+        print(f"WARNING: generated HIL baseline had schema validation issues: {b_errs}", file=sys.stderr)
+    write_baseline_path.parent.mkdir(parents=True, exist_ok=True)
+    write_baseline_path.write_text(json.dumps(hil_baseline_doc, indent=2) + "\n", encoding="utf-8")
+    print(f"[INFO] Wrote HIL benchmark baseline to {write_baseline_path}")
+
+baseline_comparison: dict[str, Any] | None = None
+compare_rc = 0
+if compare_baseline_path is not None:
+    try:
+        ref_doc = json.loads(compare_baseline_path.read_text(encoding="utf-8"))
+        baseline_comparison = compare_benchmarks(
+            hil_baseline_doc,
+            ref_doc,
+            thresholds=thresholds,
+            allow_host_mismatch=allow_host_mismatch,
+        )
+        print(format_comparison_text(baseline_comparison))
+        compare_rc = int(baseline_comparison["exit_code"])
+    except Exception as exc:
+        baseline_comparison = {"passed": False, "error": str(exc), "exit_code": 2}
+        print(f"ERROR: HIL baseline comparison failed: {exc}", file=sys.stderr)
+        compare_rc = 2
+
 evidence = {
     "schemaVersion": 1,
     "host": host_info,
     "softwareRasterizerObserved": any_sw,
     "wakeupProbes": wakeup_probes,
     "repeatedCycleDelta": cycle_deltas,
+    "inProcessSoak": in_process_soak,
+    "powerTelemetry": power_telemetry,
     "hardwareDiagnostics": hw_cases,
 }
 if native_hdr is not None:
     evidence["nativeHdrPlayback"] = native_hdr
+if baseline_comparison is not None:
+    evidence["baselineComparison"] = baseline_comparison
 evidence_json_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 
 
@@ -741,22 +1284,53 @@ if native_hdr is not None:
 
 if wakeup_probes:
     md_lines.extend([
-        "#### Idle & Playback Context Switches, RSS & FD Telemetry (`/proc/<pid>/status`)",
+        "#### Idle & Playback Context Switches, RSS/PSS, FD & Power Telemetry",
         "",
-        "| Phase | Exit | Elapsed (ms) | Vol Ctxt Sw (total / steady/s) | Nonvol Ctxt Sw (total / steady/s) | RSS Peak/End (MB) | FDs Peak/End |",
-        "|---|---:|---:|---|---|---|---|",
+        "| Phase | Exit | Elapsed (ms) | Vol Ctxt Sw (total / steady/s) | Nonvol Ctxt Sw (total / steady/s) | RSS Peak/End (MB) | PSS Peak/End (MB) | FDs Peak/End | RAPL (J / avg W) | Power Supply (avg W) |",
+        "|---|---:|---:|---|---|---|---|---|---|---|",
     ])
     for w in wakeup_probes:
         vol = w.get("voluntaryCtxtSwitches") or {}
         nvol = w.get("nonvoluntaryCtxtSwitches") or {}
+        energy = w.get("energy") or {}
+        rapl = energy.get("rapl") or {}
+        psu = energy.get("powerSupply") or {}
+        rapl_cell = (
+            f"{fmt(rapl.get('joules'))} J / {fmt(rapl.get('avgWatts'))} W"
+            if rapl.get("status") == "ok"
+            else "unavailable"
+        )
+        psu_cell = f"{fmt(psu.get('avgWatts'))} W" if psu.get("status") == "ok" else "unavailable"
         md_lines.append(
             f"| `{w['name']}` | {w['exitCode']} | {w['elapsedMs']} | "
             f"{fmt(vol.get('total'))} ({fmt(vol.get('steadyPerSec'))}/s) | "
             f"{fmt(nvol.get('total'))} ({fmt(nvol.get('steadyPerSec'))}/s) | "
             f"{fmt(w.get('rssPeakMB'))} / {fmt(w.get('rssEndMB'))} | "
-            f"{fmt(w.get('fdPeak'))} / {fmt(w.get('fdEnd'))} |"
+            f"{fmt(w.get('pssPeakMB'))} / {fmt(w.get('pssEndMB'))} | "
+            f"{fmt(w.get('fdPeak'))} / {fmt(w.get('fdEnd'))} | "
+            f"{rapl_cell} | {psu_cell} |"
         )
-    md_lines.append("")
+    md_lines.extend([
+        "",
+        f"- **Power Telemetry**: RAPL=`{fmt(rapl_any_ok)}` ({fmt(rapl_reason)}), "
+        f"power_supply=`{fmt(psu_any_ok)}` ({fmt(psu_reason)}), "
+        f"certificationEligible=`{fmt(cert_eligible)}`",
+        "",
+    ])
+
+if in_process_soak:
+    md_lines.extend([
+        f"**In-Process Soak ({in_process_soak.get('cycles')}/{in_process_soak.get('targetCycles')} cycles, pid={fmt(in_process_soak.get('pid'))})**: "
+        f"pidConstant=`{fmt(in_process_soak.get('pidConstant'))}`, "
+        f"allCompleted=`{fmt(in_process_soak.get('allCompleted'))}`, "
+        f"RSS start→peak→end=`{fmt(in_process_soak.get('rssStartMB'))}→{fmt(in_process_soak.get('rssPeakMB'))}→{fmt(in_process_soak.get('rssEndMB'))} MB` "
+        f"(Δ `{fmt(in_process_soak.get('rssDeltaMB'))} MB`), "
+        f"PSS start→peak→end=`{fmt(in_process_soak.get('pssStartMB'))}→{fmt(in_process_soak.get('pssPeakMB'))}→{fmt(in_process_soak.get('pssEndMB'))} MB` "
+        f"(Δ `{fmt(in_process_soak.get('pssDeltaMB'))} MB`), "
+        f"FDs start→peak→end=`{fmt(in_process_soak.get('fdStart'))}→{fmt(in_process_soak.get('fdPeak'))}→{fmt(in_process_soak.get('fdEnd'))}` "
+        f"(Δ `{fmt(in_process_soak.get('fdDelta'))}`)",
+        "",
+    ])
 
 if cycle_deltas:
     md_lines.extend([
@@ -800,6 +1374,9 @@ if hw_cases:
         )
     md_lines.append("")
 
+if baseline_comparison is not None:
+    md_lines.append(format_comparison_markdown(baseline_comparison))
+
 existing = summary_md_path.read_text(encoding="utf-8") if summary_md_path.is_file() else ""
 summary_md_path.write_text(existing + "\n".join(md_lines) + "\n", encoding="utf-8")
 
@@ -807,8 +1384,11 @@ summary_md_path.write_text(existing + "\n".join(md_lines) + "\n", encoding="utf-
 probe_failed = any(
     (p["exitCode"] != 0 or p["timedOut"]) for p in (wakeup_probes + cycle_probes)
 )
+soak_failed = in_process_soak is not None and not in_process_soak.get("allCompleted", False)
 native_hdr_failed = native_hdr is not None and not native_hdr["passed"]
-sys.exit(1 if probe_failed or native_hdr_failed else 0)
+if compare_rc != 0:
+    sys.exit(compare_rc)
+sys.exit(1 if probe_failed or soak_failed or native_hdr_failed else 0)
 PY
 PROBE_RC=$?
 set -e

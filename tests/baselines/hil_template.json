@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "harness": "luma_hil",
+  "template": true,
+  "captured_at": "2026-12-31T00:00:00+0000",
+  "git_commit": "template",
+  "host": {
+    "os": "Linux",
+    "kernel": "6.12.0-template",
+    "platform": "Linux-6.12.0-x86_64-with-glibc2.40",
+    "arch": "x86_64",
+    "cpu_model": "Reference Linux GPU Workstation CPU (replace via --write-baseline)",
+    "logical_cpus": 16,
+    "ram_total_mb": 32768.0,
+    "gpu_device": "Reference Hardware Vulkan GPU",
+    "gpu_driver": "vulkan",
+    "renderer": "vulkan",
+    "is_software_rasterizer": false,
+    "software_decode": false,
+    "qt_version": "6.12.1",
+    "display_session": "wayland"
+  },
+  "metrics": {
+    "soak": {
+      "mode": "in_process",
+      "cycles": 60,
+      "pid_constant": true,
+      "rss_start_mb": 460.0,
+      "rss_peak_mb": 780.0,
+      "rss_end_mb": 710.0,
+      "rss_delta_mb": 250.0,
+      "pss_start_mb": 385.0,
+      "pss_peak_mb": 680.0,
+      "pss_end_mb": 615.0,
+      "pss_delta_mb": 230.0,
+      "fd_start": 62,
+      "fd_peak": 90,
+      "fd_end": 66,
+      "fd_delta": 4,
+      "checkpoints": []
+    },
+    "power": {
+      "rapl_available": true,
+      "rapl_reason": null,
+      "power_supply_available": false,
+      "power_supply_reason": "desktop host without battery power_supply",
+      "certification_eligible": false,
+      "certification_note": "Template placeholder only; generate a real baseline on target hardware.",
+      "phases": {
+        "idle": {
+          "status": "ok",
+          "duration_s": 2.0,
+          "rapl_joules": 16.0,
+          "rapl_avg_watts": 8.0,
+          "power_supply_avg_watts": null,
+          "voluntary_ctxt_per_sec": 25.0,
+          "rss_peak_mb": 320.0,
+          "pss_peak_mb": 260.0,
+          "fd_peak": 54
+        },
+        "playback_h264": {
+          "status": "ok",
+          "duration_s": 2.0,
+          "rapl_joules": 30.0,
+          "rapl_avg_watts": 15.0,
+          "power_supply_avg_watts": null,
+          "voluntary_ctxt_per_sec": 180.0,
+          "rss_peak_mb": 480.0,
+          "pss_peak_mb": 410.0,
+          "fd_peak": 72
+        },
+        "playback_hevc_hdr10": {
+          "status": "ok",
+          "duration_s": 2.0,
+          "rapl_joules": 36.0,
+          "rapl_avg_watts": 18.0,
+          "power_supply_avg_watts": null,
+          "voluntary_ctxt_per_sec": 210.0,
+          "rss_peak_mb": 540.0,
+          "pss_peak_mb": 465.0,
+          "fd_peak": 76
+        }
+      }
+    }
+  },
+  "thresholds": {
+    "max_latency_regression_pct": 20.0,
+    "max_rss_regression_pct": 15.0,
+    "max_rss_regression_mb": 64.0,
+    "max_fd_regression": 16,
+    "max_blur_delta_ms": 8.0,
+    "max_power_regression_pct": 15.0
+  },
+  "notes": [
+    "Reference template only: generate a host-specific baseline with `scripts/luma-hil-check.sh --in-process-soak --write-baseline <path>`.",
+    "RAPL counters require readable /sys/class/powercap/intel-rapl*/energy_uj; hosts without permission record status=unavailable without failing.",
+    "Never claim physical wattage certification or cross-machine performance gains under llvmpipe or software decode."
+  ]
+}
