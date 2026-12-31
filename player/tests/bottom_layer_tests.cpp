@@ -436,6 +436,20 @@ void testFramePacerAndShaders() {
     expect(!noDp4aChain.usedDp4aVariant && !noDp4aChain.linearDownscaling,
            "ShaderChainManager falls back to non-DP4a CuNNy when renderer lacks DP4a");
 
+    sreq.rendererSupportsDp4a = true;
+    sreq.openGlCompat = true;
+    const ResolvedShaderChain glCompatChain = ShaderChainManager::resolve(sreq);
+    bool glCompatStripped = !glCompatChain.usedDp4aVariant && !glCompatChain.shaderPaths.isEmpty();
+    for (const QString &p : glCompatChain.shaderPaths) {
+        QFile f(p);
+        if (f.open(QIODevice::ReadOnly)
+            && f.readAll().contains("#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable")) {
+            glCompatStripped = false;
+        }
+    }
+    expect(glCompatStripped,
+           "ShaderChainManager openGlCompat forces non-DP4a CuNNy and strips optional float16 #extension into cache");
+
     expect(!ShaderChainManager::isSafeShaderFilename(QStringLiteral("../etc/passwd.glsl"))
                && !ShaderChainManager::isSafeShaderFilename(QStringLiteral("/abs/shader.glsl"))
                && ShaderChainManager::isSafeShaderFilename(QStringLiteral("my_custom_lut.glsl")),

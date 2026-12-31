@@ -65,18 +65,18 @@ protected:
 
 bool isCalibrationImage(const QImage &image) {
     if (image.isNull() || image.width() < 64 || image.height() < 64) return false;
-    const QColor reference = image.pixelColor(image.width() / 2, image.height() / 2);
-    for (int row = 16; row < image.height() - 16; row += 8) {
-        for (int column = 16; column < image.width() - 16; column += 8) {
-            const QColor pixel = image.pixelColor(column, row);
-            for (int channel : {pixel.red(), pixel.green(), pixel.blue()}) {
-                if (channel < 80 || channel > 115) return false;
-            }
-            if (std::abs(pixel.red() - reference.red()) > 4
-                || std::abs(pixel.green() - reference.green()) > 4
-                || std::abs(pixel.blue() - reference.blue()) > 4
-                || pixel.alpha() != 255) return false;
-        }
+    const int topY = image.height() / 4;
+    const int botY = (image.height() * 3) / 4;
+    const QColor topRef = image.pixelColor(image.width() / 2, topY);
+    const QColor botRef = image.pixelColor(image.width() / 2, botY);
+    if (topRef.red() < 160 || topRef.green() < 160 || topRef.blue() < 160) return false;
+    if (botRef.red() > 95 || botRef.green() > 95 || botRef.blue() > 95) return false;
+    if (topRef.red() - botRef.red() < 80) return false;
+    for (int column = image.width() / 4; column < (image.width() * 3) / 4; column += 8) {
+        const QColor tp = image.pixelColor(column, topY);
+        const QColor bp = image.pixelColor(column, botY);
+        if (tp.alpha() != 255 || bp.alpha() != 255) return false;
+        if (std::abs(tp.red() - topRef.red()) > 10 || std::abs(bp.red() - botRef.red()) > 10) return false;
     }
     return true;
 }
@@ -86,7 +86,10 @@ void writeCalibrationVideo(const QString &path) {
     require(file.open(QIODevice::WriteOnly), "Cannot create real YUV4MPEG fixture");
     const QByteArray header("YUV4MPEG2 W192 H128 F24:1 Ip A1:1 C420jpeg\n");
     require(file.write(header) == header.size(), "Cannot write video header");
-    const QByteArray frame = QByteArray("FRAME\n") + QByteArray(192 * 128, char(100))
+    // Top half bright (Y=210), bottom half dark (Y=45) so vertical inversion fails immediately.
+    const QByteArray frame = QByteArray("FRAME\n")
+        + QByteArray(192 * 64, char(210))
+        + QByteArray(192 * 64, char(45))
         + QByteArray(192 * 128 / 2, char(128));
     for (int index = 0; index < 24; ++index) {
         require(file.write(frame) == frame.size(), "Cannot write video frame");

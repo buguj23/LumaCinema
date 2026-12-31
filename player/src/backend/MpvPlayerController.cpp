@@ -3946,7 +3946,8 @@ void MpvPlayerController::refreshCustomShaders() {
             QDir::Files | QDir::Readable,
             QDir::Name | QDir::IgnoreCase);
         for (const QFileInfo &fi : entries) {
-            if (isSafeShaderFilename(fi.fileName())) {
+            if (isSafeShaderFilename(fi.fileName())
+                && fi.fileName().compare(QStringLiteral("luma_direct_pipeline.glsl"), Qt::CaseInsensitive) != 0) {
                 found << fi.fileName();
             }
         }
@@ -4094,15 +4095,16 @@ void MpvPlayerController::applyCustomShaders() {
         return;
     }
     if (!m_mpv) return;
-    // Active-renderer DP4a probe (fixes legacy hardcoded `false` in embedded mode!)
-    const bool activeDp4a = m_vulkan && m_vulkan->dp4aSupported()
-                            && (m_embeddedBackendKind.load(std::memory_order_acquire) == 1);
+    // Embedded libmpv always uses MPV_RENDER_API_TYPE_OPENGL (even when Qt Quick's outer shell
+    // uses VulkanRingInterop dma-buf), so Vulkan-only GL_EXT_spirv_intrinsics DP4a shaders and
+    // mid-file optional float16 #extension directives must not be passed verbatim.
     ShaderChainRequest sreq;
     sreq.preset = m_shaderPreset;
     sreq.customShaderNames = m_activeCustomShaders;
     sreq.customShadersDir = customShadersDir();
     sreq.searchDirs = ShaderChainManager::defaultSearchDirs(QCoreApplication::applicationDirPath());
-    sreq.rendererSupportsDp4a = activeDp4a;
+    sreq.rendererSupportsDp4a = false;
+    sreq.openGlCompat = true;
     sreq.highVramHeadroom = (!m_vulkan || !m_vulkan->initialized() || m_vulkan->heavyAiAllowed());
     const ResolvedShaderChain resolved = ShaderChainManager::resolve(sreq);
     mpv_set_property_string(m_mpv, "linear-downscaling", resolved.linearDownscaling ? "yes" : "no");

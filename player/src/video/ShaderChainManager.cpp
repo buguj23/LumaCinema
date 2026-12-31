@@ -1,5 +1,6 @@
 #include "video/ShaderChainManager.hpp"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QFile>
@@ -7,6 +8,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QSaveFile>
+#include <QStandardPaths>
 #include <algorithm>
 
 namespace luma {
@@ -76,7 +79,7 @@ ResolvedShaderChain ShaderChainManager::resolve(const ShaderChainRequest &req) {
         out.neuralScalerActive = true;
         out.deband = true;
     } else if (preset == QLatin1String("cunny")) {
-        if (req.rendererSupportsDp4a
+        if (req.rendererSupportsDp4a && !req.openGlCompat
             && appendIfFound(QStringLiteral("presets/CuNNy-dp4a-4x32-DS.glsl"))) {
             out.usedDp4aVariant = true;
         } else {
@@ -119,6 +122,12 @@ ResolvedShaderChain ShaderChainManager::resolve(const ShaderChainRequest &req) {
         appendIfFound(QStringLiteral("luma_direct_pipeline.glsl"));
     }
 
+    if (req.openGlCompat) {
+        for (QString &path : out.shaderPaths) {
+            path = ensureOpenGlCompatibleShader(path);
+        }
+    }
+
     out.scale = out.neuralScalerActive ? QStringLiteral("ewa_lanczos") : QStringLiteral("spline36");
     out.cscale = QStringLiteral("spline36");
     out.dscale = QStringLiteral("mitchell");
@@ -129,6 +138,46 @@ ResolvedShaderChain ShaderChainManager::resolve(const ShaderChainRequest &req) {
     });
     out.linearDownscaling = !hasSsim;
     return out;
+}
+
+QString ShaderChainManager::ensureOpenGlCompatibleShader(const QString &sourcePath) {
+    // Embedded libmpv (MPV_RENDER_API_TYPE_OPENGL / vo=gpu) prepends helper #define lines before
+    // each hook body. NVIDIA's strict OpenGL Cg GLSL compiler rejects mid-file optional
+    // `#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable` directives with
+    // error C7621, breaking ArtCNN/CuNNy when scaling above 1.3x. Strip only that optional
+    // extension directive into a cached FP32-fallback copy without altering upstream files.
+    static constexpr const char *kOptFp16Ext =
+        "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable";
+    QFile src(sourcePath);
+    if (!src.open(QIODevice::ReadOnly)) return sourcePath;
+    const QByteArray raw = src.readAll();
+    if (!raw.contains(kOptFp16Ext)) return sourcePath;
+
+    const QList<QByteArray> lines = raw.split('\n');
+    QByteArray filtered;
+    filtered.reserve(raw.size());
+    for (int i = 0; i < lines.size(); ++i) {
+        if (lines[i].trimmed() == kOptFp16Ext) continue;
+        filtered.append(lines[i]);
+        if (i + 1 < lines.size()) filtered.append('\n');
+    }
+
+    QString cacheBase = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (cacheBase.isEmpty()) cacheBase = QDir::tempPath() + QStringLiteral("/lumacinema-cache");
+    const QString cacheDirPath = cacheBase + QStringLiteral("/opengl-shaders");
+    QDir cacheDir(cacheDirPath);
+    if (!cacheDir.exists() && !cacheDir.mkpath(QStringLiteral("."))) return sourcePath;
+
+    const QFileInfo fi(sourcePath);
+    const QByteArray digest = QCryptographicHash::hash(raw, QCryptographicHash::Sha256).toHex().left(16);
+    const QString outPath = cacheDir.filePath(
+        QStringLiteral("%1.%2.glcompat.glsl").arg(fi.completeBaseName(), QString::fromLatin1(digest)));
+    if (QFileInfo::exists(outPath)) return outPath;
+
+    QSaveFile out(outPath);
+    if (!out.open(QIODevice::WriteOnly)) return sourcePath;
+    if (out.write(filtered) != filtered.size() || !out.commit()) return sourcePath;
+    return outPath;
 }
 
 std::optional<ShaderExtensionManifest> ShaderChainManager::loadExtension(
