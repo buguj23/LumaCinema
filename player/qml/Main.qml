@@ -35,6 +35,8 @@ Window {
     property int savedHeroIndex: 0
     property real libraryScrollY: 0
     property bool libraryWarmed: currentRoute === "library"
+    property bool playerWarmed: false
+    property bool playerSearchOpen: false
 
     // Bounded LRU warm cache (max 2 secondary routes) + persistent state snapshot for HistoryView
     property var warmSecondaryRoutes: []
@@ -103,6 +105,7 @@ Window {
     // Pause background video when leaving "player" — NEVER pause background Hi-Res audio playback!
     onCurrentRouteChanged: {
         if (currentRoute === "library") libraryWarmed = true
+        if (currentRoute === "player") playerWarmed = true
         touchWarmRoute(currentRoute)
         if (currentRoute !== "player" && Player.hasMedia && !Player.paused && !Player.directHdrActive && !Player.isAudioOnly) {
             Player.setPaused(true)
@@ -116,11 +119,37 @@ Window {
         return f.hasOwnProperty("cursorPosition") || f.hasOwnProperty("selectionStart")
     }
 
+    readonly property var playerItem: playerLoader.item
+    readonly property var playerSearchItem: playerSearchOverlayLoader.item
     readonly property var forgeItem: forgeLoader.item
     readonly property var libItem: Theme.homeShell === "legacy" ? legacyLibLoader.item : figmaLibLoader.item
     readonly property var favItem: favLoader.item
     readonly property var ticketsItem: ticketsLoader.item
     readonly property bool forgeOpen: forgeItem ? forgeItem.open : false
+    readonly property bool homeStoryboardActive: (Theme.homeShell !== "legacy")
+                                              && (win.currentRoute === "library")
+                                              && (libItem ? libItem.storyboardOpen === true : false)
+
+    function ensurePlayerView() {
+        if (!win.playerWarmed) win.playerWarmed = true
+        return playerLoader.item
+    }
+
+    function openPlayerSearchOverlay() {
+        win.playerSearchOpen = true
+        if (playerSearchItem) playerSearchItem.focusSearchInput()
+    }
+
+    function closePlayerSearchOverlay() {
+        if (!win.playerSearchOpen && !playerSearchOverlayLoader.active) return
+        if (playerSearchItem) playerSearchItem.prepareClose()
+        win.playerSearchOpen = false
+        Hub.clearSearchResults()
+        Hub.clearDialogueHits()
+        if (win.currentRoute === "player" && playerItem) {
+            playerItem.forceActiveFocus()
+        }
+    }
 
     function openTicketForge(path, title, specs, sourceId, ts, quote) {
         forgeLoader.active = true
@@ -143,16 +172,17 @@ Window {
     }
 
     readonly property bool playerOverlayOpen: win.currentRoute === "player"
-                                           && (playerView.activeDrawer !== ""
-                                               || playerView.moreMenuOpen
-                                               || playerView.contextMenuOpen)
+                                           && playerItem !== null
+                                           && (playerItem.activeDrawer !== ""
+                                               || playerItem.moreMenuOpen
+                                               || playerItem.contextMenuOpen)
 
     readonly property bool anyModalOpen: confirmDlg.open
                                       || win.forgeOpen
                                       || openUrlModal.open
                                       || ctxMenu.open
                                       || topBarShell.searchDropOpen
-                                      || playerSearchOverlay.open
+                                      || win.playerSearchOpen
                                       || (libItem ? (libItem.detailOpen || libItem.showcaseOpen) : false)
                                       || (favItem ? favItem.detailOpen : false)
                                       || (ticketsItem ? ticketsItem.showcaseOpen : false)
@@ -568,8 +598,10 @@ Window {
             Theme.applyThemePreference(mode, Desktop.systemDark)
         }
         function onUiOverlayRequested(overlay, visible) {
-            if (overlay === "chrome") playerView.chromeVisible = visible
-            else playerView.setOverlay(overlay, visible)
+            const pv = win.ensurePlayerView()
+            if (!pv) return
+            if (overlay === "chrome") pv.chromeVisible = visible
+            else pv.setOverlay(overlay, visible)
         }
     }
 
@@ -602,8 +634,8 @@ Window {
         onActivated: {
             if (win.currentRoute === "player") {
                 // P1-05: Keep playing in-place; open cross-route search overlay above PlayerView!
-                if (playerSearchOverlay.open) playerSearchOverlay.closeOverlay()
-                else playerSearchOverlay.openOverlay()
+                if (win.playerSearchOpen) win.closePlayerSearchOverlay()
+                else win.openPlayerSearchOverlay()
             } else {
                 topBarShell.focusSearchInput()
             }
@@ -619,35 +651,35 @@ Window {
         enabled: !win.anyModalOpen
         onActivated: openUrlModal.showModal()
     }
-    Shortcut { sequence: "Shift+I";     enabled: win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen; onActivated: playerView.showStatsOverlay = !playerView.showStatsOverlay }
+    Shortcut { sequence: "Shift+I";     enabled: win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen; onActivated: if (playerItem) playerItem.showStatsOverlay = !playerItem.showStatsOverlay }
     Shortcut { sequence: "PgUp";        enabled: win.playerShortcutsReady; onActivated: { if (Player.isLiveStream) Player.playPrevInQueue(); else Player.prevChapter() } }
     Shortcut { sequence: "PgDown";      enabled: win.playerShortcutsReady; onActivated: { if (Player.isLiveStream) Player.playNextInQueue(); else Player.nextChapter() } }
-    Shortcut { sequence: "Space";       enabled: win.playerShortcutsReady && !win.focusOnInteractiveButton; onActivated: { Player.togglePause(); playerView.pokeChrome() } }
-    Shortcut { sequence: "K";           enabled: win.playerShortcutsReady; onActivated: { Player.togglePause(); playerView.pokeChrome() } }
-    Shortcut { sequence: "J";           enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec); playerView.triggerSeekFlash(-Player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "L";           enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(Player.seekStepSec); playerView.triggerSeekFlash(Player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "Left";        enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec); playerView.triggerSeekFlash(-Player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "Right";       enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(Player.seekStepSec); playerView.triggerSeekFlash(Player.seekStepSec); playerView.pokeChrome() } }
-    Shortcut { sequence: "Shift+Left";  enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec * 3); playerView.triggerSeekFlash(-Player.seekStepSec * 3); playerView.pokeChrome() } }
-    Shortcut { sequence: "Shift+Right"; enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(Player.seekStepSec * 3); playerView.triggerSeekFlash(Player.seekStepSec * 3); playerView.pokeChrome() } }
-    Shortcut { sequence: "Home";        enabled: win.playerShortcutsReady; onActivated: { Player.seekAbsolute(0); Player.clearResumeHint(); playerView.pokeChrome() } }
-    Shortcut { sequence: "End";         enabled: win.playerShortcutsReady; onActivated: { if (Player.duration > 10) Player.seekAbsolute(Player.duration - 5); playerView.pokeChrome() } }
-    Shortcut { sequence: "Up";          enabled: win.playerShortcutsReady; onActivated: { Player.setVolume(Player.volume + 5); playerView.pokeChrome() } }
-    Shortcut { sequence: "Down";        enabled: win.playerShortcutsReady; onActivated: { Player.setVolume(Player.volume - 5); playerView.pokeChrome() } }
-    Shortcut { sequence: "[";           enabled: win.playerShortcutsReady; onActivated: { Player.setSpeed(Math.round((Player.speed - 0.1) * 10) / 10); playerView.pokeChrome() } }
-    Shortcut { sequence: "]";           enabled: win.playerShortcutsReady; onActivated: { Player.setSpeed(Math.round((Player.speed + 0.1) * 10) / 10); playerView.pokeChrome() } }
-    Shortcut { sequence: "Backspace";   enabled: win.playerShortcutsReady; onActivated: { Player.setSpeed(1.0); playerView.pokeChrome() } }
+    Shortcut { sequence: "Space";       enabled: win.playerShortcutsReady && !win.focusOnInteractiveButton; onActivated: { Player.togglePause(); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "K";           enabled: win.playerShortcutsReady; onActivated: { Player.togglePause(); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "J";           enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec); if (playerItem) { playerItem.triggerSeekFlash(-Player.seekStepSec); playerItem.pokeChrome() } } }
+    Shortcut { sequence: "L";           enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(Player.seekStepSec); if (playerItem) { playerItem.triggerSeekFlash(Player.seekStepSec); playerItem.pokeChrome() } } }
+    Shortcut { sequence: "Left";        enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec); if (playerItem) { playerItem.triggerSeekFlash(-Player.seekStepSec); playerItem.pokeChrome() } } }
+    Shortcut { sequence: "Right";       enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(Player.seekStepSec); if (playerItem) { playerItem.triggerSeekFlash(Player.seekStepSec); playerItem.pokeChrome() } } }
+    Shortcut { sequence: "Shift+Left";  enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec * 3); if (playerItem) { playerItem.triggerSeekFlash(-Player.seekStepSec * 3); playerItem.pokeChrome() } } }
+    Shortcut { sequence: "Shift+Right"; enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(Player.seekStepSec * 3); if (playerItem) { playerItem.triggerSeekFlash(Player.seekStepSec * 3); playerItem.pokeChrome() } } }
+    Shortcut { sequence: "Home";        enabled: win.playerShortcutsReady; onActivated: { Player.seekAbsolute(0); Player.clearResumeHint(); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "End";         enabled: win.playerShortcutsReady; onActivated: { if (Player.duration > 10) Player.seekAbsolute(Player.duration - 5); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "Up";          enabled: win.playerShortcutsReady; onActivated: { Player.setVolume(Player.volume + 5); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "Down";        enabled: win.playerShortcutsReady; onActivated: { Player.setVolume(Player.volume - 5); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "[";           enabled: win.playerShortcutsReady; onActivated: { Player.setSpeed(Math.round((Player.speed - 0.1) * 10) / 10); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "]";           enabled: win.playerShortcutsReady; onActivated: { Player.setSpeed(Math.round((Player.speed + 0.1) * 10) / 10); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "Backspace";   enabled: win.playerShortcutsReady; onActivated: { Player.setSpeed(1.0); if (playerItem) playerItem.pokeChrome() } }
     Shortcut { sequence: "F";           enabled: win.playerShortcutsReady; onActivated: win.toggleFullscreenMode() }
-    Shortcut { sequence: "M";           enabled: win.playerShortcutsReady; onActivated: { Player.setMuted(!Player.muted); playerView.pokeChrome() } }
-    Shortcut { sequence: "I";           enabled: win.playerShortcutsReady || (win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen && playerView.activeDrawer === "info"); onActivated: playerView.toggleDrawer("info") }
-    Shortcut { sequence: "H";           enabled: win.playerShortcutsReady || (win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen && playerView.activeDrawer === "hdr"); onActivated: playerView.toggleDrawer("hdr") }
-    Shortcut { sequence: "P";           enabled: win.playerShortcutsReady || (win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen && playerView.activeDrawer === "queue"); onActivated: playerView.toggleDrawer("queue") }
-    Shortcut { sequence: "B";           enabled: win.playerShortcutsReady; onActivated: { Player.setAbSplitEnabled(!Player.abSplitEnabled); playerView.pokeChrome() } }
-    Shortcut { sequence: "Shift+L";     enabled: win.playerShortcutsReady; onActivated: { Player.cycleAbLoop(); playerView.pokeChrome() } }
-    Shortcut { sequence: "Alt+L";       enabled: win.playerShortcutsReady; onActivated: { Player.clearAbLoop(); playerView.pokeChrome() } }
+    Shortcut { sequence: "M";           enabled: win.playerShortcutsReady; onActivated: { Player.setMuted(!Player.muted); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "I";           enabled: win.playerShortcutsReady || (win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen && playerItem !== null && playerItem.activeDrawer === "info"); onActivated: if (playerItem) playerItem.toggleDrawer("info") }
+    Shortcut { sequence: "H";           enabled: win.playerShortcutsReady || (win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen && playerItem !== null && playerItem.activeDrawer === "hdr"); onActivated: if (playerItem) playerItem.toggleDrawer("hdr") }
+    Shortcut { sequence: "P";           enabled: win.playerShortcutsReady || (win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen && playerItem !== null && playerItem.activeDrawer === "queue"); onActivated: if (playerItem) playerItem.toggleDrawer("queue") }
+    Shortcut { sequence: "B";           enabled: win.playerShortcutsReady; onActivated: { Player.setAbSplitEnabled(!Player.abSplitEnabled); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "Shift+L";     enabled: win.playerShortcutsReady; onActivated: { Player.cycleAbLoop(); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "Alt+L";       enabled: win.playerShortcutsReady; onActivated: { Player.clearAbLoop(); if (playerItem) playerItem.pokeChrome() } }
     Shortcut { sequence: "Alt+T";       enabled: win.playerShortcutsReady; onActivated: { win.alwaysOnTop = !win.alwaysOnTop; Player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶") } }
-    Shortcut { sequence: "G";           enabled: win.playerShortcutsReady; onActivated: { Player.setHdrAnalysisMode((Player.hdrAnalysisMode + 1) % 4); playerView.pokeChrome() } }
-    Shortcut { sequence: "Shift+G";     enabled: win.playerShortcutsReady; onActivated: playerView.captureScrapbookMoment() }
+    Shortcut { sequence: "G";           enabled: win.playerShortcutsReady; onActivated: { Player.setHdrAnalysisMode((Player.hdrAnalysisMode + 1) % 4); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "Shift+G";     enabled: win.playerShortcutsReady; onActivated: if (playerItem) playerItem.captureScrapbookMoment() }
     Shortcut { sequence: "Shift+N";     enabled: win.playerShortcutsReady; onActivated: {
         var next = !PipeWire.nightModeEnabled
         PipeWire.nightModeEnabled = next
@@ -655,8 +687,8 @@ Window {
         Player.showOsd(next ? "深夜独映模式已开启 · 动态压限 + 对白增强" : "已退出深夜独映模式")
     } }
     Shortcut { sequence: "S";           enabled: win.playerShortcutsReady; onActivated: Player.takeScreenshot("") }
-    Shortcut { sequence: ".";           enabled: win.playerShortcutsReady; onActivated: { Player.frameStep(); playerView.pokeChrome() } }
-    Shortcut { sequence: ",";           enabled: win.playerShortcutsReady; onActivated: { Player.frameBackStep(); playerView.pokeChrome() } }
+    Shortcut { sequence: ".";           enabled: win.playerShortcutsReady; onActivated: { Player.frameStep(); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: ",";           enabled: win.playerShortcutsReady; onActivated: { Player.frameBackStep(); if (playerItem) playerItem.pokeChrome() } }
     // 0..9 jump to 0%..90% of video; Alt+0..3 select HDR optical scope modes directly
     Shortcut { sequence: "0"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.0) }
     Shortcut { sequence: "1"; enabled: win.playerShortcutsReady; onActivated: Player.seekFraction(0.1) }
@@ -679,7 +711,7 @@ Window {
             if (win.forgeOpen) { win.dismissTicketForge(); return }
             if (openUrlModal.open) { openUrlModal.open = false; return }
             if (ctxMenu.open) { ctxMenu.dismiss(); return }
-            if (playerSearchOverlay.open) { playerSearchOverlay.closeOverlay(); return }
+            if (win.playerSearchOpen) { win.closePlayerSearchOverlay(); return }
             if (topBarShell.searchDropOpen) { topBarShell.closeSearch(); return }
             if (libItem && libItem.showcaseOpen) { libItem.closeShowcase(); return }
             if (libItem && libItem.detailOpen) { libItem.closeDetail(); return }
@@ -697,8 +729,8 @@ Window {
                 return
             }
             if (win.currentRoute === "player") {
-                if (playerView.activeDrawer !== "" || playerView.contextMenuOpen || playerView.showStatsOverlay || playerView.moreMenuOpen) {
-                    playerView.closeAllOverlays()
+                if (playerItem && (playerItem.activeDrawer !== "" || playerItem.contextMenuOpen || playerItem.showStatsOverlay || playerItem.moreMenuOpen)) {
+                    playerItem.closeAllOverlays()
                 } else if (win.visibility === Window.FullScreen) {
                     win.showNormal()
                 }
@@ -743,30 +775,33 @@ Window {
             maskThresholdMin: 0.5
         }
 
-        // LAYER 0: PlayerView (MpvVideoItem lazily mounted once engineActive is true + Cinema Curtain Transition)
-        PlayerView {
-            id: playerView
+        // LAYER 0: PlayerView (synchronous on-demand Loader + Cinema Curtain Transition)
+        Loader {
+            id: playerLoader
             anchors.fill: parent
             z: win.currentRoute === "player" ? 20 : 0
-            foreground: win.currentRoute === "player"
+            active: win.playerWarmed || win.currentRoute === "player" || Player.engineActive || Player.hasMedia
             opacity: win.currentRoute === "player" ? 1.0 : 0.0
             visible: opacity > 0.01
             scale: win.currentRoute === "player" ? 1.0 : (Theme.reducedMotion ? 1.0 : 0.985)
             Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 280; easing.type: Easing.OutQuint } }
             Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 340; easing.type: Easing.OutExpo } }
-            fullscreen: win.isFullscreen
-            alwaysOnTop: win.alwaysOnTop
-            targetWindow: win
             enabled: win.currentRoute === "player"
-            onBackToLibrary: win.currentRoute = "library"
-            onToggleFullscreen: win.toggleFullscreenMode()
-            onToggleAlwaysOnTop: {
-                win.alwaysOnTop = !win.alwaysOnTop
-                Player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶")
-            }
-            onOpenFileRequested: fileDialog.open()
-            onOpenTicketModal: function(path, title, specs, sourceId, ts) {
-                win.openTicketForge(path, title, specs, sourceId, ts, "")
+            sourceComponent: PlayerView {
+                foreground: win.currentRoute === "player"
+                fullscreen: win.isFullscreen
+                alwaysOnTop: win.alwaysOnTop
+                targetWindow: win
+                onBackToLibrary: win.currentRoute = "library"
+                onToggleFullscreen: win.toggleFullscreenMode()
+                onToggleAlwaysOnTop: {
+                    win.alwaysOnTop = !win.alwaysOnTop
+                    Player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶")
+                }
+                onOpenFileRequested: fileDialog.open()
+                onOpenTicketModal: function(path, title, specs, sourceId, ts) {
+                    win.openTicketForge(path, title, specs, sourceId, ts, "")
+                }
             }
         }
 
@@ -1178,77 +1213,78 @@ Window {
                 onCommandTriggered: function(cmdId) { win.handleGlobalCommand(cmdId) }
             }
 
-            // Folia Storyboard Wall overlay for the new archive home (above topBarShell, closed by window Escape Shortcut)
-            Item {
-                id: homeStoryboardOverlay
+            // Folia Storyboard Wall overlay for the new archive home (on-demand Loader, closed by window Escape Shortcut)
+            Loader {
+                id: homeStoryboardOverlayLoader
                 anchors.fill: parent
                 z: 60
-                visible: (Theme.homeShell !== "legacy") && (win.currentRoute === "library")
-                         && (libItem && libItem.storyboardOpen === true)
-
-                Rectangle { anchors.fill: parent; color: Theme.darkMode ? "#070707" : "#fafaf9" }
-
-                FoliaStoryboardWall {
-                    id: homeFoliaWall
+                active: win.homeStoryboardActive
+                visible: active
+                sourceComponent: Item {
+                    id: homeStoryboardOverlay
                     anchors.fill: parent
-                    topInset: 54
-                    wallActive: homeStoryboardOverlay.visible && (libItem ? libItem.routeActive : false)
-                    filterMediaPath: ""
-                    filterTitle: ""
-                    onPlayFrameRequested: function(mp, ts, title) {
-                        libItem.playMedia(mp, ts, false, title, 0)
-                    }
-                }
 
-                // Dedicated frosted mini-header so back button & title never collide with wall index badges
-                Rectangle {
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    height: 54
-                    z: 25
-                    color: Theme.darkMode ? "#e60b0d10" : "#f0f8f6f2"
-                    border.width: 0
+                    Rectangle { anchors.fill: parent; color: Theme.darkMode ? "#070707" : "#fafaf9" }
+
+                    FoliaStoryboardWall {
+                        id: homeFoliaWall
+                        anchors.fill: parent
+                        topInset: 54
+                        wallActive: homeStoryboardOverlay.visible && (libItem ? libItem.routeActive : false)
+                        filterMediaPath: ""
+                        filterTitle: ""
+                        onPlayFrameRequested: function(mp, ts, title) {
+                            if (libItem) libItem.playMedia(mp, ts, false, title, 0)
+                        }
+                    }
+
+                    // Dedicated frosted mini-header so back button & title never collide with wall index badges
                     Rectangle {
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                        height: 1; color: Theme.borderSubtle
-                    }
-                    Row {
                         anchors.left: parent.left
-                        anchors.leftMargin: 16
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: 12
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        height: 54
+                        z: 25
+                        color: Theme.darkMode ? "#e60b0d10" : "#f0f8f6f2"
+                        border.width: 0
                         Rectangle {
-                            width: 36; height: 36; radius: 18
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: sbHomeBackMa.containsMouse ? Theme.uiAccentSoft : Theme.bgControl
-                            border.width: 1; border.color: sbHomeBackMa.containsMouse ? Theme.uiAccent : Theme.borderSubtle
-                            VectorIcon { anchors.centerIn: parent; name: "back"; size: 17; color: Theme.ink1 }
-                            MouseArea {
-                                id: sbHomeBackMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: if (libItem) libItem.closePopovers()
-                            }
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                            height: 1; color: Theme.borderSubtle
                         }
-                        Column {
+                        Row {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 16
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: 1
-                            Text {
-                                text: "分镜墙"
-                                color: Theme.ink1; font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
+                            spacing: 12
+                            Rectangle {
+                                width: 36; height: 36; radius: 18
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: sbHomeBackMa.containsMouse ? Theme.uiAccentSoft : Theme.bgControl
+                                border.width: 1; border.color: sbHomeBackMa.containsMouse ? Theme.uiAccent : Theme.borderSubtle
+                                VectorIcon { anchors.centerIn: parent; name: "back"; size: 17; color: Theme.ink1 }
+                                MouseArea {
+                                    id: sbHomeBackMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: if (libItem) libItem.closePopovers()
+                                }
                             }
-                            Text {
-                                text: "横向滑动漫游 · 点击静帧聚焦 · Esc 返回放映厅"
-                                color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 11
+                            Column {
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 1
+                                Text {
+                                    text: "分镜墙"
+                                    color: Theme.ink1; font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
+                                }
+                                Text {
+                                    text: "横向滑动漫游 · 点击静帧聚焦 · Esc 返回放映厅"
+                                    color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 11
+                                }
                             }
                         }
                     }
-                }
 
-                Connections {
-                    target: homeStoryboardOverlay
-                    function onVisibleChanged() {
+                    Component.onCompleted: {
                         homeFoliaWall.closeExpanded()
-                        if (homeStoryboardOverlay.visible) homeFoliaWall.pickRandomDrift(true)
+                        homeFoliaWall.pickRandomDrift(true)
                     }
                 }
             }
@@ -1369,171 +1405,170 @@ Window {
         }
     }
     // P1-05: Cross-route floating Command & Search Overlay (Ctrl+K while playing NEVER switches route or pauses!)
-    Item {
-        id: playerSearchOverlay
+    Loader {
+        id: playerSearchOverlayLoader
         anchors.fill: parent
         z: 55
-        property bool open: false
-        visible: open
-
-        function openOverlay() {
-            open = true
-            playerSearchDropdown.instantOpen = true
-            playerSearchInput.forceActiveFocus()
-            playerSearchInput.selectAll()
-        }
-
-        function closeOverlay() {
-            playerSearchDebounce.stop()
-            open = false
-            playerSearchInput.focus = false
-            Hub.clearSearchResults()
-            Hub.clearDialogueHits()
-            if (win.currentRoute === "player") {
-                playerView.forceActiveFocus()
-            }
-        }
-
-        Timer {
-            id: playerSearchDebounce
-            interval: 280
-            onTriggered: playerSearchDropdown.runServerSearch(playerSearchInput.text)
-        }
-
-        // Click outside to dismiss without touching playback state
-        MouseArea {
+        active: win.playerSearchOpen
+        visible: active
+        sourceComponent: Item {
+            id: playerSearchOverlay
             anchors.fill: parent
-            onClicked: playerSearchOverlay.closeOverlay()
-        }
 
-        Column {
-            anchors.top: parent.top
-            anchors.topMargin: 56
-            anchors.horizontalCenter: parent.horizontalCenter
-            width: Math.min(parent.width - 48, 480)
-            spacing: 8
+            function focusSearchInput() {
+                playerSearchDropdown.instantOpen = true
+                playerSearchInput.forceActiveFocus()
+                playerSearchInput.selectAll()
+            }
 
-            Rectangle {
-                width: parent.width
-                height: 44
-                radius: 14
-                color: "#f2101319"
-                border.width: 1
-                border.color: playerSearchInput.activeFocus ? Theme.uiAccent : "#38ffffff"
+            function prepareClose() {
+                playerSearchDebounce.stop()
+                playerSearchInput.focus = false
+            }
 
-                Row {
-                    anchors.fill: parent
-                    anchors.leftMargin: 14
-                    anchors.rightMargin: 12
-                    spacing: 10
+            Component.onCompleted: focusSearchInput()
 
-                    VectorIcon { name: "search"; size: 15; color: "#c9d1de"; anchors.verticalCenter: parent.verticalCenter }
+            Timer {
+                id: playerSearchDebounce
+                interval: 280
+                onTriggered: playerSearchDropdown.runServerSearch(playerSearchInput.text)
+            }
 
-                    TextInput {
-                        id: playerSearchInput
-                        width: parent.width - 96
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: "#f8fafc"
-                        font.family: Theme.fontSans
-                        font.pixelSize: 13
-                        clip: true
-                        Accessible.role: Accessible.EditableText
-                        Accessible.name: "播放器全局搜索"
-                        onTextChanged: {
-                            playerSearchDropdown.resetSelection()
-                            if (text.trim().length === 0) {
-                                playerSearchDebounce.stop()
-                                Hub.clearSearchResults()
-                                Hub.clearDialogueHits()
-                            } else {
-                                playerSearchDebounce.restart()
-                            }
-                        }
-                        onAccepted: {
-                            playerSearchDebounce.stop()
-                            if (playerSearchDropdown.activateSelected()) {
-                                playerSearchOverlay.closeOverlay()
-                                return
-                            }
-                            var q = text.trim()
-                            if (q.length > 0) {
-                                topBarShell.recordSearchQuery(q)
-                                win.activeSearchQuery = q
-                                playerSearchOverlay.closeOverlay()
-                                win.currentRoute = "library"
-                            } else {
-                                playerSearchOverlay.closeOverlay()
-                            }
-                        }
-                        Keys.onDownPressed: function(ev) {
-                            ev.accepted = true
-                            playerSearchDropdown.moveSelection(1)
-                        }
-                        Keys.onUpPressed: function(ev) {
-                            ev.accepted = true
-                            playerSearchDropdown.moveSelection(-1)
-                        }
-                        Keys.onEscapePressed: function(ev) {
-                            ev.accepted = true
-                            playerSearchOverlay.closeOverlay()
-                        }
+            // Click outside to dismiss without touching playback state
+            MouseArea {
+                anchors.fill: parent
+                onClicked: win.closePlayerSearchOverlay()
+            }
 
-                        Text {
-                            visible: playerSearchInput.text.length === 0
-                            text: "搜索影片、台词瞬移或命令…（播放不中断）"
-                            color: "#94a3b8"
+            Column {
+                anchors.top: parent.top
+                anchors.topMargin: 56
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: Math.min(parent.width - 48, 480)
+                spacing: 8
+
+                Rectangle {
+                    width: parent.width
+                    height: 44
+                    radius: 14
+                    color: "#f2101319"
+                    border.width: 1
+                    border.color: playerSearchInput.activeFocus ? Theme.uiAccent : "#38ffffff"
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: 14
+                        anchors.rightMargin: 12
+                        spacing: 10
+
+                        VectorIcon { name: "search"; size: 15; color: "#c9d1de"; anchors.verticalCenter: parent.verticalCenter }
+
+                        TextInput {
+                            id: playerSearchInput
+                            width: parent.width - 96
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: "#f8fafc"
                             font.family: Theme.fontSans
                             font.pixelSize: 13
-                            elide: Text.ElideRight
-                            width: parent.width
+                            clip: true
+                            Accessible.role: Accessible.EditableText
+                            Accessible.name: "播放器全局搜索"
+                            onTextChanged: {
+                                playerSearchDropdown.resetSelection()
+                                if (text.trim().length === 0) {
+                                    playerSearchDebounce.stop()
+                                    Hub.clearSearchResults()
+                                    Hub.clearDialogueHits()
+                                } else {
+                                    playerSearchDebounce.restart()
+                                }
+                            }
+                            onAccepted: {
+                                playerSearchDebounce.stop()
+                                if (playerSearchDropdown.activateSelected()) {
+                                    win.closePlayerSearchOverlay()
+                                    return
+                                }
+                                var q = text.trim()
+                                if (q.length > 0) {
+                                    topBarShell.recordSearchQuery(q)
+                                    win.activeSearchQuery = q
+                                    win.closePlayerSearchOverlay()
+                                    win.currentRoute = "library"
+                                } else {
+                                    win.closePlayerSearchOverlay()
+                                }
+                            }
+                            Keys.onDownPressed: function(ev) {
+                                ev.accepted = true
+                                playerSearchDropdown.moveSelection(1)
+                            }
+                            Keys.onUpPressed: function(ev) {
+                                ev.accepted = true
+                                playerSearchDropdown.moveSelection(-1)
+                            }
+                            Keys.onEscapePressed: function(ev) {
+                                ev.accepted = true
+                                win.closePlayerSearchOverlay()
+                            }
+
+                            Text {
+                                visible: playerSearchInput.text.length === 0
+                                text: "搜索影片、台词瞬移或命令…（播放不中断）"
+                                color: "#94a3b8"
+                                font.family: Theme.fontSans
+                                font.pixelSize: 13
+                                elide: Text.ElideRight
+                                width: parent.width
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+
+                        Rectangle {
+                            height: 22; width: 42; radius: 5
+                            color: "#22ffffff"; border.width: 1; border.color: "#28ffffff"
                             anchors.verticalCenter: parent.verticalCenter
+                            Text { anchors.centerIn: parent; text: "ESC"; color: "#cbd5e1"; font.family: Theme.fontMono; font.pixelSize: 10 }
                         }
                     }
+                }
 
-                    Rectangle {
-                        height: 22; width: 42; radius: 5
-                        color: "#22ffffff"; border.width: 1; border.color: "#28ffffff"
-                        anchors.verticalCenter: parent.verticalCenter
-                        Text { anchors.centerIn: parent; text: "ESC"; color: "#cbd5e1"; font.family: Theme.fontMono; font.pixelSize: 10 }
+                SearchDropdown {
+                    id: playerSearchDropdown
+                    open: win.playerSearchOpen
+                    query: playerSearchInput.text
+                    recentQueries: topBarShell.recentQueries
+                    width: parent.width
+                    height: Math.min(410, Math.max(220, win.height - 140))
+                    onClosed: win.closePlayerSearchOverlay()
+                    onPlayMedia: function(item) {
+                        topBarShell.recordSearchQuery(playerSearchInput.text)
+                        win.closePlayerSearchOverlay()
+                        if (item && item.path) win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
                     }
-                }
-            }
-
-            SearchDropdown {
-                id: playerSearchDropdown
-                open: playerSearchOverlay.open
-                query: playerSearchInput.text
-                recentQueries: topBarShell.recentQueries
-                width: parent.width
-                height: Math.min(410, Math.max(220, win.height - 140))
-                onClosed: playerSearchOverlay.closeOverlay()
-                onPlayMedia: function(item) {
-                    topBarShell.recordSearchQuery(playerSearchInput.text)
-                    playerSearchOverlay.closeOverlay()
-                    if (item && item.path) win.playMediaSmart(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
-                }
-                onPlayChannel: function(ch) {
-                    topBarShell.recordSearchQuery(playerSearchInput.text)
-                    playerSearchOverlay.closeOverlay()
-                    topBarShell.quickPlayChannel(ch)
-                }
-                onJumpDialogue: function(hit) {
-                    topBarShell.recordSearchQuery(playerSearchInput.text)
-                    playerSearchOverlay.closeOverlay()
-                    win.handleQuickJumpDialogue(hit)
-                }
-                onFilterPicked: function(f) {
-                    playerSearchOverlay.closeOverlay()
-                    win.activeLibFilter = f
-                    win.currentRoute = "library"
-                }
-                onCommandTriggered: function(cmdId) {
-                    playerSearchOverlay.closeOverlay()
-                    win.handleGlobalCommand(cmdId)
-                }
-                onQueryPicked: function(q) {
-                    playerSearchInput.text = q
-                    playerSearchDropdown.runServerSearch(q)
+                    onPlayChannel: function(ch) {
+                        topBarShell.recordSearchQuery(playerSearchInput.text)
+                        win.closePlayerSearchOverlay()
+                        topBarShell.quickPlayChannel(ch)
+                    }
+                    onJumpDialogue: function(hit) {
+                        topBarShell.recordSearchQuery(playerSearchInput.text)
+                        win.closePlayerSearchOverlay()
+                        win.handleQuickJumpDialogue(hit)
+                    }
+                    onFilterPicked: function(f) {
+                        win.closePlayerSearchOverlay()
+                        win.activeLibFilter = f
+                        win.currentRoute = "library"
+                    }
+                    onCommandTriggered: function(cmdId) {
+                        win.closePlayerSearchOverlay()
+                        win.handleGlobalCommand(cmdId)
+                    }
+                    onQueryPicked: function(q) {
+                        playerSearchInput.text = q
+                        playerSearchDropdown.runServerSearch(q)
+                    }
                 }
             }
         }

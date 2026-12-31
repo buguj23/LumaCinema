@@ -36,13 +36,15 @@ Item {
     }
 
     readonly property var matchedDialogue: {
+        if (!open) return []
         var q = query.trim()
         var isAscii = /^[\x00-\x7F]+$/.test(q)
         var eligible = (!isAscii && q.length >= 2) || (isAscii && q.length >= 3)
-        return (open && eligible && Hub && Hub.dialogueHits) ? Hub.dialogueHits : []
+        return (eligible && Hub && Hub.dialogueHits) ? Hub.dialogueHits : []
     }
 
     readonly property var matchedMedia: {
+        if (!open) return []
         var q = query.trim()
         var qLow = q.toLowerCase()
         if (q.length > 0 && Hub && Hub.searchResultsQuery === q) {
@@ -67,6 +69,7 @@ Item {
     }
 
     readonly property var matchedIptv: {
+        if (!open) return []
         var q = query.trim().toLowerCase()
         if (q.length === 0) return []
         var out = []
@@ -80,6 +83,7 @@ Item {
     }
 
     readonly property var matchedCommands: {
+        if (!open) return []
         var all = [
             { id: "open_file",   icon: "folder",   label: "打开本地影片 / 音频文件", keys: "打开 文件 视频 open file 播放" },
             { id: "open_url",    icon: "link",     label: "打开网络视频或直播 URL", keys: "网络 链接 url m3u8 rtsp 流" },
@@ -143,6 +147,16 @@ Item {
             return true
         }
         return false
+    }
+
+    Component.onCompleted: {
+        if (open) {
+            resetSelection()
+            const q = query.trim()
+            if (q.length >= 1 && Hub.searchResultsQuery !== q) {
+                runServerSearch(q)
+            }
+        }
     }
 
     onOpenChanged: {
@@ -278,7 +292,7 @@ Item {
 
                 // Section 1.5: Dialogue Jump (台词瞬移搜索 — click to jump straight to exact second!)
                 Column {
-                    visible: drop.matchedDialogue.length > 0 || (drop.query.trim().length >= 2 && Hub.dialogueSearching)
+                    visible: drop.matchedDialogue.length > 0 || (drop.open && drop.query.trim().length >= 2 && Hub.dialogueSearching)
                     width: parent.width; spacing: 3
                     Row {
                         width: parent.width; leftPadding: 4; spacing: 6
