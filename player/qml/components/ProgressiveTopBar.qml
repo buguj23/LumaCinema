@@ -2,12 +2,11 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 import QtQuick.Window
-import QtQuick.Effects
 
 // LumaCinema v0.4 — Floating Cinema Atelier Top Navigation Bar (52px)
 // Replaces the 226px SaaS admin sidebar with a calm, full-bleed floating header:
 // - Transparent dark scrim with crisp white ink while floating over the Full-Bleed Cinema Stage
-// - Smoothly adapts to translucent Darkroom Charcoal / Ivory Paper when scrolled or on secondary routes
+// - Smoothly adapts to matte Darkroom Charcoal / Ivory Paper when scrolled or on secondary routes
 // - 960x600 safe spacing with zero overlaps
 Item {
     id: bar
@@ -24,8 +23,6 @@ Item {
     property bool searchDropOpen: false
     property bool customBackdropEnabled: false
     property color customBackdropColor: "#11181b"
-    property Item backdropSourceItem: null
-    property bool frostedGlassEnabled: true
     property bool showThemeToggle: true
     property var recentQueries: []
     property real ticketTabPulse: 0.0
@@ -133,36 +130,6 @@ Item {
         }
     }
 
-    // True 24px frosted backdrop blur over the content stage beneath the bar (never overlaps itself)
-    readonly property bool glassActive: bar.frostedGlassEnabled && !bar.overDarkHero
-                                       && !Theme.blurDisabled && bar.backdropSourceItem !== null
-                                       && bar.visible && bar.width > 0 && bar.height > 0
-
-    ShaderEffectSource {
-        id: topbarBlurSrc
-        visible: false
-        sourceItem: bar.glassActive ? bar.backdropSourceItem : null
-        sourceRect: {
-            if (!bar.backdropSourceItem) return Qt.rect(0, 0, 0, 0)
-            var p = bar.mapToItem(bar.backdropSourceItem, 0, 0)
-            return Qt.rect(p.x, p.y, bar.width, bar.height)
-        }
-        live: bar.glassActive
-        smooth: true
-        recursive: false
-    }
-
-    MultiEffect {
-        anchors.fill: parent
-        visible: bar.glassActive
-        source: topbarBlurSrc
-        blurEnabled: true
-        blur: 0.85
-        blurMax: 48
-        saturation: 1.28
-        brightness: Theme.darkMode ? 0.82 : 1.0
-    }
-
     // Hero-mode top-down fading scrim for WCAG AA legibility over full-bleed poster
     Rectangle {
         anchors.fill: parent
@@ -176,15 +143,17 @@ Item {
         }
     }
 
-    // Frosted tint layer (composited over live blur, or solid fallback when blur is unavailable/disabled)
+    // Matte floating tonal header surface when scrolled past hero or on secondary routes
     Rectangle {
         anchors.fill: parent
         opacity: bar.overDarkHero ? 0.0 : 1.0
         visible: opacity > 0.01
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
-        color: bar.glassActive
-               ? (Theme.darkMode ? "#b8111318" : "#ccf8f6f0")
-               : (bar.customBackdropEnabled ? bar.customBackdropColor : (Theme.darkMode ? "#f5090a0c" : "#f7f4f2ed"))
+        color: bar.customBackdropEnabled
+               ? bar.customBackdropColor
+               : (Theme.darkMode
+                  ? (Theme.blurDisabled ? Theme.theaterGlassSolid : "#f5090a0c")
+                  : "#f7f4f2ed")
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
             height: 1
