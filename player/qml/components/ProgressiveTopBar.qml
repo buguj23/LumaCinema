@@ -22,6 +22,8 @@ Item {
     // min/max/close), so we suppress duplicate custom window controls and drag overlay.
     property bool nativeWindowFrame: false
     property bool searchDropOpen: false
+    property bool searchDropInstantOpen: false
+    readonly property var searchDropdownItem: searchDropdownLoader.item
     property bool customBackdropEnabled: false
     property color customBackdropColor: "#11181b"
     property Item backdropSourceItem: null
@@ -66,8 +68,16 @@ Item {
         searchDropOpen = false
     }
 
+    onSearchDropOpenChanged: {
+        if (!searchDropOpen) {
+            searchDropInstantOpen = false
+            Hub.clearSearchResults()
+            Hub.clearDialogueHits()
+        }
+    }
+
     function focusSearchInput() {
-        searchDropdown.instantOpen = true
+        searchDropInstantOpen = true
         searchInput.forceActiveFocus()
         searchDropOpen = true
     }
@@ -108,8 +118,8 @@ Item {
         interval: 280
         onTriggered: {
             var q = searchInput.text
-            if (bar.searchDropOpen) {
-                searchDropdown.runServerSearch(q)
+            if (bar.searchDropOpen && bar.searchDropdownItem) {
+                bar.searchDropdownItem.runServerSearch(q)
             }
             if (bar.currentRoute === "library" || bar.currentRoute === "iptv") {
                 bar.searchSubmitted(q)
@@ -415,7 +425,7 @@ Item {
                         }
                         onTextChanged: {
                             bar.searchText = text
-                            searchDropdown.resetSelection()
+                            if (bar.searchDropdownItem) bar.searchDropdownItem.resetSelection()
                             if (text.trim().length === 0) {
                                 searchDebounce.stop()
                                 Hub.clearSearchResults()
@@ -429,7 +439,7 @@ Item {
                         }
                         onAccepted: {
                             searchDebounce.stop()
-                            if (bar.searchDropOpen && searchDropdown.activateSelected()) return
+                            if (bar.searchDropOpen && bar.searchDropdownItem && bar.searchDropdownItem.activateSelected()) return
                             bar.recordSearchQuery(text)
                             bar.searchSubmitted(text)
                             bar.searchDropOpen = false
@@ -437,18 +447,18 @@ Item {
                         Keys.onDownPressed: function(ev) {
                             ev.accepted = true
                             if (!bar.searchDropOpen) {
-                                searchDropdown.instantOpen = true
+                                bar.searchDropInstantOpen = true
                                 bar.searchDropOpen = true
                             }
-                            searchDropdown.moveSelection(1)
+                            if (bar.searchDropdownItem) bar.searchDropdownItem.moveSelection(1)
                         }
                         Keys.onUpPressed: function(ev) {
                             ev.accepted = true
                             if (!bar.searchDropOpen) {
-                                searchDropdown.instantOpen = true
+                                bar.searchDropInstantOpen = true
                                 bar.searchDropOpen = true
                             }
-                            searchDropdown.moveSelection(-1)
+                            if (bar.searchDropdownItem) bar.searchDropdownItem.moveSelection(-1)
                         }
                         Keys.onEscapePressed: function(ev) {
                             ev.accepted = true
@@ -508,30 +518,34 @@ Item {
                 }
             }
 
-            SearchDropdown {
-                id: searchDropdown
-                open: bar.searchDropOpen
-                query: bar.searchText
-                recentQueries: bar.recentQueries
+            Loader {
+                id: searchDropdownLoader
+                active: bar.searchDropOpen
                 anchors.top: parent.bottom
                 anchors.topMargin: 8
                 anchors.right: parent.right
                 width: Math.min(bar.width - 32, 420)
                 height: Math.min(410, Math.max(220, (bar.parent ? bar.parent.height : 600) - 88))
                 z: 65
-                onClosed: { bar.searchDropOpen = false; searchInput.focus = false }
-                onPlayMedia: function(item) { bar.recordSearchQuery(bar.searchText); bar.quickPlayMedia(item) }
-                onPlayChannel: function(ch) { bar.recordSearchQuery(bar.searchText); bar.quickPlayChannel(ch) }
-                onJumpDialogue: function(hit) { bar.recordSearchQuery(bar.searchText); bar.quickJumpDialogue(hit) }
-                onFilterPicked: function(f) { bar.filterPicked(f) }
-                onCommandTriggered: function(cmdId) { bar.commandTriggered(cmdId) }
-                onQueryPicked: function(q) {
-                    searchDebounce.stop()
-                    searchInput.text = q
-                    bar.recordSearchQuery(q)
-                    bar.searchSubmitted(q)
-                    bar.searchDropOpen = false
-                    searchInput.focus = false
+                sourceComponent: SearchDropdown {
+                    open: bar.searchDropOpen
+                    instantOpen: bar.searchDropInstantOpen
+                    query: bar.searchText
+                    recentQueries: bar.recentQueries
+                    onClosed: { bar.searchDropOpen = false; searchInput.focus = false }
+                    onPlayMedia: function(item) { bar.recordSearchQuery(bar.searchText); bar.quickPlayMedia(item) }
+                    onPlayChannel: function(ch) { bar.recordSearchQuery(bar.searchText); bar.quickPlayChannel(ch) }
+                    onJumpDialogue: function(hit) { bar.recordSearchQuery(bar.searchText); bar.quickJumpDialogue(hit) }
+                    onFilterPicked: function(f) { bar.filterPicked(f) }
+                    onCommandTriggered: function(cmdId) { bar.commandTriggered(cmdId) }
+                    onQueryPicked: function(q) {
+                        searchDebounce.stop()
+                        searchInput.text = q
+                        bar.recordSearchQuery(q)
+                        bar.searchSubmitted(q)
+                        bar.searchDropOpen = false
+                        searchInput.focus = false
+                    }
                 }
             }
         }
