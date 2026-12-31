@@ -11,6 +11,8 @@
 
 #include <cstring>
 #include <iostream>
+#include <vector>
+#include <vulkan/vulkan.h>
 
 namespace {
 
@@ -748,6 +750,91 @@ void testLiveLocalHostHardwareProbe() {
            "probeV4l2Decoders boolean return matches populated profile list invariant");
 }
 
+void testSharedVulkanInstanceAndDeferredProbes() {
+    uint32_t loaderApi = VK_API_VERSION_1_2;
+    if (auto enumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+            vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"))) {
+        enumVer(&loaderApi);
+    }
+
+    VkApplicationInfo appInfo{};
+    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    appInfo.pApplicationName = "LumaCinemaTest";
+    appInfo.apiVersion = loaderApi;
+
+    VkInstanceCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &appInfo;
+
+    VkInstance sharedInst = VK_NULL_HANDLE;
+    const bool createdShared =
+        (vkCreateInstance(&ci, nullptr, &sharedInst) == VK_SUCCESS && sharedInst != VK_NULL_HANDLE);
+
+    if (createdShared) {
+        const uint64_t capBefore = CapabilityProbe::vulkanInstanceCreateCount();
+        GpuCapabilities borrowedCaps = CapabilityProbe::probeGpu(
+            0, 0, QByteArray(),
+            QStringLiteral("vulkan"), QStringLiteral("unified_scenegraph"),
+            sharedInst, nullptr, /*includeExternalCodecProbes=*/false);
+        expect(CapabilityProbe::vulkanInstanceCreateCount() == capBefore,
+               "CapabilityProbe::probeGpu with borrowed VkInstance creates zero additional VkInstances");
+
+        uint32_t devCount = 0;
+        vkEnumeratePhysicalDevices(sharedInst, &devCount, nullptr);
+        if (devCount > 0) {
+            std::vector<VkPhysicalDevice> devs(devCount);
+            vkEnumeratePhysicalDevices(sharedInst, &devCount, devs.data());
+            GpuCapabilities directCaps = CapabilityProbe::probeGpu(
+                0, 0, QByteArray(),
+                QStringLiteral("vulkan"), QStringLiteral("unified_scenegraph"),
+                sharedInst, devs[0], /*includeExternalCodecProbes=*/false);
+            expect(CapabilityProbe::vulkanInstanceCreateCount() == capBefore,
+                   "CapabilityProbe::probeGpu with borrowed VkInstance+VkPhysicalDevice creates zero VkInstances");
+            expect(!directCaps.vulkanDevice.isEmpty() && directCaps.vulkanDevice != QLatin1String("none"),
+                   "CapabilityProbe::probeGpu with borrowed VkPhysicalDevice populates device metadata");
+
+            CapabilityProbe::probeExternalCodecCaps(directCaps);
+            expect(CapabilityProbe::vulkanInstanceCreateCount() == capBefore,
+                   "CapabilityProbe::probeExternalCodecCaps creates zero VkInstances");
+        }
+
+        // Adopt sharedInst into VulkanTelemetry and verify zero additional VkInstance creations
+        const uint64_t telBefore = VulkanTelemetry::vulkanInstanceCreateCount();
+        {
+            VulkanTelemetry adopted(nullptr);
+            adopted.adoptVulkanInstance(sharedInst);
+            sharedInst = VK_NULL_HANDLE; // ownership transferred
+            adopted.ensureInitialized();
+            adopted.refresh();
+            adopted.waitForPendingProbes(5000);
+            expect(adopted.initialized(), "Adopted VulkanTelemetry initializes cleanly");
+            expect(CapabilityProbe::vulkanInstanceCreateCount() == capBefore,
+                   "Adopted VulkanTelemetry triggers zero CapabilityProbe VkInstance creations");
+            expect(VulkanTelemetry::vulkanInstanceCreateCount() == telBefore,
+                   "Adopted VulkanTelemetry creates zero additional VkInstances");
+            adopted.shutdownWorker();
+            adopted.shutdownWorker(); // idempotent
+        }
+        (void)borrowedCaps;
+    }
+
+    // Standalone VulkanTelemetry must create at most 1 VkInstance across init + refresh + scene-graph switch
+    const uint64_t capStandaloneBefore = CapabilityProbe::vulkanInstanceCreateCount();
+    const uint64_t telStandaloneBefore = VulkanTelemetry::vulkanInstanceCreateCount();
+    {
+        VulkanTelemetry standalone(nullptr);
+        standalone.ensureInitialized();
+        standalone.refresh();
+        standalone.syncActiveSceneGraphDevice(0x10DEu, 0, QStringLiteral("Synthetic Switch"), QByteArray());
+        standalone.waitForPendingProbes(5000);
+        expect(CapabilityProbe::vulkanInstanceCreateCount() == capStandaloneBefore,
+               "Standalone VulkanTelemetry never triggers throwaway CapabilityProbe VkInstance creation");
+        expect(VulkanTelemetry::vulkanInstanceCreateCount() <= telStandaloneBefore + 1,
+               "Standalone VulkanTelemetry creates at most one VkInstance across init, refresh, and device sync");
+        standalone.shutdownWorker();
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -758,6 +845,7 @@ int main(int argc, char **argv) {
     testWatchdogDemotionAndCrossProfileIsolation();
     testAuthoritativeGpuIdentity();
     testLiveLocalHostHardwareProbe();
+    testSharedVulkanInstanceAndDeferredProbes();
 
     std::cout << "decode_probe_tests: " << g_passed << " passed, " << g_failed << " failed." << std::endl;
     return g_failed == 0 ? 0 : 1;

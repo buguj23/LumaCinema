@@ -69,14 +69,57 @@ struct VulkanProbeResult {
     bool anyPhysicalDevice = false;
     bool hardwareExternalMem = false;
     QByteArrayList candidateInteropExtensions;
+    VkInstance instance = VK_NULL_HANDLE;
+
+    VulkanProbeResult() = default;
+    ~VulkanProbeResult() {
+        if (instance != VK_NULL_HANDLE) {
+            vkDestroyInstance(instance, nullptr);
+            instance = VK_NULL_HANDLE;
+        }
+    }
+    VulkanProbeResult(const VulkanProbeResult &) = delete;
+    VulkanProbeResult &operator=(const VulkanProbeResult &) = delete;
+    VulkanProbeResult(VulkanProbeResult &&other) noexcept
+        : anyPhysicalDevice(other.anyPhysicalDevice),
+          hardwareExternalMem(other.hardwareExternalMem),
+          candidateInteropExtensions(std::move(other.candidateInteropExtensions)),
+          instance(other.instance) {
+        other.instance = VK_NULL_HANDLE;
+    }
+    VulkanProbeResult &operator=(VulkanProbeResult &&other) noexcept {
+        if (this != &other) {
+            if (instance != VK_NULL_HANDLE) {
+                vkDestroyInstance(instance, nullptr);
+            }
+            anyPhysicalDevice = other.anyPhysicalDevice;
+            hardwareExternalMem = other.hardwareExternalMem;
+            candidateInteropExtensions = std::move(other.candidateInteropExtensions);
+            instance = other.instance;
+            other.instance = VK_NULL_HANDLE;
+        }
+        return *this;
+    }
+
+    VkInstance takeInstance() noexcept {
+        VkInstance out = instance;
+        instance = VK_NULL_HANDLE;
+        return out;
+    }
 };
 
 VulkanProbeResult probeVulkanDevices() {
     VulkanProbeResult out;
+    uint32_t loaderApi = VK_API_VERSION_1_2;
+    if (auto enumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+            vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"))) {
+        enumVer(&loaderApi);
+    }
+
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "LumaCinema";
-    appInfo.apiVersion = VK_API_VERSION_1_1;
+    appInfo.apiVersion = loaderApi;
 
     VkInstanceCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -86,6 +129,7 @@ VulkanProbeResult probeVulkanDevices() {
     if (vkCreateInstance(&ci, nullptr, &instance) != VK_SUCCESS || instance == VK_NULL_HANDLE) {
         return out;
     }
+    out.instance = instance;
 
     static const char *kDesiredExts[] = {
         "VK_KHR_external_memory_fd",
@@ -135,7 +179,6 @@ VulkanProbeResult probeVulkanDevices() {
         }
     }
 
-    vkDestroyInstance(instance, nullptr);
     return out;
 }
 
@@ -498,6 +541,7 @@ int main(int argc, char *argv[]) {
     }
 
     luma::VulkanTelemetry vulkan(nullptr);
+    vulkan.adoptVulkanInstance(vkProbe.takeInstance());
     luma::PipeWireController pipewire(nullptr);
     pipewire.applyEnvironment(envCaps);
 
@@ -559,7 +603,8 @@ int main(int argc, char *argv[]) {
     QObject::connect(&player, &luma::MpvPlayerController::playbackStateChanged,
                      &ticketAudio, stopTicketAudioOnMoviePlay);
 
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, selfTestMode]() {
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, &vulkan, selfTestMode]() {
+        vulkan.shutdownWorker();
         ticketAudio.stop();
         player.stop(); // Release the stream lease while the hub event loop is alive.
         if (!selfTestMode) {
@@ -686,6 +731,8 @@ int main(int argc, char *argv[]) {
         if (firstFrameMs < 0) firstFrameMs = startupTimer.elapsed();
     });
     auto buildFullReport = [&]() -> luma::PipelineDiagnosticReport {
+        vulkan.ensureInitialized();
+        vulkan.waitForPendingProbes();
         const QJsonObject desktopObj = mpris.toDesktopJson(&portalAdapter, -1);
         auto rep = player.collectDiagnosticsReport(
             desktopObj,

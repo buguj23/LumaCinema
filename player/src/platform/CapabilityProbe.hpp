@@ -10,6 +10,9 @@
 #include <QVector>
 #include <cstdint>
 
+struct VkInstance_T;
+struct VkPhysicalDevice_T;
+
 namespace luma {
 
 enum class SandboxKind {
@@ -319,7 +322,13 @@ public:
                                     uint32_t preferredDeviceId = 0,
                                     const QByteArray &preferredUuid = QByteArray(),
                                     const QString &rhiBackend = QStringLiteral("vulkan"),
-                                    const QString &renderPath = QStringLiteral("unified_scenegraph"));
+                                    const QString &renderPath = QStringLiteral("unified_scenegraph"),
+                                    VkInstance_T *borrowedInstance = nullptr,
+                                    VkPhysicalDevice_T *borrowedPhysicalDevice = nullptr,
+                                    bool includeExternalCodecProbes = true);
+
+    static void probeExternalCodecCaps(GpuCapabilities &caps);
+    static uint64_t vulkanInstanceCreateCount();
 
     static QVector<GpuCapabilities> probeAllGpus(
         const QString &rhiBackend = QStringLiteral("vulkan"),

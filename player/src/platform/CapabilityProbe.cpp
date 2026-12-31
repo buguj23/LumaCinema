@@ -14,6 +14,7 @@
 #include <QVariant>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <utility>
@@ -35,6 +36,8 @@
 namespace luma {
 
 namespace {
+
+std::atomic<uint64_t> g_vkInstanceCreateCount{0};
 
 template <typename Fn>
 class ScopeExit {
@@ -587,7 +590,8 @@ GpuCapabilities probeSingleVulkanDevice(VkPhysicalDevice dev,
                                         const QString &rhiBackend,
                                         const QString &renderPath,
                                         bool v4l2Available,
-                                        const QVector<CodecProfileEntry> &v4l2Profiles) {
+                                        const QVector<CodecProfileEntry> &v4l2Profiles,
+                                        bool includeExternalCodecProbes = true) {
     uint32_t extCount = 0;
     vkEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, nullptr);
     std::vector<VkExtensionProperties> exts(extCount);
@@ -882,7 +886,7 @@ GpuCapabilities probeSingleVulkanDevice(VkPhysicalDevice dev,
 #endif
 
     // Probe VA-API / NVDEC strictly for this physical GPU without spawning subprocesses!
-    if (!cand.isSoftwareRasterizer) {
+    if (includeExternalCodecProbes && !cand.isSoftwareRasterizer) {
         if (cand.vendorId == 0x10DEu && cand.driverIdName != QLatin1String("nvk")) {
             cand.nvdecAvailable = CapabilityProbe::probeNvdecCaps(cand.deviceUuid, &cand.nvdecProfiles);
         }
@@ -2051,6 +2055,7 @@ QVector<GpuCapabilities> CapabilityProbe::probeAllGpus(const QString &rhiBackend
     ci.pApplicationInfo = &appInfo;
 
     VkInstance instance = VK_NULL_HANDLE;
+    g_vkInstanceCreateCount.fetch_add(1, std::memory_order_relaxed);
     if (vkCreateInstance(&ci, nullptr, &instance) != VK_SUCCESS || instance == VK_NULL_HANDLE) {
         return results;
     }
@@ -2074,91 +2079,138 @@ QVector<GpuCapabilities> CapabilityProbe::probeAllGpus(const QString &rhiBackend
     return results;
 }
 
+uint64_t CapabilityProbe::vulkanInstanceCreateCount() {
+    return g_vkInstanceCreateCount.load(std::memory_order_relaxed);
+}
+
+void CapabilityProbe::probeExternalCodecCaps(GpuCapabilities &caps) {
+    caps.v4l2Profiles.clear();
+    caps.v4l2DecodeAvailable = probeV4l2Decoders(&caps.v4l2Profiles);
+
+    caps.nvdecAvailable = false;
+    caps.nvdecProfiles.clear();
+    caps.vaapiAvailable = false;
+    caps.vaapiDriver.clear();
+    caps.vaapiProfiles.clear();
+    caps.vaapiProfileDetails.clear();
+
+    if (!caps.isSoftwareRasterizer) {
+        if (caps.vendorId == 0x10DEu && caps.driverIdName != QLatin1String("nvk")) {
+            caps.nvdecAvailable = probeNvdecCaps(caps.deviceUuid, &caps.nvdecProfiles);
+        }
+        if (caps.vendorId != 0x10DEu && !caps.renderNode.isEmpty()) {
+            caps.vaapiAvailable = probeVaapiProfiles(
+                caps.renderNode,
+                &caps.vaapiDriver,
+                &caps.vaapiProfiles,
+                &caps.vaapiProfileDetails);
+        }
+    }
+}
+
 GpuCapabilities CapabilityProbe::probeGpu(uint32_t preferredVendorId,
                                           uint32_t preferredDeviceId,
                                           const QByteArray &preferredUuid,
                                           const QString &rhiBackend,
-                                          const QString &renderPath) {
+                                          const QString &renderPath,
+                                          VkInstance_T *borrowedInstance,
+                                          VkPhysicalDevice_T *borrowedPhysicalDevice,
+                                          bool includeExternalCodecProbes) {
     GpuCapabilities out;
     out.rhiBackend = rhiBackend;
     out.renderPath = renderPath;
-    out.v4l2DecodeAvailable = probeV4l2Decoders(&out.v4l2Profiles);
-
-    uint32_t loaderApi = VK_API_VERSION_1_2;
-    if (auto enumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
-            vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"))) {
-        enumVer(&loaderApi);
+    if (includeExternalCodecProbes) {
+        out.v4l2DecodeAvailable = probeV4l2Decoders(&out.v4l2Profiles);
     }
 
-    VkApplicationInfo appInfo{};
-    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    appInfo.pApplicationName = "LumaCinema";
-    appInfo.apiVersion = loaderApi;
-
-    VkInstanceCreateInfo ci{};
-    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    ci.pApplicationInfo = &appInfo;
-
-    VkInstance instance = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ci, nullptr, &instance) != VK_SUCCESS || instance == VK_NULL_HANDLE) {
-        out.vulkanDevice = QStringLiteral("none");
-        out.vulkanDeviceType = QStringLiteral("none");
-        out.isSoftwareRasterizer = true;
-        return out;
-    }
-    auto destroyInst = makeScopeExit([&]() { vkDestroyInstance(instance, nullptr); });
-
-    uint32_t count = 0;
-    vkEnumeratePhysicalDevices(instance, &count, nullptr);
-    if (count == 0) {
-        out.vulkanDevice = QStringLiteral("none");
-        out.vulkanDeviceType = QStringLiteral("none");
-        out.isSoftwareRasterizer = true;
-        return out;
-    }
-
-    std::vector<VkPhysicalDevice> devs(count);
-    vkEnumeratePhysicalDevices(instance, &count, devs.data());
-
-    const bool hasPreferredUuid = isNonZeroUuid(preferredUuid);
-    int bestScore = -1;
-    VkPhysicalDevice bestDev = VK_NULL_HANDLE;
-
-    for (VkPhysicalDevice dev : devs) {
-        VkPhysicalDeviceIDProperties idProps{};
-        idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
-
-        VkPhysicalDeviceProperties2 props2{};
-        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        props2.pNext = &idProps;
-        vkGetPhysicalDeviceProperties2(dev, &props2);
-
-        const auto &p = props2.properties;
-        const QByteArray devUuid(reinterpret_cast<const char *>(idProps.deviceUUID), VK_UUID_SIZE);
-        const bool devHasUuid = isNonZeroUuid(devUuid);
-
-        int score = 0;
-        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
-        else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 700;
-        else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) score += 300;
-        else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) score += 50;
-
-        // Authoritative GPU identity matching (968e90d):
-        // - All-zero UUIDs NEVER match.
-        // - When a non-zero preferred UUID is specified and conflicts with a device's non-zero UUID,
-        //   identical vendor/device IDs must NEVER override the UUID conflict!
-        if (hasPreferredUuid && devHasUuid && devUuid == preferredUuid) {
-            score += 20000;
-        } else if (hasPreferredUuid && devHasUuid && devUuid != preferredUuid) {
-            // Explicit identity conflict: do not award vendor/device bonus.
-        } else if (preferredVendorId != 0 && p.vendorID == preferredVendorId
-                   && (preferredDeviceId == 0 || p.deviceID == preferredDeviceId)) {
-            score += 10000;
+    VkInstance instance = borrowedInstance;
+    bool ownsInstance = false;
+    if (instance == VK_NULL_HANDLE) {
+        uint32_t loaderApi = VK_API_VERSION_1_2;
+        if (auto enumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+                vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"))) {
+            enumVer(&loaderApi);
         }
 
-        if (score > bestScore) {
-            bestScore = score;
-            bestDev = dev;
+        VkApplicationInfo appInfo{};
+        appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        appInfo.pApplicationName = "LumaCinema";
+        appInfo.apiVersion = loaderApi;
+
+        VkInstanceCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ci.pApplicationInfo = &appInfo;
+
+        g_vkInstanceCreateCount.fetch_add(1, std::memory_order_relaxed);
+        if (vkCreateInstance(&ci, nullptr, &instance) != VK_SUCCESS || instance == VK_NULL_HANDLE) {
+            out.vulkanDevice = QStringLiteral("none");
+            out.vulkanDeviceType = QStringLiteral("none");
+            out.isSoftwareRasterizer = true;
+            return out;
+        }
+        ownsInstance = true;
+    }
+    auto destroyInst = makeScopeExit([&]() {
+        if (ownsInstance && instance != VK_NULL_HANDLE) {
+            vkDestroyInstance(instance, nullptr);
+        }
+    });
+
+    VkPhysicalDevice bestDev = VK_NULL_HANDLE;
+    if (!ownsInstance && borrowedPhysicalDevice != VK_NULL_HANDLE) {
+        bestDev = borrowedPhysicalDevice;
+    } else {
+        uint32_t count = 0;
+        vkEnumeratePhysicalDevices(instance, &count, nullptr);
+        if (count == 0) {
+            out.vulkanDevice = QStringLiteral("none");
+            out.vulkanDeviceType = QStringLiteral("none");
+            out.isSoftwareRasterizer = true;
+            return out;
+        }
+
+        std::vector<VkPhysicalDevice> devs(count);
+        vkEnumeratePhysicalDevices(instance, &count, devs.data());
+
+        const bool hasPreferredUuid = isNonZeroUuid(preferredUuid);
+        int bestScore = -1;
+
+        for (VkPhysicalDevice dev : devs) {
+            VkPhysicalDeviceIDProperties idProps{};
+            idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+
+            VkPhysicalDeviceProperties2 props2{};
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext = &idProps;
+            vkGetPhysicalDeviceProperties2(dev, &props2);
+
+            const auto &p = props2.properties;
+            const QByteArray devUuid(reinterpret_cast<const char *>(idProps.deviceUUID), VK_UUID_SIZE);
+            const bool devHasUuid = isNonZeroUuid(devUuid);
+
+            int score = 0;
+            if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
+            else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 700;
+            else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) score += 300;
+            else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) score += 50;
+
+            // Authoritative GPU identity matching (968e90d):
+            // - All-zero UUIDs NEVER match.
+            // - When a non-zero preferred UUID is specified and conflicts with a device's non-zero UUID,
+            //   identical vendor/device IDs must NEVER override the UUID conflict!
+            if (hasPreferredUuid && devHasUuid && devUuid == preferredUuid) {
+                score += 20000;
+            } else if (hasPreferredUuid && devHasUuid && devUuid != preferredUuid) {
+                // Explicit identity conflict: do not award vendor/device bonus.
+            } else if (preferredVendorId != 0 && p.vendorID == preferredVendorId
+                       && (preferredDeviceId == 0 || p.deviceID == preferredDeviceId)) {
+                score += 10000;
+            }
+
+            if (score > bestScore) {
+                bestScore = score;
+                bestDev = dev;
+            }
         }
     }
 
@@ -2173,7 +2225,8 @@ GpuCapabilities CapabilityProbe::probeGpu(uint32_t preferredVendorId,
         vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
 
     return probeSingleVulkanDevice(bestDev, fnQueryVideoCaps, rhiBackend, renderPath,
-                                   out.v4l2DecodeAvailable, out.v4l2Profiles);
+                                   out.v4l2DecodeAvailable, out.v4l2Profiles,
+                                   includeExternalCodecProbes);
 }
 
 } // namespace luma
