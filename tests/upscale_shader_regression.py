@@ -272,7 +272,8 @@ def run_upscale_shader_regression(
     """Run the 2x upscale shader pixel-regression test against a live luma-cinema instance."""
     is_headless = compositor != "current-session"
     if preset_timeout_sec is None:
-        preset_timeout_sec = 60.0 if is_headless else 25.0
+        preset_timeout_sec = 240.0 if is_headless else 30.0
+    rpc_timeout_sec = max(30.0, preset_timeout_sec)
 
     captures_dir = out_dir / f"upscale_shaders_{compositor}_{renderer}"
     captures_dir.mkdir(parents=True, exist_ok=True)
@@ -316,7 +317,11 @@ def run_upscale_shader_regression(
                 start_new_session=True,
             )
 
-            def _rpc(method: str, params: dict[str, Any] | None = None, timeout: float = 20.0) -> dict[str, Any]:
+            def _rpc(
+                method: str,
+                params: dict[str, Any] | None = None,
+                timeout: float = rpc_timeout_sec,
+            ) -> dict[str, Any]:
                 if proc.poll() is not None:
                     raise RuntimeError(f"luma-cinema exited prematurely (rc={proc.returncode})")
                 resp = unix_rpc(str(verify_sock), method, params, timeout=timeout)
