@@ -25,12 +25,6 @@ Item {
     readonly property int topSafeMargin: effectiveChromeVisible ? 56 : 16
     readonly property int bottomSafeMargin: effectiveChromeVisible ? 114 : 20
 
-    // Live backdrop for real in-app frosted glass (direct zero-copy VideoViewportItem).
-    // Null when no video frame is on screen so GlassIsland falls back to acrylic cleanly.
-    readonly property var glassBackdrop: (Player.hasVideoFrame && !Player.isAudioOnly && !Player.directHdrActive)
-                                         ? videoLoader.item
-                                         : null
-
     // Root pointer-leave detector: when cursor slides outside the player window during playback,
     // immediately dismiss top/bottom HUD bars instead of lingering for 3s or getting stuck hovered!
     HoverHandler {
@@ -654,7 +648,6 @@ Item {
             GlassIsland {
                 anchors.fill: parent
                 radius: 16
-                backdropItem: playerRoot.glassBackdrop
 
                 Column {
                     anchors.centerIn: parent
@@ -1050,7 +1043,6 @@ Item {
             GlassIsland {
                 anchors.fill: parent
                 radius: 16
-                backdropItem: playerRoot.glassBackdrop
 
                 Column {
                     id: fatalErrCol
@@ -1378,7 +1370,6 @@ Item {
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
-            backdropItem: playerRoot.glassBackdrop
             transform: Translate {
                 x: hdrDrawer.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !hdrDrawer.swappingAway; NumberAnimation { duration: hdrDrawer.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1399,7 +1390,6 @@ Item {
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
-            backdropItem: playerRoot.glassBackdrop
             transform: Translate {
                 x: trackDrawer.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !trackDrawer.swappingAway; NumberAnimation { duration: trackDrawer.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1421,7 +1411,6 @@ Item {
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
-            backdropItem: playerRoot.glassBackdrop
             transform: Translate {
                 x: mediaInfoSheet.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !mediaInfoSheet.swappingAway; NumberAnimation { duration: mediaInfoSheet.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1441,7 +1430,6 @@ Item {
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
-            backdropItem: playerRoot.glassBackdrop
             transform: Translate {
                 x: channelsCard.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !channelsCard.swappingAway; NumberAnimation { duration: channelsCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1464,7 +1452,6 @@ Item {
             opacity: drawerOpen ? 1.0 : 0.0
             visible: !swappingAway && opacity > 0.01
             enabled: drawerOpen
-            backdropItem: playerRoot.glassBackdrop
             transform: Translate {
                 x: queueCard.drawerOpen ? 0 : 14
                 Behavior on x { enabled: !Theme.reducedMotion && !queueCard.swappingAway; NumberAnimation { duration: queueCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
@@ -1519,7 +1506,6 @@ Item {
         width: 214
         height: ctxCol.implicitHeight + 16
         radius: 12
-        backdropItem: playerRoot.glassBackdrop
         transformOrigin: Item.TopLeft
         scale: isOpen ? 1.0 : 0.96
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: ctxMenuCard.isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
