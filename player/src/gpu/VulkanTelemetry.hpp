@@ -102,6 +102,10 @@ public:
     Q_INVOKABLE void ensureInitialized();
     Q_INVOKABLE void refresh();
     Q_INVOKABLE QVariantMap snapshot() const;
+    void adoptVulkanInstance(VkInstance_T *instance);
+    void waitForPendingProbes(int timeoutMs = 5000);
+    void shutdownWorker();
+    static uint64_t vulkanInstanceCreateCount();
     void syncActiveSceneGraphDevice(uint32_t vendorId,
                                     uint32_t deviceId,
                                     const QString &deviceName,
@@ -111,13 +115,20 @@ signals:
     void telemetryChanged();
 
 private:
+    bool ensureVulkanInstance();
+    void selectActivePhysicalDevice();
     void applyProbedCapabilities(const GpuCapabilities &caps);
-    void populateLiveVulkanHandle();
+    void updateVaapiDriverHint();
+    void updateVramDerivedState();
+    bool refreshVulkanVram(bool preserveSystemFallback);
+    void enqueueBackgroundProbe(bool runCodecProbes, bool runVramProbe);
+    void applyCompletedBackgroundProbes();
 
     struct Impl;
     Impl *m_impl = nullptr;
 
     GpuCapabilities m_gpuCaps;
+    uint64_t m_probeGeneration = 0;
     bool m_initialized = false;
     uint32_t m_primaryVendorId = 0;
     uint32_t m_preferredVendorId = 0;
