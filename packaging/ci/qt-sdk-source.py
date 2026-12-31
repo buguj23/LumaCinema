@@ -45,26 +45,53 @@ def sha256_file(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def icu_record(libdir):
+def qtcore_needed_icu(libdir):
+    qtcore = (libdir / "libQt6Core.so.6").resolve(strict=True)
+    elf = subprocess.check_output(["readelf", "-d", qtcore], text=True)
+    return {
+        soname for soname in re.findall(r"\(NEEDED\)[^\n]*\[([^]]+)\]", elf)
+        if soname.startswith("libicu")
+    }
+
+
+def icu_record(libdir, shared_appdir=False):
     libdir = libdir.resolve()
     libraries = {}
+    distro_icu = {}
+    qtcore_icu = qtcore_needed_icu(libdir)
     required = {f"libicu{component}.so.73" for component in ("data", "i18n", "uc")}
+    if any(not re.fullmatch(r"libicu[a-z0-9]+\.so\.73", name) for name in qtcore_icu):
+        raise ValueError(f"QtCore links unexpected ICU SONAMEs: {sorted(qtcore_icu)}")
     for path in sorted(libdir.glob("libicu*.so*")):
         binary = path.resolve(strict=True)
-        if binary.parent != libdir or not re.fullmatch(r"libicu[a-z0-9]+\.so\.73\.2", binary.name):
+        if binary.parent != libdir:
+            raise ValueError(f"ICU library resolves outside target directory: {path} -> {binary}")
+        if re.fullmatch(r"libicu[a-z0-9]+\.so\.73\.2", binary.name):
+            if binary not in libraries:
+                soname = binary.name.removesuffix(".2")
+                elf = subprocess.check_output(["readelf", "-d", binary], text=True)
+                if re.findall(r"\(SONAME\)[^\n]*\[([^]]+)\]", elf) != [soname]:
+                    raise ValueError(f"ICU SONAME mismatch: {binary}")
+                if (libdir / soname).resolve(strict=True) != binary:
+                    raise ValueError(f"ICU SONAME path does not select {binary}")
+                libraries[binary] = sha256_file(binary)
+                required.discard(soname)
+            continue
+        if not shared_appdir:
             raise ValueError(f"Unexpected ICU library in the private Qt SDK: {path} -> {binary}")
-        if binary not in libraries:
-            soname = binary.name.removesuffix(".2")
-            elf = subprocess.check_output(["readelf", "-d", binary], text=True)
-            if re.findall(r"\(SONAME\)[^\n]*\[([^]]+)\]", elf) != [soname]:
-                raise ValueError(f"ICU SONAME mismatch: {binary}")
-            if (libdir / soname).resolve(strict=True) != binary:
-                raise ValueError(f"ICU SONAME path does not select {binary}")
-            libraries[binary] = sha256_file(binary)
-            required.discard(soname)
+        elf = subprocess.check_output(["readelf", "-d", binary], text=True)
+        sonames = re.findall(r"\(SONAME\)[^\n]*\[([^]]+)\]", elf)
+        if len(sonames) != 1 or not re.fullmatch(r"libicu[a-z0-9]+\.so\.[0-9]+", sonames[0]):
+            raise ValueError(f"Unexpected non-Qt ICU library in AppDir: {path} -> {binary} ({sonames})")
+        soname = sonames[0]
+        if soname in qtcore_icu or soname.endswith(".so.73"):
+            raise ValueError(f"Non-73.2 ICU library conflicts with Qt SDK ICU 73: {path} -> {binary}")
+        if (libdir / soname).resolve(strict=True) != binary:
+            raise ValueError(f"Co-located ICU SONAME path does not select {binary}")
+        distro_icu[binary] = (soname, sha256_file(binary))
     if required:
         raise ValueError(f"Missing ICU libraries required by QtCore: {', '.join(sorted(required))}")
-    return (
+    body = (
         f"ICU version in Qt SDK: {ICU_VERSION}\n"
         f"ICU upstream source: {ICU_SOURCE_URL}\n"
         f"ICU upstream source SHA-512: {ICU_SOURCE_SHA512}\n"
@@ -73,6 +100,12 @@ def icu_record(libdir):
         "SHA-256 of packaged ICU libraries follows.\n"
         + "".join(f"{digest}  {path.name}\n" for path, digest in sorted(libraries.items()))
     )
+    if distro_icu:
+        body += (
+            "Co-located non-Qt-SDK distro ICU libraries in shared usr/lib (not linked by QtCore):\n"
+            + "".join(f"{digest}  {path.name} ({soname})\n" for path, (soname, digest) in sorted(distro_icu.items()))
+        )
+    return body
 
 
 def main():
@@ -88,7 +121,8 @@ def main():
         if sha256_file(args.root / ICU_LICENSE) != ICU_LICENSE_SHA256:
             raise ValueError(f"ICU license does not match the upstream text: {ICU_LICENSE}")
         libdir = args.root / args.libdir
-        for relative, expected in ((RECORD, source_record(libdir)), (ICU_RECORD, icu_record(libdir))):
+        shared_appdir = args.libdir == "usr/lib"
+        for relative, expected in ((RECORD, source_record(libdir)), (ICU_RECORD, icu_record(libdir, shared_appdir=shared_appdir))):
             path = args.root / relative
             if args.mode == "record":
                 path.parent.mkdir(parents=True, exist_ok=True)

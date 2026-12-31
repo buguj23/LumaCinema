@@ -227,7 +227,9 @@ public:
         if (m_renderReady) {
             result.insert(QStringLiteral("sceneGraphRevision"), static_cast<qulonglong>(m_renderedSettingsRevision));
             result.insert(QStringLiteral("sceneGraphEngine"), videoEngineKindToString(m_engineKind));
+#if defined(LUMA_HAS_NATIVE_PLACEBO) && LUMA_HAS_NATIVE_PLACEBO
             result.insert(QStringLiteral("sceneGraphFrameColor"), m_renderedFrameColor.diagnostics());
+#endif
         }
         return result;
     }

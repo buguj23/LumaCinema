@@ -404,12 +404,16 @@ zero-copy and movie-performance claims remain unverified.
   `scripts/luma-hil-check.sh --check-native-hdr [--native-hdr-media <file>]`
   verifies hardware discrete/integrated Vulkan GPU (recording device UUID),
   >=10-bit BT.2020/PQ stream + presented frame tags, `sceneGraphEngine == libplacebo_vulkan`,
-  and the Rec.709/BT.1886/100 nits SDR output contract.
+  and the Rec.709/BT.1886/100 nits SDR output contract. Real RTX 4060 Laptop
+  execution passed (`passed: true`, UUID `ef48281f8574a841ff7733d604211ce5`,
+  `51` presented frames, `shared_vulkan_queue`, 10-bit HEVC `bt2020`/`smpte2084`
+  stream and frame tags matched, `outputColorSpace: rec709_bt1886_100nits_sdr`,
+  `physicalHdrActive: false`).
 - **Clean native-OFF CI without native media dev packages (`1934a66`)**:
   `.github/scripts/stage-ubuntu-libmpv.sh` stages only `libmpv2` + extracted
   public `libmpv-dev` headers so `cpp-native-off` verifies `libplacebo-dev`,
-  `libav*-dev`, and `libass-dev` are absent before configuring (passed on
-  `1934a66`/`ea5660e`; note a link regression introduced in `5b2cabc` where
-  inline `NativeVideoBridge::renderSettingsDiagnostics()` calls out-of-line
-  `NativeFrameColor::diagnostics()` when native sources are excluded — tracked
-  in `docs/HANDOFF_2026-12-30.md`).
+  `libav*-dev`, and `libass-dev` are absent before configuring. The `5b2cabc`
+  link regression (`NativeFrameColor::diagnostics()` referenced from
+  `NativeVideoBridge::renderSettingsDiagnostics()` when `LUMA_HAS_NATIVE_PLACEBO=0`)
+  has been guarded with `#if LUMA_HAS_NATIVE_PLACEBO` and verified locally via
+  clean Native-OFF link + `readelf -d` zero native `DT_NEEDED`.
