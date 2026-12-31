@@ -700,8 +700,10 @@ if(BUILD_TESTING)
         src/gpu/VulkanTelemetry.cpp
         src/audio/PipeWireController.hpp
         src/audio/PipeWireController.cpp
+        src/audio/TicketAudioPlayer.hpp
+        src/audio/TicketAudioPlayer.cpp
     )
-    target_link_libraries(luma_unit_tests PRIVATE luma-core)
+    target_link_libraries(luma_unit_tests PRIVATE luma-core Qt6::Multimedia)
     target_compile_options(luma_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
     if(LUMA_SANITIZER_FLAGS)
         target_link_options(luma_unit_tests PRIVATE ${LUMA_SANITIZER_FLAGS})

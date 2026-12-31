@@ -19,6 +19,12 @@ TicketAudioPlayer::TicketAudioPlayer(QObject *parent)
     for (int i = 0; i < kSpectrumBands; ++i) {
         m_spectrumBands.append(kMinBandLevel);
     }
+}
+
+void TicketAudioPlayer::ensureBackendInitialized() {
+    if (m_mediaPlayer) {
+        return;
+    }
 
     m_audioOutput = new QAudioOutput(this);
     m_audioOutput->setVolume(static_cast<float>(m_volume));
@@ -35,12 +41,12 @@ TicketAudioPlayer::TicketAudioPlayer(QObject *parent)
                 const bool nowPlaying = (state == QMediaPlayer::PlayingState);
                 if (nowPlaying) {
                     setLoading(false);
-                    if (!m_vizTimer->isActive()) {
+                    if (m_vizTimer && !m_vizTimer->isActive()) {
                         m_vizTimer->start();
                     }
                     updateVisualizer();
                 } else {
-                    if (m_vizTimer->isActive()) {
+                    if (m_vizTimer && m_vizTimer->isActive()) {
                         m_vizTimer->stop();
                     }
                     resetVisualizer();
@@ -57,7 +63,7 @@ TicketAudioPlayer::TicketAudioPlayer(QObject *parent)
                     setLoading(false);
                 } else if (status == QMediaPlayer::EndOfMedia) {
                     setLoading(false);
-                    if (m_vizTimer->isActive()) {
+                    if (m_vizTimer && m_vizTimer->isActive()) {
                         m_vizTimer->stop();
                     }
                     resetVisualizer();
@@ -68,7 +74,7 @@ TicketAudioPlayer::TicketAudioPlayer(QObject *parent)
                     // Keep m_hasClip = true so clicking play replays cleanly from 0
                 } else if (status == QMediaPlayer::InvalidMedia) {
                     setLoading(false);
-                    if (m_vizTimer->isActive()) {
+                    if (m_vizTimer && m_vizTimer->isActive()) {
                         m_vizTimer->stop();
                     }
                     resetVisualizer();
@@ -98,7 +104,7 @@ TicketAudioPlayer::TicketAudioPlayer(QObject *parent)
             [this](QMediaPlayer::Error err, const QString &errorString) {
                 if (err == QMediaPlayer::NoError) return;
                 setLoading(false);
-                if (m_vizTimer->isActive()) {
+                if (m_vizTimer && m_vizTimer->isActive()) {
                     m_vizTimer->stop();
                 }
                 resetVisualizer();
@@ -160,6 +166,8 @@ void TicketAudioPlayer::playClip(int ticketId,
         return;
     }
 
+    ensureBackendInitialized();
+
     m_waveform.clear();
     m_waveform.reserve(static_cast<size_t>(waveform.size()));
     for (const QVariant &v : waveform) {
@@ -170,7 +178,7 @@ void TicketAudioPlayer::playClip(int ticketId,
         }
     }
 
-    if (m_vizTimer->isActive()) {
+    if (m_vizTimer && m_vizTimer->isActive()) {
         m_vizTimer->stop();
     }
     m_mediaPlayer->stop();
@@ -199,6 +207,10 @@ void TicketAudioPlayer::playClip(int ticketId,
 void TicketAudioPlayer::togglePlay() {
     if (!m_hasClip || m_clipPath.isEmpty()) return;
 
+    if (!m_mediaPlayer) {
+        ensureBackendInitialized();
+    }
+
     if (m_mediaPlayer->playbackState() == QMediaPlayer::PlayingState) {
         m_mediaPlayer->pause();
         return;
@@ -220,7 +232,7 @@ void TicketAudioPlayer::togglePlay() {
 }
 
 void TicketAudioPlayer::stop() {
-    if (m_vizTimer->isActive()) {
+    if (m_vizTimer && m_vizTimer->isActive()) {
         m_vizTimer->stop();
     }
     setLoading(false);
