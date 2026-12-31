@@ -598,7 +598,7 @@ pub fn scan_directory(
 
     // Only prune ghost records when the whole subtree walk was complete; permission/IO errors
     // in an unreadable subdirectory must never be interpreted as deletion of existing media.
-    let traversal_complete = traversal_errors.is_empty();
+    let mut traversal_complete = traversal_errors.is_empty();
     let (indexed, pruned) = if traversal_complete {
         db.batch_sync_folder(&root_str, &batch)
             .map_err(ScanError::Db)?
@@ -606,6 +606,17 @@ pub fn scan_directory(
         db.batch_sync_folder_with_prune(&root_str, &batch, false)
             .map_err(ScanError::Db)?
     };
+    if traversal_complete && batch.is_empty() && pruned == 0 {
+        let existing_count = db
+            .count_media_under_folder(&root_str)
+            .map_err(ScanError::Db)?;
+        if existing_count > 0 {
+            traversal_complete = false;
+            traversal_errors.push(format!(
+                "Anti-wipe guard: 0 supported media files found under {root_str} while {existing_count} indexed record(s) remain; skipped pruning to preserve library state"
+            ));
+        }
+    }
     let _ = db.prune_orphan_thumbnails(thumb_cache_dir);
 
     // Fast zero-fork sidecar subtitle indexing (.srt/.ass/.ssa/.vtt) for instant Dialogue Jump search
@@ -3656,6 +3667,66 @@ mod tests {
             "favorite flag must not be lost on partial scan"
         );
         assert!(hidden_file.exists());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scanner_zero_media_with_non_media_file_preserves_user_state() {
+        let base = std::env::temp_dir().join(format!("luma_scan_zero_txt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let wav = root.join("A.wav");
+        let wav_path = wav.to_string_lossy().to_string();
+        std::fs::write(&wav, b"RIFF0000WAVEfmt ").unwrap();
+        let td = base.join("thumbs");
+        let db = LibraryDb::open(&base.join("test.db")).unwrap();
+
+        let first = scan_directory(&db, &root, &td).expect("initial scan");
+        assert!(first.is_complete());
+        assert_eq!(first.indexed, 1);
+        assert!(db.toggle_favorite(&wav_path, 0).unwrap());
+        db.save_progress(&wav_path, "A", 33.5, 90.0, 0, false)
+            .unwrap();
+        let orig_id = db
+            .list_media(None, None, None, 10, 0)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.path == wav_path)
+            .unwrap()
+            .id;
+
+        std::fs::remove_file(&wav).unwrap();
+        std::fs::write(root.join("README.txt"), b"not media").unwrap();
+        let empty_scan = scan_directory(&db, &root, &td).expect("zero-media scan");
+        assert_eq!(
+            empty_scan.pruned, 0,
+            "Zero-media scan with README.txt must NOT prune existing media records"
+        );
+        assert!(
+            !empty_scan.is_complete(),
+            "Zero-media anti-wipe guard must report incomplete so callers do not assume clean wipe"
+        );
+        assert!(!empty_scan.errors.is_empty());
+
+        std::fs::write(&wav, b"RIFF0000WAVEfmt ").unwrap();
+        let restored = scan_directory(&db, &root, &td).expect("restored scan");
+        assert!(restored.is_complete());
+        let item = db
+            .list_media(None, None, None, 10, 0)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.path == wav_path)
+            .unwrap();
+        assert_eq!(
+            item.id, orig_id,
+            "Restored file must keep its original DB id"
+        );
+        assert!(item.is_favorite, "Favorite flag must be preserved");
+        assert!(!item.is_watched, "Watched flag must be preserved");
+        assert_eq!(item.resume_sec, 33.5, "Resume position must be preserved");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&base);

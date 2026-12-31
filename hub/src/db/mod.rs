@@ -1459,32 +1459,16 @@ impl LibraryDb {
                 }
             }
 
-            // Anti-wipe guard (BE-01): refuse to wipe a previously populated library when an external/NAS mountpoint
-            // is disconnected or completely empty!
+            // Anti-wipe guard (BE-01): refuse to wipe a previously populated library whenever 0 supported
+            // media files are discovered — whether the root is unmounted/missing, completely empty, or
+            // contains only non-media files (e.g. README.txt, .nomedia) or empty nested mountpoints.
             let allow_prune = if items.is_empty() && !candidates.is_empty() {
-                let root_path = Path::new(norm_root);
-                if !root_path.is_dir() {
-                    eprintln!(
-                        "[luma-hub] Refusing to prune {} items: root {} is not accessible (possible unmounted drive)",
-                        candidates.len(),
-                        norm_root
-                    );
-                    false
-                } else {
-                    let dir_is_completely_empty = std::fs::read_dir(root_path)
-                        .map(|mut rd| rd.next().is_none_or(|entry| entry.is_err()))
-                        .unwrap_or(true);
-                    if dir_is_completely_empty {
-                        eprintln!(
-                            "[luma-hub] Refusing to prune {} items from completely empty folder {} (possible unmounted NAS/drive)",
-                            candidates.len(),
-                            norm_root
-                        );
-                        false
-                    } else {
-                        true
-                    }
-                }
+                eprintln!(
+                    "[luma-hub] Refusing to prune {} items from {} when 0 supported media files were discovered (preserving library and user state)",
+                    candidates.len(),
+                    norm_root
+                );
+                false
             } else {
                 true
             };
@@ -1508,6 +1492,22 @@ impl LibraryDb {
         tx.commit()?;
         self.refresh_cached_item_count_with(&conn);
         Ok((items.len(), pruned))
+    }
+
+    /// Counts indexed media items rooted under `folder_root` (including nested subdirectories).
+    pub fn count_media_under_folder(&self, folder_root: &str) -> rusqlite::Result<usize> {
+        let norm_root = folder_root.trim_end_matches('/');
+        if norm_root.is_empty() {
+            return Ok(0);
+        }
+        let (prefix_lo, prefix_hi) = path_prefix_range(norm_root);
+        let conn = self.lock_reader();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM media_items WHERE folder_root = ?1 OR (path >= ?2 AND path < ?3)",
+            params![norm_root, prefix_lo, prefix_hi],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
     }
 
     /// Returns paths among `candidates` whose DB row still lacks probed duration (<= 0.5s)
@@ -4649,7 +4649,10 @@ mod tests {
             "Unescaped LIKE wildcard matched 100_other_movies!"
         );
 
-        // 2. Nested subdir ghost pruning: scan parent -> scan subdir (overwriting folder_root) -> delete file -> rescan parent
+        // 2. Nested subdir ghost pruning & zero-media anti-wipe guard:
+        //    - When rescanning parent discovers 0 media items (e.g. empty subdir mountpoint or README.txt only),
+        //      NEVER silently prune indexed rows or lose user state.
+        //    - When rescanning parent still discovers sibling media, deleted nested files MUST be pruned.
         let root_str = root.to_string_lossy().to_string();
         let sub_str = sub.to_string_lossy().to_string();
         let sf_str = sub_file.to_string_lossy().to_string();
@@ -4658,11 +4661,22 @@ mod tests {
         db.batch_sync_folder(&sub_str, &[mk(&sf_str, &sub_str)])
             .unwrap();
         std::fs::remove_file(&sub_file).unwrap();
-        let (_, pruned) = db.batch_sync_folder(&root_str, &[]).unwrap();
+        let (_, zero_pruned) = db.batch_sync_folder(&root_str, &[]).unwrap();
+        assert_eq!(
+            zero_pruned, 0,
+            "Zero-media parent rescan MUST NOT silently prune existing records (empty subdir may be unmounted)"
+        );
+        let sibling = root.join("keep.mkv");
+        std::fs::write(&sibling, b"keep").unwrap();
+        let sib_str = sibling.to_string_lossy().to_string();
+        let (_, pruned) = db
+            .batch_sync_folder(&root_str, &[mk(&sib_str, &root_str)])
+            .unwrap();
         assert_eq!(
             pruned, 1,
-            "Rescanning parent folder MUST prune deleted file from previously scanned subdir!"
+            "Rescanning parent folder with live sibling media MUST prune deleted file from previously scanned subdir!"
         );
+        let _ = std::fs::remove_file(&sibling);
 
         // 3. Authenticated source_id replay header resolution
         let sid = db
@@ -4897,6 +4911,42 @@ mod tests {
             db.needs_media_enrichment(&p0),
             "Replaced file MUST invalidate enrichment_done!"
         );
+
+        // 4. Non-empty folder containing only non-media files (README.txt) MUST also refuse zero-media wipe
+        let txt_dir = std::env::temp_dir().join(format!("luma_readme_only_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&txt_dir);
+        std::fs::create_dir_all(&txt_dir).unwrap();
+        let txt_str = txt_dir.to_string_lossy().to_string();
+        let song_path = format!("{txt_str}/A.wav");
+        db.batch_sync_folder(
+            &txt_str,
+            &[MediaItem {
+                path: song_path.clone(),
+                title: "Track A".into(),
+                container: "wav".into(),
+                size_bytes: 1024,
+                mtime_sec: 10,
+                folder_root: txt_str.clone(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        assert!(db.toggle_favorite(&song_path, 0).unwrap());
+        db.save_progress(&song_path, "Track A", 42.0, 120.0, 0, false)
+            .unwrap();
+        std::fs::write(txt_dir.join("README.txt"), b"not media").unwrap();
+        let (_, readme_pruned) = db.batch_sync_folder(&txt_str, &[]).unwrap();
+        assert_eq!(
+            readme_pruned, 0,
+            "Folder containing only non-media files MUST NOT wipe existing media records!"
+        );
+        let kept = db.list_media(None, None, Some(&txt_str), 10, 0).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].is_favorite);
+        assert_eq!(kept[0].resume_sec, 42.0);
+        assert!(!kept[0].is_watched);
+        assert_eq!(db.count_media_under_folder(&txt_str).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&txt_dir);
 
         // 4. M3U resets pending_group, supports #EXTGRP, blocks file:// logo, strips credentials
         let m3u = "#EXTM3U\n\
