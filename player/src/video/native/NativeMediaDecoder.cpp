@@ -780,11 +780,16 @@ bool NativeMediaDecoder::seek(double seconds) {
         anchor = state.subtitleHistoryPosition;
         if (seconds - anchor > 5.0) return state.fail(QStringLiteral("Native forward subtitle seek beyond cached history requires mpv"));
     }
+    if (state.format->pb && state.format->pb->error == AVERROR_EXIT) {
+        state.format->pb->error = 0;
+        state.format->pb->eof_reached = 0;
+    }
     state.deadline = SteadyClock::now() + std::chrono::seconds(10);
     const int64_t target = static_cast<int64_t>(std::llround((anchor + state.origin) * AV_TIME_BASE));
     const int result = avformat_seek_file(state.format, -1, INT64_MIN, target, target, 0);
     state.deadline = SteadyClock::time_point::max();
     if (result < 0) return state.fail(QStringLiteral("Native seek: %1").arg(avError(result)));
+    state.error.clear();
     avcodec_flush_buffers(state.videoCodec);
     if (state.audioCodec) avcodec_flush_buffers(state.audioCodec);
     if (state.subtitleCodec) avcodec_flush_buffers(state.subtitleCodec);

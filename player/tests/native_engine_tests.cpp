@@ -162,8 +162,11 @@ void videoLifecycle(const QString &path) {
             && !invalidatedSettings.contains(QStringLiteral("sceneGraphRevision"))
             && !invalidatedSettings.contains(QStringLiteral("sceneGraphFrameColor")),
             "Invalidated surface clears scene graph presentation diagnostics");
-        engine.bridge()->reportRendered(endSnapshot.generation, endSnapshot.frame->serial, endSnapshot.settings.revision,
-                                        luma::VideoEngineKind::PlaceboOpenGlNative, endSnapshot.frame->color());
+        expect(endSnapshot.frame != nullptr, "EOF snapshot retains the final presented frame");
+        if (endSnapshot.frame) {
+            engine.bridge()->reportRendered(endSnapshot.generation, endSnapshot.frame->serial, endSnapshot.settings.revision,
+                                            luma::VideoEngineKind::PlaceboOpenGlNative, endSnapshot.frame->color());
+        }
         idleWait(30);
     }
     expect(finished == 1 && !engine.diagnostics().value(QStringLiteral("schedulerTimerActive")).toBool(), "Late surface acknowledgement cannot repeat EOF or rearm its timer");
