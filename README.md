@@ -5,15 +5,15 @@ C++23 · Qt 6 Quick · `libmpv` (embedded OpenGL; external `gpu-next`/`libplaceb
 
 LumaCinema pairs a darkroom and ivory gallery interface (**「光影暗房 · Cinema Atelier」**) with Linux Wayland HDR playback, Oklab perceptual color processing, neural GLSL upscaling, optical-flow interpolation, and a local SQLite WAL / MCP media hub.
 
-## Bottom-Layer Refactor Branch
+## Bottom-Layer Architecture (`main`)
 
-The current branch (`refactor/bottom-layer-v2`) prioritizes the capability-driven framework, real `IVideoEngine` / `IVideoSurfaceHost` seams, bounded frame/cache processing, auditable packaging/licensing, and evidence-based diagnostics:
+The `main` branch prioritizes the capability-driven framework, real `IVideoEngine` / `IVideoSurfaceHost` seams, bounded frame/cache processing, auditable packaging/licensing, and evidence-based diagnostics:
 
 - **Default playback path (`libmpv` + Direct HDR + Rust `luma-hub`)**: Unchanged by default. `VideoViewportItem` renders via a direct Qt scene-graph node and interop ring; embedded `libmpv` remains an OpenGL renderer, while external `mpv` (`gpu-next` / `libplacebo`) remains the default HDR path.
 - **Experimental native FFmpeg / `libplacebo` engine (HDR-01, default OFF)**: Implemented and wired end-to-end behind `IVideoEngine` (`--native-video-engine`, `LUMA_NATIVE_VIDEO_ENGINE=1`, or persisted QML settings toggle with reversible UI). Includes bounded decoded-frame and PipeWire PCM queues, entry-scoped mpv fallback recovery, live HDR10 (PQ) & HLG tone/gamut mapping pixel regressions (`luma_native_color_controls`), Dolby Vision frame-level metadata fallback, per-frame/decoder diagnostics (`sourceColor`, `videoDecoder`, `sceneGraphFrameColor`, `sceneGraphEngine`), authenticated hub proxy switching, and hardware Vulkan HIL probes (`scripts/luma-hil-check.sh --check-native-hdr`). Current native output is **Rec.709 / BT.1886 / 100 nits SDR via CPU decode** — physical HDR scanout, Dolby Vision P7 FEL/RPU, native hardware zero-copy decode, Luma-owned Wayland subsurface, extended audio deep-dive (Phase 9), and extended network/lyrics ecosystem (Phase 8) remain separate future milestones. See [native engine boundaries](docs/NATIVE_PLACEBO_ENGINE.md).
 - **Packaging, CI & Compliance**: Native distro packages (Debian 13 / Ubuntu 24.04 `.deb`, Fedora 42 / openSUSE `.rpm`, Arch `.pkg.tar.zst`) are the primary distribution track and bundle a separately licensed managed `CamillaDSP` companion; Flatpak and Portable AppImage (with Ubuntu media provenance, verified `LD_LIBRARY_PATH` `libmpv` override, matching Ubuntu media source archives, and private Qt 6.7.3 / ICU 73.2 source & license records) are secondary tracks. Native-OFF CI builds cleanly without native media development packages (`.github/scripts/stage-ubuntu-libmpv.sh`). See [per-package licensing & compliance](docs/LICENSING_AND_COMPLIANCE.md), [ADR-001/002](docs/ARCHITECTURE_BOTTOM_LAYER.md), [reference matrix](docs/REFERENCES_BOTTOM_LAYER.md), [live handoff](docs/HANDOFF_2026-12-30.md), and [roadmap/audit](docs/FINAL_PLAN_2026-12-30.md).
 
-The v0.7.0 highlights below describe baseline application features rather than blanket hardware/HDR certification for the refactor branch.
+The v0.7.0 highlights below describe baseline application features rather than blanket hardware/HDR certification for the `main` branch.
 
 ## Highlights in v0.7.0
 

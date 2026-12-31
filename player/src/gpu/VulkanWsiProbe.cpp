@@ -51,6 +51,8 @@ VulkanWsiEvaluation evaluateVulkanWsiCandidates(const std::vector<VulkanWsiDevic
     bool anyFormats = false;
     bool anyPresentModes = false;
     bool anyWsiCapable = false;
+    bool anySwapchainCreateFailure = false;
+    QString lastSwapchainCreateFailure;
 
     for (const auto &cand : candidates) {
         const bool isHw = (cand.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU);
@@ -85,6 +87,13 @@ VulkanWsiEvaluation evaluateVulkanWsiCandidates(const std::vector<VulkanWsiDevic
         if (!meetsModeRequirement) {
             continue;
         }
+        if (cand.swapchainCreationAttempted && !cand.swapchainCreationSucceeded) {
+            anySwapchainCreateFailure = true;
+            lastSwapchainCreateFailure = QStringLiteral("vkCreateSwapchainKHR returned %1 on %2")
+                                             .arg(cand.swapchainCreateResult)
+                                             .arg(cand.deviceName);
+            continue;
+        }
 
         if (!out.usable) {
             out.usable = true;
@@ -111,6 +120,8 @@ VulkanWsiEvaluation evaluateVulkanWsiCandidates(const std::vector<VulkanWsiDevic
         out.reason = QStringLiteral("Vulkan WSI validation failed: no supported surface formats");
     } else if (!anyPresentModes) {
         out.reason = QStringLiteral("Vulkan WSI validation failed: no supported present modes");
+    } else if (anySwapchainCreateFailure) {
+        out.reason = QStringLiteral("Vulkan WSI validation failed: %1").arg(lastSwapchainCreateFailure);
     } else if (anyWsiCapable && !explicitVulkan) {
         out.reason = QStringLiteral("Vulkan WSI validation failed: no hardware Vulkan GPU with VK_KHR_external_memory_fd");
     } else {
@@ -258,6 +269,145 @@ VulkanWsiEvaluation probeVulkanWsi(const QString &qpaPlatformName, bool explicit
                         uint32_t modeCount = 0;
                         if (fnPresentModes(devs[i], surface, &modeCount, nullptr) == VK_SUCCESS) {
                             cand.presentModeCount = modeCount;
+                        }
+
+                        // Real swapchain creation smoke check: Mesa Intel (e.g. 26.3.3 on hybrid laptops)
+                        // can report valid capabilities/formats/modes while vkCreateSwapchainKHR returns -1
+                        // and later segfaults inside Qt Quick's QRhiVulkan backend.
+                        const bool isHw = (cand.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU);
+                        const bool wsiEligible = cand.hasSwapchainExtension
+                                                 && cand.hasGraphicsQueue
+                                                 && cand.hasPresentQueue
+                                                 && cand.surfaceCapabilitiesValid
+                                                 && cand.surfaceFormatCount > 0
+                                                 && cand.presentModeCount > 0
+                                                 && (explicitVulkan || (isHw && cand.hasExternalMemoryFd));
+                        if (wsiEligible) {
+                            uint32_t gfxFamily = UINT32_MAX;
+                            uint32_t presentFamily = UINT32_MAX;
+                            if (qfCount > 0) {
+                                std::vector<VkQueueFamilyProperties> qfs(qfCount);
+                                vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qfCount, qfs.data());
+                                for (uint32_t q = 0; q < qfCount; ++q) {
+                                    const bool hasGfx = (qfs[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
+                                    VkBool32 hasPres = VK_FALSE;
+                                    const bool presOk = fnSurfaceSupport(devs[i], q, surface, &hasPres) == VK_SUCCESS
+                                                        && hasPres == VK_TRUE;
+                                    if (hasGfx && presOk) {
+                                        gfxFamily = q;
+                                        presentFamily = q;
+                                        break;
+                                    }
+                                    if (hasGfx && gfxFamily == UINT32_MAX) gfxFamily = q;
+                                    if (presOk && presentFamily == UINT32_MAX) presentFamily = q;
+                                }
+                            }
+                            if (gfxFamily != UINT32_MAX && presentFamily != UINT32_MAX) {
+                                const float queuePriority = 1.0f;
+                                VkDeviceQueueCreateInfo queueInfos[2]{};
+                                uint32_t queueInfoCount = 1;
+                                queueInfos[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+                                queueInfos[0].queueFamilyIndex = gfxFamily;
+                                queueInfos[0].queueCount = 1;
+                                queueInfos[0].pQueuePriorities = &queuePriority;
+                                if (presentFamily != gfxFamily) {
+                                    queueInfos[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+                                    queueInfos[1].queueFamilyIndex = presentFamily;
+                                    queueInfos[1].queueCount = 1;
+                                    queueInfos[1].pQueuePriorities = &queuePriority;
+                                    queueInfoCount = 2;
+                                }
+                                const char *swapchainExt = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+                                VkDeviceCreateInfo devInfo{};
+                                devInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+                                devInfo.queueCreateInfoCount = queueInfoCount;
+                                devInfo.pQueueCreateInfos = queueInfos;
+                                devInfo.enabledExtensionCount = 1;
+                                devInfo.ppEnabledExtensionNames = &swapchainExt;
+
+                                cand.swapchainCreationAttempted = true;
+                                VkDevice probeDev = VK_NULL_HANDLE;
+                                const VkResult devRes = vkCreateDevice(devs[i], &devInfo, nullptr, &probeDev);
+                                if (devRes != VK_SUCCESS || probeDev == VK_NULL_HANDLE) {
+                                    cand.swapchainCreationSucceeded = false;
+                                    cand.swapchainCreateResult = static_cast<int32_t>(devRes);
+                                } else {
+                                    auto fnCreateSwapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(
+                                        vkGetDeviceProcAddr(probeDev, "vkCreateSwapchainKHR"));
+                                    auto fnDestroySwapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(
+                                        vkGetDeviceProcAddr(probeDev, "vkDestroySwapchainKHR"));
+                                    std::vector<VkSurfaceFormatKHR> formats(cand.surfaceFormatCount);
+                                    uint32_t actualFmtCount = cand.surfaceFormatCount;
+                                    std::vector<VkPresentModeKHR> modes(cand.presentModeCount);
+                                    uint32_t actualModeCount = cand.presentModeCount;
+                                    const VkResult fmtRes = fnSurfaceFormats(devs[i], surface, &actualFmtCount, formats.data());
+                                    const VkResult modeRes = fnPresentModes(devs[i], surface, &actualModeCount, modes.data());
+                                    if (!fnCreateSwapchain || !fnDestroySwapchain
+                                        || fmtRes != VK_SUCCESS || actualFmtCount == 0
+                                        || modeRes != VK_SUCCESS || actualModeCount == 0) {
+                                        cand.swapchainCreationSucceeded = false;
+                                        cand.swapchainCreateResult = static_cast<int32_t>(VK_ERROR_INITIALIZATION_FAILED);
+                                    } else {
+                                        VkSurfaceFormatKHR chosenFmt = formats[0];
+                                        for (uint32_t f = 0; f < actualFmtCount; ++f) {
+                                            if (formats[f].format == VK_FORMAT_B8G8R8A8_UNORM
+                                                && formats[f].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                                                chosenFmt = formats[f];
+                                                break;
+                                            }
+                                        }
+                                        VkPresentModeKHR chosenMode = modes[0];
+                                        for (uint32_t m = 0; m < actualModeCount; ++m) {
+                                            if (modes[m] == VK_PRESENT_MODE_FIFO_KHR) {
+                                                chosenMode = VK_PRESENT_MODE_FIFO_KHR;
+                                                break;
+                                            }
+                                        }
+                                        VkExtent2D extent = caps.currentExtent;
+                                        if (extent.width == UINT32_MAX || extent.height == UINT32_MAX) {
+                                            extent.width = qBound(caps.minImageExtent.width, 64u, caps.maxImageExtent.width);
+                                            extent.height = qBound(caps.minImageExtent.height, 64u, caps.maxImageExtent.height);
+                                        }
+                                        uint32_t imageCount = caps.minImageCount;
+                                        if (caps.maxImageCount != 0 && imageCount > caps.maxImageCount) {
+                                            imageCount = caps.maxImageCount;
+                                        }
+                                        const uint32_t families[2] = {gfxFamily, presentFamily};
+                                        VkSwapchainCreateInfoKHR scInfo{};
+                                        scInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+                                        scInfo.surface = surface;
+                                        scInfo.minImageCount = imageCount;
+                                        scInfo.imageFormat = chosenFmt.format;
+                                        scInfo.imageColorSpace = chosenFmt.colorSpace;
+                                        scInfo.imageExtent = extent;
+                                        scInfo.imageArrayLayers = 1;
+                                        scInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                                        if (gfxFamily != presentFamily) {
+                                            scInfo.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+                                            scInfo.queueFamilyIndexCount = 2;
+                                            scInfo.pQueueFamilyIndices = families;
+                                        } else {
+                                            scInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                                        }
+                                        scInfo.preTransform = caps.currentTransform;
+                                        scInfo.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0
+                                                                    ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+                                                                    : static_cast<VkCompositeAlphaFlagBitsKHR>(
+                                                                          caps.supportedCompositeAlpha & (~caps.supportedCompositeAlpha + 1));
+                                        scInfo.presentMode = chosenMode;
+                                        scInfo.clipped = VK_TRUE;
+
+                                        VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+                                        const VkResult scRes = fnCreateSwapchain(probeDev, &scInfo, nullptr, &swapchain);
+                                        cand.swapchainCreateResult = static_cast<int32_t>(scRes);
+                                        cand.swapchainCreationSucceeded = (scRes == VK_SUCCESS && swapchain != VK_NULL_HANDLE);
+                                        if (swapchain != VK_NULL_HANDLE) {
+                                            fnDestroySwapchain(probeDev, swapchain, nullptr);
+                                        }
+                                    }
+                                    vkDestroyDevice(probeDev, nullptr);
+                                }
+                            }
                         }
 
                         candidates.push_back(std::move(cand));

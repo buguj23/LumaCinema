@@ -281,6 +281,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             if (!m_session.embeddedLoadedForCurrent()) {
                 // Direct HDR was launched cold (e.g. from DetailSheet / --direct-hdr):
                 // hand off seamlessly to embedded playback at the exact synced timestamp!
+                QScopedValueRollback<bool> keepQueue(m_preservingQueue, true);
                 loadMedia(resumeTarget, std::max(0.0, pos), m_mediaTitle, sessionReq.httpHeaders,
                           m_currentSourceId, m_isLiveStream,
                           sessionReq.clipStartSec, sessionReq.clipEndSec, sessionReq.safePath);
@@ -481,6 +482,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         const QString target = req.target.isEmpty() ? m_currentPath : req.target;
         qWarning().noquote() << "[LumaCinema] Direct HDR startup failed (" << reason
                              << "); falling back automatically to embedded playback for" << UrlSanitizer::redact(target);
+        QScopedValueRollback<bool> keepQueue(m_preservingQueue, true);
         loadMedia(target, std::max(0.0, m_position), m_mediaTitle, req.httpHeaders,
                   m_currentSourceId, m_isLiveStream,
                   req.clipStartSec, req.clipEndSec, req.safePath);
@@ -577,7 +579,8 @@ void MpvPlayerController::applyHwdecOption(const QString &hwdecOption) {
         QStringLiteral("auto-safe"), QStringLiteral("auto-copy"), QStringLiteral("auto-copy-safe"),
         QStringLiteral("vulkan"), QStringLiteral("vulkan-copy"), QStringLiteral("vaapi"),
         QStringLiteral("vaapi-copy"), QStringLiteral("nvdec"), QStringLiteral("nvdec-copy"),
-        QStringLiteral("drm"), QStringLiteral("v4l2m2m"), QStringLiteral("v4l2m2m-copy")};
+        QStringLiteral("drm"), QStringLiteral("v4l2request"), QStringLiteral("v4l2request-copy"),
+        QStringLiteral("v4l2m2m"), QStringLiteral("v4l2m2m-copy")};
     if (!allowed.contains(hwdecOption)) return;
     const bool nativeSupported = (hwdecOption == QLatin1String("no")
         || hwdecOption == QLatin1String("auto")
@@ -1107,6 +1110,7 @@ void MpvPlayerController::setRenderContextReady(bool ready) {
     if (ready && nativeTransitionPending()) { continueNativeTransition(); return; }
     if (ready && m_session.hasPending() && !m_directHdrActive) {
         const std::optional<PlaybackSession::PendingRequest> pending = m_session.takePending();
+        QScopedValueRollback<bool> keepQueue(m_preservingQueue, true);
         loadMedia(pending->target, pending->resumeSec, pending->title,
                   pending->httpHeaders, pending->sourceId, pending->liveStream,
                   pending->clipStartSec, pending->clipEndSec, pending->logicalPath);
@@ -1220,6 +1224,9 @@ void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
     if (pathOrUrl.trimmed().isEmpty()) {
         return;
     }
+    if (!consumeQueueLoadMatch(pathOrUrl, sourceId, clipStartSec, clipEndSec, logicalPath)) {
+        resetQueueState();
+    }
     flushProgress();
     clearPreQueuedEntries(true);
     cancelNativePlayback();
@@ -1285,6 +1292,9 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
     ensureInitialized();
     if (!m_mpv) return;
 
+    if (!consumeQueueLoadMatch(pathOrUrl, sourceId, clipStartSec, clipEndSec, logicalPath)) {
+        resetQueueState();
+    }
     flushProgress();
     clearPreQueuedEntries(false);
     cancelNativePlayback();
@@ -1534,12 +1544,61 @@ void MpvPlayerController::setQueue(const QStringList &paths,
         m_queueLogicalPaths.append(i < logicalPaths.size() ? logicalPaths[i] : QString());
     }
     m_queueIndex = std::clamp(startIndex, -1, static_cast<int>(paths.size()) - 1);
+    m_queueLoadPending = (m_queueIndex >= 0 && !m_queuePaths.isEmpty());
     clearPreQueuedEntries(true);
     if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
                        || m_session.phase() == PlaybackSession::Phase::Paused)) {
         syncGaplessPreQueue();
     }
     emit queueChanged();
+}
+
+void MpvPlayerController::resetQueueState() {
+    m_queueLoadPending = false;
+    const bool hadQueue = !m_queuePaths.isEmpty() || m_queueIndex != -1;
+    m_queuePaths.clear();
+    m_queueTitles.clear();
+    m_queueSourceIds.clear();
+    m_queueHeaders.clear();
+    m_queueClipStarts.clear();
+    m_queueClipEnds.clear();
+    m_queueLogicalPaths.clear();
+    m_queueIndex = -1;
+    if (hadQueue) {
+        emit queueChanged();
+    }
+}
+
+bool MpvPlayerController::consumeQueueLoadMatch(const QString &pathOrUrl,
+                                                int sourceId,
+                                                double clipStartSec,
+                                                double clipEndSec,
+                                                const QString &logicalPath) {
+    if (m_preservingQueue) {
+        return true;
+    }
+    if (!m_queueLoadPending || m_queueIndex < 0 || m_queueIndex >= m_queuePaths.size()) {
+        return false;
+    }
+    const QString incoming = pathOrUrl.trimmed();
+    const QString expected = m_queuePaths[m_queueIndex].trimmed();
+    const QString expectedLogical = (m_queueIndex < m_queueLogicalPaths.size())
+                                        ? m_queueLogicalPaths[m_queueIndex].trimmed()
+                                        : QString();
+    const int expectedSid = (m_queueIndex < m_queueSourceIds.size()) ? m_queueSourceIds[m_queueIndex] : 0;
+    const double expectedStart = (m_queueIndex < m_queueClipStarts.size()) ? m_queueClipStarts[m_queueIndex] : 0.0;
+    const double expectedEnd = (m_queueIndex < m_queueClipEnds.size()) ? m_queueClipEnds[m_queueIndex] : 0.0;
+    const double normStart = (std::isfinite(clipStartSec) && clipStartSec > 0.0) ? clipStartSec : 0.0;
+    const double normEnd = (std::isfinite(clipEndSec) && clipEndSec > 0.0) ? clipEndSec : 0.0;
+    const bool pathMatches = (incoming == expected)
+                             || (!logicalPath.trimmed().isEmpty() && logicalPath.trimmed() == expectedLogical);
+    const bool clipMatches = (std::abs(normStart - expectedStart) < 1e-3)
+                             && (std::abs(normEnd - expectedEnd) < 1e-3);
+    if (pathMatches && sourceId == expectedSid && clipMatches) {
+        m_queueLoadPending = false;
+        return true;
+    }
+    return false;
 }
 
 bool MpvPlayerController::playNextInQueue() {
@@ -1553,6 +1612,7 @@ bool MpvPlayerController::playNextInQueue() {
         const double cs = (m_queueIndex < m_queueClipStarts.size()) ? m_queueClipStarts[m_queueIndex] : 0.0;
         const double ce = (m_queueIndex < m_queueClipEnds.size()) ? m_queueClipEnds[m_queueIndex] : 0.0;
         const QString lpath = (m_queueIndex < m_queueLogicalPaths.size()) ? m_queueLogicalPaths[m_queueIndex] : QString();
+        m_queueLoadPending = true;
         emit queueChanged();
         if (sid > 0 && hdrs.isEmpty() && !m_isLiveStream) {
             // Remote episode needs live auth header resolution via HubClient before loadMedia!
@@ -1587,6 +1647,7 @@ bool MpvPlayerController::playQueueIndex(int index) {
     const double cs = (m_queueIndex < m_queueClipStarts.size()) ? m_queueClipStarts[m_queueIndex] : 0.0;
     const double ce = (m_queueIndex < m_queueClipEnds.size()) ? m_queueClipEnds[m_queueIndex] : 0.0;
     const QString lpath = (m_queueIndex < m_queueLogicalPaths.size()) ? m_queueLogicalPaths[m_queueIndex] : QString();
+    m_queueLoadPending = true;
     emit queueChanged();
     if (sid > 0 && hdrs.isEmpty() && !m_isLiveStream) {
         emit queueRemoteItemRequested(path, title, sid);

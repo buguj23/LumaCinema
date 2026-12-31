@@ -84,13 +84,18 @@ build() {
     cargo build --manifest-path hub/Cargo.toml --frozen --release --bin luma-hub
   fi
 
+  local enable_nvof=ON
+  if [[ "${CARCH:-}" == "aarch64" ]]; then
+    enable_nvof=OFF
+  fi
+
   cmake -S . -B "${srcdir}/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DBUILD_TESTING=OFF \
     -DLUMA_BUILD_AUDIO_PROBE=ON \
     -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON \
-    -DENABLE_NVOF_PLUGIN=ON
+    -DENABLE_NVOF_PLUGIN="${enable_nvof}"
   cmake --build "${srcdir}/build"
 }
 

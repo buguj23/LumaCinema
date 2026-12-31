@@ -722,6 +722,12 @@ private:
     double activeClipEndSec() const;
     bool isBoundedClipActive() const;
     void resetSessionMetadata(bool embedded);
+    void resetQueueState();
+    bool consumeQueueLoadMatch(const QString &pathOrUrl,
+                               int sourceId,
+                               double clipStartSec,
+                               double clipEndSec,
+                               const QString &logicalPath);
     PlaybackSession m_session;
 
     mpv_handle *m_mpv = nullptr;
@@ -873,6 +879,8 @@ private:
     QList<double> m_queueClipEnds;
     QStringList m_queueLogicalPaths;
     int m_queueIndex = -1;
+    bool m_queueLoadPending = false;
+    bool m_preservingQueue = false;
     int m_preQueuedQueueIndex = -1;
     QString m_preQueuedTarget;
     QString m_preQueuedSafePath;

@@ -24,6 +24,9 @@ struct VulkanWsiDeviceCandidate {
     uint32_t supportedUsageFlags = 0;
     uint32_t surfaceFormatCount = 0;
     uint32_t presentModeCount = 0;
+    bool swapchainCreationAttempted = false;
+    bool swapchainCreationSucceeded = true;
+    int32_t swapchainCreateResult = VK_SUCCESS;
     QByteArrayList interopExtensions;
 };
 

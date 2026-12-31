@@ -1,6 +1,6 @@
 # LumaCinema Per-Package Licensing, Notices & LGPL Compliance Matrix
 
-> Scope: Auditable licensing, notice delivery, corresponding source, and LGPL replacement/relinking boundaries for all `LumaCinema` distribution artifacts on branch `refactor/bottom-layer-v2`.
+> Scope: Auditable licensing, notice delivery, corresponding source, and LGPL replacement/relinking boundaries for all `LumaCinema` distribution artifacts on branch `main`.
 > Notice: LumaCinema's own C++/Rust/QML source code is MIT-licensed (`LICENSE`), **never** advertise any combined binary package as "MIT-only" — the combined binary inherits the license terms of its dynamically linked or bundled third-party components.
 
 ## 1. Component License Inventory
