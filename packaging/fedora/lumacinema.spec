@@ -8,9 +8,9 @@ Release:        1%{?dist}
 Summary:        Linux-first Wayland/Vulkan HDR cinema player and local media library
 
 %if %{with bundled_camilladsp}
-License:        MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND MPL-2.0 AND GPL-3.0-or-later
+License:        MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND Apache-2.0 AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND Unicode-3.0 AND MPL-2.0 AND GPL-3.0-or-later
 %else
-License:        MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later
+License:        MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND Apache-2.0 AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND Unicode-3.0
 %endif
 URL:            https://github.com/buguj23/LumaCinema
 Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
@@ -170,7 +170,7 @@ dbus-run-session -- python3 tests/test_camilladsp_route.py \
 %endif
 
 %files
-%license LICENSE LICENSES/LGPL-2.1-or-later.txt LICENSES/LGPL-3.0-or-later.txt shaders/presets/UPSTREAM_LICENSES.md LICENSES/THIRD_PARTY/libplacebo-LGPL-2.1-or-later.txt LICENSES/THIRD_PARTY/libass-ISC.txt LICENSES/THIRD_PARTY/FFmpeg-LGPL-2.1-n6.1.1.txt LICENSES/THIRD_PARTY/mpv-Copyright-0.42.0.txt
+%license LICENSE LICENSES/LGPL-2.1-or-later.txt LICENSES/LGPL-3.0-or-later.txt shaders/presets/UPSTREAM_LICENSES.md LICENSES/THIRD_PARTY/libplacebo-LGPL-2.1-or-later.txt LICENSES/THIRD_PARTY/libass-ISC.txt LICENSES/THIRD_PARTY/FFmpeg-LGPL-2.1-n6.1.1.txt LICENSES/THIRD_PARTY/mpv-Copyright-0.42.0.txt LICENSES/THIRD_PARTY/RUST_CRATES.txt
 %doc README.md
 %{_bindir}/luma-cinema
 %{_bindir}/luma-hub

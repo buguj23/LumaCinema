@@ -21,13 +21,22 @@ SPEC.loader.exec_module(MODULE)
 
 TEST_COMMIT = "0f5d56a9d5d393e81ab065292827629dcc500ba9"
 TEST_VERSION = "4.1.0-alpha.1"
-VALID_METAINFO = """<?xml version="1.0" encoding="UTF-8"?>
+EXPECTED_LICENSE = (
+    "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND Apache-2.0 "
+    "AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND Unicode-3.0"
+)
+VALID_METAINFO = f"""<?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>io.lumacinema.LumaCinema</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later</project_license>
+  <project_license>{EXPECTED_LICENSE}</project_license>
 </component>
 """
+VALID_RUST_NOTICES = (
+    "LumaCinema Third-Party Rust Crate License Notices (luma-hub)\n"
+    "============================================================\n\n"
+    "Resolved third-party crates: 1\n"
+)
 
 
 def write_executable_script(path: Path, body: str) -> None:
@@ -42,6 +51,8 @@ def populate_valid_tree(
     helper_rel: str = "usr/lib/lumacinema/libluma-placebo-libav.so.1",
     camilladsp_rel: str = "usr/libexec/lumacinema/luma-camilladsp",
     notice_dir_rel: str = "usr/share/doc/lumacinema/camilladsp",
+    rust_notices_rel: str = "usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt",
+    rust_notices_body: str = VALID_RUST_NOTICES,
     metainfo_xml: str = VALID_METAINFO,
     version_output: str = f"CamillaDSP {TEST_VERSION}",
     source_commit: str = TEST_COMMIT,
@@ -66,6 +77,10 @@ def populate_valid_tree(
         f"Pinned commit SHA: {source_commit}\nReported --version: CamillaDSP {source_version}\n",
         encoding="utf-8",
     )
+
+    rust_notices_path = root / rust_notices_rel
+    rust_notices_path.parent.mkdir(parents=True, exist_ok=True)
+    rust_notices_path.write_text(rust_notices_body, encoding="utf-8")
 
     metainfo_path = root / "usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml"
     metainfo_path.parent.mkdir(parents=True, exist_ok=True)
@@ -93,6 +108,7 @@ class PackageComplianceTests(unittest.TestCase):
                 helper_rel="usr/lib64/lumacinema/libluma-placebo-libav.so.1",
                 camilladsp_rel="usr/libexec/lumacinema/luma-camilladsp",
                 notice_dir_rel="usr/share/licenses/lumacinema/camilladsp",
+                rust_notices_rel="usr/share/licenses/lumacinema/RUST_CRATES.txt",
             )
             result = MODULE.verify_package_tree(
                 root,
@@ -101,6 +117,7 @@ class PackageComplianceTests(unittest.TestCase):
             )
             self.assertIn("usr/lib64/lumacinema", result["helper_lib"])
             self.assertIn("usr/share/licenses/lumacinema/camilladsp", result["camilladsp_notice_dir"])
+            self.assertTrue(result["rust_notices"].endswith("usr/share/licenses/lumacinema/RUST_CRATES.txt"))
 
     def test_arch_layout_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -236,11 +253,43 @@ class PackageComplianceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bad_metainfo = VALID_METAINFO.replace(
-                "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later",
+                EXPECTED_LICENSE,
                 "MIT AND LGPL-3.0-or-later",
             )
             populate_valid_tree(root, metainfo_xml=bad_metainfo)
             with self.assertRaisesRegex(MODULE.ComplianceError, "Unexpected <project_license>"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+
+    def test_missing_rust_notices_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root)
+            (root / "usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt").unlink()
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Missing Rust third-party notice file"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+
+    def test_empty_or_invalid_rust_notices_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root, rust_notices_body="   \n")
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Empty Rust third-party notice file"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root, rust_notices_body="not a valid notice bundle\n")
+            with self.assertRaisesRegex(MODULE.ComplianceError, "missing expected header"):
                 MODULE.verify_package_tree(
                     root,
                     camilladsp_version=TEST_VERSION,
@@ -280,6 +329,30 @@ class PackageComplianceTests(unittest.TestCase):
         repo_metainfo = REPO_ROOT / "packaging/io.lumacinema.LumaCinema.metainfo.xml"
         verified = MODULE.verify_metainfo(REPO_ROOT, explicit_metainfo=repo_metainfo)
         self.assertEqual(verified, repo_metainfo)
+
+    def test_repo_packaging_license_metadata_consistency(self) -> None:
+        required_spdx = (
+            "MIT",
+            "LGPL-2.1-or-later",
+            "LGPL-3.0-or-later",
+            "Apache-2.0",
+            "BSD-3-Clause",
+            "CDLA-Permissive-2.0",
+            "ISC",
+            "Unicode-3.0",
+        )
+        spec_text = (REPO_ROOT / "packaging/fedora/lumacinema.spec").read_text(encoding="utf-8")
+        pkgbuild_text = (REPO_ROOT / "packaging/arch/PKGBUILD").read_text(encoding="utf-8")
+        for token in required_spdx:
+            self.assertIn(token, MODULE.DEFAULT_EXPECTED_LICENSE)
+            self.assertIn(token, spec_text, f"lumacinema.spec missing SPDX token {token}")
+            self.assertIn(f"'{token}'", pkgbuild_text, f"PKGBUILD license() missing SPDX token {token}")
+        self.assertIn("LICENSES/THIRD_PARTY/RUST_CRATES.txt", spec_text)
+        rust_notices = REPO_ROOT / "LICENSES/THIRD_PARTY/RUST_CRATES.txt"
+        self.assertEqual(
+            MODULE.verify_rust_notices(REPO_ROOT, explicit_notices=rust_notices),
+            rust_notices,
+        )
 
 
 if __name__ == "__main__":

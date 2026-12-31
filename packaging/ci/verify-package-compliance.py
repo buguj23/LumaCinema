@@ -9,9 +9,17 @@ import sys
 import xml.etree.ElementTree as ET
 
 
-DEFAULT_EXPECTED_LICENSE = "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later"
+DEFAULT_EXPECTED_LICENSE = (
+    "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND Apache-2.0 "
+    "AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND Unicode-3.0"
+)
 HELPER_LIB_NAME = "libluma-placebo-libav.so.1"
 METAINFO_REL_PATH = Path("usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml")
+RUST_NOTICES_HEADER = "LumaCinema Third-Party Rust Crate License Notices (luma-hub)"
+DEFAULT_RUST_NOTICES_PATHS = (
+    Path("usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt"),
+    Path("usr/share/licenses/lumacinema/RUST_CRATES.txt"),
+)
 REQUIRED_CAMILLADSP_NOTICES = (
     "LICENSE_MPL2.0.txt",
     "LICENSE_GLPv3.txt",
@@ -282,6 +290,39 @@ def verify_metainfo(
     return metainfo_path
 
 
+def find_rust_notices(root: Path, explicit: str | Path | None = None) -> Path:
+    """Locate the installed Rust third-party crate notices file under root."""
+    root_resolved = root.resolve()
+    if explicit is not None:
+        candidate = resolve_under_root(root_resolved, explicit)
+        if not candidate.is_file():
+            raise ComplianceError(f"Missing Rust third-party notice file: {candidate}")
+        return candidate
+
+    for rel in DEFAULT_RUST_NOTICES_PATHS:
+        candidate = root_resolved / rel
+        if candidate.is_file():
+            return candidate
+
+    raise ComplianceError(
+        f"Missing Rust third-party notice file under {root_resolved} "
+        f"(checked {', '.join(str(p) for p in DEFAULT_RUST_NOTICES_PATHS)})"
+    )
+
+
+def verify_rust_notices(root: Path, explicit_notices: str | Path | None = None) -> Path:
+    """Verify the installed Rust third-party crate notice bundle exists and is non-empty."""
+    notice_path = find_rust_notices(root, explicit=explicit_notices)
+    content = notice_path.read_text(encoding="utf-8")
+    if not content.strip():
+        raise ComplianceError(f"Empty Rust third-party notice file: {notice_path}")
+    if RUST_NOTICES_HEADER not in content:
+        raise ComplianceError(
+            f"Rust third-party notice file is missing expected header: {notice_path}"
+        )
+    return notice_path
+
+
 def verify_package_tree(
     root: Path,
     *,
@@ -292,6 +333,7 @@ def verify_package_tree(
     camilladsp_bin: str | Path | None = None,
     camilladsp_notice_dir: str | Path | None = None,
     metainfo: str | Path | None = None,
+    rust_notices: str | Path | None = None,
     ld_library_path: str | None = None,
 ) -> dict[str, str]:
     """Run all compliance checks against an installed or extracted package tree."""
@@ -316,12 +358,17 @@ def verify_package_tree(
         expected_license=expected_license,
         explicit_metainfo=metainfo,
     )
+    rust_notices_path = verify_rust_notices(
+        root,
+        explicit_notices=rust_notices,
+    )
     return {
         "helper_lib": str(helper_path),
         "camilladsp_bin": str(cdsp_bin),
         "camilladsp_version": reported_version,
         "camilladsp_notice_dir": str(notice_dir),
         "metainfo": str(metainfo_path),
+        "rust_notices": str(rust_notices_path),
     }
 
 
@@ -368,6 +415,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional explicit path to io.lumacinema.LumaCinema.metainfo.xml",
     )
     parser.add_argument(
+        "--rust-notices",
+        default=None,
+        help="Optional explicit path to RUST_CRATES.txt third-party notice bundle",
+    )
+    parser.add_argument(
         "--ld-library-path",
         default=None,
         help="Optional extra LD_LIBRARY_PATH entry when executing luma-camilladsp --version",
@@ -388,6 +440,7 @@ def main(argv: list[str] | None = None) -> int:
             camilladsp_bin=args.camilladsp_bin,
             camilladsp_notice_dir=args.camilladsp_notice_dir,
             metainfo=args.metainfo,
+            rust_notices=args.rust_notices,
             ld_library_path=args.ld_library_path,
         )
     except ComplianceError as exc:
@@ -399,7 +452,8 @@ def main(argv: list[str] | None = None) -> int:
         f"helper={result['helper_lib']} "
         f"camilladsp={result['camilladsp_bin']} ({result['camilladsp_version']}) "
         f"notices={result['camilladsp_notice_dir']} "
-        f"metainfo={result['metainfo']}"
+        f"metainfo={result['metainfo']} "
+        f"rust_notices={result['rust_notices']}"
     )
     return 0
 
