@@ -88,7 +88,8 @@ jobs:
           done
           grep -Fq "${CAMILLADSP_COMMIT}" /tmp/camilladsp-dist/SOURCE.txt
           grep -Fq "${CAMILLADSP_REPORTED_VERSION}" /tmp/camilladsp-dist/SOURCE.txt
-          /tmp/camilladsp-dist/luma-camilladsp --version | grep -Fq "${CAMILLADSP_REPORTED_VERSION}"
+          REPORTED_VER="$(/tmp/camilladsp-dist/luma-camilladsp --version)"
+          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" <<< "${REPORTED_VER}"
           /tmp/camilladsp-dist/luma-camilladsp --help > /tmp/camilladsp-help.txt
           grep -q 'Capture: .*Alsa' /tmp/camilladsp-help.txt
           grep -q 'Capture: .*PipeWire' /tmp/camilladsp-help.txt
@@ -288,7 +289,8 @@ jobs:
         shell: bash
         run: |
           chmod +x /tmp/camilladsp-dist/luma-camilladsp
-          VER="$(sed -n 's/^project(LumaCinema VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          VER="$(awk '!found && /^project\(LumaCinema VERSION [0-9][0-9.]*/ { sub(/^project\(LumaCinema VERSION /, ""); sub(/[^0-9.].*/, ""); print; found=1 }' CMakeLists.txt)"
+          test -n "${VER}"
           mkdir -p ~/rpmbuild/{SOURCES,SPECS,RPMS,SRPMS} dist-rpm
           # actions/checkout inside fresh containers uses REST tarball (no .git dir), so archive via tar directly
           tar --exclude=.git --exclude=dist-rpm --exclude='build*' --exclude='hub/target' --exclude='tests/artifacts' \
@@ -312,6 +314,7 @@ jobs:
           fi
           QT_QPA_PLATFORM=offscreen luma-cinema --version
           camilladsp_bin="$(rpm -ql lumacinema | awk '/\/luma-camilladsp$/ {if (!found) {found=1; print}}')"
+          test -n "${camilladsp_bin}"
           python3 packaging/ci/verify-package-compliance.py / \
             --camilladsp-bin "${camilladsp_bin}" \
             --camilladsp-notice-dir /usr/share/licenses/lumacinema/camilladsp \
