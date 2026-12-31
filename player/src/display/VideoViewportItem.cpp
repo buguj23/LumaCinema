@@ -1151,9 +1151,10 @@ private:
             .h = size.height(),
             .internal_format = glInternalFmt,
         };
-        // Render top-down (flipY = 1) into memory row 0..H-1 so BOTH QSGImageNode AND
-        // luma_post.frag receive upright top-down qt_TexCoord0.y (0.0=top .. 1.0=bottom)!
-        int flipY = 1;
+        // Render with flipY = 0 (matching MpvVideoItem.cpp): in libmpv's OpenGL render API,
+        // flipY = 0 matches upright top-down QSG UVs (0.0=top .. 1.0=bottom) on both Vulkan
+        // dma-buf (VulkanRingInterop) and OpenGL FBO paths; flipY = 1 upside-downs the video.
+        int flipY = 0;
         mpv_render_param params[] = {
             {MPV_RENDER_PARAM_OPENGL_FBO, &mpvFbo},
             {MPV_RENDER_PARAM_FLIP_Y, &flipY},
@@ -1328,7 +1329,7 @@ private:
             m_imageNode = win->createImageNode();
             m_imageNode->setOwnsTexture(false);
             m_imageNode->setFiltering(QSGTexture::Linear);
-            // libmpv renders top-down (flipY = 1), matching standard top-down QSG UVs (0..1)
+            // libmpv renders with flipY = 0, matching standard top-down QSG UVs (0..1)
             m_imageNode->setTextureCoordinatesTransform(QSGImageNode::NoTransform);
             appendChildNode(m_imageNode);
         }
@@ -1357,7 +1358,7 @@ private:
             appendChildNode(m_postNode);
         }
 
-        // Standard top-down UVs (0.0=top .. 1.0=bottom) matching flipY=1 & luma_post.frag vidRect/scopes!
+        // Standard top-down UVs (0.0=top .. 1.0=bottom) matching flipY=0 & luma_post.frag vidRect/scopes!
         auto *v = m_postNode->geometry()->vertexDataAsTexturedPoint2D();
         const float w = static_cast<float>(logicalSize.width());
         const float h = static_cast<float>(logicalSize.height());

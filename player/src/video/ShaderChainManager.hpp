@@ -12,6 +12,7 @@ struct ShaderChainRequest {
     QString customShadersDir;        // e.g. ~/.local/share/lumacinema/shaders
     QStringList searchDirs;          // Built-in shader root directories (containing presets/)
     bool rendererSupportsDp4a = false;
+    bool openGlCompat = false;       // Embedded libmpv MPV_RENDER_API_TYPE_OPENGL (no SPIR-V DP4a, strips optional float16 #extension)
     bool includeDirectPostHook = false;
     bool highVramHeadroom = true;
 };
@@ -41,6 +42,7 @@ public:
     static bool isSafeShaderFilename(const QString &name);
     static QString findShaderAsset(const QString &relativePath, const QStringList &searchDirs);
     static QStringList defaultSearchDirs(const QString &applicationDirPath);
+    static QString ensureOpenGlCompatibleShader(const QString &sourcePath);
 
     static ResolvedShaderChain resolve(const ShaderChainRequest &req);
     static std::optional<ShaderExtensionManifest> loadExtension(const QString &manifestPath,
