@@ -12,6 +12,16 @@ GlassIsland {
     property string searchQuery: ""
     property string selectedGroup: "全部"
 
+    function formatEpgTime(isoStr) {
+        var s = String(isoStr || "")
+        if (s.length === 0) return ""
+        var d = new Date(s)
+        if (isNaN(d.getTime())) return ""
+        var hh = d.getHours()
+        var mm = d.getMinutes()
+        return (hh < 10 ? "0" : "") + hh + ":" + (mm < 10 ? "0" : "") + mm
+    }
+
     readonly property var filteredChannels: {
         var q = searchQuery.trim().toLowerCase()
         var g = selectedGroup
@@ -124,28 +134,82 @@ GlassIsland {
                 id: rectangleObj137
                 required property var modelData
                 readonly property bool isCurrent: modelData.url === Player.currentPath
+                readonly property string nowTitle: String(modelData.nowTitle || "")
+                readonly property string nextTitle: String(modelData.nextTitle || "")
+                readonly property string nextStartText: drawer.formatEpgTime(modelData.nextStart)
+                readonly property bool hasNow: nowTitle.length > 0
+                readonly property bool hasNext: nextTitle.length > 0
+                readonly property bool hasEpg: hasNow || hasNext
                 width: ListView.view.width
-                height: 38
+                height: hasEpg ? (hasNow && hasNext ? 66 : 52) : 38
                 radius: 8
-                color: isCurrent ? "#3c3b82f6" : (chMa.containsMouse ? "#1effffff" : "transparent")
-                border.width: isCurrent ? 1 : 0
-                border.color: "#7860a5fa"
+                color: isCurrent ? "#25344d" : (chMa.containsMouse ? "#212632" : "#161922")
+                border.width: 1
+                border.color: isCurrent ? "#60a5fa" : (chMa.containsMouse ? "#32394a" : "#1f2430")
 
-                Row {
+                Column {
+                    id: chCol
                     anchors.left: parent.left; anchors.leftMargin: 10
                     anchors.right: parent.right; anchors.rightMargin: 10
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 8
-                    VectorIcon { name: rectangleObj137.isCurrent ? "play" : "tv"; size: 13; color: rectangleObj137.isCurrent ? "#93c5fd" : "#b4bac6"; anchors.verticalCenter: parent.verticalCenter }
-                    Text {
-                        text: rectangleObj137.modelData.name
-                        color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: rectangleObj137.isCurrent ? Font.DemiBold : Font.Normal
-                        elide: Text.ElideRight; width: parent.width - 82; anchors.verticalCenter: parent.verticalCenter
+                    spacing: 3
+
+                    Row {
+                        width: chCol.width
+                        spacing: 8
+                        VectorIcon { name: rectangleObj137.isCurrent ? "play" : "tv"; size: 13; color: rectangleObj137.isCurrent ? "#93c5fd" : "#b4bac6"; anchors.verticalCenter: parent.verticalCenter }
+                        Text {
+                            text: rectangleObj137.modelData.name
+                            color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: rectangleObj137.isCurrent ? Font.DemiBold : Font.Normal
+                            elide: Text.ElideRight; maximumLineCount: 1
+                            width: Math.max(60, chCol.width - 82); anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            text: rectangleObj137.modelData.groupName || ""
+                            color: "#9aa2b1"; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; elide: Text.ElideRight; maximumLineCount: 1
+                            width: 56; anchors.verticalCenter: parent.verticalCenter
+                        }
                     }
-                    Text {
-                        text: rectangleObj137.modelData.groupName || ""
-                        color: "#9aa2b1"; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; elide: Text.ElideRight
-                        width: 56; anchors.verticalCenter: parent.verticalCenter
+
+                    Row {
+                        visible: rectangleObj137.hasNow
+                        width: chCol.width
+                        spacing: 5
+                        Item { width: 16; height: 1 }
+                        Rectangle {
+                            id: cardNowPill
+                            height: 15; width: cardNowPillTxt.implicitWidth + 8; radius: 4
+                            color: "#22354f"
+                            anchors.verticalCenter: parent.verticalCenter
+                            Text {
+                                id: cardNowPillTxt
+                                anchors.centerIn: parent
+                                text: "正在"
+                                color: "#93c5fd"
+                                font.family: Theme.fontSans; font.pixelSize: 9; font.weight: Font.DemiBold
+                            }
+                        }
+                        Text {
+                            text: rectangleObj137.nowTitle
+                            color: "#dbe4f0"; font.family: Theme.fontSans; font.pixelSize: 10
+                            elide: Text.ElideRight; maximumLineCount: 1
+                            width: Math.max(40, chCol.width - 21 - cardNowPill.width - 5)
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+
+                    Row {
+                        visible: rectangleObj137.hasNext
+                        width: chCol.width
+                        spacing: 5
+                        Item { width: 16; height: 1 }
+                        Text {
+                            text: "稍后 " + (rectangleObj137.nextStartText.length > 0 ? (rectangleObj137.nextStartText + " ") : "") + rectangleObj137.nextTitle
+                            color: "#9aa2b1"; font.family: Theme.fontSans; font.pixelSize: 10
+                            elide: Text.ElideRight; maximumLineCount: 1
+                            width: Math.max(40, chCol.width - 21)
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
                     }
                 }
 

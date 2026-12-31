@@ -1931,11 +1931,41 @@ void HubClient::importIptv(const QString &sourceOrContent) {
                          const int n = res.value(QStringLiteral("imported")).toInt();
                          emit toastMessage(QStringLiteral("已导入 %1 个直播频道").arg(n), false);
                          refreshIptv(m_lastIptvGroup, m_lastIptvQuery);
+                         if (res.value(QStringLiteral("epgRefreshTriggered")).toBool()) {
+                             QTimer::singleShot(3000, this, [this]() {
+                                 refreshIptv(m_lastIptvGroup, m_lastIptvQuery);
+                             });
+                         }
                      } else {
                          const QString err = res.value(QStringLiteral("error")).toString();
                          emit toastMessage(QStringLiteral("导入失败：") + (err.isEmpty() ? QStringLiteral("请检查链接或 M3U 格式") : err), true);
                      }
                      emit iptvImported(importedOk);
+                 });
+}
+
+void HubClient::refreshIptvEpg() {
+    if (m_iptvEpgRefreshing) return;
+    m_iptvEpgRefreshing = true;
+    emit iptvEpgRefreshingChanged();
+    callRpcAsync(QStringLiteral("iptv.refresh_epg"), {}, 30000,
+                 [this](bool ok, const QVariantMap &res) {
+                     m_iptvEpgRefreshing = false;
+                     emit iptvEpgRefreshingChanged();
+                     const bool rpcOk = ok && res.value(QStringLiteral("ok")).toBool();
+                     if (rpcOk) {
+                         const int attempted = res.value(QStringLiteral("feedsAttempted")).toInt();
+                         const int stored = res.value(QStringLiteral("programsStored")).toInt();
+                         refreshIptv(m_lastIptvGroup, m_lastIptvQuery);
+                         if (attempted == 0) {
+                             emit toastMessage(QStringLiteral("当前直播源未包含 EPG 节目单链接"), false);
+                         } else {
+                             emit toastMessage(QStringLiteral("节目单已更新（%1 条节目）").arg(stored), false);
+                         }
+                     } else {
+                         const QString err = res.value(QStringLiteral("error")).toString();
+                         emit toastMessage(QStringLiteral("节目单更新失败：") + (err.isEmpty() ? QStringLiteral("请稍后重试") : err), true);
+                     }
                  });
 }
 
