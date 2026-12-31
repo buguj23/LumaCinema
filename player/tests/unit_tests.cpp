@@ -779,6 +779,466 @@ void testMediaLibraryModel() {
            "P0-03 patchProgress marks watched and resets resumeSec on completed=true");
 }
 
+void testMediaLibraryModelIndicesAndPrecomputedSortKeys() {
+    auto makeItem = [](const QString &path,
+                       const QString &title,
+                       const QString &se = QString(),
+                       const QString &accent = QString(),
+                       int year = 2024) {
+        QVariantMap m;
+        m[QStringLiteral("path")] = path;
+        m[QStringLiteral("title")] = title;
+        m[QStringLiteral("seasonEpisode")] = se;
+        m[QStringLiteral("accentColor")] = accent;
+        m[QStringLiteral("year")] = year;
+        m[QStringLiteral("isFavorite")] = false;
+        m[QStringLiteral("isWatched")] = false;
+        m[QStringLiteral("durationSec")] = 1800.0;
+        m[QStringLiteral("resumeSec")] = 0.0;
+        m[QStringLiteral("progress")] = 0.0;
+        return m;
+    };
+
+    // 1. Index consistency across setRawItems, incremental appendRawItems, series episode merges & reordering,
+    //    setGroupSeries, setSort, patchFavorite/patchWatched removals, patchProgress, and patchArtworkBatch.
+    MediaLibraryModel model;
+    model.setServerOrdered(true);
+    model.setRawItems(QVariantList{
+        makeItem(QStringLiteral("/idx/m1.mkv"), QStringLiteral("Alpha Film")),
+        makeItem(QStringLiteral("/idx/s_e03.mkv"), QStringLiteral("Nova"), QStringLiteral("S01E03")),
+        makeItem(QStringLiteral("/idx/m2.mkv"), QStringLiteral("Beta Film")),
+    });
+
+    // Merge earlier episode S01E01 on a subsequent page so finalizeSeriesEntry reorders episodes (E01 -> 0, E03 -> 1)
+    model.appendRawItems(QVariantList{
+        makeItem(QStringLiteral("/idx/s_e01.mkv"), QStringLiteral("Nova"), QStringLiteral("S01E01")),
+        makeItem(QStringLiteral("/idx/s_e02.mkv"), QStringLiteral("Nova"), QStringLiteral("S01E02")),
+        makeItem(QStringLiteral("/idx/m3.mkv"), QStringLiteral("Gamma Film")),
+    });
+
+    expect(model.rowCount() == 4,
+           "Index test: grouped model has 4 rows after merging episodes and appending movie");
+    const QVariantList mergedEps = model.itemAt(1).value(QStringLiteral("episodes")).toList();
+    expect(mergedEps.size() == 3
+               && mergedEps.at(0).toMap().value(QStringLiteral("path")).toString() == QStringLiteral("/idx/s_e01.mkv")
+               && mergedEps.at(1).toMap().value(QStringLiteral("path")).toString() == QStringLiteral("/idx/s_e02.mkv")
+               && mergedEps.at(2).toMap().value(QStringLiteral("path")).toString() == QStringLiteral("/idx/s_e03.mkv"),
+           "Index test: finalizeSeriesEntry reordered merged episodes into S01E01, S01E02, S01E03");
+
+    // Patch progress on reordered episode S01E02 and newly appended movie /idx/m3.mkv
+    model.patchProgress(QStringLiteral("/idx/s_e02.mkv"), 900.0, 1800.0, false, false);
+    model.patchProgress(QStringLiteral("/idx/m3.mkv"), 450.0, 1800.0, false, false);
+    expect(model.itemAt(1).value(QStringLiteral("path")).toString() == QStringLiteral("/idx/s_e02.mkv")
+               && qFuzzyCompare(model.itemAt(1).value(QStringLiteral("progress")).toDouble(), 0.5)
+               && qFuzzyCompare(model.itemAt(3).value(QStringLiteral("progress")).toDouble(), 0.25),
+           "Index test: patchProgress resolves reordered episode and appended movie via path index");
+
+    // Batch artwork patch hitting both series representative (with clearlogo/accent/badges) and another episode + movie
+    QVariantMap artRep;
+    artRep[QStringLiteral("path")] = QStringLiteral("/idx/s_e02.mkv");
+    artRep[QStringLiteral("posterPath")] = QStringLiteral("/art/nova_e02.jpg");
+    artRep[QStringLiteral("clearlogoPath")] = QStringLiteral("/art/nova_logo.png");
+    artRep[QStringLiteral("accentColor")] = QStringLiteral("#4488cc");
+    artRep[QStringLiteral("badges")] = QVariantList{QStringLiteral("4K"), QStringLiteral("HDR")};
+    QVariantMap artEp3;
+    artEp3[QStringLiteral("path")] = QStringLiteral("/idx/s_e03.mkv");
+    artEp3[QStringLiteral("posterPath")] = QStringLiteral("/art/nova_e03.jpg");
+    QVariantMap artM1;
+    artM1[QStringLiteral("path")] = QStringLiteral("/idx/m1.mkv");
+    artM1[QStringLiteral("posterPath")] = QStringLiteral("/art/m1.jpg");
+    const int artRows = model.patchArtworkBatch(QVariantList{artRep, artEp3, artM1});
+    expect(artRows == 2
+               && model.itemAt(0).value(QStringLiteral("posterPath")).toString() == QStringLiteral("/art/m1.jpg")
+               && model.itemAt(1).value(QStringLiteral("posterPath")).toString() == QStringLiteral("/art/nova_e02.jpg")
+               && model.itemAt(1).value(QStringLiteral("clearlogoPath")).toString() == QStringLiteral("/art/nova_logo.png")
+               && model.itemAt(1).value(QStringLiteral("accentColor")).toString() == QStringLiteral("#4488cc")
+               && model.itemAt(1).value(QStringLiteral("episodes")).toList().at(2).toMap().value(QStringLiteral("posterPath")).toString()
+                      == QStringLiteral("/art/nova_e03.jpg"),
+           "Index test: patchArtworkBatch updates movie, series representative fields, and non-rep episode in one pass");
+
+    // Multi-episode favorite and watched patches on the same series row
+    model.patchFavorite(QSet<QString>{QStringLiteral("/idx/s_e01.mkv"), QStringLiteral("/idx/s_e03.mkv")}, true, false);
+    expect(model.itemAt(1).value(QStringLiteral("isFavorite")).toBool(),
+           "Index test: patchFavorite marks series card favorite when episodes are favorited");
+    model.patchFavorite(QSet<QString>{QStringLiteral("/idx/s_e01.mkv")}, false, false);
+    expect(model.itemAt(1).value(QStringLiteral("isFavorite")).toBool(),
+           "Index test: patchFavorite keeps series card favorite while another episode remains favorite");
+    model.patchFavorite(QSet<QString>{QStringLiteral("/idx/s_e03.mkv")}, false, false);
+    expect(!model.itemAt(1).value(QStringLiteral("isFavorite")).toBool(),
+           "Index test: patchFavorite clears series card favorite when last favorite episode is unfavorited");
+
+    // Toggle groupSeries off & client-side sort, verify indices remain valid after re-indexing
+    model.setServerOrdered(false);
+    model.setGroupSeries(false);
+    model.setSort(QStringLiteral("title"), true);
+    expect(model.rowCount() == 6, "Index test: ungrouped model exposes all 6 items");
+    model.patchWatched(QSet<QString>{QStringLiteral("/idx/m2.mkv")}, true, false);
+    bool m2Watched = false;
+    for (int r = 0; r < model.rowCount(); ++r) {
+        if (model.itemAt(r).value(QStringLiteral("path")).toString() == QStringLiteral("/idx/m2.mkv")) {
+            m2Watched = model.itemAt(r).value(QStringLiteral("isWatched")).toBool();
+        }
+    }
+    expect(m2Watched, "Index test: patchWatched updates correct row after setGroupSeries(false) + setSort");
+
+    // Removal branches in patchFavorite and patchWatched must rebuild indices cleanly
+    model.patchFavorite(QSet<QString>{QStringLiteral("/idx/m1.mkv")}, false, true);
+    expect(model.rowCount() == 5, "Index test: patchFavorite removal shrinks model to 5 rows");
+    model.patchWatched(QSet<QString>{QStringLiteral("/idx/m2.mkv")}, true, true);
+    expect(model.rowCount() == 4, "Index test: patchWatched removal shrinks model to 4 rows");
+    model.patchProgress(QStringLiteral("/idx/m3.mkv"), 1200.0, 1800.0, false, false);
+    bool m3Updated = false;
+    for (int r = 0; r < model.rowCount(); ++r) {
+        if (model.itemAt(r).value(QStringLiteral("path")).toString() == QStringLiteral("/idx/m3.mkv")) {
+            m3Updated = qFuzzyCompare(model.itemAt(r).value(QStringLiteral("resumeSec")).toDouble(), 1200.0);
+        }
+    }
+    expect(m3Updated, "Index test: patchProgress stays accurate after patchFavorite and patchWatched removals");
+
+    // clearAll progress reset still resets all rows
+    model.patchProgress(QString(), 0.0, 0.0, true, false);
+    bool allCleared = true;
+    for (int r = 0; r < model.rowCount(); ++r) {
+        if (!qFuzzyIsNull(model.itemAt(r).value(QStringLiteral("resumeSec")).toDouble())) {
+            allCleared = false;
+        }
+    }
+    expect(allCleared, "Index test: patchProgress(clearAll=true) resets resumeSec across all rows");
+
+    // 2. Episode sort tiebreaking & natural ordering
+    MediaLibraryModel epModel;
+    epModel.setRawItems(QVariantList{
+        makeItem(QStringLiteral("/ep/u2.mkv"), QStringLiteral("TieShow"), QStringLiteral("OVA-B")),
+        makeItem(QStringLiteral("/ep/s1e100.mkv"), QStringLiteral("TieShow"), QStringLiteral("S01E100")),
+        makeItem(QStringLiteral("/ep/s1e02b.mkv"), QStringLiteral("TieShow"), QStringLiteral("s01e02")),
+        makeItem(QStringLiteral("/ep/s1e02a.mkv"), QStringLiteral("TieShow"), QStringLiteral("S01E02")),
+        makeItem(QStringLiteral("/ep/u1.mkv"), QStringLiteral("TieShow"), QStringLiteral("OVA-A")),
+        makeItem(QStringLiteral("/ep/s1e20.mkv"), QStringLiteral("TieShow"), QStringLiteral("S01E20")),
+        makeItem(QStringLiteral("/ep/e01.mkv"), QStringLiteral("TieShow"), QStringLiteral("E01")),
+    });
+    const QVariantList sortedEps = epModel.itemAt(0).value(QStringLiteral("episodes")).toList();
+    QStringList seOrder;
+    for (const QVariant &v : sortedEps) seOrder.append(v.toMap().value(QStringLiteral("seasonEpisode")).toString());
+    const QStringList expectedSeOrder{
+        QStringLiteral("E01"),
+        QStringLiteral("S01E02"),
+        QStringLiteral("s01e02"),
+        QStringLiteral("S01E20"),
+        QStringLiteral("S01E100"),
+        QStringLiteral("OVA-A"),
+        QStringLiteral("OVA-B"),
+    };
+    expect(seOrder == expectedSeOrder,
+           "Precomputed episode sort preserves natural (season, episode) order and lexicographic tiebreaking");
+
+    // 3. Spectrum sort exact ordering including ties, stability, monochrome, colorPalette fallback, and invalid hex
+    MediaLibraryModel specModel;
+    specModel.setGroupSeries(false);
+    auto cRedB = makeItem(QStringLiteral("/sp/red_b.mkv"), QStringLiteral("beta"), QString(), QStringLiteral("#ff0000"));
+    auto cRedA = makeItem(QStringLiteral("/sp/red_a.mkv"), QStringLiteral("Alpha"), QString(), QStringLiteral("#ff0000"));
+    auto cRedStable1 = makeItem(QStringLiteral("/sp/red_s1.mkv"), QStringLiteral("Same"), QString(), QStringLiteral("#ff0000"));
+    auto cRedStable2 = makeItem(QStringLiteral("/sp/red_s2.mkv"), QStringLiteral("same"), QString(), QStringLiteral("#ff0000"));
+    auto cGreen = makeItem(QStringLiteral("/sp/green.mkv"), QStringLiteral("Green"), QString(), QStringLiteral("#00cc44"));
+    auto cBlue = makeItem(QStringLiteral("/sp/blue.mkv"), QStringLiteral("Blue"), QString(), QStringLiteral("#1155ff"));
+    auto cMonoLight = makeItem(QStringLiteral("/sp/mono_l.mkv"), QStringLiteral("Mono Light"), QString(), QStringLiteral("#dddddd"));
+    auto cMonoDark = makeItem(QStringLiteral("/sp/mono_d.mkv"), QStringLiteral("Mono Dark"), QString(), QStringLiteral("#222222"));
+    auto cInvalid = makeItem(QStringLiteral("/sp/invalid.mkv"), QStringLiteral("Invalid Hex"), QString(), QStringLiteral("#zzzzzz"));
+    auto cEmpty = makeItem(QStringLiteral("/sp/empty.mkv"), QStringLiteral("Empty Hex"), QString(), QString());
+    auto cPalette = makeItem(QStringLiteral("/sp/palette.mkv"), QStringLiteral("Palette Fallback"), QString(), QString());
+    cPalette[QStringLiteral("colorPalette")] = QVariantList{QStringLiteral("#00cc44")};
+
+    specModel.setRawItems(QVariantList{
+        cInvalid, cMonoDark, cBlue, cRedStable1, cRedB, cEmpty, cGreen, cRedA, cMonoLight, cPalette, cRedStable2,
+    });
+    specModel.setSort(QStringLiteral("spectrum"), true);
+
+    QStringList specPaths;
+    for (int r = 0; r < specModel.rowCount(); ++r) {
+        specPaths.append(specModel.itemAt(r).value(QStringLiteral("path")).toString());
+    }
+    const QStringList expectedSpecAsc{
+        QStringLiteral("/sp/red_a.mkv"),
+        QStringLiteral("/sp/red_b.mkv"),
+        QStringLiteral("/sp/red_s1.mkv"),
+        QStringLiteral("/sp/red_s2.mkv"),
+        QStringLiteral("/sp/green.mkv"),
+        QStringLiteral("/sp/palette.mkv"),
+        QStringLiteral("/sp/blue.mkv"),
+        QStringLiteral("/sp/mono_l.mkv"),
+        QStringLiteral("/sp/mono_d.mkv"),
+        QStringLiteral("/sp/empty.mkv"),
+        QStringLiteral("/sp/invalid.mkv"),
+    };
+    expect(specPaths == expectedSpecAsc,
+           "Precomputed spectrum sort (asc) matches exact hue, monochrome, invalid-hex, title-tie, and stability order");
+
+    specModel.setSort(QStringLiteral("spectrum"), false);
+    QStringList specDescPaths;
+    for (int r = 0; r < specModel.rowCount(); ++r) {
+        specDescPaths.append(specModel.itemAt(r).value(QStringLiteral("path")).toString());
+    }
+    // Descending puts invalid/empty (key 1000.0, tied -> title asc: Empty Hex before Invalid Hex) first,
+    // then mono dark -> mono light -> blue -> green/palette -> red (ties still broken by title asc + stability).
+    expect(specDescPaths.first() == QStringLiteral("/sp/empty.mkv")
+               && specDescPaths.at(1) == QStringLiteral("/sp/invalid.mkv")
+               && specDescPaths.at(specDescPaths.size() - 2) == QStringLiteral("/sp/red_s1.mkv")
+               && specDescPaths.last() == QStringLiteral("/sp/red_s2.mkv"),
+           "Precomputed spectrum sort (desc) preserves descending key order with ascending title tiebreak and stability");
+}
+
+void testHubClientPathIndices() {
+    const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                             QStringLiteral("/luma-ctest-hub-idx-%1.sock").arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "Mock Unix RPC server (HubClient path index) listens cleanly");
+
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
+        while (QLocalSocket *c = srv.nextPendingConnection()) {
+            QObject::connect(c, &QLocalSocket::readyRead, c, [c]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+                    QJsonObject result;
+
+                    if (method == QStringLiteral("library.list")) {
+                        const bool append = params.contains(QStringLiteral("cursor"));
+                        QJsonArray items;
+                        if (!append) {
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/lib/a.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Movie A")},
+                                                     {QStringLiteral("durationSec"), 3600.0},
+                                                     {QStringLiteral("isFavorite"), true},
+                                                     {QStringLiteral("isWatched"), false}});
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/lib/b.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Movie B")},
+                                                     {QStringLiteral("durationSec"), 3600.0},
+                                                     {QStringLiteral("isFavorite"), true},
+                                                     {QStringLiteral("isWatched"), false}});
+                            result = QJsonObject{{QStringLiteral("items"), items},
+                                                 {QStringLiteral("total"), 4},
+                                                 {QStringLiteral("hasMore"), true},
+                                                 {QStringLiteral("nextCursor"), QJsonObject{{QStringLiteral("id"), 2}}}};
+                        } else {
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/lib/c.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Movie C")},
+                                                     {QStringLiteral("durationSec"), 3600.0},
+                                                     {QStringLiteral("isFavorite"), true},
+                                                     {QStringLiteral("isWatched"), false}});
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/lib/d.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Movie D")},
+                                                     {QStringLiteral("durationSec"), 3600.0},
+                                                     {QStringLiteral("isFavorite"), true},
+                                                     {QStringLiteral("isWatched"), false}});
+                            result = QJsonObject{{QStringLiteral("items"), items},
+                                                 {QStringLiteral("total"), 4},
+                                                 {QStringLiteral("hasMore"), false},
+                                                 {QStringLiteral("nextCursor"), QJsonValue::Null}};
+                        }
+                    } else if (method == QStringLiteral("favorites.toggle")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("isFavorite"), false}};
+                    } else if (method == QStringLiteral("favorites.set_batch")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("updated"), params.value(QStringLiteral("paths")).toArray().size()}};
+                    } else if (method == QStringLiteral("library.toggle_watched")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("isWatched"), true}};
+                    } else if (method == QStringLiteral("library.set_watched_batch")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("updated"), params.value(QStringLiteral("paths")).toArray().size()}};
+                    } else if (method == QStringLiteral("history.save")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true}};
+                    } else if (method == QStringLiteral("favorites.list")) {
+                        result = QJsonObject{{QStringLiteral("items"), QJsonArray{}}};
+                    } else {
+                        result = QJsonObject{{QStringLiteral("ok"), true}};
+                    }
+
+                    QJsonObject env;
+                    env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                    env[QStringLiteral("id")] = id;
+                    env[QStringLiteral("result")] = result;
+                    QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                    out.append('\n');
+                    QTimer::singleShot(2, c, [c, out]() {
+                        if (c) {
+                            c->write(out);
+                            c->flush();
+                        }
+                    });
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 2000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+    };
+
+    HubClient client(nullptr);
+    client.setSocketPath(sockPath);
+
+    // Load 2 pages under "favorites" filter
+    client.refreshLibrary(QString(), QStringLiteral("favorites"), QString());
+    expect(waitUntil([&]() { return client.libraryLoadedCount() == 2 && client.libraryHasMore(); }),
+           "HubClient path index test: initial favorites page loaded");
+    client.loadMoreLibrary();
+    expect(waitUntil([&]() { return client.libraryLoadedCount() == 4; }),
+           "HubClient path index test: second page appended");
+
+    // Unfavorite /lib/b.mkv (triggers removal + index rebuild in favorites filter)
+    client.toggleFavorite(QStringLiteral("/lib/b.mkv"));
+    expect(waitUntil([&]() { return client.libraryLoadedCount() == 3; }),
+           "HubClient path index test: toggleFavorite removes item in favorites view");
+
+    // Subsequent saveProgress on /lib/d.mkv (which shifted from index 3 to index 2!) must still find it
+    client.saveProgress(QStringLiteral("/lib/d.mkv"), QStringLiteral("Movie D"), 900.0, 3600.0, 0, false);
+    expect(waitUntil([&]() {
+               for (const QVariant &v : client.libraryItems()) {
+                   const QVariantMap m = v.toMap();
+                   if (m.value(QStringLiteral("path")).toString() == QStringLiteral("/lib/d.mkv")) {
+                       return qFuzzyCompare(m.value(QStringLiteral("progress")).toDouble(), 0.25);
+                   }
+               }
+               return false;
+           }),
+           "HubClient path index test: saveProgress resolves shifted post-removal item /lib/d.mkv");
+
+    // Batch unfavorite removes /lib/a.mkv and /lib/c.mkv cleanly
+    client.setFavoriteBatch({QStringLiteral("/lib/a.mkv"), QStringLiteral("/lib/c.mkv")}, false);
+    expect(waitUntil([&]() { return client.libraryLoadedCount() == 1; }),
+           "HubClient path index test: setFavoriteBatch removes multiple items cleanly");
+
+    // Toggle watched on remaining /lib/d.mkv (in-place update)
+    client.toggleWatched(QStringLiteral("/lib/d.mkv"));
+    expect(waitUntil([&]() {
+               const QVariantList items = client.libraryItems();
+               return items.size() == 1 && items.first().toMap().value(QStringLiteral("isWatched")).toBool();
+           }),
+           "HubClient path index test: toggleWatched updates remaining shifted item in place");
+
+    // Switch to unwatched filter and test setWatchedBatch removal + subsequent in-place patch
+    client.refreshLibrary(QString(), QStringLiteral("unwatched"), QString());
+    expect(waitUntil([&]() { return client.libraryLoadedCount() == 2 && client.libraryHasMore(); }),
+           "HubClient path index test: initial unwatched page loaded");
+    client.loadMoreLibrary();
+    expect(waitUntil([&]() { return client.libraryLoadedCount() == 4; }),
+           "HubClient path index test: second unwatched page appended");
+    client.setWatchedBatch({QStringLiteral("/lib/a.mkv"), QStringLiteral("/lib/b.mkv")}, true);
+    expect(waitUntil([&]() { return client.libraryLoadedCount() == 2; }),
+           "HubClient path index test: setWatchedBatch removes items in unwatched view");
+    client.saveProgress(QStringLiteral("/lib/c.mkv"), QStringLiteral("Movie C"), 1800.0, 3600.0, 0, false);
+    expect(waitUntil([&]() {
+               for (const QVariant &v : client.libraryItems()) {
+                   const QVariantMap m = v.toMap();
+                   if (m.value(QStringLiteral("path")).toString() == QStringLiteral("/lib/c.mkv")) {
+                       return qFuzzyCompare(m.value(QStringLiteral("progress")).toDouble(), 0.5);
+                   }
+               }
+               return false;
+           }),
+           "HubClient path index test: saveProgress resolves shifted item after setWatchedBatch removal");
+}
+
+void testLibraryPerformanceBenchmarks() {
+    constexpr int kTotalItems = 3000;
+    constexpr int kSeriesCount = 20;
+    constexpr int kEpisodesPerSeries = 60; // 1200 episodes + 1800 movies = 3000 items
+    constexpr int kPageSize = 300;
+    const QStringList palette = {
+        QStringLiteral("#e63946"), QStringLiteral("#f4a261"), QStringLiteral("#2a9d8f"),
+        QStringLiteral("#457b9d"), QStringLiteral("#6d597a"), QStringLiteral("#c0c0c0"),
+        QStringLiteral("#1d3557"), QStringLiteral("#a8dadc"), QStringLiteral("#ffb703"),
+        QStringLiteral("#fb8500"), QStringLiteral(""),        QStringLiteral("#nothex"),
+    };
+
+    QVariantList allRaw;
+    allRaw.reserve(kTotalItems);
+    for (int i = 0; i < kTotalItems; ++i) {
+        QVariantMap m;
+        if (i < kSeriesCount * kEpisodesPerSeries) {
+            const int sIdx = i % kSeriesCount;
+            const int epNum = kEpisodesPerSeries - (i / kSeriesCount); // reversed order to exercise episode sorting
+            m[QStringLiteral("path")] = QStringLiteral("/bench/series_%1_e%2.mkv").arg(sIdx).arg(epNum, 3, 10, QLatin1Char('0'));
+            m[QStringLiteral("title")] = QStringLiteral("Bench Series %1").arg(sIdx);
+            m[QStringLiteral("seasonEpisode")] = QStringLiteral("S01E%1").arg(epNum, 2, 10, QLatin1Char('0'));
+        } else {
+            m[QStringLiteral("path")] = QStringLiteral("/bench/movie_%1.mkv").arg(i);
+            m[QStringLiteral("title")] = QStringLiteral("Bench Movie %1").arg(i);
+            m[QStringLiteral("seasonEpisode")] = QString();
+        }
+        m[QStringLiteral("year")] = 2020 + (i % 6);
+        m[QStringLiteral("accentColor")] = palette.at(i % palette.size());
+        m[QStringLiteral("isFavorite")] = false;
+        m[QStringLiteral("isWatched")] = false;
+        m[QStringLiteral("durationSec")] = 3600.0;
+        m[QStringLiteral("resumeSec")] = 0.0;
+        m[QStringLiteral("progress")] = 0.0;
+        allRaw.append(m);
+    }
+
+    // 1. Paginated appendRawItems (exercises finalizeSeriesEntry across 10 pages of 300 items)
+    MediaLibraryModel benchModel;
+    benchModel.setServerOrdered(true);
+    QElapsedTimer timer;
+    timer.start();
+    for (int offset = 0; offset < kTotalItems; offset += kPageSize) {
+        const QVariantList page = allRaw.mid(offset, kPageSize);
+        if (offset == 0) benchModel.setRawItems(page);
+        else benchModel.appendRawItems(page);
+    }
+    const double paginatedAppendMs = timer.nsecsElapsed() / 1e6;
+    expect(benchModel.rowCount() == kSeriesCount + (kTotalItems - kSeriesCount * kEpisodesPerSeries),
+           "Benchmark: paginated append produced expected grouped row count");
+
+    // 2. Repeated single-item patchProgress (200 calls across movies and episodes)
+    timer.restart();
+    for (int k = 0; k < 200; ++k) {
+        const int idx = (k * 13) % kTotalItems;
+        const QString p = allRaw.at(idx).toMap().value(QStringLiteral("path")).toString();
+        benchModel.patchProgress(p, 120.0 + k, 3600.0, false, false);
+    }
+    const double patchProgressMs = timer.nsecsElapsed() / 1e6;
+
+    // 3. Batch artwork patch (20 calls of 15 items each)
+    timer.restart();
+    int totalArtUpdated = 0;
+    for (int batch = 0; batch < 20; ++batch) {
+        QVariantList patches;
+        patches.reserve(15);
+        for (int j = 0; j < 15; ++j) {
+            const int idx = (batch * 97 + j * 19) % kTotalItems;
+            QVariantMap pm;
+            pm[QStringLiteral("path")] = allRaw.at(idx).toMap().value(QStringLiteral("path")).toString();
+            pm[QStringLiteral("posterPath")] = QStringLiteral("/bench/poster_%1_%2.jpg").arg(batch).arg(j);
+            patches.append(pm);
+        }
+        totalArtUpdated += benchModel.patchArtworkBatch(patches);
+    }
+    const double patchArtworkMs = timer.nsecsElapsed() / 1e6;
+    expect(totalArtUpdated > 0, "Benchmark: patchArtworkBatch applied artwork patches");
+
+    // 4. Spectrum sort on 3000 standalone items
+    MediaLibraryModel specBenchModel;
+    specBenchModel.setGroupSeries(false);
+    specBenchModel.setRawItems(allRaw);
+    timer.restart();
+    specBenchModel.setSort(QStringLiteral("spectrum"), true);
+    const double spectrumSortMs = timer.nsecsElapsed() / 1e6;
+    expect(specBenchModel.rowCount() == kTotalItems, "Benchmark: spectrum sort preserved all 3000 items");
+
+    std::printf("[BENCH] 3000 items: paginatedAppend=%.2fms patchProgress(x200)=%.2fms patchArtworkBatch(x20x15)=%.2fms spectrumSort=%.2fms\n",
+                paginatedAppendMs, patchProgressMs, patchArtworkMs, spectrumSortMs);
+}
+
 void testSingleInstanceGuard() {
     QTemporaryDir tmp;
     expect(tmp.isValid(), "QTemporaryDir creates sandbox for SingleInstanceGuard test");
@@ -2673,6 +3133,9 @@ int main(int argc, char *argv[]) {
     testRoundedImageProviderCacheKey();
     testMediaHelpersShadersAndSubtitles();
     testMediaLibraryModel();
+    testMediaLibraryModelIndicesAndPrecomputedSortKeys();
+    testHubClientPathIndices();
+    testLibraryPerformanceBenchmarks();
     testSingleInstanceGuard();
     testHubClientDelayedResponseAndStaleOrder();
     testHubStreamResolutionFailures();
