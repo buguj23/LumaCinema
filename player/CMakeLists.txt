@@ -473,7 +473,6 @@ qt_add_shaders(luma-cinema "luma_shaders"
     GLSL "100es,300es,120,150"
     FILES
         shaders/luma_post.frag
-        shaders/ui_grain.frag
         shaders/poster_sheen.frag
         shaders/ticket_material.frag
         shaders/icon_tint.frag

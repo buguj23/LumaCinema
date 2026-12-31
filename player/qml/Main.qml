@@ -1,6 +1,5 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Effects
 import LumaCinema
 import QtQuick.Window
 import QtQuick.Dialogs
@@ -734,14 +733,6 @@ Window {
     Item {
         id: rootScope
         anchors.fill: parent
-        // True rounded-corner alpha mask on the root surface (layer is off in native-frame,
-        // maximized & fullscreen states so video/scroll performance is untouched there).
-        layer.enabled: win.framelessRounded
-        layer.effect: MultiEffect {
-            maskEnabled: true
-            maskSource: windowCornerMask
-            maskThresholdMin: 0.5
-        }
 
         // LAYER 0: PlayerView (MpvVideoItem lazily mounted once engineActive is true + Cinema Curtain Transition)
         PlayerView {
@@ -780,20 +771,67 @@ Window {
             enabled: win.currentRoute !== "player"
             Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
             color: Theme.bgCanvas
+            radius: win.windowCornerRadius
             clip: true
 
-            // Atmospheric Optical Canvas: darkroom micro-grain + Oklab ambient poster spill / museum cotton paper
-            ShaderEffect {
+            // Lightweight static atmospheric canvas (zero fragment shader / offscreen FBO passes):
+            // subtle Oklab ambient poster spill + darkroom vignette / museum cotton-paper tone.
+            Item {
                 id: atelierCanvasFx
                 anchors.fill: parent
                 z: 0
                 visible: shellView.visible && win.currentRoute !== "tickets"
-                property real isDark: Theme.darkMode ? 1.0 : 0.0
-                property real ambientStrength: Theme.ambientSpillStrength
-                property vector2d viewportSize: Qt.vector2d(Math.max(1, width), Math.max(1, height))
-                property color baseColor: Theme.bgCanvas
-                property color ambientColor: Theme.ambientSpillColor
-                fragmentShader: "qrc:/luma/ui_grain.frag.qsb"
+
+                readonly property real clampedSpill: Math.max(0.0, Math.min(0.14, Theme.ambientSpillStrength))
+                readonly property real spillAlpha: Theme.darkMode ? clampedSpill : (clampedSpill * 0.45)
+
+                // Overhead diffuse ambient poster bounce
+                Rectangle {
+                    anchors.fill: parent
+                    radius: shellView.radius
+                    gradient: Gradient {
+                        GradientStop {
+                            position: 0.0
+                            color: Qt.rgba(Theme.ambientSpillColor.r, Theme.ambientSpillColor.g, Theme.ambientSpillColor.b, atelierCanvasFx.spillAlpha)
+                        }
+                        GradientStop {
+                            position: 0.28
+                            color: Qt.rgba(Theme.ambientSpillColor.r, Theme.ambientSpillColor.g, Theme.ambientSpillColor.b, atelierCanvasFx.spillAlpha * 0.52)
+                        }
+                        GradientStop {
+                            position: 0.68
+                            color: Qt.rgba(Theme.ambientSpillColor.r, Theme.ambientSpillColor.g, Theme.ambientSpillColor.b, atelierCanvasFx.spillAlpha * 0.08)
+                        }
+                        GradientStop {
+                            position: 1.0
+                            color: "transparent"
+                        }
+                    }
+                }
+
+                // Subtle darkroom vignette (dark mode) / warm cotton-paper depth wash (light mode)
+                Rectangle {
+                    anchors.fill: parent
+                    radius: shellView.radius
+                    gradient: Gradient {
+                        GradientStop {
+                            position: 0.0
+                            color: Theme.darkMode
+                                   ? Qt.rgba(0.0, 0.0, 0.0, 0.04)
+                                   : Qt.rgba(Theme.bgCanvas.r, Theme.bgCanvas.g, Theme.bgCanvas.b, 0.0)
+                        }
+                        GradientStop {
+                            position: 0.45
+                            color: "transparent"
+                        }
+                        GradientStop {
+                            position: 1.0
+                            color: Theme.darkMode
+                                   ? Qt.rgba(0.0, 0.0, 0.0, 0.08)
+                                   : Qt.rgba(Theme.bgCanvas.r * 0.94, Theme.bgCanvas.g * 0.93, Theme.bgCanvas.b * 0.91, 0.14)
+                        }
+                    }
+                }
             }
 
             // Route Transition Stage: choreographed depth settle on every route change
@@ -1657,20 +1695,5 @@ Window {
         color: "transparent"
         border.width: 1
         border.color: Theme.borderSubtle
-    }
-
-    // Offscreen rounded mask source used only while framelessRounded is true (not drawn itself).
-    Item {
-        id: windowCornerMask
-        width: rootScope.width
-        height: rootScope.height
-        visible: false
-        layer.enabled: true
-
-        Rectangle {
-            anchors.fill: parent
-            radius: win.windowCornerRadius
-            color: "white"
-        }
     }
 }
