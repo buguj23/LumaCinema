@@ -2662,6 +2662,127 @@ void testTicketAudioPlayerLazyBackendInit() {
            "TicketAudioPlayer::stop cleanly resets state and stops visualizer timer after backend initialization");
 }
 
+void testDirectHdrLowVramDegradation() {
+    // 1. Pure VRAM budget evaluator tests
+    {
+        const auto unknown = evaluateDirectHdrVramBudget(-1.0, true, true, true);
+        expect(!unknown.lowVram && !unknown.shedNeuralShaders && !unknown.shedInterpolation
+                   && !unknown.shedDeband && unknown.warningMessage.isEmpty(),
+               "evaluateDirectHdrVramBudget skips degradation when available VRAM is unknown");
+
+        const auto plenty = evaluateDirectHdrVramBudget(4096.0, true, true, true);
+        expect(!plenty.lowVram && !plenty.shedNeuralShaders && !plenty.shedInterpolation
+                   && !plenty.shedDeband && plenty.warningMessage.isEmpty(),
+               "evaluateDirectHdrVramBudget preserves full shader+interp+deband stack at 4096 MiB");
+
+        const auto low = evaluateDirectHdrVramBudget(1200.0, true, true, true);
+        expect(low.lowVram && low.shedNeuralShaders && low.shedInterpolation && low.shedDeband
+                   && !low.shedDirectPostShader && !low.warningMessage.isEmpty(),
+               "evaluateDirectHdrVramBudget sheds heavy shaders, interpolation, and deband at 1200 MiB (Issue #34)");
+
+        const auto critical = evaluateDirectHdrVramBudget(300.0, true, true, true);
+        expect(critical.lowVram && critical.shedNeuralShaders && critical.shedInterpolation
+                   && critical.shedDeband && critical.shedDirectPostShader
+                   && !critical.warningMessage.isEmpty(),
+               "evaluateDirectHdrVramBudget also sheds direct post shader at critical 300 MiB VRAM");
+    }
+
+    // 2. End-to-end DirectHdrLauncher::buildLaunchArgs & applyLowVramDegradation tests
+    QTemporaryDir tmpDir;
+    expect(tmpDir.isValid(), "Temporary directory created for DirectHdr low-VRAM shader files");
+    const auto makeDummyFile = [&](const QString &name) {
+        const QString path = tmpDir.filePath(name);
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write("// dummy\n");
+        }
+        return path;
+    };
+    const QString artcnn = makeDummyFile(QStringLiteral("ArtCNN_C4F16_DN.glsl"));
+    const QString cfl = makeDummyFile(QStringLiteral("CfL_Prediction.glsl"));
+    const QString ssim = makeDummyFile(QStringLiteral("SSimDownscaler.glsl"));
+    const QString postGlsl = makeDummyFile(QStringLiteral("luma_direct_post.glsl"));
+    const QString rifeVpy = makeDummyFile(QStringLiteral("luma_rife_interp.vpy"));
+
+    auto makeHeavyParams = [&](double availVramMB) {
+        DirectHdrLaunchParams p;
+        p.mediaPath = QStringLiteral("/tmp/test-hdr-movie.mkv");
+        p.mediaTitle = QStringLiteral("HDR Test");
+        p.isHdr = true;
+        p.shaderPreset = QStringLiteral("artcnn");
+        p.presetShaderFiles = {artcnn, cfl, ssim};
+        p.shaderFile = postGlsl;
+        p.shaderOpts = QStringLiteral("tone_lift=1.0");
+        p.interpolationMode = QStringLiteral("oversample");
+        p.availableVramMB = availVramMB;
+        return p;
+    };
+
+    // High VRAM (4096 MiB): keeps full Issue #34 stack intact
+    {
+        const QStringList args = DirectHdrLauncher::buildLaunchArgs(
+            makeHeavyParams(4096.0), {0, 42}, true, QStringLiteral("auto-safe"),
+            QStringLiteral("/tmp/luma-test-vram-high.sock"));
+        const bool hasGlslShaders = std::any_of(args.cbegin(), args.cend(), [&](const QString &a) {
+            return a.startsWith(QStringLiteral("--glsl-shaders="))
+                   && a.contains(QStringLiteral("ArtCNN"))
+                   && a.contains(QStringLiteral("SSimDownscaler"));
+        });
+        expect(hasGlslShaders && args.contains(QStringLiteral("--scale=ewa_lanczos"))
+                   && args.contains(QStringLiteral("--deband=yes"))
+                   && args.contains(QStringLiteral("--interpolation=yes"))
+                   && args.contains(QStringLiteral("--tscale=oversample")),
+               "DirectHdrLauncher::buildLaunchArgs preserves ArtCNN + SSim + oversample + deband when VRAM is 4096 MiB");
+    }
+
+    // Low VRAM (1200 MiB): automatically sheds ArtCNN/CfL/SSim + oversample + deband, keeps lightweight post shader
+    {
+        DirectHdrVramDecision decision;
+        const auto raw = makeHeavyParams(1200.0);
+        const auto degraded = DirectHdrLauncher::applyLowVramDegradation(raw, &decision);
+        expect(decision.lowVram && !decision.warningMessage.isEmpty()
+                   && degraded.shaderPreset == QStringLiteral("none")
+                   && degraded.presetShaderFiles.isEmpty()
+                   && degraded.interpolationMode == QStringLiteral("off")
+                   && degraded.shaderFile == postGlsl,
+               "DirectHdrLauncher::applyLowVramDegradation sheds heavy shaders+interp at 1200 MiB while keeping direct post shader");
+
+        const QStringList args = DirectHdrLauncher::buildLaunchArgs(
+            raw, {0, 42}, true, QStringLiteral("auto-safe"),
+            QStringLiteral("/tmp/luma-test-vram-low.sock"));
+        const bool hasArtCnnOrSsim = std::any_of(args.cbegin(), args.cend(), [](const QString &a) {
+            return a.contains(QStringLiteral("ArtCNN")) || a.contains(QStringLiteral("SSimDownscaler"))
+                   || a.contains(QStringLiteral("CfL_Prediction"));
+        });
+        expect(!hasArtCnnOrSsim
+                   && args.contains(QStringLiteral("--scale=spline36"))
+                   && args.contains(QStringLiteral("--deband=no"))
+                   && !args.contains(QStringLiteral("--interpolation=yes"))
+                   && !args.contains(QStringLiteral("--tscale=oversample"))
+                   && !args.contains(QStringLiteral("--linear-downscaling=no")),
+               "DirectHdrLauncher::buildLaunchArgs sheds ArtCNN/CfL/SSim, oversample, and deband under 1200 MiB VRAM");
+    }
+
+    // Critical VRAM (300 MiB): also drops lightweight direct post shader and VapourSynth filter
+    {
+        auto raw = makeHeavyParams(300.0);
+        raw.interpolationMode = QStringLiteral("rife");
+        raw.interpScriptFile = rifeVpy;
+        const QStringList args = DirectHdrLauncher::buildLaunchArgs(
+            raw, {0, 42}, true, QStringLiteral("auto-safe"),
+            QStringLiteral("/tmp/luma-test-vram-crit.sock"));
+        const bool hasAnyGlsl = std::any_of(args.cbegin(), args.cend(), [](const QString &a) {
+            return a.startsWith(QStringLiteral("--glsl-shaders="));
+        });
+        const bool hasVsFilter = std::any_of(args.cbegin(), args.cend(), [](const QString &a) {
+            return a.contains(QStringLiteral("vapoursynth="));
+        });
+        expect(!hasAnyGlsl && !hasVsFilter && args.contains(QStringLiteral("--deband=no"))
+                   && args.contains(QStringLiteral("--scale=spline36")),
+               "DirectHdrLauncher::buildLaunchArgs sheds all GLSL shaders and VapourSynth filters under critical 300 MiB VRAM");
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -2684,6 +2805,7 @@ int main(int argc, char *argv[]) {
     testVulkanTelemetryVramMath();
     testDirectHdrInterpolationFallback();
     testDirectHdrLaunchArgsArgumentInjection();
+    testDirectHdrLowVramDegradation();
     testPipeWireBs1770Lufs();
     testPipeWireDeferredAsyncProbing();
     testBatch6ThumbDrainAtomicSortPreParseDropAndHwdec();

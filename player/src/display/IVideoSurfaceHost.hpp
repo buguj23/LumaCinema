@@ -83,6 +83,7 @@ struct SurfaceHostStats {
     uint64_t deviceLostCount = 0;
     uint64_t retiredFrameSeq = 0;
     QString fallbackReason;
+    QString lowVramWarning;
 };
 
 // Abstract presentation host decoupling video decoding/rendering from Qt QML & windowing.

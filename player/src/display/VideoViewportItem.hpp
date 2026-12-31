@@ -169,6 +169,7 @@ public:
     void notifyRenderReady();
     void notifyRenderBackendKind(int kind);
     void notifyStatsUpdated();
+    void notifyLowVramWarning(const QString &warning);
     void notifyMpvContextReady(bool ready);
     void scheduleBackoffRetry(int delayMs);
 
@@ -177,6 +178,7 @@ signals:
     void renderBackendKindChanged(int kind);
     void postParamsChanged();
     void statsChanged();
+    void lowVramWarningChanged(const QString &warning);
     void frameReady();
 
 public slots:
