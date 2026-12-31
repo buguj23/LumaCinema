@@ -604,6 +604,150 @@ void testAudioArbiterDspCamillaSyncAndInhibit() {
                && op == 0x1u && decoded == payload,
            "CamillaDspManager RFC 6455 WebSocket frame build & parse roundtrips cleanly");
 
+    // 3b. CamillaDspManager: disabled crossover & dither emit zero extra filters/mixers
+    expect(!yaml.contains(QStringLiteral("luma_crossover"))
+               && !yaml.contains(QStringLiteral("luma_xover_"))
+               && !yaml.contains(QStringLiteral("BiquadCombo"))
+               && !yaml.contains(QStringLiteral("luma_dither"))
+               && !yaml.contains(QStringLiteral("type: Dither")),
+           "CamillaDspManager emits zero crossover/dither filters when disabled");
+
+    // 3c. CamillaDspManager: active 2-way Linkwitz-Riley crossover + Lipshitz dither after limiter
+    DspConfigSnapshot xoverCfg;
+    xoverCfg.truePeakLimiter = true;
+    xoverCfg.truePeakCeilingDbfs = -1.0;
+    xoverCfg.crossover.enabled = true;
+    xoverCfg.crossover.family = CrossoverFilterFamily::LinkwitzRiley;
+    xoverCfg.crossover.order = 4;
+    xoverCfg.crossover.splitFrequenciesHz = {80.0};
+    xoverCfg.dither.enabled = true;
+    xoverCfg.dither.bits = 24;
+    xoverCfg.dither.type = DitherType::Lipshitz;
+
+    const QString xoverYaml = CamillaDspManager::generateConfigYaml(xoverCfg, backendCfg);
+    const qsizetype limiterPipePos = xoverYaml.indexOf(QStringLiteral("- luma_limiter"));
+    const qsizetype xoverMixerPipePos = xoverYaml.indexOf(QStringLiteral("name: luma_crossover"));
+    const qsizetype ditherPipePos = xoverYaml.indexOf(QStringLiteral("- luma_dither"));
+    expect(CamillaDspManager::effectivePlaybackChannels(xoverCfg, backendCfg) == 4u
+               && xoverYaml.contains(QStringLiteral("out: 4"))
+               && xoverYaml.contains(QStringLiteral("type: BiquadCombo"))
+               && xoverYaml.contains(QStringLiteral("type: LinkwitzRileyLowpass"))
+               && xoverYaml.contains(QStringLiteral("type: LinkwitzRileyHighpass"))
+               && xoverYaml.contains(QStringLiteral("order: 4"))
+               && xoverYaml.contains(QStringLiteral("type: Dither"))
+               && xoverYaml.contains(QStringLiteral("type: Lipshitz48"))
+               && xoverYaml.contains(QStringLiteral("bits: 24"))
+               && limiterPipePos > 0 && xoverMixerPipePos > limiterPipePos && ditherPipePos > xoverMixerPipePos,
+           "CamillaDspManager emits deterministic 2-way LR4 crossover and Lipshitz48 dither after limiter");
+
+    // 3d. CamillaDspManager: 3-way Butterworth crossover + 44.1 kHz Shibata dither + Flat dither
+    DspConfigSnapshot bw3Cfg;
+    bw3Cfg.crossover.enabled = true;
+    bw3Cfg.crossover.family = CrossoverFilterFamily::Butterworth;
+    bw3Cfg.crossover.order = 2;
+    bw3Cfg.crossover.splitFrequenciesHz = {250.0, 2500.0};
+    bw3Cfg.dither.enabled = true;
+    bw3Cfg.dither.bits = 16;
+    bw3Cfg.dither.type = DitherType::Shibata;
+    CamillaBackendConfig backend441 = backendCfg;
+    backend441.sampleRateHz = 44100;
+    backend441.captureSampleRateHz = 44100;
+    const QString bw3Yaml = CamillaDspManager::generateConfigYaml(bw3Cfg, backend441);
+    expect(CamillaDspManager::effectivePlaybackChannels(bw3Cfg, backend441) == 6u
+               && bw3Yaml.contains(QStringLiteral("out: 6"))
+               && bw3Yaml.contains(QStringLiteral("type: ButterworthLowpass"))
+               && bw3Yaml.contains(QStringLiteral("type: ButterworthHighpass"))
+               && bw3Yaml.contains(QStringLiteral("type: Shibata441"))
+               && bw3Yaml.contains(QStringLiteral("bits: 16")),
+           "CamillaDspManager emits 3-way 6ch Butterworth crossover and rate-aware Shibata441 dither");
+
+    DspConfigSnapshot flatDitherCfg;
+    flatDitherCfg.truePeakLimiter = false;
+    flatDitherCfg.dither.enabled = true;
+    flatDitherCfg.dither.bits = 16;
+    flatDitherCfg.dither.type = DitherType::Flat;
+    flatDitherCfg.dither.amplitude = 1.5;
+    const QString flatYaml = CamillaDspManager::generateConfigYaml(flatDitherCfg, backendCfg);
+    expect(flatYaml.contains(QStringLiteral("type: Flat"))
+               && flatYaml.contains(QStringLiteral("amplitude: 1.50"))
+               && !flatYaml.contains(QStringLiteral("luma_crossover")),
+           "CamillaDspManager emits Flat dither with amplitude and zero crossover mixers when crossover disabled");
+
+    // 3e. CamillaDspManager: crossover group delay increases deterministically
+    DspConfigSnapshot baseDelayCfg;
+    baseDelayCfg.truePeakLimiter = true;
+    const double baseDelayMs = CamillaDspManager::computeGroupDelayMs(baseDelayCfg, backendCfg);
+    const double xoverDelayMs = CamillaDspManager::computeGroupDelayMs(xoverCfg, backendCfg);
+    expect(xoverDelayMs > baseDelayMs + 3.0 && xoverDelayMs < baseDelayMs + 10.0,
+           "CamillaDspManager computeGroupDelayMs accounts for active crossover group delay");
+
+    // 3f. CamillaDspManager: structural device key vs DSP pipeline key split & preamp-only diff
+    DspConfigSnapshot liveEditA;
+    liveEditA.preampDb = -6.0;
+    liveEditA.peqEnabled = true;
+    liveEditA.peqBands = bands;
+    DspConfigSnapshot liveEditB = liveEditA;
+    liveEditB.preampDb = -3.0;
+    DspConfigSnapshot liveEditC = liveEditA;
+    liveEditC.dither.enabled = true;
+    liveEditC.dither.type = DitherType::Highpass;
+    CamillaBackendConfig structuralDiffBackend = backendCfg;
+    structuralDiffBackend.channels = 4;
+
+    expect(CamillaDspManager::buildStructuralDeviceKey(liveEditA, backendCfg)
+               == CamillaDspManager::buildStructuralDeviceKey(liveEditB, backendCfg)
+               && CamillaDspManager::buildDspPipelineKey(liveEditA, backendCfg)
+                      != CamillaDspManager::buildDspPipelineKey(liveEditB, backendCfg)
+               && CamillaDspManager::isPreampOnlyDiff(liveEditA, liveEditB)
+               && !CamillaDspManager::isPreampOnlyDiff(liveEditA, liveEditC),
+           "CamillaDspManager splits structural vs DSP pipeline keys and detects preamp-only diffs");
+    expect(CamillaDspManager::buildStructuralDeviceKey(liveEditA, backendCfg)
+               != CamillaDspManager::buildStructuralDeviceKey(liveEditA, structuralDiffBackend)
+               && CamillaDspManager::buildStructuralDeviceKey(liveEditA, backendCfg)
+                      != CamillaDspManager::buildStructuralDeviceKey(xoverCfg, backendCfg),
+           "CamillaDspManager structural device key changes on channel count or crossover channel expansion");
+
+    // 3g. CamillaDspManager: SetConfig & SetVolume WebSocket frame encoding and response handling
+    const QByteArray setCfgPayload = CamillaDspManager::buildSetConfigCommand(flatYaml);
+    QByteArray setCfgFrame = CamillaDspManager::buildWebSocketTextFrame(setCfgPayload, mask);
+    QByteArray setCfgDecoded;
+    expect(CamillaDspManager::tryParseWebSocketFrame(setCfgFrame, &op, &setCfgDecoded)
+               && op == 0x1u && setCfgDecoded == setCfgPayload
+               && setCfgDecoded.contains("\"SetConfig\":"),
+           "CamillaDspManager encodes and roundtrips SetConfig WebSocket frames cleanly");
+
+    const QByteArray setVolPayload = CamillaDspManager::buildSetVolumeCommand(-9.5);
+    QByteArray setVolFrame = CamillaDspManager::buildWebSocketTextFrame(setVolPayload, mask);
+    QByteArray setVolDecoded;
+    expect(CamillaDspManager::tryParseWebSocketFrame(setVolFrame, &op, &setVolDecoded)
+               && op == 0x1u && setVolDecoded == setVolPayload
+               && setVolDecoded.contains("\"SetVolume\":-9.5"),
+           "CamillaDspManager encodes and roundtrips SetVolume WebSocket frames cleanly");
+
+    {
+        CamillaDspManager wsMgr;
+        QString capturedErr;
+        QObject::connect(&wsMgr, &CamillaDspManager::processError, [&](const QString &err) { capturedErr = err; });
+        wsMgr.handleWsTextMessage(QByteArrayLiteral(R"({"SetConfig":{"result":"Error","value":"invalid filter"}})"));
+        expect(wsMgr.status().lastError.contains(QStringLiteral("invalid filter"))
+                   && capturedErr.contains(QStringLiteral("invalid filter")),
+               "CamillaDspManager records SetConfig Error response in status.lastError and emits processError");
+
+        wsMgr.handleWsTextMessage(QByteArrayLiteral(R"({"SetConfig":{"result":"Ok"}})"));
+        expect(wsMgr.status().lastError.isEmpty() && wsMgr.status().liveReloadCount == 1u,
+               "CamillaDspManager clears lastError and increments liveReloadCount on SetConfig Ok");
+
+        capturedErr.clear();
+        wsMgr.handleWsTextMessage(QByteArrayLiteral(R"({"SetVolume":{"result":"Error","value":"volume out of range"}})"));
+        expect(wsMgr.status().lastError.contains(QStringLiteral("volume out of range"))
+                   && capturedErr.contains(QStringLiteral("volume out of range")),
+               "CamillaDspManager records SetVolume Error response in status.lastError");
+
+        wsMgr.handleWsTextMessage(QByteArrayLiteral(R"({"SetVolume":{"result":"Ok"}})"));
+        expect(wsMgr.status().lastError.isEmpty(),
+               "CamillaDspManager clears lastError on SetVolume Ok");
+    }
+
     // 4. AvSyncArbiter: forbids display-resample on passthrough & honors external CamillaDSP latency
     AvSyncArbiter sync;
     sync.setDeviceOffsetMs(alsaHdmi.uri, 35.0);
