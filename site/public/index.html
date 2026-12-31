@@ -31,11 +31,12 @@
             "ink-primary": "#f3f2ef",
             "ink-secondary": "#bcbec6",
             "ink-tertiary": "#9298a6",
-            "ink-muted": "#606572",
+            "ink-muted": "#969ca8",
             "status-emerald": "#34d399",
-            "spec-blue": "#3b82f6",
+            "spec-blue": "#60a5fa",
             "hdr-gold": "#d99a26",
-            "dolby-violet": "#9333ea",
+            "dolby-violet": "#c084fc",
+            "error-red": "#f28b82",
             "outline-variant": "#4e453a"
           },
           fontFamily: {
@@ -47,46 +48,55 @@
       }
     };
   </script>
-  <style>
-    html { scroll-behavior: smooth; }
-    .specular-rim {
-      box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.12), 0 12px 32px rgba(0, 0, 0, 0.47);
-    }
-    .tabular-nums { font-variant-numeric: tabular-nums; }
-  </style>
+  <link rel="stylesheet" href="assets/bento-theme.css" />
 </head>
 <body class="bg-canvas-background text-ink-primary font-sans text-[14px] leading-5 antialiased selection:bg-primary-container/30 selection:text-ink-primary">
-  <!-- Floating 56px Translucent Glass Top Navigation -->
-  <header class="fixed top-4 left-0 right-0 z-50 px-4">
-    <nav aria-label="Primary Navigation" class="bg-surface-container/80 backdrop-blur-md h-14 rounded-xl mx-auto shadow-lg flex justify-between items-center w-full max-w-7xl px-6 border border-white/10">
-      <a class="flex items-center gap-3 group" href="#features">
-        <div class="w-8 h-8 rounded-lg bg-sunken-chrome flex items-center justify-center border border-outline-variant/30 group-hover:border-primary/50 transition-colors duration-200">
-          <span class="material-symbols-outlined text-primary text-[18px]" aria-hidden="true">camera</span>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <!-- Floating Matte Quickshell Bento Top Navigation -->
+  <header class="fixed top-4 left-0 right-0 z-50 px-3 sm:px-4">
+    <nav aria-label="Primary Navigation" class="bento-topbar rounded-xl mx-auto w-full max-w-7xl">
+      <div class="h-14 flex justify-between items-center px-3 sm:px-6 gap-2">
+        <a class="flex items-center gap-2 sm:gap-3 group min-w-0" href="#features">
+          <div class="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-sunken-chrome flex items-center justify-center border border-outline-variant group-hover:border-primary transition-colors duration-200 shrink-0">
+            <span class="material-symbols-outlined text-primary text-[16px] sm:text-[18px]" aria-hidden="true">camera</span>
+          </div>
+          <span class="font-serif text-[16px] sm:text-[20px] leading-7 text-ink-primary font-semibold tracking-tight truncate">LumaCinema</span>
+        </a>
+        <div class="hidden md:flex items-center gap-1">
+          <a aria-current="page" class="px-3 py-1.5 rounded-lg text-primary bg-surface-container-high transition-colors duration-200" href="#features">Overview</a>
+          <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors duration-200" href="downloads.html">Downloads</a>
+          <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors duration-200" href="architecture.html">Architecture</a>
+          <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors duration-200" href="#linux-matrix">Linux Matrix</a>
+          <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors duration-200" href="#packages">Packages</a>
+          <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors duration-200" href="compliance.html">Compliance</a>
         </div>
-        <span class="font-serif text-[20px] leading-7 text-ink-primary font-semibold tracking-tight">LumaCinema</span>
-      </a>
-      <div class="hidden md:flex items-center gap-1">
-        <a class="px-3 py-1.5 rounded-lg text-primary hover:bg-surface-container-high/50 transition-colors duration-200" href="#features">Overview</a>
-        <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high/50 transition-colors duration-200" href="downloads.html">Downloads</a>
-        <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high/50 transition-colors duration-200" href="architecture.html">Architecture</a>
-        <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high/50 transition-colors duration-200" href="#linux-matrix">Linux Matrix</a>
-        <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high/50 transition-colors duration-200" href="#packages">Packages</a>
-        <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high/50 transition-colors duration-200" href="compliance.html">Compliance</a>
+        <div class="flex items-center gap-2 sm:gap-3 shrink-0">
+          <a href="https://github.com/buguj23/LumaCinema/actions" target="_blank" rel="noopener noreferrer" class="hidden sm:flex items-center gap-2 px-3 py-1 rounded-full bg-sunken-chrome border border-outline-variant hover:border-status-emerald transition-colors">
+            <span class="w-2 h-2 rounded-full bg-status-emerald" aria-hidden="true"></span>
+            <span class="font-mono text-[11px] text-ink-secondary tabular-nums">main · 78cfe8d</span>
+          </a>
+          <a class="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-1.5 rounded-lg bg-surface-container-high hover:bg-surface-bright text-ink-primary text-[13px] border border-outline-variant transition-colors duration-200" href="https://github.com/buguj23/LumaCinema" rel="noopener noreferrer" target="_blank">
+            <span class="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">code</span>
+            <span>GitHub</span>
+          </a>
+          <button id="mobile-nav-toggle" type="button" class="md:hidden inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg bg-surface-container-high text-ink-primary border border-outline-variant hover:border-primary transition-colors shrink-0" aria-expanded="false" aria-controls="mobile-nav-panel" aria-label="Toggle navigation menu">
+            <span class="material-symbols-outlined text-[22px]" aria-hidden="true" data-menu-icon>menu</span>
+          </button>
+        </div>
       </div>
-      <div class="flex items-center gap-3">
-        <a href="https://github.com/buguj23/LumaCinema/actions" target="_blank" rel="noopener noreferrer" class="hidden sm:flex items-center gap-2 px-3 py-1 rounded-full bg-sunken-chrome border border-outline-variant/30 hover:border-status-emerald/50 transition-colors">
-          <span class="w-2 h-2 rounded-full bg-status-emerald" aria-hidden="true"></span>
-          <span class="font-mono text-[11px] text-ink-secondary tabular-nums">main · 78cfe8d</span>
-        </a>
-        <a class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg bg-surface-container-high/70 hover:bg-surface-container-high text-ink-primary text-[13px] border border-outline-variant/30 transition-colors duration-200" href="https://github.com/buguj23/LumaCinema" rel="noopener noreferrer" target="_blank">
-          <span class="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">code</span>
-          <span>GitHub</span>
-        </a>
+      <div id="mobile-nav-panel" hidden class="md:hidden bento-panel rounded-b-xl px-3 py-3 space-y-1 max-h-[calc(100vh-5.5rem)] overflow-y-auto">
+        <a aria-current="page" class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 rounded-lg text-primary bg-surface-container-high font-medium transition-colors" href="#features">Overview</a>
+        <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="downloads.html">Downloads</a>
+        <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="architecture.html">Architecture</a>
+        <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="#linux-matrix">Linux Matrix</a>
+        <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="#packages">Packages</a>
+        <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="compliance.html">Compliance</a>
       </div>
     </nav>
   </header>
 
-  <main class="pt-32 pb-24">
+  <main id="main-content" tabindex="-1" class="pt-32 pb-24">
     <!-- Hero Section -->
     <section class="max-w-7xl mx-auto px-6" id="features">
       <div class="max-w-3xl">
@@ -226,7 +236,7 @@
         </span>
       </div>
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div class="lg:col-span-7 bg-raised-card rounded-xl p-6 specular-rim border border-white/10">
+        <div class="lg:col-span-7 min-w-0 bg-raised-card rounded-xl p-6 specular-rim border border-white/10">
           <div class="flex items-center justify-between gap-3 mb-4">
             <span class="px-2.5 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 text-primary font-mono text-[11px]">Track 1 · Primary Native</span>
             <span class="font-mono text-[11px] text-ink-tertiary">x86_64</span>
@@ -235,14 +245,14 @@
           <p class="text-ink-secondary mb-6 leading-relaxed">
             Native <code class="font-mono text-[12px] text-ink-primary">.deb</code>, <code class="font-mono text-[12px] text-ink-primary">.rpm</code>, and <code class="font-mono text-[12px] text-ink-primary">.pkg.tar.zst</code> packages with bundled managed <code class="font-mono text-[12px] text-ink-primary">CamillaDSP 4.1</code>, unrestricted ALSA Exclusive mode, and D-Bus <code class="font-mono text-[12px] text-ink-primary">ReserveDevice1</code> audio handoff.
           </p>
-          <div class="bg-sunken-chrome rounded-lg p-3.5 border border-white/10 flex items-center justify-between gap-3">
-            <code id="install-cmd" class="font-mono text-[11px] text-ink-primary overflow-x-auto whitespace-nowrap">git clone https://github.com/buguj23/LumaCinema.git &amp;&amp; cd LumaCinema &amp;&amp; ./scripts/install-local.sh</code>
-            <button class="px-2.5 py-1 rounded bg-surface-container-high hover:bg-surface-bright text-ink-primary font-mono text-[11px] transition-colors shrink-0" id="copy-install-btn" type="button">
+          <div class="bg-sunken-chrome rounded-lg p-3.5 border border-white/10 flex items-center justify-between gap-3 min-w-0">
+            <code id="install-cmd" tabindex="0" role="region" aria-label="Local install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto whitespace-nowrap py-1">git clone https://github.com/buguj23/LumaCinema.git &amp;&amp; cd LumaCinema &amp;&amp; ./scripts/install-local.sh</code>
+            <button class="min-h-[32px] px-3 py-1 rounded bg-surface-container-high hover:bg-surface-bright text-ink-primary font-mono text-[11px] transition-colors shrink-0" id="copy-install-btn" data-copy-target="install-cmd" data-copy-label="local install command" type="button">
               Copy
             </button>
           </div>
         </div>
-        <div class="lg:col-span-5 bg-raised-card rounded-xl p-6 specular-rim border border-white/10 flex flex-col justify-between">
+        <div class="lg:col-span-5 min-w-0 bg-raised-card rounded-xl p-6 specular-rim border border-white/10 flex flex-col justify-between">
           <div>
             <div class="flex items-center justify-between gap-3 mb-4">
               <span class="px-2.5 py-1 rounded-full bg-surface-container-high border border-outline-variant/40 text-ink-secondary font-mono text-[11px]">Track 2 · Secondary Portable</span>
@@ -290,25 +300,22 @@
           Combined binary distributions are NOT MIT-only and preserve upstream LGPL-2.1, LGPL-3.0, ISC, Unicode/ICU, MPL-2.0, and GPL-2.0+/GPL-3.0+ obligations (including separately licensed CamillaDSP 4.1).
         </p>
       </div>
-      <div class="flex flex-wrap items-center gap-6 text-[13px]">
-        <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema/blob/main/docs/ARCHITECTURE_BOTTOM_LAYER.md" target="_blank" rel="noopener noreferrer">Architecture</a>
-        <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema/blob/main/docs/NATIVE_PLACEBO_ENGINE.md" target="_blank" rel="noopener noreferrer">Native Engine</a>
-        <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema/blob/main/docs/LICENSING_AND_COMPLIANCE.md" target="_blank" rel="noopener noreferrer">Compliance</a>
-        <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <div class="flex flex-col sm:flex-row flex-wrap items-start sm:items-center gap-4 sm:gap-6 text-[13px]">
+        <nav aria-label="Footer Navigation" class="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <a aria-current="page" class="text-primary font-medium hover:underline transition-colors" href="index.html">Overview</a>
+          <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="downloads.html">Downloads</a>
+          <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="architecture.html">Architecture</a>
+          <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="compliance.html">Compliance</a>
+        </nav>
+        <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema/blob/main/docs/NATIVE_PLACEBO_ENGINE.md" target="_blank" rel="noopener noreferrer">Native Engine</a>
+          <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
       </div>
     </div>
   </footer>
 
-  <script>
-    const copyBtn = document.getElementById("copy-install-btn");
-    const installCmd = document.getElementById("install-cmd");
-    if (copyBtn && installCmd) {
-      copyBtn.addEventListener("click", () => {
-        navigator.clipboard?.writeText(installCmd.textContent.trim());
-        copyBtn.textContent = "Copied";
-        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1800);
-      });
-    }
-  </script>
+  <div id="luma-status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <script src="assets/site-shell.js"></script>
 </body>
 </html>

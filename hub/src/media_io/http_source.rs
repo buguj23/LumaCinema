@@ -6,9 +6,11 @@
 use crate::media_io::{
     BoxFuture, MediaByteSource, StreamMetadata, detect_is_audio_stream, detect_is_live_stream,
 };
-use crate::providers::{should_bypass_proxy, ssrf_safe_redirect_policy};
+use crate::providers::{
+    SsrfSafeDnsResolver, extract_ssrf_error_message, should_bypass_proxy, ssrf_safe_redirect_policy,
+};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 use url::Url;
@@ -22,6 +24,7 @@ fn stream_http_client() -> &'static reqwest::Client {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(8)
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .redirect(ssrf_safe_redirect_policy())
             .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -132,7 +135,13 @@ impl HttpByteSource {
 
     async fn probe_metadata(&self) -> Result<StreamMetadata, String> {
         let client = client_for_stream_url(&self.url);
+        self.probe_metadata_with_client(client).await
+    }
 
+    async fn probe_metadata_with_client(
+        &self,
+        client: &reqwest::Client,
+    ) -> Result<StreamMetadata, String> {
         // 1. Try lightweight HEAD first
         let mut total_size: Option<u64> = None;
         let mut content_type = String::new();
@@ -189,8 +198,11 @@ impl HttpByteSource {
                 }
             }
             Err(err) => {
+                if let Some(detail) = extract_ssrf_error_message(&err) {
+                    return Err(format!("远程媒体安全校验失败: {detail}"));
+                }
                 let sanitized = err.without_url().to_string();
-                if sanitized.contains("Blocked SSRF") || sanitized.contains("Blocked redirect") {
+                if sanitized.contains("SSRF") || sanitized.contains("Blocked redirect") {
                     return Err(format!("远程媒体安全校验失败: {sanitized}"));
                 }
             }
@@ -205,7 +217,13 @@ impl HttpByteSource {
                 .header(reqwest::header::RANGE, "bytes=0-0")
                 .send()
                 .await
-                .map_err(|e| format!("远程媒体 Range 探测失败: {}", e.without_url()))?;
+                .map_err(|e| {
+                    if let Some(detail) = extract_ssrf_error_message(&e) {
+                        format!("远程媒体安全校验失败: {detail}")
+                    } else {
+                        format!("远程媒体 Range 探测失败: {}", e.without_url())
+                    }
+                })?;
             let status = resp.status();
             if status.as_u16() == 206 {
                 validate_identity_encoding(&resp)?;
@@ -330,10 +348,13 @@ impl MediaByteSource for HttpByteSource {
             if let Some(etag) = meta.etag.as_deref().filter(|tag| !tag.starts_with("W/")) {
                 request = request.header(reqwest::header::IF_MATCH, etag);
             }
-            let mut resp = request
-                .send()
-                .await
-                .map_err(|e| format!("HTTP Range 请求失败 ({range_hdr}): {}", e.without_url()))?;
+            let mut resp = request.send().await.map_err(|e| {
+                if let Some(detail) = extract_ssrf_error_message(&e) {
+                    format!("远程媒体安全校验失败: {detail}")
+                } else {
+                    format!("HTTP Range 请求失败 ({range_hdr}): {}", e.without_url())
+                }
+            })?;
 
             let status = resp.status();
             if status.as_u16() == 416 {
@@ -566,5 +587,156 @@ mod tests {
             assert!(source.metadata().await.is_err());
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn stream_http_client_blocks_connect_time_ssrf_and_reports_unsafe_probe_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_port = canary.local_addr().unwrap().port();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = canary_hits.clone();
+        let canary_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = canary.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata")
+                    .await;
+            }
+        });
+
+        let source = HttpByteSource::new(
+            format!("http://localhost:{canary_port}/stream.mp4?api_key=StreamSecret777"),
+            &[],
+            false,
+        );
+        let err = source
+            .probe_metadata_with_client(stream_http_client())
+            .await
+            .expect_err("stream_http_client must block localhost via SsrfSafeDnsResolver");
+        assert!(
+            err.contains("SSRF"),
+            "Expected SSRF marker so vfs classifies as rejected_unsafe, got: {err}"
+        );
+        assert!(
+            !err.contains("StreamSecret777") && !err.contains("api_key"),
+            "Probe error leaked credentials: {err}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "Canary listener must receive 0 connections"
+        );
+        canary_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_probe_rejects_dns_rebinding_redirects_as_unsafe_without_hitting_canary() {
+        use crate::providers::validate_public_resolved_addrs;
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockStreamRebindResolver;
+
+        impl reqwest::dns::Resolve for MockStreamRebindResolver {
+            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let host = name.as_str().to_string();
+                Box::pin(async move {
+                    if host == "public-media.example" {
+                        let iter: reqwest::dns::Addrs =
+                            Box::new(std::iter::once(SocketAddr::from(([127, 0, 0, 1], 0))));
+                        return Ok(iter);
+                    }
+                    let simulated = [SocketAddr::from(([127, 0, 0, 1], 0))];
+                    validate_public_resolved_addrs(&host, &simulated).map_err(|msg| {
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            msg,
+                        )) as Box<dyn std::error::Error + Send + Sync>
+                    })?;
+                    let iter: reqwest::dns::Addrs = Box::new(simulated.into_iter());
+                    Ok(iter)
+                })
+            }
+        }
+
+        let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_port = canary.local_addr().unwrap().port();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = canary_hits.clone();
+        let canary_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = canary.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata")
+                    .await;
+            }
+        });
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_srv = tokio::spawn(async move {
+            // 1st case: HEAD immediately redirects to DNS-rebinding canary
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://rebind-canary.example:{canary_port}/ssrf-canary-stream?token=CanaryTok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            // 2nd case: HEAD returns 405, then GET Range: bytes=0-0 redirects to canary
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://rebind-canary.example:{canary_port}/ssrf-canary-stream?token=CanaryTok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(MockStreamRebindResolver))
+            .redirect(ssrf_safe_redirect_policy())
+            .build()
+            .unwrap();
+
+        for case_path in ["stream-redirect-head.mp4", "stream-redirect-range.mp4"] {
+            let source = HttpByteSource::new(
+                format!("http://public-media.example:{origin_port}/{case_path}?api_key=OriginKey"),
+                &[],
+                false,
+            );
+            let err = source
+                .probe_metadata_with_client(&client)
+                .await
+                .expect_err("DNS-rebinding redirect in stream probe must be rejected");
+            assert!(
+                err.contains("SSRF"),
+                "Expected SSRF error for {case_path}, got: {err}"
+            );
+            assert!(
+                !err.contains("OriginKey") && !err.contains("CanaryTok"),
+                "Stream probe error leaked credentials: {err}"
+            );
+        }
+
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "Canary listener must receive 0 requests on stream DNS-rebinding redirects"
+        );
+        origin_srv.await.unwrap();
+        canary_srv.abort();
     }
 }

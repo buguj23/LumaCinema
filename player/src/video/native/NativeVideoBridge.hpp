@@ -60,6 +60,7 @@ public:
         m_snapshot.generation = generation;
         m_snapshot.active = active;
         m_renderReady = false;
+        m_renderedZeroCopyImport = false;
         m_renderedSerial = 0;
         m_lastPresentedSerial = std::numeric_limits<uint64_t>::max();
     }
@@ -161,6 +162,7 @@ public:
             std::lock_guard lock(m_mutex);
             if (generation != m_snapshot.generation || !m_snapshot.active) return;
             m_renderReady = false;
+            m_renderedZeroCopyImport = false;
             callback = m_failure;
         }
         if (callback) callback(generation, reason);
@@ -170,12 +172,14 @@ public:
         std::lock_guard lock(m_mutex);
         if (generation != m_snapshot.generation) return;
         m_renderReady = false;
+        m_renderedZeroCopyImport = false;
         m_renderedSerial = 0;
     }
 
     bool reportRendered(uint64_t generation, uint64_t serial, uint64_t settingsRevision, VideoEngineKind kind,
                         NativeFrameColor frameColor,
-                        const std::function<void(bool)> &publishImportStats = {}) {
+                        const std::function<void(bool)> &publishImportStats = {},
+                        bool zeroCopyImport = false) {
         std::function<void(uint64_t, uint64_t, bool)> callback;
         bool becameReady;
         bool freshFrame;
@@ -186,6 +190,7 @@ public:
             freshFrame = serial != m_lastPresentedSerial;
             m_engineKind = kind;
             m_renderReady = true;
+            m_renderedZeroCopyImport = zeroCopyImport;
             m_renderedSerial = serial;
             m_renderedSettingsRevision = settingsRevision;
             m_renderedFrameColor = frameColor;
@@ -212,6 +217,11 @@ public:
         return m_renderReady;
     }
 
+    bool zeroCopyImportActive() const {
+        std::lock_guard lock(m_mutex);
+        return m_renderReady && m_renderedZeroCopyImport;
+    }
+
     uint64_t renderedSerial() const {
         std::lock_guard lock(m_mutex);
         return m_renderedSerial;
@@ -227,6 +237,7 @@ public:
         if (m_renderReady) {
             result.insert(QStringLiteral("sceneGraphRevision"), static_cast<qulonglong>(m_renderedSettingsRevision));
             result.insert(QStringLiteral("sceneGraphEngine"), videoEngineKindToString(m_engineKind));
+            result.insert(QStringLiteral("sceneGraphZeroCopyImport"), m_renderedZeroCopyImport);
 #if defined(LUMA_HAS_NATIVE_PLACEBO) && LUMA_HAS_NATIVE_PLACEBO
             result.insert(QStringLiteral("sceneGraphFrameColor"), m_renderedFrameColor.diagnostics());
 #endif
@@ -250,6 +261,7 @@ private:
     std::function<void(uint64_t, uint64_t, bool)> m_presented;
     VideoEngineKind m_engineKind = VideoEngineKind::PlaceboVulkanNative;
     bool m_renderReady = false;
+    bool m_renderedZeroCopyImport = false;
     uint64_t m_renderedSerial = 0;
     uint64_t m_renderedSettingsRevision = 0;
     NativeFrameColor m_renderedFrameColor{};

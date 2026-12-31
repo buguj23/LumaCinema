@@ -1,0 +1,13 @@
+{
+  "name": "lumacinema-site-a11y",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Automated WCAG 2.2 A/AA Playwright and axe-core verification for LumaCinema static site",
+  "scripts": {
+    "verify:wcag22": "node verify-wcag22.mjs"
+  },
+  "devDependencies": {
+    "axe-core": "^4.10.3",
+    "playwright-core": "^1.50.0"
+  }
+}

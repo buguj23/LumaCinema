@@ -102,6 +102,36 @@ struct NativeMediaDecoder::State {
 
     bool fail(const QString &message) { error = message; return false; }
 
+    static bool isHardwarePixelFormat(AVPixelFormat format) {
+        const auto *desc = av_pix_fmt_desc_get(format);
+        return desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL);
+    }
+
+    static AVPixelFormat selectVideoFormat(AVCodecContext *context, const AVPixelFormat *pixFmts) {
+        auto *state = static_cast<State *>(context->opaque);
+        if (!pixFmts) return AV_PIX_FMT_NONE;
+        const bool allowVaapi = state && state->vaapiRequested && context->hw_device_ctx != nullptr;
+        if (allowVaapi) {
+            for (const AVPixelFormat *fmt = pixFmts; *fmt != AV_PIX_FMT_NONE; ++fmt) {
+                if (*fmt == AV_PIX_FMT_VAAPI) {
+                    state->vaapiNegotiated = true;
+                    state->hwdecFallbackReason.clear();
+                    return AV_PIX_FMT_VAAPI;
+                }
+            }
+            state->vaapiNegotiated = false;
+            if (state->hwdecFallbackReason.isEmpty()) {
+                state->hwdecFallbackReason = QStringLiteral("VA-API pixel format unavailable for stream; falling back to software decode");
+            }
+        } else if (state) {
+            state->vaapiNegotiated = false;
+        }
+        for (const AVPixelFormat *fmt = pixFmts; *fmt != AV_PIX_FMT_NONE; ++fmt) {
+            if (!isHardwarePixelFormat(*fmt)) return *fmt;
+        }
+        return avcodec_default_get_format(context, pixFmts);
+    }
+
     static int allocateVideoBuffer(AVCodecContext *context, AVFrame *frame, int flags) {
         auto *state = static_cast<State *>(context->opaque);
         if (state->cancelled.load(std::memory_order_acquire)) return AVERROR_EXIT;
@@ -109,11 +139,15 @@ struct NativeMediaDecoder::State {
             state->allocationRejected.store(true, std::memory_order_release);
             return AVERROR(ENOMEM);
         }
+        const auto pixelFormat = static_cast<AVPixelFormat>(frame->format);
+        if (isHardwarePixelFormat(pixelFormat)) {
+            return avcodec_default_get_buffer2(context, frame, flags);
+        }
         int width = frame->width;
         int height = frame->height;
         int alignment[AV_NUM_DATA_POINTERS]{};
         avcodec_align_dimensions2(context, &width, &height, alignment);
-        const int bytes = av_image_get_buffer_size(static_cast<AVPixelFormat>(frame->format), width, height, 64);
+        const int bytes = av_image_get_buffer_size(pixelFormat, width, height, 64);
         if (bytes < 0 || static_cast<size_t>(bytes) > maxFrameBytes) {
             state->allocationRejected.store(true, std::memory_order_release);
             return AVERROR(ENOMEM);
@@ -121,26 +155,131 @@ struct NativeMediaDecoder::State {
         return avcodec_default_get_buffer2(context, frame, flags);
     }
 
-    AVCodecContext *openCodec(int streamIndex) {
+    static bool decoderAdvertisesVaapi(const AVCodec *decoder) {
+        for (int index = 0; const auto *config = avcodec_get_hw_config(decoder, index); ++index) {
+            if (config->device_type == AV_HWDEVICE_TYPE_VAAPI
+                && config->pix_fmt == AV_PIX_FMT_VAAPI
+                && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    AVCodecContext *openCodec(int streamIndex, const HwdecOptions &hwdec = {}) {
         const auto *parameters = format->streams[streamIndex]->codecpar;
         const auto *decoder = avcodec_find_decoder(parameters->codec_id);
         if (!decoder) { fail(QStringLiteral("FFmpeg decoder unavailable")); return nullptr; }
-        auto *context = avcodec_alloc_context3(decoder);
-        if (!context) { fail(QStringLiteral("FFmpeg decoder allocation failed")); return nullptr; }
-        int result = avcodec_parameters_to_context(context, parameters);
-        context->thread_count = 2;
-        context->max_pixels = 8192LL * 8192;
-        context->log_level_offset = 128;
-        if (context->codec_type == AVMEDIA_TYPE_VIDEO) {
-            context->opaque = this;
-            context->get_buffer2 = allocateVideoBuffer;
+
+        auto tryOpen = [&](bool attachVaapi) -> AVCodecContext * {
+            auto *context = avcodec_alloc_context3(decoder);
+            if (!context) { fail(QStringLiteral("FFmpeg decoder allocation failed")); return nullptr; }
+            int result = avcodec_parameters_to_context(context, parameters);
+            context->thread_count = 2;
+            context->max_pixels = 8192LL * 8192;
+            context->log_level_offset = 128;
+            if (context->codec_type == AVMEDIA_TYPE_VIDEO) {
+                context->opaque = this;
+                context->get_buffer2 = allocateVideoBuffer;
+                if (attachVaapi) {
+                    AVBufferRef *hwDevice = nullptr;
+                    const QByteArray devicePath = hwdec.vaapiDevice.toUtf8();
+                    const char *deviceArg = devicePath.isEmpty() ? nullptr : devicePath.constData();
+                    const int hwResult = av_hwdevice_ctx_create(&hwDevice, AV_HWDEVICE_TYPE_VAAPI, deviceArg, nullptr, 0);
+                    if (hwResult < 0 || !hwDevice) {
+                        hwdecFallbackReason = QStringLiteral("VA-API device creation failed (%1); falling back to software decode")
+                            .arg(avError(hwResult));
+                        vaapiRequested = false;
+                        vaapiNegotiated = false;
+                    } else {
+                        context->hw_device_ctx = hwDevice;
+                        context->get_format = selectVideoFormat;
+                        vaapiRequested = true;
+                        vaapiNegotiated = false;
+                    }
+                } else {
+                    vaapiRequested = false;
+                    vaapiNegotiated = false;
+                }
+            }
+            if (result >= 0) result = avcodec_open2(context, decoder, nullptr);
+            if (result < 0) {
+                fail(QStringLiteral("FFmpeg decoder initialization: %1").arg(avError(result)));
+                avcodec_free_context(&context);
+            }
+            return context;
+        };
+
+        if (parameters->codec_type == AVMEDIA_TYPE_VIDEO) {
+            hwdecOptions = hwdec;
+            hwdecFallbackReason.clear();
+            vaapiRequested = false;
+            vaapiNegotiated = false;
+            vaapiActive = false;
+            if (hwdec.policy != HwdecPolicy::Disabled) {
+                if (!decoderAdvertisesVaapi(decoder)) {
+                    hwdecFallbackReason = QStringLiteral("Codec '%1' does not advertise VA-API hardware decode; using software decode")
+                        .arg(QString::fromLatin1(decoder->name));
+                } else {
+                    auto *context = tryOpen(true);
+                    if (context) return context;
+                    hwdecFallbackReason = QStringLiteral("VA-API decoder initialization failed (%1); falling back to software decode")
+                        .arg(error);
+                    error.clear();
+                }
+            }
         }
-        if (result >= 0) result = avcodec_open2(context, decoder, nullptr);
-        if (result < 0) {
-            fail(QStringLiteral("FFmpeg decoder initialization: %1").arg(avError(result)));
-            avcodec_free_context(&context);
+        return tryOpen(false);
+    }
+
+    void updateVideoDecoderInfo(const AVFrame *frame = nullptr) {
+        if (!videoCodec || !videoCodec->codec) return;
+        const auto *decoder = videoCodec->codec;
+        const auto *parameters = format->streams[videoIndex]->codecpar;
+        QString pixFmtName = QString::fromLatin1(av_get_pix_fmt_name(static_cast<AVPixelFormat>(parameters->format)));
+        QString swPixFmtName = pixFmtName;
+        if (frame) {
+            const auto fmt = static_cast<AVPixelFormat>(frame->format);
+            vaapiActive = (fmt == AV_PIX_FMT_VAAPI);
+            if (const char *name = av_get_pix_fmt_name(fmt)) pixFmtName = QString::fromLatin1(name);
+            if (vaapiActive && frame->hw_frames_ctx) {
+                const auto *hwFrames = reinterpret_cast<const AVHWFramesContext *>(frame->hw_frames_ctx->data);
+                if (const char *swName = av_get_pix_fmt_name(hwFrames->sw_format)) {
+                    swPixFmtName = QString::fromLatin1(swName);
+                }
+            } else {
+                swPixFmtName = pixFmtName;
+            }
+        } else {
+            vaapiActive = false;
         }
-        return context;
+        QVariantList hardwareConfigs;
+        for (int index = 0; const auto *config = avcodec_get_hw_config(decoder, index); ++index) {
+            hardwareConfigs.append(QVariantMap{
+                {QStringLiteral("deviceType"), QString::fromLatin1(av_hwdevice_get_type_name(config->device_type))},
+                {QStringLiteral("pixelFormat"), QString::fromLatin1(av_get_pix_fmt_name(config->pix_fmt))},
+                {QStringLiteral("deviceContext"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)},
+                {QStringLiteral("framesContext"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX)},
+                {QStringLiteral("internal"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_INTERNAL)},
+                {QStringLiteral("adHoc"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_AD_HOC)},
+            });
+        }
+        info.videoDecoder = {
+            {QStringLiteral("name"), QString::fromLatin1(decoder->name)},
+            {QStringLiteral("mode"), vaapiActive ? QStringLiteral("vaapi_dmabuf") : QStringLiteral("software")},
+            {QStringLiteral("requestedPolicy"), NativeMediaDecoder::hwdecPolicyName(hwdecOptions.policy)},
+            {QStringLiteral("vaapiRequested"), vaapiRequested},
+            {QStringLiteral("vaapiNegotiated"), vaapiNegotiated},
+            {QStringLiteral("vaapiActive"), vaapiActive},
+            {QStringLiteral("pixelFormat"), pixFmtName},
+            {QStringLiteral("swPixelFormat"), swPixFmtName},
+            {QStringLiteral("fallbackReason"), hwdecFallbackReason},
+            {QStringLiteral("hardwareConfigs"), hardwareConfigs},
+        };
+        if (!info.mediaInfo.isEmpty()) {
+            info.mediaInfo[QStringLiteral("nativeCpuDecode")] = !vaapiActive;
+            info.mediaInfo[QStringLiteral("pixelFormat")] = swPixFmtName.isEmpty() ? pixFmtName : swPixFmtName;
+        }
     }
 
     double timestamp(const AVFrame *frame, int streamIndex, double fallback) const {
@@ -325,6 +464,12 @@ struct NativeMediaDecoder::State {
     ASS_Library *assLibrary = nullptr;
     ASS_Renderer *assRenderer = nullptr;
     ASS_Track *assTrack = nullptr;
+    HwdecOptions hwdecOptions;
+    QString hwdecFallbackReason;
+    bool vaapiRequested = false;
+    bool vaapiNegotiated = false;
+    bool vaapiActive = false;
+    int lastVideoFrameFormat = AV_PIX_FMT_NONE;
     NativeMediaInfo info;
     QString error;
     int videoIndex = -1;
@@ -344,7 +489,33 @@ struct NativeMediaDecoder::State {
 NativeMediaDecoder::NativeMediaDecoder(std::atomic<bool> &cancelled) : m_state(std::make_unique<State>(cancelled)) {}
 NativeMediaDecoder::~NativeMediaDecoder() = default;
 
+QString NativeMediaDecoder::hwdecPolicyName(HwdecPolicy policy) {
+    switch (policy) {
+    case HwdecPolicy::Disabled: return QStringLiteral("no");
+    case HwdecPolicy::Auto: return QStringLiteral("auto");
+    case HwdecPolicy::Vaapi: return QStringLiteral("vaapi");
+    }
+    return QStringLiteral("no");
+}
+
+int NativeMediaDecoder::selectPixelFormat(const int *formats, bool vaapiEnabled) {
+    if (!formats) return static_cast<int>(AV_PIX_FMT_NONE);
+    if (vaapiEnabled) {
+        for (const int *fmt = formats; *fmt != static_cast<int>(AV_PIX_FMT_NONE); ++fmt) {
+            if (*fmt == static_cast<int>(AV_PIX_FMT_VAAPI)) return static_cast<int>(AV_PIX_FMT_VAAPI);
+        }
+    }
+    for (const int *fmt = formats; *fmt != static_cast<int>(AV_PIX_FMT_NONE); ++fmt) {
+        if (!State::isHardwarePixelFormat(static_cast<AVPixelFormat>(*fmt))) return *fmt;
+    }
+    return formats[0];
+}
+
 bool NativeMediaDecoder::open(const MediaOpenRequest &request) {
+    return open(request, HwdecOptions{});
+}
+
+bool NativeMediaDecoder::open(const MediaOpenRequest &request, const HwdecOptions &hwdec) {
     auto &state = *m_state;
     if (state.format) return state.fail(QStringLiteral("Native decoder already open"));
     if (!std::isfinite(request.startPositionSec) || request.startPositionSec < 0.0)
@@ -388,25 +559,10 @@ bool NativeMediaDecoder::open(const MediaOpenRequest &request) {
         return state.fail(QStringLiteral("Native Dolby Vision layer/RPU path requires mpv gpu-next"));
     if (av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX))
         return state.fail(QStringLiteral("Native container rotation requires mpv"));
-    state.videoCodec = state.openCodec(state.videoIndex);
+    state.videoCodec = state.openCodec(state.videoIndex, hwdec);
     if (!state.videoCodec) return false;
-    const auto *decoder = state.videoCodec->codec;
-    QVariantList hardwareConfigs;
-    for (int index = 0; const auto *config = avcodec_get_hw_config(decoder, index); ++index) {
-        hardwareConfigs.append(QVariantMap{
-            {QStringLiteral("deviceType"), QString::fromLatin1(av_hwdevice_get_type_name(config->device_type))},
-            {QStringLiteral("pixelFormat"), QString::fromLatin1(av_get_pix_fmt_name(config->pix_fmt))},
-            {QStringLiteral("deviceContext"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)},
-            {QStringLiteral("framesContext"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX)},
-            {QStringLiteral("internal"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_INTERNAL)},
-            {QStringLiteral("adHoc"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_AD_HOC)},
-        });
-    }
-    state.info.videoDecoder = {
-        {QStringLiteral("name"), QString::fromLatin1(decoder->name)},
-        {QStringLiteral("mode"), QStringLiteral("software")},
-        {QStringLiteral("hardwareConfigs"), hardwareConfigs},
-    };
+    state.lastVideoFrameFormat = AV_PIX_FMT_NONE;
+    state.updateVideoDecoderInfo();
     state.packet = av_packet_alloc();
     if (!state.packet) return state.fail(QStringLiteral("Native packet allocation failed"));
     state.origin = state.format->start_time == AV_NOPTS_VALUE ? 0.0
@@ -507,11 +663,17 @@ NativeMediaDecoder::Result NativeMediaDecoder::next(NativeVideoFrame &video, Nat
                     return Result::Error;
                 }
                 video.frame = std::move(frame);
-                video.bytes = frameBytes(video.frame.get());
-                if (video.bytes > maxFrameBytes || video.frame->width > 8192 || video.frame->height > 8192
+                const bool hwSurface = State::isHardwarePixelFormat(static_cast<AVPixelFormat>(video.frame->format));
+                video.hardwareSurface = hwSurface;
+                video.bytes = hwSurface ? 0 : frameBytes(video.frame.get());
+                if ((!hwSurface && video.bytes > maxFrameBytes) || video.frame->width > 8192 || video.frame->height > 8192
                     || video.frame->width < 1 || video.frame->height < 1 || (video.frame->flags & AV_FRAME_FLAG_INTERLACED)) {
                     state.fail(QStringLiteral("Native frame budget/extent/interlacing requires mpv"));
                     return Result::Error;
+                }
+                if (video.frame->format != state.lastVideoFrameFormat) {
+                    state.lastVideoFrameFormat = video.frame->format;
+                    state.updateVideoDecoderInfo(video.frame.get());
                 }
                 video.pts = state.timestamp(video.frame.get(), state.videoIndex, state.videoNextPts);
                 video.duration = video.frame->duration > 0
@@ -635,6 +797,19 @@ bool NativeMediaDecoder::seek(double seconds) {
     state.draining = state.videoDrained = state.audioDrained = state.resamplerDrained = false;
     state.videoNextPts = state.audioNextPts = anchor;
     av_packet_unref(state.packet);
+    return true;
+}
+
+bool NativeMediaDecoder::reconfigureVideoHwdec(const HwdecOptions &hwdec) {
+    auto &state = *m_state;
+    if (!state.format || state.videoIndex < 0) return state.fail(QStringLiteral("Native decoder not open"));
+    auto *candidate = state.openCodec(state.videoIndex, hwdec);
+    if (!candidate) return false;
+    if (state.receiving == state.videoCodec) state.receiving = nullptr;
+    avcodec_free_context(&state.videoCodec);
+    state.videoCodec = candidate;
+    state.lastVideoFrameFormat = AV_PIX_FMT_NONE;
+    state.updateVideoDecoderInfo();
     return true;
 }
 

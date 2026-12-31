@@ -488,6 +488,12 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
                 this, &MpvPlayerController::applyPipeWireAudioConfig);
         connect(m_pipewire, &PipeWireController::selectedSinkChanged,
                 this, &MpvPlayerController::selectAudioDevice);
+        if (auto *arbiter = m_pipewire->outputArbiter()) {
+            connect(arbiter, &AudioOutputArbiter::alsaDevicePauseReleased,
+                    this, &MpvPlayerController::onAlsaDevicePauseReleased);
+            connect(arbiter, &AudioOutputArbiter::alsaDevicePreempted,
+                    this, &MpvPlayerController::onAlsaDevicePreempted);
+        }
     }
     if (m_vulkan) {
         connect(m_vulkan, &VulkanTelemetry::telemetryChanged, this, [this]() {
@@ -569,9 +575,20 @@ void MpvPlayerController::applyHwdecOption(const QString &hwdecOption) {
         QStringLiteral("vaapi-copy"), QStringLiteral("nvdec"), QStringLiteral("nvdec-copy"),
         QStringLiteral("drm"), QStringLiteral("v4l2m2m"), QStringLiteral("v4l2m2m-copy")};
     if (!allowed.contains(hwdecOption)) return;
-    if (hwdecOption != QLatin1String("no") && deferNativeUnsupported(QStringLiteral("hardware decoding"),
+    const bool nativeSupported = (hwdecOption == QLatin1String("no")
+        || hwdecOption == QLatin1String("auto")
+        || hwdecOption == QLatin1String("vaapi"));
+    if (!nativeSupported && deferNativeUnsupported(QStringLiteral("hardware decoding"),
         [this, hwdecOption] { applyHwdecOption(hwdecOption); })) return;
-    if (nativePlaybackSelected()) return;
+    if (nativePlaybackSelected()) {
+#if LUMA_HAS_NATIVE_PLACEBO
+        if (m_native->engine) {
+            m_native->engine->applyHwdecOption(hwdecOption);
+            refreshNativeMetadata();
+        }
+#endif
+        return;
+    }
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hwdec"), hwdecOption});
     } else if (m_mpv) {
@@ -681,6 +698,8 @@ void MpvPlayerController::initMpv() {
     mpv_set_option_string(m_mpv, "msg-level", "all=warn");
     mpv_set_option_string(m_mpv, "vo", "libmpv");
     mpv_set_option_string(m_mpv, "ao", "pipewire,pulse,alsa");
+    m_appliedMpvAo = QStringLiteral("pipewire,pulse,alsa");
+    m_alsaDetachedForPause = false;
     mpv_set_option_string(m_mpv, "audio-client-name", "LumaCinema");
     mpv_set_option_string(m_mpv, "keep-open", "yes");
     mpv_set_option_string(m_mpv, "idle", "yes");
@@ -1167,6 +1186,7 @@ void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
         return;
     }
     flushProgress();
+    clearPreQueuedEntries(true);
     cancelNativePlayback();
     if (m_directHdrActive) {
         stopDirectPlayback();
@@ -1224,6 +1244,7 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
     if (!m_mpv) return;
 
     flushProgress();
+    clearPreQueuedEntries(false);
     cancelNativePlayback();
     m_native->fallbackReason.clear();
     m_native->fallbackAudio = m_native->fallbackSubtitle = -2;
@@ -1392,6 +1413,10 @@ void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &r
         mpv_set_property_string(m_mpv, "start", "none");
     }
 
+    if (m_alsaDetachedForPause && !paused.value_or(false)) {
+        reattachAudioAfterPauseRelease();
+    }
+
     const QByteArray utf8 = req.target.toUtf8();
     const char *cmd[] = {"loadfile", utf8.constData(), "replace", nullptr};
     mpv_command_async(m_mpv, m_native->startingMpv ? m_native->loadReply : 0, cmd);
@@ -1422,11 +1447,17 @@ void MpvPlayerController::setQueue(const QStringList &paths,
         m_queueHeaders.append(i < headersList.size() ? headersList[i].toStringList() : QStringList{});
     }
     m_queueIndex = std::clamp(startIndex, -1, static_cast<int>(paths.size()) - 1);
+    clearPreQueuedEntries(true);
+    if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
+                       || m_session.phase() == PlaybackSession::Phase::Paused)) {
+        syncGaplessPreQueue();
+    }
     emit queueChanged();
 }
 
 bool MpvPlayerController::playNextInQueue() {
     if (m_queueIndex >= 0 && m_queueIndex + 1 < m_queuePaths.size()) {
+        clearPreQueuedEntries(true);
         ++m_queueIndex;
         const QString path = m_queuePaths[m_queueIndex];
         const QString title = (m_queueIndex < m_queueTitles.size()) ? m_queueTitles[m_queueIndex] : QString();
@@ -1457,6 +1488,7 @@ bool MpvPlayerController::playQueueIndex(int index) {
     if (index < 0 || index >= m_queuePaths.size()) {
         return false;
     }
+    clearPreQueuedEntries(true);
     m_queueIndex = index;
     const QString path = m_queuePaths[m_queueIndex];
     const QString title = (m_queueIndex < m_queueTitles.size()) ? m_queueTitles[m_queueIndex] : QString();
@@ -1497,7 +1529,11 @@ void MpvPlayerController::setPaused(bool pause) {
         return;
     }
     if (!m_mpv) return;
-    if (pause) flushProgress();
+    if (pause) {
+        flushProgress();
+    } else if (m_alsaDetachedForPause) {
+        reattachAudioAfterPauseRelease();
+    }
     int flag = pause ? 1 : 0;
     mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &flag);
 }
@@ -1521,6 +1557,8 @@ bool MpvPlayerController::hwdecUsingHardware() const {
 
 void MpvPlayerController::stop() {
     flushProgress();
+    clearPreQueuedEntries(true);
+    m_alsaDetachedForPause = false;
     cancelNativePlayback();
     stopDirectPlayback();
 
@@ -1629,6 +1667,7 @@ void MpvPlayerController::seekAbsolute(double seconds) {
         return;
     }
     if (!m_mpv) return;
+    clearPreQueuedEntries(true);
     m_seekTarget = clamped;
     if (!m_seekPending) {
         m_seekPending = true;
@@ -1655,6 +1694,7 @@ void MpvPlayerController::seekRelative(double deltaSeconds) {
         return;
     }
     if (!m_mpv) return;
+    clearPreQueuedEntries(true);
     const QByteArray sec = QByteArray::number(deltaSeconds, 'f', 3);
     const char *cmd[] = {"seek", sec.constData(), "relative", nullptr};
     mpv_command_async(m_mpv, 0, cmd);
@@ -1776,8 +1816,18 @@ void MpvPlayerController::setSpeed(double spd) {
 
 void MpvPlayerController::setHwdecEnabled(bool enabled) {
     if (m_hwdecEnabled == enabled) return;
-    if (enabled && deferNativeUnsupported(QStringLiteral("hardware decoding"), [this, enabled] { setHwdecEnabled(enabled); })) return;
     m_hwdecEnabled = enabled;
+    if (nativePlaybackSelected()) {
+#if LUMA_HAS_NATIVE_PLACEBO
+        if (m_native->engine) {
+            m_native->engine->applyHwdecOption(enabled ? QStringLiteral("auto") : QStringLiteral("no"));
+            refreshNativeMetadata();
+        }
+#endif
+        emit mediaInfoChanged();
+        showOsd(enabled ? QStringLiteral("已开启硬件解码") : QStringLiteral("已切换为 CPU 软解"));
+        return;
+    }
     applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
     emit mediaInfoChanged();
     showOsd(enabled ? QStringLiteral("已开启硬件解码") : QStringLiteral("已切换为 CPU 软解"));
@@ -1786,6 +1836,11 @@ void MpvPlayerController::setHwdecEnabled(bool enabled) {
 void MpvPlayerController::setEndAction(const QString &action) {
     if (m_endAction == action) return;
     m_endAction = action;
+    clearPreQueuedEntries(true);
+    if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
+                       || m_session.phase() == PlaybackSession::Phase::Paused)) {
+        syncGaplessPreQueue();
+    }
     emit playbackStateChanged();
 }
 
@@ -2282,6 +2337,11 @@ void MpvPlayerController::setQueueLoopMode(const QString &mode) {
     }
     if (m_queueLoopMode == norm) return;
     m_queueLoopMode = norm;
+    clearPreQueuedEntries(true);
+    if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
+                       || m_session.phase() == PlaybackSession::Phase::Paused)) {
+        syncGaplessPreQueue();
+    }
     emit queueChanged();
 }
 
@@ -2297,6 +2357,11 @@ void MpvPlayerController::removeQueueIndex(int index) {
         --m_queueIndex;
     } else if (index == m_queueIndex) {
         m_queueIndex = std::min(m_queueIndex, static_cast<int>(m_queuePaths.size()) - 1);
+    }
+    clearPreQueuedEntries(true);
+    if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
+                       || m_session.phase() == PlaybackSession::Phase::Paused)) {
+        syncGaplessPreQueue();
     }
     emit queueChanged();
 }
@@ -2315,17 +2380,28 @@ void MpvPlayerController::moveQueueItem(int fromIndex, int toIndex) {
     } else if (fromIndex > m_queueIndex && toIndex <= m_queueIndex) {
         ++m_queueIndex;
     }
+    clearPreQueuedEntries(true);
+    if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
+                       || m_session.phase() == PlaybackSession::Phase::Paused)) {
+        syncGaplessPreQueue();
+    }
     emit queueChanged();
 }
 
 void MpvPlayerController::setAutoPlayNext(bool enabled) {
     if (m_autoPlayNext == enabled) return;
     m_autoPlayNext = enabled;
+    clearPreQueuedEntries(true);
+    if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
+                       || m_session.phase() == PlaybackSession::Phase::Paused)) {
+        syncGaplessPreQueue();
+    }
     emit queueChanged();
 }
 
 void MpvPlayerController::suppressAutoPlayForCurrent() {
     m_autoPlaySuppressedForCurrent = true;
+    clearPreQueuedEntries(true);
     showOsd(QStringLiteral("已取消自动连播下一集"));
 }
 
@@ -2399,9 +2475,10 @@ void MpvPlayerController::selectAudioDevice(const QString &deviceName) {
 #endif
     if (m_directHdrActive) {
         m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-device"), mpvDev});
-    } else if (m_mpv) {
+    } else if (m_mpv && !m_pipewire) {
         mpv_set_property_string(m_mpv, "audio-device", mpvDev.toUtf8().constData());
     }
+    m_alsaDetachedForPause = false;
     applyPipeWireAudioConfig();
     emit audioStateChanged();
 }
@@ -3998,8 +4075,16 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
     mpv_set_property_string(m_mpv, "af", afStr.toUtf8().constData());
     mpv_set_property_string(m_mpv, "audio-exclusive", m_lastAudioRoute.mpvAudioExclusive ? "yes" : "no");
     mpv_set_property_string(m_mpv, "gapless-audio", m_lastSyncDecision.gaplessActive ? "yes" : "weak");
-    if (!devStr.isEmpty()) {
-        mpv_set_property_string(m_mpv, "audio-device", devStr.toUtf8().constData());
+    if (!m_alsaDetachedForPause || !m_paused) {
+        const QString plannedAo = m_lastAudioRoute.mpvAo;
+        if (!plannedAo.isEmpty() && plannedAo != m_appliedMpvAo) {
+            if (mpv_set_property_string(m_mpv, "ao", plannedAo.toUtf8().constData()) >= 0) {
+                m_appliedMpvAo = plannedAo;
+            }
+        }
+        if (!devStr.isEmpty()) {
+            mpv_set_property_string(m_mpv, "audio-device", devStr.toUtf8().constData());
+        }
     }
 
     // Enforce Atomic Bypass Invariants on Bit-Perfect / Passthrough / DSD
@@ -4027,6 +4112,194 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
                              << "; reverting to default resampler.";
         mpv_set_property_string(m_mpv, "audio-swresample-o", "");
     }
+    if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
+                       || m_session.phase() == PlaybackSession::Phase::Paused)) {
+        syncGaplessPreQueue();
+    }
+}
+
+void MpvPlayerController::detachAlsaAudioOutput() {
+    if (!m_mpv || m_directHdrActive) return;
+    mpv_set_property_string(m_mpv, "audio-device", "null");
+    mpv_set_property_string(m_mpv, "ao", "null");
+    m_appliedMpvAo = QStringLiteral("null");
+}
+
+void MpvPlayerController::reattachAudioAfterPauseRelease() {
+    m_alsaDetachedForPause = false;
+    if (m_pipewire) {
+        m_pipewire->setPlaybackActive(true);
+    }
+    applyPipeWireAudioConfig();
+}
+
+void MpvPlayerController::onAlsaDevicePauseReleased(int /*cardIndex*/) {
+    m_alsaDetachedForPause = true;
+    detachAlsaAudioOutput();
+}
+
+void MpvPlayerController::onAlsaDevicePreempted(int /*cardIndex*/) {
+    m_alsaDetachedForPause = true;
+    if (m_mpv && !m_directHdrActive && !nativePlaybackSelected() && !nativeTransitionPending()) {
+        flushProgress();
+        int pauseFlag = 1;
+        mpv_set_property(m_mpv, "pause", MPV_FORMAT_FLAG, &pauseFlag);
+        m_paused = true;
+        if (m_session.phase() == PlaybackSession::Phase::Playing) {
+            m_session.setPhase(PlaybackSession::Phase::Paused);
+        }
+        syncTimers();
+        emit playbackStateChanged();
+    } else if (!paused()) {
+        setPaused(true);
+    }
+    detachAlsaAudioOutput();
+    showOsd(QStringLiteral("ALSA 独占设备已被其他应用接管，已暂停播放"));
+}
+
+int MpvPlayerController::resolveNextPreQueueIndex() const {
+    if (m_queueIndex < 0 || m_queuePaths.isEmpty()) return -1;
+    if (m_queueIndex + 1 < m_queuePaths.size()) {
+        return m_queueIndex + 1;
+    }
+    if (m_queueLoopMode == QStringLiteral("all") && m_queuePaths.size() > 1) {
+        return 0;
+    }
+    return -1;
+}
+
+bool MpvPlayerController::canPreQueueIndex(int index,
+                                           QString *targetOut,
+                                           QString *safePathOut,
+                                           QString *titleOut,
+                                           int *sourceIdOut,
+                                           QStringList *headersOut) const {
+    if (index < 0 || index >= m_queuePaths.size()) return false;
+    QString target = m_queuePaths[index].trimmed();
+    if (target.isEmpty()) return false;
+    if (target.startsWith(QStringLiteral("file://"))) {
+        target = QUrl(target).toLocalFile();
+    }
+    const QString safePath = UrlSanitizer::redact(target);
+    if (!isAudioPath(safePath) || detectLiveUrl(safePath)) return false;
+
+    const int sid = (index < m_queueSourceIds.size()) ? m_queueSourceIds[index] : 0;
+    const QStringList hdrs = (index < m_queueHeaders.size()) ? m_queueHeaders[index] : QStringList{};
+    // Remote items needing async HubClient auth-header resolution stay on playNextInQueue -> loadfile replace.
+    if (sid > 0 && hdrs.isEmpty()) return false;
+
+    const QUrl url(target);
+    const bool isHttp = url.scheme().compare(QStringLiteral("http"), Qt::CaseInsensitive) == 0
+                        || url.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0;
+    if (isHttp && m_hubClient && m_hubClient->connected()) return false;
+    if (!hdrs.isEmpty() && hdrs != m_session.request().httpHeaders) return false;
+
+    const QString rawTitle = (index < m_queueTitles.size()) ? m_queueTitles[index].trimmed() : QString();
+    QString title = rawTitle.isEmpty() ? QFileInfo(safePath).completeBaseName() : rawTitle;
+    if (title.isEmpty()) title = safePath;
+
+    if (targetOut) *targetOut = target;
+    if (safePathOut) *safePathOut = safePath;
+    if (titleOut) *titleOut = title;
+    if (sourceIdOut) *sourceIdOut = sid;
+    if (headersOut) *headersOut = hdrs;
+    return true;
+}
+
+void MpvPlayerController::clearPreQueuedEntries(bool clearMpvPlaylist) {
+    if (clearMpvPlaylist && m_mpv && !m_directHdrActive
+        && (m_preQueuedQueueIndex >= 0 || m_preQueuedTransitionPending)) {
+        const char *cmd[] = {"playlist-clear", nullptr};
+        mpv_command(m_mpv, cmd);
+    }
+    m_preQueuedQueueIndex = -1;
+    m_preQueuedTarget.clear();
+    m_preQueuedSafePath.clear();
+    m_preQueuedTitle.clear();
+    m_preQueuedSourceId = 0;
+    m_preQueuedHeaders.clear();
+    m_preQueuedTransitionPending = false;
+}
+
+void MpvPlayerController::syncGaplessPreQueue() {
+    if (m_preQueuedTransitionPending) return;
+    const bool eligibleMode = m_mpv && !m_directHdrActive
+                              && !nativePlaybackSelected() && !nativeTransitionPending()
+                              && hasMedia() && m_isAudioOnly && !m_isLiveStream
+                              && m_lastSyncDecision.usePlaylistPreQueue
+                              && m_autoPlayNext && !m_autoPlaySuppressedForCurrent
+                              && m_endAction != QStringLiteral("loop")
+                              && m_endAction != QStringLiteral("close")
+                              && m_queueLoopMode != QStringLiteral("one")
+                              && m_queueLoopMode != QStringLiteral("shuffle");
+    if (!eligibleMode) {
+        clearPreQueuedEntries(true);
+        return;
+    }
+
+    const int nextIndex = resolveNextPreQueueIndex();
+    QString target;
+    QString safePath;
+    QString title;
+    int sid = 0;
+    QStringList hdrs;
+    if (!canPreQueueIndex(nextIndex, &target, &safePath, &title, &sid, &hdrs)) {
+        clearPreQueuedEntries(true);
+        return;
+    }
+
+    if (m_preQueuedQueueIndex == nextIndex && m_preQueuedTarget == target) {
+        return;
+    }
+
+    clearPreQueuedEntries(true);
+    const QByteArray utf8 = target.toUtf8();
+    const char *cmd[] = {"loadfile", utf8.constData(), "append", nullptr};
+    if (mpv_command(m_mpv, cmd) >= 0) {
+        m_preQueuedQueueIndex = nextIndex;
+        m_preQueuedTarget = target;
+        m_preQueuedSafePath = safePath;
+        m_preQueuedTitle = title;
+        m_preQueuedSourceId = sid;
+        m_preQueuedHeaders = hdrs;
+    }
+}
+
+void MpvPlayerController::commitPreQueuedTransition() {
+    if (m_preQueuedQueueIndex < 0) return;
+
+    const int nextIdx = m_preQueuedQueueIndex;
+    const QString target = m_preQueuedTarget;
+    const QString title = m_preQueuedTitle;
+    const int sid = m_preQueuedSourceId;
+    const QStringList hdrs = m_preQueuedHeaders;
+
+    m_preQueuedQueueIndex = -1;
+    m_preQueuedTarget.clear();
+    m_preQueuedSafePath.clear();
+    m_preQueuedTitle.clear();
+    m_preQueuedSourceId = 0;
+    m_preQueuedHeaders.clear();
+    m_preQueuedTransitionPending = false;
+
+    if (m_mpv) {
+        // Drop the finished previous entry from mpv's playlist while keeping the newly playing file intact.
+        const char *cmd[] = {"playlist-clear", nullptr};
+        mpv_command(m_mpv, cmd);
+    }
+
+    const PlaybackSession::Request req = makeSessionRequest(target, 0.0, title, hdrs, sid, false);
+    resetSessionMetadata(true);
+    m_session.beginLoad(req, true, 0.0);
+    emit resumeHintChanged();
+    loadSyncedLyrics(req.target);
+    m_queueIndex = nextIdx;
+    m_currentPath = req.safePath;
+    m_currentSourceId = req.sourceId;
+    m_mediaTitle = req.title;
+    m_isAudioOnly = req.audioOnly;
+    m_isLiveStream = false;
+    emit queueChanged();
 }
 
 void MpvPlayerController::drainMpvEvents() {
@@ -4108,6 +4381,9 @@ void MpvPlayerController::drainMpvEvents() {
             break;
         case MPV_EVENT_FILE_LOADED:
             if (m_session.phase() == PlaybackSession::Phase::Resolving) break;
+            if (m_preQueuedTransitionPending && m_preQueuedQueueIndex >= 0) {
+                commitPreQueuedTransition();
+            }
             m_lastError.clear();
             m_eofReached = false;
             m_eofReported = false;
@@ -4169,6 +4445,7 @@ void MpvPlayerController::drainMpvEvents() {
             auto *ef = static_cast<mpv_event_end_file *>(ev->data);
             if (!ef) break;
             if (ef->reason == MPV_END_FILE_REASON_ERROR) {
+                clearPreQueuedEntries(false);
                 if (m_hasVideoFrame) {
                     m_hasVideoFrame = false;
                     emit videoFrameChanged();
@@ -4179,6 +4456,14 @@ void MpvPlayerController::drainMpvEvents() {
                 emit errorOccurred(m_lastError);
                 showOsd(QStringLiteral("播放失败：%1").arg(reason));
             } else if (ef->reason == MPV_END_FILE_REASON_EOF) {
+                if (m_preQueuedQueueIndex >= 0 && !m_preQueuedTransitionPending) {
+                    if (!m_eofReported) {
+                        m_eofReported = true;
+                        emit playbackFinished(m_currentPath, m_duration, m_duration, m_currentSourceId);
+                    }
+                    m_preQueuedTransitionPending = true;
+                    break;
+                }
                 m_eofReached = true;
                 m_session.setPhase(PlaybackSession::Phase::Ended);
                 syncTimers();
@@ -4235,6 +4520,9 @@ void MpvPlayerController::drainMpvEvents() {
                     && m_session.phase() != PlaybackSession::Phase::DirectHdr) {
                     m_session.setPhase(m_paused ? PlaybackSession::Phase::Paused
                                                 : PlaybackSession::Phase::Playing);
+                }
+                if (!m_paused && m_alsaDetachedForPause) {
+                    reattachAudioAfterPauseRelease();
                 }
                 syncTimers();
                 emit playbackStateChanged();
@@ -4328,7 +4616,7 @@ void MpvPlayerController::drainMpvEvents() {
                 emit timingOffsetChanged();
                 break;
             case 15:
-                if (*static_cast<int *>(prop->data) != 0 && hasMedia()) {
+                if (*static_cast<int *>(prop->data) != 0 && hasMedia() && !m_preQueuedTransitionPending) {
                     m_eofReached = true;
                     syncTimers();
                     emit playbackStateChanged();
@@ -4336,7 +4624,7 @@ void MpvPlayerController::drainMpvEvents() {
                         m_eofReported = true;
                         emit playbackFinished(m_currentPath, m_duration, m_duration, m_currentSourceId);
                     }
-                    if (m_endAction == QStringLiteral("loop")) {
+                    if (m_endAction == QStringLiteral("loop") || m_queueLoopMode == QStringLiteral("one")) {
                         replayFromStart();
                     } else if (m_endAction == QStringLiteral("close")) {
                         emit closePlayerRequested();
@@ -4843,8 +5131,16 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
 #if LUMA_HAS_NATIVE_PLACEBO
     if (nativePlaybackSelected()) {
         const auto playback = m_native->engine->diagnostics();
-        rep.video.requestedTier = rep.video.activeTier = static_cast<int>(DecodeTier::Tier3Software);
-        rep.video.hwdecSelected = rep.video.hwdecActive = QStringLiteral("no");
+        const auto videoDecoder = playback.value(QStringLiteral("videoDecoder")).toMap();
+        const bool vaapiZeroCopy = playback.value(QStringLiteral("zeroCopy")).toBool()
+            && videoDecoder.value(QStringLiteral("mode")).toString() == QLatin1String("vaapi_dmabuf");
+        const QString requestedHwdec = playback.value(QStringLiteral("hwdecOption"), QStringLiteral("no")).toString();
+        rep.video.requestedTier = static_cast<int>(requestedHwdec == QLatin1String("no")
+            ? DecodeTier::Tier3Software : DecodeTier::Tier1ZeroCopyAlt);
+        rep.video.activeTier = static_cast<int>(vaapiZeroCopy
+            ? DecodeTier::Tier1ZeroCopyAlt : DecodeTier::Tier3Software);
+        rep.video.hwdecSelected = requestedHwdec;
+        rep.video.hwdecActive = vaapiZeroCopy ? QStringLiteral("vaapi") : QStringLiteral("no");
         rep.video.fallbackReason = m_native->fallbackReason.isEmpty() ? m_hwdecReason : m_native->fallbackReason;
         rep.video.outputTransfer = QStringLiteral("bt.1886");
         rep.video.renderedFrames = playback.value(QStringLiteral("presentedFrames")).toULongLong();

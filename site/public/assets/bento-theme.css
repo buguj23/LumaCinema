@@ -1,0 +1,151 @@
+/* Shared Matte Quickshell Bento Theme & WCAG 2.2 AA Tokens for LumaCinema */
+
+:root {
+  /* Matugen-aligned solid darkroom tonal surfaces */
+  --theater-backdrop: #050608;
+  --canvas-background: #090a0c;
+  --sunken-chrome: #0c0d10;
+  --input-background: #0d0f12;
+  --raised-card: #121418;
+  --surface-container-low: #1b1c1e;
+  --surface-container: #1f2022;
+  --surface-container-high: #292a2c;
+  --surface-container-highest: #343537;
+  --surface-bright: #38393b;
+
+  /* Primary & outline tokens */
+  --primary: #e7c088;
+  --primary-container: #c5a16b;
+  --gold-accent: #c5a16b;
+  --on-primary-fixed: #15110a;
+  --outline-variant: #4e453a;
+
+  /* WCAG 2.2 AA foreground ink tokens (>= 4.5:1 across all matte darkroom surfaces) */
+  --ink-primary: #f3f2ef;
+  --ink-secondary: #bcbec6;
+  --ink-tertiary: #9298a6;
+  --ink-muted: #969ca8;
+
+  /* WCAG 2.2 AA semantic accent tokens */
+  --status-emerald: #34d399;
+  --audio-emerald: #10b981;
+  --spec-blue: #60a5fa;
+  --hdr-gold: #d99a26;
+  --dolby-violet: #c084fc;
+  --error-red: #f28b82;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--canvas-background);
+  color: var(--ink-primary);
+}
+
+/* Offset anchor targets beneath sticky/fixed Quickshell header */
+section[id],
+main[id] {
+  scroll-margin-top: 6rem;
+}
+
+/* Matte Quickshell Bento topbar capsule (zero backdrop-blur glass effects) */
+.bento-topbar {
+  background-color: var(--surface-container);
+  border: 1px solid var(--outline-variant);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.47);
+}
+
+.bento-panel {
+  background-color: var(--surface-container);
+  border-top: 1px solid var(--outline-variant);
+}
+
+/* Matte card rim & dividers */
+.specular-rim {
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  border-left: 1px solid rgba(255, 255, 255, 0.05);
+  border-right: 1px solid rgba(255, 255, 255, 0.05);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.47);
+}
+
+.darkroom-shadow {
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.47);
+}
+
+.hairline-divider,
+.hairpin-divider {
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Protect 320px reflow for long inline code paths/flags without breaking scrollable <pre> blocks */
+:not(pre) > code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Visible-on-focus skip link (WCAG 2.2 SC 2.4.1 Bypass Blocks) */
+.skip-link {
+  position: fixed;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 100;
+  padding: 0.75rem 1rem;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 0.5rem;
+  background-color: var(--primary);
+  color: var(--on-primary-fixed);
+  font-weight: 600;
+  font-size: 0.875rem;
+  text-decoration: none;
+  border: 2px solid var(--on-primary-fixed);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+  transform: translateY(-200%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Global visible keyboard focus ring (WCAG 2.2 SC 2.4.7 Focus Visible) */
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+main#main-content:focus {
+  outline: none;
+}
+
+main#main-content:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+/* Respect user reduced-motion preferences (WCAG 2.2 SC 2.3.3) */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-property: opacity !important;
+    transition-duration: 120ms !important;
+    transition-timing-function: linear !important;
+  }
+}

@@ -338,18 +338,24 @@ jobs:
         run: python3 tests/test_vector_icons.py
       - name: PipeWire snapshot and update decoder regression tests
         run: python3 tests/test_pipewire_snapshot.py
+      - name: Package compliance verification script unit tests
+        run: python3 tests/test_package_compliance.py
       - name: Real mpv property observation, pause, seek and reconnect
         run: python3 tests/test_mpv_observation.py
+      - name: Qt SDK source record & LD_LIBRARY_PATH override tests
+        run: python3 tests/test_qt_sdk_source.py
       - name: Python & VapourSynth syntax check
-        run: python3 -m py_compile shaders/*.vpy tests/*.py
+        run: python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py
       - name: Shell script lint (shellcheck + bash -n)
         run: |
           bash -n scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
             packaging/appimage/AppRun packaging/appimage/bundle-media-libs.sh \
-            packaging/arch/check-namcap.sh packaging/debian/build-deb.sh
+            packaging/arch/check-namcap.sh packaging/debian/build-deb.sh \
+            packaging/debian/check-qt-override.sh
           shellcheck -S warning scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
             packaging/appimage/AppRun packaging/appimage/bundle-media-libs.sh \
-            packaging/arch/check-namcap.sh packaging/debian/build-deb.sh
+            packaging/arch/check-namcap.sh packaging/debian/build-deb.sh \
+            packaging/debian/check-qt-override.sh
       - name: Validate Freedesktop desktop & AppStream metainfo
         run: |
           desktop-file-validate packaging/io.lumacinema.LumaCinema.desktop

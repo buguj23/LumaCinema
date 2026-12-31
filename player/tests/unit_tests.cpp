@@ -1,4 +1,5 @@
 #include "audio/PipeWireController.hpp"
+#include "audio/TicketAudioPlayer.hpp"
 #include "backend/DirectHdrLauncher.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
@@ -1776,6 +1777,83 @@ void testDirectHdrInterpolationFallback() {
            "LNX-03 mpv 0.42+ enables full knee-offset and sub-hdr-peak=auto");
 }
 
+void testDirectHdrLaunchArgsArgumentInjection() {
+    using L = DirectHdrLauncher;
+    DirectHdrLaunchParams base;
+    base.mediaTitle = QStringLiteral("Test Media");
+
+    auto buildFor = [&](const QString &target, const QString &headerCfg = QString()) {
+        DirectHdrLaunchParams p = base;
+        p.mediaPath = target;
+        return L::buildLaunchArgs(p, {0, 42}, true, QStringLiteral("auto-safe"),
+                                  QStringLiteral("/tmp/ipc.sock"), headerCfg);
+    };
+
+    // Option-like targets must always be preceded by `--` as the second-to-last element
+    for (const QString &optionTarget : {QStringLiteral("--dump-stats=/tmp/canary.txt"),
+                                        QStringLiteral("--script=/tmp/test.lua"),
+                                        QStringLiteral("-trailer.mkv"),
+                                        QStringLiteral("-")}) {
+        const QStringList args = buildFor(optionTarget);
+        expect(args.size() >= 2
+                   && args.at(args.size() - 2) == QStringLiteral("--")
+                   && args.last() == optionTarget,
+               "DirectHdrLauncher::buildLaunchArgs places `--` immediately before option-like target");
+    }
+
+    // Valid local path remains intact after `--` (including when optional header include is present)
+    {
+        const QString localPath = QStringLiteral("/movies/Dune.mkv");
+        const QStringList args = buildFor(localPath, QStringLiteral("/run/user/1000/lumacinema-hdr.conf"));
+        expect(args.size() >= 3
+                   && args.contains(QStringLiteral("--include=/run/user/1000/lumacinema-hdr.conf"))
+                   && args.at(args.size() - 2) == QStringLiteral("--")
+                   && args.last() == localPath,
+               "DirectHdrLauncher::buildLaunchArgs preserves local path after `--` with optional include file");
+    }
+
+    // HTTP(S) URLs strip embedded credentials while preserving host/path/query after `--`
+    {
+        const QStringList httpsArgs = buildFor(
+            QStringLiteral("https://alice:s3cr3t@nas.local:5244/dav/movie.mkv?token=abc"));
+        expect(httpsArgs.size() >= 2
+                   && httpsArgs.at(httpsArgs.size() - 2) == QStringLiteral("--")
+                   && httpsArgs.last() == QStringLiteral("https://nas.local:5244/dav/movie.mkv?token=abc"),
+               "DirectHdrLauncher::buildLaunchArgs strips credentials from https:// URL and precedes with `--`");
+
+        const QStringList httpArgs = buildFor(
+            QStringLiteral("http://user:pass@127.0.0.1:8080/stream.m3u8"));
+        expect(httpArgs.size() >= 2
+                   && httpArgs.at(httpArgs.size() - 2) == QStringLiteral("--")
+                   && httpArgs.last() == QStringLiteral("http://127.0.0.1:8080/stream.m3u8"),
+               "DirectHdrLauncher::buildLaunchArgs strips credentials from http:// URL and precedes with `--`");
+
+        const QString plainUrl = QStringLiteral("https://cdn.example.test/video.mkv?quality=4k");
+        const QStringList plainArgs = buildFor(plainUrl);
+        expect(plainArgs.size() >= 2
+                   && plainArgs.at(plainArgs.size() - 2) == QStringLiteral("--")
+                   && plainArgs.last() == plainUrl,
+               "DirectHdrLauncher::buildLaunchArgs leaves credential-free https:// URL intact after `--`");
+    }
+
+    // Empty and NUL-containing targets are rejected cleanly
+    {
+        expect(!L::isValidLaunchTarget(QString())
+                   && buildFor(QString()).isEmpty(),
+               "DirectHdrLauncher rejects empty media target");
+
+        const QString embeddedNul = QStringLiteral("/movies/clip") + QChar(0) + QStringLiteral(".mkv");
+        expect(!L::isValidLaunchTarget(embeddedNul)
+                   && buildFor(embeddedNul).isEmpty(),
+               "DirectHdrLauncher rejects media target containing embedded NUL byte");
+
+        const QString leadingNul = QString(QChar(0)) + QStringLiteral("--script=/tmp/test.lua");
+        expect(!L::isValidLaunchTarget(leadingNul)
+                   && buildFor(leadingNul).isEmpty(),
+               "DirectHdrLauncher rejects media target starting with NUL byte");
+    }
+}
+
 void testPipeWireBs1770Lufs() {
     auto genStereoSine = [](double freqHz, double sampleRate, double amp, int durationMs) {
         const int frames = static_cast<int>(sampleRate * durationMs / 1000.0);
@@ -2282,6 +2360,99 @@ void testPipeWireDeferredAsyncProbing() {
     expect(true, "PipeWireController destructor cleanly cancels/detaches in-flight async probe");
 }
 
+void testTicketAudioPlayerLazyBackendInit() {
+    TicketAudioPlayer audio(nullptr);
+
+    expect(audio.findChild<QMediaPlayer *>() == nullptr &&
+               audio.findChild<QAudioOutput *>() == nullptr &&
+               audio.findChild<QTimer *>() == nullptr,
+           "TicketAudioPlayer constructor defers QMediaPlayer, QAudioOutput, and visualizer QTimer allocation");
+    expect(audio.spectrumBands().size() == TicketAudioPlayer::kSpectrumBands &&
+               !audio.playing() && !audio.hasClip(),
+           "TicketAudioPlayer initializes default spectrumBands and state without allocating QtMultimedia");
+
+    audio.setVolume(0.42);
+    expect(std::abs(audio.volume() - 0.42) < 1e-4 &&
+               audio.findChild<QMediaPlayer *>() == nullptr &&
+               audio.findChild<QAudioOutput *>() == nullptr,
+           "TicketAudioPlayer::setVolume stores volume without allocating QtMultimedia backend");
+
+    audio.stop();
+    audio.seekRatio(0.5);
+    audio.togglePlay();
+    expect(audio.findChild<QMediaPlayer *>() == nullptr &&
+               audio.findChild<QAudioOutput *>() == nullptr &&
+               audio.findChild<QTimer *>() == nullptr,
+           "TicketAudioPlayer::stop, seekRatio, and idle togglePlay keep QtMultimedia backend uninitialized");
+
+    audio.playClip(7, QStringLiteral("Empty"), QStringLiteral("   "), 0.0, {});
+    expect(audio.findChild<QMediaPlayer *>() == nullptr &&
+               !audio.hasClip() && !audio.audioError().isEmpty(),
+           "TicketAudioPlayer::playClip rejects empty path without allocating QtMultimedia backend");
+
+    QTemporaryDir tmpDir;
+    expect(tmpDir.isValid(), "TicketAudioPlayer test has a temporary directory");
+    const QString missingPath = tmpDir.filePath(QStringLiteral("missing_ticket_clip.wav"));
+    audio.playClip(8, QStringLiteral("Missing"), missingPath, 12.0, {0.2, 0.8});
+    expect(audio.findChild<QMediaPlayer *>() == nullptr &&
+               audio.findChild<QAudioOutput *>() == nullptr &&
+               !audio.hasClip() && !audio.audioError().isEmpty(),
+           "TicketAudioPlayer::playClip rejects missing file without allocating QtMultimedia backend");
+
+    // Write a minimal valid 44-byte silent PCM WAV header + 1600 bytes (~0.02s @ 44.1kHz mono 16-bit)
+    const QString wavPath = tmpDir.filePath(QStringLiteral("valid_ticket_clip.wav"));
+    {
+        QFile wav(wavPath);
+        expect(wav.open(QIODevice::WriteOnly), "TicketAudioPlayer test creates valid local WAV clip");
+        const quint32 dataSize = 1600;
+        const quint32 riffSize = 36 + dataSize;
+        QByteArray header;
+        header.reserve(44);
+        auto appendU16 = [&header](quint16 v) {
+            header.append(static_cast<char>(v & 0xff));
+            header.append(static_cast<char>((v >> 8) & 0xff));
+        };
+        auto appendU32 = [&header](quint32 v) {
+            header.append(static_cast<char>(v & 0xff));
+            header.append(static_cast<char>((v >> 8) & 0xff));
+            header.append(static_cast<char>((v >> 16) & 0xff));
+            header.append(static_cast<char>((v >> 24) & 0xff));
+        };
+        header.append("RIFF", 4);
+        appendU32(riffSize);
+        header.append("WAVE", 4);
+        header.append("fmt ", 4);
+        appendU32(16);        // PCM chunk size
+        appendU16(1);         // PCM format
+        appendU16(1);         // 1 channel
+        appendU32(44100);     // sample rate
+        appendU32(44100 * 2); // byte rate
+        appendU16(2);         // block align
+        appendU16(16);        // bits per sample
+        header.append("data", 4);
+        appendU32(dataSize);
+        wav.write(header);
+        wav.write(QByteArray(static_cast<int>(dataSize), '\0'));
+        wav.close();
+    }
+
+    audio.playClip(9, QStringLiteral("Valid Clip"), wavPath, 5.0, {0.3, 0.7});
+    auto *mediaPlayer = audio.findChild<QMediaPlayer *>();
+    auto *audioOutput = audio.findChild<QAudioOutput *>();
+    auto *vizTimer = audio.findChild<QTimer *>();
+    expect(mediaPlayer != nullptr && audioOutput != nullptr && vizTimer != nullptr,
+           "TicketAudioPlayer::playClip initializes QMediaPlayer, QAudioOutput, and visualizer QTimer on valid file");
+    expect(audio.hasClip() && audio.sourceTicketId() == 9 &&
+               audio.clipTitle() == QStringLiteral("Valid Clip"),
+           "TicketAudioPlayer::playClip updates clip metadata on valid file");
+    expect(audioOutput != nullptr && std::abs(static_cast<double>(audioOutput->volume()) - 0.42) < 1e-3,
+           "TicketAudioPlayer restores previously stored m_volume to QAudioOutput upon lazy initialization");
+
+    audio.stop();
+    expect(!audio.playing() && !audio.hasClip() && !vizTimer->isActive(),
+           "TicketAudioPlayer::stop cleanly resets state and stops visualizer timer after backend initialization");
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -2303,10 +2474,12 @@ int main(int argc, char *argv[]) {
     testDisplayColorProbe();
     testVulkanTelemetryVramMath();
     testDirectHdrInterpolationFallback();
+    testDirectHdrLaunchArgsArgumentInjection();
     testPipeWireBs1770Lufs();
     testPipeWireDeferredAsyncProbing();
     testBatch6ThumbDrainAtomicSortPreParseDropAndHwdec();
     testBatch7LinuxEcosystemP2();
     testBatch8P3ReadBufferBurstAndSubtitleBgBox();
+    testTicketAudioPlayerLazyBackendInit();
     return g_failures == 0 ? 0 : 1;
 }
