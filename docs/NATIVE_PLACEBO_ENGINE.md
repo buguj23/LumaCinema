@@ -379,3 +379,37 @@ zero-copy and movie-performance claims remain unverified.
   scanout, Dolby Vision RPU/FEL, native hardware zero-copy decode, `aarch64`
   packaging, and deep audiophile DAC/exclusive qualification remain explicitly
   out of scope for this milestone.
+
+## HDR10/HLG live color controls, Dolby Vision fallback & clean native-OFF (`84c4692..8078cc4`, 2026-12-31)
+
+- **Live HDR10 (PQ) & HLG tone/gamut pixel regressions (`luma_native_color_controls`)**:
+  `tests/native_color_controls.py` runs the production player in isolated Xvfb
+  on self-generated 10-bit BT.2020/PQ and BT.2020/HLG FFV1 color-bar fixtures
+  (with explicit FFmpeg `setparams` color tags and 600 ms baseline stability
+  checking), asserts live `spline` vs `bt2390` grayscale differences, gamut
+  saturation differences with neutral preservation, monotonic HLG grayscale
+  distinct from PQ under identical settings, and pixel return to baseline, while
+  matching screenshots against applied scene-graph settings revisions (`samples.jsonl`
+  and screenshots retained across Fast and Cross-Distro CI).
+- **End-to-end color, decoder & engine diagnostics**:
+  - `video.nativeEngine.playback.sourceColor`: stream-level primaries/transfer/matrix/range read by FFmpeg.
+  - `video.nativeEngine.playback.videoDecoder`: opened FFmpeg decoder name, configured software mode, and advertised hardware configs (advertised configs do not claim active hardware decode).
+  - `video.nativeEngine.renderSettings.sceneGraphFrameColor`: exact FFmpeg frame color tags for the texture confirmed by Qt's scene graph (preserved across Vulkan backpressure reuse, cleared on failure/invalidation/generation change).
+  - `video.nativeEngine.renderSettings.sceneGraphEngine`: confirmed scene-graph engine identity (`libplacebo_vulkan` / `libplacebo_opengl`).
+  - General color diagnostics report `Rec.709 / BT.1886` rendering target when native runs without ICC, preserving probed panel gamut; `SettingsView.qml` displays distinct source (PQ/HLG) vs composed SDR output lines and hides them on mpv fallback.
+- **Dolby Vision frame-level fallback (`04d259c`)**: `NativeMediaDecoder` checks
+  FFmpeg frame-level Dolby Vision RPU / parsed metadata before publishing frames
+  and triggers diagnosed mpv fallback even if container/stream headers omit DV.
+- **Hardware Vulkan HDR10 HIL probe (`65a017d`..`de403b8`)**:
+  `scripts/luma-hil-check.sh --check-native-hdr [--native-hdr-media <file>]`
+  verifies hardware discrete/integrated Vulkan GPU (recording device UUID),
+  >=10-bit BT.2020/PQ stream + presented frame tags, `sceneGraphEngine == libplacebo_vulkan`,
+  and the Rec.709/BT.1886/100 nits SDR output contract.
+- **Clean native-OFF CI without native media dev packages (`1934a66`)**:
+  `.github/scripts/stage-ubuntu-libmpv.sh` stages only `libmpv2` + extracted
+  public `libmpv-dev` headers so `cpp-native-off` verifies `libplacebo-dev`,
+  `libav*-dev`, and `libass-dev` are absent before configuring (passed on
+  `1934a66`/`ea5660e`; note a link regression introduced in `5b2cabc` where
+  inline `NativeVideoBridge::renderSettingsDiagnostics()` calls out-of-line
+  `NativeFrameColor::diagnostics()` when native sources are excluded — tracked
+  in `docs/HANDOFF_2026-12-30.md`).

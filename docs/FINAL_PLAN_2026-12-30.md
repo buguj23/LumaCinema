@@ -1,4 +1,17 @@
-# LumaCinema 最终完整体路线与仓库审计（2026-12-30）
+# LumaCinema 最终完整体路线与仓库审计（2026-12-31 同步）
+
+## 2026-12-31 11:30 CST 审计检查点（HEAD `8078cc4`，+29 云端提交）
+
+继 `110284a`（4/4 CI 全绿）之后，云端 `0df1ab6..8078cc4` 推进了 **HDR10/HLG 实时色彩像素回归、Dolby Vision 帧级回退、彻底无 native 开发包的 Native-OFF CI、AppImage 媒体库溯源/动态覆盖/源码包归档、以及私有 Qt 6.7.3 + ICU 73.2 许可记录**。当前 `8078cc4` 云端 CI 为 **2 绿 2 红**（Headless `52865876393` 9/9 通过、Cross-Distro `52865876417` 4/4 通过；Fast `52865876398` 仅 Native-OFF 链接回归、Packaging `52865876433` 仅 AppImage ICU 74 共存校验失败，两处根因均已定位，详见 [`docs/HANDOFF_2026-12-30.md`](HANDOFF_2026-12-30.md)）。
+
+| 审计项 | `8078cc4` 最新落地证据 | 仍待验收 / 当前阻塞 |
+| --- | --- | --- |
+| P1-01 回退可靠性 | `110284a` 4 阶段回退竞态全绿；`04d259c` 新增 Dolby Vision 帧级 RPU/元数据回退检测。 | 实际 Dolby Vision 片源回归与旧 `libmpv` ArtCNN 复现。 |
+| P1-02、P2-01 色彩与设置 | `0df1ab6`..`b9609cf` 新增 `luma_native_color_controls`（PQ + HLG 实时像素、场景图设置版本同步、流/帧级色彩标签、`videoDecoder`、`sceneGraphEngine`），跨 4 发行版 Cross-Distro (`52865876417`) 全绿；`SettingsView.qml` 区分 HDR 片源与 SDR 输出。 | 真机执行 `luma-hil-check.sh --check-native-hdr` 与物理 HDR 色度计验收。 |
+| P2-02、P2-03 组合 E2E 与真机资源 | 认证双音轨代理回退、QML 鼠标切换在 Fast 双 Qt E2E 持续全绿；`luma-hil-check.sh` 增强本地 HDR10 片源与单轮诊断隔离。 | 4K 长时 soak 与多卡（AMD/Intel/ARM64）真机 HIL。 |
+| P2-04、P2-07 无依赖 Native-OFF CI | `1934a66` 引入 `.github/scripts/stage-ubuntu-libmpv.sh`，已实证**无 `libplacebo-dev`/`libav*-dev`/`libass-dev`** 下的完整构建、CTest、ELF 零依赖与 `--self-test`（`1934a66`/`ea5660e` 全绿）。 | **阻塞**：`5b2cabc` 引入的 `NativeFrameColor::diagnostics()` 跨单元链接回归导致 `8078cc4` Native-OFF 构建失败，需加 `#if LUMA_HAS_NATIVE_PLACEBO` 守卫修复。 |
+| P2-05 逐包合规与对应源码 | `docs/LICENSING_AND_COMPLIANCE.md` 同步完成；AppImage 新增 `media-provenance.py`、`check-mpv-override.sh`、`archive-media-source.py`（源码包随 tag 发布）；Ubuntu 24.04 `.deb` 与 AppImage 新增 `qt-sdk-source.py` 与 `ICU-73.2-LICENSE.txt`（Ubuntu `.deb` 已过）。 | **阻塞**：`8078cc4` `qt-sdk-source.py` 在 AppImage `usr/lib` 遇到 Ubuntu 传递拷贝的 `libicu*.so.74` 报错；此外 Qt SDK 构建材料、其余传递库、CamillaDSP 对应源与 `PKGBUILD` SHA256 钉定（P3-03）仍为发 tag 前审阅项。 |
+| P2-06、P2-08 输出契约与 UI | UI 明确区分 PQ/HLG 片源与 Rec.709/BT.1886/100 nits SDR 合成输出；`cliOverride` 与鼠标持久化全绿。 | 物理 HDR 扫描输出、硬件零拷贝解码、阶段 8 生态与阶段 9 音频深水区保持单列非目标。 |
 
 ## P2-04 无 native 开发包的 CI 构建
 

@@ -168,11 +168,13 @@ audio tuning is deferred, not silently claimed complete.
   `VideoViewportItem` implements `IVideoSurfaceHost`. `MpvVideoEngine`,
   `PlaceboCinemaEngine` and `SubsurfaceDirectHost` above are historical design
   names. The native FFmpeg/libplacebo decoder, GL/Vulkan Qt surface, bounded
-  scheduling/ordinary PCM and actual opt-in surface capability probe are
-  implemented. Application selection/proxy/fallback integration is still open;
-  mpv remains the default. Native output is Rec.709/BT.1886/100 nits SDR, with
-  real HDR10/HLG tone mapping, not physical HDR, Dolby Vision P7 FEL/RPU or
-  hardware decode/scanout zero-copy. See NATIVE_PLACEBO_ENGINE.md for evidence.
+  scheduling/ordinary PCM, runtime surface probe, controller selection,
+  authenticated hub proxy integration, persisted default-off QML switch, and
+  entry-scoped mpv fallback are implemented; mpv remains the default. Native
+  output is Rec.709/BT.1886/100 nits SDR via CPU decode, with verified live
+  HDR10 (PQ) and HLG tone/gamut mapping and Dolby Vision frame-level fallback,
+  not physical HDR scanout, Dolby Vision P7 FEL/RPU, or hardware decode/scanout
+  zero-copy. See [NATIVE_PLACEBO_ENGINE.md](NATIVE_PLACEBO_ENGINE.md) for evidence.
 - [mpv #18343](https://github.com/mpv-player/mpv/issues/18343) is closed
   `not_planned`; [PR #16818](https://github.com/mpv-player/mpv/pull/16818)
   is **closed unmerged** as of 2026-11-22. Stock caller-owned libmpv render API
@@ -184,10 +186,39 @@ audio tuning is deferred, not silently claimed complete.
 - Diagnostic schema v1 adds `capabilities` with available/selected/active/reason.
   Shared DMA-BUF frames, compositor direct scanout, HDR output transfer and WSI
   explicit sync are separate facts. Native capability probing is distinct from
-  requested selection and successful texture-ready playback; application
-  diagnostics must use those real fields when controller selection is wired.
+  requested selection and successful texture-ready playback; runtime diagnostics
+  also report `sourceColor`, `videoDecoder`, `sceneGraphFrameColor`, and
+  `sceneGraphEngine`.
 - Reference designs/licenses are recorded in
-  [REFERENCES_BOTTOM_LAYER.md](REFERENCES_BOTTOM_LAYER.md); actual benchmark
-  scope and cloud status are in
-  [FRAMEWORK_PROGRESS_2026-12-30.md](FRAMEWORK_PROGRESS_2026-12-30.md). Historical
-  GPU/workstation measurements do not certify this constrained cloud host.
+  [REFERENCES_BOTTOM_LAYER.md](REFERENCES_BOTTOM_LAYER.md) and
+  [LICENSING_AND_COMPLIANCE.md](LICENSING_AND_COMPLIANCE.md); live CI/HIL
+  status is tracked in [HANDOFF_2026-12-30.md](HANDOFF_2026-12-30.md) and
+  [FINAL_PLAN_2026-12-30.md](FINAL_PLAN_2026-12-30.md) (historical framework
+  microbenchmarks are archived in
+  [FRAMEWORK_PROGRESS_2026-12-30.md](FRAMEWORK_PROGRESS_2026-12-30.md)).
+
+## 10. HDR-01 Integration, Color Controls & Provenance Amendment (2026-12-31)
+
+- **Native Controller, Fallback & PipeWire Hardening**: `MpvPlayerNative` uses
+  entry-scoped `activeFallbackEntry` suppression, preserves `--native-video-engine`
+  CLI opt-in (`cliOverride`) across Hub restores, and routes unsupported shader,
+  tone, or PipeWire DSP/exclusive/passthrough settings through
+  `deferNativeUnsupported`. `NativeAudioOutput` adds a 300 ms `pw_loop_add_timer`
+  grace debounce for transient WirePlumber `STREAMING -> PAUSED -> STREAMING`
+  relinks while failing promptly on permanent route loss or `onGlobalRemoved`.
+- **HDR10/HLG Pixel Verification & Dolby Vision Fallback**:
+  `tests/native_color_controls.py` (`luma_native_color_controls`) verifies live
+  PQ and HLG tone/gamut mapping pixels against applied scene-graph settings
+  revisions. `NativeMediaDecoder` checks frame-level Dolby Vision RPU/metadata
+  and triggers diagnosed mpv fallback even when container headers omit DV tags.
+  `scripts/luma-hil-check.sh --check-native-hdr [--native-hdr-media <file>]`
+  validates real discrete/integrated Vulkan GPU native HDR10-to-SDR playback.
+- **Native-OFF Isolation & Packaging Provenance**:
+  `.github/scripts/stage-ubuntu-libmpv.sh` verifies `ENABLE_NATIVE_PLACEBO_ENGINE=OFF`
+  without native media development packages present, plus `readelf -d` zero
+  native `DT_NEEDED` linkage. AppImage builds record Ubuntu media package
+  provenance (`packaging/appimage/media-provenance.py`), test `LD_LIBRARY_PATH`
+  `libmpv` replacement (`packaging/appimage/check-mpv-override.sh`), and archive
+  SHA-256-verified Ubuntu source packages (`packaging/appimage/archive-media-source.py`).
+  Ubuntu 24.04 `.deb` and AppImage also embed Qt 6.7.3 + ICU 73.2 source and
+  license records (`packaging/ci/qt-sdk-source.py`).

@@ -1,5 +1,15 @@
 # Bottom-layer framework verification
 
+> **Status note (2026-12-31)**: This document is the archived 2026-12-30
+> framework-phase verification log (`dc656dd` → `bb20b73`). Subsequent HDR-01
+> native engine integration, live HDR10/HLG color controls, Dolby Vision
+> fallback, native-OFF isolation, packaging provenance/Qt-SDK/ICU compliance,
+> and current HEAD (`8078cc4`) CI status are tracked in
+> [`HANDOFF_2026-12-30.md`](HANDOFF_2026-12-30.md),
+> [`FINAL_PLAN_2026-12-30.md`](FINAL_PLAN_2026-12-30.md),
+> [`NATIVE_PLACEBO_ENGINE.md`](NATIVE_PLACEBO_ENGINE.md), and
+> [`LICENSING_AND_COMPLIANCE.md`](LICENSING_AND_COMPLIANCE.md).
+
 ## Cloud continuation and current mandate (December 30)
 
 The user resumed cloud development and explicitly requests an experimental native

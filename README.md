@@ -7,22 +7,13 @@ LumaCinema pairs a darkroom and ivory gallery interface (**「光影暗房 · Ci
 
 ## Bottom-Layer Refactor Branch
 
-The current branch prioritizes the capability-driven framework, real engine/surface
-interfaces, bounded frame/cache processing and evidence-based diagnostics.
-`VideoViewportItem` uses a direct Qt scene-graph node and a three-slot interop ring;
-stock embedded libmpv is still an OpenGL renderer, not a native Vulkan/libplacebo
-engine. External mpv remains the default HDR alternative. The native FFmpeg/libplacebo
-decoder, GL/Vulkan surface, scheduling/ordinary PCM and real runtime surface probe
-are implemented modules; application selection/fallback E2E is still open, with mpv
-unchanged by default. Native output currently tone-maps HDR10/HLG to Rec.709 SDR;
-physical HDR/subsurface, extended audio tuning and lyrics remain future milestones.
-See [native engine boundaries](docs/NATIVE_PLACEBO_ENGINE.md). Native packages bundle a separately licensed managed
-CamillaDSP companion; Flatpak and AppImage are secondary tracks. See the
-[ADR](docs/ARCHITECTURE_BOTTOM_LAYER.md),
-[reference/license matrix](docs/REFERENCES_BOTTOM_LAYER.md) and
-[current measurements and verification](docs/FRAMEWORK_PROGRESS_2026-12-30.md).
-The v0.7.0 highlights below describe historical functionality, not cloud/HIL
-certification for the current branch.
+The current branch (`refactor/bottom-layer-v2`) prioritizes the capability-driven framework, real `IVideoEngine` / `IVideoSurfaceHost` seams, bounded frame/cache processing, auditable packaging/licensing, and evidence-based diagnostics:
+
+- **Default playback path (`libmpv` + Direct HDR + Rust `luma-hub`)**: Unchanged by default. `VideoViewportItem` renders via a direct Qt scene-graph node and interop ring; embedded `libmpv` remains an OpenGL renderer, while external `mpv` (`gpu-next` / `libplacebo`) remains the default HDR path.
+- **Experimental native FFmpeg / `libplacebo` engine (HDR-01, default OFF)**: Implemented and wired end-to-end behind `IVideoEngine` (`--native-video-engine`, `LUMA_NATIVE_VIDEO_ENGINE=1`, or persisted QML settings toggle with reversible UI). Includes bounded decoded-frame and PipeWire PCM queues, entry-scoped mpv fallback recovery, live HDR10 (PQ) & HLG tone/gamut mapping pixel regressions (`luma_native_color_controls`), Dolby Vision frame-level metadata fallback, per-frame/decoder diagnostics (`sourceColor`, `videoDecoder`, `sceneGraphFrameColor`, `sceneGraphEngine`), authenticated hub proxy switching, and hardware Vulkan HIL probes (`scripts/luma-hil-check.sh --check-native-hdr`). Current native output is **Rec.709 / BT.1886 / 100 nits SDR via CPU decode** — physical HDR scanout, Dolby Vision P7 FEL/RPU, native hardware zero-copy decode, Luma-owned Wayland subsurface, extended audio deep-dive (Phase 9), and extended network/lyrics ecosystem (Phase 8) remain separate future milestones. See [native engine boundaries](docs/NATIVE_PLACEBO_ENGINE.md).
+- **Packaging, CI & Compliance**: Native distro packages (Debian 13 / Ubuntu 24.04 `.deb`, Fedora 42 / openSUSE `.rpm`, Arch `.pkg.tar.zst`) are the primary distribution track and bundle a separately licensed managed `CamillaDSP` companion; Flatpak and Portable AppImage (with Ubuntu media provenance, verified `LD_LIBRARY_PATH` `libmpv` override, matching Ubuntu media source archives, and private Qt 6.7.3 / ICU 73.2 source & license records) are secondary tracks. Native-OFF CI builds cleanly without native media development packages (`.github/scripts/stage-ubuntu-libmpv.sh`). See [per-package licensing & compliance](docs/LICENSING_AND_COMPLIANCE.md), [ADR-001/002](docs/ARCHITECTURE_BOTTOM_LAYER.md), [reference matrix](docs/REFERENCES_BOTTOM_LAYER.md), [live handoff](docs/HANDOFF_2026-12-30.md), and [roadmap/audit](docs/FINAL_PLAN_2026-12-30.md).
+
+The v0.7.0 highlights below describe baseline application features rather than blanket hardware/HDR certification for the refactor branch.
 
 ## Highlights in v0.7.0
 
@@ -45,8 +36,9 @@ certification for the current branch.
 
 ## Licensing
 
-- LumaCinema's own source code is licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
-- Bundled third-party GLSL shader presets under [`shaders/presets/`](shaders/presets/UPSTREAM_LICENSES.md) retain their upstream **MIT** and **LGPL-3.0-or-later** licenses; the full LGPLv3 text is included in [`LICENSES/LGPL-3.0-or-later.txt`](LICENSES/LGPL-3.0-or-later.txt).
+- LumaCinema's own C++/Rust/QML source code is licensed under the **MIT License** (see [`LICENSE`](LICENSE)); combined binary distributions are **never** MIT-only and inherit the terms of their linked/bundled components.
+- Bundled third-party GLSL shader presets under [`shaders/presets/`](shaders/presets/UPSTREAM_LICENSES.md) retain their upstream **MIT** and **LGPL-3.0-or-later** licenses (`LICENSES/LGPL-3.0-or-later.txt`).
+- When `ENABLE_NATIVE_PLACEBO_ENGINE=ON`, the isolated libav interop helper (`libluma-placebo-libav.so.1`) and `libplacebo` are **LGPL-2.1-or-later** (`LICENSES/LGPL-2.1-or-later.txt`); bundled `CamillaDSP` is **MPL-2.0 + GPL-3.0-or-later**; private Qt 6.7.3 builds include Qt **LGPL-3.0-or-later** and **ICU 73.2** (`LICENSES/THIRD_PARTY/ICU-73.2-LICENSE.txt`). See [`docs/LICENSING_AND_COMPLIANCE.md`](docs/LICENSING_AND_COMPLIANCE.md) for the complete per-package inventory and corresponding-source rules.
 
 ## Linux Build & Runtime Dependencies
 

@@ -23,8 +23,8 @@ distinct from the existence of code.
 | Project / primary source | License boundary | Activity observed | Design worth learning | LumaCinema landing point | Status |
 |---|---|---|---|---|---|
 | [mpv/libmpv](https://github.com/mpv-player/mpv), [Copyright](https://github.com/mpv-player/mpv/blob/master/Copyright) | Default GPL-2.0-or-later; LGPL-2.1-or-later build is conditional, not achieved merely by a flag | 2026-12-29 | Explicit engine/render API boundary, property observation, decode fallback, ASS/subtitles, profile-driven options | `IVideoEngine`, `MpvPlayerController`, `VideoViewportItem`, `DecodePolicyEngine`, external IPC | Wired; legacy embedded GL boundary retained |
-| [libplacebo](https://github.com/haasn/libplacebo) | LGPL-2.1-or-later | 2026-12-29 | GPU resource lifetime, frame queue, high precision, metadata-driven HDR/tone/gamut mapping | Future native engine behind `IVideoEngine`; existing external `gpu-next` | External wired; native reserved |
-| [FFmpeg](https://github.com/FFmpeg/FFmpeg/blob/master/LICENSE.md) | LGPL-2.1-or-later by default; optional GPL/version-3/nonfree components change redistribution | 2026-12-29 | Demux/decode separation, AVHWFramesContext, bounded send/receive, timestamps and side data | libmpv decode; hub real extraction; future native engine | Wired indirectly; custom native decode reserved |
+| [libplacebo](https://github.com/haasn/libplacebo) | LGPL-2.1-or-later | 2026-12-29 | GPU resource lifetime, frame queue, high precision, metadata-driven HDR/tone/gamut mapping | External `gpu-next` (default HDR) + experimental default-off `NativePlaceboRenderer` / `libluma-placebo-libav.so.1` behind `IVideoEngine` | External wired; experimental native wired (Rec.709 SDR); physical HDR/subsurface reserved |
+| [FFmpeg](https://github.com/FFmpeg/FFmpeg/blob/master/LICENSE.md) | LGPL-2.1-or-later by default; optional GPL/version-3/nonfree components change redistribution | 2026-12-29 | Demux/decode separation, AVHWFramesContext, bounded send/receive, timestamps and side data | libmpv decode; hub real extraction; experimental default-off `NativeMediaDecoder` (CPU decode + DV frame fallback) | Wired; native hardware zero-copy decode reserved |
 | [VLC/libVLC](https://github.com/videolan/vlc) | VLC GPL-2.0-or-later; libVLC/library modules have separate LGPL notices | 2026-12-29 | Module capability ranking, stream/demux/decoder separation, clock and output ownership | Capability ladder and extension/configuration boundary; no VLC source copying | Design reference |
 | [Kodi](https://github.com/xbmc/xbmc) | GPL-2.0-or-later plus component notices | 2026-12-29 | Player-core boundary, NFO metadata, add-on manifests, audio/video clock control | Existing NFO scanner; future signed/permissioned provider manifests | NFO wired; add-ons reserved |
 | [Jellyfin Desktop](https://github.com/jellyfin/jellyfin-desktop) | GPL-2.0-or-later | 2026-12-20 | Server/client separation, direct play, reconnect and backend-specific playback | `providers/jellyfin_emby.rs`, hub stream proxy and authenticated VFS | Browse/stream wired; progress/subtitle parity pending |
@@ -101,8 +101,12 @@ distinct from the existence of code.
 - Typed schema v1 settings/profile RPCs and declarative GPU shader manifests are
   wired; executable/provider add-ons, signing and isolation are not implemented.
   See [CONFIGURATION_EXTENSIONS.md](CONFIGURATION_EXTENSIONS.md).
-- Native `PlaceboCinemaEngine` and Luma-owned subsurface only after real decode,
-  subtitle, clock, GPU-device and protocol-ownership tests; no fabricated placeholder.
+- Experimental in-process `NativeVideoEngine` (FFmpeg CPU decode + `libplacebo`
+  Rec.709 SDR tone-mapping + PipeWire PCM + mpv fallback) is now implemented and
+  default-off; Luma-owned Wayland subsurface, physical HDR scanout, Dolby Vision
+  P7 FEL/RPU, and native hardware zero-copy decode remain future milestones (see
+  [NATIVE_PLACEBO_ENGINE.md](NATIVE_PLACEBO_ENGINE.md) and
+  [LICENSING_AND_COMPLIANCE.md](LICENSING_AND_COMPLIANCE.md)).
 - Navidrome/OpenSubsonic provider, server progress/subtitle synchronization,
   protocol-aware SMB/NFS/SFTP delegation and independent lyric animation model.
 - Physical AMD/Intel/NVIDIA/ARM HIL: zero-copy, HDR/color, refresh, power, DAC/DSD
