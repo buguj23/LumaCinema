@@ -2490,6 +2490,31 @@ void testVulkanWsiValidationAndFallbackGuards() {
                    && hybridEval.candidateInteropExtensions.contains("VK_KHR_external_memory_fd"),
                "Hybrid-GPU evaluation skips broken Intel WSI candidate and selects healthy NVIDIA GPU");
     }
+    {
+        // Regression (#23): driver passes capability/format/mode queries but vkCreateSwapchainKHR returns -1
+        auto failingSwapchainIntel = makeHealthyCandidate(QStringLiteral("Intel Graphics (RPL-S)"),
+                                                            VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        failingSwapchainIntel.swapchainCreationAttempted = true;
+        failingSwapchainIntel.swapchainCreationSucceeded = false;
+        failingSwapchainIntel.swapchainCreateResult = -1;
+        const auto autoFail = evaluateVulkanWsiCandidates({failingSwapchainIntel}, false);
+        const auto explicitFail = evaluateVulkanWsiCandidates({failingSwapchainIntel}, true);
+        expect(!autoFail.usable && autoFail.reason.contains(QStringLiteral("vkCreateSwapchainKHR"))
+                   && autoFail.reason.contains(QStringLiteral("-1")),
+               "Auto Vulkan rejects candidate whose probe vkCreateSwapchainKHR fails");
+        expect(!explicitFail.usable && explicitFail.reason.contains(QStringLiteral("vkCreateSwapchainKHR")),
+               "Explicit Vulkan rejects candidate whose probe vkCreateSwapchainKHR fails");
+
+        auto healthyNvidia = makeHealthyCandidate(QStringLiteral("NVIDIA RTX 4060 Laptop"),
+                                                  VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+        healthyNvidia.swapchainCreationAttempted = true;
+        healthyNvidia.swapchainCreationSucceeded = true;
+        healthyNvidia.swapchainCreateResult = VK_SUCCESS;
+        const auto hybridFallback = evaluateVulkanWsiCandidates({failingSwapchainIntel, healthyNvidia}, false);
+        expect(hybridFallback.usable
+                   && hybridFallback.selectedDeviceName == QStringLiteral("NVIDIA RTX 4060 Laptop"),
+               "Hybrid-GPU evaluation skips vkCreateSwapchainKHR-failing Intel GPU and picks healthy NVIDIA GPU");
+    }
 
     // 4. Single-retry sceneGraphError fallback guard
     expect(SceneGraphErrorFallbackGuard::shouldRetryWithOpenGl(true, false, QString()),
