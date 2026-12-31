@@ -710,6 +710,42 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME luma_unit_tests COMMAND luma_unit_tests)
 
+    add_executable(luma_mpv_controller_tests
+        tests/mpv_controller_tests.cpp
+        src/core/DisplayColorProbe.hpp
+        src/core/DisplayColorProbe.cpp
+        src/core/WaylandNativeBridge.hpp
+        src/core/WaylandNativeBridge.cpp
+        src/ipc/HubClient.hpp
+        src/ipc/HubClient.cpp
+        src/ipc/HubClientLibrary.cpp
+        src/gpu/VulkanTelemetry.hpp
+        src/gpu/VulkanTelemetry.cpp
+        src/gpu/VulkanRingInterop.hpp
+        src/gpu/VulkanRingInterop.cpp
+        src/display/VideoViewportItem.hpp
+        src/display/VideoViewportItem.cpp
+        src/backend/DirectHdrLauncher.hpp
+        src/backend/DirectHdrLauncher.cpp
+        src/backend/MpvPlayerController.hpp
+        src/backend/MpvPlayerController.cpp
+        src/backend/MpvPlayerNative.hpp
+        src/backend/MpvPlayerNative.cpp
+        src/audio/PipeWireController.hpp
+        src/audio/PipeWireController.cpp
+    )
+    target_link_libraries(luma_mpv_controller_tests PRIVATE
+        luma-core Qt6::OpenGL Qt6::GuiPrivate ${LUMA_EGL_LIBRARY} ${LUMA_GL_LIBRARY})
+    target_compile_options(luma_mpv_controller_tests PRIVATE
+        -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+    if(LUMA_SANITIZER_FLAGS)
+        target_link_options(luma_mpv_controller_tests PRIVATE ${LUMA_SANITIZER_FLAGS})
+    endif()
+    add_test(NAME luma_mpv_controller_tests COMMAND luma_mpv_controller_tests)
+    set_tests_properties(luma_mpv_controller_tests PROPERTIES
+                         TIMEOUT 60
+                         ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
     add_executable(luma_bottom_layer_tests
         tests/bottom_layer_tests.cpp
         src/core/DisplayColorProbe.hpp
