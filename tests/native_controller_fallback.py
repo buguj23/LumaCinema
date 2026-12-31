@@ -248,6 +248,11 @@ def main() -> int:
             # Phase 2: Runtime PipeWire DSP change (Night Mode) during active native playback
             # must trigger clean ordered fallback to mpv (never silently ignored).
             call("player_command", {"action": "stop"})
+            stopped_after_phase1 = pipeline()["video"]["nativeEngine"]
+            if stopped_after_phase1.get("fallbackReason", "") != "":
+                raise AssertionError(
+                    f"Expected fallbackReason to clear on stop() after Phase 1, got: {stopped_after_phase1}"
+                )
             call("player_command", {"action": "set_speed", "value": 1.0})
             call("player_command", {"action": "set_aspect_mode", "mode": "auto"})
             call("player_command", {"action": "set_sub_font", "value": "Noto Sans CJK SC"})
@@ -321,6 +326,12 @@ def main() -> int:
                 if "Profile 7" not in dovi_p7_fallback_reason:
                     raise AssertionError(
                         f"Expected Profile 7 fallback reason, got: {p7_recovered['pipeline']['video']['nativeEngine']}"
+                    )
+                call("player_command", {"action": "stop"})
+                stopped_after_p7 = pipeline()["video"]["nativeEngine"]
+                if stopped_after_p7.get("fallbackReason", "") != "":
+                    raise AssertionError(
+                        f"Expected Profile 7 fallbackReason to clear on stop(), got: {stopped_after_p7}"
                     )
 
             print(json.dumps({

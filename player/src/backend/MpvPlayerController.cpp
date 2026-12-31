@@ -1246,7 +1246,6 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
     flushProgress();
     clearPreQueuedEntries(false);
     cancelNativePlayback();
-    m_native->fallbackReason.clear();
     m_native->fallbackAudio = m_native->fallbackSubtitle = -2;
     if (m_directHdrActive) {
         stopDirectPlayback();

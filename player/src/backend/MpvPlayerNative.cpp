@@ -279,6 +279,7 @@ void MpvPlayerController::cancelNativePlayback() {
     m_native->startingMpv = false;
     m_native->startSeen = false;
     m_native->activeFallbackEntry = -1;
+    m_native->fallbackReason.clear();
     m_native->deadline.stop();
     if (selected) m_native->suppressMpv = true;
     if (m_viewportItem) m_viewportItem->requestFrameUpdate();
