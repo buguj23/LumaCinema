@@ -66,6 +66,191 @@ Item {
             Theme.customAccentHex = oldCustom
         }
 
+        function test_bento_geometry_tokens_and_legacy_compatibility() {
+            compare(Theme.radiusCanvas, 0)
+            compare(Theme.radiusCard, 8)
+            compare(Theme.radiusNav, 8)
+            compare(Theme.radiusControl, 8)
+            compare(Theme.radiusControlLg, 14)
+            compare(Theme.radiusTile, 22)
+            compare(Theme.radiusSheet, 24)
+            compare(Theme.radiusPill, 999)
+
+            // Theater palette tokens remain 100% immune to light mode
+            const oldDark = Theme.darkMode
+            Theme.darkMode = false
+            compare(Theme.theaterBg, "#050608")
+            compare(Theme.theaterGlassTint, "#eb0d0f14")
+            compare(Theme.theaterGlassSolid, "#090a0d")
+            Theme.darkMode = oldDark
+        }
+
+        function test_oklab_tonal_palette_derivation_and_reduced_motion() {
+            const oldDark = Theme.darkMode
+            const oldReduced = Theme.reducedMotion
+            const oldAmbient = String(Theme.ambientSpillColor)
+            const oldSeed = String(Theme.tonalSeedColor)
+
+            // Snap immediately when reducedMotion is true
+            Theme.reducedMotion = true
+            const seeds = ["#ffffff", "#000000", "#ff0000", "#00ff88", "#3b82f6"]
+            const modes = [true, false]
+
+            for (let m = 0; m < modes.length; ++m) {
+                Theme.darkMode = modes[m]
+                for (let s = 0; s < seeds.length; ++s) {
+                    const hex = seeds[s]
+                    Theme.setAmbientFromHex(hex)
+                    compare(Theme.ambientSpillColor, Qt.color(hex))
+                    compare(Theme.tonalSeedColor, Qt.color(hex))
+
+                    // Verify all 25 M3 Expressive tonal roles are valid opaque colors
+                    const roles = [
+                        Theme.surface, Theme.surfaceDim, Theme.surfaceBright,
+                        Theme.surfaceContainerLowest, Theme.surfaceContainerLow,
+                        Theme.surfaceContainer, Theme.surfaceContainerHigh,
+                        Theme.surfaceContainerHighest, Theme.onSurface, Theme.onSurfaceVariant,
+                        Theme.primary, Theme.onPrimary, Theme.primaryContainer, Theme.onPrimaryContainer,
+                        Theme.secondary, Theme.onSecondary, Theme.secondaryContainer, Theme.onSecondaryContainer,
+                        Theme.tertiary, Theme.onTertiary, Theme.tertiaryContainer, Theme.onTertiaryContainer,
+                        Theme.outline, Theme.outlineVariant, Theme.inverseSurface
+                    ]
+                    compare(roles.length, 25)
+                    for (let r = 0; r < roles.length; ++r) {
+                        verify(roles[r].a >= 0.99, "Role " + r + " should be opaque for seed " + hex)
+                    }
+
+                    // Neutral container chroma must be strictly clamped <= 0.025 in Oklab
+                    const neutralSurfaces = [
+                        Theme.surface, Theme.surfaceDim, Theme.surfaceBright,
+                        Theme.surfaceContainerLowest, Theme.surfaceContainerLow,
+                        Theme.surfaceContainer, Theme.surfaceContainerHigh,
+                        Theme.surfaceContainerHighest
+                    ]
+                    for (let n = 0; n < neutralSurfaces.length; ++n) {
+                        const oklch = Theme.colorToOklch(neutralSurfaces[n])
+                        verify(oklch.C <= 0.0255, "Neutral surface chroma exceeded 0.025: " + oklch.C + " for seed " + hex)
+                    }
+
+                    // Legacy surface aliases stay synchronized with tonal roles
+                    compare(Theme.bgWindow, Theme.surface)
+                    compare(Theme.bgCanvas, Theme.surface)
+                    compare(Theme.bgSidebar, Theme.surfaceContainerLow)
+                    compare(Theme.fieldBg, Theme.surfaceContainer)
+                }
+
+                // Distinct vibrant seeds must produce distinct derived primary tones
+                Theme.setAmbientFromHex("#ff0000")
+                const redPrimary = String(Theme.primary)
+                Theme.setAmbientFromHex("#3b82f6")
+                const bluePrimary = String(Theme.primary)
+                verify(redPrimary !== bluePrimary, "Primary role should adapt to poster seed")
+            }
+
+            // Verify smooth ColorAnimation triggers when reducedMotion is false
+            Theme.darkMode = true
+            Theme.reducedMotion = true
+            Theme.setAmbientFromHex("#ff0000")
+            const startPrimary = String(Theme.primary)
+            Theme.reducedMotion = false
+            Theme.setAmbientFromHex("#3b82f6")
+            // Immediately after seed change with animation enabled, primary has not snapped yet
+            compare(String(Theme.primary), startPrimary, "Animated tonal role should not snap immediately when reducedMotion is false")
+            tryVerify(function() { return String(Theme.primary) !== startPrimary }, Theme.durSlow + 400)
+
+            // Restore state cleanly
+            Theme.reducedMotion = true
+            Theme.darkMode = oldDark
+            Theme.ambientSpillColor = Qt.color(oldAmbient)
+            Theme.tonalSeedColor = Qt.color(oldSeed)
+            Theme.reducedMotion = oldReduced
+        }
+
+        function test_wcag_aa_contrast_across_modes_and_seeds() {
+            const oldDark = Theme.darkMode
+            const oldReduced = Theme.reducedMotion
+            const oldAmbient = String(Theme.ambientSpillColor)
+            const oldSeed = String(Theme.tonalSeedColor)
+
+            Theme.reducedMotion = true
+            const seeds = ["#ffffff", "#000000", "#ff0000", "#00ff88", "#3b82f6"]
+            const modes = [true, false]
+
+            for (let m = 0; m < modes.length; ++m) {
+                Theme.darkMode = modes[m]
+                const modeLabel = Theme.darkMode ? "dark" : "light"
+                for (let s = 0; s < seeds.length; ++s) {
+                    const hex = seeds[s]
+                    Theme.setAmbientFromHex(hex)
+
+                    const surfaces = [
+                        Theme.surface, Theme.surfaceDim, Theme.surfaceBright,
+                        Theme.surfaceContainerLowest, Theme.surfaceContainerLow,
+                        Theme.surfaceContainer, Theme.surfaceContainerHigh,
+                        Theme.surfaceContainerHighest,
+                        Theme.bgWindow, Theme.bgCanvas, Theme.bgSidebar,
+                        Theme.bgRaised, Theme.bgSunken, Theme.fieldBg
+                    ]
+
+                    // Ink1..Ink4 >= 4.5:1 on all surfaces
+                    const inks = [Theme.ink1, Theme.ink2, Theme.ink3, Theme.ink4]
+                    for (let i = 0; i < inks.length; ++i) {
+                        for (let j = 0; j < surfaces.length; ++j) {
+                            const cr = Theme.contrastRatio(inks[i], surfaces[j])
+                            verify(cr >= 4.5, modeLabel + " ink" + (i + 1) + " contrast " + cr + " < 4.5 for seed " + hex)
+                        }
+                    }
+
+                    // brandGold on surfaces >= 4.5:1 and uiAccentFg on brandGold >= 4.5:1
+                    for (let j = 0; j < surfaces.length; ++j) {
+                        const crGold = Theme.contrastRatio(Theme.brandGold, surfaces[j])
+                        verify(crGold >= 4.5, modeLabel + " brandGold contrast " + crGold + " < 4.5 for seed " + hex)
+                    }
+                    const crGoldFg = Theme.contrastRatio(Theme.uiAccentFg, Theme.brandGold)
+                    verify(crGoldFg >= 4.5, modeLabel + " uiAccentFg/brandGold contrast " + crGoldFg + " < 4.5")
+
+                    // emeraldDot on surfaces >= 3.0:1
+                    for (let j = 0; j < surfaces.length; ++j) {
+                        const crDot = Theme.contrastRatio(Theme.emeraldDot, surfaces[j])
+                        verify(crDot >= 3.0, modeLabel + " emeraldDot contrast " + crDot + " < 3.0 for seed " + hex)
+                    }
+
+                    // Semantic badges >= 4.5:1 on all surfaces AND paired onBadge* >= 4.5:1
+                    const badgePairs = [
+                        { name: "4k",    bg: Theme.badge4k,    fg: Theme.onBadge4k },
+                        { name: "Hdr",   bg: Theme.badgeHdr,   fg: Theme.onBadgeHdr },
+                        { name: "Dv",    bg: Theme.badgeDv,    fg: Theme.onBadgeDv },
+                        { name: "Atmos", bg: Theme.badgeAtmos, fg: Theme.onBadgeAtmos },
+                        { name: "Ok",    bg: Theme.badgeOk,    fg: Theme.onBadgeOk },
+                        { name: "Warn",  bg: Theme.badgeWarn,  fg: Theme.onBadgeWarn }
+                    ]
+                    for (let b = 0; b < badgePairs.length; ++b) {
+                        const pairCr = Theme.contrastRatio(badgePairs[b].fg, badgePairs[b].bg)
+                        verify(pairCr >= 4.5, modeLabel + " onBadge" + badgePairs[b].name + " contrast " + pairCr + " < 4.5")
+                        for (let j = 0; j < surfaces.length; ++j) {
+                            const surfCr = Theme.contrastRatio(badgePairs[b].bg, surfaces[j])
+                            verify(surfCr >= 4.5, modeLabel + " badge" + badgePairs[b].name + " surface contrast " + surfCr + " < 4.5 for seed " + hex)
+                        }
+                    }
+
+                    // M3 tonal pairs >= 4.5:1
+                    verify(Theme.contrastRatio(Theme.onSurface, Theme.surface) >= 4.5)
+                    verify(Theme.contrastRatio(Theme.onSurfaceVariant, Theme.surface) >= 4.5)
+                    verify(Theme.contrastRatio(Theme.onPrimary, Theme.primary) >= 4.5)
+                    verify(Theme.contrastRatio(Theme.onPrimaryContainer, Theme.primaryContainer) >= 4.5)
+                    verify(Theme.contrastRatio(Theme.onSecondary, Theme.secondary) >= 4.5)
+                    verify(Theme.contrastRatio(Theme.onSecondaryContainer, Theme.secondaryContainer) >= 4.5)
+                    verify(Theme.contrastRatio(Theme.onTertiary, Theme.tertiary) >= 4.5)
+                    verify(Theme.contrastRatio(Theme.onTertiaryContainer, Theme.tertiaryContainer) >= 4.5)
+                }
+            }
+
+            Theme.darkMode = oldDark
+            Theme.ambientSpillColor = Qt.color(oldAmbient)
+            Theme.tonalSeedColor = Qt.color(oldSeed)
+            Theme.reducedMotion = oldReduced
+        }
+
         function test_glass_island_live_backdrop_gating() {
             const backdrop = createTemporaryObject(backdropComp, host)
             verify(backdrop !== null)
