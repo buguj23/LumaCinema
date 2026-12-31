@@ -634,6 +634,8 @@ signals:
 private slots:
     void drainMpvEvents();
     void applyPipeWireAudioConfig();
+    void onAlsaDevicePauseReleased(int cardIndex);
+    void onAlsaDevicePreempted(int cardIndex);
 
 private:
     void initializeNativePlayback();
@@ -679,6 +681,18 @@ private:
     void loadMediaDirectToMpv(const PlaybackSession::Request &req, bool preciseResume = false, std::optional<bool> paused = {});
     bool resolveSessionStream(const PlaybackSession::Request &req, bool directHdr);
     void stopDirectPlayback(bool waitSynchronously = false);
+    void detachAlsaAudioOutput();
+    void reattachAudioAfterPauseRelease();
+    int resolveNextPreQueueIndex() const;
+    bool canPreQueueIndex(int index,
+                          QString *targetOut,
+                          QString *safePathOut,
+                          QString *titleOut,
+                          int *sourceIdOut,
+                          QStringList *headersOut) const;
+    void syncGaplessPreQueue();
+    void clearPreQueuedEntries(bool clearMpvPlaylist);
+    void commitPreQueuedTransition();
     StreamAudioSpec buildCurrentStreamAudioSpec() const;
     VideoStreamSpec buildCurrentVideoStreamSpec() const;
     ColorPipelineDecision computeColorDecision(bool surfaceSupportsHdr) const;
@@ -830,6 +844,8 @@ private:
     int m_chapterIndex = -1;
     QString m_chapterTitle;
     QString m_activeAudioDevice = QStringLiteral("auto");
+    QString m_appliedMpvAo = QStringLiteral("pipewire,pulse,alsa");
+    bool m_alsaDetachedForPause = false;
     QString m_osdText;
     bool m_autoPlayNext = true;
     bool m_autoPlaySuppressedForCurrent = false;
@@ -838,6 +854,13 @@ private:
     QList<int> m_queueSourceIds;
     QList<QStringList> m_queueHeaders;
     int m_queueIndex = -1;
+    int m_preQueuedQueueIndex = -1;
+    QString m_preQueuedTarget;
+    QString m_preQueuedSafePath;
+    QString m_preQueuedTitle;
+    int m_preQueuedSourceId = 0;
+    QStringList m_preQueuedHeaders;
+    bool m_preQueuedTransitionPending = false;
     QStringList m_availableCustomShaders;
     QStringList m_activeCustomShaders;
     QString m_selectedShaderExtension;

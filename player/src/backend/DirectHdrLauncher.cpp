@@ -17,7 +17,6 @@
 #include <QStandardPaths>
 #include <QThreadPool>
 #include <QTimer>
-#include <QUrl>
 #include <algorithm>
 #include <cmath>
 
@@ -174,7 +173,7 @@ void DirectHdrLauncher::cleanupTempFiles() {
 }
 
 bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut) {
-    if (p.mediaPath.isEmpty()) {
+    if (!isValidLaunchTarget(p.mediaPath)) {
         return false;
     }
     // 100% NON-BLOCKING stop of any previous instance (unique per-generation IPC & header paths avoid races!)
@@ -209,35 +208,8 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
     if (p.softwareRenderer) m_hwdecReason = QStringLiteral("Software Vulkan renderer; using CPU decode");
     const QString effectiveHwdec = route.hwdecOption;
 
-    QStringList args = buildVersionCompatibleCoreArgs(p, mpvVer, isWayland, effectiveHwdec, m_ipcPath);
-
-    if (!p.replayGainMode.isEmpty() && p.replayGainMode != QStringLiteral("no")) {
-        args << QStringLiteral("--replaygain=%1").arg(p.replayGainMode);
-    }
-
-    // Picture geometry parity with embedded stage (fixes FEAT-01: stretch & 1:1!)
-    if (p.aspectMode == QStringLiteral("fill")) {
-        args << QStringLiteral("--panscan=1.0");
-    } else if (p.aspectMode == QStringLiteral("stretch")) {
-        args << QStringLiteral("--keepaspect=no");
-    } else if (p.aspectMode == QStringLiteral("1:1")) {
-        args << QStringLiteral("--video-unscaled=yes");
-    } else if (!p.aspectMode.isEmpty() && p.aspectMode != QStringLiteral("auto")) {
-        args << QStringLiteral("--video-aspect-override=%1").arg(p.aspectMode);
-    }
-    if (std::abs(p.videoZoom) > 0.001) {
-        args << QStringLiteral("--video-zoom=%1").arg(p.videoZoom, 0, 'f', 3);
-    }
-    if (p.videoRotate != 0) {
-        args << QStringLiteral("--video-rotate=%1").arg(p.videoRotate);
-    }
-
-    if (!p.isHdr && p.sdrToHdrEnabled) {
-        args << QStringLiteral("--inverse-tone-mapping=yes")
-             << QStringLiteral("--target-peak=%1").arg(std::clamp(p.sdrToHdrPeak, 200, 1000));
-    }
-
     // Pass remote HTTP auth headers strictly via atomic 0600 temp include file
+    QString headerCfgPath;
     if (!p.httpHeaders.isEmpty()) {
         QStringList cleanHdrs;
         for (const QString &h : p.httpHeaders) {
@@ -245,112 +217,21 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut
             if (!c.isEmpty()) cleanHdrs << c;
         }
         if (!cleanHdrs.isEmpty()) {
-            m_headerCfgPath = runtimeDir + QStringLiteral("/lumacinema-direct-%1-%2-hdr.conf").arg(pid).arg(gen);
+            const QString candidatePath =
+                runtimeDir + QStringLiteral("/lumacinema-direct-%1-%2-hdr.conf").arg(pid).arg(gen);
             const QByteArray payload = ("http-header-fields=" + cleanHdrs.join(QLatin1Char(',')) + "\n").toUtf8();
-            if (writePrivateFile0600(m_headerCfgPath, payload)) {
-                args << QStringLiteral("--include=%1").arg(m_headerCfgPath);
+            if (writePrivateFile0600(candidatePath, payload)) {
+                m_headerCfgPath = candidatePath;
+                headerCfgPath = candidatePath;
             }
         }
     }
 
-    if (p.activeAudioTrack > 0) args << QStringLiteral("--aid=%1").arg(p.activeAudioTrack);
-    if (p.activeSubtitleTrack > 0) args << QStringLiteral("--sid=%1").arg(p.activeSubtitleTrack);
-    else if (p.subtitleExplicitlyDisabled) args << QStringLiteral("--sid=no");
-    else args << QStringLiteral("--sid=auto");
-
-    if (!p.audioOutDriver.isEmpty()) {
-        args << QStringLiteral("--ao=%1").arg(p.audioOutDriver);
+    const QStringList args = buildLaunchArgs(p, mpvVer, isWayland, effectiveHwdec, m_ipcPath, headerCfgPath);
+    if (args.isEmpty()) {
+        cleanupTempFiles();
+        return false;
     }
-    if (!p.audioDevice.isEmpty() && p.audioDevice != QStringLiteral("auto")) {
-        const QString devSpec = p.audioDevice.contains(QLatin1Char('/'))
-                                    ? p.audioDevice
-                                    : (QStringLiteral("pipewire/") + p.audioDevice);
-        args << QStringLiteral("--audio-device=%1").arg(devSpec);
-    }
-    if (p.audioExclusive) {
-        args << QStringLiteral("--audio-exclusive=yes");
-    }
-    if (p.gaplessAudio) {
-        args << QStringLiteral("--gapless-audio=yes");
-    }
-    if (p.sdrEscapeOverride) {
-        args << QStringLiteral("--target-colorspace-hint=no");
-    }
-    if (!p.spdifOption.isEmpty()) args << QStringLiteral("--audio-spdif=%1").arg(p.spdifOption);
-    if (!p.audioFilter.isEmpty()) args << QStringLiteral("--af=%1").arg(p.audioFilter);
-
-    QStringList shaderChain;
-    for (const QString &ps : p.presetShaderFiles) {
-        if (!ps.isEmpty() && QFileInfo::exists(ps)) {
-            shaderChain << ps;
-        }
-    }
-    for (const QString &cs : p.customShaderFiles) {
-        if (!cs.isEmpty() && QFileInfo::exists(cs) && !shaderChain.contains(cs)) {
-            shaderChain << cs;
-        }
-    }
-    if (!p.shaderFile.isEmpty() && QFileInfo::exists(p.shaderFile)) {
-        shaderChain << p.shaderFile;
-    }
-    if (!shaderChain.isEmpty()) {
-        args << QStringLiteral("--glsl-shaders=%1").arg(shaderChain.join(QLatin1Char(':')))
-             << QStringLiteral("--glsl-shader-opts=%1").arg(p.shaderOpts);
-    }
-
-    const bool usesSsim = std::any_of(shaderChain.cbegin(), shaderChain.cend(), [](const QString &s) {
-        return s.contains(QStringLiteral("SSimDownscaler"), Qt::CaseInsensitive);
-    });
-    if (usesSsim) {
-        args << QStringLiteral("--linear-downscaling=no");
-    }
-
-    if (p.shaderPreset == QStringLiteral("artcnn") || p.shaderPreset == QStringLiteral("artcnn-lite")
-        || p.shaderPreset == QStringLiteral("cunny") || p.shaderPreset == QStringLiteral("chroma")) {
-        args << QStringLiteral("--deband=yes");
-    } else {
-        args << QStringLiteral("--deband=no");
-    }
-
-    // Motion Interpolation & Source Primaries Override (composed cleanly in a single --vf chain)
-    QStringList vfChain;
-    if (!p.sourcePrimariesOverride.isEmpty() && p.sourcePrimariesOverride != QStringLiteral("auto")) {
-        vfChain << QStringLiteral("format=primaries=%1").arg(p.sourcePrimariesOverride);
-    }
-    if (p.interpolationMode == QStringLiteral("oversample") && p.videoSync != QStringLiteral("audio")) {
-        args << QStringLiteral("--video-sync=display-resample")
-             << QStringLiteral("--interpolation=yes")
-             << QStringLiteral("--tscale=oversample");
-    } else if (useVsInterp) {
-        args << QStringLiteral("--video-sync=audio");
-        const bool singleThreadedVs = (p.interpolationMode == QStringLiteral("rife")
-                                       || p.interpolationMode == QStringLiteral("nvof"));
-        const QString vsFilter = singleThreadedVs
-            ? QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=1").arg(p.interpScriptFile)
-            : QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=2").arg(p.interpScriptFile);
-        QString fullVs = vsFilter;
-        if (!p.interpColorUserData.isEmpty()) {
-            fullVs += QStringLiteral(":user-data=%1").arg(p.interpColorUserData);
-        }
-        vfChain << fullVs;
-    } else if (!p.videoSync.isEmpty()) {
-        args << QStringLiteral("--video-sync=%1").arg(p.videoSync);
-    }
-    if (!vfChain.isEmpty()) {
-        args << QStringLiteral("--vf=%1").arg(vfChain.join(QLatin1Char(',')));
-    }
-
-    QString launchTarget = p.mediaPath;
-    if (launchTarget.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) ||
-        launchTarget.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
-        QUrl u(launchTarget);
-        if (u.isValid() && (!u.userName().isEmpty() || !u.password().isEmpty())) {
-            u.setUserName(QString());
-            u.setPassword(QString());
-            launchTarget = u.toString();
-        }
-    }
-    args << launchTarget;
 
     m_lastSyncedPos = p.startPosition;
     m_ipcConnectedOnce = false;

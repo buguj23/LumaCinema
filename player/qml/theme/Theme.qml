@@ -23,32 +23,107 @@ QtObject {
     property color ambientSpillColor: darkMode ? "#263348" : "#d8cfc0"
     property real ambientSpillStrength: darkMode ? 0.075 : 0.045
 
+    // Dynamic Oklab/Oklch tonal palette seed (updated alongside ambientSpillColor)
+    property color tonalSeedColor: darkMode ? "#263348" : "#d8cfc0"
+
     function setAmbientFromHex(hex) {
         if (hex && /^#[0-9a-fA-F]{6}$/.test(String(hex))) {
-            ambientSpillColor = String(hex)
+            const normalized = String(hex)
+            ambientSpillColor = normalized
+            tonalSeedColor = normalized
         }
     }
+
+    // Pure-QML sRGB <-> linear sRGB <-> Oklab / Oklch perceptual color helpers
+    function linearToSrgb(v) {
+        const c = Math.max(0.0, Math.min(1.0, v))
+        return c <= 0.0031308 ? (12.92 * c) : (1.055 * Math.pow(c, 1.0 / 2.4) - 0.055)
+    }
+
+    function colorToOklch(colorValue) {
+        const c = Qt.color(colorValue)
+        const r = srgbToLinear(c.r)
+        const g = srgbToLinear(c.g)
+        const b = srgbToLinear(c.b)
+        const l = Math.cbrt(Math.max(0.0, 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b))
+        const m = Math.cbrt(Math.max(0.0, 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b))
+        const s = Math.cbrt(Math.max(0.0, 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b))
+        const L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+        const a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+        const bb = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        const C = Math.sqrt(a * a + bb * bb)
+        let h = 0.0
+        if (C >= 1e-6) {
+            h = Math.atan2(bb, a) * 180.0 / Math.PI
+            if (h < 0.0) h += 360.0
+        }
+        return { L: L, C: C, h: h }
+    }
+
+    function oklabToLinearSrgb(L, a, b) {
+        const l_ = L + 0.3963377774 * a + 0.2158037573 * b
+        const m_ = L - 0.1055613458 * a - 0.0638541728 * b
+        const s_ = L - 0.0894841775 * a - 1.2914855480 * b
+        const l = l_ * l_ * l_
+        const m = m_ * m_ * m_
+        const s = s_ * s_ * s_
+        return {
+            r:  4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            g: -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            b: -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        }
+    }
+
+    // Constant-hue Oklch -> sRGB gamut mapping (preserves perceptual lightness & hue)
+    function oklchToColor(L, C, hDeg) {
+        const clampedL = Math.max(0.0, Math.min(1.0, L))
+        const targetC = Math.max(0.0, C)
+        const rad = hDeg * Math.PI / 180.0
+        const ca = Math.cos(rad)
+        const sa = Math.sin(rad)
+        let lin = oklabToLinearSrgb(clampedL, targetC * ca, targetC * sa)
+        const inGamut = function(rgb) {
+            return rgb.r >= -1e-6 && rgb.r <= 1.000001
+                && rgb.g >= -1e-6 && rgb.g <= 1.000001
+                && rgb.b >= -1e-6 && rgb.b <= 1.000001
+        }
+        if (!inGamut(lin)) {
+            let lo = 0.0
+            let hi = targetC
+            for (let i = 0; i < 12; ++i) {
+                const mid = 0.5 * (lo + hi)
+                const probe = oklabToLinearSrgb(clampedL, mid * ca, mid * sa)
+                if (inGamut(probe)) lo = mid
+                else hi = mid
+            }
+            lin = oklabToLinearSrgb(clampedL, lo * ca, lo * sa)
+        }
+        return Qt.rgba(linearToSrgb(lin.r), linearToSrgb(lin.g), linearToSrgb(lin.b), 1.0)
+    }
+
+    // Neutral tonal ramp helper: strictly clamps Oklab chroma <= 0.025 so vibrant posters tint subtly
+    function deriveNeutralTone(L, targetC, seedObj) {
+        const c = Math.min(0.025, Math.min(targetC, seedObj.C * 0.14))
+        return oklchToColor(L, c, seedObj.h)
+    }
+
+    // Chromatic accent tonal ramp helper (primary / secondary / tertiary)
+    function deriveAccentTone(L, targetC, seedObj, hueOffsetDeg) {
+        const c = seedObj.C >= 0.015 ? Math.min(targetC, seedObj.C * 0.85) : 0.0
+        const h = (seedObj.h + (hueOffsetDeg || 0.0) + 360.0) % 360.0
+        return oklchToColor(L, c, h)
+    }
+
+    readonly property var seedOklch: colorToOklch(tonalSeedColor)
 
     // Perceptual Oklab hue angle (0..360) for Darkroom Light Table rainbow spectrum ordering
     function hexToSpectrumKey(hex) {
         if (!hex || !/^#[0-9a-fA-F]{6}$/.test(String(hex))) return 999.0
-        var c = Qt.color(String(hex))
-        // Convert sRGB -> linear -> Oklab a,b -> hue
-        var lin = function(v) { return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4) }
-        var r = lin(c.r), g = lin(c.g), b = lin(c.b)
-        var l = Math.cbrt(Math.max(0, 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b))
-        var m = Math.cbrt(Math.max(0, 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b))
-        var s = Math.cbrt(Math.max(0, 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b))
-        var L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
-        var a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
-        var bb = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
-        var chroma = Math.sqrt(a * a + bb * bb)
+        const lab = colorToOklch(String(hex))
         // Group low-chroma monochrome films smoothly at the silver-halide end of the light table
-        if (chroma < 0.028) return 400.0 + (1.0 - L) * 100.0
-        var deg = Math.atan2(bb, a) * 180.0 / Math.PI
-        if (deg < 0) deg += 360.0
+        if (lab.C < 0.028) return 400.0 + (1.0 - lab.L) * 100.0
         // Rotate spectrum start so nocturnal cyan/blue transitions smoothly -> emerald -> amber -> vermilion -> magenta
-        return (deg + 140.0) % 360.0
+        return (lab.h + 140.0) % 360.0
     }
 
     function applyThemePreference(pref, sysDark) {
@@ -122,12 +197,13 @@ QtObject {
     readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, darkMode ? 0.18 : 0.10)
 
     // Locked warm-gold + neutral UI chrome accent (unifies active icons, segmented controls, focus rings, primary buttons)
-    readonly property color brandGold:      darkMode ? "#c5a16b" : "#9b7247"
+    // Light mode brandGold darkened to #785326 so both brandGold-on-surface and white uiAccentFg-on-brandGold >= 4.5:1
+    readonly property color brandGold:      darkMode ? "#c5a16b" : "#785326"
     readonly property color uiAccent:       brandGold
     readonly property color uiAccentFg:     darkMode ? "#15110a" : "#ffffff"
     readonly property color uiAccentSoft:   Qt.rgba(brandGold.r, brandGold.g, brandGold.b, darkMode ? 0.17 : 0.12)
     readonly property color dangerSoft:     darkMode ? "#d46a60" : "#b53a32"
-    readonly property color emeraldDot:     darkMode ? "#34d399" : "#10b981"
+    readonly property color emeraldDot:     darkMode ? "#34d399" : "#047857"
 
     readonly property string accentLabel: {
         if (accentName === "custom") return "自定义"
@@ -144,22 +220,98 @@ QtObject {
     function isTooltipWarm() { return Date.now() < tooltipWarmUntilMs }
     function markTooltipWarm() { tooltipWarmUntilMs = Date.now() + 650 }
 
-    // Shell Surfaces — Warm Darkroom Charcoal (#090A0C) / Curated Ivory Gallery Paper (#F4F2ED)
-    readonly property color bgWindow:        darkMode ? "#090a0c" : "#f4f2ed"
-    readonly property color bgSidebar:       darkMode ? "#0c0d10" : "#eceae3"
-    readonly property color bgCanvas:        darkMode ? "#090a0c" : "#f4f2ed"
-    readonly property color bgRaised:        darkMode ? "#121418" : "#ffffff"
-    readonly property color bgSunken:        darkMode ? "#0e1013" : "#eae7df"
+    // Material 3 Expressive Dynamic Tonal Palette (25 roles, pure-QML Oklab/Oklch)
+    // Neutral container chroma is strictly clamped to C <= 0.025 in deriveNeutralTone().
+    // Note: In Qt 6 QML, declaring both `<prop>` and `on<Prop>: <expr>` on the same object causes
+    // the compiler to misinterpret `on<Prop>:` as a signal/interceptor binding (leaving the color
+    // #000000 or crashing QQmlData::deferData with Behavior). Exposing the `on*` roles as
+    // `readonly property alias` to animated properties on `tonalOn` avoids the collision cleanly
+    // while animating all 25 roles with identical `ColorAnimation` + `reducedMotion` behavior.
+    readonly property QtObject _tonalOn: QtObject {
+        id: tonalOn
+        property color fgSurface:            theme.darkMode ? theme.deriveNeutralTone(0.950, 0.006, theme.seedOklch) : theme.deriveNeutralTone(0.180, 0.008, theme.seedOklch)
+        property color fgSurfaceVariant:     theme.darkMode ? theme.deriveNeutralTone(0.780, 0.014, theme.seedOklch) : theme.deriveNeutralTone(0.380, 0.016, theme.seedOklch)
+        property color fgPrimary:            theme.darkMode ? theme.deriveAccentTone(0.200, 0.045, theme.seedOklch, 0.0)  : theme.deriveAccentTone(0.985, 0.010, theme.seedOklch, 0.0)
+        property color fgPrimaryContainer:   theme.darkMode ? theme.deriveAccentTone(0.920, 0.030, theme.seedOklch, 0.0)  : theme.deriveAccentTone(0.220, 0.055, theme.seedOklch, 0.0)
+        property color fgSecondary:          theme.darkMode ? theme.deriveAccentTone(0.210, 0.025, theme.seedOklch, 0.0)  : theme.deriveAccentTone(0.985, 0.008, theme.seedOklch, 0.0)
+        property color fgSecondaryContainer: theme.darkMode ? theme.deriveAccentTone(0.900, 0.020, theme.seedOklch, 0.0)  : theme.deriveAccentTone(0.230, 0.030, theme.seedOklch, 0.0)
+        property color fgTertiary:           theme.darkMode ? theme.deriveAccentTone(0.200, 0.035, theme.seedOklch, 60.0) : theme.deriveAccentTone(0.985, 0.010, theme.seedOklch, 60.0)
+        property color fgTertiaryContainer:  theme.darkMode ? theme.deriveAccentTone(0.920, 0.025, theme.seedOklch, 60.0) : theme.deriveAccentTone(0.220, 0.045, theme.seedOklch, 60.0)
+
+        Behavior on fgSurface            { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+        Behavior on fgSurfaceVariant     { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+        Behavior on fgPrimary            { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+        Behavior on fgPrimaryContainer   { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+        Behavior on fgSecondary          { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+        Behavior on fgSecondaryContainer { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+        Behavior on fgTertiary           { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+        Behavior on fgTertiaryContainer  { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    }
+
+    property color surface:                 darkMode ? deriveNeutralTone(0.145, 0.010, seedOklch) : deriveNeutralTone(0.962, 0.010, seedOklch)
+    property color surfaceDim:              darkMode ? deriveNeutralTone(0.130, 0.010, seedOklch) : deriveNeutralTone(0.915, 0.014, seedOklch)
+    property color surfaceBright:           darkMode ? deriveNeutralTone(0.270, 0.014, seedOklch) : deriveNeutralTone(0.992, 0.006, seedOklch)
+    property color surfaceContainerLowest:  darkMode ? deriveNeutralTone(0.115, 0.008, seedOklch) : deriveNeutralTone(0.996, 0.004, seedOklch)
+    property color surfaceContainerLow:     darkMode ? deriveNeutralTone(0.165, 0.012, seedOklch) : deriveNeutralTone(0.950, 0.012, seedOklch)
+    property color surfaceContainer:        darkMode ? deriveNeutralTone(0.185, 0.014, seedOklch) : deriveNeutralTone(0.938, 0.014, seedOklch)
+    property color surfaceContainerHigh:    darkMode ? deriveNeutralTone(0.210, 0.016, seedOklch) : deriveNeutralTone(0.926, 0.016, seedOklch)
+    property color surfaceContainerHighest: darkMode ? deriveNeutralTone(0.240, 0.018, seedOklch) : deriveNeutralTone(0.912, 0.018, seedOklch)
+    readonly property alias onSurface:               tonalOn.fgSurface
+    readonly property alias onSurfaceVariant:        tonalOn.fgSurfaceVariant
+
+    property color primary:                 darkMode ? deriveAccentTone(0.780, 0.120, seedOklch, 0.0)  : deriveAccentTone(0.450, 0.130, seedOklch, 0.0)
+    property color primaryContainer:        darkMode ? deriveAccentTone(0.320, 0.095, seedOklch, 0.0)  : deriveAccentTone(0.890, 0.055, seedOklch, 0.0)
+    readonly property alias onPrimary:               tonalOn.fgPrimary
+    readonly property alias onPrimaryContainer:      tonalOn.fgPrimaryContainer
+
+    property color secondary:               darkMode ? deriveAccentTone(0.760, 0.055, seedOklch, 0.0)  : deriveAccentTone(0.460, 0.055, seedOklch, 0.0)
+    property color secondaryContainer:      darkMode ? deriveAccentTone(0.310, 0.045, seedOklch, 0.0)  : deriveAccentTone(0.895, 0.032, seedOklch, 0.0)
+    readonly property alias onSecondary:             tonalOn.fgSecondary
+    readonly property alias onSecondaryContainer:    tonalOn.fgSecondaryContainer
+
+    property color tertiary:                darkMode ? deriveAccentTone(0.780, 0.095, seedOklch, 60.0) : deriveAccentTone(0.450, 0.105, seedOklch, 60.0)
+    property color tertiaryContainer:       darkMode ? deriveAccentTone(0.320, 0.075, seedOklch, 60.0) : deriveAccentTone(0.895, 0.048, seedOklch, 60.0)
+    readonly property alias onTertiary:              tonalOn.fgTertiary
+    readonly property alias onTertiaryContainer:     tonalOn.fgTertiaryContainer
+
+    property color outline:                 darkMode ? deriveNeutralTone(0.580, 0.016, seedOklch) : deriveNeutralTone(0.500, 0.016, seedOklch)
+    property color outlineVariant:          darkMode ? deriveNeutralTone(0.320, 0.014, seedOklch) : deriveNeutralTone(0.800, 0.014, seedOklch)
+    property color inverseSurface:          darkMode ? deriveNeutralTone(0.930, 0.008, seedOklch) : deriveNeutralTone(0.220, 0.010, seedOklch)
+
+    Behavior on surface                 { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on surfaceDim              { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on surfaceBright           { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on surfaceContainerLowest  { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on surfaceContainerLow     { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on surfaceContainer        { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on surfaceContainerHigh    { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on surfaceContainerHighest { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on primary                 { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on primaryContainer        { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on secondary               { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on secondaryContainer      { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on tertiary                { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on tertiaryContainer       { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on outline                 { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on outlineVariant          { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+    Behavior on inverseSurface          { enabled: !theme.reducedMotion; ColorAnimation { duration: theme.durSlow; easing.type: Easing.OutCubic } }
+
+    // Legacy Shell Surfaces mapped onto dynamic M3 tonal roles (100% backward compatible)
+    readonly property color bgWindow:        surface
+    readonly property color bgSidebar:       surfaceContainerLow
+    readonly property color bgCanvas:        surface
+    readonly property color bgRaised:        darkMode ? surfaceContainerHigh : surfaceContainerLowest
+    readonly property color bgSunken:        darkMode ? surfaceContainerLowest : surfaceContainerHigh
     readonly property color bgControl:       darkMode ? "#18ffffff" : "#0c141412"
     readonly property color bgControlHover:  darkMode ? "#24ffffff" : "#16141412"
     readonly property color bgControlActive: darkMode ? "#ffffff"   : "#ffffff"
-    readonly property color fieldBg:         darkMode ? "#0d0f12" : "#efede7"
+    readonly property color fieldBg:         surfaceContainer
 
-    // Quiet hairline borders & directional optical surface rims (breaks flat 4-sided 1px boxes!)
-    readonly property color borderSubtle:        darkMode ? "#16ffffff" : "#14181612"
-    readonly property color borderStrong:        darkMode ? "#2cffffff" : "#24181612"
+    // Quiet hairline borders & directional optical surface rims mapped onto tonal outline roles
+    readonly property color borderSubtle:        Qt.rgba(outlineVariant.r, outlineVariant.g, outlineVariant.b, darkMode ? 0.42 : 0.48)
+    readonly property color borderStrong:        Qt.rgba(outline.r, outline.g, outline.b, darkMode ? 0.46 : 0.42)
     readonly property color borderFocus:         uiAccent
-    readonly property color cardRim:             darkMode ? "#14ffffff" : "#18181612"
+    readonly property color cardRim:             Qt.rgba(outlineVariant.r, outlineVariant.g, outlineVariant.b, darkMode ? 0.36 : 0.52)
     readonly property color cardTopHighlight:    darkMode ? "#1affffff" : "#ccffffff"
     readonly property color specularRimTop:      darkMode ? "#30ffffff" : "#ccffffff"
     readonly property color recessedShadowBot:   darkMode ? "#66000000" : "#18141210"
@@ -167,11 +319,11 @@ QtObject {
     readonly property color letterpressDivider:  darkMode ? "#12ffffff" : "#1c181612"
     readonly property color letterpressHighlight:darkMode ? "#08ffffff" : "#bbffffff"
 
-    // Three disciplined ink roles (warm-tinted ramp with WCAG AA contrast on #121418 darkroom cards)
+    // Disciplined ink ramp — WCAG 2.2 AA (>= 4.5:1) across all dark & light tonal surfaces
     readonly property color ink1: darkMode ? "#f3f2ef" : "#161513"
-    readonly property color ink2: darkMode ? "#bcbec6" : "#4e4b45"
-    readonly property color ink3: darkMode ? "#9298a6" : "#706c64"
-    readonly property color ink4: darkMode ? "#606572" : "#9c978d"
+    readonly property color ink2: darkMode ? "#bcbec6" : "#45423d"
+    readonly property color ink3: darkMode ? "#9aa0ae" : "#56534c"
+    readonly property color ink4: darkMode ? "#8c92a1" : "#605c55"
 
     // Player Theater Palette (100% Immune to Light Mode)
     readonly property color theaterBg:          "#050608"
@@ -183,20 +335,38 @@ QtObject {
     readonly property color theaterGlassSolid:  "#ff090a0d"
     readonly property color theaterGlassBorder: "#28ffffff"
 
-    // Semantic / Technical Spec Accents
-    readonly property color badge4k:    "#3b82f6"
-    readonly property color badgeHdr:   "#d99a26"
-    readonly property color badgeDv:    "#9333ea"
-    readonly property color badgeAtmos: "#10b981"
-    readonly property color badgeOk:    "#22c55e"
-    readonly property color badgeWarn:  "#dc2626"
+    // Semantic / Technical Spec Accents — WCAG 2.2 AA (>= 4.5:1 on surfaces and with paired onBadge* foregrounds)
+    readonly property color badge4k:      darkMode ? "#60a5fa" : "#1d4ed8"
+    readonly property color badgeHdr:     darkMode ? "#e8ad38" : "#8a5800"
+    readonly property color badgeDv:      darkMode ? "#c084fc" : "#6d28d9"
+    readonly property color badgeAtmos:   darkMode ? "#34d399" : "#046c4e"
+    readonly property color badgeOk:      darkMode ? "#4ade80" : "#156b34"
+    readonly property color badgeWarn:    darkMode ? "#f87171" : "#b91c1c"
+    readonly property QtObject _badgeOn: QtObject {
+        id: badgeOn
+        readonly property color fg4k:    theme.darkMode ? "#090a0c" : "#ffffff"
+        readonly property color fgHdr:   theme.darkMode ? "#090a0c" : "#ffffff"
+        readonly property color fgDv:    theme.darkMode ? "#090a0c" : "#ffffff"
+        readonly property color fgAtmos: theme.darkMode ? "#090a0c" : "#ffffff"
+        readonly property color fgOk:    theme.darkMode ? "#090a0c" : "#ffffff"
+        readonly property color fgWarn:  theme.darkMode ? "#090a0c" : "#ffffff"
+    }
+    readonly property alias onBadge4k:    badgeOn.fg4k
+    readonly property alias onBadgeHdr:   badgeOn.fgHdr
+    readonly property alias onBadgeDv:    badgeOn.fgDv
+    readonly property alias onBadgeAtmos: badgeOn.fgAtmos
+    readonly property alias onBadgeOk:    badgeOn.fgOk
+    readonly property alias onBadgeWarn:  badgeOn.fgWarn
 
-    // Crisp editorial radii (4px spacing grid)
-    readonly property int radiusCanvas:  0
-    readonly property int radiusCard:    8
-    readonly property int radiusNav:     8
-    readonly property int radiusControl: 8
-    readonly property int radiusPill:    999
+    // Crisp editorial & expressive Bento corner geometry tokens
+    readonly property int radiusCanvas:    0
+    readonly property int radiusCard:      8
+    readonly property int radiusNav:       8
+    readonly property int radiusControl:   8
+    readonly property int radiusControlLg: 14
+    readonly property int radiusTile:      22
+    readonly property int radiusSheet:     24
+    readonly property int radiusPill:      999
 
     readonly property int durPress:   reducedMotion ? 0 : 115
     readonly property int durRelease: reducedMotion ? 0 : 75

@@ -94,6 +94,9 @@ void exerciseRenderer(luma::NativePlaceboRenderer &renderer, const luma::NativeR
     QImage image;
     expect(renderer.renderToImage(snapshot, QSize(96, 64), image), "Native libplacebo renders decoded SDR frame");
     if (!renderer.error().isEmpty()) std::cerr << renderer.error().toStdString() << '\n';
+    expect(!renderer.lastFrameZeroCopyImport()
+        && !renderer.diagnostics().value(QStringLiteral("zeroCopyImport")).toBool(),
+        "Software-uploaded AVFrame never claims zero-copy DMA-BUF import");
     verifyPixels(image);
     expect(image.save(directory + QLatin1Char('/') + name + QStringLiteral("-sdr.png")), "SDR evidence saved");
     for (const auto transfer : {AVCOL_TRC_SMPTE2084, AVCOL_TRC_ARIB_STD_B67}) {

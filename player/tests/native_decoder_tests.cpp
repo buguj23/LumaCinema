@@ -13,6 +13,7 @@
 
 extern "C" {
 #include <libavutil/frame.h>
+#include <libavutil/pixfmt.h>
 }
 
 namespace {
@@ -216,6 +217,88 @@ void testSubtitles(const QString &directory) {
     expect(captionedFrames > 10, "Actual libass subtitle pixels rendered for timed interval");
     expect(decoder.selectSubtitle(-1), "Native subtitle disable succeeds");
 }
+
+int countOpenFds() {
+    return QDir(QStringLiteral("/proc/self/fd")).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+}
+
+void testVaapiPolicyAndFallback(const QString &directory) {
+    // 1. Verify get_format pixel format negotiation logic
+    const int vaapiAndSw[] = {AV_PIX_FMT_VAAPI, AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE};
+    expect(luma::NativeMediaDecoder::selectPixelFormat(vaapiAndSw, true) == AV_PIX_FMT_VAAPI,
+        "get_format selects AV_PIX_FMT_VAAPI when VA-API is enabled and offered");
+    expect(luma::NativeMediaDecoder::selectPixelFormat(vaapiAndSw, false) == AV_PIX_FMT_YUV420P,
+        "get_format selects software format when VA-API is disabled");
+    const int hwOnlyFallback[] = {AV_PIX_FMT_CUDA, AV_PIX_FMT_VULKAN, AV_PIX_FMT_NV12, AV_PIX_FMT_NONE};
+    expect(luma::NativeMediaDecoder::selectPixelFormat(hwOnlyFallback, true) == AV_PIX_FMT_NV12,
+        "get_format falls back to first software format when AV_PIX_FMT_VAAPI is absent");
+    expect(luma::NativeMediaDecoder::hwdecPolicyName(luma::NativeMediaDecoder::HwdecPolicy::Disabled) == QStringLiteral("no")
+        && luma::NativeMediaDecoder::hwdecPolicyName(luma::NativeMediaDecoder::HwdecPolicy::Auto) == QStringLiteral("auto")
+        && luma::NativeMediaDecoder::hwdecPolicyName(luma::NativeMediaDecoder::HwdecPolicy::Vaapi) == QStringLiteral("vaapi"),
+        "Hardware decode policy names match option contract");
+
+    // 2. Generate a real H.264 fixture (advertises VA-API hw config in FFmpeg)
+    const QString h264Fixture = directory + QStringLiteral("/vaapi_fallback.mp4");
+    QProcess process;
+    QProcessEnvironment environment;
+    environment.insert(QStringLiteral("PATH"), QStringLiteral("/usr/local/bin:/usr/bin:/bin"));
+    process.setProcessEnvironment(environment);
+    process.start(QStringLiteral("ffmpeg"), {QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-nostdin"), QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("lavfi"),
+        QStringLiteral("-i"), QStringLiteral("testsrc2=size=128x64:rate=24:duration=1"),
+        QStringLiteral("-an"), QStringLiteral("-c:v"), QStringLiteral("libx264"),
+        QStringLiteral("-preset"), QStringLiteral("ultrafast"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+        h264Fixture});
+    const bool hasH264 = process.waitForFinished(30000) && process.exitCode() == 0 && QFile::exists(h264Fixture);
+    expect(hasH264, "Real H.264 fixture encodes for VA-API fallback testing");
+    if (!hasH264) return;
+
+    // 3. Verify deterministic software fallback when VA-API device creation fails
+    const int fdBaseline = countOpenFds();
+    for (const auto policy : {luma::NativeMediaDecoder::HwdecPolicy::Auto, luma::NativeMediaDecoder::HwdecPolicy::Vaapi}) {
+        std::atomic<bool> cancelled{false};
+        luma::NativeMediaDecoder decoder(cancelled);
+        luma::MediaOpenRequest request;
+        request.targetUri = h264Fixture;
+        luma::NativeMediaDecoder::HwdecOptions hwdec;
+        hwdec.policy = policy;
+        hwdec.vaapiDevice = QStringLiteral("/nonexistent/dri/renderD999");
+        expect(decoder.open(request, hwdec), "VA-API device creation failure falls back deterministically to software decode");
+        luma::NativeVideoFrame video;
+        luma::NativeAudioChunk audio;
+        const auto result = decoder.next(video, audio);
+        expect(result == luma::NativeMediaDecoder::Result::Video && video.frame && !video.hardwareSurface && video.bytes > 0,
+            "Fallback software decode produces valid CPU AVFrame");
+        const auto &vd = decoder.info().videoDecoder;
+        expect(vd.value(QStringLiteral("mode")).toString() == QStringLiteral("software"),
+            "Fallback decoder diagnostics report software mode");
+        expect(!vd.value(QStringLiteral("vaapiActive")).toBool(),
+            "Fallback decoder diagnostics report vaapiActive=false");
+        expect(!vd.value(QStringLiteral("pixelFormat")).toString().isEmpty()
+            && vd.value(QStringLiteral("pixelFormat")).toString() != QStringLiteral("vaapi"),
+            "Fallback decoder diagnostics report real software pixel format");
+        expect(vd.value(QStringLiteral("fallbackReason")).toString().contains(QStringLiteral("VA-API")),
+            "Fallback decoder diagnostics preserve VA-API failure reason");
+        expect(vd.value(QStringLiteral("requestedPolicy")).toString() == luma::NativeMediaDecoder::hwdecPolicyName(policy),
+            "Decoder diagnostics record requested hardware decode policy");
+    }
+
+    // 4. Verify warm open-and-stop cycles leak zero DRM/VA-API file descriptors
+    for (int cycle = 0; cycle < 8; ++cycle) {
+        std::atomic<bool> cancelled{false};
+        luma::NativeMediaDecoder decoder(cancelled);
+        luma::MediaOpenRequest request;
+        request.targetUri = h264Fixture;
+        luma::NativeMediaDecoder::HwdecOptions hwdec;
+        hwdec.policy = luma::NativeMediaDecoder::HwdecPolicy::Auto;
+        hwdec.vaapiDevice = QStringLiteral("/nonexistent/dri/renderD999");
+        expect(decoder.open(request, hwdec), "Warm VA-API fallback open cycle succeeds");
+        luma::NativeVideoFrame video;
+        luma::NativeAudioChunk audio;
+        expect(decoder.next(video, audio) == luma::NativeMediaDecoder::Result::Video, "Warm cycle decodes a real frame");
+    }
+    expect(countOpenFds() <= fdBaseline, "Warm VA-API open-and-stop cycles leak zero file descriptors");
+}
 }
 
 int main(int argc, char **argv) {
@@ -230,6 +313,7 @@ int main(int argc, char **argv) {
     if (QFile::exists(resampled)) testDecoder(resampled);
     testSubtitles(directory.path());
     testAllocationBudget(directory.path());
+    testVaapiPolicyAndFallback(directory.path());
     testClockAndBridge();
     testRejectedInputs(directory.path());
     std::cout << checks - failures << '/' << checks << " native decoder/clock checks passed\n";

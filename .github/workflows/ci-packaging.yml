@@ -144,31 +144,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config g++ dpkg-dev lintian file desktop-file-utils appstream patchelf \
-            libmpv-dev libpipewire-0.3-dev libasound2-dev libsqlite3-dev liburing-dev libdbus-1-dev \
+            libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
+            libpipewire-0.3-dev libasound2-dev libsqlite3-dev liburing-dev libdbus-1-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
             libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 python3 \
             pipewire-bin wireplumber dbus-daemon
           cargo build --manifest-path hub/Cargo.toml --release --bin luma-hub
-          cmake -S . -B build-deb -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF -DENABLE_NVOF_PLUGIN=OFF -DLUMA_BUILD_AUDIO_PROBE=ON
+          cmake -S . -B build-deb -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF -DENABLE_NVOF_PLUGIN=OFF -DLUMA_BUILD_AUDIO_PROBE=ON -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON
           cmake --build build-deb -j"$(nproc)"
           ./packaging/debian/build-deb.sh \
             --build-dir build-deb \
             --hub-bin hub/target/release/luma-hub \
             --camilladsp-bin /tmp/camilladsp-dist/luma-camilladsp \
             --bundle-qt-dir "${QT_ROOT_DIR}" \
-            --record-qt-sdk-source \
             --distro-tag ubuntu2404 \
             --out-dir dist-deb
           sudo apt-get install -y ./dist-deb/lumacinema_*_amd64.deb
           python3 packaging/ci/qt-sdk-source.py verify / usr/lib/lumacinema/qt6/lib
+          bash packaging/debian/check-qt-override.sh /usr/bin/luma-cinema /usr/lib/lumacinema/qt6/lib
           QT_QPA_PLATFORM=offscreen luma-cinema --version
-          /usr/libexec/lumacinema/luma-camilladsp --version | grep -Fq "${CAMILLADSP_REPORTED_VERSION}"
-          for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
-            test -s "/usr/share/doc/lumacinema/camilladsp/${notice}"
-          done
-          grep -Fq "${CAMILLADSP_COMMIT}" /usr/share/doc/lumacinema/camilladsp/SOURCE.txt
-          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" /usr/share/doc/lumacinema/camilladsp/SOURCE.txt
+          python3 packaging/ci/verify-package-compliance.py / \
+            --camilladsp-bin /usr/libexec/lumacinema/luma-camilladsp \
+            --camilladsp-notice-dir /usr/share/doc/lumacinema/camilladsp \
+            --camilladsp-version "${CAMILLADSP_REPORTED_VERSION}" \
+            --camilladsp-commit "${CAMILLADSP_COMMIT}"
           dbus-run-session -- python3 tests/test_camilladsp_route.py \
             --driver build-deb/player/luma_camilladsp_integration \
             --camilladsp /usr/libexec/lumacinema/luma-camilladsp
@@ -191,13 +191,14 @@ jobs:
                 desktop-file-utils appstream \
                 python3 pipewire-bin wireplumber dbus-daemon \
                 qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-declarative-dev-tools qt6-multimedia-dev qt6-shadertools-dev \
-                libmpv-dev libpipewire-0.3-dev libasound2-dev libsqlite3-dev liburing-dev libdbus-1-dev \
+                libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
+                libpipewire-0.3-dev libasound2-dev libsqlite3-dev liburing-dev libdbus-1-dev \
                 libvulkan-dev libgl-dev libegl-dev libdrm-dev \
                 libwayland-dev wayland-protocols libx11-dev libxrandr-dev
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
               export PATH="${HOME}/.cargo/bin:${PATH}"
               cargo build --manifest-path hub/Cargo.toml --release --bin luma-hub
-              cmake -S . -B build-deb-trixie -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF -DENABLE_NVOF_PLUGIN=OFF -DLUMA_BUILD_AUDIO_PROBE=ON
+              cmake -S . -B build-deb-trixie -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF -DENABLE_NVOF_PLUGIN=OFF -DLUMA_BUILD_AUDIO_PROBE=ON -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON
               cmake --build build-deb-trixie -j"$(nproc)"
               ./packaging/debian/build-deb.sh \
                 --build-dir build-deb-trixie \
@@ -207,12 +208,11 @@ jobs:
                 --out-dir dist-deb
               DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist-deb/lumacinema_*_amd64.deb
               QT_QPA_PLATFORM=offscreen luma-cinema --version
-              /usr/libexec/lumacinema/luma-camilladsp --version | grep -Fq "${CAMILLADSP_REPORTED_VERSION}"
-              for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
-                test -s "/usr/share/doc/lumacinema/camilladsp/${notice}"
-              done
-              grep -Fq "${CAMILLADSP_COMMIT}" /usr/share/doc/lumacinema/camilladsp/SOURCE.txt
-              grep -Fq "${CAMILLADSP_REPORTED_VERSION}" /usr/share/doc/lumacinema/camilladsp/SOURCE.txt
+              python3 packaging/ci/verify-package-compliance.py / \
+                --camilladsp-bin /usr/libexec/lumacinema/luma-camilladsp \
+                --camilladsp-notice-dir /usr/share/doc/lumacinema/camilladsp \
+                --camilladsp-version "${CAMILLADSP_REPORTED_VERSION}" \
+                --camilladsp-commit "${CAMILLADSP_COMMIT}"
               dbus-run-session -- python3 tests/test_camilladsp_route.py \
                 --driver build-deb-trixie/player/luma_camilladsp_integration \
                 --camilladsp /usr/libexec/lumacinema/luma-camilladsp
@@ -261,13 +261,16 @@ jobs:
             rust cargo python3 systemd-rpm-macros desktop-file-utils appstream \
             qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
             qt6-qtmultimedia-devel qt6-qtshadertools-devel \
-            mpv-devel pipewire-devel alsa-lib-devel vulkan-headers vulkan-loader-devel \
+            mpv-devel libplacebo-devel libass-devel \
+            libavcodec-free-devel libavformat-free-devel libavutil-free-devel libswresample-free-devel \
+            pipewire-devel alsa-lib-devel vulkan-headers vulkan-loader-devel \
             mesa-libGL-devel mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
             liburing-devel sqlite-devel dbus-devel pipewire-utils wireplumber dbus-daemon dbus-tools
       - name: Install openSUSE Tumbleweed RPM build deps
         if: matrix.distro == 'opensuse-tumbleweed'
         run: |
+          sed -i 's|http://|https://|g' /etc/zypp/repos.d/*.repo
           zypper --non-interactive refresh
           zypper --non-interactive install --no-recommends \
             git rpm-build rpmlint tar gzip cmake ninja gcc-c++ pkgconf-pkg-config \
@@ -275,7 +278,9 @@ jobs:
             qt6-base-devel qt6-base-private-devel qt6-declarative-devel \
             qt6-multimedia-devel qt6-shadertools-devel \
             qt6-declarative-tools qt6-declarative-imports libQt6Svg6 \
-            mpv-devel pipewire-devel alsa-devel vulkan-devel \
+            mpv-devel libplacebo-devel libass-devel \
+            ffmpeg-7-libavcodec-devel ffmpeg-7-libavformat-devel ffmpeg-7-libavutil-devel ffmpeg-7-libswresample-devel \
+            pipewire-devel alsa-devel vulkan-devel \
             Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
             liburing-devel sqlite3-devel dbus-1-devel pipewire-tools wireplumber dbus-1
@@ -306,12 +311,12 @@ jobs:
             zypper --non-interactive --no-gpg-checks install "$PWD/$package"
           fi
           QT_QPA_PLATFORM=offscreen luma-cinema --version
-          "$(rpm -ql lumacinema | awk '/\/luma-camilladsp$/ {print; exit}')" --version | grep -Fq "${CAMILLADSP_REPORTED_VERSION}"
-          for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
-            test -s "/usr/share/licenses/lumacinema/camilladsp/${notice}"
-          done
-          grep -Fq "${CAMILLADSP_COMMIT}" /usr/share/licenses/lumacinema/camilladsp/SOURCE.txt
-          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" /usr/share/licenses/lumacinema/camilladsp/SOURCE.txt
+          camilladsp_bin="$(rpm -ql lumacinema | awk '/\/luma-camilladsp$/ {print; exit}')"
+          python3 packaging/ci/verify-package-compliance.py / \
+            --camilladsp-bin "${camilladsp_bin}" \
+            --camilladsp-notice-dir /usr/share/licenses/lumacinema/camilladsp \
+            --camilladsp-version "${CAMILLADSP_REPORTED_VERSION}" \
+            --camilladsp-commit "${CAMILLADSP_COMMIT}"
       - name: Upload RPM artifact
         uses: actions/upload-artifact@v4
         with:
@@ -347,7 +352,7 @@ jobs:
           pacman -Syu --noconfirm --needed \
             base-devel namcap cmake ninja pkgconf rust python \
             qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-wayland qt6-svg \
-            mpv pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
+            mpv libplacebo libass pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
             wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
             liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp libsecret vapoursynth wireplumber pipewire-audio
           useradd -m builder
@@ -365,12 +370,11 @@ jobs:
             ./packaging/arch/check-namcap.sh /tmp/arch-build/PKGBUILD dist-arch/lumacinema-[0-9]*.pkg.tar.zst
           pacman -U --noconfirm dist-arch/lumacinema-[0-9]*.pkg.tar.zst
           QT_QPA_PLATFORM=offscreen luma-cinema --version
-          /usr/lib/lumacinema/luma-camilladsp --version | grep -Fq "${CAMILLADSP_REPORTED_VERSION}"
-          for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
-            test -s "/usr/share/licenses/lumacinema/camilladsp/${notice}"
-          done
-          grep -Fq "${CAMILLADSP_COMMIT}" /usr/share/licenses/lumacinema/camilladsp/SOURCE.txt
-          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" /usr/share/licenses/lumacinema/camilladsp/SOURCE.txt
+          python3 packaging/ci/verify-package-compliance.py / \
+            --camilladsp-bin /usr/lib/lumacinema/luma-camilladsp \
+            --camilladsp-notice-dir /usr/share/licenses/lumacinema/camilladsp \
+            --camilladsp-version "${CAMILLADSP_REPORTED_VERSION}" \
+            --camilladsp-commit "${CAMILLADSP_COMMIT}"
           dbus-run-session -- python3 tests/test_camilladsp_route.py \
             --driver /tmp/arch-build/src/build/player/luma_camilladsp_integration \
             --camilladsp /usr/lib/lumacinema/luma-camilladsp
@@ -485,7 +489,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config g++ curl file fuse3 librsvg2-bin \
-            libmpv-dev libpipewire-0.3-dev libasound2-dev liburing-dev libdbus-1-dev \
+            libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
+            libpipewire-0.3-dev libasound2-dev liburing-dev libdbus-1-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
             libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 python3-debian
@@ -493,7 +498,9 @@ jobs:
           cmake -S . -B build-appimage -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_TESTING=OFF \
+            -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON \
             -DENABLE_NVOF_PLUGIN=OFF
           cmake --build build-appimage -j"$(nproc)"
       - name: Assemble AppDir & package AppImage (excluding host GPU/Wayland/PipeWire/ALSA ABI)
@@ -530,8 +537,8 @@ jobs:
           if [[ "${#qt_qml[@]}" -gt 0 ]]; then
             cp -a "${qt_qml[@]}" AppDir/usr/qml/
           fi
-          # Remove unused optional QtQuick3D / SpatialAudio libraries shipped with qtmultimedia
-          rm -f AppDir/usr/lib/libQt6Quick3D*.so* AppDir/usr/lib/libQt6SpatialAudio*.so*
+          # Remove unused GPL-3.0-only QtShaderTools and optional QtQuick3D / SpatialAudio libraries
+          rm -f AppDir/usr/lib/libQt6ShaderTools*.so* AppDir/usr/lib/libQt6Quick3D*.so* AppDir/usr/lib/libQt6SpatialAudio*.so*
 
           curl -fsSL https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage \
             -o /tmp/linuxdeploy
@@ -572,6 +579,11 @@ jobs:
           (cd "$extracted" && "$GITHUB_WORKSPACE/dist-appimage/LumaCinema-x86_64.AppImage" --appimage-extract >/dev/null)
           python3 packaging/appimage/media-provenance.py verify "$extracted/squashfs-root"
           python3 packaging/ci/qt-sdk-source.py verify "$extracted/squashfs-root" usr/lib
+          python3 packaging/ci/verify-package-compliance.py "$extracted/squashfs-root" \
+            --camilladsp-bin usr/libexec/lumacinema/luma-camilladsp \
+            --camilladsp-notice-dir usr/share/doc/lumacinema/camilladsp \
+            --camilladsp-version "${CAMILLADSP_REPORTED_VERSION}" \
+            --camilladsp-commit "${CAMILLADSP_COMMIT}"
           bash packaging/appimage/check-mpv-override.sh "$extracted/squashfs-root" "$extracted"
           /usr/bin/python3 packaging/appimage/archive-media-source.py \
             "$extracted/squashfs-root/usr/share/doc/lumacinema/appimage-media/manifest.json" \
