@@ -1,5 +1,12 @@
 # LumaCinema 最终完整体路线与仓库审计（2026-12-31 同步）
 
+## 2026-12-31 18:05 CST 主线晋升里程碑（`main @ 78cfe8d` 4/4 CI 29/29 全绿）
+
+- `buguj23/LumaCinema` 已确认为 **`public`** 公开仓库；Stitch 设计项目 [`projects/2479353728526915907`](https://stitch.withgoogle.com/projects/2479353728526915907) 已设为 **`PUBLIC`**。
+- `refactor/bottom-layer-v2`（115 个提交）已无冲突 fast-forward 合入 `main`（`78cfe8d482d08fb4fb28e4fc25ac43eea7b0998b`），原分支保留未删。
+- `78cfe8d` 四条 GitHub Actions 全绿（29/29 job）：[CI Fast 52896785161](https://github.com/buguj23/LumaCinema/actions/runs/52896785161)（8/8，含真·无开发包 Native-OFF）、[Cross-Distro 52896785225](https://github.com/buguj23/LumaCinema/actions/runs/52896785225)（4/4）、[Headless 52896785247](https://github.com/buguj23/LumaCinema/actions/runs/52896785247)（9/9）、[Packaging 52896785138](https://github.com/buguj23/LumaCinema/actions/runs/52896785138)（8/8，含 AppImage Qt 6.7.3 + ICU 73.2 与并存发行版 ICU 校验）。
+- 已启动 `stitch-loop` 公开展示站点工作流（`.stitch/` + `site/public/index.html`），下一棒接力页为 `downloads`。
+
 ## 2026-12-31 11:50 CST 审计检查点（`8078cc4` + 两处 CI 回归修复 + 真机 `--check-native-hdr` 通过）
 
 继 `110284a`（4/4 CI 全绿）之后，云端 `0df1ab6..8078cc4` 推进了 **HDR10/HLG 实时色彩像素回归、Dolby Vision 帧级回退、彻底无 native 开发包的 Native-OFF CI、AppImage 媒体库溯源/动态覆盖/源码包归档、以及私有 Qt 6.7.3 + ICU 73.2 许可记录**。本轮修复了 `8078cc4` 上的两处云端回归（Native-OFF `NativeFrameColor::diagnostics()` 链接守卫与 AppImage `qt-sdk-source.py` 共享 `usr/lib` 发行版 ICU 共存），并在真机 RTX 4060 上实测通过 `--check-native-hdr`（`51` 呈现帧、`shared_vulkan_queue`、`HDR10` 10-bit 流/帧一致）。

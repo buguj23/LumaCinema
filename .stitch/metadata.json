@@ -1,0 +1,162 @@
+{
+  "name": "projects/2479353728526915907",
+  "projectId": "2479353728526915907",
+  "title": "LumaCinema \u2014 Darkroom HDR Cinema Player",
+  "visibility": "PUBLIC",
+  "createTime": "2026-12-31T09:59:20.407950Z",
+  "updateTime": "2026-12-31T10:03:25.627216Z",
+  "projectType": "PROJECT_DESIGN",
+  "origin": "MCP",
+  "deviceType": "DESKTOP",
+  "designSystemAssetId": "assets/984ceb8d49264d73b4479ff108049e9d",
+  "designTheme": {
+    "colorMode": "DARK",
+    "font": "NOTO_SERIF",
+    "roundness": "ROUND_FOUR",
+    "customColor": "#c5a16b",
+    "headlineFont": "NOTO_SERIF",
+    "bodyFont": "INTER",
+    "labelFont": "JETBRAINS_MONO",
+    "namedColors": {
+      "error-red": "#d46a60",
+      "ink-secondary": "#bcbec6",
+      "tertiary": "#b2c8ec",
+      "primary_container": "#c5a16b",
+      "on_background": "#e3e2e5",
+      "surface_variant": "#343537",
+      "tertiary_fixed": "#d4e3ff",
+      "gold-accent": "#c5a16b",
+      "ink-tertiary": "#9298a6",
+      "on_primary_container": "#50370b",
+      "surface_container": "#1f2022",
+      "on_surface_variant": "#d1c5b6",
+      "surface_container_low": "#1b1c1e",
+      "background": "#121315",
+      "secondary_container": "#0566d9",
+      "on_primary_fixed_variant": "#5c4215",
+      "raised-card": "#121418",
+      "theater-backdrop": "#050608",
+      "ink-primary": "#f3f2ef",
+      "secondary_fixed_dim": "#adc6ff",
+      "surface_bright": "#38393b",
+      "spec-blue": "#3b82f6",
+      "surface_container_lowest": "#0d0e10",
+      "on_primary": "#432c01",
+      "on_secondary_fixed_variant": "#004395",
+      "error_container": "#93000a",
+      "surface_tint": "#e7c088",
+      "on_error": "#690005",
+      "on_tertiary_fixed": "#031c38",
+      "secondary": "#adc6ff",
+      "outline_variant": "#4e453a",
+      "on_surface": "#e3e2e5",
+      "sunken-chrome": "#0c0d10",
+      "hdr-gold": "#d99a26",
+      "on_tertiary_fixed_variant": "#334866",
+      "surface_container_highest": "#343537",
+      "outline": "#9a8f82",
+      "tertiary_fixed_dim": "#b2c8ec",
+      "inverse_primary": "#76592a",
+      "ink-muted": "#606572",
+      "on_secondary": "#002e6a",
+      "primary": "#e7c088",
+      "primary_fixed": "#ffddaf",
+      "audio-emerald": "#10b981",
+      "on_tertiary": "#1b314e",
+      "input-background": "#0d0f12",
+      "primary_fixed_dim": "#e7c088",
+      "on_secondary_fixed": "#001a42",
+      "error": "#ffb4ab",
+      "on_tertiary_container": "#283d5b",
+      "on_secondary_container": "#e6ecff",
+      "inverse_on_surface": "#303033",
+      "secondary_fixed": "#d8e2ff",
+      "dolby-violet": "#9333ea",
+      "inverse_surface": "#e3e2e5",
+      "surface_container_high": "#292a2c",
+      "on_error_container": "#ffdad6",
+      "canvas-background": "#090a0c",
+      "status-emerald": "#34d399",
+      "tertiary_container": "#93a8cb",
+      "on_primary_fixed": "#281800",
+      "surface_dim": "#121315",
+      "surface": "#121315"
+    },
+    "designMd": "---\nname: Cinema Atelier\ncolors:\n  surface: '#121315'\n  surface-dim: '#121315'\n  surface-bright: '#38393b'\n  surface-container-lowest: '#0d0e10'\n  surface-container-low: '#1b1c1e'\n  surface-container: '#1f2022'\n  surface-container-high: '#292a2c'\n  surface-container-highest: '#343537'\n  on-surface: '#e3e2e5'\n  on-surface-variant: '#d1c5b6'\n  inverse-surface: '#e3e2e5'\n  inverse-on-surface: '#303033'\n  outline: '#9a8f82'\n  outline-variant: '#4e453a'\n  surface-tint: '#e7c088'\n  primary: '#e7c088'\n  on-primary: '#432c01'\n  primary-container: '#c5a16b'\n  on-primary-container: '#50370b'\n  inverse-primary: '#76592a'\n  secondary: '#adc6ff'\n  on-secondary: '#002e6a'\n  secondary-container: '#0566d9'\n  on-secondary-container: '#e6ecff'\n  tertiary: '#b2c8ec'\n  on-tertiary: '#1b314e'\n  tertiary-container: '#93a8cb'\n  on-tertiary-container: '#283d5b'\n  error: '#ffb4ab'\n  on-error: '#690005'\n  error-container: '#93000a'\n  on-error-container: '#ffdad6'\n  primary-fixed: '#ffddaf'\n  primary-fixed-dim: '#e7c088'\n  on-primary-fixed: '#281800'\n  on-primary-fixed-variant: '#5c4215'\n  secondary-fixed: '#d8e2ff'\n  secondary-fixed-dim: '#adc6ff'\n  on-secondary-fixed: '#001a42'\n  on-secondary-fixed-variant: '#004395'\n  tertiary-fixed: '#d4e3ff'\n  tertiary-fixed-dim: '#b2c8ec'\n  on-tertiary-fixed: '#031c38'\n  on-tertiary-fixed-variant: '#334866'\n  background: '#121315'\n  on-background: '#e3e2e5'\n  surface-variant: '#343537'\n  canvas-background: '#090a0c'\n  sunken-chrome: '#0c0d10'\n  raised-card: '#121418'\n  input-background: '#0d0f12'\n  theater-backdrop: '#050608'\n  gold-accent: '#c5a16b'\n  status-emerald: '#34d399'\n  spec-blue: '#3b82f6'\n  hdr-gold: '#d99a26'\n  dolby-violet: '#9333ea'\n  audio-emerald: '#10b981'\n  error-red: '#d46a60'\n  ink-primary: '#f3f2ef'\n  ink-secondary: '#bcbec6'\n  ink-tertiary: '#9298a6'\n  ink-muted: '#606572'\ntypography:\n  headline-xl:\n    fontFamily: Noto Serif\n    fontSize: 40px\n    fontWeight: '600'\n    lineHeight: 48px\n  headline-lg:\n    fontFamily: Noto Serif\n    fontSize: 28px\n    fontWeight: '600'\n    lineHeight: 36px\n  headline-md:\n    fontFamily: Noto Serif\n    fontSize: 20px\n    fontWeight: '500'\n    lineHeight: 28px\n  body-lg:\n    fontFamily: Inter\n    fontSize: 16px\n    fontWeight: '400'\n    lineHeight: 24px\n  body-md:\n    fontFamily: Inter\n    fontSize: 14px\n    fontWeight: '400'\n    lineHeight: 20px\n  body-sm:\n    fontFamily: Inter\n    fontSize: 13px\n    fontWeight: '400'\n    lineHeight: 18px\n  label-xs:\n    fontFamily: JetBrains Mono\n    fontSize: 11px\n    fontWeight: '500'\n    lineHeight: 16px\n    letterSpacing: 0.05em\nrounded:\n  sm: 0.125rem\n  DEFAULT: 0.25rem\n  md: 0.375rem\n  lg: 0.5rem\n  xl: 0.75rem\n  full: 9999px\nspacing:\n  gutter: 1rem\n  margin: 1.5rem\n  space-xs: 0.25rem\n  space-sm: 0.5rem\n  space-md: 1rem\n  space-lg: 1.5rem\n  space-xl: 2.5rem\n---\n\n## Brand & Style\n\nThis design system channels a precision optical darkroom and an archival cinema gallery. The experience is quiet, disciplined, tactile, and calibrated for long viewing sessions in dark environments. \n\n- **Brand Personality:** Disciplined, archival, precision-engineered, atmospheric, and refined.\n- **Target Audience:** Cinephiles, media archivists, audio engineers, and technical users who value uncompromising quality and distraction-free interfaces.\n- **Emotional Response:** Calm focus, cinematic immersion, and tactile authenticity.\n- **Design Style:** Glassmorphism fused with Minimalism. Depth is achieved not through heavy drop shadows or neon glows, but via warm charcoal tonal steps, directional top specular rims, recessed bottom shadows, and restrained ambient lighting.\n\n## Colors\n\nThe color palette is anchored by a deep warm darkroom charcoal canvas, layered with precise tonal steps to establish hierarchy without relying on harsh lines. Warm anodized gold serves as the primary UI accent, providing a sophisticated focal point against the dark surfaces.\n\nSemantic and technical spec colors are used strictly for status indicators, codecs, and format badges. Typography utilizes a dedicated ink ramp ranging from a warm ivory-white to a muted structural gray, ensuring optimal legibility and reduced eye strain during extended dark-room sessions.\n\n## Typography\n\nThe typography system pairs editorial serif headings with a clean, highly legible UI sans-serif and a technical monospace font for data-dense metrics. \n\n- **Headlines:** Editorial serif forms provide a cinematic, archival gravitas for titles and section headers.\n- **Body & Controls:** Clean sans-serif weights deliver exceptional clarity across navigational items, lists, and metadata.\n- **Technical & Specs:** Monospace numerals (`tabular-nums`) are reserved for codecs, frame rates, sample rates, commit SHAs, and diagnostic data.\n\n## Layout & Spacing\n\nThe layout philosophy relies on a strict 4px base spacing grid, prioritizing generous negative space, left-aligned scannable grids, and single-row feature comparisons over clutter.\n\n- **Grid System:** A fluid multi-column grid featuring consistent gutters and structured outer canvas margins.\n- **Adaptability:** The interface scales fluidly from compact mobile displays to expansive desktop cinema suites, adjusting padding and collapsible sidebar rails based on available viewport width while preserving structural rhythm.\n\n## Elevation & Depth\n\nDepth is articulated through physical metaphors appropriate for a darkroom environment. Rather than relying on heavy, diffused shadows or loud neon glows, hierarchy is established using warm charcoal tonal layering paired with directional optical illumination.\n\n- **Specular Rims:** UI cards and interactive panels feature a delicate 1px top specular rim to catch light, simulating physical anodized metal edges.\n- **Shadows:** Sunken elements and floating panels utilize deep, restrained contact shadows (`0 12px 32px rgba(0,0,0,0.47)`) to lift surfaces cleanly off the `#090a0c` canvas.\n- **Dividers:** Structural separations are handled via low-opacity hairline borders rather than high-contrast dividing lines.\n\n## Shapes\n\nThe shape language balances architectural precision with approachable ergonomics. \n\n- **Cards & Containers:** Standard UI cards, navigation items, and control fields employ a crisp `8px` corner radius to maintain a modern, uncluttered silhouette.\n- **Pills & Badges:** Status indicators, spec pills, and segmented buttons use fully rounded `999px` geometry to cleanly contain compact metadata.\n- **Full-Bleed Surfaces:** Structural canvas edges and major viewport dividers remain sharp at `0px` to anchor the interface firmly to the screen frame.\n\n## Components\n\nAll components should reflect the precision darkroom aesthetic, combining tactile glass surfaces, warm gold accents, and strict typographic hierarchies.\n\n- **Buttons:** Primary action buttons feature the warm anodized gold fill (`#c5a16b`) with dark high-contrast text (`#15110a`), while secondary actions use control glass fills with subtle top specular rims and hover states.\n- **Chips & Spec Pills:** Compact format badges (e.g., 4K, HDR, Dolby Vision, Audio) use fully rounded pill geometry with distinct semantic accent borders and muted backgrounds.\n- **Lists & Tables:** Left-aligned scannable rows separated by ultra-thin hairpins (`rgba(255, 255, 255, 0.08)`), utilizing monospace tabular numbers for technical metrics.\n- **Checkboxes & Radios:** Minimalist geometry utilizing sunken input backgrounds and gold accent fills upon activation, avoiding generic glowing drop shadows.\n- **Input Fields:** Recessed dark surfaces (`#0d0f12`) with subtle border containment, shifting to soft gold focus rings without harsh outer glows.\n- **Cards:** Raised charcoal panels (`#121418`) featuring the signature top specular rim and deep contact shadow, housing media posters, metadata, or system diagnostics.",
+    "colorVariant": "FIDELITY",
+    "overridePrimaryColor": "#c5a16b",
+    "overrideSecondaryColor": "#3b82f6",
+    "overrideNeutralColor": "#090a0c",
+    "spacingScale": 2,
+    "typography": {
+      "headline-md": {
+        "fontFamily": "Noto Serif",
+        "fontSize": "20px",
+        "fontWeight": "500",
+        "lineHeight": "28px"
+      },
+      "body-sm": {
+        "fontFamily": "Inter",
+        "fontSize": "13px",
+        "fontWeight": "400",
+        "lineHeight": "18px"
+      },
+      "label-xs": {
+        "fontFamily": "JetBrains Mono",
+        "fontSize": "11px",
+        "fontWeight": "500",
+        "lineHeight": "16px",
+        "letterSpacing": "0.05em"
+      },
+      "body-md": {
+        "fontFamily": "Inter",
+        "fontSize": "14px",
+        "fontWeight": "400",
+        "lineHeight": "20px"
+      },
+      "headline-lg": {
+        "fontFamily": "Noto Serif",
+        "fontSize": "28px",
+        "fontWeight": "600",
+        "lineHeight": "36px"
+      },
+      "body-lg": {
+        "fontFamily": "Inter",
+        "fontSize": "16px",
+        "fontWeight": "400",
+        "lineHeight": "24px"
+      },
+      "headline-xl": {
+        "fontFamily": "Noto Serif",
+        "fontSize": "40px",
+        "fontWeight": "600",
+        "lineHeight": "48px"
+      }
+    },
+    "spacing": {
+      "margin": "1.5rem",
+      "space-md": "1rem",
+      "space-sm": "0.5rem",
+      "space-xs": "0.25rem",
+      "gutter": "1rem",
+      "space-lg": "1.5rem",
+      "space-xl": "2.5rem"
+    },
+    "headlineFontFamily": "Noto Serif",
+    "bodyFontFamily": "Inter",
+    "labelFontFamily": "JetBrains Mono"
+  },
+  "screens": {
+    "index": {
+      "id": "d619c399675b4e7da777b41f01492f05",
+      "sourceScreen": "projects/2479353728526915907/screens/d619c399675b4e7da777b41f01492f05",
+      "x": 0,
+      "y": 0,
+      "width": 2560,
+      "height": 5356
+    }
+  },
+  "metadata": {
+    "userRole": "OWNER"
+  }
+}

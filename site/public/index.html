@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html class="dark" lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LumaCinema — Linux-First HDR Cinema Player &amp; Film Archive</title>
+  <meta name="description" content="Open-source Linux-first darkroom HDR cinema player and personal film archive built with C++23, Qt 6 Quick, libmpv, experimental native FFmpeg/libplacebo, PipeWire, CamillaDSP, and Rust luma-hub." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Noto+Serif:wght@500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script>
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          colors: {
+            "audio-emerald": "#10b981",
+            "theater-backdrop": "#050608",
+            "raised-card": "#121418",
+            "canvas-background": "#090a0c",
+            "sunken-chrome": "#0c0d10",
+            "input-background": "#0d0f12",
+            "surface-container": "#1f2022",
+            "surface-container-high": "#292a2c",
+            "surface-bright": "#38393b",
+            "primary-container": "#c5a16b",
+            "primary": "#e7c088",
+            "on-primary-fixed": "#15110a",
+            "ink-primary": "#f3f2ef",
+            "ink-secondary": "#bcbec6",
+            "ink-tertiary": "#9298a6",
+            "ink-muted": "#606572",
+            "status-emerald": "#34d399",
+            "spec-blue": "#3b82f6",
+            "hdr-gold": "#d99a26",
+            "dolby-violet": "#9333ea",
+            "outline-variant": "#4e453a"
+          },
+          fontFamily: {
+            sans: ["Inter", "Noto Sans CJK SC", "sans-serif"],
+            serif: ["Noto Serif", "Noto Serif CJK SC", "Georgia", "serif"],
+            mono: ["JetBrains Mono", "DejaVu Sans Mono", "monospace"]
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    html { scroll-behavior: smooth; }
+    .specular-rim {
+      box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.12), 0 12px 32px rgba(0, 0, 0, 0.47);
+    }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="bg-canvas-background text-ink-primary font-sans text-[14px] leading-5 antialiased selection:bg-primary-container/30 selection:text-ink-primary">
+  <!-- Floating 56px Translucent Glass Top Navigation -->
+  <header class="fixed top-4 left-0 right-0 z-50 px-4">
+    <nav aria-label="Primary Navigation" class="bg-surface-container/80 backdrop-blur-md h-14 rounded-xl mx-auto shadow-lg flex justify-between items-center w-full max-w-7xl px-6 border border-white/10">
+      <a class="flex items-center gap-3 group" href="#features">
+        <div class="w-8 h-8 rounded-lg bg-sunken-chrome flex items-center justify-center border border-outline-variant/30 group-hover:border-primary/50 transition-colors duration-200">
+          <span class="material-symbols-outlined text-primary text-[18px]" aria-hidden="true">camera</span>
+        </div>
+        <span class="font-serif text-[20px] leading-7 text-ink-primary font-semibold tracking-tight">LumaCinema</span>
+      </a>
+      <div class="hidden md:flex items-center gap-1">
+        <a class="px-3 py-1.5 rounded-lg text-primary hover:bg-surface-container-high/50 transition-colors duration-200" href="#features">Overview</a>
+        <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high/50 transition-colors duration-200" href="#architecture">Architecture</a>
+        <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high/50 transition-colors duration-200" href="#linux-matrix">Linux Matrix</a>
+        <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high/50 transition-colors duration-200" href="#packages">Packages</a>
+        <a class="px-3 py-1.5 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high/50 transition-colors duration-200" href="https://github.com/buguj23/LumaCinema/blob/main/docs/LICENSING_AND_COMPLIANCE.md" target="_blank" rel="noopener noreferrer">Compliance</a>
+      </div>
+      <div class="flex items-center gap-3">
+        <a href="https://github.com/buguj23/LumaCinema/actions" target="_blank" rel="noopener noreferrer" class="hidden sm:flex items-center gap-2 px-3 py-1 rounded-full bg-sunken-chrome border border-outline-variant/30 hover:border-status-emerald/50 transition-colors">
+          <span class="w-2 h-2 rounded-full bg-status-emerald" aria-hidden="true"></span>
+          <span class="font-mono text-[11px] text-ink-secondary tabular-nums">main · 78cfe8d</span>
+        </a>
+        <a class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg bg-surface-container-high/70 hover:bg-surface-container-high text-ink-primary text-[13px] border border-outline-variant/30 transition-colors duration-200" href="https://github.com/buguj23/LumaCinema" rel="noopener noreferrer" target="_blank">
+          <span class="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">code</span>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="pt-32 pb-24">
+    <!-- Hero Section -->
+    <section class="max-w-7xl mx-auto px-6" id="features">
+      <div class="max-w-3xl">
+        <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 mb-6">
+          <span class="w-1.5 h-1.5 rounded-full bg-primary-container" aria-hidden="true"></span>
+          <span class="font-mono text-[11px] tracking-wider text-primary">Linux-First · Public Open Source · v0.7.0</span>
+        </div>
+        <h1 class="font-serif text-[40px] sm:text-[48px] leading-[1.15] font-semibold text-ink-primary tracking-tight mb-6">
+          Cinema-grade playback, built for the Linux stack.
+        </h1>
+        <p class="text-[16px] leading-6 text-ink-secondary mb-8">
+          Precision optical darkroom player and personal film archive. Engineered with Wayland/X11 capability probing, Oklab color processing, neural GLSL upscaling, PipeWire with bundled managed CamillaDSP, and a Rust <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded border border-outline-variant/30">luma-hub</code> daemon.
+        </p>
+        <div class="flex flex-wrap items-center gap-4 mb-14">
+          <a class="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-primary-container text-on-primary-fixed text-[14px] font-medium hover:bg-primary transition-colors duration-200 shadow-lg" href="#packages">
+            <span>Explore Packages</span>
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">arrow_downward</span>
+          </a>
+          <a class="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-sunken-chrome text-ink-primary text-[14px] border border-outline-variant/40 hover:border-primary/50 hover:bg-raised-card transition-colors duration-200" href="https://github.com/buguj23/LumaCinema/blob/main/docs/ARCHITECTURE_BOTTOM_LAYER.md" target="_blank" rel="noopener noreferrer">
+            <span>View Architecture</span>
+          </a>
+        </div>
+      </div>
+
+      <!-- Theater-Framed Real App Screenshot Showcase -->
+      <div class="bg-theater-backdrop rounded-xl p-3 sm:p-4 specular-rim border border-white/10">
+        <div class="relative rounded-lg overflow-hidden bg-canvas-background aspect-[16/10] w-full">
+          <img class="w-full h-full object-cover" src="assets/player_hdr.png" alt="LumaCinema HDR player screenshot displaying the Cinema Atelier quality drawer, waveform scope, spline tone curve, and gamut mapping controls" />
+        </div>
+        <div class="mt-3 px-4 py-2.5 rounded-lg bg-sunken-chrome border border-white/10 flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2">
+            <span class="w-2 h-2 rounded-full bg-status-emerald" aria-hidden="true"></span>
+            <span class="font-mono text-[11px] text-ink-secondary tabular-nums">libmpv 2.6.0 · VulkanRingInterop · Rec.709 / PQ / HLG · 0 UI FBO Copies · PipeWire 48kHz–384kHz</span>
+          </div>
+          <span class="font-mono text-[11px] text-ink-tertiary tabular-nums">Real capture · docs/screenshots/player_hdr.png</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dual-Engine Playback Band -->
+    <section class="max-w-7xl mx-auto px-6 mt-24" id="architecture">
+      <div class="mb-10">
+        <span class="font-mono text-[11px] text-primary uppercase tracking-widest">Playback Architecture</span>
+        <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-2">Dual-Engine Precision Pipeline</h2>
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="bg-raised-card rounded-xl p-6 specular-rim border border-white/10 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between gap-3 mb-4">
+              <span class="px-2.5 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 text-primary font-mono text-[11px]">Default Engine</span>
+              <span class="font-mono text-[11px] text-status-emerald">Recommended</span>
+            </div>
+            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">libmpv + Direct HDR (gpu-next)</h3>
+            <p class="text-ink-secondary mb-6 leading-relaxed">
+              Default playback path combining embedded scene-graph interop (<code class="font-mono text-[12px] text-ink-primary">VulkanRingInterop</code>, zero UI FBO copies) with external <code class="font-mono text-[12px] text-ink-primary">gpu-next</code> HDR10/HLG/Dolby Vision, neural GLSL shaders (<code class="font-mono text-[12px]">ArtCNN</code>, <code class="font-mono text-[12px]">CuNNy</code>, <code class="font-mono text-[12px]">FSRCNNX</code>, <code class="font-mono text-[12px]">SSimDownscaler</code>), and optical-flow interpolation (<code class="font-mono text-[12px]">VK_NV_optical_flow</code>, RIFE, MVTools).
+            </p>
+          </div>
+          <div class="pt-4 border-t border-white/10 grid grid-cols-2 gap-4">
+            <div>
+              <span class="font-mono text-[11px] text-ink-tertiary block">Color Pipeline</span>
+              <span class="text-[13px] text-ink-primary">Oklab + Spline / BT.2390</span>
+            </div>
+            <div>
+              <span class="font-mono text-[11px] text-ink-tertiary block">Sync &amp; Control</span>
+              <span class="text-[13px] text-ink-primary">Event-driven IPC + AvSyncArbiter</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="bg-raised-card rounded-xl p-6 specular-rim border border-white/10 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between gap-3 mb-4">
+              <span class="px-2.5 py-1 rounded-full bg-surface-container-high border border-outline-variant/40 text-ink-secondary font-mono text-[11px]">Experimental Opt-in · Default OFF</span>
+              <span class="font-mono text-[11px] text-ink-tertiary">LGPL-2.1 Isolated</span>
+            </div>
+            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">Native FFmpeg + libplacebo</h3>
+            <p class="text-ink-secondary mb-4 leading-relaxed">
+              Explicitly enabled via <code class="font-mono text-[12px] text-ink-primary">--native-video-engine</code> or Settings toggle. Uses a versioned shared helper <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">libluma-placebo-libav.so.1</code> (exporting only 2 symbols), bounded frame/PCM queues, live PQ/HLG tone &amp; gamut mapping tests, and Dolby Vision frame-level fallback to <code class="font-mono text-[12px]">mpv</code>.
+            </p>
+            <div class="px-3 py-2 rounded-lg bg-sunken-chrome border border-hdr-gold/30 mb-6">
+              <span class="font-mono text-[11px] text-hdr-gold">Current output: Rec.709 / BT.1886 / 100 nits SDR via CPU decode (physical HDR scanout not yet certified)</span>
+            </div>
+          </div>
+          <div class="pt-4 border-t border-white/10 grid grid-cols-2 gap-4">
+            <div>
+              <span class="font-mono text-[11px] text-ink-tertiary block">ABI Boundary</span>
+              <span class="text-[13px] text-ink-primary">Dynamic shared object (SOVERSION 1)</span>
+            </div>
+            <div>
+              <span class="font-mono text-[11px] text-ink-tertiary block">Hardware HIL</span>
+              <span class="text-[13px] text-ink-primary">RTX 4060 Vulkan SDR-mapped (51 frames)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Verified Linux Matrix Strip -->
+    <section class="max-w-7xl mx-auto px-6 mt-24" id="linux-matrix">
+      <div class="mb-10">
+        <span class="font-mono text-[11px] text-primary uppercase tracking-widest">Continuous Verification</span>
+        <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-2">Verified Linux Matrix</h2>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="bg-raised-card rounded-xl p-5 specular-rim border border-white/10">
+          <div class="font-serif text-[40px] leading-[48px] text-ink-primary tabular-nums mb-1">6</div>
+          <div class="text-[14px] text-ink-primary font-medium mb-2">Headless Compositors</div>
+          <p class="font-mono text-[11px] text-ink-tertiary">X11 · Sway · Mutter · Weston · Labwc · KWin 6</p>
+        </div>
+        <div class="bg-raised-card rounded-xl p-5 specular-rim border border-white/10">
+          <div class="font-serif text-[40px] leading-[48px] text-ink-primary tabular-nums mb-1">4</div>
+          <div class="text-[14px] text-ink-primary font-medium mb-2">Distro Targets</div>
+          <p class="font-mono text-[11px] text-ink-tertiary">Debian 13 · Fedora 42 · openSUSE · Arch</p>
+        </div>
+        <div class="bg-raised-card rounded-xl p-5 specular-rim border border-white/10">
+          <div class="font-serif text-[40px] leading-[48px] text-ink-primary tabular-nums mb-1">7</div>
+          <div class="text-[14px] text-ink-primary font-medium mb-2">Distribution Artifacts</div>
+          <p class="font-mono text-[11px] text-ink-tertiary">5 Native + Flatpak + AppImage (x86_64)</p>
+        </div>
+        <div class="bg-raised-card rounded-xl p-5 specular-rim border border-white/10">
+          <div class="font-serif text-[40px] leading-[48px] text-status-emerald tabular-nums mb-1">29/29</div>
+          <div class="text-[14px] text-ink-primary font-medium mb-2">Cloud CI Jobs Passing</div>
+          <p class="font-mono text-[11px] text-ink-tertiary tabular-nums">v2 / 78cfe8d (4/4 workflows)</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Native-First Packaging Grid -->
+    <section class="max-w-7xl mx-auto px-6 mt-24" id="packages">
+      <div class="flex flex-wrap items-end justify-between gap-4 mb-10">
+        <div>
+          <span class="font-mono text-[11px] text-primary uppercase tracking-widest">Distribution</span>
+          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-2">Native-First Packaging</h2>
+        </div>
+        <span class="px-3 py-1 rounded-full bg-sunken-chrome border border-outline-variant/40 font-mono text-[11px] text-ink-secondary">
+          Note: aarch64 currently unbuilt / uncertified
+        </span>
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div class="lg:col-span-7 bg-raised-card rounded-xl p-6 specular-rim border border-white/10">
+          <div class="flex items-center justify-between gap-3 mb-4">
+            <span class="px-2.5 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 text-primary font-mono text-[11px]">Track 1 · Primary Native</span>
+            <span class="font-mono text-[11px] text-ink-tertiary">x86_64</span>
+          </div>
+          <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">Debian 13 · Ubuntu 24.04 · Fedora 42 · openSUSE · Arch</h3>
+          <p class="text-ink-secondary mb-6 leading-relaxed">
+            Native <code class="font-mono text-[12px] text-ink-primary">.deb</code>, <code class="font-mono text-[12px] text-ink-primary">.rpm</code>, and <code class="font-mono text-[12px] text-ink-primary">.pkg.tar.zst</code> packages with bundled managed <code class="font-mono text-[12px] text-ink-primary">CamillaDSP 4.1</code>, unrestricted ALSA Exclusive mode, and D-Bus <code class="font-mono text-[12px] text-ink-primary">ReserveDevice1</code> audio handoff.
+          </p>
+          <div class="bg-sunken-chrome rounded-lg p-3.5 border border-white/10 flex items-center justify-between gap-3">
+            <code id="install-cmd" class="font-mono text-[11px] text-ink-primary overflow-x-auto whitespace-nowrap">git clone https://github.com/buguj23/LumaCinema.git &amp;&amp; cd LumaCinema &amp;&amp; ./scripts/install-local.sh</code>
+            <button class="px-2.5 py-1 rounded bg-surface-container-high hover:bg-surface-bright text-ink-primary font-mono text-[11px] transition-colors shrink-0" id="copy-install-btn" type="button">
+              Copy
+            </button>
+          </div>
+        </div>
+        <div class="lg:col-span-5 bg-raised-card rounded-xl p-6 specular-rim border border-white/10 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between gap-3 mb-4">
+              <span class="px-2.5 py-1 rounded-full bg-surface-container-high border border-outline-variant/40 text-ink-secondary font-mono text-[11px]">Track 2 · Secondary Portable</span>
+            </div>
+            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">Flatpak KDE 6.12 + AppImage</h3>
+            <p class="text-ink-secondary mb-6 leading-relaxed">
+              Sandboxed Flatpak (<code class="font-mono text-[12px] text-ink-primary">codecs-extra</code> + Landlock + Secret Portal) and Portable AppImage with Ubuntu media provenance, verified <code class="font-mono text-[12px] text-ink-primary">LD_LIBRARY_PATH</code> <code class="font-mono text-[12px]">libmpv</code> override, matching source archives, and Qt 6.7.3 / ICU 73.2 notices.
+            </p>
+          </div>
+          <div class="pt-4 border-t border-white/10 flex items-center justify-between">
+            <span class="font-mono text-[11px] text-ink-tertiary">Flatpak Runtime</span>
+            <span class="font-mono text-[11px] text-ink-primary">org.kde.Platform//6.12</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Cinema Atelier Archive Preview Strip -->
+    <section class="max-w-7xl mx-auto px-6 mt-24">
+      <div class="bg-raised-card rounded-xl p-4 sm:p-6 specular-rim border border-white/10 grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+        <div class="lg:col-span-5">
+          <span class="font-mono text-[11px] text-primary uppercase tracking-widest">Cinema Atelier UI</span>
+          <h2 class="font-serif text-[24px] leading-8 font-semibold text-ink-primary mt-2 mb-3">Archival Library &amp; Ticket Wallet</h2>
+          <p class="text-ink-secondary leading-relaxed mb-4">
+            Darkroom charcoal (<code class="font-mono text-[12px]">#090a0c</code>) and ivory gallery paper (<code class="font-mono text-[12px]">#f4f2ed</code>) themes powered by Qt 6 Quick, build-time precompiled <code class="font-mono text-[12px]">VectorIcon</code> curves, dual FTS5 search, 96-slice Movie Barcodes, and <code class="font-mono text-[12px]">qmllint</code>-clean QML.
+          </p>
+          <a class="inline-flex items-center gap-1.5 text-[13px] text-primary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema/blob/main/README.md" target="_blank" rel="noopener noreferrer">
+            <span>Read full README</span>
+            <span class="material-symbols-outlined text-[16px]" aria-hidden="true">arrow_forward</span>
+          </a>
+        </div>
+        <div class="lg:col-span-7 bg-theater-backdrop rounded-lg overflow-hidden border border-white/10">
+          <img class="w-full h-auto block" src="assets/library.png" alt="LumaCinema library home view showing full-bleed hero showcase, archival ticket stubs, and translucent topbar" />
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Honest Status & Licensing Footer -->
+  <footer class="bg-canvas-background border-t border-white/10">
+    <div class="flex flex-col md:flex-row justify-between items-start md:items-center w-full max-w-7xl mx-auto px-6 py-8 gap-6">
+      <div class="max-w-xl">
+        <p class="text-[13px] text-ink-primary mb-2">&copy; 2026 LumaCinema Contributors &middot; First-party source licensed under MIT.</p>
+        <p class="font-mono text-[11px] text-ink-tertiary leading-relaxed">
+          Combined binary distributions are NOT MIT-only and preserve upstream LGPL-2.1, LGPL-3.0, ISC, Unicode/ICU, MPL-2.0, and GPL-2.0+/GPL-3.0+ obligations (including separately licensed CamillaDSP 4.1).
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-6 text-[13px]">
+        <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema/blob/main/docs/ARCHITECTURE_BOTTOM_LAYER.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+        <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema/blob/main/docs/NATIVE_PLACEBO_ENGINE.md" target="_blank" rel="noopener noreferrer">Native Engine</a>
+        <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema/blob/main/docs/LICENSING_AND_COMPLIANCE.md" target="_blank" rel="noopener noreferrer">Compliance</a>
+        <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const copyBtn = document.getElementById("copy-install-btn");
+    const installCmd = document.getElementById("install-cmd");
+    if (copyBtn && installCmd) {
+      copyBtn.addEventListener("click", () => {
+        navigator.clipboard?.writeText(installCmd.textContent.trim());
+        copyBtn.textContent = "Copied";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1800);
+      });
+    }
+  </script>
+</body>
+</html>
