@@ -18,3 +18,4 @@ __pycache__/
 *.pyc
 /sys
 /.workbuddy/
+node_modules/
