@@ -1150,16 +1150,19 @@ Item {
                     model: walletView.filteredTickets
                     boundsBehavior: Flickable.StopAtBounds
 
-                    delegate: Rectangle {
+                    delegate: BentoMotion {
+                        id: ticketRowMotion
                         required property var modelData
                         required property int index
                         width: compactTicketList.width - 8
                         height: 62
-                        radius: 10
-                        color: rowMa.containsMouse ? (Theme.darkMode ? "#1effffff" : "#12000000")
-                                                   : (index % 2 === 1 ? (Theme.darkMode ? "#08ffffff" : "#06000000") : "transparent")
-                        border.width: rowMa.containsMouse ? 1 : 0
-                        border.color: Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.32)
+                        staggerIndex: Math.min(index, 8)
+                        enterOffsetY: 8
+                        enterDuration: Theme.durFeedbackSlow
+                        hovered: rowMa.containsMouse
+                        pressed: rowMa.pressed
+                        hoverScale: 1.0
+                        pressScale: 0.988
                         Accessible.role: Accessible.Button
                         Accessible.name: "票根：" + String(modelData.title || "未命名影片")
                         Keys.onReturnPressed: {
@@ -1170,77 +1173,88 @@ Item {
                             walletView.focusedIndex = index
                             walletView.openPoker(modelData, walletView.filteredTickets.length - index)
                         }
-                        Row {
-                            anchors.fill: parent
-                            anchors.leftMargin: 10; anchors.rightMargin: 12
-                            spacing: 12
 
-                            Rectangle {
-                                width: 72; height: 40; radius: 6
-                                anchors.verticalCenter: parent.verticalCenter
-                                color: walletView.extractSignatureColor(modelData)
-                                clip: true
-                                RoundedImage {
-                                    id: rowThumb
-                                    anchors.fill: parent
-                                    radius: 6
-                                    maxDecodeWidth: 200
-                                    readonly property string rawStill: modelData && modelData.stillPath ? String(modelData.stillPath) : ""
-                                    source: rawStill.length > 0 ? (rawStill.indexOf("file://") === 0 || rawStill.indexOf("://") > 0 ? rawStill : ("file://" + rawStill)) : ""
-                                }
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: 10
+                            color: rowMa.containsMouse ? (Theme.darkMode ? "#1effffff" : "#12000000")
+                                                       : (ticketRowMotion.index % 2 === 1 ? (Theme.darkMode ? "#08ffffff" : "#06000000") : "transparent")
+                            border.width: rowMa.containsMouse ? 1 : 0
+                            border.color: Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.32)
+                            Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+                            Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+                            Row {
+                                anchors.fill: parent
+                                anchors.leftMargin: 10; anchors.rightMargin: 12
+                                spacing: 12
+
                                 Rectangle {
-                                    visible: !rowThumb.ready
-                                    anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
-                                    width: 4
+                                    width: 72; height: 40; radius: 6
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: walletView.extractSignatureColor(ticketRowMotion.modelData)
+                                    clip: true
+                                    RoundedImage {
+                                        id: rowThumb
+                                        anchors.fill: parent
+                                        radius: 6
+                                        maxDecodeWidth: 200
+                                        readonly property string rawStill: ticketRowMotion.modelData && ticketRowMotion.modelData.stillPath ? String(ticketRowMotion.modelData.stillPath) : ""
+                                        source: rawStill.length > 0 ? (rawStill.indexOf("file://") === 0 || rawStill.indexOf("://") > 0 ? rawStill : ("file://" + rawStill)) : ""
+                                    }
+                                    Rectangle {
+                                        visible: !rowThumb.ready
+                                        anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                                        width: 4
+                                        color: walletView.rlAccent
+                                    }
+                                }
+
+                                Column {
+                                    width: Math.max(80, parent.width - 72 - 64 - 18 - 36)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 3
+                                    Text {
+                                        width: parent.width
+                                        text: String(ticketRowMotion.modelData.title || "未命名影片")
+                                        color: walletView.rlInk
+                                        font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                    }
+                                    Text {
+                                        width: parent.width
+                                        text: (String(ticketRowMotion.modelData.watchedAt || "").slice(0, 10) || "无日期")
+                                              + "  ·  " + String(ticketRowMotion.modelData.materialTheme || "classic")
+                                              + (String(ticketRowMotion.modelData.note || "").length > 0 ? ("  ·  " + String(ticketRowMotion.modelData.note)) : "")
+                                        color: walletView.rlMuted
+                                        font.family: Theme.fontMono; font.pixelSize: 10
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                Text {
+                                    width: 64
+                                    horizontalAlignment: Text.AlignRight
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "★".repeat(Math.max(1, Math.min(5, Number(ticketRowMotion.modelData.rating || 5))))
                                     color: walletView.rlAccent
+                                    font.pixelSize: 11
                                 }
-                            }
 
-                            Column {
-                                width: Math.max(80, parent.width - 72 - 64 - 18 - 36)
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: 3
-                                Text {
-                                    width: parent.width
-                                    text: String(modelData.title || "未命名影片")
-                                    color: walletView.rlInk
-                                    font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
-                                    elide: Text.ElideRight
-                                }
-                                Text {
-                                    width: parent.width
-                                    text: (String(modelData.watchedAt || "").slice(0, 10) || "无日期")
-                                          + "  ·  " + String(modelData.materialTheme || "classic")
-                                          + (String(modelData.note || "").length > 0 ? ("  ·  " + String(modelData.note)) : "")
+                                VectorIcon {
+                                    name: "chevron-right"; size: 14
                                     color: walletView.rlMuted
-                                    font.family: Theme.fontMono; font.pixelSize: 10
-                                    elide: Text.ElideRight
+                                    anchors.verticalCenter: parent.verticalCenter
                                 }
                             }
-
-                            Text {
-                                width: 64
-                                horizontalAlignment: Text.AlignRight
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "★".repeat(Math.max(1, Math.min(5, Number(modelData.rating || 5))))
-                                color: walletView.rlAccent
-                                font.pixelSize: 11
-                            }
-
-                            VectorIcon {
-                                name: "chevron-right"; size: 14
-                                color: walletView.rlMuted
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
-                        }
-                        MouseArea {
-                            id: rowMa
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                walletView.focusedIndex = index
-                                walletView.openPoker(modelData, walletView.filteredTickets.length - index)
+                            MouseArea {
+                                id: rowMa
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    walletView.focusedIndex = ticketRowMotion.index
+                                    walletView.openPoker(ticketRowMotion.modelData, walletView.filteredTickets.length - ticketRowMotion.index)
+                                }
                             }
                         }
                     }
