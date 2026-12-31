@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -255,6 +256,77 @@ def _read_log_since(log_path: Path, offset: int) -> tuple[str, int]:
     return raw[offset:].decode("utf-8", errors="replace"), len(raw)
 
 
+def _wait_for_rendered_frames(
+    rpc: Callable[..., dict[str, Any]],
+    *,
+    rendered_before: int,
+    min_delta: int = 2,
+    timeout_sec: float,
+    pump_filename: str | None = None,
+    poll_interval_sec: float = 0.2,
+    pump_interval_sec: float = 2.0,
+    clock: Callable[[], float] = time.monotonic,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> tuple[bool, int]:
+    """Wait until `video.renderedFrames` advances by at least `min_delta`.
+
+    On headless Xvfb (`QT_QPA_PLATFORM=xcb`) + `llvmpipe`, Qt's `QQuickWindow`
+    can stop scheduling repaints without vsync after a no-op preset switch or
+    seek, even while mpv has decoded frames ready.  When progress stalls for
+    `pump_interval_sec`, this helper nudges playback (if paused/near-EOF or
+    repeatedly stalled) and triggers a `capture_composited_frame` repaint pass
+    to flush `updatePaintNode()` -> `renderMpvFrame()`.
+    """
+    target = rendered_before + max(1, min_delta)
+    deadline = clock() + timeout_sec
+    last_rendered = rendered_before
+    last_progress_at = clock()
+    last_pump_at = last_progress_at
+    pump_count = 0
+
+    while clock() < deadline:
+        cur_st = rpc("player_command", {"action": "status"})
+        duration = float(cur_st.get("duration") or 0.0)
+        position = float(cur_st.get("position") or 0.0)
+        if cur_st.get("eofReached") or (duration > 1.0 and position >= duration - 0.35):
+            rpc("player_command", {"action": "seek", "position": 0.5})
+            rpc("player_command", {"action": "play"})
+        elif cur_st.get("paused"):
+            rpc("player_command", {"action": "play"})
+
+        cur_pipe = rpc("pipeline_json")
+        cur_rendered = int((cur_pipe.get("video") or {}).get("renderedFrames", 0))
+        if cur_rendered > last_rendered:
+            last_rendered = cur_rendered
+            last_progress_at = clock()
+        if cur_rendered >= target:
+            return True, cur_rendered
+
+        now = clock()
+        if (
+            pump_filename
+            and (now - last_progress_at) >= pump_interval_sec
+            and (now - last_pump_at) >= pump_interval_sec
+        ):
+            pump_count += 1
+            last_pump_at = now
+            if pump_count % 2 == 0:
+                rpc("player_command", {"action": "seek", "position": 0.5})
+                rpc("player_command", {"action": "play"})
+            rpc("capture_composited_frame", {"filename": pump_filename})
+            cur_pipe = rpc("pipeline_json")
+            cur_rendered = int((cur_pipe.get("video") or {}).get("renderedFrames", 0))
+            if cur_rendered > last_rendered:
+                last_rendered = cur_rendered
+                last_progress_at = clock()
+            if cur_rendered >= target:
+                return True, cur_rendered
+
+        sleeper(poll_interval_sec)
+
+    return False, last_rendered
+
+
 def run_upscale_shader_regression(
     player_bin: Path,
     media_path: Path,
@@ -391,23 +463,17 @@ def run_upscale_shader_regression(
                     _rpc("player_command", {"action": "play"})
 
                     # Wait for >=2 freshly rendered frames with the active shader preset
-                    frame_deadline = time.monotonic() + preset_timeout_sec
-                    frames_ready = False
-                    while time.monotonic() < frame_deadline:
-                        cur_st = _rpc("player_command", {"action": "status"})
-                        if cur_st.get("eofReached"):
-                            _rpc("player_command", {"action": "seek", "position": 0.5})
-                            _rpc("player_command", {"action": "play"})
-                        cur_pipe = _rpc("pipeline_json")
-                        cur_rendered = int((cur_pipe.get("video") or {}).get("renderedFrames", 0))
-                        if cur_rendered >= rendered_before + 2:
-                            frames_ready = True
-                            break
-                        time.sleep(0.2)
+                    frames_ready, rendered_after = _wait_for_rendered_frames(
+                        _rpc,
+                        rendered_before=rendered_before,
+                        min_delta=2,
+                        timeout_sec=preset_timeout_sec,
+                        pump_filename=png_path.name,
+                    )
                     if not frames_ready:
                         p_errors.append(
                             f"[{preset}] timed out waiting for renderedFrames to advance "
-                            f"(before={rendered_before})"
+                            f"(before={rendered_before}, after={rendered_after})"
                         )
 
                     # Capture frame (allow brief settle on initial reference frame for opening curtain fade)

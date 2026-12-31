@@ -186,6 +186,86 @@ class UpscaleShaderRegressionTests(unittest.TestCase):
         for preset in ("none", "artcnn", "cunny", "fsrcnnx", "chroma"):
             self.assertIn(f"| `{preset}` | **PASS** |", md)
 
+    def test_wait_for_rendered_frames_pumps_stalled_xvfb_repaint(self) -> None:
+        now = [0.0]
+        rendered = [2]
+        calls: list[tuple[str, dict | None]] = []
+
+        def fake_clock() -> float:
+            return now[0]
+
+        def fake_sleep(dt: float) -> None:
+            now[0] += dt
+
+        def fake_rpc(method: str, params: dict | None = None) -> dict:
+            calls.append((method, params))
+            if method == "player_command":
+                if (params or {}).get("action") == "status":
+                    return {"paused": False, "eofReached": False, "position": 0.5, "duration": 6.0}
+                return {"ok": True}
+            if method == "capture_composited_frame":
+                # Simulates QQuickWindow::grabWindow() forcing updatePaintNode() on Xvfb
+                rendered[0] += 1
+                return {"path": "/tmp/upscale_none.png"}
+            if method == "pipeline_json":
+                return {"video": {"renderedFrames": rendered[0]}}
+            return {}
+
+        ok, final_rendered = usr._wait_for_rendered_frames(
+            fake_rpc,
+            rendered_before=2,
+            min_delta=2,
+            timeout_sec=10.0,
+            pump_filename="upscale_none.png",
+            poll_interval_sec=0.5,
+            pump_interval_sec=2.0,
+            clock=fake_clock,
+            sleeper=fake_sleep,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(final_rendered, 4)
+        pump_calls = [c for c in calls if c[0] == "capture_composited_frame"]
+        self.assertEqual(len(pump_calls), 2)
+
+    def test_wait_for_rendered_frames_resumes_paused_and_near_eof(self) -> None:
+        now = [0.0]
+        rendered = [10]
+        actions: list[str] = []
+        status_seq = [
+            {"paused": True, "eofReached": False, "position": 0.5, "duration": 6.0},
+            {"paused": False, "eofReached": False, "position": 5.8, "duration": 6.0},
+            {"paused": False, "eofReached": False, "position": 0.6, "duration": 6.0},
+        ]
+
+        def fake_rpc(method: str, params: dict | None = None) -> dict:
+            if method == "player_command":
+                action = str((params or {}).get("action", ""))
+                actions.append(action)
+                if action == "status":
+                    return status_seq.pop(0) if status_seq else {"paused": False, "eofReached": False}
+                if action == "play":
+                    rendered[0] += 1
+                return {"ok": True}
+            if method == "pipeline_json":
+                return {"video": {"renderedFrames": rendered[0]}}
+            return {}
+
+        ok, final_rendered = usr._wait_for_rendered_frames(
+            fake_rpc,
+            rendered_before=10,
+            min_delta=2,
+            timeout_sec=10.0,
+            pump_filename="upscale_artcnn.png",
+            poll_interval_sec=0.2,
+            pump_interval_sec=2.0,
+            clock=lambda: now[0],
+            sleeper=lambda dt: now.__setitem__(0, now[0] + dt),
+        )
+        self.assertTrue(ok)
+        self.assertGreaterEqual(final_rendered, 12)
+        self.assertIn("play", actions)
+        self.assertIn("seek", actions)
+
 
 if __name__ == "__main__":
     unittest.main()
