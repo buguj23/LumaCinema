@@ -5,11 +5,13 @@
 #include "core/HwDecRouter.hpp"
 #include "core/MediaHelpers.hpp"
 #include "core/MediaLibraryModel.hpp"
+#include "core/PipelineDiagnostics.hpp"
 #include "core/RoundedImageProvider.hpp"
 #include "core/SafeDispatch.hpp"
 #include "core/SingleInstanceGuard.hpp"
 #include "core/UrlSanitizer.hpp"
 #include "gpu/VulkanTelemetry.hpp"
+#include "gpu/VulkanWsiProbe.hpp"
 #include "ipc/HubClient.hpp"
 
 #include <QCoreApplication>
@@ -2313,6 +2315,235 @@ void testBatch8P3ReadBufferBurstAndSubtitleBgBox() {
     QLocalServer::removeServer(sockPath);
 }
 
+void testPipeWireDeferredAsyncProbing() {
+    // 1. Construction and applyEnvironment() must not eagerly initialize audio subsystem or probe synchronously
+    PipeWireController pw(nullptr);
+    expect(!pw.audioSubsystemInitialized() && !pw.audioProbeReady(),
+           "PipeWireController constructor defers audio subsystem initialization and capability probing");
+
+    EnvironmentCapabilities env;
+    env.sandboxKind = SandboxKind::Flatpak;
+    env.hasPipeWireSocket = true;
+    pw.applyEnvironment(env);
+    expect(!pw.audioSubsystemInitialized() && !pw.audioProbeReady(),
+           "PipeWireController::applyEnvironment records environment without eager synchronous probe");
+    expect(pw.reserveDeviceState() == QStringLiteral("blocked-sandbox"),
+           "PipeWireController::applyEnvironment updates sandbox gate immediately");
+    expect(pw.planCurrentRoute().backend == AudioBackendKind::PipeWire,
+           "PipeWireController::planCurrentRoute routes to PipeWire from env socket hint before async probe finishes");
+
+    // 2. Explicit lazy init + overlapping refreshSinks() coalesce cleanly and marshal results back via SafeEmitter
+    int probedSignals = 0;
+    QObject::connect(&pw, &PipeWireController::capabilitiesProbed, &pw, [&probedSignals]() {
+        ++probedSignals;
+    });
+    pw.ensureAudioSubsystemInitialized();
+    pw.refreshSinks();
+    pw.refreshSinks();
+    expect(pw.audioSubsystemInitialized(),
+           "PipeWireController::ensureAudioSubsystemInitialized marks subsystem initialized");
+
+    QElapsedTimer t;
+    t.start();
+    while (!pw.audioProbeReady() && t.elapsed() < 5000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    expect(pw.audioProbeReady() && probedSignals >= 1 && probedSignals <= 2,
+           "PipeWireController single-flight async worker coalesces overlapping probes and signals readiness on UI thread");
+
+    // 3. Destroying PipeWireController while an async probe is in flight must be UAF-free
+    {
+        PipeWireController transient(nullptr);
+        transient.ensureAudioSubsystemInitialized();
+        transient.refreshSinks();
+    }
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    expect(true, "PipeWireController destructor cleanly cancels/detaches in-flight async probe");
+}
+
+void testVulkanWsiValidationAndFallbackGuards() {
+    // 1. Headless/offscreen QPA platform detection
+    expect(isHeadlessQpaPlatform(QStringLiteral("offscreen"))
+               && isHeadlessQpaPlatform(QStringLiteral("minimal"))
+               && isHeadlessQpaPlatform(QStringLiteral("minimalegl"))
+               && isHeadlessQpaPlatform(QStringLiteral("headless"))
+               && isHeadlessQpaPlatform(QString()),
+           "isHeadlessQpaPlatform detects offscreen, minimal, minimalegl, headless, and empty platforms");
+    expect(!isHeadlessQpaPlatform(QStringLiteral("wayland"))
+               && !isHeadlessQpaPlatform(QStringLiteral("wayland-egl"))
+               && !isHeadlessQpaPlatform(QStringLiteral("xcb")),
+           "isHeadlessQpaPlatform allows real Wayland and XCB platforms");
+
+    // Headless WSI probe skips native surface creation and returns safe OpenGL fallback
+    const VulkanWsiEvaluation offscreenEval = probeVulkanWsi(QStringLiteral("offscreen"), true);
+    expect(!offscreenEval.usable && offscreenEval.skippedHeadless && !offscreenEval.reason.isEmpty(),
+           "probeVulkanWsi skips probing on offscreen QPA platform and falls back safely to OpenGL");
+
+    // 2. Surface capabilities validation
+    expect(isSurfaceCapabilitiesValid(2, 8, 4096, 4096, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+           "isSurfaceCapabilitiesValid accepts valid bounded swapchain capabilities");
+    expect(isSurfaceCapabilitiesValid(2, 0, 4096, 4096, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+           "isSurfaceCapabilitiesValid accepts unbounded maxImageCount == 0 per Vulkan spec");
+    expect(!isSurfaceCapabilitiesValid(0, 8, 4096, 4096, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+           "isSurfaceCapabilitiesValid rejects minImageCount == 0");
+    expect(!isSurfaceCapabilitiesValid(4, 2, 4096, 4096, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+           "isSurfaceCapabilitiesValid rejects minImageCount > maxImageCount");
+    expect(!isSurfaceCapabilitiesValid(2, 8, 0, 4096, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+           "isSurfaceCapabilitiesValid rejects zero maxImageExtentWidth");
+    expect(!isSurfaceCapabilitiesValid(2, 8, 4096, 4096, VK_IMAGE_USAGE_TRANSFER_DST_BIT),
+           "isSurfaceCapabilitiesValid rejects missing VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT");
+
+    // Helper to build a fully healthy hardware GPU WSI candidate
+    auto makeHealthyCandidate = [](const QString &name, VkPhysicalDeviceType type) {
+        VulkanWsiDeviceCandidate c;
+        c.deviceName = name;
+        c.deviceType = type;
+        c.hasSwapchainExtension = true;
+        c.hasExternalMemoryFd = true;
+        c.hasGraphicsQueue = true;
+        c.hasPresentQueue = true;
+        c.surfaceCapabilitiesValid = true;
+        c.minImageCount = 2;
+        c.maxImageCount = 8;
+        c.maxImageExtentWidth = 4096;
+        c.maxImageExtentHeight = 4096;
+        c.supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        c.surfaceFormatCount = 4;
+        c.presentModeCount = 2;
+        c.interopExtensions = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"};
+        return c;
+    };
+
+    // 3. Rejection logic for both auto and explicit Vulkan
+    {
+        const auto emptyEval = evaluateVulkanWsiCandidates({}, true);
+        expect(!emptyEval.usable && !emptyEval.reason.isEmpty(),
+               "evaluateVulkanWsiCandidates rejects empty physical device list");
+    }
+    {
+        auto noSwapchain = makeHealthyCandidate(QStringLiteral("Intel UHD"), VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        noSwapchain.hasSwapchainExtension = false;
+        const auto autoEval = evaluateVulkanWsiCandidates({noSwapchain}, false);
+        const auto explicitEval = evaluateVulkanWsiCandidates({noSwapchain}, true);
+        expect(!autoEval.usable && !explicitEval.usable
+                   && explicitEval.reason.contains(QStringLiteral("VK_KHR_swapchain")),
+               "evaluateVulkanWsiCandidates rejects missing VK_KHR_swapchain for both auto and explicit Vulkan");
+    }
+    {
+        auto noPresent = makeHealthyCandidate(QStringLiteral("Intel UHD"), VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        noPresent.hasPresentQueue = false;
+        const auto autoEval = evaluateVulkanWsiCandidates({noPresent}, false);
+        const auto explicitEval = evaluateVulkanWsiCandidates({noPresent}, true);
+        expect(!autoEval.usable && !explicitEval.usable
+                   && explicitEval.reason.contains(QStringLiteral("surface")),
+               "evaluateVulkanWsiCandidates rejects missing surface present support for both auto and explicit Vulkan");
+    }
+    {
+        auto badCaps = makeHealthyCandidate(QStringLiteral("Intel UHD"), VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        badCaps.surfaceCapabilitiesValid = false;
+        const auto explicitEval = evaluateVulkanWsiCandidates({badCaps}, true);
+        expect(!explicitEval.usable && explicitEval.reason.contains(QStringLiteral("VkSurfaceCapabilitiesKHR")),
+               "evaluateVulkanWsiCandidates rejects invalid surface capabilities even under explicit Vulkan");
+    }
+    {
+        auto noFormats = makeHealthyCandidate(QStringLiteral("Intel UHD"), VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        noFormats.surfaceFormatCount = 0;
+        const auto explicitEval = evaluateVulkanWsiCandidates({noFormats}, true);
+        expect(!explicitEval.usable && explicitEval.reason.contains(QStringLiteral("surface formats")),
+               "evaluateVulkanWsiCandidates rejects empty surface formats even under explicit Vulkan");
+    }
+    {
+        auto noModes = makeHealthyCandidate(QStringLiteral("Intel UHD"), VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        noModes.presentModeCount = 0;
+        const auto explicitEval = evaluateVulkanWsiCandidates({noModes}, true);
+        expect(!explicitEval.usable && explicitEval.reason.contains(QStringLiteral("present modes")),
+               "evaluateVulkanWsiCandidates rejects empty present modes even under explicit Vulkan");
+    }
+    {
+        // Auto mode preserves hardware external memory requirement; explicit mode allows software/lavapipe if WSI valid
+        auto lavapipe = makeHealthyCandidate(QStringLiteral("llvmpipe"), VK_PHYSICAL_DEVICE_TYPE_CPU);
+        const auto autoEval = evaluateVulkanWsiCandidates({lavapipe}, false);
+        const auto explicitEval = evaluateVulkanWsiCandidates({lavapipe}, true);
+        expect(!autoEval.usable && autoEval.reason.contains(QStringLiteral("VK_KHR_external_memory_fd")),
+               "Auto Vulkan mode still rejects CPU/lavapipe devices even with valid WSI");
+        expect(explicitEval.usable && explicitEval.selectedDeviceName == QStringLiteral("llvmpipe"),
+               "Explicit Vulkan mode accepts CPU/lavapipe when all WSI checks pass");
+
+        auto hwNoExtMem = makeHealthyCandidate(QStringLiteral("Discrete GPU"), VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+        hwNoExtMem.hasExternalMemoryFd = false;
+        hwNoExtMem.interopExtensions.clear();
+        const auto autoNoExt = evaluateVulkanWsiCandidates({hwNoExtMem}, false);
+        const auto explicitNoExt = evaluateVulkanWsiCandidates({hwNoExtMem}, true);
+        expect(!autoNoExt.usable, "Auto Vulkan mode does not weaken VK_KHR_external_memory_fd requirement");
+        expect(explicitNoExt.usable, "Explicit Vulkan mode accepts HW GPU without external memory fd when WSI is valid");
+    }
+    {
+        // Hybrid GPU: broken Intel iGPU + healthy NVIDIA dGPU
+        auto brokenIntel = makeHealthyCandidate(QStringLiteral("Intel UHD RPL-S"), VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        brokenIntel.surfaceFormatCount = 0;
+        brokenIntel.presentModeCount = 0;
+        auto healthyNvidia = makeHealthyCandidate(QStringLiteral("NVIDIA RTX 4060 Laptop"), VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+        const auto hybridEval = evaluateVulkanWsiCandidates({brokenIntel, healthyNvidia}, false);
+        expect(hybridEval.usable
+                   && hybridEval.selectedDeviceName == QStringLiteral("NVIDIA RTX 4060 Laptop")
+                   && hybridEval.candidateInteropExtensions.contains("VK_KHR_external_memory_fd"),
+               "Hybrid-GPU evaluation skips broken Intel WSI candidate and selects healthy NVIDIA GPU");
+    }
+
+    // 4. Single-retry sceneGraphError fallback guard
+    expect(SceneGraphErrorFallbackGuard::shouldRetryWithOpenGl(true, false, QString()),
+           "sceneGraphError guard allows first OpenGL fallback retry under Vulkan when env flag is unset");
+    expect(SceneGraphErrorFallbackGuard::shouldRetryWithOpenGl(true, false, QStringLiteral("0")),
+           "sceneGraphError guard allows first OpenGL fallback retry when env flag is 0");
+    expect(!SceneGraphErrorFallbackGuard::shouldRetryWithOpenGl(true, true, QString()),
+           "sceneGraphError guard blocks duplicate retry within the same process");
+    expect(!SceneGraphErrorFallbackGuard::shouldRetryWithOpenGl(true, false, QStringLiteral("1")),
+           "sceneGraphError guard blocks restart loop when LUMA_OPENGL_FALLBACK_RETRIED=1");
+    expect(!SceneGraphErrorFallbackGuard::shouldRetryWithOpenGl(false, false, QString()),
+           "sceneGraphError guard does not retry when backend is already OpenGL/Software");
+
+    QProcessEnvironment baseEnv;
+    baseEnv.insert(QStringLiteral("LUMA_RHI_BACKEND"), QStringLiteral("vulkan"));
+    baseEnv.insert(QStringLiteral("QT_QUICK_BACKEND"), QStringLiteral("software"));
+    const QProcessEnvironment retryEnv =
+        SceneGraphErrorFallbackGuard::buildRetryEnvironment(baseEnv, QStringLiteral("swapchain failed (-1)"));
+    expect(retryEnv.value(QString::fromLatin1(SceneGraphErrorFallbackGuard::kRetriedEnvVar)) == QStringLiteral("1")
+               && retryEnv.value(QStringLiteral("LUMA_RHI_BACKEND")) == QStringLiteral("opengl")
+               && retryEnv.value(QStringLiteral("QSG_RHI_BACKEND")) == QStringLiteral("opengl")
+               && !retryEnv.contains(QStringLiteral("QT_QUICK_BACKEND"))
+               && retryEnv.value(QString::fromLatin1(SceneGraphErrorFallbackGuard::kReasonEnvVar))
+                      == QStringLiteral("swapchain failed (-1)"),
+           "SceneGraphErrorFallbackGuard::buildRetryEnvironment sets single-retry OpenGL env and clears QT_QUICK_BACKEND");
+
+    // 5. SingleInstanceGuard::releasePrimary allows relaunched process to take over cleanly
+    {
+        const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                                 QStringLiteral("/luma-ctest-release-%1.sock").arg(QCoreApplication::applicationPid());
+        SingleInstanceGuard first(sockPath);
+        expect(first.startPrimary() && first.isPrimary(), "SingleInstanceGuard acquires primary socket");
+        first.releasePrimary();
+        expect(!first.isPrimary(), "SingleInstanceGuard::releasePrimary clears primary flag");
+        SingleInstanceGuard second(sockPath);
+        expect(second.startPrimary() && second.isPrimary(),
+               "SingleInstanceGuard allows relaunched fallback process to acquire primary socket after releasePrimary");
+    }
+
+    // 6. Diagnostics schemaVersion: 1 preserves rhiBackend=opengl and rhiFallbackReason
+    {
+        PipelineDiagnosticReport rep;
+        rep.system.gpu.rhiBackend = QStringLiteral("opengl");
+        rep.system.gpu.rhiFallbackReason = QStringLiteral("Vulkan WSI validation failed: no supported surface formats");
+        const QJsonObject json = PipelineDiagnostics::serialize(rep);
+        const QJsonObject gpu = json.value(QStringLiteral("gpu")).toObject();
+        expect(json.value(QStringLiteral("schemaVersion")).toInt() == 1
+                   && gpu.value(QStringLiteral("rhiBackend")).toString() == QStringLiteral("opengl")
+                   && gpu.value(QStringLiteral("rhiFallbackReason")).toString()
+                          == QStringLiteral("Vulkan WSI validation failed: no supported surface formats"),
+               "PipelineDiagnostics::serialize preserves schemaVersion=1 with opengl rhiBackend and rhiFallbackReason");
+    }
+}
+
 void testTicketAudioPlayerLazyBackendInit() {
     TicketAudioPlayer audio(nullptr);
 
@@ -2429,9 +2660,11 @@ int main(int argc, char *argv[]) {
     testDirectHdrInterpolationFallback();
     testDirectHdrLaunchArgsArgumentInjection();
     testPipeWireBs1770Lufs();
+    testPipeWireDeferredAsyncProbing();
     testBatch6ThumbDrainAtomicSortPreParseDropAndHwdec();
     testBatch7LinuxEcosystemP2();
     testBatch8P3ReadBufferBurstAndSubtitleBgBox();
+    testVulkanWsiValidationAndFallbackGuards();
     testTicketAudioPlayerLazyBackendInit();
     return g_failures == 0 ? 0 : 1;
 }

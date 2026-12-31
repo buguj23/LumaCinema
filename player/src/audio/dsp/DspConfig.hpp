@@ -87,6 +87,88 @@ enum class PitchTempoEngine {
     Rubberband,
 };
 
+enum class CrossoverFilterFamily {
+    LinkwitzRiley,
+    Butterworth,
+};
+
+struct CrossoverWay {
+    QString name;                 // Optional descriptive label (e.g. "low", "mid", "high")
+    uint32_t sourceChannel = 0;   // Input channel index (0 = L, 1 = R, ...)
+    uint32_t outputChannel = 0;   // Output channel index (0..7)
+    double lowCutHz = 0.0;        // High-pass corner frequency in Hz (0 = none)
+    double highCutHz = 0.0;       // Low-pass corner frequency in Hz (0 = none)
+    double gainDb = 0.0;          // Per-way trim gain in dB
+    bool inverted = false;        // Optional polarity inversion
+};
+
+struct ActiveCrossoverSpec {
+    bool enabled = false;
+    CrossoverFilterFamily family = CrossoverFilterFamily::LinkwitzRiley;
+    uint32_t order = 4;                   // Filter order (Linkwitz-Riley: even 2..8; Butterworth: 1..8)
+    QVector<double> splitFrequenciesHz;   // Crossover split points (e.g. {80.0} for 2-way, {250.0, 2500.0} for 3-way)
+    QVector<CrossoverWay> ways;           // Optional explicit output channel routing; derived from splitFrequenciesHz when empty
+
+    bool isActive() const {
+        return enabled && (!ways.isEmpty() || !splitFrequenciesHz.isEmpty());
+    }
+
+    uint32_t normalizedOrder() const {
+        const uint32_t clamped = std::clamp<uint32_t>(order ? order : 4u, 1u, 8u);
+        if (family == CrossoverFilterFamily::LinkwitzRiley) {
+            const uint32_t even = (clamped % 2u == 0u) ? clamped : std::min<uint32_t>(clamped + 1u, 8u);
+            return std::clamp<uint32_t>(even, 2u, 8u);
+        }
+        return clamped;
+    }
+
+    double estimatedGroupDelayMs() const {
+        if (!isActive()) {
+            return 0.0;
+        }
+        double lowestFreqHz = 0.0;
+        auto considerFreq = [&lowestFreqHz](double f) {
+            if (f >= 10.0 && f <= 96000.0) {
+                lowestFreqHz = (lowestFreqHz <= 0.0) ? f : std::min(lowestFreqHz, f);
+            }
+        };
+        if (!ways.isEmpty()) {
+            for (const auto &w : ways) {
+                considerFreq(w.lowCutHz);
+                considerFreq(w.highCutHz);
+            }
+        } else {
+            for (double f : splitFrequenciesHz) {
+                considerFreq(f);
+            }
+        }
+        if (lowestFreqHz <= 0.0) {
+            return 0.0;
+        }
+        const double fc = std::clamp(lowestFreqHz, 20.0, 20000.0);
+        const double n = static_cast<double>(normalizedOrder());
+        // Characteristic IIR crossover group delay near the lowest crossover point (~0.1125 * N / fc)
+        return (1000.0 * 0.1125 * n) / fc;
+    }
+};
+
+enum class DitherType {
+    None,
+    Flat,
+    Highpass,
+    Lipshitz,
+    Shibata,
+    ShibataLow,
+    Fweighted,
+};
+
+struct DitherSpec {
+    bool enabled = false;
+    uint32_t bits = 24;                    // Target output bit depth (e.g. 16 or 24; clamped to 8..32)
+    DitherType type = DitherType::Lipshitz;
+    double amplitude = 2.0;                // Dither amplitude in LSBs (used for Flat dither)
+};
+
 // Immutable DSP configuration snapshot published wait-free from UI/control thread.
 struct DspConfigSnapshot {
     bool bypass = false;
@@ -106,6 +188,9 @@ struct DspConfigSnapshot {
     double loudnessTargetLufs = -16.0;
     bool truePeakLimiter = true;
     double truePeakCeilingDbfs = -1.0;
+
+    ActiveCrossoverSpec crossover;
+    DitherSpec dither;
 
     ResamplerSpec resampler;
     bool pitchCorrection = true;
@@ -178,7 +263,7 @@ struct LavfiCapabilities {
     bool hasAcompressor = true;
     bool hasAlimiter = true;
     bool hasAresample = true;
-    bool hasLoudnorm = false;
+    bool hasLoudnorm = true;
     bool hasBs2b = false;
     bool hasSofalizer = false;
     bool hasAfir = false;

@@ -32,6 +32,16 @@ Item {
         Hub.refreshIptv(selectedGroup === "全部" ? "" : selectedGroup, q)
     }
 
+    function formatEpgTime(isoStr) {
+        var s = String(isoStr || "")
+        if (s.length === 0) return ""
+        var d = new Date(s)
+        if (isNaN(d.getTime())) return ""
+        var hh = d.getHours()
+        var mm = d.getMinutes()
+        return (hh < 10 ? "0" : "") + hh + ":" + (mm < 10 ? "0" : "") + mm
+    }
+
     FileDialog {
         id: m3uFileDialog
         title: "选择本地 M3U / M3U8 直播源"
@@ -149,6 +159,14 @@ Item {
                 label: iptvView.importDrawerOpen ? "收起导入" : "导入直播源"
                 compact: true; onDarkSurface: Theme.darkMode; accentFilled: !iptvView.importDrawerOpen; outlined: iptvView.importDrawerOpen
                 onClicked: iptvView.importDrawerOpen = !iptvView.importDrawerOpen
+            }
+            IconButton {
+                visible: Hub.iptvTotal > 0
+                iconName: "refresh"
+                label: Hub.iptvEpgRefreshing ? "更新节目单…" : "刷新节目单"
+                enabled: !Hub.iptvEpgRefreshing
+                compact: true; onDarkSurface: Theme.darkMode; outlined: true
+                onClicked: Hub.refreshIptvEpg()
             }
             IconButton {
                 visible: Hub.iptvTotal > 0
@@ -399,7 +417,7 @@ Item {
                 Layout.fillHeight: true
                 readonly property int cols: Math.max(1, Math.floor((Math.max(300, width) + 16) / 316))
                 cellWidth: Math.floor(Math.max(300, width) / cols)
-                cellHeight: 72
+                cellHeight: 96
                 clip: true
                 cacheBuffer: 420
                 highlightFollowsCurrentItem: false
@@ -410,16 +428,24 @@ Item {
                 delegate: Item {
                     id: chCell
                     required property var modelData
+                    readonly property string nowTitle: String(modelData.nowTitle || "")
+                    readonly property string nowStartText: iptvView.formatEpgTime(modelData.nowStart)
+                    readonly property string nowEndText: iptvView.formatEpgTime(modelData.nowEnd)
+                    readonly property string nextTitle: String(modelData.nextTitle || "")
+                    readonly property string nextStartText: iptvView.formatEpgTime(modelData.nextStart)
+                    readonly property bool hasNow: nowTitle.length > 0
+                    readonly property bool hasNext: nextTitle.length > 0
+                    readonly property bool hasEpg: hasNow || hasNext
                     width: Math.max(120, GridView.view.cellWidth - 16)
-                    height: 64
+                    height: 88
 
                     Rectangle {
                         id: chCard
                         anchors.fill: parent
-                        radius: 11
+                        radius: 12
                         color: chMa.containsMouse
-                               ? (Theme.darkMode ? "#1c202a" : Theme.bgRaised)
-                               : (Theme.darkMode ? "#cc13161c" : Theme.bgRaised)
+                               ? (Theme.darkMode ? "#1c202a" : Theme.bgControl)
+                               : (Theme.darkMode ? "#141821" : Theme.bgRaised)
                         border.width: 1
                         border.color: chMa.containsMouse
                                       ? (Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.45))
@@ -429,15 +455,6 @@ Item {
                         Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
                         Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
 
-                        // Subtle top specular highlight on hover
-                        Rectangle {
-                            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                            anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.topMargin: 1
-                            height: 1; color: "#30ffffff"
-                            opacity: chMa.containsMouse ? 1.0 : 0.0
-                            Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
-                        }
-
                         MouseArea {
                             id: chMa
                             z: 0; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
@@ -445,8 +462,9 @@ Item {
                         }
 
                         Row {
+                            id: chInfoRow
                             anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 96
+                            width: Math.max(120, chCard.width - 98)
                             spacing: 11
 
                             // Framed Channel Emblem
@@ -477,16 +495,39 @@ Item {
                             }
 
                             Column {
+                                id: chTextCol
                                 anchors.verticalCenter: parent.verticalCenter
-                                width: Math.max(80, parent.width - 50)
-                                spacing: 3
-                                Text {
-                                    width: parent.width
-                                    text: chCell.modelData.name
-                                    color: Theme.ink1; font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
-                                    elide: Text.ElideRight
-                                }
+                                width: Math.max(80, chInfoRow.width - 50)
+                                spacing: chCell.hasEpg ? 3 : 4
+
                                 Row {
+                                    width: chTextCol.width
+                                    spacing: 6
+                                    Text {
+                                        width: chCell.hasEpg
+                                               ? Math.max(40, chTextCol.width - chGrpInline.width - 6)
+                                               : chTextCol.width
+                                        text: chCell.modelData.name
+                                        color: Theme.ink1; font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
+                                        elide: Text.ElideRight; maximumLineCount: 1
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                    Text {
+                                        id: chGrpInline
+                                        visible: chCell.hasEpg
+                                        width: visible ? Math.min(68, implicitWidth) : 0
+                                        text: chCell.modelData.groupName || "直播"
+                                        color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 10
+                                        elide: Text.ElideRight; maximumLineCount: 1
+                                        horizontalAlignment: Text.AlignRight
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+
+                                // Fallback: channel group display when no EPG schedule matches
+                                Row {
+                                    visible: !chCell.hasEpg
+                                    width: chTextCol.width
                                     spacing: 6
                                     Rectangle {
                                         width: 5; height: 5; radius: 2.5
@@ -497,7 +538,69 @@ Item {
                                     Text {
                                         text: chCell.modelData.groupName || "直播"
                                         color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 11
-                                        elide: Text.ElideRight; width: Math.max(40, parent.parent.width - 14)
+                                        elide: Text.ElideRight; maximumLineCount: 1
+                                        width: Math.max(40, chTextCol.width - 14)
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+
+                                // Compact Now broadcast row (matte tonal Bento pill)
+                                Row {
+                                    visible: chCell.hasNow
+                                    width: chTextCol.width
+                                    spacing: 5
+                                    Rectangle {
+                                        id: nowPill
+                                        height: 16; width: nowPillTxt.implicitWidth + 8; radius: 4
+                                        color: Theme.uiAccentSoft
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        Text {
+                                            id: nowPillTxt
+                                            anchors.centerIn: parent
+                                            text: "正在"
+                                            color: Theme.uiAccent
+                                            font.family: Theme.fontSans; font.pixelSize: 9; font.weight: Font.DemiBold
+                                        }
+                                    }
+                                    Text {
+                                        readonly property string timePrefix: {
+                                            if (chCell.nowStartText.length > 0 && chCell.nowEndText.length > 0)
+                                                return chCell.nowStartText + "-" + chCell.nowEndText + " "
+                                            if (chCell.nowStartText.length > 0)
+                                                return chCell.nowStartText + " "
+                                            return ""
+                                        }
+                                        text: timePrefix + chCell.nowTitle
+                                        color: Theme.ink2; font.family: Theme.fontSans; font.pixelSize: 11
+                                        elide: Text.ElideRight; maximumLineCount: 1
+                                        width: Math.max(30, chTextCol.width - nowPill.width - 5)
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+
+                                // Compact Next broadcast row
+                                Row {
+                                    visible: chCell.hasNext
+                                    width: chTextCol.width
+                                    spacing: 5
+                                    Rectangle {
+                                        id: nextPill
+                                        height: 15; width: nextPillTxt.implicitWidth + 8; radius: 4
+                                        color: Theme.darkMode ? "#1f2430" : Theme.bgSunken
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        Text {
+                                            id: nextPillTxt
+                                            anchors.centerIn: parent
+                                            text: "稍后"
+                                            color: Theme.ink3
+                                            font.family: Theme.fontSans; font.pixelSize: 9; font.weight: Font.Medium
+                                        }
+                                    }
+                                    Text {
+                                        text: (chCell.nextStartText.length > 0 ? (chCell.nextStartText + " ") : "") + chCell.nextTitle
+                                        color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 10
+                                        elide: Text.ElideRight; maximumLineCount: 1
+                                        width: Math.max(30, chTextCol.width - nextPill.width - 5)
                                         anchors.verticalCenter: parent.verticalCenter
                                     }
                                 }

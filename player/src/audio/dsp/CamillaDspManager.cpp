@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 
 #ifdef Q_OS_UNIX
 #include <fcntl.h>
@@ -53,6 +54,137 @@ bool isExecutableFile(const QString &path) {
     return fi.exists() && fi.isFile() && fi.isExecutable();
 }
 
+constexpr qint64 kPreampDebounceMs = 30;
+
+QVector<CrossoverWay> resolveCrossoverWays(const DspConfigSnapshot &dsp, uint32_t inputChannels, uint32_t outRate) {
+    QVector<CrossoverWay> resolved;
+    if (dsp.bypass || !dsp.crossover.isActive()) {
+        return resolved;
+    }
+    const double maxFreq = static_cast<double>(outRate) * 0.47;
+    if (!dsp.crossover.ways.isEmpty()) {
+        resolved.reserve(dsp.crossover.ways.size());
+        for (const auto &w : dsp.crossover.ways) {
+            CrossoverWay item = w;
+            item.sourceChannel = std::min<uint32_t>(w.sourceChannel, inputChannels - 1u);
+            item.outputChannel = std::min<uint32_t>(w.outputChannel, 7u);
+            item.lowCutHz = (w.lowCutHz >= 10.0) ? std::clamp(w.lowCutHz, 10.0, maxFreq) : 0.0;
+            item.highCutHz = (w.highCutHz >= 10.0) ? std::clamp(w.highCutHz, 10.0, maxFreq) : 0.0;
+            if (item.lowCutHz > 0.0 && item.highCutHz > 0.0 && item.lowCutHz >= item.highCutHz) {
+                item.highCutHz = 0.0;
+            }
+            item.gainDb = std::clamp(w.gainDb, -24.0, 24.0);
+            resolved.append(item);
+        }
+        return resolved;
+    }
+
+    QVector<double> splits;
+    for (double f : dsp.crossover.splitFrequenciesHz) {
+        if (f >= 10.0 && f <= maxFreq) {
+            splits.append(f);
+        }
+    }
+    if (splits.isEmpty()) {
+        return resolved;
+    }
+    std::sort(splits.begin(), splits.end());
+    QVector<double> uniqueSplits;
+    for (double f : splits) {
+        if (uniqueSplits.isEmpty() || std::abs(f - uniqueSplits.last()) >= 0.5) {
+            uniqueSplits.append(f);
+        }
+    }
+
+    const int bands = uniqueSplits.size() + 1;
+    for (int bandIdx = 0; bandIdx < bands; ++bandIdx) {
+        const double lowCut = (bandIdx == 0) ? 0.0 : uniqueSplits.at(bandIdx - 1);
+        const double highCut = (bandIdx + 1 == bands) ? 0.0 : uniqueSplits.at(bandIdx);
+        for (uint32_t ch = 0; ch < inputChannels; ++ch) {
+            const uint32_t outCh = static_cast<uint32_t>(bandIdx) * inputChannels + ch;
+            if (outCh >= 8u) {
+                break;
+            }
+            CrossoverWay way;
+            way.name = QStringLiteral("band%1_ch%2").arg(bandIdx).arg(ch);
+            way.sourceChannel = ch;
+            way.outputChannel = outCh;
+            way.lowCutHz = lowCut;
+            way.highCutHz = highCut;
+            way.gainDb = 0.0;
+            way.inverted = false;
+            resolved.append(way);
+        }
+    }
+    return resolved;
+}
+
+QString crossoverBiquadComboType(CrossoverFilterFamily family, bool highPass) {
+    if (family == CrossoverFilterFamily::Butterworth) {
+        return highPass ? QStringLiteral("ButterworthHighpass") : QStringLiteral("ButterworthLowpass");
+    }
+    return highPass ? QStringLiteral("LinkwitzRileyHighpass") : QStringLiteral("LinkwitzRileyLowpass");
+}
+
+QString ditherTypeYamlName(DitherType type, uint32_t outRate) {
+    const bool is441Family = (outRate % 44100u == 0u);
+    switch (type) {
+    case DitherType::None: return QStringLiteral("None");
+    case DitherType::Flat: return QStringLiteral("Flat");
+    case DitherType::Highpass: return QStringLiteral("Highpass");
+    case DitherType::Lipshitz: return is441Family ? QStringLiteral("Lipshitz441") : QStringLiteral("Lipshitz48");
+    case DitherType::Shibata: return is441Family ? QStringLiteral("Shibata441") : QStringLiteral("Shibata48");
+    case DitherType::ShibataLow: return is441Family ? QStringLiteral("ShibataLow441") : QStringLiteral("ShibataLow48");
+    case DitherType::Fweighted: return QStringLiteral("Fweighted441");
+    }
+    return is441Family ? QStringLiteral("Lipshitz441") : QStringLiteral("Lipshitz48");
+}
+
+bool almostEqual(double a, double b, double eps = 1e-6) {
+    return std::abs(a - b) <= eps;
+}
+
+bool peqBandsEqual(const QVector<PeqBand> &a, const QVector<PeqBand> &b) {
+    if (a.size() != b.size()) return false;
+    for (int i = 0; i < a.size(); ++i) {
+        if (a[i].enabled != b[i].enabled
+            || a[i].type != b[i].type
+            || !almostEqual(a[i].freqHz, b[i].freqHz)
+            || !almostEqual(a[i].gainDb, b[i].gainDb)
+            || !almostEqual(a[i].q, b[i].q)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool crossoverEqual(const ActiveCrossoverSpec &a, const ActiveCrossoverSpec &b) {
+    if (a.enabled != b.enabled || a.family != b.family || a.order != b.order) return false;
+    if (a.splitFrequenciesHz.size() != b.splitFrequenciesHz.size()) return false;
+    for (int i = 0; i < a.splitFrequenciesHz.size(); ++i) {
+        if (!almostEqual(a.splitFrequenciesHz[i], b.splitFrequenciesHz[i])) return false;
+    }
+    if (a.ways.size() != b.ways.size()) return false;
+    for (int i = 0; i < a.ways.size(); ++i) {
+        if (a.ways[i].sourceChannel != b.ways[i].sourceChannel
+            || a.ways[i].outputChannel != b.ways[i].outputChannel
+            || !almostEqual(a.ways[i].lowCutHz, b.ways[i].lowCutHz)
+            || !almostEqual(a.ways[i].highCutHz, b.ways[i].highCutHz)
+            || !almostEqual(a.ways[i].gainDb, b.ways[i].gainDb)
+            || a.ways[i].inverted != b.ways[i].inverted) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ditherEqual(const DitherSpec &a, const DitherSpec &b) {
+    return a.enabled == b.enabled
+        && a.bits == b.bits
+        && a.type == b.type
+        && almostEqual(a.amplitude, b.amplitude);
+}
+
 } // namespace
 
 CamillaDspManager::CamillaDspManager(QObject *parent)
@@ -64,6 +196,12 @@ CamillaDspManager::CamillaDspManager(QObject *parent)
     m_pollTimer = new QTimer(this);
     m_pollTimer->setInterval(1500);
     connect(m_pollTimer, &QTimer::timeout, this, &CamillaDspManager::pollTelemetry);
+
+    m_liveReloadTimer = new QTimer(this);
+    m_liveReloadTimer->setSingleShot(true);
+    m_liveReloadTimer->setInterval(static_cast<int>(kPreampDebounceMs));
+    connect(m_liveReloadTimer, &QTimer::timeout, this, &CamillaDspManager::flushPendingLiveReload);
+
     m_nodePrefix = QStringLiteral("luma-camilla-%1-%2").arg(QCoreApplication::applicationPid())
         .arg(QUuid::createUuid().toString(QUuid::Id128));
     m_routeTimer = new QTimer(this);
@@ -171,34 +309,60 @@ QString CamillaDspManager::discoverBinaryPath(const QString &appDirOverride) {
     return {};
 }
 
-bool CamillaDspManager::probeBinary(const QString &appDirOverride) {
+CamillaBinaryProbeResult CamillaDspManager::probeBinarySnapshot(const QString &appDirOverride,
+                                                                const QString &previousIdentity,
+                                                                bool *unchangedOut) {
+    CamillaBinaryProbeResult result;
     const QString bin = discoverBinaryPath(appDirOverride);
     const QFileInfo info(bin);
-    const QString identity = bin + QString::number(info.size()) + QString::number(info.lastModified().toMSecsSinceEpoch());
-    if (identity == m_probeIdentity) return m_status.available;
-    m_probeIdentity = identity;
-    m_status.binaryPath = bin;
-    m_status.available = false;
-    m_status.versionString.clear();
-    m_status.lastError = QStringLiteral("CamillaDSP binary not found; using in-graph DSP");
+    result.identity = bin + QString::number(info.size()) + QString::number(info.lastModified().toMSecsSinceEpoch());
+    if (!previousIdentity.isEmpty() && result.identity == previousIdentity) {
+        if (unchangedOut) *unchangedOut = true;
+        return result;
+    }
+    if (unchangedOut) *unchangedOut = false;
+    result.binaryPath = bin;
+    result.available = false;
+    result.lastError = QStringLiteral("CamillaDSP binary not found; using in-graph DSP");
     if (!bin.isEmpty()) {
         QProcess process;
         process.start(bin, {QStringLiteral("--help")});
         if (process.waitForFinished(800) && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0) {
             const QString help = QString::fromUtf8(process.readAllStandardOutput());
-            m_status.versionString = help.section(QLatin1Char('\n'), 0, 0).trimmed();
-            m_status.available = help.contains(QRegularExpression(QStringLiteral("^Capture: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
+            result.versionString = help.section(QLatin1Char('\n'), 0, 0).trimmed();
+            result.available = help.contains(QRegularExpression(QStringLiteral("^Capture: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
                 && help.contains(QRegularExpression(QStringLiteral("^Playback: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
                 && help.contains(QRegularExpression(QStringLiteral("^Built with features: [^\r\n]*\\bwebsocket\\b"), QRegularExpression::MultilineOption));
-            m_status.lastError = m_status.available ? QString() : QStringLiteral("CamillaDSP requires PipeWire capture/playback and websocket support");
+            result.lastError = result.available ? QString() : QStringLiteral("CamillaDSP requires PipeWire capture/playback and websocket support");
         } else {
             process.kill();
             process.waitForFinished(250);
-            m_status.lastError = QStringLiteral("CamillaDSP capability probe failed or timed out");
+            result.lastError = QStringLiteral("CamillaDSP capability probe failed or timed out");
         }
     }
+    return result;
+}
+
+bool CamillaDspManager::applyBinaryProbeResult(const CamillaBinaryProbeResult &result) {
+    if (!result.identity.isEmpty() && result.identity == m_probeIdentity) {
+        return m_status.available;
+    }
+    m_probeIdentity = result.identity;
+    m_status.binaryPath = result.binaryPath;
+    m_status.available = result.available;
+    m_status.versionString = result.versionString;
+    m_status.lastError = result.lastError;
     emitStatus();
     return m_status.available;
+}
+
+bool CamillaDspManager::probeBinary(const QString &appDirOverride) {
+    bool unchanged = false;
+    const CamillaBinaryProbeResult result = probeBinarySnapshot(appDirOverride, m_probeIdentity, &unchanged);
+    if (unchanged) {
+        return m_status.available;
+    }
+    return applyBinaryProbeResult(result);
 }
 
 void CamillaDspManager::setEnabled(bool enabled) {
@@ -214,7 +378,11 @@ void CamillaDspManager::setEnabled(bool enabled) {
 }
 
 double CamillaDspManager::computeGroupDelayMs(const DspConfigSnapshot &dsp, const CamillaBackendConfig &backend) {
-    const uint32_t fs = std::clamp<uint32_t>(backend.sampleRateHz ? backend.sampleRateHz : 48000u, 8000u, 384000u);
+    const uint32_t fs = std::clamp<uint32_t>(
+        (dsp.resampler.targetSampleRateHz >= 8000u)
+            ? dsp.resampler.targetSampleRateHz
+            : (backend.sampleRateHz ? backend.sampleRateHz : 48000u),
+        8000u, 384000u);
     const uint32_t chunk = std::clamp<uint32_t>(backend.chunkSize ? backend.chunkSize : 1024u, 64u, 16384u);
     const uint32_t qLim = std::clamp<uint32_t>(backend.queueLimit ? backend.queueLimit : 2u, 1u, 16u);
 
@@ -231,8 +399,106 @@ double CamillaDspManager::computeGroupDelayMs(const DspConfigSnapshot &dsp, cons
         if (dsp.truePeakLimiter) {
             delayMs += 2.0;
         }
+        if (dsp.crossover.isActive()) {
+            delayMs += dsp.crossover.estimatedGroupDelayMs();
+        }
     }
     return delayMs;
+}
+
+uint32_t CamillaDspManager::effectivePlaybackChannels(const DspConfigSnapshot &dsp, const CamillaBackendConfig &backend) {
+    const uint32_t outRate = std::clamp<uint32_t>(
+        (dsp.resampler.targetSampleRateHz >= 8000u)
+            ? dsp.resampler.targetSampleRateHz
+            : (backend.sampleRateHz ? backend.sampleRateHz : 48000u),
+        8000u, 384000u);
+    const uint32_t captureChannels = std::clamp<uint32_t>(backend.channels ? backend.channels : 2u, 1u, 8u);
+    const QVector<CrossoverWay> ways = resolveCrossoverWays(dsp, captureChannels, outRate);
+    uint32_t playbackChannels = captureChannels;
+    for (const auto &w : ways) {
+        playbackChannels = std::max<uint32_t>(playbackChannels, w.outputChannel + 1u);
+    }
+    return std::clamp<uint32_t>(playbackChannels, 1u, 8u);
+}
+
+QString CamillaDspManager::buildStructuralDeviceKey(const DspConfigSnapshot &dsp, const CamillaBackendConfig &backend) {
+    const uint32_t outRate = std::clamp<uint32_t>(
+        (dsp.resampler.targetSampleRateHz >= 8000u)
+            ? dsp.resampler.targetSampleRateHz
+            : (backend.sampleRateHz ? backend.sampleRateHz : 48000u),
+        8000u, 384000u);
+    const uint32_t capRate = std::clamp<uint32_t>(
+        backend.captureSampleRateHz ? backend.captureSampleRateHz : outRate,
+        8000u, 384000u);
+    const uint32_t captureChannels = std::clamp<uint32_t>(backend.channels ? backend.channels : 2u, 1u, 8u);
+    const uint32_t playbackChannels = effectivePlaybackChannels(dsp, backend);
+    const uint32_t chunkSize = std::clamp<uint32_t>(backend.chunkSize ? backend.chunkSize : 1024u, 64u, 16384u);
+    const uint32_t queueLimit = std::clamp<uint32_t>(backend.queueLimit ? backend.queueLimit : 2u, 1u, 16u);
+    const bool needResample = (capRate != outRate) || backend.enableRateAdjust;
+    const QString resamplerKey = needResample
+                                     ? QStringLiteral("%1:%2")
+                                           .arg(static_cast<int>(dsp.resampler.mode))
+                                           .arg(dsp.resampler.precision >= 28 ? 1 : 0)
+                                     : QStringLiteral("none");
+    return QStringLiteral("cap=%1|play=%2|target=%3|outRate=%4|capRate=%5|capCh=%6|playCh=%7|chunk=%8|q=%9|fmt=%10|ra=%11|rs=%12")
+        .arg(static_cast<int>(backend.captureBackend))
+        .arg(static_cast<int>(backend.playbackBackend))
+        .arg(backend.playbackTarget.trimmed())
+        .arg(outRate)
+        .arg(capRate)
+        .arg(captureChannels)
+        .arg(playbackChannels)
+        .arg(chunkSize)
+        .arg(queueLimit)
+        .arg(normalizeAlsaFormatV4(backend.alsaFormat))
+        .arg(backend.enableRateAdjust ? 1 : 0)
+        .arg(resamplerKey);
+}
+
+QString CamillaDspManager::buildDspPipelineKey(const DspConfigSnapshot &dsp, const CamillaBackendConfig &backend) {
+    const QString yaml = generateConfigYaml(dsp, backend);
+    const qsizetype filtersIdx = yaml.indexOf(QStringLiteral("\nfilters:\n"));
+    const qsizetype processorsIdx = yaml.indexOf(QStringLiteral("\nprocessors:\n"));
+    const qsizetype mixersIdx = yaml.indexOf(QStringLiteral("\nmixers:\n"));
+    const qsizetype pipelineIdx = yaml.indexOf(QStringLiteral("\npipeline:"));
+    qsizetype start = yaml.size();
+    for (qsizetype idx : {filtersIdx, processorsIdx, mixersIdx, pipelineIdx}) {
+        if (idx >= 0 && idx < start) {
+            start = idx;
+        }
+    }
+    return (start < yaml.size()) ? yaml.mid(start) : yaml;
+}
+
+bool CamillaDspManager::isPreampOnlyDiff(const DspConfigSnapshot &a, const DspConfigSnapshot &b) {
+    if (almostEqual(a.preampDb, b.preampDb)) {
+        return false;
+    }
+    return a.bypass == b.bypass
+        && a.nightMode == b.nightMode
+        && almostEqual(a.dialogueBoostDb, b.dialogueBoostDb)
+        && a.peqEnabled == b.peqEnabled
+        && peqBandsEqual(a.peqBands, b.peqBands)
+        && a.autoPreampHeadroom == b.autoPreampHeadroom
+        && a.fir.enabled == b.fir.enabled
+        && a.fir.impulsePath == b.fir.impulsePath
+        && a.fir.measuredTaps == b.fir.measuredTaps
+        && a.fir.measuredPeakSample == b.fir.measuredPeakSample
+        && a.fir.measuredSampleRate == b.fir.measuredSampleRate
+        && a.fir.measuredChannels == b.fir.measuredChannels
+        && a.spatial == b.spatial
+        && a.sofaPath == b.sofaPath
+        && a.loudness == b.loudness
+        && almostEqual(a.loudnessTargetLufs, b.loudnessTargetLufs)
+        && a.truePeakLimiter == b.truePeakLimiter
+        && almostEqual(a.truePeakCeilingDbfs, b.truePeakCeilingDbfs)
+        && crossoverEqual(a.crossover, b.crossover)
+        && ditherEqual(a.dither, b.dither)
+        && a.resampler.mode == b.resampler.mode
+        && a.resampler.precision == b.resampler.precision
+        && a.resampler.cheby == b.resampler.cheby
+        && a.resampler.linearPhase == b.resampler.linearPhase
+        && a.resampler.targetSampleRateHz == b.resampler.targetSampleRateHz;
 }
 
 QString CamillaDspManager::generateConfigYaml(const DspConfigSnapshot &dsp, const CamillaBackendConfig &backend) {
@@ -244,7 +510,15 @@ QString CamillaDspManager::generateConfigYaml(const DspConfigSnapshot &dsp, cons
     const uint32_t capRate = std::clamp<uint32_t>(
         backend.captureSampleRateHz ? backend.captureSampleRateHz : outRate,
         8000u, 384000u);
-    const uint32_t channels = std::clamp<uint32_t>(backend.channels ? backend.channels : 2u, 1u, 8u);
+    const uint32_t captureChannels = std::clamp<uint32_t>(backend.channels ? backend.channels : 2u, 1u, 8u);
+    const QVector<CrossoverWay> crossoverWays = resolveCrossoverWays(dsp, captureChannels, outRate);
+    const bool useCrossover = !crossoverWays.isEmpty();
+    uint32_t playbackChannels = captureChannels;
+    for (const auto &w : crossoverWays) {
+        playbackChannels = std::max<uint32_t>(playbackChannels, w.outputChannel + 1u);
+    }
+    playbackChannels = std::clamp<uint32_t>(playbackChannels, 1u, 8u);
+    const uint32_t channels = captureChannels;
     const uint32_t chunkSize = std::clamp<uint32_t>(backend.chunkSize ? backend.chunkSize : 1024u, 64u, 16384u);
     const uint32_t queueLimit = std::clamp<uint32_t>(backend.queueLimit ? backend.queueLimit : 2u, 1u, 16u);
     const QString capNode = backend.captureNodeName.trimmed().isEmpty()
@@ -300,12 +574,12 @@ QString CamillaDspManager::generateConfigYaml(const DspConfigSnapshot &dsp, cons
             alsaDev = alsaDev.mid(5);
         }
         yaml += QStringLiteral("    type: Alsa\n");
-        yaml += QStringLiteral("    channels: %1\n").arg(channels);
+        yaml += QStringLiteral("    channels: %1\n").arg(playbackChannels);
         yaml += QStringLiteral("    device: '%1'\n").arg(escapeYamlSingleQuoted(alsaDev));
         yaml += QStringLiteral("    format: %1\n").arg(escapeYamlSingleQuoted(alsaFmtV4));
     } else {
         yaml += QStringLiteral("    type: PipeWire\n");
-        yaml += QStringLiteral("    channels: %1\n").arg(channels);
+        yaml += QStringLiteral("    channels: %1\n").arg(playbackChannels);
         yaml += QStringLiteral("    node_name: '%1'\n").arg(escapeYamlSingleQuoted(backend.playbackNodeName));
         yaml += QStringLiteral("    node_description: 'LumaCinema CamillaDSP Output'\n");
         yaml += QStringLiteral("    node_group_name: 'lumacinema-dsp'\n");
@@ -339,9 +613,12 @@ QString CamillaDspManager::generateConfigYaml(const DspConfigSnapshot &dsp, cons
 
     QStringList filterDefs;
     QStringList processorDefs;
+    QStringList mixerDefs;
     QStringList allChannelFilters;
     QStringList firLeftFilters;
     QStringList firRightFilters;
+    std::map<uint32_t, QStringList> crossoverChannelFilters;
+    bool emitDither = false;
 
     if (!dsp.bypass) {
         if (std::abs(effectivePreamp) > 0.05) {
@@ -476,6 +753,73 @@ QString CamillaDspManager::generateConfigYaml(const DspConfigSnapshot &dsp, cons
                               .arg(formatNum(ceilDb, 2));
             allChannelFilters << QStringLiteral("luma_limiter");
         }
+
+        // Active multi-way crossover (BiquadCombo Linkwitz-Riley / Butterworth per output channel)
+        if (useCrossover) {
+            const uint32_t xoverOrder = dsp.crossover.normalizedOrder();
+            std::map<uint32_t, QVector<CrossoverWay>> waysByOutput;
+            for (const auto &w : crossoverWays) {
+                waysByOutput[w.outputChannel].append(w);
+            }
+            for (const auto &[destCh, destWays] : waysByOutput) {
+                double lowCutHz = 0.0;
+                double highCutHz = 0.0;
+                for (const auto &w : destWays) {
+                    if (w.lowCutHz > 0.0 && lowCutHz <= 0.0) lowCutHz = w.lowCutHz;
+                    if (w.highCutHz > 0.0 && highCutHz <= 0.0) highCutHz = w.highCutHz;
+                }
+                if (lowCutHz > 0.0) {
+                    const QString hpName = QStringLiteral("luma_xover_ch%1_hp").arg(destCh);
+                    filterDefs << QStringLiteral(
+                        "  %1:\n"
+                        "    type: BiquadCombo\n"
+                        "    parameters:\n"
+                        "      type: %2\n"
+                        "      freq: %3\n"
+                        "      order: %4\n")
+                                      .arg(hpName,
+                                           crossoverBiquadComboType(dsp.crossover.family, true),
+                                           formatNum(lowCutHz, 2))
+                                      .arg(xoverOrder);
+                    crossoverChannelFilters[destCh] << hpName;
+                }
+                if (highCutHz > 0.0) {
+                    const QString lpName = QStringLiteral("luma_xover_ch%1_lp").arg(destCh);
+                    filterDefs << QStringLiteral(
+                        "  %1:\n"
+                        "    type: BiquadCombo\n"
+                        "    parameters:\n"
+                        "      type: %2\n"
+                        "      freq: %3\n"
+                        "      order: %4\n")
+                                      .arg(lpName,
+                                           crossoverBiquadComboType(dsp.crossover.family, false),
+                                           formatNum(highCutHz, 2))
+                                      .arg(xoverOrder);
+                    crossoverChannelFilters[destCh] << lpName;
+                }
+            }
+        }
+
+        // Final-stage noise-shaping Dither (always emitted after limiter and crossover)
+        if (dsp.dither.enabled) {
+            const uint32_t bits = std::clamp<uint32_t>(dsp.dither.bits ? dsp.dither.bits : 24u, 8u, 32u);
+            const QString ditherType = ditherTypeYamlName(dsp.dither.type, outRate);
+            QString def = QStringLiteral(
+                "  luma_dither:\n"
+                "    type: Dither\n"
+                "    parameters:\n"
+                "      type: %1\n"
+                "      bits: %2\n")
+                              .arg(ditherType)
+                              .arg(bits);
+            if (dsp.dither.type == DitherType::Flat) {
+                const double amp = std::clamp(dsp.dither.amplitude, 0.1, 8.0);
+                def += QStringLiteral("      amplitude: %1\n").arg(formatNum(amp, 2));
+            }
+            filterDefs << def;
+            emitDither = true;
+        }
     }
 
     if (!filterDefs.isEmpty()) {
@@ -495,8 +839,7 @@ QString CamillaDspManager::generateConfigYaml(const DspConfigSnapshot &dsp, cons
     const bool useCrossfeedMixer = !dsp.bypass && channels == 2u
                                 && (dsp.spatial == SpatialMode::Bs2b || dsp.spatial == SpatialMode::SofaHrtf);
     if (useCrossfeedMixer) {
-        yaml += QStringLiteral(
-            "\nmixers:\n"
+        mixerDefs << QStringLiteral(
             "  luma_crossfeed:\n"
             "    channels:\n"
             "      in: 2\n"
@@ -520,10 +863,46 @@ QString CamillaDspManager::generateConfigYaml(const DspConfigSnapshot &dsp, cons
             "            inverted: false\n");
     }
 
+    // Active crossover channel-splitting mixer
+    if (useCrossover) {
+        std::map<uint32_t, QVector<CrossoverWay>> waysByOutput;
+        for (const auto &w : crossoverWays) {
+            waysByOutput[w.outputChannel].append(w);
+        }
+        QString mixerDef = QStringLiteral(
+            "  luma_crossover:\n"
+            "    channels:\n"
+            "      in: %1\n"
+            "      out: %2\n"
+            "    mapping:\n")
+                               .arg(captureChannels)
+                               .arg(playbackChannels);
+        for (const auto &[destCh, destWays] : waysByOutput) {
+            mixerDef += QStringLiteral("      - dest: %1\n").arg(destCh);
+            mixerDef += QStringLiteral("        sources:\n");
+            for (const auto &w : destWays) {
+                mixerDef += QStringLiteral(
+                    "          - channel: %1\n"
+                    "            gain: %2\n"
+                    "            inverted: %3\n")
+                                .arg(w.sourceChannel)
+                                .arg(formatNum(w.gainDb, 2), w.inverted ? QStringLiteral("true") : QStringLiteral("false"));
+            }
+        }
+        mixerDefs << mixerDef;
+    }
+
+    if (!mixerDefs.isEmpty()) {
+        yaml += QStringLiteral("\nmixers:\n");
+        for (const QString &def : mixerDefs) {
+            yaml += def;
+        }
+    }
+
     // Pipeline stage graph
     const bool hasProcessor = (!dsp.bypass && dsp.nightMode && channels >= 2u);
-    const bool emptyPipeline = !useCrossfeedMixer && firLeftFilters.isEmpty()
-                            && allChannelFilters.isEmpty() && !hasProcessor;
+    const bool emptyPipeline = !useCrossfeedMixer && !useCrossover && !emitDither
+                            && firLeftFilters.isEmpty() && allChannelFilters.isEmpty() && !hasProcessor;
     if (emptyPipeline) {
         yaml += QStringLiteral("\npipeline: []\n");
         return yaml;
@@ -565,6 +944,31 @@ QString CamillaDspManager::generateConfigYaml(const DspConfigSnapshot &dsp, cons
         yaml += QStringLiteral(
             "  - type: Processor\n"
             "    name: luma_night_comp\n");
+    }
+    if (useCrossover) {
+        yaml += QStringLiteral(
+            "  - type: Mixer\n"
+            "    name: luma_crossover\n");
+        for (const auto &[destCh, fnames] : crossoverChannelFilters) {
+            if (fnames.isEmpty()) continue;
+            yaml += QStringLiteral("  - type: Filter\n");
+            yaml += QStringLiteral("    channels: [%1]\n").arg(destCh);
+            yaml += QStringLiteral("    names:\n");
+            for (const QString &fn : fnames) {
+                yaml += QStringLiteral("      - %1\n").arg(fn);
+            }
+        }
+    }
+    if (emitDither) {
+        QStringList outChNums;
+        for (uint32_t c = 0; c < playbackChannels; ++c) {
+            outChNums << QString::number(c);
+        }
+        yaml += QStringLiteral("  - type: Filter\n");
+        yaml += QStringLiteral("    channels: [%1]\n").arg(outChNums.join(QStringLiteral(", ")));
+        yaml += QStringLiteral(
+            "    names:\n"
+            "      - luma_dither\n");
     }
     return yaml;
 }
@@ -630,19 +1034,54 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
     routedBackend.playbackNodeName = m_nodePrefix + QStringLiteral("-playback");
     routedBackend.playbackTarget.clear();
     const QString yaml = generateConfigYaml(dsp, routedBackend);
-    const QString key = yaml + backend.playbackTarget;
+    const QString structuralKey = buildStructuralDeviceKey(dsp, backend);
+    const QString pipelineKey = buildDspPipelineKey(dsp, routedBackend);
+    const QString key = structuralKey + QLatin1Char('\n') + yaml;
     if (key == m_failedYaml) return false;
     const double delayMs = computeGroupDelayMs(dsp, backend);
     const bool delayChanged = std::abs(delayMs - m_status.computedGroupDelayMs) > 0.05;
-    m_status.computedGroupDelayMs = delayMs;
 
-    if (m_proc && m_proc->state() != QProcess::NotRunning && m_runningYaml == key) return true;
+    const bool sidecarActiveProc = m_proc && m_proc->state() != QProcess::NotRunning;
+    if (sidecarActiveProc && !m_forceRestartNextApply) {
+        if (m_runningStructuralKey == structuralKey && m_runningPipelineKey == pipelineKey && !m_hasPendingLiveReload) {
+            m_status.computedGroupDelayMs = delayMs;
+            if (delayChanged) {
+                emit latencyChanged(m_status.computedGroupDelayMs);
+            }
+            return true;
+        }
+        if (m_proc->state() == QProcess::Running && m_status.wsConnected && m_runningStructuralKey == structuralKey) {
+            const bool preampOnly = m_hasRunningDsp && isPreampOnlyDiff(m_runningDsp, dsp);
+            if (preampOnly && m_lastLiveReloadElapsed.isValid() && m_lastLiveReloadElapsed.elapsed() < kPreampDebounceMs) {
+                m_pendingLiveYaml = yaml;
+                m_pendingLiveFullKey = key;
+                m_pendingLiveStructuralKey = structuralKey;
+                m_pendingLivePipelineKey = pipelineKey;
+                m_pendingLiveDsp = dsp;
+                m_pendingLiveDelayMs = delayMs;
+                m_hasPendingLiveReload = true;
+                m_liveReloadTimer->start(static_cast<int>(kPreampDebounceMs));
+                return true;
+            }
+            m_liveReloadTimer->stop();
+            m_hasPendingLiveReload = false;
+            return sendLiveConfigReload(yaml, key, structuralKey, pipelineKey, dsp, delayMs, delayChanged);
+        }
+    }
+
+    m_forceRestartNextApply = false;
+    m_status.computedGroupDelayMs = delayMs;
 
     stop(false);
     m_runningYaml = key;
+    m_runningStructuralKey = structuralKey;
+    m_runningPipelineKey = pipelineKey;
+    m_runningDsp = dsp;
+    m_hasRunningDsp = true;
+    const uint32_t routeChannels = effectivePlaybackChannels(dsp, backend);
     if (backend.captureBackend != CamillaCaptureBackend::PipeWire
         || backend.playbackBackend != AudioBackendKind::PipeWire
-        || !m_route.start(backend.channels, backend.sampleRateHz, backend.playbackTarget,
+        || !m_route.start(routeChannels, backend.sampleRateHz, backend.playbackTarget,
                           routedBackend.captureNodeName, routedBackend.playbackNodeName)) {
         m_failedYaml = key;
         m_route.stop();
@@ -693,6 +1132,10 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
         m_route.stop();
         m_wsRetryTimer->stop();
         m_pollTimer->stop();
+        m_liveReloadTimer->stop();
+        m_hasPendingLiveReload = false;
+        m_pendingLiveReloadAck = false;
+        m_pendingRestartFallback = false;
         resetWebSocket();
         QString errOut;
         if (m_proc) {
@@ -705,6 +1148,7 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
         m_status.active = false;
         m_status.wsConnected = false;
         m_status.wsPort = 0;
+        m_status.sidecarPid = 0;
         m_status.stateString = m_status.suspendedForBypass ? QStringLiteral("bypassed") : QStringLiteral("stopped");
         if (exitStatus != QProcess::NormalExit || exitCode != 0) {
             m_status.lastError = errOut.isEmpty()
@@ -723,6 +1167,10 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
             m_route.stop();
             m_wsRetryTimer->stop();
             m_pollTimer->stop();
+            m_liveReloadTimer->stop();
+            m_hasPendingLiveReload = false;
+            m_pendingLiveReloadAck = false;
+            m_pendingRestartFallback = false;
             resetWebSocket();
             cleanupConfigFile();
             if (m_proc) {
@@ -731,11 +1179,22 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
             }
             m_status.running = false;
             m_status.active = false;
+            m_status.sidecarPid = 0;
             m_status.lastError = QStringLiteral("Failed to launch CamillaDSP (%1)").arg(m_status.binaryPath);
             m_status.stateString = QStringLiteral("error");
             emit processError(m_status.lastError);
             emit latencyChanged(0.0);
             emitStatus();
+        }
+    });
+
+    connect(m_proc, &QProcess::started, this, [this]() {
+        if (m_proc) {
+            const qint64 pid = m_proc->processId();
+            if (pid > 0 && m_status.sidecarPid != pid) {
+                m_status.sidecarPid = pid;
+                emitStatus();
+            }
         }
     });
 
@@ -745,6 +1204,7 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
         cfgPath,
     };
     m_proc->start(m_status.binaryPath, args);
+    m_status.sidecarPid = m_proc->processId();
     m_status.running = true;
     m_status.active = false;
     m_status.stateString = QStringLiteral("connecting");
@@ -754,6 +1214,90 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
     if (delayChanged) emit latencyChanged(m_status.computedGroupDelayMs);
     emitStatus();
     return true;
+}
+
+bool CamillaDspManager::sendLiveConfigReload(const QString &yaml,
+                                             const QString &fullKey,
+                                             const QString &structuralKey,
+                                             const QString &pipelineKey,
+                                             const DspConfigSnapshot &dsp,
+                                             double delayMs,
+                                             bool delayChanged) {
+    if (!m_proc || m_proc->state() != QProcess::Running || !m_status.wsConnected) {
+        return false;
+    }
+    if (!m_status.configPath.isEmpty() && !writePrivateFile0600(m_status.configPath, yaml.toUtf8())) {
+        m_status.lastError = QStringLiteral("Failed to update private 0600 CamillaDSP config YAML for live reload");
+        emit processError(m_status.lastError);
+        emitStatus();
+        return false;
+    }
+    m_runningYaml = fullKey;
+    m_runningStructuralKey = structuralKey;
+    m_runningPipelineKey = pipelineKey;
+    m_runningDsp = dsp;
+    m_hasRunningDsp = true;
+    m_pendingLiveReloadAck = true;
+    m_liveReloadFallbackAttempted = false;
+    m_lastLiveReloadElapsed.restart();
+    m_status.computedGroupDelayMs = delayMs;
+    sendWebSocketJson(buildSetConfigCommand(yaml));
+    if (delayChanged) {
+        emit latencyChanged(m_status.computedGroupDelayMs);
+    }
+    emitStatus();
+    return true;
+}
+
+void CamillaDspManager::flushPendingLiveReload() {
+    if (!m_hasPendingLiveReload) {
+        return;
+    }
+    m_hasPendingLiveReload = false;
+    if (!m_enabled || m_status.suspendedForBypass || !m_proc || m_proc->state() != QProcess::Running || !m_status.wsConnected) {
+        return;
+    }
+    if (m_pendingLiveStructuralKey != m_runningStructuralKey) {
+        return;
+    }
+    const bool delayChanged = std::abs(m_pendingLiveDelayMs - m_status.computedGroupDelayMs) > 0.05;
+    sendLiveConfigReload(m_pendingLiveYaml,
+                         m_pendingLiveFullKey,
+                         m_pendingLiveStructuralKey,
+                         m_pendingLivePipelineKey,
+                         m_pendingLiveDsp,
+                         m_pendingLiveDelayMs,
+                         delayChanged);
+}
+
+bool CamillaDspManager::setLiveVolume(double volumeDb) {
+    if (!m_proc || m_proc->state() != QProcess::Running || !m_status.wsConnected) {
+        return false;
+    }
+    sendWebSocketJson(buildSetVolumeCommand(volumeDb));
+    return true;
+}
+
+void CamillaDspManager::scheduleControlledRestartFallback() {
+    if (m_pendingRestartFallback || m_liveReloadFallbackAttempted) {
+        return;
+    }
+    if (!m_proc || m_proc->state() != QProcess::Running || !m_enabled || m_status.suspendedForBypass || !m_hasLastConfig) {
+        return;
+    }
+    m_liveReloadFallbackAttempted = true;
+    m_pendingRestartFallback = true;
+    QTimer::singleShot(0, this, [this]() {
+        if (!m_pendingRestartFallback) {
+            return;
+        }
+        m_pendingRestartFallback = false;
+        if (!m_enabled || m_status.suspendedForBypass || !m_hasLastConfig) {
+            return;
+        }
+        m_forceRestartNextApply = true;
+        applyAndStart(m_lastDsp, m_lastBackend);
+    });
 }
 
 void CamillaDspManager::setBypassSuspended(bool suspended) {
@@ -776,7 +1320,14 @@ void CamillaDspManager::setBypassSuspended(bool suspended) {
 void CamillaDspManager::stop(bool waitSynchronously) {
     m_routeTimer->stop();
     m_route.stop();
+    m_liveReloadTimer->stop();
+    m_hasPendingLiveReload = false;
+    m_pendingLiveReloadAck = false;
+    m_pendingRestartFallback = false;
     m_runningYaml.clear();
+    m_runningStructuralKey.clear();
+    m_runningPipelineKey.clear();
+    m_hasRunningDsp = false;
     m_wsRetryTimer->stop();
     m_pollTimer->stop();
     if (m_status.wsConnected) {
@@ -851,6 +1402,7 @@ void CamillaDspManager::stop(bool waitSynchronously) {
     m_status.active = false;
     m_status.wsConnected = false;
     m_status.wsPort = 0;
+    m_status.sidecarPid = 0;
     m_status.processingLoadPct = 0.0;
     m_status.bufferLevelFrames = 0;
     m_status.stateString = m_status.suspendedForBypass ? QStringLiteral("bypassed") : QStringLiteral("inactive");
@@ -1060,6 +1612,17 @@ void CamillaDspManager::pollTelemetry() {
     sendWebSocketJson(QByteArrayLiteral("\"GetBufferLevel\""));
 }
 
+QByteArray CamillaDspManager::buildSetConfigCommand(const QString &yaml) {
+    return QJsonDocument(QJsonObject{{QStringLiteral("SetConfig"), yaml}})
+        .toJson(QJsonDocument::Compact);
+}
+
+QByteArray CamillaDspManager::buildSetVolumeCommand(double volumeDb) {
+    const double clamped = std::clamp(volumeDb, -150.0, 50.0);
+    return QJsonDocument(QJsonObject{{QStringLiteral("SetVolume"), clamped}})
+        .toJson(QJsonDocument::Compact);
+}
+
 void CamillaDspManager::handleWsTextMessage(const QByteArray &msg) {
     QJsonParseError err{};
     const QJsonDocument doc = QJsonDocument::fromJson(msg, &err);
@@ -1091,6 +1654,53 @@ void CamillaDspManager::handleWsTextMessage(const QByteArray &msg) {
         if (lvl != m_status.bufferLevelFrames) {
             m_status.bufferLevelFrames = lvl;
             changed = true;
+        }
+    }
+    if (obj.contains(QStringLiteral("SetConfig"))) {
+        const QJsonObject r = obj.value(QStringLiteral("SetConfig")).toObject();
+        const QString res = r.value(QStringLiteral("result")).toString();
+        m_pendingLiveReloadAck = false;
+        if (res.compare(QStringLiteral("Ok"), Qt::CaseInsensitive) == 0) {
+            m_liveReloadFallbackAttempted = false;
+            ++m_status.liveReloadCount;
+            if (!m_status.lastError.isEmpty()) {
+                m_status.lastError.clear();
+            }
+            changed = true;
+        } else {
+            QString detail = r.value(QStringLiteral("value")).toString().trimmed();
+            if (detail.isEmpty()) {
+                detail = r.value(QStringLiteral("error")).toString().trimmed();
+            }
+            m_status.lastError = detail.isEmpty()
+                                     ? QStringLiteral("CamillaDSP rejected live SetConfig reload (%1)")
+                                           .arg(res.isEmpty() ? QStringLiteral("Error") : res)
+                                     : QStringLiteral("CamillaDSP live SetConfig error: %1").arg(detail);
+            emit processError(m_status.lastError);
+            changed = true;
+            scheduleControlledRestartFallback();
+        }
+    }
+    if (obj.contains(QStringLiteral("SetVolume"))) {
+        const QJsonObject r = obj.value(QStringLiteral("SetVolume")).toObject();
+        const QString res = r.value(QStringLiteral("result")).toString();
+        if (res.compare(QStringLiteral("Ok"), Qt::CaseInsensitive) == 0) {
+            if (!m_status.lastError.isEmpty()) {
+                m_status.lastError.clear();
+                changed = true;
+            }
+        } else {
+            QString detail = r.value(QStringLiteral("value")).toString().trimmed();
+            if (detail.isEmpty()) {
+                detail = r.value(QStringLiteral("error")).toString().trimmed();
+            }
+            m_status.lastError = detail.isEmpty()
+                                     ? QStringLiteral("CamillaDSP rejected live SetVolume update (%1)")
+                                           .arg(res.isEmpty() ? QStringLiteral("Error") : res)
+                                     : QStringLiteral("CamillaDSP live SetVolume error: %1").arg(detail);
+            emit processError(m_status.lastError);
+            changed = true;
+            scheduleControlledRestartFallback();
         }
     }
     if (changed) {

@@ -120,6 +120,7 @@ class HubClient : public QObject {
     Q_PROPERTY(QVariantList iptvChannels READ iptvChannels NOTIFY iptvChanged)
     Q_PROPERTY(QStringList iptvGroups READ iptvGroups NOTIFY iptvChanged)
     Q_PROPERTY(int iptvTotal READ iptvTotal NOTIFY iptvChanged)
+    Q_PROPERTY(bool iptvEpgRefreshing READ iptvEpgRefreshing NOTIFY iptvEpgRefreshingChanged)
     Q_PROPERTY(QString browsePath READ browsePath NOTIFY browseChanged)
     Q_PROPERTY(QString browseParent READ browseParent NOTIFY browseChanged)
     Q_PROPERTY(QVariantList browseEntries READ browseEntries NOTIFY browseChanged)
@@ -187,6 +188,7 @@ public:
     QVariantList iptvChannels() const { return m_iptvChannels; }
     QStringList iptvGroups() const { return m_iptvGroups; }
     int iptvTotal() const { return m_iptvTotal; }
+    bool iptvEpgRefreshing() const { return m_iptvEpgRefreshing; }
     QString browsePath() const { return m_browsePath; }
     QString browseParent() const { return m_browseParent; }
     QVariantList browseEntries() const { return m_browseEntries; }
@@ -301,6 +303,7 @@ public:
 
     Q_INVOKABLE void importIptv(const QString &sourceOrContent);
     Q_INVOKABLE void refreshIptv(const QString &group = QString(), const QString &query = QString());
+    Q_INVOKABLE void refreshIptvEpg();
     Q_INVOKABLE void toggleIptvFavorite(int id);
     Q_INVOKABLE void clearIptv();
 
@@ -348,6 +351,7 @@ signals:
     void sourcesChanged();
     void remoteBrowseChanged();
     void iptvChanged();
+    void iptvEpgRefreshingChanged();
     void browseChanged();
     void settingsChanged();
     void settingsLoaded();
@@ -505,6 +509,7 @@ private:
     QVariantList m_iptvChannels;
     QStringList m_iptvGroups{QStringLiteral("全部")};
     int m_iptvTotal = 0;
+    bool m_iptvEpgRefreshing = false;
     QString m_browsePath;
     QString m_browseParent;
     QVariantList m_browseEntries;

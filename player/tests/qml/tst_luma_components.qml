@@ -19,7 +19,6 @@ Item {
             GlassIsland {
                 width: 180
                 height: 110
-                radius: 16
             }
         }
         Component {
@@ -65,6 +64,7 @@ Item {
             Theme.accentName = oldName
             Theme.customAccentHex = oldCustom
         }
+
 
         function test_bento_geometry_tokens_and_legacy_compatibility() {
             compare(Theme.radiusCanvas, 0)
@@ -251,37 +251,59 @@ Item {
             Theme.reducedMotion = oldReduced
         }
 
-        function test_glass_island_live_backdrop_gating() {
+        function test_glass_island_matte_defaults_and_no_live_backdrop() {
             const backdrop = createTemporaryObject(backdropComp, host)
             verify(backdrop !== null)
             const glass = createTemporaryObject(glassComp, host)
             verify(glass !== null)
-            compare(glass.radius, 16)
+            compare(glass.radius, 22)
             compare(glass.hasLiveBackdrop, false)
+            compare(glass.borderColor, Theme.theaterGlassBorder)
+            compare(glass.surfaceColor, Theme.theaterGlassTint)
+            compare(glass.effectiveBorderColor, Theme.theaterGlassBorder)
 
+            const surface = findChild(glass, "glassIslandSurface")
+            verify(surface !== null)
+            compare(surface.radius, 22)
+            compare(surface.border.width, 1)
+            compare(surface.color, Theme.theaterGlassTint)
+            compare(surface.border.color, Theme.theaterGlassBorder)
+
+            // Attaching a backdropItem or toggling visibility must never enable live blur
             glass.backdropItem = backdrop
             wait(20)
-            compare(glass.hasLiveBackdrop, true)
+            compare(glass.hasLiveBackdrop, false)
 
             glass.visible = false
             compare(glass.hasLiveBackdrop, false)
             glass.visible = true
-            compare(glass.hasLiveBackdrop, true)
+            compare(glass.hasLiveBackdrop, false)
 
             glass.backdropItem = null
             compare(glass.hasLiveBackdrop, false)
         }
 
-        function test_glass_island_blur_disabled_falls_back() {
-            const backdrop = createTemporaryObject(backdropComp, host)
+        function test_glass_island_blur_disabled_switches_to_high_contrast_solid() {
             const glass = createTemporaryObject(glassComp, host)
-            glass.backdropItem = backdrop
-            compare(glass.hasLiveBackdrop, true)
+            verify(glass !== null)
+            const surface = findChild(glass, "glassIslandSurface")
+            verify(surface !== null)
             const old = Theme.blurDisabled
+            Theme.blurDisabled = false
+            compare(glass.hasLiveBackdrop, false)
+            compare(glass.surfaceColor, Theme.theaterGlassTint)
+            compare(surface.color, Theme.theaterGlassTint)
+            compare(surface.border.color, Theme.theaterGlassBorder)
+
             Theme.blurDisabled = true
             compare(glass.hasLiveBackdrop, false)
+            compare(glass.surfaceColor, Theme.theaterGlassSolid)
+            compare(surface.color, Theme.theaterGlassSolid)
+            compare(surface.border.color, Qt.color("#3effffff"))
+
             Theme.blurDisabled = old
-            compare(glass.hasLiveBackdrop, true)
+            compare(glass.hasLiveBackdrop, false)
+            compare(glass.surfaceColor, old ? Theme.theaterGlassSolid : Theme.theaterGlassTint)
         }
 
         function test_vector_icon_svgtoqml_bank() {

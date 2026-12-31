@@ -1,3 +1,4 @@
+pub mod cue;
 pub mod imgdecode;
 pub mod nfo;
 pub mod subtitles;
@@ -110,11 +111,12 @@ impl Drop for BatchPendingGuard {
 
 const MEDIA_EXTS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "ts", "m2ts", "webm", "avi", "flv", "wmv", "iso", "strm", "flac",
-    "alac", "wav", "ape", "wv", "dsf", "dff", "mp3", "aac", "opus", "ogg",
+    "alac", "wav", "ape", "wv", "dsf", "dff", "mp3", "aac", "opus", "ogg", "cue",
 ];
 
 const NON_THUMB_EXTS: &[&str] = &[
     "iso", "strm", "flac", "mp3", "wav", "aac", "opus", "ogg", "alac", "ape", "wv", "dsf", "dff",
+    "cue",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -215,6 +217,9 @@ pub struct PendingEnrichJob {
     pub path: PathBuf,
     pub needs_thumb: bool,
     pub existing_art_path: Option<PathBuf>,
+    pub backing_path: Option<PathBuf>,
+    pub clip_start_sec: f64,
+    pub clip_end_sec: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +293,7 @@ pub fn scan_directory(
         .unwrap_or(true);
 
     let mut batch: Vec<MediaItem> = Vec::new();
+    let mut claimed_backing_paths: HashSet<PathBuf> = HashSet::new();
     let mut needs_thumb_set: HashSet<String> = HashSet::new();
     let mut dir_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     #[cfg(unix)]
@@ -363,6 +369,109 @@ pub fn scan_directory(
             None => continue,
         };
         if !MEDIA_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+
+        if ext == "cue" {
+            let Ok((sheet, resolved_tracks)) = cue::parse_cue_file(path) else {
+                continue;
+            };
+            if resolved_tracks.is_empty() {
+                continue;
+            }
+            let cue_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Album");
+            let cue_mtime_sec = fmeta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let cue_path_str = path.to_string_lossy().to_string();
+            let (poster_path, backdrop_path, clearlogo_path) =
+                find_local_artwork_cached(path, cue_stem, &mut dir_cache);
+            let album_name = if sheet.title.is_empty() {
+                cue_stem.to_string()
+            } else {
+                sheet.title.clone()
+            };
+            let genres: Vec<String> = sheet.genre.into_iter().collect();
+
+            for resolved in resolved_tracks {
+                claimed_backing_paths.insert(resolved.backing_path.clone());
+                if let Ok(canon) = std::fs::canonicalize(&resolved.backing_path) {
+                    claimed_backing_paths.insert(canon);
+                }
+                let backing_meta = std::fs::metadata(&resolved.backing_path).ok();
+                let backing_size = backing_meta
+                    .as_ref()
+                    .map(|m| m.len() as i64)
+                    .filter(|&sz| sz > 0)
+                    .unwrap_or(size_bytes);
+                let backing_mtime = backing_meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let backing_ext = resolved
+                    .backing_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "cue".to_string());
+                let mut badges = vec!["CUE".to_string()];
+                if !backing_ext.is_empty() && backing_ext != "cue" {
+                    badges.push(backing_ext.to_ascii_uppercase());
+                }
+                let clip_start_sec = resolved.track.start_sec.max(0.0);
+                let clip_end_sec = resolved.track.end_sec.unwrap_or(0.0).max(0.0);
+                let duration_sec = if clip_end_sec > clip_start_sec {
+                    clip_end_sec - clip_start_sec
+                } else {
+                    0.0
+                };
+                let track_title = if resolved.track.title.is_empty() {
+                    format!("{album_name} - Track {:02}", resolved.track.number)
+                } else {
+                    resolved.track.title.clone()
+                };
+                let virtual_path = format!("{cue_path_str}#track={:02}", resolved.track.number);
+                batch.push(MediaItem {
+                    id: 0,
+                    path: virtual_path,
+                    title: track_title,
+                    year: sheet.year,
+                    season_episode: None,
+                    container: backing_ext,
+                    badges,
+                    size_bytes: backing_size,
+                    resume_sec: 0.0,
+                    duration_sec,
+                    progress: 0.0,
+                    is_favorite: false,
+                    is_watched: false,
+                    last_played_at: None,
+                    folder_root: root_str.clone(),
+                    poster_path: poster_path.clone(),
+                    backdrop_path: backdrop_path.clone(),
+                    source_id: 0,
+                    is_extra: false,
+                    overview: String::new(),
+                    rating: 0.0,
+                    clearlogo_path: clearlogo_path.clone(),
+                    accent_color: String::new(),
+                    genres: genres.clone(),
+                    director: resolved.track.performer,
+                    studio: album_name.clone(),
+                    actors: Vec::new(),
+                    tmdb_id: String::new(),
+                    imdb_id: String::new(),
+                    clip_start_sec,
+                    clip_end_sec,
+                    backing_path: resolved.backing_path.to_string_lossy().to_string(),
+                    mtime_sec: cue_mtime_sec.max(backing_mtime),
+                });
+            }
             continue;
         }
 
@@ -461,7 +570,29 @@ pub fn scan_directory(
             actors: nfo_meta.actors,
             tmdb_id: nfo_meta.tmdb_id,
             imdb_id: nfo_meta.imdb_id,
+            clip_start_sec: 0.0,
+            clip_end_sec: 0.0,
+            backing_path: String::new(),
             mtime_sec,
+        });
+    }
+
+    // Deduplicate backing audio images claimed by valid CUE sheets regardless of directory walk order.
+    if !claimed_backing_paths.is_empty() {
+        batch.retain(|item| {
+            if !item.backing_path.is_empty() {
+                return true;
+            }
+            let p = Path::new(&item.path);
+            if claimed_backing_paths.contains(p) {
+                return false;
+            }
+            if let Ok(canon) = std::fs::canonicalize(p)
+                && claimed_backing_paths.contains(&canon)
+            {
+                return false;
+            }
+            true
         });
     }
 
@@ -479,6 +610,9 @@ pub fn scan_directory(
 
     // Fast zero-fork sidecar subtitle indexing (.srt/.ass/.ssa/.vtt) for instant Dialogue Jump search
     for item in &batch {
+        if !item.backing_path.is_empty() {
+            continue;
+        }
         let sidecars = subtitles::discover_sidecar_subtitles(Path::new(&item.path));
         if !sidecars.is_empty() {
             let mut merged = Vec::new();
@@ -514,6 +648,13 @@ pub fn scan_directory(
                 path: PathBuf::from(item.path),
                 needs_thumb,
                 existing_art_path,
+                backing_path: if item.backing_path.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(item.backing_path))
+                },
+                clip_start_sec: item.clip_start_sec,
+                clip_end_sec: item.clip_end_sec,
             });
         }
     }
@@ -585,10 +726,21 @@ async fn enrich_single_job(
     let Ok(_permit) = sem.acquire_owned().await else {
         return;
     };
-    let probe = probe_media_info(&job.path).await;
+    let probe_target = job.backing_path.as_deref().unwrap_or(&job.path);
+    let probe = probe_media_info(probe_target).await;
+    let effective_duration = if job.clip_end_sec > job.clip_start_sec {
+        Some(job.clip_end_sec - job.clip_start_sec)
+    } else if job.clip_start_sec > 0.0 {
+        probe
+            .duration_sec
+            .map(|d| (d - job.clip_start_sec).max(0.0))
+            .filter(|&d| d > 0.5)
+    } else {
+        probe.duration_sec
+    };
     let mut thumb = if job.needs_thumb {
         generate_thumbnail_with_duration_async(
-            &job.path,
+            probe_target,
             &thumb_cache_dir,
             probe.duration_sec,
             probe.is_hdr,
@@ -602,7 +754,7 @@ async fn enrich_single_job(
         && job.existing_art_path.is_none()
         && let Some(pic_idx) = probe.attached_pic_stream_index
     {
-        thumb = extract_embedded_cover_async(&job.path, &thumb_cache_dir, pic_idx).await;
+        thumb = extract_embedded_cover_async(probe_target, &thumb_cache_dir, pic_idx).await;
     }
     let art_for_accent: Option<PathBuf> = job
         .existing_art_path
@@ -614,7 +766,7 @@ async fn enrich_single_job(
     };
     let mp = job.path.to_string_lossy().to_string();
     if thumb.is_some()
-        || probe.duration_sec.is_some()
+        || effective_duration.is_some()
         || !probe.badges.is_empty()
         || accent.is_some()
     {
@@ -622,7 +774,7 @@ async fn enrich_single_job(
             db.update_probed_metadata(
                 &mp,
                 thumb.as_deref(),
-                probe.duration_sec,
+                effective_duration,
                 &probe.badges,
                 accent.as_deref(),
             )
@@ -3642,6 +3794,9 @@ mod tests {
                 path: PathBuf::from(format!("/virtual/movie_{i:04}.mkv")),
                 needs_thumb: false,
                 existing_art_path: None,
+                backing_path: None,
+                clip_start_sec: 0.0,
+                clip_end_sec: 0.0,
             })
             .collect();
 
@@ -3705,6 +3860,9 @@ mod tests {
                 path: p,
                 needs_thumb: false,
                 existing_art_path: None,
+                backing_path: None,
+                clip_start_sec: 0.0,
+                clip_end_sec: 0.0,
             });
         }
         db.batch_sync_folder(&base.to_string_lossy(), &items)
@@ -3850,5 +4008,129 @@ mod tests {
             status.success(),
             "CPU HDR linear-before-scale filter graph failed in ffmpeg"
         );
+    }
+
+    #[test]
+    fn scan_directory_indexes_cue_virtual_tracks_without_duplicating_backing_flac() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "luma_cue_scan_integration_{}_{nanos}",
+            std::process::id()
+        ));
+        let album_dir = base.join("Album");
+        let thumb_dir = base.join("thumbs");
+        std::fs::create_dir_all(&album_dir).unwrap();
+
+        let flac_path = album_dir.join("Album.flac");
+        let cue_path = album_dir.join("Album.cue");
+        std::fs::write(&flac_path, b"fLaC0000000000000000").unwrap();
+        let cue_text = r#"
+REM GENRE Jazz
+REM DATE 1959
+PERFORMER "Miles Davis"
+TITLE "Kind of Blue"
+FILE "Album.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "So What"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Freddie Freeloader"
+    INDEX 01 09:22:00
+  TRACK 03 AUDIO
+    TITLE "Blue in Green"
+    INDEX 01 19:08:30
+"#;
+        std::fs::write(&cue_path, cue_text).unwrap();
+
+        let db_path = base.join("library.db");
+        let db = LibraryDb::open(&db_path).unwrap();
+        let report = scan_directory(&db, &album_dir, &thumb_dir).unwrap();
+        assert_eq!(report.indexed, 3);
+
+        let items = db.list_media(None, None, None, 50, 0).unwrap();
+        assert_eq!(
+            items.len(),
+            3,
+            "backing Album.flac must NOT be duplicated as a standalone row"
+        );
+        assert!(
+            items
+                .iter()
+                .all(|it| it.path != flac_path.to_string_lossy()),
+            "standalone backing image path must not appear in library"
+        );
+
+        let t1 = db
+            .get_media_by_path(&format!("{}#track=01", cue_path.to_string_lossy()))
+            .unwrap()
+            .expect("track 01 row");
+        assert_eq!(t1.title, "So What");
+        assert_eq!(t1.year, Some(1959));
+        assert_eq!(t1.director, "Miles Davis");
+        assert_eq!(t1.studio, "Kind of Blue");
+        assert_eq!(t1.genres, vec!["Jazz".to_string()]);
+        assert_eq!(t1.backing_path, flac_path.to_string_lossy());
+        assert_eq!(t1.clip_start_sec, 0.0);
+        assert!((t1.clip_end_sec - 562.0).abs() < 1e-6);
+        assert!((t1.duration_sec - 562.0).abs() < 1e-6);
+
+        let t2 = db
+            .get_media_by_path(&format!("{}#track=02", cue_path.to_string_lossy()))
+            .unwrap()
+            .expect("track 02 row");
+        assert_eq!(t2.title, "Freddie Freeloader");
+        assert!((t2.clip_start_sec - 562.0).abs() < 1e-6);
+        assert!((t2.clip_end_sec - (19.0 * 60.0 + 8.0 + 30.0 / 75.0)).abs() < 1e-6);
+
+        let t3 = db
+            .get_media_by_path(&format!("{}#track=03", cue_path.to_string_lossy()))
+            .unwrap()
+            .expect("track 03 row");
+        assert_eq!(t3.title, "Blue in Green");
+        assert!((t3.clip_start_sec - (19.0 * 60.0 + 8.0 + 30.0 / 75.0)).abs() < 1e-6);
+        assert_eq!(t3.clip_end_sec, 0.0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_directory_ignores_cue_with_missing_or_traversal_backing_file() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "luma_cue_scan_invalid_{}_{nanos}",
+            std::process::id()
+        ));
+        let album_dir = base.join("Album");
+        let outside_dir = base.join("Outside");
+        let thumb_dir = base.join("thumbs");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        std::fs::write(outside_dir.join("escape.flac"), b"fLaC00000000").unwrap();
+        let standalone = album_dir.join("Standalone.flac");
+        std::fs::write(&standalone, b"fLaC00000000").unwrap();
+        std::fs::write(
+            album_dir.join("Broken.cue"),
+            "FILE \"../Outside/escape.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Escaped\"\n    INDEX 01 00:00:00\n",
+        )
+        .unwrap();
+
+        let db_path = base.join("library.db");
+        let db = LibraryDb::open(&db_path).unwrap();
+        let report = scan_directory(&db, &album_dir, &thumb_dir).unwrap();
+        assert_eq!(report.indexed, 1);
+
+        let items = db.list_media(None, None, None, 50, 0).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, standalone.to_string_lossy());
+        assert!(items[0].backing_path.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

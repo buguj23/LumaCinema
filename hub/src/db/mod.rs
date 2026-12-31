@@ -2,6 +2,8 @@ use crate::keyring::{
     KEYRING_SENTINEL_PREFIX, MEMORY_SECRET_SENTINEL_PREFIX, SecretStore, default_store,
     make_source_key,
 };
+use crate::providers::iptv::EpgProgram;
+use chrono::{DateTime, SecondsFormat, Utc};
 mod cursor;
 use cursor::MEDIA_SELECT_COLUMNS;
 pub use cursor::{HistoryCursor, HistoryPageRequest, MediaCursor, MediaPageRequest, MediaSort};
@@ -58,6 +60,12 @@ pub struct MediaItem {
     pub tmdb_id: String,
     #[serde(default)]
     pub imdb_id: String,
+    #[serde(default)]
+    pub clip_start_sec: f64,
+    #[serde(default)]
+    pub clip_end_sec: f64,
+    #[serde(default)]
+    pub backing_path: String,
     #[serde(skip)]
     pub mtime_sec: i64,
 }
@@ -92,6 +100,12 @@ pub struct MediaSummary {
     #[serde(default)]
     pub accent_color: String,
     #[serde(default)]
+    pub clip_start_sec: f64,
+    #[serde(default)]
+    pub clip_end_sec: f64,
+    #[serde(default)]
+    pub backing_path: String,
+    #[serde(default)]
     pub details_loaded: bool,
 }
 
@@ -120,6 +134,9 @@ impl From<&MediaItem> for MediaSummary {
             rating: item.rating,
             clearlogo_path: item.clearlogo_path.clone(),
             accent_color: item.accent_color.clone(),
+            clip_start_sec: item.clip_start_sec,
+            clip_end_sec: item.clip_end_sec,
+            backing_path: item.backing_path.clone(),
             details_loaded: false,
         }
     }
@@ -226,6 +243,16 @@ pub struct IptvChannel {
     pub epg_url: String,
     #[serde(default)]
     pub catchup: String,
+    #[serde(default)]
+    pub now_title: String,
+    #[serde(default)]
+    pub now_start: String,
+    #[serde(default)]
+    pub now_end: String,
+    #[serde(default)]
+    pub next_title: String,
+    #[serde(default)]
+    pub next_start: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,7 +367,7 @@ fn is_bitdepth_badge(s: &str) -> bool {
 }
 
 const READ_POOL_SIZE: usize = 4;
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// Deterministic perceptual Oklab Hue sorting key matching `MediaLibraryModel::oklabSpectrumKey`:
 /// - Valid chromatic `#RRGGBB`: hue in `[0.0, 360.0)` (red -> amber -> green -> cyan -> blue -> violet)
@@ -667,6 +694,9 @@ impl LibraryDb {
                 actors_json TEXT NOT NULL DEFAULT '[]',
                 tmdb_id TEXT NOT NULL DEFAULT '',
                 imdb_id TEXT NOT NULL DEFAULT '',
+                clip_start_sec REAL NOT NULL DEFAULT 0.0,
+                clip_end_sec REAL NOT NULL DEFAULT 0.0,
+                backing_path TEXT NOT NULL DEFAULT '',
                 enrichment_done INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
@@ -718,6 +748,21 @@ impl LibraryDb {
                 catchup TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_iptv_group ON iptv_channels(group_name);
+
+            CREATE TABLE IF NOT EXISTS iptv_epg_programs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tvg_id TEXT NOT NULL,
+                start_utc INTEGER NOT NULL,
+                end_utc INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                source_url TEXT NOT NULL DEFAULT '',
+                UNIQUE(tvg_id, start_utc, end_utc)
+            );
+            CREATE INDEX IF NOT EXISTS idx_iptv_epg_lookup
+                ON iptv_epg_programs(tvg_id, start_utc, end_utc);
+            CREATE INDEX IF NOT EXISTS idx_iptv_epg_end
+                ON iptv_epg_programs(end_utc);
 
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
@@ -793,6 +838,9 @@ impl LibraryDb {
                 "ALTER TABLE media_items ADD COLUMN actors_json TEXT NOT NULL DEFAULT '[]'",
                 "ALTER TABLE media_items ADD COLUMN tmdb_id TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE media_items ADD COLUMN imdb_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE media_items ADD COLUMN clip_start_sec REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE media_items ADD COLUMN clip_end_sec REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE media_items ADD COLUMN backing_path TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE media_items ADD COLUMN enrichment_done INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE tickets ADD COLUMN source_id INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE tickets ADD COLUMN still_path TEXT NOT NULL DEFAULT ''",
@@ -1192,6 +1240,9 @@ impl LibraryDb {
             actors: serde_json::from_str(&actors_str).unwrap_or_default(),
             tmdb_id: row.get::<_, Option<String>>(26)?.unwrap_or_default(),
             imdb_id: row.get::<_, Option<String>>(27)?.unwrap_or_default(),
+            clip_start_sec: row.get::<_, Option<f64>>(28)?.unwrap_or(0.0),
+            clip_end_sec: row.get::<_, Option<f64>>(29)?.unwrap_or(0.0),
+            backing_path: row.get::<_, Option<String>>(30)?.unwrap_or_default(),
             mtime_sec: 0,
         })
     }
@@ -1229,6 +1280,9 @@ impl LibraryDb {
             rating: row.get::<_, Option<f64>>(18)?.unwrap_or(0.0),
             clearlogo_path: row.get::<_, Option<String>>(19)?.unwrap_or_default(),
             accent_color: row.get::<_, Option<String>>(20)?.unwrap_or_default(),
+            clip_start_sec: row.get::<_, Option<f64>>(21)?.unwrap_or(0.0),
+            clip_end_sec: row.get::<_, Option<f64>>(22)?.unwrap_or(0.0),
+            backing_path: row.get::<_, Option<String>>(23)?.unwrap_or_default(),
             details_loaded: false,
         })
     }
@@ -1269,16 +1323,18 @@ impl LibraryDb {
                 r#"
                 INSERT INTO media_items (
                     path, title, year, season_episode, container, badges_json, spec_flags, is_uhd_hdr,
-                    size_bytes, mtime_sec, folder_root, poster_path, backdrop_path, is_extra, file_name,
+                    size_bytes, mtime_sec, duration_sec, folder_root, poster_path, backdrop_path, is_extra, file_name,
                     overview, rating, clearlogo_path, accent_color, oklab_hue,
                     genres_json, director, studio, actors_json, tmdb_id, imdb_id,
+                    clip_start_sec, clip_end_sec, backing_path,
                     enrichment_done, updated_at
                 )
                 VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                    ?9, ?10, ?29, ?11, ?12, ?13, ?14, ?15,
                     ?16, ?17, ?18, ?19, ?28,
                     ?20, ?21, ?22, ?23, ?24, ?25,
+                    ?30, ?31, ?32,
                     0, ?26
                 )
                 ON CONFLICT(path) DO UPDATE SET
@@ -1291,7 +1347,7 @@ impl LibraryDb {
                     is_uhd_hdr = CASE WHEN ?27 = 1 OR excluded.spec_flags != 0 THEN excluded.is_uhd_hdr ELSE media_items.is_uhd_hdr END,
                     size_bytes = excluded.size_bytes,
                     mtime_sec = CASE WHEN excluded.mtime_sec > 0 THEN excluded.mtime_sec ELSE media_items.mtime_sec END,
-                    duration_sec = CASE WHEN ?27 = 1 THEN 0.0 ELSE media_items.duration_sec END,
+                    duration_sec = CASE WHEN excluded.duration_sec > 0.0 THEN excluded.duration_sec WHEN ?27 = 1 THEN 0.0 ELSE media_items.duration_sec END,
                     enrichment_done = CASE WHEN ?27 = 1 THEN 0 ELSE media_items.enrichment_done END,
                     folder_root = CASE WHEN excluded.folder_root != '' THEN excluded.folder_root ELSE media_items.folder_root END,
                     poster_path = CASE WHEN ?27 = 1 THEN excluded.poster_path WHEN excluded.poster_path != '' THEN excluded.poster_path ELSE media_items.poster_path END,
@@ -1309,6 +1365,9 @@ impl LibraryDb {
                     actors_json = CASE WHEN excluded.actors_json != '[]' THEN excluded.actors_json ELSE media_items.actors_json END,
                     tmdb_id = CASE WHEN excluded.tmdb_id != '' THEN excluded.tmdb_id ELSE media_items.tmdb_id END,
                     imdb_id = CASE WHEN excluded.imdb_id != '' THEN excluded.imdb_id ELSE media_items.imdb_id END,
+                    clip_start_sec = excluded.clip_start_sec,
+                    clip_end_sec = excluded.clip_end_sec,
+                    backing_path = excluded.backing_path,
                     updated_at = excluded.updated_at
                 "#,
             )?;
@@ -1399,7 +1458,11 @@ impl LibraryDb {
                     item.imdb_id,
                     now,
                     if file_replaced { 1 } else { 0 },
-                    oklab_hue
+                    oklab_hue,
+                    item.duration_sec,
+                    item.clip_start_sec,
+                    item.clip_end_sec,
+                    item.backing_path
                 ])?;
                 seen.insert(item.path.clone());
             }
@@ -1976,9 +2039,8 @@ impl LibraryDb {
                 " ORDER BY m.is_extra ASC, m.updated_at DESC, m.size_bytes DESC, m.id ASC LIMIT {probe_limit} OFFSET {offset}"
             )
         };
-        let select_sql = format!(
-            "SELECT m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.overview, m.rating, m.clearlogo_path, m.accent_color, m.genres_json, m.director, m.studio, m.actors_json, m.tmdb_id, m.imdb_id {from_join}{where_sql}{order_clause}"
-        );
+        let select_sql =
+            format!("SELECT {MEDIA_SELECT_COLUMNS} {from_join}{where_sql}{order_clause}");
         // Count total across the full filtered set (excluding keyset `after_id` cursor)
         let count_sql = if after_id.is_some_and(|v| v > 0) {
             let (cf, cw, _, _) = self.build_media_query_parts(MediaQueryOpts {
@@ -2107,12 +2169,13 @@ impl LibraryDb {
     /// so perceptual Oklab color similarity NEVER misses exact matches in large libraries.
     pub fn list_media_with_accent(&self) -> rusqlite::Result<Vec<MediaItem>> {
         let conn = self.lock_reader();
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.overview, m.rating, m.clearlogo_path, m.accent_color, m.genres_json, m.director, m.studio, m.actors_json, m.tmdb_id, m.imdb_id \
+        let sql = format!(
+            "SELECT {MEDIA_SELECT_COLUMNS} \
              FROM media_items m \
              WHERE m.folder_root != '__remote__' AND m.accent_color LIKE '#______%' \
-             ORDER BY m.is_extra ASC, m.id DESC",
-        )?;
+             ORDER BY m.is_extra ASC, m.id DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], Self::map_media_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
     }
@@ -2205,14 +2268,13 @@ impl LibraryDb {
         }
         let eff_limit = limit.min(MAX_LIBRARY_PAGE_LIMIT) as i64;
         let conn = self.lock_reader();
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, path, title, year, season_episode, container, badges_json, size_bytes, resume_sec, duration_sec, is_favorite, last_played_at, folder_root, poster_path, backdrop_path, source_id, is_watched, is_extra, overview, rating, clearlogo_path, accent_color, genres_json, director, studio, actors_json, tmdb_id, imdb_id
-            FROM media_items
-            WHERE last_played_at IS NOT NULL
-            ORDER BY last_played_at DESC LIMIT ?1 OFFSET ?2
-            "#,
-        )?;
+        let sql = format!(
+            "SELECT {MEDIA_SELECT_COLUMNS} \
+             FROM media_items m \
+             WHERE m.last_played_at IS NOT NULL \
+             ORDER BY m.last_played_at DESC LIMIT ?1 OFFSET ?2"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![eff_limit, offset as i64], Self::map_media_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
     }
@@ -3784,10 +3846,97 @@ impl LibraryDb {
                 tvg_id: row.get::<_, Option<String>>(8)?.unwrap_or_default(),
                 epg_url: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                 catchup: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                now_title: String::new(),
+                now_start: String::new(),
+                now_end: String::new(),
+                next_title: String::new(),
+                next_start: String::new(),
             })
         })?;
         let channels = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((channels, total))
+    }
+
+    fn format_utc_rfc3339(ts: i64) -> String {
+        DateTime::<Utc>::from_timestamp(ts, 0)
+            .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+            .unwrap_or_default()
+    }
+
+    fn enrich_iptv_now_next(
+        conn: &Connection,
+        channels: &mut [IptvChannel],
+        now_utc: i64,
+    ) -> rusqlite::Result<()> {
+        let mut distinct_ids: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for ch in channels.iter() {
+            let id = ch.tvg_id.trim();
+            if !id.is_empty() && seen.insert(id.to_string()) {
+                distinct_ids.push(id.to_string());
+            }
+        }
+        if distinct_ids.is_empty() {
+            return Ok(());
+        }
+
+        let mut now_stmt = conn.prepare_cached(
+            "SELECT title, start_utc, end_utc FROM iptv_epg_programs \
+             WHERE tvg_id = ?1 AND start_utc <= ?2 AND end_utc > ?2 \
+             ORDER BY start_utc DESC LIMIT 1",
+        )?;
+        let mut next_stmt = conn.prepare_cached(
+            "SELECT title, start_utc FROM iptv_epg_programs \
+             WHERE tvg_id = ?1 AND start_utc >= ?2 AND end_utc > ?2 \
+             ORDER BY start_utc ASC LIMIT 1",
+        )?;
+
+        type NowNextMeta = (String, String, String, String, String);
+        let mut lookup: HashMap<String, NowNextMeta> = HashMap::with_capacity(distinct_ids.len());
+        for tvg_id in distinct_ids {
+            let now_row: Option<(String, i64, i64)> = match now_stmt
+                .query_row(params![&tvg_id, now_utc], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                }) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e),
+            };
+            let next_floor = now_row
+                .as_ref()
+                .map(|(_, _, end)| *end)
+                .unwrap_or_else(|| now_utc.saturating_add(1));
+            let next_row: Option<(String, i64)> = match next_stmt
+                .query_row(params![&tvg_id, next_floor], |r| Ok((r.get(0)?, r.get(1)?)))
+            {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e),
+            };
+            let (now_title, now_start, now_end) = match now_row {
+                Some((t, s, e)) => (t, Self::format_utc_rfc3339(s), Self::format_utc_rfc3339(e)),
+                None => (String::new(), String::new(), String::new()),
+            };
+            let (next_title, next_start) = match next_row {
+                Some((t, s)) => (t, Self::format_utc_rfc3339(s)),
+                None => (String::new(), String::new()),
+            };
+            lookup.insert(
+                tvg_id,
+                (now_title, now_start, now_end, next_title, next_start),
+            );
+        }
+
+        for ch in channels.iter_mut() {
+            if let Some((nt, ns, ne, xt, xs)) = lookup.get(ch.tvg_id.trim()) {
+                ch.now_title = nt.clone();
+                ch.now_start = ns.clone();
+                ch.now_end = ne.clone();
+                ch.next_title = xt.clone();
+                ch.next_start = xs.clone();
+            }
+        }
+        Ok(())
     }
 
     pub fn list_iptv(
@@ -3796,6 +3945,17 @@ impl LibraryDb {
         query: Option<&str>,
         limit: usize,
         offset: usize,
+    ) -> rusqlite::Result<(Vec<IptvChannel>, Vec<String>, i64)> {
+        self.list_iptv_at(group, query, limit, offset, Utc::now().timestamp())
+    }
+
+    pub fn list_iptv_at(
+        &self,
+        group: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+        now_utc: i64,
     ) -> rusqlite::Result<(Vec<IptvChannel>, Vec<String>, i64)> {
         let conn = self.lock_reader();
         let mut groups = vec!["全部".to_string()];
@@ -3821,16 +3981,90 @@ impl LibraryDb {
         });
 
         if can_use_fts
-            && let Ok((channels, total)) =
+            && let Ok((mut channels, total)) =
                 self.run_iptv_query(&conn, group, trimmed_q, limit, offset, true)
             && (total > 0 || trimmed_q.is_some_and(|q| q.chars().all(char::is_alphanumeric)))
         {
+            Self::enrich_iptv_now_next(&conn, &mut channels, now_utc)?;
             return Ok((channels, groups, total));
         }
 
-        let (channels, total) =
+        let (mut channels, total) =
             self.run_iptv_query(&conn, group, trimmed_q, limit, offset, false)?;
+        Self::enrich_iptv_now_next(&conn, &mut channels, now_utc)?;
         Ok((channels, groups, total))
+    }
+
+    pub fn list_distinct_iptv_epg_urls(&self) -> rusqlite::Result<Vec<String>> {
+        let conn = self.lock_reader();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT epg_url FROM iptv_channels WHERE epg_url != '' ORDER BY epg_url ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
+        for row in rows {
+            let raw = row?;
+            for part in raw.split(',') {
+                let u = part.trim();
+                if (u.starts_with("http://") || u.starts_with("https://"))
+                    && seen.insert(u.to_string())
+                {
+                    urls.push(u.to_string());
+                }
+            }
+        }
+        Ok(urls)
+    }
+
+    pub fn replace_iptv_epg_programs(
+        &self,
+        source_url: &str,
+        programs: &[EpgProgram],
+        now_utc: i64,
+    ) -> rusqlite::Result<usize> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM iptv_epg_programs WHERE end_utc <= ?1",
+            params![now_utc],
+        )?;
+        tx.execute(
+            "DELETE FROM iptv_epg_programs WHERE source_url = ?1",
+            params![source_url],
+        )?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO iptv_epg_programs \
+                 (tvg_id, start_utc, end_utc, title, description, source_url) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for prog in programs {
+                if prog.end_utc <= now_utc || prog.end_utc <= prog.start_utc {
+                    continue;
+                }
+                stmt.execute(params![
+                    prog.tvg_id,
+                    prog.start_utc,
+                    prog.end_utc,
+                    prog.title,
+                    prog.description,
+                    source_url
+                ])?;
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn prune_expired_iptv_epg(&self, now_utc: i64) -> rusqlite::Result<usize> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM iptv_epg_programs WHERE end_utc <= ?1",
+            params![now_utc],
+        )
     }
 
     #[cfg(test)]
@@ -3859,8 +4093,11 @@ impl LibraryDb {
     }
 
     pub fn clear_iptv(&self) -> rusqlite::Result<()> {
-        let conn = self.lock_conn();
-        conn.execute("DELETE FROM iptv_channels", [])?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM iptv_channels", [])?;
+        tx.execute("DELETE FROM iptv_epg_programs", [])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -5353,6 +5590,83 @@ mod tests {
     }
 
     #[test]
+    fn iptv_epg_persistence_pruning_clear_and_now_next_enrichment() {
+        let (db, path) = temp_db("iptv_epg_now_next");
+        let m3u = "#EXTM3U x-tvg-url=\"https://epg.example.com/guide.xml.gz\"\n\
+                   #EXTINF:-1 tvg-id=\"cctv1\" group-title=\"News\",CCTV-1\n\
+                   http://tv.example/cctv1.m3u8\n\
+                   #EXTINF:-1 tvg-id=\"unmatched\" group-title=\"Other\",Unmatched Ch\n\
+                   http://tv.example/unmatched.m3u8\n\
+                   #EXTINF:-1 group-title=\"Other\",No TvgId Ch\n\
+                   http://tv.example/notvg.m3u8\n";
+        assert_eq!(db.import_m3u_content(m3u).unwrap(), 3);
+        assert_eq!(
+            db.list_distinct_iptv_epg_urls().unwrap(),
+            vec!["https://epg.example.com/guide.xml.gz".to_string()]
+        );
+
+        let now_utc =
+            crate::providers::iptv::parse_xmltv_timestamp("20261231103000 +0000").unwrap();
+        let xml = r#"<tv>
+          <programme start="20261231080000 +0000" stop="20261231090000 +0000" channel="cctv1">
+            <title>Already Expired</title>
+          </programme>
+          <programme start="20261231180000 +0800" stop="20261231190000 +0800" channel="cctv1">
+            <title>Morning News</title>
+          </programme>
+          <programme start="20261231190000 +0800" stop="20261231203000 +0800" channel="cctv1">
+            <title>Cinema Special</title>
+          </programme>
+        </tv>"#;
+        let programs = crate::providers::iptv::parse_xmltv_programs(xml, now_utc).unwrap();
+        assert_eq!(programs.len(), 2);
+
+        let stored = db
+            .replace_iptv_epg_programs("https://epg.example.com/guide.xml.gz", &programs, now_utc)
+            .unwrap();
+        assert_eq!(stored, 2);
+
+        // Matched channel gets Now & Next; unmatched channels get empty strings
+        let (chs, _, total) = db.list_iptv_at(None, None, 50, 0, now_utc).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(chs[0].name, "CCTV-1");
+        assert_eq!(chs[0].now_title, "Morning News");
+        assert_eq!(chs[0].now_start, "2026-12-31T10:00:00Z");
+        assert_eq!(chs[0].now_end, "2026-12-31T11:00:00Z");
+        assert_eq!(chs[0].next_title, "Cinema Special");
+        assert_eq!(chs[0].next_start, "2026-12-31T11:00:00Z");
+
+        assert_eq!(chs[1].now_title, "");
+        assert_eq!(chs[1].now_start, "");
+        assert_eq!(chs[1].now_end, "");
+        assert_eq!(chs[1].next_title, "");
+        assert_eq!(chs[1].next_start, "");
+        assert_eq!(chs[2].now_title, "");
+        assert_eq!(chs[2].next_title, "");
+
+        // Pruning expired rows after Morning News ends removes 1 row
+        let after_first =
+            crate::providers::iptv::parse_xmltv_timestamp("20261231110500 +0000").unwrap();
+        let pruned = db.prune_expired_iptv_epg(after_first).unwrap();
+        assert_eq!(pruned, 1);
+
+        let (chs_later, _, _) = db.list_iptv_at(None, None, 50, 0, after_first).unwrap();
+        assert_eq!(chs_later[0].now_title, "Cinema Special");
+        assert_eq!(chs_later[0].next_title, "");
+
+        // clear_iptv purges both iptv_channels and iptv_epg_programs
+        db.clear_iptv().unwrap();
+        let remaining_epg: i64 = db
+            .lock_reader()
+            .query_row("SELECT COUNT(*) FROM iptv_epg_programs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_epg, 0);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
     fn similar_color_scans_beyond_1000_rows_and_probed_badges_resolve_conflicts() {
         let (db, path) = temp_db("color_1200_badges");
         let mut items = Vec::with_capacity(1200);
@@ -6051,6 +6365,54 @@ mod tests {
                     .is_autocommit()
             );
         }
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn migration_adds_cue_clip_columns_with_backward_compatible_defaults() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "luma_cue_clip_migration_{}_{nanos}.db",
+            std::process::id()
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE media_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    year INTEGER,
+                    season_episode TEXT,
+                    container TEXT NOT NULL,
+                    badges_json TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    resume_sec REAL NOT NULL DEFAULT 0.0,
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO media_items (path, title, container, badges_json, updated_at)
+                VALUES ('/music/legacy.flac', 'Legacy Song', 'flac', '[]', '2026-01-01 00:00:00');
+                PRAGMA user_version = 8;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = LibraryDb::open(&path).unwrap();
+        let item = db
+            .get_media_by_path("/music/legacy.flac")
+            .unwrap()
+            .expect("legacy row preserved after migration");
+        assert_eq!(item.clip_start_sec, 0.0);
+        assert_eq!(item.clip_end_sec, 0.0);
+        assert!(item.backing_path.is_empty());
 
         drop(db);
         cleanup_db(&path);

@@ -127,11 +127,17 @@ public:
 protected:
     void initialize(QRhiCommandBuffer *cb) override {
         Q_UNUSED(cb);
-        m_rhi = rhi();
-        if (!m_rhi) {
+        QRhi *currentRhi = rhi();
+        if (!currentRhi) {
             qWarning() << "[LumaCinema] MpvVideoItem: QRhi is null in initialize()";
             return;
         }
+        if (m_rhi && m_rhi != currentRhi) {
+            m_vkFailed = false;
+            m_vkVideo.reset();
+            invalidateNativeTexture();
+        }
+        m_rhi = currentRhi;
         m_isVulkan = (m_rhi->backend() == QRhi::Vulkan);
         const int backendKind = m_isVulkan ? 1 : ((m_rhi->backend() == QRhi::OpenGLES2) ? 2 : 3);
         if (!m_shadersLoaded) {
@@ -186,7 +192,8 @@ protected:
                 m_isVulkan = (m_rhi->backend() == QRhi::Vulkan);
             }
         }
-        if (!m_rhi || !cb || !renderTarget()) {
+        if (!m_rhi || !cb || !renderTarget() || m_rhi->isDeviceLost()
+            || (m_bridge && m_bridge->sceneGraphFailed.load(std::memory_order_acquire))) {
             return;
         }
 
@@ -651,9 +658,27 @@ MpvVideoItem::MpvVideoItem(QQuickItem *parent)
     setAlphaBlending(false);
     setMirrorVertically(false);
     setSampleCount(1);
+    connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *win) {
+        if (m_windowSgErrorConn) {
+            QObject::disconnect(m_windowSgErrorConn);
+            m_windowSgErrorConn = {};
+        }
+        if (win) {
+            m_bridge->sceneGraphFailed.store(false, std::memory_order_release);
+            m_windowSgErrorConn = connect(
+                win, &QQuickWindow::sceneGraphError, this,
+                [this](QQuickWindow::SceneGraphError /*error*/, const QString & /*message*/) {
+                    m_bridge->sceneGraphFailed.store(true, std::memory_order_release);
+                });
+        }
+    });
 }
 
 MpvVideoItem::~MpvVideoItem() {
+    if (m_windowSgErrorConn) {
+        QObject::disconnect(m_windowSgErrorConn);
+        m_windowSgErrorConn = {};
+    }
     m_bridge->alive.store(false, std::memory_order_release);
     if (m_bridge->emitter) {
         m_bridge->emitter->invalidate();
@@ -721,6 +746,9 @@ void MpvVideoItem::notifyRenderReady() {
 }
 
 void MpvVideoItem::onMpvUpdateRequested() {
+    if (m_bridge && m_bridge->sceneGraphFailed.load(std::memory_order_acquire)) {
+        return;
+    }
     if (isVisible()) {
         update();
     }

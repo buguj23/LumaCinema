@@ -381,6 +381,16 @@ jobs:
           py_compile.compile("packaging/fedora/lumacinema.rpmlintrc", doraise=True)
           print("[OK] packaging/fedora/lumacinema.rpmlintrc")
           '
+      - name: Reject live backdrop blur regressions in QML and public site
+        run: |
+          if grep -rnE 'blurEnabled[[:space:]]*:[[:space:]]*true' player/qml; then
+            echo "ERROR: live MultiEffect blur (blurEnabled: true) is disallowed in QML" >&2
+            exit 1
+          fi
+          if grep -rn 'backdrop-blur' site/public/*.html; then
+            echo "ERROR: CSS backdrop-blur is disallowed in site/public/*.html" >&2
+            exit 1
+          fi
       - name: Self-test synthetic FFmpeg fixtures & D-Bus mock daemon
         run: |
           python3 tests/fixtures.py --check

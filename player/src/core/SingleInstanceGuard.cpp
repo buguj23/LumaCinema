@@ -33,11 +33,16 @@ SingleInstanceGuard::SingleInstanceGuard(const QString &socketPath, QObject *par
 }
 
 SingleInstanceGuard::~SingleInstanceGuard() {
+    releasePrimary();
+}
+
+void SingleInstanceGuard::releasePrimary() {
     if (m_isPrimary) {
         m_server.close();
         if (!m_socketPath.isEmpty()) {
             QFile::remove(m_socketPath);
         }
+        m_isPrimary = false;
     }
 #ifdef Q_OS_UNIX
     if (m_lockFd >= 0) {

@@ -11,6 +11,7 @@
 #include <QTemporaryDir>
 #include <QThread>
 
+#include <clocale>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -187,9 +188,9 @@ void testGaplessPreQueueAndClearBehaviors() {
     const QString t0 = tmp.filePath(QStringLiteral("01_track.wav"));
     const QString t1 = tmp.filePath(QStringLiteral("02_track.wav"));
     const QString t2 = tmp.filePath(QStringLiteral("03_track.wav"));
-    expect(writeSilentWav(t0, 350), "Generated 01_track.wav fixture");
-    expect(writeSilentWav(t1, 800), "Generated 02_track.wav fixture");
-    expect(writeSilentWav(t2, 800), "Generated 03_track.wav fixture");
+    expect(writeSilentWav(t0, 600), "Generated 01_track.wav fixture");
+    expect(writeSilentWav(t1, 4000), "Generated 02_track.wav fixture");
+    expect(writeSilentWav(t2, 4000), "Generated 03_track.wav fixture");
 
     PipeWireController pipewire(nullptr);
     AudioCapabilitySnapshot nullCaps;
@@ -206,17 +207,21 @@ void testGaplessPreQueueAndClearBehaviors() {
                          finishedPaths.append(path);
                      });
 
-    // 1. Load a 3-track pure-audio local queue and verify loadfile ... append pre-queueing
+    // 1. Load a 3-track pure-audio local queue paused first so fast/slow CI runners cannot race past t0
+    // before loadfile ... append is observed, then unpause to test natural gapless EOF advance.
     ctrl.setQueue({t0, t1, t2}, {QStringLiteral("Track 1"), QStringLiteral("Track 2"), QStringLiteral("Track 3")}, 0);
     ctrl.loadMedia(t0, 0.0, QStringLiteral("Track 1"));
+    ctrl.setPaused(true);
 
     const bool preQueuedTrack1 = waitForCondition([&]() {
-        return mpvInt(ctrl.rawHandle(), "playlist-count") == 2
+        return ctrl.currentPath() == t0
+               && mpvInt(ctrl.rawHandle(), "playlist-count") == 2
                && mpvString(ctrl.rawHandle(), "playlist/1/filename") == t1;
     }, 5000);
     expect(preQueuedTrack1, "Pure-audio queue pre-queues next local track with loadfile ... append");
 
     // 2. Let track 0 reach natural EOF and verify gapless advance + queueIndex sync without double-advance
+    ctrl.setPaused(false);
     const bool advancedToTrack1 = waitForCondition([&]() {
         return ctrl.queueIndex() == 1
                && ctrl.currentPath() == t1
@@ -226,15 +231,15 @@ void testGaplessPreQueueAndClearBehaviors() {
     expect(finishedPaths.size() == 1 && finishedPaths.first() == t0,
            "playbackFinished emitted exactly once for completed Track 1");
 
+    // Pause Track 2 immediately so manual clear checks are deterministic on loaded CI runners.
+    ctrl.setPaused(true);
+    waitForCondition([&]() { return ctrl.paused(); }, 2000);
+
     const bool preQueuedTrack2 = waitForCondition([&]() {
         return mpvInt(ctrl.rawHandle(), "playlist-count") == 2
                && mpvString(ctrl.rawHandle(), "playlist/1/filename") == t2;
     }, 4000);
     expect(preQueuedTrack2, "After gapless advance to Track 2, Track 3 is pre-queued automatically");
-
-    // Pause Track 2 so manual clear checks are deterministic and cannot hit EOF mid-check
-    ctrl.setPaused(true);
-    waitForCondition([&]() { return ctrl.paused(); }, 2000);
 
     // 3. Loop-one clears pre-queued entry; switching back to 'off' re-queues it
     ctrl.setQueueLoopMode(QStringLiteral("one"));
@@ -315,17 +320,116 @@ void testGaplessPreQueueAndClearBehaviors() {
     ctrl.setNativeVideoEngineEnabled(false);
 }
 
+void testBoundedCueClipPlaybackAndReset() {
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "Temporary directory created for bounded CUE clip tests");
+
+    const QString albumWav = tmp.filePath(QStringLiteral("Album.wav"));
+    const QString normalWav = tmp.filePath(QStringLiteral("Normal.wav"));
+    expect(writeSilentWav(albumWav, 6000), "Generated 6s Album.wav fixture for bounded CUE tests");
+    expect(writeSilentWav(normalWav, 4000), "Generated 4s Normal.wav fixture for unbounded reset test");
+
+    PipeWireController pipewire(nullptr);
+    AudioCapabilitySnapshot nullCaps;
+    nullCaps.pipewireAvailable = false;
+    nullCaps.alsaAvailable = false;
+    pipewire.outputArbiter()->setCapabilities(nullCaps);
+
+    MpvPlayerController ctrl(nullptr, &pipewire, nullptr);
+    ctrl.ensureInitialized();
+    expect(ctrl.rawHandle() != nullptr, "MpvPlayerController initialized for bounded CUE clip tests");
+
+    // 1. Load bounded virtual track [2.0, 4.0] with resumeSec=1.2 -> mpv start=3.200000, end=4.000000
+    const QString virtualTrack2 = tmp.filePath(QStringLiteral("Album.cue#track=02"));
+    ctrl.loadMedia(albumWav, 1.2, QStringLiteral("Track 02"), {}, 0, false, 2.0, 4.0, virtualTrack2);
+    ctrl.setPaused(true);
+
+    const bool track2Loaded = waitForCondition([&]() {
+        double rawPos = -1.0;
+        if (mpv_get_property(ctrl.rawHandle(), "time-pos", MPV_FORMAT_DOUBLE, &rawPos) < 0) return false;
+        return ctrl.currentPath() == virtualTrack2
+               && ctrl.duration() > 1.9 && ctrl.duration() < 2.1
+               && ctrl.paused()
+               && std::abs(rawPos - 3.2) < 0.35;
+    }, 5000);
+    expect(track2Loaded, "Bounded virtual track loads at clipStart+resume (3.2s) with virtual logical path and relative duration (2.0s)");
+
+    const QString mpvStartTrack2 = mpvString(ctrl.rawHandle(), "start");
+    const QString mpvEndTrack2 = mpvString(ctrl.rawHandle(), "end");
+    expect(std::abs(mpvStartTrack2.toDouble() - 3.2) < 0.01,
+           "loadMediaDirectToMpv sets mpv start = clipStartSec + resumeSec (3.2s)");
+    expect(std::abs(mpvEndTrack2.toDouble() - 4.0) < 0.01,
+           "loadMediaDirectToMpv sets mpv end = clipEndSec (4.0s)");
+
+    // 2. Relative seekAbsolute(0.5) translates to mpv absolute time ~2.5s while keeping position() ~0.5s
+    ctrl.seekAbsolute(0.5);
+    const bool seekTranslated = waitForCondition([&]() {
+        double rawPos = 0.0;
+        if (mpv_get_property(ctrl.rawHandle(), "time-pos", MPV_FORMAT_DOUBLE, &rawPos) < 0) return false;
+        return std::abs(rawPos - 2.5) < 0.35 && std::abs(ctrl.position() - 0.5) < 0.35;
+    }, 4000);
+    expect(seekTranslated, "seekAbsolute(0.5) seeks backing file to ~2.5s and reports relative position ~0.5s");
+
+    // 3. Bounded virtual track queue auto-advances at clipEndSec with updated start/end
+    const QString v1 = tmp.filePath(QStringLiteral("Album.cue#track=01"));
+    const QString v2 = tmp.filePath(QStringLiteral("Album.cue#track=02"));
+    QStringList finishedPaths;
+    QObject::connect(&ctrl, &MpvPlayerController::playbackFinished,
+                     [&](const QString &path, double, double, int) {
+                         finishedPaths.append(path);
+                     });
+
+    ctrl.setQueue({albumWav, albumWav},
+                  {QStringLiteral("CUE Track 1"), QStringLiteral("CUE Track 2")},
+                  0,
+                  QVariantList{0, 0},
+                  QVariantList{QStringList{}, QStringList{}},
+                  QVariantList{0.5, 1.5},
+                  QVariantList{0.85, 3.0},
+                  {v1, v2});
+    ctrl.loadMedia(albumWav, 0.0, QStringLiteral("CUE Track 1"), {}, 0, false, 0.5, 0.85, v1);
+
+    const bool autoAdvanced = waitForCondition([&]() {
+        return ctrl.queueIndex() == 1 && ctrl.currentPath() == v2;
+    }, 6000);
+    expect(autoAdvanced, "Reaching clipEndSec triggers queue auto-advance to next bounded virtual track");
+    expect(finishedPaths.contains(v1), "playbackFinished emitted with virtual track path on clipEndSec EOF");
+
+    ctrl.setPaused(true);
+    waitForCondition([&]() { return ctrl.paused(); }, 2000);
+    expect(std::abs(mpvString(ctrl.rawHandle(), "start").toDouble() - 1.5) < 0.01,
+           "Auto-advanced virtual track sets mpv start to next track clipStartSec (1.5s)");
+    expect(std::abs(mpvString(ctrl.rawHandle(), "end").toDouble() - 3.0) < 0.01,
+           "Auto-advanced virtual track sets mpv end to next track clipEndSec (3.0s)");
+
+    // 4. Subsequent normal unbounded media MUST reset mpv start and end to "none"
+    ctrl.loadMedia(normalWav, 0.0, QStringLiteral("Normal Track"));
+    ctrl.setPaused(true);
+    const bool normalLoaded = waitForCondition([&]() {
+        return ctrl.currentPath() == normalWav && ctrl.duration() > 3.5;
+    }, 5000);
+    expect(normalLoaded, "Subsequent unbounded media restores full file duration");
+    expect(mpvString(ctrl.rawHandle(), "end") == QStringLiteral("none"),
+           "Subsequent unbounded media resets mpv end property to 'none'");
+    expect(mpvString(ctrl.rawHandle(), "start") == QStringLiteral("none"),
+           "Subsequent unbounded media resets mpv start property to 'none'");
+
+    ctrl.stop();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
+    std::setlocale(LC_NUMERIC, "C");
     testRuntimeAoAndAlsaReleaseSignals();
     testGaplessPreQueueAndClearBehaviors();
+    testBoundedCueClipPlaybackAndReset();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";
         return 1;
     }
-    std::cout << "\n[SUMMARY] All MpvPlayerController audiophile/gapless tests PASSED.\n";
+    std::cout << "\n[SUMMARY] All MpvPlayerController audiophile/gapless/CUE tests PASSED.\n";
     return 0;
 }

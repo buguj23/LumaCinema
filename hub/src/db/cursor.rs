@@ -2,9 +2,9 @@ use super::{LibraryDb, MediaItem, MediaQueryOpts, MediaSummary, escape_like, okl
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-pub(super) const MEDIA_SELECT_COLUMNS: &str = "m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.overview, m.rating, m.clearlogo_path, m.accent_color, m.genres_json, m.director, m.studio, m.actors_json, m.tmdb_id, m.imdb_id";
+pub(super) const MEDIA_SELECT_COLUMNS: &str = "m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.overview, m.rating, m.clearlogo_path, m.accent_color, m.genres_json, m.director, m.studio, m.actors_json, m.tmdb_id, m.imdb_id, m.clip_start_sec, m.clip_end_sec, m.backing_path";
 
-pub(super) const MEDIA_SUMMARY_SELECT_COLUMNS: &str = "m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.rating, m.clearlogo_path, m.accent_color";
+pub(super) const MEDIA_SUMMARY_SELECT_COLUMNS: &str = "m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.rating, m.clearlogo_path, m.accent_color, m.clip_start_sec, m.clip_end_sec, m.backing_path";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaSort {
@@ -451,7 +451,7 @@ impl LibraryDb {
         self.list_cursor_page(
             req,
             MEDIA_SELECT_COLUMNS,
-            28,
+            31,
             Self::map_media_row,
             build_media_cursor_from_item,
         )
@@ -464,7 +464,7 @@ impl LibraryDb {
         self.list_cursor_page(
             req,
             MEDIA_SUMMARY_SELECT_COLUMNS,
-            21,
+            24,
             Self::map_media_summary_row,
             build_media_cursor_from_summary,
         )

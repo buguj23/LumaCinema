@@ -23,6 +23,7 @@ struct MpvRenderBridge {
     std::atomic<bool> alive{true};
     std::atomic<bool> paused{true};
     std::atomic<bool> hasNewFrame{false};
+    std::atomic<bool> sceneGraphFailed{false};
     std::shared_ptr<SafeEmitter<class MpvVideoItem>> emitter;
 
     void setTimingBuffer(std::shared_ptr<FrameTimingBuffer> buf) {
@@ -85,6 +86,7 @@ private:
     MpvPlayerController *m_controller = nullptr;
     std::shared_ptr<MpvRenderBridge> m_bridge;
     bool m_renderReady = false;
+    QMetaObject::Connection m_windowSgErrorConn;
 };
 
 } // namespace luma

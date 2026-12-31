@@ -60,14 +60,30 @@ bool NativeVulkanContext::prepareForWindow(QQuickWindow *window, const QByteArra
     window->setVulkanInstance(&m_instance);
     m_window = window;
     window->create();
+    auto detachOnFailure = [this, window]() {
+        if (window && window->vulkanInstance() == &m_instance) {
+            window->destroy();
+            window->setVulkanInstance(nullptr);
+        }
+        m_window = nullptr;
+        if (m_vulkan) pl_vulkan_destroy(&m_vulkan);
+        m_instance.destroy();
+    };
     const VkSurfaceKHR surface = QVulkanInstance::surfaceForWindow(window);
-    if (surface == VK_NULL_HANDLE) return fail(QStringLiteral("Qt platform Vulkan surface unavailable"));
+    if (surface == VK_NULL_HANDLE) {
+        detachOnFailure();
+        return fail(QStringLiteral("Qt platform Vulkan surface unavailable"));
+    }
     uint32_t count = 0;
-    if (vkEnumeratePhysicalDevices(m_instance.vkInstance(), &count, nullptr) != VK_SUCCESS || count == 0 || count > 64)
+    if (vkEnumeratePhysicalDevices(m_instance.vkInstance(), &count, nullptr) != VK_SUCCESS || count == 0 || count > 64) {
+        detachOnFailure();
         return fail(QStringLiteral("Native Vulkan physical device enumeration failed"));
+    }
     std::vector<VkPhysicalDevice> devices(count);
-    if (vkEnumeratePhysicalDevices(m_instance.vkInstance(), &count, devices.data()) != VK_SUCCESS)
+    if (vkEnumeratePhysicalDevices(m_instance.vkInstance(), &count, devices.data()) != VK_SUCCESS) {
+        detachOnFailure();
         return fail(QStringLiteral("Native Vulkan physical device enumeration changed"));
+    }
     bool onlySoftware = true;
     for (const auto device : devices) {
         VkPhysicalDeviceProperties properties{};
@@ -98,7 +114,11 @@ bool NativeVulkanContext::prepareForWindow(QQuickWindow *window, const QByteArra
     parameters.opt_extensions = extensions.data();
     parameters.num_opt_extensions = static_cast<int>(extensions.size());
     m_vulkan = pl_vulkan_create(m_log, &parameters);
-    if (!m_vulkan) return fail(QStringLiteral("Native libplacebo Vulkan device creation failed: %1").arg(error()));
+    if (!m_vulkan) {
+        const QString err = error();
+        detachOnFailure();
+        return fail(QStringLiteral("Native libplacebo Vulkan device creation failed: %1").arg(err));
+    }
     m_dmaBufImportSupported = m_vulkan->gpu && (m_vulkan->gpu->import_caps.tex & PL_HANDLE_DMA_BUF) != 0;
     m_drmFormatModifierSupported = false;
     for (int index = 0; index < m_vulkan->num_extensions; ++index) {
@@ -108,7 +128,10 @@ bool NativeVulkanContext::prepareForWindow(QQuickWindow *window, const QByteArra
         }
     }
     vkGetDeviceQueue(m_vulkan->device, m_vulkan->queue_graphics.index, 0, &m_queue);
-    if (m_queue == VK_NULL_HANDLE) return fail(QStringLiteral("Native Vulkan graphics queue unavailable"));
+    if (m_queue == VK_NULL_HANDLE) {
+        detachOnFailure();
+        return fail(QStringLiteral("Native Vulkan graphics queue unavailable"));
+    }
     VkPhysicalDeviceIDProperties identity{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     properties.pNext = &identity;

@@ -24,17 +24,26 @@ public:
         QStringList httpHeaders;
         int sourceId = 0;
         double resumeSec = 0.0;
+        double clipStartSec = 0.0;
+        double clipEndSec = 0.0;
         bool liveStream = false;
         bool audioOnly = false;
         bool explicitTitle = false;
         bool confinedProxy = false;
+
+        bool isBoundedClip() const {
+            return (clipStartSec > 0.0) || (clipEndSec > clipStartSec);
+        }
     };
 
     struct PendingRequest {
         QString target;
+        QString logicalPath;
         QString title;
         QStringList httpHeaders;
         double resumeSec = 0.0;
+        double clipStartSec = 0.0;
+        double clipEndSec = 0.0;
         int sourceId = 0;
         bool liveStream = false;
     };
@@ -85,9 +94,12 @@ public:
     void deferUntilRenderContextReady(const Request &request) {
         PendingRequest pending;
         pending.target = request.target;
+        pending.logicalPath = request.safePath;
         pending.title = request.title;
         pending.httpHeaders = request.httpHeaders;
         pending.resumeSec = request.resumeSec;
+        pending.clipStartSec = request.clipStartSec;
+        pending.clipEndSec = request.clipEndSec;
         pending.sourceId = request.sourceId;
         pending.liveStream = request.liveStream;
         m_pending = std::move(pending);

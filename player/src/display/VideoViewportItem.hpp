@@ -34,6 +34,7 @@ struct VideoRenderBridge {
     std::atomic<bool> backpressureActive{false};
     std::atomic<bool> pendingMpvWakeWhileBusy{false};
     std::atomic<bool> mpvContextReadyReconfirmRequested{false};
+    std::atomic<bool> sceneGraphFailed{false};
     std::shared_ptr<SafeEmitter<class VideoViewportItem>> emitter;
 
     void setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints) {
@@ -190,6 +191,7 @@ private:
     std::shared_ptr<VideoRenderBridge> m_bridge;
     VideoPostParams m_postParams;
     bool m_renderReady = false;
+    QMetaObject::Connection m_windowSgErrorConn;
     std::function<void(bool)> m_mpvContextReadyCallback;
 };
 
