@@ -1,7 +1,7 @@
 ---
-page: downloads
+page: architecture
 ---
-A darkroom desktop downloads and distribution matrix page for **LumaCinema**, presenting Track 1 native Linux packages (Debian 13, Ubuntu 24.04, Fedora 42, openSUSE Tumbleweed, Arch/CachyOS) alongside Track 2 portable packages (Flatpak KDE 6.12 and AppImage), with clear CamillaDSP, SHA-256 verification, and `aarch64` status disclosures.
+A darkroom technical architecture explorer page for **LumaCinema**, visualizing the five-layer Linux capability-probing video/display/audio/hub stack (`IVideoEngine`, `IVideoSurfaceHost`, `VulkanRingInterop`, `PipeWire` + managed `CamillaDSP 4.1`, and Rust `luma-hub`) plus the `schemaVersion: 1` `--self-test --dump-pipeline-json` diagnostic contract.
 
 **DESIGN SYSTEM (REQUIRED):**
 - Theme: Darkroom editorial ("Cinema Atelier"), `#090a0c` canvas, `#0c0d10` sunken rails, `#121418` raised cards, `#050608` theater frames, zero purple/neon gradients.
@@ -13,9 +13,9 @@ A darkroom desktop downloads and distribution matrix page for **LumaCinema**, pr
 - Restraint & Authenticity: Authentic Linux cinema & audiophile engineering tone, high contrast, honest capability labels (default `libmpv` + Direct HDR vs experimental default-off native FFmpeg/`libplacebo` SDR output; MIT source code vs third-party LGPL/GPL binary notices).
 
 **Page Structure:**
-1. Floating translucent `56px` top navigation bar matching `index.html`: LumaCinema brand left; links Overview (`index.html`), Downloads (active), Architecture (`architecture.html`), Compliance (`compliance.html`); right status pill (`main · 78cfe8d`) and GitHub button.
-2. Compact editorial page header: serif title "Linux Distribution Packages", concise subtitle distinguishing Track 1 native packages (unrestricted ALSA Exclusive, `ReserveDevice1`, bundled `CamillaDSP 4.1`) from Track 2 sandbox/portable builds, plus an amber pill disclosing `aarch64: unbuilt / uncertified`.
-3. Track 1 — Native Distro Packages table/grid (`#121418` raised cards): Debian 13 (`trixie`) `.deb`, Ubuntu 24.04 (`noble`) `.deb` (private Qt 6.7.3 + ICU 73.2), Fedora 42 `.rpm`, openSUSE Tumbleweed `.rpm`, Arch/CachyOS `.pkg.tar.zst` (including real distro dependency install commands from `README.md`, never inventing fake curl URLs).
-4. Track 2 — Portable / Sandboxed Packages: Flatpak (`org.kde.Platform//6.12` + `codecs-extra`, Landlock + Secret Portal) and Portable AppImage (`x86_64`, Ubuntu media provenance + SHA-256 source archive pairing + `LD_LIBRARY_PATH` `libmpv` override verification).
-5. Build From Source panel with tabbed/stacked commands for Rust `luma-hub`, C++23 CMake (`ENABLE_NATIVE_PLACEBO_ENGINE=ON|OFF`), and `./scripts/install-local.sh`, plus Ubuntu 24.04 Qt 6.7.3 `aqtinstall` note.
-6. Pre-release governance & honest licensing footer matching `index.html` (MIT first-party source; combined binaries are not MIT-only; link to `LICENSING_AND_COMPLIANCE.md`).
+1. Floating translucent `56px` top navigation bar matching `index.html` and `downloads.html`: Overview, Downloads, Architecture (active gold), Compliance, status pill (`main · 78cfe8d`), GitHub CTA.
+2. Compact editorial page header: serif title "Five-Layer Capability Architecture", concise subtitle explaining capability probing over distro-name branching.
+3. Stacked 5-Layer Diagram (`#121418` raised cards with gold connector markers): Layer 1 `CapabilityProbe` (Wayland globals, Vulkan Video per-codec, `dlopen` VA-API, `deviceUUID`, sandbox detection); Layer 2 `IDisplayAdapter` + `IVideoSurfaceHost` (`VulkanRingInterop`, Wayland/X11/Headless isolation, zero WSI double-binding); Layer 3 `IVideoEngine` (`MpvPlayerController` default vs `NativeVideoEngine` experimental default-off with `libluma-placebo-libav.so.1`); Layer 4 `ColorPipelineController` + `FramePacer` + `AvSyncArbiter`; Layer 5 `PipelineDiagnostics` (`schemaVersion: 1`).
+4. Two-column Audio & Rust Hub band: `AudioOutputArbiter` + `PipeWire` + managed `CamillaDSP 4.1` (3s `ReserveDevice1` release, 300ms transient relink debounce) vs Rust `luma-hub` (`MediaStreamProxy`, `ConcurrentRangeCache`, Landlock sandbox, native D-Bus/Portal Secret keyring).
+5. Code/telemetry viewer showing a concise `schemaVersion: 1` JSON sample from `--self-test --dump-pipeline-json` (distinguishing `available`, `selected`, `active`, `cpuDecode`, `outputColorSpace`).
+6. Honest footer matching `index.html` and `downloads.html` (`© 2026 LumaCinema Contributors`, MIT source vs third-party LGPL/GPL/MPL/ISC).
