@@ -58,6 +58,12 @@ pub struct MediaItem {
     pub tmdb_id: String,
     #[serde(default)]
     pub imdb_id: String,
+    #[serde(default)]
+    pub clip_start_sec: f64,
+    #[serde(default)]
+    pub clip_end_sec: f64,
+    #[serde(default)]
+    pub backing_path: String,
     #[serde(skip)]
     pub mtime_sec: i64,
 }
@@ -92,6 +98,12 @@ pub struct MediaSummary {
     #[serde(default)]
     pub accent_color: String,
     #[serde(default)]
+    pub clip_start_sec: f64,
+    #[serde(default)]
+    pub clip_end_sec: f64,
+    #[serde(default)]
+    pub backing_path: String,
+    #[serde(default)]
     pub details_loaded: bool,
 }
 
@@ -120,6 +132,9 @@ impl From<&MediaItem> for MediaSummary {
             rating: item.rating,
             clearlogo_path: item.clearlogo_path.clone(),
             accent_color: item.accent_color.clone(),
+            clip_start_sec: item.clip_start_sec,
+            clip_end_sec: item.clip_end_sec,
+            backing_path: item.backing_path.clone(),
             details_loaded: false,
         }
     }
@@ -340,7 +355,7 @@ fn is_bitdepth_badge(s: &str) -> bool {
 }
 
 const READ_POOL_SIZE: usize = 4;
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// Deterministic perceptual Oklab Hue sorting key matching `MediaLibraryModel::oklabSpectrumKey`:
 /// - Valid chromatic `#RRGGBB`: hue in `[0.0, 360.0)` (red -> amber -> green -> cyan -> blue -> violet)
@@ -667,6 +682,9 @@ impl LibraryDb {
                 actors_json TEXT NOT NULL DEFAULT '[]',
                 tmdb_id TEXT NOT NULL DEFAULT '',
                 imdb_id TEXT NOT NULL DEFAULT '',
+                clip_start_sec REAL NOT NULL DEFAULT 0.0,
+                clip_end_sec REAL NOT NULL DEFAULT 0.0,
+                backing_path TEXT NOT NULL DEFAULT '',
                 enrichment_done INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
@@ -793,6 +811,9 @@ impl LibraryDb {
                 "ALTER TABLE media_items ADD COLUMN actors_json TEXT NOT NULL DEFAULT '[]'",
                 "ALTER TABLE media_items ADD COLUMN tmdb_id TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE media_items ADD COLUMN imdb_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE media_items ADD COLUMN clip_start_sec REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE media_items ADD COLUMN clip_end_sec REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE media_items ADD COLUMN backing_path TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE media_items ADD COLUMN enrichment_done INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE tickets ADD COLUMN source_id INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE tickets ADD COLUMN still_path TEXT NOT NULL DEFAULT ''",
@@ -1192,6 +1213,9 @@ impl LibraryDb {
             actors: serde_json::from_str(&actors_str).unwrap_or_default(),
             tmdb_id: row.get::<_, Option<String>>(26)?.unwrap_or_default(),
             imdb_id: row.get::<_, Option<String>>(27)?.unwrap_or_default(),
+            clip_start_sec: row.get::<_, Option<f64>>(28)?.unwrap_or(0.0),
+            clip_end_sec: row.get::<_, Option<f64>>(29)?.unwrap_or(0.0),
+            backing_path: row.get::<_, Option<String>>(30)?.unwrap_or_default(),
             mtime_sec: 0,
         })
     }
@@ -1229,6 +1253,9 @@ impl LibraryDb {
             rating: row.get::<_, Option<f64>>(18)?.unwrap_or(0.0),
             clearlogo_path: row.get::<_, Option<String>>(19)?.unwrap_or_default(),
             accent_color: row.get::<_, Option<String>>(20)?.unwrap_or_default(),
+            clip_start_sec: row.get::<_, Option<f64>>(21)?.unwrap_or(0.0),
+            clip_end_sec: row.get::<_, Option<f64>>(22)?.unwrap_or(0.0),
+            backing_path: row.get::<_, Option<String>>(23)?.unwrap_or_default(),
             details_loaded: false,
         })
     }
@@ -1269,16 +1296,18 @@ impl LibraryDb {
                 r#"
                 INSERT INTO media_items (
                     path, title, year, season_episode, container, badges_json, spec_flags, is_uhd_hdr,
-                    size_bytes, mtime_sec, folder_root, poster_path, backdrop_path, is_extra, file_name,
+                    size_bytes, mtime_sec, duration_sec, folder_root, poster_path, backdrop_path, is_extra, file_name,
                     overview, rating, clearlogo_path, accent_color, oklab_hue,
                     genres_json, director, studio, actors_json, tmdb_id, imdb_id,
+                    clip_start_sec, clip_end_sec, backing_path,
                     enrichment_done, updated_at
                 )
                 VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                    ?9, ?10, ?29, ?11, ?12, ?13, ?14, ?15,
                     ?16, ?17, ?18, ?19, ?28,
                     ?20, ?21, ?22, ?23, ?24, ?25,
+                    ?30, ?31, ?32,
                     0, ?26
                 )
                 ON CONFLICT(path) DO UPDATE SET
@@ -1291,7 +1320,7 @@ impl LibraryDb {
                     is_uhd_hdr = CASE WHEN ?27 = 1 OR excluded.spec_flags != 0 THEN excluded.is_uhd_hdr ELSE media_items.is_uhd_hdr END,
                     size_bytes = excluded.size_bytes,
                     mtime_sec = CASE WHEN excluded.mtime_sec > 0 THEN excluded.mtime_sec ELSE media_items.mtime_sec END,
-                    duration_sec = CASE WHEN ?27 = 1 THEN 0.0 ELSE media_items.duration_sec END,
+                    duration_sec = CASE WHEN excluded.duration_sec > 0.0 THEN excluded.duration_sec WHEN ?27 = 1 THEN 0.0 ELSE media_items.duration_sec END,
                     enrichment_done = CASE WHEN ?27 = 1 THEN 0 ELSE media_items.enrichment_done END,
                     folder_root = CASE WHEN excluded.folder_root != '' THEN excluded.folder_root ELSE media_items.folder_root END,
                     poster_path = CASE WHEN ?27 = 1 THEN excluded.poster_path WHEN excluded.poster_path != '' THEN excluded.poster_path ELSE media_items.poster_path END,
@@ -1309,6 +1338,9 @@ impl LibraryDb {
                     actors_json = CASE WHEN excluded.actors_json != '[]' THEN excluded.actors_json ELSE media_items.actors_json END,
                     tmdb_id = CASE WHEN excluded.tmdb_id != '' THEN excluded.tmdb_id ELSE media_items.tmdb_id END,
                     imdb_id = CASE WHEN excluded.imdb_id != '' THEN excluded.imdb_id ELSE media_items.imdb_id END,
+                    clip_start_sec = excluded.clip_start_sec,
+                    clip_end_sec = excluded.clip_end_sec,
+                    backing_path = excluded.backing_path,
                     updated_at = excluded.updated_at
                 "#,
             )?;
@@ -1399,7 +1431,11 @@ impl LibraryDb {
                     item.imdb_id,
                     now,
                     if file_replaced { 1 } else { 0 },
-                    oklab_hue
+                    oklab_hue,
+                    item.duration_sec,
+                    item.clip_start_sec,
+                    item.clip_end_sec,
+                    item.backing_path
                 ])?;
                 seen.insert(item.path.clone());
             }
@@ -1976,9 +2012,8 @@ impl LibraryDb {
                 " ORDER BY m.is_extra ASC, m.updated_at DESC, m.size_bytes DESC, m.id ASC LIMIT {probe_limit} OFFSET {offset}"
             )
         };
-        let select_sql = format!(
-            "SELECT m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.overview, m.rating, m.clearlogo_path, m.accent_color, m.genres_json, m.director, m.studio, m.actors_json, m.tmdb_id, m.imdb_id {from_join}{where_sql}{order_clause}"
-        );
+        let select_sql =
+            format!("SELECT {MEDIA_SELECT_COLUMNS} {from_join}{where_sql}{order_clause}");
         // Count total across the full filtered set (excluding keyset `after_id` cursor)
         let count_sql = if after_id.is_some_and(|v| v > 0) {
             let (cf, cw, _, _) = self.build_media_query_parts(MediaQueryOpts {
@@ -2107,12 +2142,13 @@ impl LibraryDb {
     /// so perceptual Oklab color similarity NEVER misses exact matches in large libraries.
     pub fn list_media_with_accent(&self) -> rusqlite::Result<Vec<MediaItem>> {
         let conn = self.lock_reader();
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.path, m.title, m.year, m.season_episode, m.container, m.badges_json, m.size_bytes, m.resume_sec, m.duration_sec, m.is_favorite, m.last_played_at, m.folder_root, m.poster_path, m.backdrop_path, m.source_id, m.is_watched, m.is_extra, m.overview, m.rating, m.clearlogo_path, m.accent_color, m.genres_json, m.director, m.studio, m.actors_json, m.tmdb_id, m.imdb_id \
+        let sql = format!(
+            "SELECT {MEDIA_SELECT_COLUMNS} \
              FROM media_items m \
              WHERE m.folder_root != '__remote__' AND m.accent_color LIKE '#______%' \
-             ORDER BY m.is_extra ASC, m.id DESC",
-        )?;
+             ORDER BY m.is_extra ASC, m.id DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], Self::map_media_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
     }
@@ -2205,14 +2241,13 @@ impl LibraryDb {
         }
         let eff_limit = limit.min(MAX_LIBRARY_PAGE_LIMIT) as i64;
         let conn = self.lock_reader();
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, path, title, year, season_episode, container, badges_json, size_bytes, resume_sec, duration_sec, is_favorite, last_played_at, folder_root, poster_path, backdrop_path, source_id, is_watched, is_extra, overview, rating, clearlogo_path, accent_color, genres_json, director, studio, actors_json, tmdb_id, imdb_id
-            FROM media_items
-            WHERE last_played_at IS NOT NULL
-            ORDER BY last_played_at DESC LIMIT ?1 OFFSET ?2
-            "#,
-        )?;
+        let sql = format!(
+            "SELECT {MEDIA_SELECT_COLUMNS} \
+             FROM media_items m \
+             WHERE m.last_played_at IS NOT NULL \
+             ORDER BY m.last_played_at DESC LIMIT ?1 OFFSET ?2"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![eff_limit, offset as i64], Self::map_media_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
     }
@@ -6051,6 +6086,54 @@ mod tests {
                     .is_autocommit()
             );
         }
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn migration_adds_cue_clip_columns_with_backward_compatible_defaults() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "luma_cue_clip_migration_{}_{nanos}.db",
+            std::process::id()
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE media_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    year INTEGER,
+                    season_episode TEXT,
+                    container TEXT NOT NULL,
+                    badges_json TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    resume_sec REAL NOT NULL DEFAULT 0.0,
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO media_items (path, title, container, badges_json, updated_at)
+                VALUES ('/music/legacy.flac', 'Legacy Song', 'flac', '[]', '2026-01-01 00:00:00');
+                PRAGMA user_version = 8;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = LibraryDb::open(&path).unwrap();
+        let item = db
+            .get_media_by_path("/music/legacy.flac")
+            .unwrap()
+            .expect("legacy row preserved after migration");
+        assert_eq!(item.clip_start_sec, 0.0);
+        assert_eq!(item.clip_end_sec, 0.0);
+        assert!(item.backing_path.is_empty());
 
         drop(db);
         cleanup_db(&path);

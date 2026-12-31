@@ -218,22 +218,28 @@ Window {
 
     function playQueueItems(items, startIdx) {
         if (!items || items.length === 0) return
-        var paths = [], titles = [], sids = [], validItems = []
+        var paths = [], titles = [], sids = [], clipStarts = [], clipEnds = [], logicalPaths = [], validItems = []
         var mappedStart = -1
         for (let i = 0; i < items.length; ++i) {
             if (items[i] && items[i].path) {
                 if (i === startIdx) mappedStart = validItems.length
-                paths.push(items[i].path)
+                let backing = (items[i].backingPath && items[i].backingPath.length > 0) ? items[i].backingPath : items[i].path
+                paths.push(backing)
                 titles.push(items[i].title || "")
                 sids.push(items[i].sourceId || 0)
+                clipStarts.push(Number(items[i].clipStartSec || 0))
+                clipEnds.push(Number(items[i].clipEndSec || 0))
+                logicalPaths.push(items[i].path)
                 validItems.push(items[i])
             }
         }
         if (validItems.length > 0) {
             let idx = mappedStart >= 0 ? mappedStart : Math.max(0, Math.min(startIdx, validItems.length - 1))
-            Player.setQueue(paths, titles, idx, sids, [])
+            Player.setQueue(paths, titles, idx, sids, [], clipStarts, clipEnds, logicalPaths)
             let chosen = validItems[idx]
-            win.playMediaSmart(chosen.path, chosen.resumeSec || 0, false, chosen.title || "", chosen.sourceId || 0)
+            let chosenTarget = (chosen.backingPath && chosen.backingPath.length > 0) ? chosen.backingPath : chosen.path
+            win.playMediaSmart(chosenTarget, chosen.resumeSec || 0, false, chosen.title || "", chosen.sourceId || 0,
+                               Number(chosen.clipStartSec || 0), Number(chosen.clipEndSec || 0), chosen.path)
         }
     }
 
@@ -272,21 +278,24 @@ Window {
         else win.showFullScreen()
     }
 
-    function openAndPlay(path, resumeSec, directHdr, displayTitle, httpHeaders, sourceId, liveStream) {
+    function openAndPlay(path, resumeSec, directHdr, displayTitle, httpHeaders, sourceId, liveStream, clipStartSec, clipEndSec, logicalPath) {
         currentRoute = "player"
+        var cs = Number(clipStartSec || 0)
+        var ce = Number(clipEndSec || 0)
+        var lp = logicalPath || ""
         if (directHdr) {
-            Player.loadMediaDirectHdr(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream)
+            Player.loadMediaDirectHdr(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream, cs, ce, lp)
         } else {
-            Player.loadMedia(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream)
+            Player.loadMedia(path, resumeSec || 0, displayTitle || "", httpHeaders || [], sourceId || 0, !!liveStream, cs, ce, lp)
         }
     }
 
-    function playMediaSmart(path, resumeSec, directHdr, displayTitle, sourceId) {
+    function playMediaSmart(path, resumeSec, directHdr, displayTitle, sourceId, clipStartSec, clipEndSec, logicalPath) {
         if (!path || path.length === 0) return
         if (path.indexOf("http://") === 0 || path.indexOf("https://") === 0) {
             Hub.resolveAndPlay(path, resumeSec || 0, displayTitle || "", sourceId || 0, !!directHdr)
         } else {
-            openAndPlay(path, resumeSec || 0, !!directHdr, displayTitle || "", [], sourceId || 0, false)
+            openAndPlay(path, resumeSec || 0, !!directHdr, displayTitle || "", [], sourceId || 0, false, clipStartSec || 0, clipEndSec || 0, logicalPath || "")
         }
     }
 

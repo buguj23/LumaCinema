@@ -423,13 +423,19 @@ public:
                                const QString &displayTitle = QString(),
                                const QStringList &httpHeaders = QStringList(),
                                int sourceId = 0,
-                               bool liveStream = false);
+                               bool liveStream = false,
+                               double clipStartSec = 0.0,
+                               double clipEndSec = 0.0,
+                               const QString &logicalPath = QString());
     Q_INVOKABLE void loadMediaDirectHdr(const QString &pathOrUrl,
                                         double resumeSec = 0.0,
                                         const QString &displayTitle = QString(),
                                         const QStringList &httpHeaders = QStringList(),
                                         int sourceId = 0,
-                                        bool liveStream = false);
+                                        bool liveStream = false,
+                                        double clipStartSec = 0.0,
+                                        double clipEndSec = 0.0,
+                                        const QString &logicalPath = QString());
     Q_INVOKABLE void loadLiveChannel(const QString &url,
                                      const QString &channelName,
                                      const QString &userAgent = QString(),
@@ -438,7 +444,10 @@ public:
                               const QStringList &titles,
                               int startIndex,
                               const QVariantList &sourceIds = QVariantList(),
-                              const QVariantList &headersList = QVariantList());
+                              const QVariantList &headersList = QVariantList(),
+                              const QVariantList &clipStarts = QVariantList(),
+                              const QVariantList &clipEnds = QVariantList(),
+                              const QStringList &logicalPaths = QStringList());
     Q_INVOKABLE bool playNextInQueue();
     Q_INVOKABLE bool playPrevInQueue();
     Q_INVOKABLE bool playQueueIndex(int index);
@@ -705,7 +714,13 @@ private:
                                                 const QString &displayTitle,
                                                 const QStringList &httpHeaders,
                                                 int sourceId,
-                                                bool liveStream) const;
+                                                bool liveStream,
+                                                double clipStartSec = 0.0,
+                                                double clipEndSec = 0.0,
+                                                const QString &logicalPath = QString()) const;
+    double activeClipStartSec() const;
+    double activeClipEndSec() const;
+    bool isBoundedClipActive() const;
     void resetSessionMetadata(bool embedded);
     PlaybackSession m_session;
 
@@ -757,6 +772,7 @@ private:
     QString m_hdrFormatTag;
     double m_position = 0.0;
     double m_duration = 0.0;
+    double m_rawDuration = 0.0;
     double m_volume = 100.0;
     bool m_muted = false;
     QString m_replayGainMode = QStringLiteral("no");
@@ -853,6 +869,9 @@ private:
     QStringList m_queueTitles;
     QList<int> m_queueSourceIds;
     QList<QStringList> m_queueHeaders;
+    QList<double> m_queueClipStarts;
+    QList<double> m_queueClipEnds;
+    QStringList m_queueLogicalPaths;
     int m_queueIndex = -1;
     int m_preQueuedQueueIndex = -1;
     QString m_preQueuedTarget;
