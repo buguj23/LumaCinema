@@ -418,7 +418,15 @@ void testSingleFileLoadClearsOldQueue() {
                && writeSilentWav(c, 1000) && writeSilentWav(d, 400),
            "Generated synthetic WAV fixtures for queue isolation test");
 
-    MpvPlayerController ctrl(nullptr, nullptr, nullptr);
+    PipeWireController pipewire(nullptr);
+    AudioCapabilitySnapshot nullCaps;
+    nullCaps.pipewireAvailable = false;
+    nullCaps.alsaAvailable = false;
+    pipewire.outputArbiter()->setCapabilities(nullCaps);
+
+    MpvPlayerController ctrl(nullptr, &pipewire, nullptr);
+    ctrl.ensureInitialized();
+    mpv_set_property_string(ctrl.rawHandle(), "ao", "null");
     // 1. Seed queue [A, B, C] and load A (matches pending queue head -> keeps queue)
     ctrl.setQueue({a, b, c}, {QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("C")}, 0);
     ctrl.loadMedia(a, 0.0, QStringLiteral("A"));
