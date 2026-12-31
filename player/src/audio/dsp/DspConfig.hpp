@@ -178,7 +178,7 @@ struct LavfiCapabilities {
     bool hasAcompressor = true;
     bool hasAlimiter = true;
     bool hasAresample = true;
-    bool hasLoudnorm = false;
+    bool hasLoudnorm = true;
     bool hasBs2b = false;
     bool hasSofalizer = false;
     bool hasAfir = false;

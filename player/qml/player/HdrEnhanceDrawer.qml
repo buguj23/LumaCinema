@@ -16,7 +16,10 @@ GlassIsland {
     liveOverlayColor: Qt.rgba(0.035, 0.041, 0.055, 0.86)
 
     onVisibleChanged: {
-        if (visible) Vulkan.ensureInitialized()
+        if (visible) {
+            Vulkan.ensureInitialized()
+            PipeWire.ensureAudioSubsystemInitialized()
+        }
     }
 
     property string activeTab: "picture" // "picture" | "shaders"

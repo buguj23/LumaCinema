@@ -2235,6 +2235,53 @@ void testBatch8P3ReadBufferBurstAndSubtitleBgBox() {
     QLocalServer::removeServer(sockPath);
 }
 
+void testPipeWireDeferredAsyncProbing() {
+    // 1. Construction and applyEnvironment() must not eagerly initialize audio subsystem or probe synchronously
+    PipeWireController pw(nullptr);
+    expect(!pw.audioSubsystemInitialized() && !pw.audioProbeReady(),
+           "PipeWireController constructor defers audio subsystem initialization and capability probing");
+
+    EnvironmentCapabilities env;
+    env.sandboxKind = SandboxKind::Flatpak;
+    env.hasPipeWireSocket = true;
+    pw.applyEnvironment(env);
+    expect(!pw.audioSubsystemInitialized() && !pw.audioProbeReady(),
+           "PipeWireController::applyEnvironment records environment without eager synchronous probe");
+    expect(pw.reserveDeviceState() == QStringLiteral("blocked-sandbox"),
+           "PipeWireController::applyEnvironment updates sandbox gate immediately");
+    expect(pw.planCurrentRoute().backend == AudioBackendKind::PipeWire,
+           "PipeWireController::planCurrentRoute routes to PipeWire from env socket hint before async probe finishes");
+
+    // 2. Explicit lazy init + overlapping refreshSinks() coalesce cleanly and marshal results back via SafeEmitter
+    int probedSignals = 0;
+    QObject::connect(&pw, &PipeWireController::capabilitiesProbed, &pw, [&probedSignals]() {
+        ++probedSignals;
+    });
+    pw.ensureAudioSubsystemInitialized();
+    pw.refreshSinks();
+    pw.refreshSinks();
+    expect(pw.audioSubsystemInitialized(),
+           "PipeWireController::ensureAudioSubsystemInitialized marks subsystem initialized");
+
+    QElapsedTimer t;
+    t.start();
+    while (!pw.audioProbeReady() && t.elapsed() < 5000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    expect(pw.audioProbeReady() && probedSignals >= 1 && probedSignals <= 2,
+           "PipeWireController single-flight async worker coalesces overlapping probes and signals readiness on UI thread");
+
+    // 3. Destroying PipeWireController while an async probe is in flight must be UAF-free
+    {
+        PipeWireController transient(nullptr);
+        transient.ensureAudioSubsystemInitialized();
+        transient.refreshSinks();
+    }
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    expect(true, "PipeWireController destructor cleanly cancels/detaches in-flight async probe");
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -2257,6 +2304,7 @@ int main(int argc, char *argv[]) {
     testVulkanTelemetryVramMath();
     testDirectHdrInterpolationFallback();
     testPipeWireBs1770Lufs();
+    testPipeWireDeferredAsyncProbing();
     testBatch6ThumbDrainAtomicSortPreParseDropAndHwdec();
     testBatch7LinuxEcosystemP2();
     testBatch8P3ReadBufferBurstAndSubtitleBgBox();

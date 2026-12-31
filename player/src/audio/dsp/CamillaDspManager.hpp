@@ -41,6 +41,14 @@ struct CamillaBackendConfig {
     bool enableRateAdjust = false;
 };
 
+struct CamillaBinaryProbeResult {
+    QString identity;
+    QString binaryPath;
+    QString versionString;
+    QString lastError;
+    bool available = false;
+};
+
 struct CamillaDspStatus {
     bool available = false;
     QString binaryPath;
@@ -106,6 +114,10 @@ public:
 
     // --- Discovery ---
     static QString discoverBinaryPath(const QString &appDirOverride = QString());
+    static CamillaBinaryProbeResult probeBinarySnapshot(const QString &appDirOverride = QString(),
+                                                        const QString &previousIdentity = QString(),
+                                                        bool *unchangedOut = nullptr);
+    bool applyBinaryProbeResult(const CamillaBinaryProbeResult &result);
     bool probeBinary(const QString &appDirOverride = QString());
 
     void setEnabled(bool enabled);

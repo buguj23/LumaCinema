@@ -28,12 +28,22 @@ Item {
         }
     }
 
+    Component.onCompleted: {
+        if (activeSection === "audio" || showAudio) {
+            PipeWire.ensureAudioSubsystemInitialized()
+        }
+    }
+
     onActiveSectionChanged: {
         if (activeSection === "library") {
             Vulkan.ensureInitialized()
             Hub.refreshCacheStats()
         }
+        if (activeSection === "audio") PipeWire.ensureAudioSubsystemInitialized()
         if (activeSection === "ai") Hub.refreshMcpInfo()
+    }
+    onShowAudioChanged: {
+        if (showAudio) PipeWire.ensureAudioSubsystemInitialized()
     }
     onShowHardwareChanged: {
         if (showHardware) {

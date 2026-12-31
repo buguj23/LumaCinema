@@ -3955,6 +3955,10 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
         m_lastDspCompile = m_pipewire->compileCurrentDsp();
         return;
     }
+    if (!hasMedia() && !m_mpv && !m_directHdrActive) {
+        m_lastAudioRoute = m_pipewire->planCurrentRoute();
+        return;
+    }
     m_lastAudioRoute = hasMedia() ? m_pipewire->activateCurrentRoute() : m_pipewire->planCurrentRoute();
     m_lastDspCompile = m_pipewire->compileCurrentDsp();
 

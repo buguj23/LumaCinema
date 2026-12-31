@@ -171,34 +171,60 @@ QString CamillaDspManager::discoverBinaryPath(const QString &appDirOverride) {
     return {};
 }
 
-bool CamillaDspManager::probeBinary(const QString &appDirOverride) {
+CamillaBinaryProbeResult CamillaDspManager::probeBinarySnapshot(const QString &appDirOverride,
+                                                                const QString &previousIdentity,
+                                                                bool *unchangedOut) {
+    CamillaBinaryProbeResult result;
     const QString bin = discoverBinaryPath(appDirOverride);
     const QFileInfo info(bin);
-    const QString identity = bin + QString::number(info.size()) + QString::number(info.lastModified().toMSecsSinceEpoch());
-    if (identity == m_probeIdentity) return m_status.available;
-    m_probeIdentity = identity;
-    m_status.binaryPath = bin;
-    m_status.available = false;
-    m_status.versionString.clear();
-    m_status.lastError = QStringLiteral("CamillaDSP binary not found; using in-graph DSP");
+    result.identity = bin + QString::number(info.size()) + QString::number(info.lastModified().toMSecsSinceEpoch());
+    if (!previousIdentity.isEmpty() && result.identity == previousIdentity) {
+        if (unchangedOut) *unchangedOut = true;
+        return result;
+    }
+    if (unchangedOut) *unchangedOut = false;
+    result.binaryPath = bin;
+    result.available = false;
+    result.lastError = QStringLiteral("CamillaDSP binary not found; using in-graph DSP");
     if (!bin.isEmpty()) {
         QProcess process;
         process.start(bin, {QStringLiteral("--help")});
         if (process.waitForFinished(800) && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0) {
             const QString help = QString::fromUtf8(process.readAllStandardOutput());
-            m_status.versionString = help.section(QLatin1Char('\n'), 0, 0).trimmed();
-            m_status.available = help.contains(QRegularExpression(QStringLiteral("^Capture: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
+            result.versionString = help.section(QLatin1Char('\n'), 0, 0).trimmed();
+            result.available = help.contains(QRegularExpression(QStringLiteral("^Capture: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
                 && help.contains(QRegularExpression(QStringLiteral("^Playback: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
                 && help.contains(QRegularExpression(QStringLiteral("^Built with features: [^\r\n]*\\bwebsocket\\b"), QRegularExpression::MultilineOption));
-            m_status.lastError = m_status.available ? QString() : QStringLiteral("CamillaDSP requires PipeWire capture/playback and websocket support");
+            result.lastError = result.available ? QString() : QStringLiteral("CamillaDSP requires PipeWire capture/playback and websocket support");
         } else {
             process.kill();
             process.waitForFinished(250);
-            m_status.lastError = QStringLiteral("CamillaDSP capability probe failed or timed out");
+            result.lastError = QStringLiteral("CamillaDSP capability probe failed or timed out");
         }
     }
+    return result;
+}
+
+bool CamillaDspManager::applyBinaryProbeResult(const CamillaBinaryProbeResult &result) {
+    if (!result.identity.isEmpty() && result.identity == m_probeIdentity) {
+        return m_status.available;
+    }
+    m_probeIdentity = result.identity;
+    m_status.binaryPath = result.binaryPath;
+    m_status.available = result.available;
+    m_status.versionString = result.versionString;
+    m_status.lastError = result.lastError;
     emitStatus();
     return m_status.available;
+}
+
+bool CamillaDspManager::probeBinary(const QString &appDirOverride) {
+    bool unchanged = false;
+    const CamillaBinaryProbeResult result = probeBinarySnapshot(appDirOverride, m_probeIdentity, &unchanged);
+    if (unchanged) {
+        return m_status.available;
+    }
+    return applyBinaryProbeResult(result);
 }
 
 void CamillaDspManager::setEnabled(bool enabled) {

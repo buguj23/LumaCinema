@@ -58,6 +58,7 @@ Rectangle {
     onVisibleChanged: {
         if (visible) {
             Vulkan.ensureInitialized()
+            PipeWire.ensureAudioSubsystemInitialized()
             if (!viewfinderMode) sparkCanvas.requestPaint()
         }
         syncAudioMeter()
