@@ -266,6 +266,60 @@ class UpscaleShaderRegressionTests(unittest.TestCase):
         self.assertIn("play", actions)
         self.assertIn("seek", actions)
 
+    def test_capture_settled_frame_waits_for_opening_curtain_to_stabilize(self) -> None:
+        # Simulate cinemaOpeningCurtain fading: 0.45 -> 0.72 -> 0.788 -> 0.789
+        seq = [
+            {"topMeanLuminance": 0.450, "bottomMeanLuminance": 0.130, "meanLuminance": 0.290, "orientationDelta": 0.320},
+            {"topMeanLuminance": 0.722, "bottomMeanLuminance": 0.213, "meanLuminance": 0.468, "orientationDelta": 0.509},
+            {"topMeanLuminance": 0.788, "bottomMeanLuminance": 0.232, "meanLuminance": 0.510, "orientationDelta": 0.556},
+            {"topMeanLuminance": 0.789, "bottomMeanLuminance": 0.232, "meanLuminance": 0.511, "orientationDelta": 0.557},
+        ]
+        captures = [0]
+        sleeps: list[float] = []
+
+        def fake_rpc(method: str, params: dict | None = None) -> dict:
+            self.assertEqual(method, "capture_composited_frame")
+            captures[0] += 1
+            return {"path": f"/tmp/frame_{captures[0]}.png"}
+
+        def fake_analyzer(_path: Path) -> dict:
+            idx = min(captures[0] - 1, len(seq) - 1)
+            return dict(seq[idx])
+
+        stats = usr._capture_settled_frame(
+            fake_rpc,
+            Path("/tmp/upscale_none.png"),
+            preset="none",
+            analyzer=fake_analyzer,
+            sleeper=sleeps.append,
+        )
+        self.assertEqual(captures[0], 4)
+        self.assertAlmostEqual(stats["topMeanLuminance"], 0.789, places=3)
+        self.assertEqual(len(sleeps), 3)
+
+    def test_capture_settled_frame_retries_transient_shader_frame(self) -> None:
+        ref_stats = {"topMeanLuminance": 0.789, "bottomMeanLuminance": 0.232, "meanLuminance": 0.511, "orientationDelta": 0.557}
+        seq = [
+            {"topMeanLuminance": 0.550, "bottomMeanLuminance": 0.160, "meanLuminance": 0.355, "orientationDelta": 0.390},
+            {"topMeanLuminance": 0.788, "bottomMeanLuminance": 0.232, "meanLuminance": 0.510, "orientationDelta": 0.556},
+        ]
+        captures = [0]
+
+        def fake_rpc(method: str, params: dict | None = None) -> dict:
+            captures[0] += 1
+            return {"path": f"/tmp/shader_{captures[0]}.png"}
+
+        stats = usr._capture_settled_frame(
+            fake_rpc,
+            Path("/tmp/upscale_artcnn.png"),
+            preset="artcnn",
+            reference_stats=ref_stats,
+            analyzer=lambda _p: dict(seq[min(captures[0] - 1, len(seq) - 1)]),
+            sleeper=lambda _dt: None,
+        )
+        self.assertEqual(captures[0], 2)
+        self.assertAlmostEqual(stats["topMeanLuminance"], 0.788, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

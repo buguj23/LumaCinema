@@ -327,6 +327,84 @@ def _wait_for_rendered_frames(
     return False, last_rendered
 
 
+def _capture_settled_frame(
+    rpc: Callable[..., dict[str, Any]],
+    png_path: Path,
+    *,
+    preset: str,
+    reference_stats: dict[str, Any] | None = None,
+    luma_tolerance: float = DEFAULT_LUMA_TOLERANCE,
+    settle_attempts: int | None = None,
+    settle_sleep_sec: float = 0.35,
+    stability_delta: float = 0.015,
+    analyzer: Callable[[Path], dict[str, Any]] = analyze_upscale_frame,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Capture a composited frame and wait until transient fade-in overlays settle.
+
+    On `preset == "none"` (initial reference frame), `PlayerView.qml` runs a
+    520 ms `cinemaOpeningCurtain` fade-in (`opacity: 0.92 -> 0.0`) when media
+    loads.  Under software rendering (`llvmpipe`) or headless compositors
+    without vsync, breaking on a single capture with `topMeanLuminance >= 0.40`
+    can lock in a curtain-darkened reference frame (e.g. Y=0.60..0.72 instead
+    of 0.789), causing subsequent shader presets to fail the luminance-drift
+    gate.  Requiring two consecutive captures separated by `settle_sleep_sec`
+    to agree within `stability_delta` guarantees the curtain has finished
+    fading (and each `capture_composited_frame` advances Qt's animation clock).
+    """
+    attempts = (12 if preset == "none" else 4) if settle_attempts is None else max(1, settle_attempts)
+    stats: dict[str, Any] = {}
+    prev_stats: dict[str, Any] | None = None
+
+    for attempt in range(attempts):
+        cap = rpc("capture_composited_frame", {"filename": png_path.name})
+        actual_png = Path(cap.get("path", str(png_path)))
+        stats = analyzer(actual_png)
+        if preset == "none":
+            valid = (
+                not is_luma_collapsed(stats)
+                and float(stats.get("topMeanLuminance", 0.0)) >= 0.40
+                and float(stats.get("orientationDelta", 0.0)) > MIN_ORIENTATION_DELTA
+            )
+            stable = (
+                prev_stats is not None
+                and abs(float(stats.get("topMeanLuminance", 0.0)) - float(prev_stats.get("topMeanLuminance", 0.0)))
+                <= stability_delta
+                and abs(float(stats.get("meanLuminance", 0.0)) - float(prev_stats.get("meanLuminance", 0.0)))
+                <= stability_delta
+            )
+            if valid and stable:
+                break
+            prev_stats = stats
+        else:
+            ready = (
+                not is_luma_collapsed(stats)
+                and float(stats.get("orientationDelta", 0.0)) > MIN_ORIENTATION_DELTA
+            )
+            if ready and reference_stats is not None:
+                top_ok = (
+                    abs(
+                        float(stats.get("topMeanLuminance", 0.0))
+                        - float(reference_stats.get("topMeanLuminance", 0.0))
+                    )
+                    <= luma_tolerance
+                )
+                mean_ok = (
+                    abs(
+                        float(stats.get("meanLuminance", 0.0))
+                        - float(reference_stats.get("meanLuminance", 0.0))
+                    )
+                    <= luma_tolerance
+                )
+                ready = top_ok and mean_ok
+            if ready:
+                break
+        if attempt + 1 < attempts:
+            sleeper(settle_sleep_sec)
+
+    return stats
+
+
 def run_upscale_shader_regression(
     player_bin: Path,
     media_path: Path,
@@ -430,13 +508,27 @@ def run_upscale_shader_regression(
             # Wait until first video frames are decoded & rendered
             load_deadline = time.monotonic() + 25.0
             loaded = False
+            last_load_rendered = 0
+            last_load_progress_at = time.monotonic()
+            last_load_pump_at = last_load_progress_at
             while time.monotonic() < load_deadline:
                 st = _rpc("player_command", {"action": "status"})
                 pipe = _rpc("pipeline_json")
                 rendered = int((pipe.get("video") or {}).get("renderedFrames", 0))
+                if rendered > last_load_rendered:
+                    last_load_rendered = rendered
+                    last_load_progress_at = time.monotonic()
                 if st.get("hasMedia") and st.get("hasVideoFrame") and rendered >= 2:
                     loaded = True
                     break
+                now = time.monotonic()
+                if (
+                    st.get("hasMedia")
+                    and (now - last_load_progress_at) >= 2.0
+                    and (now - last_load_pump_at) >= 2.0
+                ):
+                    last_load_pump_at = now
+                    _rpc("capture_composited_frame", {"filename": "upscale_load_pump.png"})
                 time.sleep(0.15)
             if not loaded:
                 raise TimeoutError("Timed out waiting for initial 320x180 video frame")
@@ -476,20 +568,14 @@ def run_upscale_shader_regression(
                             f"(before={rendered_before}, after={rendered_after})"
                         )
 
-                    # Capture frame (allow brief settle on initial reference frame for opening curtain fade)
-                    settle_attempts = 12 if preset == "none" else 4
-                    for attempt in range(settle_attempts):
-                        cap = _rpc("capture_composited_frame", {"filename": png_path.name})
-                        actual_png = Path(cap.get("path", str(png_path)))
-                        stats = analyze_upscale_frame(actual_png)
-                        if preset == "none":
-                            if stats["topMeanLuminance"] >= 0.40 and stats["orientationDelta"] > MIN_ORIENTATION_DELTA:
-                                break
-                        else:
-                            if not is_luma_collapsed(stats) and stats["orientationDelta"] > MIN_ORIENTATION_DELTA:
-                                break
-                        if attempt + 1 < settle_attempts:
-                            time.sleep(0.35)
+                    # Capture frame (wait for opening curtain fade stability on `none` reference frame)
+                    stats = _capture_settled_frame(
+                        _rpc,
+                        png_path,
+                        preset=preset,
+                        reference_stats=None if preset == "none" else reference_stats,
+                        luma_tolerance=luma_tolerance,
+                    )
 
                     log_slice, log_offset = _read_log_since(log_path, log_offset)
                     p_errors.extend(
