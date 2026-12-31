@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Unit tests for the 2x upscale shader pixel-regression & compile-error gate (Issue #40)."""
+
+from __future__ import annotations
+
+import struct
+import sys
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+import fixtures as fixtures_mod  # noqa: E402
+import headless_matrix as hm_mod  # noqa: E402
+import upscale_shader_regression as usr  # noqa: E402
+
+
+def write_split_png(
+    path: Path,
+    width: int,
+    height: int,
+    top_rgb: tuple[int, int, int],
+    bot_rgb: tuple[int, int, int],
+    *,
+    letterbox_y: int = 0,
+) -> None:
+    """Write an 8-bit RGB PNG with optional black letterbox bars and distinct top/bottom halves."""
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+
+    black_row = bytes((0, 0, 0)) * width
+    top_row = bytes(top_rgb) * width
+    bot_row = bytes(bot_rgb) * width
+    mid = height // 2
+
+    rows = []
+    for y in range(height):
+        if y < letterbox_y or y >= height - letterbox_y:
+            rows.append(b"\x00" + black_row)
+        elif y < mid:
+            rows.append(b"\x00" + top_row)
+        else:
+            rows.append(b"\x00" + bot_row)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(b"".join(rows)))
+        + chunk(b"IEND", b"")
+    )
+
+
+class UpscaleShaderRegressionTests(unittest.TestCase):
+    def test_upright_960x600_letterboxed_and_640x360_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_png = Path(tmp) / "ref.png"
+            shader_png = Path(tmp) / "artcnn.png"
+            exact2x_png = Path(tmp) / "exact2x.png"
+
+            # 960x600 window with 30px top/bottom letterbox -> 960x540 video rect (3.0x upscale)
+            write_split_png(ref_png, 960, 600, (220, 200, 160), (44, 62, 86), letterbox_y=30)
+            write_split_png(shader_png, 960, 600, (218, 198, 158), (46, 64, 88), letterbox_y=30)
+            write_split_png(exact2x_png, 640, 360, (220, 200, 160), (44, 62, 86), letterbox_y=0)
+
+            ref_stats = usr.analyze_upscale_frame(ref_png)
+            self.assertEqual(ref_stats["videoWidth"], 960)
+            self.assertEqual(ref_stats["videoHeight"], 540)
+            self.assertAlmostEqual(ref_stats["upscaleFactorX"], 3.0, places=2)
+            self.assertEqual(usr.evaluate_preset_frame("none", ref_stats, None, ""), [])
+
+            shader_stats = usr.analyze_upscale_frame(shader_png)
+            self.assertEqual(usr.evaluate_preset_frame("artcnn", shader_stats, ref_stats, ""), [])
+
+            exact_stats = usr.analyze_upscale_frame(exact2x_png)
+            self.assertEqual(exact_stats["videoWidth"], 640)
+            self.assertEqual(exact_stats["videoHeight"], 360)
+            self.assertAlmostEqual(exact_stats["upscaleFactorX"], 2.0, places=2)
+            self.assertEqual(usr.evaluate_preset_frame("cunny", exact_stats, ref_stats, ""), [])
+
+    def test_vertically_flipped_frame_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            flipped_png = Path(tmp) / "flipped.png"
+            write_split_png(flipped_png, 960, 600, (44, 62, 86), (220, 200, 160), letterbox_y=30)
+            stats = usr.analyze_upscale_frame(flipped_png)
+            errs = usr.evaluate_preset_frame("artcnn", stats, None, "")
+            self.assertTrue(any("orientation check failed" in e for e in errs), errs)
+
+    def test_luma_collapse_y0_and_rgb_0_13_127_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            black_png = Path(tmp) / "black.png"
+            blue_collapse_png = Path(tmp) / "blue_collapse.png"
+            write_split_png(black_png, 640, 360, (0, 0, 0), (0, 0, 0))
+            write_split_png(blue_collapse_png, 640, 360, (0, 13, 127), (0, 13, 127))
+
+            black_stats = usr.analyze_upscale_frame(black_png)
+            self.assertTrue(usr.is_luma_collapsed(black_stats))
+            black_errs = usr.evaluate_preset_frame("cunny", black_stats, None, "")
+            self.assertTrue(any("luma collapsed" in e for e in black_errs), black_errs)
+
+            blue_stats = usr.analyze_upscale_frame(blue_collapse_png)
+            self.assertTrue(usr.is_luma_collapsed(blue_stats))
+            blue_errs = usr.evaluate_preset_frame("artcnn", blue_stats, None, "")
+            self.assertTrue(any("luma collapsed" in e for e in blue_errs), blue_errs)
+
+    def test_luminance_drift_from_reference_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_png = Path(tmp) / "ref.png"
+            drifted_png = Path(tmp) / "drifted.png"
+            write_split_png(ref_png, 640, 360, (220, 200, 160), (44, 62, 86))
+            # Still upright and non-collapsed, but top band darkened by ~0.30 luma
+            write_split_png(drifted_png, 640, 360, (140, 130, 110), (44, 62, 86))
+
+            ref_stats = usr.analyze_upscale_frame(ref_png)
+            drifted_stats = usr.analyze_upscale_frame(drifted_png)
+            errs = usr.evaluate_preset_frame("fsrcnnx", drifted_stats, ref_stats, "")
+            self.assertTrue(any("drifted from reference" in e for e in errs), errs)
+
+    def test_surface_below_1_3x_or_640x360_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            small_png = Path(tmp) / "small.png"
+            write_split_png(small_png, 320, 180, (220, 200, 160), (44, 62, 86))
+            stats = usr.analyze_upscale_frame(small_png)
+            errs = usr.evaluate_preset_frame("artcnn", stats, None, "")
+            self.assertTrue(any("smaller than minimum" in e for e in errs), errs)
+            self.assertTrue(any(">1.3x WHEN threshold" in e for e in errs), errs)
+
+    def test_shader_compile_error_gate_catches_nvidia_and_mpv_errors(self) -> None:
+        bad_logs = (
+            "[mpv/vo/gpu/error] 0(42) : error C7621: #extension directive must occur before any non-preprocessor tokens\n"
+            "[mpv/vo/gpu/error] fragment shader compilation failed (status=0)\n"
+            "[mpv/vo/gpu/error] GL_EXT_spirv_intrinsics not supported on OpenGL\n"
+        )
+        found = usr.find_shader_compile_errors(bad_logs)
+        self.assertEqual(len(found), 3, found)
+
+        clean_logs = (
+            "[mpv/cplayer/v] Loaded shader ArtCNN_C4F32.glcompat.glsl\n"
+            "[mpv/vo/gpu/v] Compiling shader pass ArtCNN_C4F32 (status=1)\n"
+        )
+        self.assertEqual(usr.find_shader_compile_errors(clean_logs), [])
+
+    def test_fixtures_upscale_encoder_patent_free_fallbacks(self) -> None:
+        self.assertEqual(fixtures_mod.pick_upscale_encoder({"libx264", "libvpx-vp9"}), "libx264")
+        self.assertEqual(fixtures_mod.pick_upscale_encoder({"libopenh264", "libvpx-vp9"}), "libopenh264")
+        self.assertEqual(fixtures_mod.pick_upscale_encoder({"libvpx-vp9", "mpeg4"}), "libvpx-vp9")
+        self.assertEqual(fixtures_mod.pick_upscale_encoder({"mpeg4", "ffv1"}), "mpeg4")
+        self.assertEqual(fixtures_mod.pick_upscale_encoder({"ffv1", "rawvideo"}), "ffv1")
+        self.assertEqual(fixtures_mod.pick_upscale_encoder({"rawvideo"}), "rawvideo")
+        self.assertIn("upscale_orient_320x180.mkv", fixtures_mod.FIXTURE_SPECS)
+
+    def test_headless_matrix_scorecard_renders_upscale_table(self) -> None:
+        sample = {
+            "renderer": "auto",
+            "passed": True,
+            "renderApiConstraint": "embedded libmpv always uses MPV_RENDER_API_TYPE_OPENGL",
+            "compileErrors": [],
+            "errors": [],
+            "presets": [
+                {
+                    "preset": p,
+                    "passed": True,
+                    "durationMs": 420.0,
+                    "metrics": {
+                        "videoWidth": 960,
+                        "videoHeight": 540,
+                        "upscaleFactorX": 3.0,
+                        "meanLuminance": 0.51,
+                        "topMeanLuminance": 0.79,
+                        "bottomMeanLuminance": 0.24,
+                        "topMeanRgb": [220.0, 200.0, 160.0],
+                        "bottomMeanRgb": [44.0, 62.0, 86.0],
+                    },
+                    "errors": [],
+                }
+                for p in usr.SHADER_PRESETS
+            ],
+        }
+        md = hm_mod.render_markdown_scorecard("labwc", [], None, None, sample)
+        self.assertIn("2x Upscale Shader Pixel-Regression", md)
+        self.assertIn("MPV_RENDER_API_TYPE_OPENGL", md)
+        for preset in ("none", "artcnn", "cunny", "fsrcnnx", "chroma"):
+            self.assertIn(f"| `{preset}` | **PASS** |", md)
+
+
+if __name__ == "__main__":
+    unittest.main()

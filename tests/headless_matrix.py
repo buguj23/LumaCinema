@@ -36,6 +36,7 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 import fixtures as fixtures_mod  # noqa: E402
+import upscale_shader_regression as upscale_mod  # noqa: E402
 
 REQUIRED_TOP_LEVEL_KEYS = (
     "schemaVersion",
@@ -583,6 +584,10 @@ def run_self_test_case(
     if proc.returncode != 0:
         errors.append(f"non-zero exit code {proc.returncode}")
 
+    compile_errs = upscale_mod.find_shader_compile_errors(proc.stdout or "")
+    if compile_errs:
+        errors.append(f"shader compile error(s): {'; '.join(compile_errs[:3])}")
+
     if not json_out.is_file():
         errors.append(f"missing output JSON {json_out.name}")
     else:
@@ -644,6 +649,7 @@ def render_markdown_scorecard(
     results: list[CaseResult],
     leak_info: dict[str, Any] | None,
     dbus_state: dict[str, Any] | None,
+    upscale_regression: dict[str, Any] | None = None,
 ) -> str:
     passed = sum(1 for r in results if r.passed and not r.skipped)
     skipped = sum(1 for r in results if r.skipped)
@@ -667,6 +673,37 @@ def render_markdown_scorecard(
             f"`{s.get('renderPath', '-')}` | {s.get('wlGlobals', 0)} | `{tier_hw}` | "
             f"`{s.get('audio', '-')}` | {s.get('rssMB', 0.0)} | {s.get('fds', 0)} | {notes} |"
         )
+    if upscale_regression is not None:
+        up_status = "PASS" if upscale_regression.get("passed") else "FAIL"
+        compile_cnt = len(upscale_regression.get("compileErrors") or [])
+        lines.extend(
+            [
+                "",
+                f"#### 2x Upscale Shader Pixel-Regression (`>1.3x` WHEN Trigger — `{upscale_regression.get('renderer', '-')}`)",
+                "",
+                f"**Result**: **{up_status}** | **Compile Errors**: `{compile_cnt}` | "
+                f"**Render API**: `{upscale_regression.get('renderApiConstraint', 'MPV_RENDER_API_TYPE_OPENGL')}`",
+                "",
+                "| Preset | Status | Surface (Scale) | Mean Y | Top / Bot Y | Top RGB | Bot RGB | Notes |",
+                "|---|---|---|---:|---|---|---|---|",
+            ]
+        )
+        for pr in upscale_regression.get("presets") or []:
+            p_status = "PASS" if pr.get("passed") else "FAIL"
+            m = pr.get("metrics") or {}
+            surf = (
+                f"{m.get('videoWidth', 0)}x{m.get('videoHeight', 0)} "
+                f"({m.get('upscaleFactorX', 0)}x)"
+            )
+            notes = "; ".join(pr.get("errors") or [])[:120] if pr.get("errors") else f"{pr.get('durationMs', 0):.0f} ms"
+            lines.append(
+                f"| `{pr.get('preset', '-')}` | **{p_status}** | `{surf}` | "
+                f"{m.get('meanLuminance', 0.0):.4f} | "
+                f"{m.get('topMeanLuminance', 0.0):.4f} / {m.get('bottomMeanLuminance', 0.0):.4f} | "
+                f"`{m.get('topMeanRgb', '-')}` | `{m.get('bottomMeanRgb', '-')}` | {notes} |"
+            )
+        for gerr in upscale_regression.get("errors") or []:
+            lines.append(f"- Regression error: `{gerr}`")
     if leak_info:
         lines.extend(
             [
@@ -730,6 +767,7 @@ def main(argv: list[str] | None = None) -> int:
 
     renderers = [r.strip() for r in args.renderers.split(",") if r.strip()]
     results: list[CaseResult] = []
+    upscale_regression: dict[str, Any] | None = None
     leak_info: dict[str, Any] | None = None
     dbus_state: dict[str, Any] | None = None
 
@@ -780,6 +818,33 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
 
+        upscale_file = Path(files["upscale_orient_320x180.mkv"]["path"])
+        upscale_regression = upscale_mod.run_upscale_shader_regression(
+            args.player,
+            upscale_file,
+            args.out_dir,
+            henv.env,
+            compositor=args.compositor,
+            renderer=renderers[0],
+        )
+        for pr in upscale_regression.get("presets") or []:
+            ptag = "PASS" if pr.get("passed") else "FAIL"
+            pm = pr.get("metrics") or {}
+            print(
+                f"[{ptag}] {args.compositor}/{renderers[0]}/upscale_{pr.get('preset')} "
+                f"(Y={pm.get('meanLuminance', 0.0):.4f}, "
+                f"top/bot={pm.get('topMeanLuminance', 0.0):.4f}/{pm.get('bottomMeanLuminance', 0.0):.4f}, "
+                f"{pr.get('durationMs', 0.0):.0f}ms)"
+                + (f" :: {'; '.join(pr.get('errors') or [])}" if pr.get("errors") else ""),
+                flush=True,
+            )
+        if upscale_regression.get("errors"):
+            print(
+                f"[FAIL] {args.compositor}/{renderers[0]}/upscale_shaders :: "
+                + "; ".join(upscale_regression["errors"]),
+                flush=True,
+            )
+
         if args.leak_cycles > 0:
             rss_vals: list[float] = []
             fd_vals: list[int] = []
@@ -824,7 +889,9 @@ def main(argv: list[str] | None = None) -> int:
             dbus_ok = False
             print(f"[FAIL] Leaked idle-inhibit cookies after exit: {dbus_state}", file=sys.stderr)
 
-    scorecard = render_markdown_scorecard(args.compositor, results, leak_info, dbus_state)
+    scorecard = render_markdown_scorecard(
+        args.compositor, results, leak_info, dbus_state, upscale_regression
+    )
     if args.summary_md is not None:
         args.summary_md.parent.mkdir(parents=True, exist_ok=True)
         args.summary_md.write_text(scorecard, encoding="utf-8")
@@ -832,6 +899,7 @@ def main(argv: list[str] | None = None) -> int:
     report = {
         "compositor": args.compositor,
         "results": [r.__dict__ for r in results],
+        "upscaleShaderRegression": upscale_regression,
         "leakCheck": leak_info,
         "dbusState": dbus_state,
     }
@@ -841,6 +909,7 @@ def main(argv: list[str] | None = None) -> int:
 
     all_passed = (
         all(r.passed for r in results)
+        and (upscale_regression is not None and bool(upscale_regression.get("passed")))
         and (leak_info is None or leak_info["passed"])
         and dbus_ok
     )
