@@ -38,6 +38,7 @@ public:
     void setAudioTarget(const QString &target);
     void setRenderSettings(NativeRenderSettings settings);
     void setVulkanContext(std::shared_ptr<NativeVulkanContext> context);
+    QString hwdecOption() const { return m_hwdecOption; }
     const NativeMediaInfo &mediaInfo() const { return m_info; }
     std::shared_ptr<NativeVideoBridge> bridge() const { return m_bridge; }
     double position() const;
@@ -64,11 +65,12 @@ private:
     void wake(const std::shared_ptr<Work> &work);
     void shutdownWorker();
     void fail(const QString &reason);
-    void requestSeek(double seconds);
+    void requestSeek(double seconds, std::optional<NativeMediaDecoder::HwdecOptions> hwdec = std::nullopt);
     bool feedAudio(const std::shared_ptr<Work> &work);
     void issueFrame(std::shared_ptr<const NativeVideoFrame> frame);
     void framePresented(uint64_t generation, bool freshFrame);
     void scheduleAt(int milliseconds);
+    NativeMediaDecoder::HwdecOptions effectiveHwdecOptions(QString *fallbackReason = nullptr) const;
 
     std::shared_ptr<NativeVideoBridge> m_bridge;
     NativeFrameBudget m_budget;
@@ -82,6 +84,8 @@ private:
     NativeMediaInfo m_info;
     NativeRenderSettings m_settings;
     QString m_audioTarget = QStringLiteral("auto");
+    QString m_hwdecOption = QStringLiteral("no");
+    QString m_hwdecFallbackReason;
     QString m_error;
     QVariantMap m_lastWorkStats;
     double m_position = 0.0;
