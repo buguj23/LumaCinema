@@ -155,6 +155,8 @@ bool NativeVideoEngine::openMedia(const MediaOpenRequest &request) {
         if (!decoder.open(request, hwdecOptions)) { publishError(decoder.error()); return; }
         double discardBefore = request.startPositionSec;
         QVariantMap publishedVideoDecoder = decoder.info().videoDecoder;
+        QString publishedHdrFormat = decoder.info().video.hdrFormat;
+        bool publishedIsHdr = decoder.info().video.isHdr;
         {
             std::lock_guard lock(work->mutex);
             work->info = decoder.info();
@@ -194,6 +196,8 @@ bool NativeVideoEngine::openMedia(const MediaOpenRequest &request) {
                     else {
                         work->info = decoder.info();
                         publishedVideoDecoder = work->info.videoDecoder;
+                        publishedHdrFormat = work->info.video.hdrFormat;
+                        publishedIsHdr = work->info.video.isHdr;
                         work->metadataGeneration = generation;
                         ++work->decoderInfoGeneration;
                         work->ended = false;
@@ -225,14 +229,20 @@ bool NativeVideoEngine::openMedia(const MediaOpenRequest &request) {
                 video.generation = generation;
                 auto frame = std::make_shared<const NativeVideoFrame>(std::move(video));
                 const bool decoderChanged = decoder.info().videoDecoder != publishedVideoDecoder;
+                const bool hdrChanged = decoder.info().video.hdrFormat != publishedHdrFormat
+                    || decoder.info().video.isHdr != publishedIsHdr;
                 {
                     std::lock_guard lock(work->mutex);
                     if (work->stopping) return;
                     if (generation != work->generation || work->control) continue;
-                    if (decoderChanged) {
+                    if (decoderChanged || hdrChanged) {
                         work->info.videoDecoder = decoder.info().videoDecoder;
+                        work->info.video.hdrFormat = decoder.info().video.hdrFormat;
+                        work->info.video.isHdr = decoder.info().video.isHdr;
                         work->info.mediaInfo = decoder.info().mediaInfo;
                         publishedVideoDecoder = work->info.videoDecoder;
+                        publishedHdrFormat = work->info.video.hdrFormat;
+                        publishedIsHdr = work->info.video.isHdr;
                         ++work->decoderInfoGeneration;
                     }
                     work->video.push_back(std::move(frame));
@@ -547,7 +557,10 @@ void NativeVideoEngine::pump() {
     uint64_t metadataGeneration = 0;
     QVariantMap updatedVideoDecoder;
     QVariantMap updatedMediaInfo;
+    QString updatedHdrFormat;
+    bool updatedIsHdr = false;
     bool hasDecoderUpdate = false;
+    bool hasHdrUpdate = false;
     bool ended;
     {
         std::lock_guard lock(work->mutex);
@@ -557,16 +570,24 @@ void NativeVideoEngine::pump() {
             metadata = work->info;
             metadataGeneration = work->metadataGeneration;
         } else if (work->opened && work->generation == m_generation
-                   && work->info.videoDecoder != m_info.videoDecoder) {
+                   && (work->info.videoDecoder != m_info.videoDecoder
+                       || work->info.video.hdrFormat != m_info.video.hdrFormat
+                       || work->info.video.isHdr != m_info.video.isHdr)) {
             updatedVideoDecoder = work->info.videoDecoder;
             updatedMediaInfo = work->info.mediaInfo;
+            updatedHdrFormat = work->info.video.hdrFormat;
+            updatedIsHdr = work->info.video.isHdr;
             hasDecoderUpdate = true;
+            hasHdrUpdate = (updatedHdrFormat != m_info.video.hdrFormat || updatedIsHdr != m_info.video.isHdr);
         }
     }
     if (!error.isEmpty()) { fail(error); return; }
     if (hasDecoderUpdate) {
         m_info.videoDecoder = std::move(updatedVideoDecoder);
+        m_info.video.hdrFormat = std::move(updatedHdrFormat);
+        m_info.video.isHdr = updatedIsHdr;
         if (!updatedMediaInfo.isEmpty()) m_info.mediaInfo = std::move(updatedMediaInfo);
+        if (hasHdrUpdate) emit tracksChanged();
     }
     if (metadataGeneration && metadataGeneration == m_generation) {
         const bool firstMetadata = m_metadataGeneration == 0;

@@ -12,7 +12,11 @@
 #include <iostream>
 
 extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/frame.h>
+#include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/pixfmt.h>
 }
 
@@ -299,6 +303,239 @@ void testVaapiPolicyAndFallback(const QString &directory) {
     }
     expect(countOpenFds() <= fdBaseline, "Warm VA-API open-and-stop cycles leak zero file descriptors");
 }
+
+bool remuxWithDoviConf(const QString &sourcePath, const QString &destPath, uint8_t profile, uint8_t elPresent) {
+    AVFormatContext *inFmt = nullptr;
+    if (avformat_open_input(&inFmt, sourcePath.toUtf8().constData(), nullptr, nullptr) < 0) return false;
+    if (avformat_find_stream_info(inFmt, nullptr) < 0) {
+        avformat_close_input(&inFmt);
+        return false;
+    }
+    AVFormatContext *outFmt = nullptr;
+    if (avformat_alloc_output_context2(&outFmt, nullptr, "matroska", destPath.toUtf8().constData()) < 0 || !outFmt) {
+        avformat_close_input(&inFmt);
+        return false;
+    }
+    int videoIndex = -1;
+    for (unsigned i = 0; i < inFmt->nb_streams; ++i) {
+        if (inFmt->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) continue;
+        videoIndex = static_cast<int>(i);
+        AVStream *outStream = avformat_new_stream(outFmt, nullptr);
+        if (!outStream || avcodec_parameters_copy(outStream->codecpar, inFmt->streams[i]->codecpar) < 0) {
+            avformat_free_context(outFmt);
+            avformat_close_input(&inFmt);
+            return false;
+        }
+        outStream->time_base = inFmt->streams[i]->time_base;
+        size_t doviSize = 0;
+        AVDOVIDecoderConfigurationRecord *dovi = av_dovi_alloc(&doviSize);
+        if (!dovi) {
+            avformat_free_context(outFmt);
+            avformat_close_input(&inFmt);
+            return false;
+        }
+        dovi->dv_version_major = 1;
+        dovi->dv_version_minor = 0;
+        dovi->dv_profile = profile;
+        dovi->dv_level = 6;
+        dovi->rpu_present_flag = 1;
+        dovi->el_present_flag = elPresent;
+        dovi->bl_present_flag = 1;
+        dovi->dv_bl_signal_compatibility_id = (profile == 8) ? 1 : 0;
+        AVPacketSideData *sd = av_packet_side_data_new(
+            &outStream->codecpar->coded_side_data, &outStream->codecpar->nb_coded_side_data,
+            AV_PKT_DATA_DOVI_CONF, doviSize, 0);
+        if (!sd) {
+            av_free(dovi);
+            avformat_free_context(outFmt);
+            avformat_close_input(&inFmt);
+            return false;
+        }
+        std::memcpy(sd->data, dovi, doviSize);
+        av_free(dovi);
+        break;
+    }
+    bool ok = false;
+    if (videoIndex >= 0 && avio_open(&outFmt->pb, destPath.toUtf8().constData(), AVIO_FLAG_WRITE) >= 0) {
+        if (avformat_write_header(outFmt, nullptr) >= 0) {
+            AVPacket *pkt = av_packet_alloc();
+            if (pkt) {
+                while (av_read_frame(inFmt, pkt) >= 0) {
+                    if (pkt->stream_index == videoIndex) {
+                        pkt->stream_index = 0;
+                        av_packet_rescale_ts(pkt, inFmt->streams[videoIndex]->time_base, outFmt->streams[0]->time_base);
+                        av_interleaved_write_frame(outFmt, pkt);
+                    }
+                    av_packet_unref(pkt);
+                }
+                av_packet_free(&pkt);
+            }
+            av_write_trailer(outFmt);
+            ok = true;
+        }
+        avio_closep(&outFmt->pb);
+    }
+    avformat_free_context(outFmt);
+    avformat_close_input(&inFmt);
+    return ok;
+}
+
+void testDolbyVisionAndHdr10Plus(const QString &directory, const QString &baseFixture) {
+    // 1. Direct AVDOVIDecoderConfigurationRecord admission checks
+    size_t doviSize = 0;
+    AVDOVIDecoderConfigurationRecord *record = av_dovi_alloc(&doviSize);
+    expect(record != nullptr && doviSize >= sizeof(AVDOVIDecoderConfigurationRecord), "AVDOVIDecoderConfigurationRecord allocates");
+    if (record) {
+        QString reason;
+        int profile = -1;
+
+        record->dv_profile = 5;
+        record->rpu_present_flag = 1;
+        record->el_present_flag = 0;
+        record->bl_present_flag = 1;
+        expect(luma::NativeMediaDecoder::admitDolbyVisionConfig(record, doviSize, &profile, &reason)
+            && profile == 5 && reason.isEmpty(),
+            "Single-layer Dolby Vision Profile 5 configuration is admitted");
+
+        record->dv_profile = 8;
+        record->el_present_flag = 0;
+        expect(luma::NativeMediaDecoder::admitDolbyVisionConfig(record, doviSize, &profile, &reason)
+            && profile == 8 && reason.isEmpty(),
+            "Single-layer Dolby Vision Profile 8 configuration is admitted");
+
+        record->dv_profile = 7;
+        record->el_present_flag = 1;
+        expect(!luma::NativeMediaDecoder::admitDolbyVisionConfig(record, doviSize, &profile, &reason)
+            && profile == 7 && reason.contains(QStringLiteral("Profile 7")) && reason.contains(QStringLiteral("mpv")),
+            "Dolby Vision Profile 7 FEL configuration is rejected with explicit mpv diagnostic");
+
+        record->dv_profile = 7;
+        record->el_present_flag = 0;
+        expect(!luma::NativeMediaDecoder::admitDolbyVisionConfig(record, doviSize, &profile, &reason)
+            && reason.contains(QStringLiteral("Profile 7")),
+            "Dolby Vision Profile 7 is always rejected even without el_present_flag");
+
+        record->dv_profile = 8;
+        record->el_present_flag = 1;
+        expect(!luma::NativeMediaDecoder::admitDolbyVisionConfig(record, doviSize, &profile, &reason)
+            && reason.contains(QStringLiteral("enhancement layer")),
+            "Dual-layer Dolby Vision stream with el_present_flag=1 is rejected with explicit reason");
+
+        record->dv_profile = 4;
+        record->el_present_flag = 0;
+        expect(!luma::NativeMediaDecoder::admitDolbyVisionConfig(record, doviSize, &profile, &reason)
+            && reason.contains(QStringLiteral("Profile 4")),
+            "Unsupported Dolby Vision Profile 4 is rejected with explicit reason");
+
+        expect(!luma::NativeMediaDecoder::admitDolbyVisionConfig(nullptr, 0, &profile, &reason)
+            && !reason.isEmpty(),
+            "Malformed/empty Dolby Vision configuration is rejected");
+        av_free(record);
+    }
+
+    // 2. Real container fixtures with AV_PKT_DATA_DOVI_CONF opened through NativeMediaDecoder::open
+    const QString doviP5 = directory + QStringLiteral("/dovi_p5.mkv");
+    const QString doviP8 = directory + QStringLiteral("/dovi_p8.mkv");
+    const QString doviP7 = directory + QStringLiteral("/dovi_p7.mkv");
+    const QString doviDual = directory + QStringLiteral("/dovi_p8_el.mkv");
+    expect(remuxWithDoviConf(baseFixture, doviP5, 5, 0), "Real Matroska fixture with Dolby Vision P5 DOVI_CONF muxed");
+    expect(remuxWithDoviConf(baseFixture, doviP8, 8, 0), "Real Matroska fixture with Dolby Vision P8 DOVI_CONF muxed");
+    expect(remuxWithDoviConf(baseFixture, doviP7, 7, 1), "Real Matroska fixture with Dolby Vision P7 FEL DOVI_CONF muxed");
+    expect(remuxWithDoviConf(baseFixture, doviDual, 8, 1), "Real Matroska fixture with dual-layer Dolby Vision EL DOVI_CONF muxed");
+
+    for (const auto &admittedPath : {doviP5, doviP8}) {
+        std::atomic<bool> cancelled{false};
+        luma::NativeMediaDecoder decoder(cancelled);
+        luma::MediaOpenRequest request;
+        request.targetUri = admittedPath;
+        expect(decoder.open(request), "Single-layer Dolby Vision P5/P8 container opens natively");
+        if (!decoder.error().isEmpty()) std::cerr << decoder.error().toStdString() << '\n';
+        expect(decoder.info().video.hdrFormat == QStringLiteral("Dolby Vision") && decoder.info().video.isHdr,
+            "Admitted Dolby Vision P5/P8 stream tags hdrFormat as 'Dolby Vision' and isHdr=true");
+        luma::NativeVideoFrame video;
+        luma::NativeAudioChunk audio;
+        expect(decoder.next(video, audio) == luma::NativeMediaDecoder::Result::Video && video.frame,
+            "Admitted Dolby Vision P5/P8 container decodes video frame natively");
+    }
+
+    {
+        std::atomic<bool> cancelled{false};
+        luma::NativeMediaDecoder decoder(cancelled);
+        luma::MediaOpenRequest request;
+        request.targetUri = doviP7;
+        expect(!decoder.open(request) && decoder.error().contains(QStringLiteral("Profile 7")),
+            "Dolby Vision Profile 7 container is rejected by NativeMediaDecoder::open with Profile 7 reason");
+    }
+    {
+        std::atomic<bool> cancelled{false};
+        luma::NativeMediaDecoder decoder(cancelled);
+        luma::MediaOpenRequest request;
+        request.targetUri = doviDual;
+        expect(!decoder.open(request) && decoder.error().contains(QStringLiteral("enhancement layer")),
+            "Dual-layer Dolby Vision container is rejected by NativeMediaDecoder::open with EL reason");
+    }
+
+    // 3. Frame-level side data inspection (DOVI RPU, DOVI metadata, HDR10+ dynamic metadata)
+    {
+        auto frame = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame *f) { av_frame_free(&f); });
+        expect(frame != nullptr, "AVFrame allocated for side-data tests");
+        if (frame) {
+            // HDR10+ side data tags HDR10+
+            AVDynamicHDRPlus *hdrPlus = av_dynamic_hdr_plus_create_side_data(frame.get());
+            expect(hdrPlus != nullptr, "AV_FRAME_DATA_DYNAMIC_HDR_PLUS side data attached");
+            QString hdrFormat = QStringLiteral("HDR10");
+            QString rejectReason;
+            expect(luma::NativeMediaDecoder::inspectFrameHdrSideData(frame.get(), false, hdrFormat, &rejectReason)
+                && hdrFormat == QStringLiteral("HDR10+") && rejectReason.isEmpty(),
+                "AV_FRAME_DATA_DYNAMIC_HDR_PLUS side data updates hdrFormat to 'HDR10+'");
+        }
+    }
+    {
+        auto frame = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame *f) { av_frame_free(&f); });
+        if (frame) {
+            size_t metaSize = 0;
+            AVDOVIMetadata *meta = av_dovi_metadata_alloc(&metaSize);
+            AVFrameSideData *sd = av_frame_new_side_data(frame.get(), AV_FRAME_DATA_DOVI_METADATA, metaSize);
+            expect(meta != nullptr && sd != nullptr, "AV_FRAME_DATA_DOVI_METADATA side data attached");
+            if (meta && sd) {
+                auto *hdr = const_cast<AVDOVIRpuDataHeader *>(av_dovi_get_header(meta));
+                hdr->disable_residual_flag = 1;
+                std::memcpy(sd->data, meta, metaSize);
+                QString hdrFormat = QStringLiteral("HDR10");
+                QString rejectReason;
+                expect(luma::NativeMediaDecoder::inspectFrameHdrSideData(frame.get(), true, hdrFormat, &rejectReason)
+                    && hdrFormat == QStringLiteral("Dolby Vision") && rejectReason.isEmpty(),
+                    "Single-layer DOVI frame metadata (disable_residual_flag=1) is admitted for P5/P8");
+                expect(!luma::NativeMediaDecoder::inspectFrameHdrSideData(frame.get(), false, hdrFormat, &rejectReason)
+                    && !rejectReason.isEmpty(),
+                    "DOVI frame metadata is rejected when stream was not admitted as single-layer P5/P8");
+
+                // Residual/EL required (disable_residual_flag=0) must be rejected even if admitted
+                hdr->disable_residual_flag = 0;
+                std::memcpy(sd->data, meta, metaSize);
+                expect(!luma::NativeMediaDecoder::inspectFrameHdrSideData(frame.get(), true, hdrFormat, &rejectReason)
+                    && rejectReason.contains(QStringLiteral("residual")),
+                    "DOVI frame metadata requiring residual/EL layer is rejected");
+            }
+            if (meta) av_free(meta);
+        }
+    }
+    {
+        auto frame = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame *f) { av_frame_free(&f); });
+        if (frame) {
+            AVFrameSideData *sd = av_frame_new_side_data(frame.get(), AV_FRAME_DATA_DOVI_RPU_BUFFER, 16);
+            expect(sd != nullptr, "AV_FRAME_DATA_DOVI_RPU_BUFFER side data attached");
+            QString hdrFormat;
+            QString rejectReason;
+            expect(luma::NativeMediaDecoder::inspectFrameHdrSideData(frame.get(), true, hdrFormat, &rejectReason)
+                && hdrFormat == QStringLiteral("Dolby Vision"),
+                "AV_FRAME_DATA_DOVI_RPU_BUFFER is admitted for single-layer P5/P8 and tags 'Dolby Vision'");
+            expect(!luma::NativeMediaDecoder::inspectFrameHdrSideData(frame.get(), false, hdrFormat, &rejectReason)
+                && !rejectReason.isEmpty(),
+                "AV_FRAME_DATA_DOVI_RPU_BUFFER is rejected when stream is not admitted single-layer P5/P8");
+        }
+    }
+}
 }
 
 int main(int argc, char **argv) {
@@ -314,6 +551,7 @@ int main(int argc, char **argv) {
     testSubtitles(directory.path());
     testAllocationBudget(directory.path());
     testVaapiPolicyAndFallback(directory.path());
+    if (QFile::exists(fixture)) testDolbyVisionAndHdr10Plus(directory.path(), fixture);
     testClockAndBridge();
     testRejectedInputs(directory.path());
     std::cout << checks - failures << '/' << checks << " native decoder/clock checks passed\n";

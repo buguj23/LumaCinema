@@ -16,6 +16,9 @@ struct NativeRenderSettings {
     QStringList shaderPaths;
     QByteArray iccProfile;
     bool linearDownscaling = true;
+    float contrastRecovery = 0.0f;
+    bool peakDetection = true;
+    bool mapDovi = true;
     uint64_t revision = 0;
 };
 
@@ -233,6 +236,9 @@ public:
             {QStringLiteral("requestedRevision"), static_cast<qulonglong>(m_snapshot.settings.revision)},
             {QStringLiteral("requestedToneMapping"), m_snapshot.settings.toneMapping},
             {QStringLiteral("requestedGamutMapping"), m_snapshot.settings.gamutMapping},
+            {QStringLiteral("requestedContrastRecovery"), static_cast<double>(m_snapshot.settings.contrastRecovery)},
+            {QStringLiteral("requestedPeakDetection"), m_snapshot.settings.peakDetection},
+            {QStringLiteral("requestedMapDovi"), m_snapshot.settings.mapDovi},
         };
         if (m_renderReady) {
             result.insert(QStringLiteral("sceneGraphRevision"), static_cast<qulonglong>(m_renderedSettingsRevision));

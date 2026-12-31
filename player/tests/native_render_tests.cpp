@@ -15,7 +15,9 @@
 #include <set>
 
 extern "C" {
+#include <libavutil/dovi_meta.h>
 #include <libavutil/frame.h>
+#include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/pixfmt.h>
 }
 
@@ -72,6 +74,116 @@ std::shared_ptr<luma::NativeVideoFrame> hdrGradient(AVColorTransferCharacteristi
     return output;
 }
 
+std::shared_ptr<luma::NativeVideoFrame> hdrContrastPattern(uint64_t serial) {
+    auto output = std::make_shared<luma::NativeVideoFrame>();
+    output->frame = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame *frame) { av_frame_free(&frame); });
+    auto *frame = output->frame.get();
+    frame->format = AV_PIX_FMT_YUV444P10LE;
+    frame->width = 96;
+    frame->height = 64;
+    frame->color_range = AVCOL_RANGE_MPEG;
+    frame->colorspace = AVCOL_SPC_BT2020_NCL;
+    frame->color_primaries = AVCOL_PRI_BT2020;
+    frame->color_trc = AVCOL_TRC_SMPTE2084;
+    expect(av_frame_get_buffer(frame, 32) == 0, "10-bit PQ contrast pattern frame allocated");
+    for (int row = 0; row < frame->height; ++row) {
+        auto *y = reinterpret_cast<uint16_t *>(frame->data[0] + row * frame->linesize[0]);
+        auto *u = reinterpret_cast<uint16_t *>(frame->data[1] + row * frame->linesize[1]);
+        auto *v = reinterpret_cast<uint16_t *>(frame->data[2] + row * frame->linesize[2]);
+        for (int column = 0; column < frame->width; ++column) {
+            const bool hi = ((column / 4) + (row / 4)) % 2 == 0;
+            y[column] = hi ? 840 : 480;
+            u[column] = 512;
+            v[column] = 512;
+        }
+    }
+    output->generation = 1;
+    output->serial = serial;
+    return output;
+}
+
+std::shared_ptr<luma::NativeVideoFrame> singleLayerDoviFrame(uint64_t serial) {
+    auto output = hdrContrastPattern(serial);
+    auto *frame = output->frame.get();
+    size_t metaSize = 0;
+    AVDOVIMetadata *meta = av_dovi_metadata_alloc(&metaSize);
+    AVFrameSideData *sd = av_frame_new_side_data(frame, AV_FRAME_DATA_DOVI_METADATA, metaSize);
+    expect(meta != nullptr && sd != nullptr, "Single-layer AV_FRAME_DATA_DOVI_METADATA allocated");
+    if (meta && sd) {
+        auto *hdr = const_cast<AVDOVIRpuDataHeader *>(av_dovi_get_header(meta));
+        hdr->rpu_type = 2;
+        hdr->rpu_format = 18;
+        hdr->vdr_rpu_profile = 0;
+        hdr->coef_log2_denom = 14;
+        hdr->bl_bit_depth = 10;
+        hdr->vdr_bit_depth = 12;
+        hdr->disable_residual_flag = 1;
+
+        auto *mapping = const_cast<AVDOVIDataMapping *>(av_dovi_get_mapping(meta));
+        mapping->nlq_method_idc = AV_DOVI_NLQ_NONE;
+        for (int c = 0; c < 3; ++c) {
+            auto &curve = mapping->curves[c];
+            curve.num_pivots = 2;
+            curve.pivots[0] = 0;
+            curve.pivots[1] = 1023;
+            curve.mapping_idc[0] = AV_DOVI_MAPPING_POLYNOMIAL;
+            curve.poly_order[0] = 1;
+            curve.poly_coef[0][0] = 0;
+            curve.poly_coef[0][1] = 1 << 14;
+            curve.poly_coef[0][2] = 0;
+        }
+
+        auto *color = const_cast<AVDOVIColorMetadata *>(av_dovi_get_color(meta));
+        color->source_min_pq = 62;
+        color->source_max_pq = 3079;
+        color->ycc_to_rgb_matrix[0] = {1, 1};
+        color->ycc_to_rgb_matrix[4] = {1, 1};
+        color->ycc_to_rgb_matrix[8] = {1, 1};
+        color->rgb_to_lms_matrix[0] = {1, 1};
+        color->rgb_to_lms_matrix[4] = {1, 1};
+        color->rgb_to_lms_matrix[8] = {1, 1};
+        std::memcpy(sd->data, meta, metaSize);
+    }
+    if (meta) av_free(meta);
+    return output;
+}
+
+std::shared_ptr<luma::NativeVideoFrame> hdr10PlusFrame(uint64_t serial) {
+    auto output = hdrContrastPattern(serial);
+    auto *frame = output->frame.get();
+    AVDynamicHDRPlus *dhp = av_dynamic_hdr_plus_create_side_data(frame);
+    expect(dhp != nullptr, "AV_FRAME_DATA_DYNAMIC_HDR_PLUS attached for renderer test");
+    if (dhp) {
+        dhp->application_version = 1;
+        dhp->num_windows = 1;
+        dhp->targeted_system_display_maximum_luminance = {400, 1};
+        auto &p = dhp->params[0];
+        p.maxscl[0] = {1000, 10000};
+        p.maxscl[1] = {1000, 10000};
+        p.maxscl[2] = {1000, 10000};
+        p.average_maxrgb = {250, 10000};
+        p.num_distribution_maxrgb_percentiles = 1;
+        p.distribution_maxrgb[0].percentage = 99;
+        p.distribution_maxrgb[0].percentile = {1000, 10000};
+    }
+    return output;
+}
+
+int maxImageDelta(const QImage &a, const QImage &b) {
+    if (a.size() != b.size()) return -1;
+    int maxDelta = 0;
+    for (int y = 0; y < a.height(); ++y) {
+        for (int x = 0; x < a.width(); ++x) {
+            const auto ca = a.pixelColor(x, y);
+            const auto cb = b.pixelColor(x, y);
+            maxDelta = std::max(maxDelta, std::abs(ca.red() - cb.red()));
+            maxDelta = std::max(maxDelta, std::abs(ca.green() - cb.green()));
+            maxDelta = std::max(maxDelta, std::abs(ca.blue() - cb.blue()));
+        }
+    }
+    return maxDelta;
+}
+
 void verifyPixels(const QImage &image) {
     expect(!image.isNull() && image.size() == QSize(96, 64), "Native rendered image has real dimensions");
     if (image.isNull()) return;
@@ -114,6 +226,54 @@ void exerciseRenderer(luma::NativePlaceboRenderer &renderer, const luma::NativeR
         expect(image.pixelColor(2, 32).red() < 40 && image.pixelColor(93, 32).red() > 200, "HDR tone map retains dark and bright endpoints");
         expect(image.save(directory + QLatin1Char('/') + name + (transfer == AVCOL_TRC_SMPTE2084
             ? QStringLiteral("-pq.png") : QStringLiteral("-hlg.png"))), "HDR pixel evidence saved");
+    }
+    // Contrast recovery (0.0 vs 0.3) + peak detection on patterned 10-bit PQ HDR frame
+    {
+        QImage standardImg;
+        QImage detailImg;
+        snapshot.frame = hdrContrastPattern(10);
+        snapshot.settings.contrastRecovery = 0.0f;
+        snapshot.settings.peakDetection = true;
+        snapshot.settings.mapDovi = true;
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), standardImg),
+               "HDR PQ pattern renders cleanly with peakDetection=true and contrastRecovery=0.0");
+        expect(std::abs(renderer.diagnostics().value(QStringLiteral("contrastRecovery")).toDouble() - 0.0) < 1e-4,
+               "Renderer diagnostics report contrastRecovery=0.0 in standard mode");
+
+        snapshot.settings.contrastRecovery = 0.3f;
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), detailImg),
+               "HDR PQ pattern renders cleanly with peakDetection=true and contrastRecovery=0.3");
+        expect(std::abs(renderer.diagnostics().value(QStringLiteral("contrastRecovery")).toDouble() - 0.3) < 1e-4,
+               "Renderer diagnostics report contrastRecovery=0.3 in detail mode");
+        expect(maxImageDelta(standardImg, detailImg) >= 2,
+               "contrast_recovery=0.3 produces distinct HDR tone-mapped pixels vs contrast_recovery=0.0");
+
+        snapshot.settings.contrastRecovery = 0.0f;
+        ++snapshot.settings.revision;
+    }
+    // Single-layer Dolby Vision metadata with map_dovi = true
+    {
+        QImage doviImg;
+        snapshot.frame = singleLayerDoviFrame(11);
+        snapshot.settings.mapDovi = true;
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), doviImg) && !doviImg.isNull(),
+               "Single-layer Dolby Vision AVFrame renders cleanly with map_dovi=true");
+        if (!renderer.error().isEmpty()) std::cerr << renderer.error().toStdString() << '\n';
+        expect(renderer.diagnostics().value(QStringLiteral("mapDovi")).toBool(),
+               "Renderer diagnostics confirm mapDovi=true was applied");
+    }
+    // HDR10+ dynamic metadata frame
+    {
+        QImage hdrPlusImg;
+        snapshot.frame = hdr10PlusFrame(12);
+        snapshot.settings.peakDetection = true;
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), hdrPlusImg) && !hdrPlusImg.isNull(),
+               "HDR10+ AV_FRAME_DATA_DYNAMIC_HDR_PLUS frame renders cleanly");
+        if (!renderer.error().isEmpty()) std::cerr << renderer.error().toStdString() << '\n';
     }
     snapshot = original;
     expect(renderer.renderToImage(snapshot, QSize(128, 72), image) && image.size() == QSize(128, 72),

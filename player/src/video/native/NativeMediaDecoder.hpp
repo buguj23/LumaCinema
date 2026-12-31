@@ -78,6 +78,8 @@ public:
 
     static QString hwdecPolicyName(HwdecPolicy policy);
     static int selectPixelFormat(const int *formats, bool vaapiEnabled);
+    static bool admitDolbyVisionConfig(const void *data, size_t size, int *profileOut = nullptr, QString *reasonOut = nullptr);
+    static bool inspectFrameHdrSideData(const AVFrame *frame, bool doviSingleLayerAdmitted, QString &hdrFormat, QString *rejectReason = nullptr);
 
     bool open(const MediaOpenRequest &request);
     bool open(const MediaOpenRequest &request, const HwdecOptions &hwdec);

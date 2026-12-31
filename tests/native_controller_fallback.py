@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -35,6 +36,39 @@ def create_video_fixture(directory: Path, name: str = "fallback", duration: floa
         check=True, timeout=30,
     )
     return media, codec, encoder
+
+
+def inject_dvcc_into_mp4(src: Path, dst: Path, profile: int = 7, el_present: int = 1) -> None:
+    """Attach an ISO BMFF dvcC box to an H.264 MP4 sample entry for Dolby Vision fallback testing."""
+    data = src.read_bytes()
+    bits = ((profile & 0x7F) << 9) | ((6 & 0x3F) << 3) | (1 << 2) | ((el_present & 1) << 1) | 1
+    payload = struct.pack(">BBHB", 1, 0, bits, 0) + b"\x00" * 19
+    dvcc = struct.pack(">I4s", 8 + len(payload), b"dvcC") + payload
+
+    def patch_container(buf: bytes, start: int, end: int) -> bytes:
+        out = bytearray()
+        pos = start
+        while pos + 8 <= end:
+            size, box_type = struct.unpack(">I4s", buf[pos:pos + 8])
+            if size < 8 or pos + size > end:
+                out.extend(buf[pos:end])
+                break
+            body = buf[pos + 8:pos + size]
+            if box_type in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+                new_body = patch_container(buf, pos + 8, pos + size)
+                out.extend(struct.pack(">I4s", 8 + len(new_body), box_type) + new_body)
+            elif box_type == b"stsd":
+                new_entries = patch_container(buf, pos + 16, pos + size)
+                out.extend(struct.pack(">I4s", 16 + len(new_entries), box_type) + buf[pos + 8:pos + 16] + new_entries)
+            elif box_type == b"avc1":
+                new_body = body + dvcc
+                out.extend(struct.pack(">I4s", 8 + len(new_body), box_type) + new_body)
+            else:
+                out.extend(buf[pos:pos + size])
+            pos += size
+        return bytes(out)
+
+    dst.write_bytes(patch_container(data, 0, len(data)))
 
 
 def rpc(socket_path: Path, method: str, params: dict | None = None, timeout: float = 4.0) -> dict:
@@ -266,6 +300,29 @@ def main() -> int:
                 else None,
                 "clean settlement after rapid reload mid-fallback", 20)
 
+            # Phase 5: Dolby Vision Profile 7 FEL stream must be rejected by NativeMediaDecoder
+            # and fall back cleanly to mpv with an explicit Profile 7 diagnostic reason.
+            dovi_p7_fallback_reason = ""
+            if codec == "h264":
+                dovi_p7_media = directory / "dovi-p7-fel.mp4"
+                inject_dvcc_into_mp4(short_media, dovi_p7_media, profile=7, el_present=1)
+                call("player_command", {"action": "stop"})
+                call("player_command", {"action": "set_aspect_mode", "mode": "auto"})
+                call("player_command", {"action": "set_speed", "value": 1.0})
+                call("player_command", {"action": "set_native_video_engine", "enabled": True})
+                call("player_command", {"action": "load", "path": str(dovi_p7_media)})
+                p7_recovered = wait_for(mpv_recovered, "mpv fallback for Dolby Vision Profile 7 FEL", 18)
+                wait_for(
+                    lambda: (cur if cur.get("hasVideoFrame") else None)
+                    if (cur := call("player_command", {"action": "status"})) else None,
+                    "mpv rendered frame after Dolby Vision Profile 7 FEL fallback", 10,
+                )
+                dovi_p7_fallback_reason = p7_recovered["pipeline"]["video"]["nativeEngine"].get("fallbackReason", "")
+                if "Profile 7" not in dovi_p7_fallback_reason:
+                    raise AssertionError(
+                        f"Expected Profile 7 fallback reason, got: {p7_recovered['pipeline']['video']['nativeEngine']}"
+                    )
+
             print(json.dumps({
                 "fixtureCodec": codec,
                 "fixtureEncoder": encoder,
@@ -279,6 +336,7 @@ def main() -> int:
                 "fallbackReason": video["nativeEngine"]["fallbackReason"],
                 "dspFallbackReason": dsp_reason,
                 "dspNightModeActive": dsp_status["nightModeEnabled"],
+                "doviP7FallbackReason": dovi_p7_fallback_reason,
                 "shortClipEofReached": eof_state["eofReached"],
                 "rapidReloadSettledPath": settled["status"]["currentPath"],
                 "rapidReloadTransitionPending": settled["pipeline"]["video"]["nativeEngine"]["transitionPending"],
