@@ -300,6 +300,8 @@ add_library(luma-core STATIC
     src/core/SingleInstanceGuard.cpp
     src/core/UrlSanitizer.hpp
     src/core/UrlSanitizer.cpp
+    src/gpu/VulkanWsiProbe.hpp
+    src/gpu/VulkanWsiProbe.cpp
 )
 target_include_directories(luma-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(luma-core PUBLIC LUMA_HAS_NATIVE_PLACEBO=${LUMA_HAS_NATIVE_PLACEBO})

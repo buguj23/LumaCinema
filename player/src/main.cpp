@@ -16,6 +16,7 @@
 #include "display/VideoViewportItem.hpp"
 #include "display/X11DisplayAdapter.hpp"
 #include "gpu/VulkanTelemetry.hpp"
+#include "gpu/VulkanWsiProbe.hpp"
 #include "ipc/HubClient.hpp"
 #include "ipc/MprisService.hpp"
 #include "platform/CapabilityProbe.hpp"
@@ -32,10 +33,12 @@
 #include <QGuiApplication>
 #include <QLocalSocket>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQmlError>
 #include <QQuickGraphicsConfiguration>
+#include <QQuickGraphicsDevice>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QSGRendererInterface>
@@ -314,7 +317,26 @@ int main(int argc, char *argv[]) {
 
     RhiChoice rhiChoice = RhiChoice::Vulkan;
     QString rhiReason = QStringLiteral("default Vulkan");
+    QString rhiFallbackReason;
+    bool explicitVulkan = false;
     VulkanProbeResult vkProbe;
+
+    if (qEnvironmentVariable(luma::SceneGraphErrorFallbackGuard::kRetriedEnvVar).trimmed() == QLatin1String("1")) {
+        rhiFallbackReason = qEnvironmentVariable(luma::SceneGraphErrorFallbackGuard::kReasonEnvVar).trimmed();
+        if (rhiFallbackReason.isEmpty()) {
+            rhiFallbackReason = QStringLiteral("sceneGraphError OpenGL fallback retry");
+        }
+    }
+
+    auto configureOpenGlSurfaceFormat = []() {
+        if (qEnvironmentVariableIntValue("LIBGL_ALWAYS_SOFTWARE") != 1) {
+            QSurfaceFormat glFmt = QSurfaceFormat::defaultFormat();
+            glFmt.setRenderableType(QSurfaceFormat::OpenGL);
+            glFmt.setVersion(4, 5);
+            glFmt.setProfile(QSurfaceFormat::CompatibilityProfile);
+            QSurfaceFormat::setDefaultFormat(glFmt);
+        }
+    };
 
     if (lumaReq == QStringLiteral("software")
         || qsgReq == "software"
@@ -331,13 +353,15 @@ int main(int argc, char *argv[]) {
     } else if (lumaReq == QStringLiteral("opengl") || lumaReq == QStringLiteral("gl")
                || qsgReq == "opengl" || qsgReq == "gl") {
         rhiChoice = RhiChoice::OpenGL;
-        rhiReason = QStringLiteral("requested OpenGL fallback");
+        rhiReason = rhiFallbackReason.isEmpty()
+                        ? QStringLiteral("requested OpenGL fallback")
+                        : rhiFallbackReason;
         if (qtQuickReq == "software") {
             qunsetenv("QT_QUICK_BACKEND");
             qputenv("LIBGL_ALWAYS_SOFTWARE", "1");
         }
     } else {
-        const bool explicitVulkan = (lumaReq == QStringLiteral("vulkan") || qsgReq == "vulkan");
+        explicitVulkan = (lumaReq == QStringLiteral("vulkan") || qsgReq == "vulkan");
         vkProbe = probeVulkanDevices();
         const bool canUseVulkan = explicitVulkan ? vkProbe.anyPhysicalDevice : vkProbe.hardwareExternalMem;
         if (!canUseVulkan) {
@@ -345,6 +369,7 @@ int main(int argc, char *argv[]) {
             rhiReason = vkProbe.anyPhysicalDevice
                             ? QStringLiteral("auto-fallback (no hardware Vulkan GPU with VK_KHR_external_memory_fd)")
                             : QStringLiteral("auto-fallback (no Vulkan physical devices found)");
+            rhiFallbackReason = rhiReason;
             qWarning().noquote()
                 << "[LumaCinema] Vulkan RHI unavailable (" << rhiReason
                 << "); falling back cleanly to OpenGL RHI backend.";
@@ -356,13 +381,7 @@ int main(int argc, char *argv[]) {
         qputenv("QT_QUICK_BACKEND", "software");
     } else if (rhiChoice == RhiChoice::OpenGL) {
         qputenv("QSG_RHI_BACKEND", "opengl");
-        if (qEnvironmentVariableIntValue("LIBGL_ALWAYS_SOFTWARE") != 1) {
-            QSurfaceFormat glFmt = QSurfaceFormat::defaultFormat();
-            glFmt.setRenderableType(QSurfaceFormat::OpenGL);
-            glFmt.setVersion(4, 5);
-            glFmt.setProfile(QSurfaceFormat::CompatibilityProfile);
-            QSurfaceFormat::setDefaultFormat(glFmt);
-        }
+        configureOpenGlSurfaceFormat();
     }
 
     QGuiApplication app(argc, argv);
@@ -370,6 +389,25 @@ int main(int argc, char *argv[]) {
 #ifdef Q_OS_UNIX
     UnixSignalGuard unixSignalGuard(app);
 #endif
+    if (rhiChoice == RhiChoice::Vulkan) {
+        // Validate real WSI surface presentation (VK_KHR_swapchain, surface support,
+        // formats, present modes, capabilities) before locking QSGRendererInterface::Vulkan.
+        // Applies to both automatic and explicit Vulkan requests; skips on headless/offscreen QPA.
+        const luma::VulkanWsiEvaluation wsiEval = luma::probeVulkanWsi(app.platformName(), explicitVulkan);
+        if (!wsiEval.usable) {
+            rhiChoice = RhiChoice::OpenGL;
+            rhiReason = wsiEval.reason;
+            rhiFallbackReason = wsiEval.reason;
+            qputenv("QSG_RHI_BACKEND", "opengl");
+            configureOpenGlSurfaceFormat();
+            qWarning().noquote()
+                << "[LumaCinema] Vulkan WSI validation rejected (" << rhiReason
+                << "); falling back cleanly to OpenGL RHI backend.";
+        } else {
+            vkProbe.candidateInteropExtensions = wsiEval.candidateInteropExtensions;
+            vkProbe.hardwareExternalMem = vkProbe.hardwareExternalMem || wsiEval.hardwareExternalMem;
+        }
+    }
     if (rhiChoice == RhiChoice::Vulkan) {
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
     } else if (rhiChoice == RhiChoice::OpenGL) {
@@ -662,11 +700,34 @@ int main(int argc, char *argv[]) {
                 gfxCfg.setDeviceExtensions(exts);
                 win->setGraphicsConfiguration(gfxCfg);
 #if LUMA_HAS_NATIVE_PLACEBO
-                if (nativeVulkanContext && !nativeVulkanContext->prepareForWindow(win, exts))
-                    qWarning().noquote() << "[LumaCinema] Native Vulkan startup unavailable:" << nativeVulkanContext->error();
+                if (nativeVulkanContext && !nativeVulkanContext->prepareForWindow(win, exts)) {
+                    const QString nativeErr = nativeVulkanContext->error();
+                    win->destroy();
+                    win->setVulkanInstance(nullptr);
+                    win->setGraphicsDevice(QQuickGraphicsDevice());
+                    nativeVulkanContext.reset();
+                    player.setNativeVideoVulkanContext(nullptr);
+                    rhiChoice = RhiChoice::OpenGL;
+                    rhiReason = QStringLiteral("NativeVulkanContext::prepareForWindow failed: %1").arg(nativeErr);
+                    rhiFallbackReason = rhiReason;
+                    qputenv("QSG_RHI_BACKEND", "opengl");
+                    configureOpenGlSurfaceFormat();
+                    QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+                    win->setSurfaceType(QSurface::OpenGLSurface);
+                    if (qEnvironmentVariableIntValue("LIBGL_ALWAYS_SOFTWARE") != 1) {
+                        win->setFormat(QSurfaceFormat::defaultFormat());
+                    }
+                    qWarning().noquote()
+                        << "[LumaCinema] Native Vulkan startup unavailable (" << nativeErr
+                        << "); falling back cleanly to OpenGL RHI backend.";
+                }
 #endif
-                qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: Vulkan; device extensions:"
-                                  << exts.join(", ");
+                if (rhiChoice == RhiChoice::Vulkan) {
+                    qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: Vulkan; device extensions:"
+                                      << exts.join(", ");
+                } else {
+                    qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: OpenGL (" << rhiReason << ")";
+                }
             } else if (rhiChoice == RhiChoice::OpenGL) {
                 qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: OpenGL (" << rhiReason << ")";
             } else {
@@ -715,6 +776,64 @@ int main(int argc, char *argv[]) {
                 win->setProperty("currentRoute", QStringLiteral("player"));
             }
 
+            // Guard late Vulkan swapchain / scene graph creation failures with a single-retry OpenGL fallback.
+            auto sgErrorRetryTriggered = std::make_shared<bool>(false);
+            QObject::connect(win, &QQuickWindow::sceneGraphError, &app,
+                             [&rhiChoice, &rhiFallbackReason, &instanceGuard, &app, win, selfTestMode,
+                              sgErrorRetryTriggered](QQuickWindow::SceneGraphError error, const QString &message) {
+                                 const QString errReason = QStringLiteral("sceneGraphError(%1): %2")
+                                                               .arg(static_cast<int>(error))
+                                                               .arg(message.trimmed());
+                                 rhiFallbackReason = errReason;
+                                 qWarning().noquote() << "[LumaCinema] Qt Quick sceneGraphError:" << errReason;
+                                 const QString envRetried =
+                                     qEnvironmentVariable(luma::SceneGraphErrorFallbackGuard::kRetriedEnvVar);
+                                 if (!luma::SceneGraphErrorFallbackGuard::shouldRetryWithOpenGl(
+                                         rhiChoice == RhiChoice::Vulkan, *sgErrorRetryTriggered, envRetried)) {
+                                     qCritical().noquote()
+                                         << "[LumaCinema] OpenGL fallback retry suppressed (already retried or non-Vulkan backend); exiting cleanly.";
+                                     QCoreApplication::exit(selfTestMode ? 1 : -1);
+                                     return;
+                                 }
+                                 *sgErrorRetryTriggered = true;
+                                 instanceGuard.releasePrimary();
+                                 win->hide();
+                                 const QString program = QCoreApplication::applicationFilePath();
+                                 const QStringList args = QCoreApplication::arguments().mid(1);
+                                 const QProcessEnvironment retryEnv =
+                                     luma::SceneGraphErrorFallbackGuard::buildRetryEnvironment(
+                                         QProcessEnvironment::systemEnvironment(), errReason);
+                                 qWarning().noquote()
+                                     << "[LumaCinema] Retrying once with OpenGL RHI fallback after sceneGraphError.";
+                                 if (selfTestMode) {
+                                     auto *retryProc = new QProcess(&app);
+                                     retryProc->setProgram(program);
+                                     retryProc->setArguments(args);
+                                     retryProc->setProcessEnvironment(retryEnv);
+                                     retryProc->setProcessChannelMode(QProcess::ForwardedChannels);
+                                     QObject::connect(retryProc,
+                                                      qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                                                      &app, [](int code, QProcess::ExitStatus status) {
+                                                          QCoreApplication::exit(status == QProcess::NormalExit ? code : 1);
+                                                      });
+                                     QObject::connect(retryProc, &QProcess::errorOccurred, &app,
+                                                      [](QProcess::ProcessError) { QCoreApplication::exit(1); });
+                                     retryProc->start();
+                                 } else {
+                                     QProcess retryProc;
+                                     retryProc.setProgram(program);
+                                     retryProc.setArguments(args);
+                                     retryProc.setProcessEnvironment(retryEnv);
+                                     if (!retryProc.startDetached()) {
+                                         qCritical().noquote()
+                                             << "[LumaCinema] Failed to launch OpenGL fallback retry process.";
+                                         QCoreApplication::exit(-1);
+                                         return;
+                                     }
+                                     QCoreApplication::exit(0);
+                                 }
+                             });
+
             // LNX-19: Main.qml starts with visible: false so QQuickWindow::setGraphicsConfiguration()
             // and all window bridges are installed strictly BEFORE the first show() call.
             win->show();
@@ -746,6 +865,7 @@ int main(int argc, char *argv[]) {
         } else {
             rep.system.gpu.rhiBackend = QStringLiteral("software");
         }
+        rep.system.gpu.rhiFallbackReason = rhiFallbackReason;
         return rep;
     };
 
