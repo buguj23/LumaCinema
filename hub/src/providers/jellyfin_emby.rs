@@ -7,6 +7,459 @@ use crate::providers::{
     PlaybackReport, RemoteEntry, client_for_url, format_http_status_err, format_reqwest_error,
     read_body_bounded,
 };
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+const BROWSE_PAGE_SIZE: usize = 200;
+const BROWSE_MAX_ITEMS: usize = 2000;
+const BROWSE_MAX_CONCURRENT_PAGES: usize = 4;
+const USER_ID_CACHE_MAX_ENTRIES: usize = 64;
+const USER_ID_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct UserIdCacheKey {
+    normalized_base_url: String,
+    username: String,
+    secret_digest: [u8; 32],
+}
+
+struct CachedUserId {
+    user_id: String,
+    inserted_at: Instant,
+    last_used_at: Instant,
+}
+
+struct UserIdCache {
+    entries: HashMap<UserIdCacheKey, CachedUserId>,
+    max_entries: usize,
+    ttl: Duration,
+}
+
+impl UserIdCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            ttl,
+        }
+    }
+
+    fn get(&mut self, key: &UserIdCacheKey, now: Instant) -> Option<String> {
+        let is_expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now.saturating_duration_since(entry.inserted_at) >= self.ttl);
+        if is_expired {
+            self.entries.remove(key);
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used_at = now;
+        Some(entry.user_id.clone())
+    }
+
+    fn insert(&mut self, key: UserIdCacheKey, user_id: String, now: Instant) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.user_id = user_id;
+            existing.inserted_at = now;
+            existing.last_used_at = now;
+            return;
+        }
+        if self.entries.len() >= self.max_entries {
+            self.entries
+                .retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < self.ttl);
+        }
+        while self.entries.len() >= self.max_entries {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_at)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                self.entries.remove(&k);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(
+            key,
+            CachedUserId {
+                user_id,
+                inserted_at: now,
+                last_used_at: now,
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &UserIdCacheKey) {
+        self.entries.remove(key);
+    }
+}
+
+fn secret_cache_key_seed() -> &'static [u8; 32] {
+    static SEED: OnceLock<[u8; 32]> = OnceLock::new();
+    SEED.get_or_init(|| {
+        let mut seed = [0u8; 32];
+        if getrandom::fill(&mut seed).is_err() {
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            for chunk in seed.chunks_exact_mut(8) {
+                let mut h = RandomState::new().build_hasher();
+                h.write_u8(0xA5);
+                chunk.copy_from_slice(&h.finish().to_le_bytes());
+            }
+        }
+        seed
+    })
+}
+
+fn hash_secret_keyed(secret: &str) -> [u8; 32] {
+    let seed = secret_cache_key_seed();
+    let mut input = Vec::with_capacity(seed.len() + 8 + secret.len());
+    input.extend_from_slice(seed);
+    input.extend_from_slice(&(secret.len() as u64).to_le_bytes());
+    input.extend_from_slice(secret.as_bytes());
+    crate::keyring::sha256(&input)
+}
+
+fn normalize_cache_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        parsed.as_str().trim_end_matches('/').to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_user_id_cache_key(base: &str, username: &str, secret: &str) -> UserIdCacheKey {
+    UserIdCacheKey {
+        normalized_base_url: normalize_cache_base_url(base),
+        username: username.trim().to_string(),
+        secret_digest: hash_secret_keyed(secret),
+    }
+}
+
+fn global_user_id_cache() -> &'static Mutex<UserIdCache> {
+    static CACHE: OnceLock<Mutex<UserIdCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(UserIdCache::new(
+            USER_ID_CACHE_MAX_ENTRIES,
+            USER_ID_CACHE_TTL,
+        ))
+    })
+}
+
+fn cached_user_id_get(key: &UserIdCacheKey) -> Option<String> {
+    let mut guard = global_user_id_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(key, Instant::now())
+}
+
+fn cached_user_id_insert(key: UserIdCacheKey, user_id: String) {
+    let mut guard = global_user_id_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, user_id, Instant::now());
+}
+
+fn cached_user_id_remove(key: &UserIdCacheKey) {
+    let mut guard = global_user_id_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(key);
+}
+
+enum PageFetchError {
+    AuthRejected(reqwest::StatusCode),
+    Other(String),
+}
+
+impl PageFetchError {
+    fn into_message(self) -> String {
+        match self {
+            PageFetchError::AuthRejected(status) => format!("Jellyfin/Emby HTTP {status}"),
+            PageFetchError::Other(msg) => msg,
+        }
+    }
+}
+
+struct ItemsPage {
+    start_index: usize,
+    total_records: usize,
+    item_count: usize,
+    entries: Vec<RemoteEntry>,
+}
+
+fn map_jellyfin_item(
+    item: &serde_json::Value,
+    base: &str,
+    source_id: i64,
+    headers: &[String],
+) -> RemoteEntry {
+    let id = item.get("Id").and_then(|v| v.as_str()).unwrap_or("");
+    let name = item
+        .get("Name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Untitled");
+    let item_type = item.get("Type").and_then(|v| v.as_str()).unwrap_or("");
+    let is_folder = item
+        .get("IsFolder")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || matches!(
+            item_type,
+            "BoxSet" | "MusicAlbum" | "Folder" | "CollectionFolder" | "Series" | "Season"
+        );
+    let enc_id = urlencoding::encode(id);
+    let play_url = if is_folder || id.is_empty() {
+        String::new()
+    } else if item_type == "Audio" {
+        format!("{base}/Audio/{enc_id}/stream?static=true")
+    } else {
+        format!("{base}/Videos/{enc_id}/stream?static=true")
+    };
+    let size_bytes = item
+        .get("MediaSources")
+        .and_then(|ms| ms.as_array())
+        .and_then(|a| a.first())
+        .and_then(|s| s.get("Size"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let duration_sec = item
+        .get("RunTimeTicks")
+        .and_then(|v| v.as_u64())
+        .map(|t| (t as f64) / 10_000_000.0)
+        .unwrap_or(0.0);
+    let primary_tag = item
+        .get("ImageTags")
+        .and_then(|t| t.get("Primary"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let poster_url = if !primary_tag.is_empty() && !id.is_empty() {
+        format!(
+            "{base}/Items/{enc_id}/Images/Primary?fillWidth=320&quality=88&tag={}",
+            urlencoding::encode(primary_tag)
+        )
+    } else {
+        String::new()
+    };
+    RemoteEntry {
+        name: name.to_string(),
+        path: id.to_string(),
+        play_url,
+        http_headers: if is_folder {
+            Vec::new()
+        } else {
+            headers.to_vec()
+        },
+        source_id,
+        is_dir: is_folder,
+        size_bytes,
+        duration_sec,
+        poster_url,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_items_page(
+    client: &'static reqwest::Client,
+    base: &str,
+    user_q: &str,
+    parent_q: &str,
+    auth_header: &str,
+    headers: &[String],
+    source_id: i64,
+    start_index: usize,
+    page_size: usize,
+) -> Result<ItemsPage, PageFetchError> {
+    let endpoint = format!(
+        "{base}/Items?Recursive=false&Fields=MediaSources,PrimaryImageAspectRatio&IncludeItemTypes=Folder,CollectionFolder,BoxSet,Movie,Series,Season,Episode,MusicAlbum,Audio{user_q}{parent_q}&StartIndex={start_index}&Limit={page_size}"
+    );
+    let resp = client
+        .get(&endpoint)
+        .header("Authorization", auth_header)
+        .send()
+        .await
+        .map_err(|e| PageFetchError::Other(format_reqwest_error(e)))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(PageFetchError::AuthRejected(status));
+        }
+        return Err(PageFetchError::Other(format!(
+            "Jellyfin/Emby HTTP {status}"
+        )));
+    }
+    let bytes = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES)
+        .await
+        .map_err(PageFetchError::Other)?;
+    let json: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| PageFetchError::Other(e.to_string()))?;
+    let total_records = json
+        .get("TotalRecordCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let Some(arr) = json.get("Items").and_then(|v| v.as_array()) else {
+        return Ok(ItemsPage {
+            start_index,
+            total_records,
+            item_count: 0,
+            entries: Vec::new(),
+        });
+    };
+    let mut entries = Vec::with_capacity(arr.len());
+    for item in arr {
+        entries.push(map_jellyfin_item(item, base, source_id, headers));
+    }
+    Ok(ItemsPage {
+        start_index,
+        total_records,
+        item_count: arr.len(),
+        entries,
+    })
+}
+
+async fn browse_items_with_user_id(
+    client: &'static reqwest::Client,
+    base: &str,
+    user_id: Option<&str>,
+    parent_q: &str,
+    auth_header: &str,
+    headers: &[String],
+    source_id: i64,
+) -> Result<Vec<RemoteEntry>, PageFetchError> {
+    let user_q = match user_id {
+        Some(uid) => format!("&userId={}", urlencoding::encode(uid)),
+        None => String::new(),
+    };
+
+    let page1 = fetch_items_page(
+        client,
+        base,
+        &user_q,
+        parent_q,
+        auth_header,
+        headers,
+        source_id,
+        0,
+        BROWSE_PAGE_SIZE,
+    )
+    .await?;
+
+    if page1.item_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut out = page1.entries;
+    let fetched = page1.item_count;
+
+    if page1.item_count >= BROWSE_PAGE_SIZE
+        && fetched < BROWSE_MAX_ITEMS
+        && !(page1.total_records > 0 && fetched >= page1.total_records)
+    {
+        if page1.total_records > fetched {
+            let target = page1.total_records.min(BROWSE_MAX_ITEMS);
+            let semaphore = Arc::new(Semaphore::new(BROWSE_MAX_CONCURRENT_PAGES));
+            let base_arc: Arc<str> = Arc::from(base);
+            let user_q_arc: Arc<str> = Arc::from(user_q.as_str());
+            let parent_q_arc: Arc<str> = Arc::from(parent_q);
+            let auth_arc: Arc<str> = Arc::from(auth_header);
+            let headers_arc = Arc::new(headers.to_vec());
+
+            let mut join_set: JoinSet<Result<ItemsPage, PageFetchError>> = JoinSet::new();
+            let mut offset = fetched;
+            while offset < target {
+                let sem = Arc::clone(&semaphore);
+                let base_c = Arc::clone(&base_arc);
+                let user_q_c = Arc::clone(&user_q_arc);
+                let parent_q_c = Arc::clone(&parent_q_arc);
+                let auth_c = Arc::clone(&auth_arc);
+                let headers_c = Arc::clone(&headers_arc);
+                join_set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.map_err(|_| {
+                        PageFetchError::Other("Jellyfin/Emby 并发分页信号量已关闭".to_string())
+                    })?;
+                    fetch_items_page(
+                        client,
+                        &base_c,
+                        &user_q_c,
+                        &parent_q_c,
+                        &auth_c,
+                        &headers_c,
+                        source_id,
+                        offset,
+                        BROWSE_PAGE_SIZE,
+                    )
+                    .await
+                });
+                offset += BROWSE_PAGE_SIZE;
+            }
+
+            let mut remaining_pages: Vec<ItemsPage> = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok(Ok(page)) => remaining_pages.push(page),
+                    Ok(Err(err)) => {
+                        join_set.abort_all();
+                        return Err(err);
+                    }
+                    Err(join_err) => {
+                        join_set.abort_all();
+                        return Err(PageFetchError::Other(format!(
+                            "Jellyfin/Emby 并发分页任务异常: {join_err}"
+                        )));
+                    }
+                }
+            }
+
+            remaining_pages.sort_by_key(|p| p.start_index);
+            for page in remaining_pages {
+                out.extend(page.entries);
+            }
+        } else {
+            // Fallback to sequential pagination when TotalRecordCount is missing or 0 on page 1.
+            let mut start_index = fetched;
+            while start_index < BROWSE_MAX_ITEMS {
+                let page = fetch_items_page(
+                    client,
+                    base,
+                    &user_q,
+                    parent_q,
+                    auth_header,
+                    headers,
+                    source_id,
+                    start_index,
+                    BROWSE_PAGE_SIZE,
+                )
+                .await?;
+                if page.item_count == 0 {
+                    break;
+                }
+                out.extend(page.entries);
+                start_index += page.item_count;
+                if page.item_count < BROWSE_PAGE_SIZE
+                    || (page.total_records > 0 && start_index >= page.total_records)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(out)
+}
 
 pub struct JellyfinEmbyProvider {
     pub kind: &'static str,
@@ -152,128 +605,60 @@ impl MediaProvider for JellyfinEmbyProvider {
             }
             let base = src.url.trim_end_matches('/');
             let client = client_for_url(base);
-            let user_id = discover_jellyfin_user_id(client, base, &src.secret, &src.username).await;
             let parent_q = if subpath.trim().is_empty() {
                 String::new()
             } else {
                 format!("&ParentId={}", urlencoding::encode(subpath.trim()))
             };
-
+            let auth_header = jellyfin_auth_header_value(&src.secret);
             let headers = jellyfin_auth_headers(&src.secret);
-            let mut out = Vec::new();
-            let page_size: usize = 200;
-            let max_items: usize = 2000;
-            let mut start_index: usize = 0;
+            let cache_key = build_user_id_cache_key(base, &src.username, &src.secret);
 
-            while start_index < max_items {
-                let user_q = match &user_id {
-                    Some(uid) => format!("&userId={}", urlencoding::encode(uid)),
-                    None => String::new(),
-                };
-                let endpoint = format!(
-                    "{base}/Items?Recursive=false&Fields=MediaSources,PrimaryImageAspectRatio&IncludeItemTypes=Folder,CollectionFolder,BoxSet,Movie,Series,Season,Episode,MusicAlbum,Audio{user_q}{parent_q}&StartIndex={start_index}&Limit={page_size}"
-                );
-                let resp = client
-                    .get(&endpoint)
-                    .header("Authorization", jellyfin_auth_header_value(&src.secret))
-                    .send()
+            let (user_id, used_cached_user_id) = match cached_user_id_get(&cache_key) {
+                Some(uid) => (Some(uid), true),
+                None => {
+                    let discovered =
+                        discover_jellyfin_user_id(client, base, &src.secret, &src.username).await;
+                    if let Some(ref uid) = discovered {
+                        cached_user_id_insert(cache_key.clone(), uid.clone());
+                    }
+                    (discovered, false)
+                }
+            };
+
+            match browse_items_with_user_id(
+                client,
+                base,
+                user_id.as_deref(),
+                &parent_q,
+                &auth_header,
+                &headers,
+                src.id,
+            )
+            .await
+            {
+                Ok(entries) => Ok(entries),
+                Err(PageFetchError::AuthRejected(_)) if used_cached_user_id => {
+                    cached_user_id_remove(&cache_key);
+                    let fresh_user_id =
+                        discover_jellyfin_user_id(client, base, &src.secret, &src.username).await;
+                    if let Some(ref uid) = fresh_user_id {
+                        cached_user_id_insert(cache_key, uid.clone());
+                    }
+                    browse_items_with_user_id(
+                        client,
+                        base,
+                        fresh_user_id.as_deref(),
+                        &parent_q,
+                        &auth_header,
+                        &headers,
+                        src.id,
+                    )
                     .await
-                    .map_err(format_reqwest_error)?;
-                if !resp.status().is_success() {
-                    return Err(format!("Jellyfin/Emby HTTP {}", resp.status()));
+                    .map_err(PageFetchError::into_message)
                 }
-                let bytes = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await?;
-                let json: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-                let total_records = json
-                    .get("TotalRecordCount")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
-                let arr = match json.get("Items").and_then(|v| v.as_array()) {
-                    Some(a) if !a.is_empty() => a,
-                    _ => break,
-                };
-                for item in arr {
-                    let id = item.get("Id").and_then(|v| v.as_str()).unwrap_or("");
-                    let name = item
-                        .get("Name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Untitled");
-                    let item_type = item.get("Type").and_then(|v| v.as_str()).unwrap_or("");
-                    let is_folder = item
-                        .get("IsFolder")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                        || matches!(
-                            item_type,
-                            "BoxSet"
-                                | "MusicAlbum"
-                                | "Folder"
-                                | "CollectionFolder"
-                                | "Series"
-                                | "Season"
-                        );
-                    let enc_id = urlencoding::encode(id);
-                    let play_url = if is_folder || id.is_empty() {
-                        String::new()
-                    } else if item_type == "Audio" {
-                        format!("{base}/Audio/{enc_id}/stream?static=true")
-                    } else {
-                        format!("{base}/Videos/{enc_id}/stream?static=true")
-                    };
-                    let size_bytes = item
-                        .get("MediaSources")
-                        .and_then(|ms| ms.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|s| s.get("Size"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let duration_sec = item
-                        .get("RunTimeTicks")
-                        .and_then(|v| v.as_u64())
-                        .map(|t| (t as f64) / 10_000_000.0)
-                        .unwrap_or(0.0);
-                    let primary_tag = item
-                        .get("ImageTags")
-                        .and_then(|t| t.get("Primary"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let poster_url = if !primary_tag.is_empty() && !id.is_empty() {
-                        format!(
-                            "{base}/Items/{enc_id}/Images/Primary?fillWidth=320&quality=88&tag={}",
-                            urlencoding::encode(primary_tag)
-                        )
-                    } else {
-                        String::new()
-                    };
-                    out.push(RemoteEntry {
-                        name: name.to_string(),
-                        path: id.to_string(),
-                        play_url,
-                        http_headers: if is_folder {
-                            Vec::new()
-                        } else {
-                            headers.clone()
-                        },
-                        source_id: src.id,
-                        is_dir: is_folder,
-                        size_bytes,
-                        duration_sec,
-                        poster_url,
-                    });
-                }
-                start_index += arr.len();
-                if arr.len() < page_size || (total_records > 0 && start_index >= total_records) {
-                    break;
-                }
+                Err(err) => Err(err.into_message()),
             }
-
-            out.sort_by(|a, b| {
-                b.is_dir
-                    .cmp(&a.is_dir)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
-            Ok(out)
         })
     }
 
@@ -926,6 +1311,752 @@ mod tests {
         let stop_json: serde_json::Value = serde_json::from_str(stop_body).unwrap();
         assert_eq!(stop_json["ItemId"], "ep-101");
         assert_eq!(stop_json["PositionTicks"], 35_900_000_000u64);
+
+        srv.abort();
+    }
+
+    fn parse_query_param(path: &str, key: &str) -> Option<String> {
+        let (_, query) = path.split_once('?')?;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == key
+            {
+                return Some(
+                    urlencoding::decode(v)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| v.to_string()),
+                );
+            }
+        }
+        None
+    }
+
+    fn make_synthetic_item_json(idx: usize) -> serde_json::Value {
+        let is_folder = idx % 7 == 0;
+        let item_type = if is_folder {
+            "Folder"
+        } else if idx % 5 == 0 {
+            "Audio"
+        } else {
+            "Movie"
+        };
+        // Intentionally include duplicate names across pages to verify stable sort parity.
+        let name = if idx % 50 == 0 {
+            "Shared Title".to_string()
+        } else {
+            format!("Item-{:04}", (idx * 37) % 1009)
+        };
+        serde_json::json!({
+            "Id": format!("id-{idx:04}"),
+            "Name": name,
+            "Type": item_type,
+            "IsFolder": is_folder,
+            "RunTimeTicks": ((idx as u64) + 1) * 10_000_000,
+            "MediaSources": [{"Size": ((idx as u64) + 1) * 1024}],
+            "ImageTags": {"Primary": format!("tag-{idx}")}
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn entry_snapshot(
+        entries: &[RemoteEntry],
+    ) -> Vec<(
+        String,
+        String,
+        String,
+        Vec<String>,
+        i64,
+        bool,
+        u64,
+        u64,
+        String,
+    )> {
+        entries
+            .iter()
+            .map(|e| {
+                (
+                    e.name.clone(),
+                    e.path.clone(),
+                    e.play_url.clone(),
+                    e.http_headers.clone(),
+                    e.source_id,
+                    e.is_dir,
+                    e.size_bytes,
+                    e.duration_sec.to_bits(),
+                    e.poster_url.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn user_id_cache_evicts_on_ttl_and_max_capacity() {
+        let mut cache = UserIdCache::new(2, Duration::from_secs(60));
+        let t0 = Instant::now();
+        let k1 = build_user_id_cache_key("http://host1:8096/", "alice", "secret-a");
+        let k2 = build_user_id_cache_key("http://host2:8096", "bob", "secret-b");
+        let k3 = build_user_id_cache_key("http://host3:8096", "carol", "secret-c");
+
+        cache.insert(k1.clone(), "u1".into(), t0);
+        cache.insert(k2.clone(), "u2".into(), t0 + Duration::from_secs(1));
+
+        // Touch k1 so k2 becomes least-recently-used.
+        assert_eq!(
+            cache.get(&k1, t0 + Duration::from_secs(5)),
+            Some("u1".into())
+        );
+
+        // Inserting k3 at max capacity should evict k2 (LRU), keeping k1 and k3.
+        cache.insert(k3.clone(), "u3".into(), t0 + Duration::from_secs(10));
+        assert_eq!(
+            cache.get(&k1, t0 + Duration::from_secs(11)),
+            Some("u1".into())
+        );
+        assert_eq!(cache.get(&k2, t0 + Duration::from_secs(11)), None);
+        assert_eq!(
+            cache.get(&k3, t0 + Duration::from_secs(11)),
+            Some("u3".into())
+        );
+
+        // After TTL elapses for k1, it expires while k3 is still valid.
+        assert_eq!(cache.get(&k1, t0 + Duration::from_secs(61)), None);
+        assert_eq!(
+            cache.get(&k3, t0 + Duration::from_secs(61)),
+            Some("u3".into())
+        );
+
+        // After TTL elapses for k3, it expires too.
+        assert_eq!(cache.get(&k3, t0 + Duration::from_secs(71)), None);
+    }
+
+    #[tokio::test]
+    async fn user_id_cache_reuses_entry_and_misses_on_credential_or_url_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let user_discovery_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&user_discovery_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    let resp_body = if path.ends_with("/Users/Me") {
+                        let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        format!(r#"{{"Id":"user-{n}","Name":"viewer"}}"#)
+                    } else if path.contains("/Items?") {
+                        r#"{"TotalRecordCount":1,"Items":[{"Id":"m-1","Name":"Movie 1","Type":"Movie","IsFolder":false}]}"#
+                            .to_string()
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let src = sample_jellyfin_source("jellyfin", base.clone(), "CacheSecret-1");
+
+        // Two consecutive browse calls for the same source: only 1 discovery request.
+        let entries1 = browse_source(&src, "").await.unwrap();
+        let entries2 = browse_source(&src, "").await.unwrap();
+        assert_eq!(entries1.len(), 1);
+        assert_eq!(entries2.len(), 1);
+        assert_eq!(
+            user_discovery_hits.load(Ordering::SeqCst),
+            1,
+            "Expected second browse call to reuse cached user ID"
+        );
+
+        // Trailing slash normalization hits the same cache entry.
+        let mut same_url_slash = src.clone();
+        same_url_slash.url = format!("{base}/");
+        browse_source(&same_url_slash, "").await.unwrap();
+        assert_eq!(user_discovery_hits.load(Ordering::SeqCst), 1);
+
+        // Changing secret misses cache.
+        let mut diff_secret = src.clone();
+        diff_secret.secret = "CacheSecret-2".into();
+        browse_source(&diff_secret, "").await.unwrap();
+        assert_eq!(user_discovery_hits.load(Ordering::SeqCst), 2);
+
+        // Changing username misses cache.
+        let mut diff_user = src.clone();
+        diff_user.username = "other-viewer".into();
+        browse_source(&diff_user, "").await.unwrap();
+        assert_eq!(user_discovery_hits.load(Ordering::SeqCst), 3);
+
+        // Changing URL path misses cache.
+        let mut diff_url = src.clone();
+        diff_url.url = format!("{base}/emby");
+        browse_source(&diff_url, "").await.unwrap();
+        assert_eq!(user_discovery_hits.load(Ordering::SeqCst), 4);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn browse_invalidates_cached_user_id_and_retries_once_on_401_and_403() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for reject_status in [401u16, 403u16] {
+            let discovery_calls = Arc::new(AtomicUsize::new(0));
+            let items_calls = Arc::new(AtomicUsize::new(0));
+            let disc_c = Arc::clone(&discovery_calls);
+            let items_c = Arc::clone(&items_calls);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let disc = Arc::clone(&disc_c);
+                    let items = Arc::clone(&items_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let raw = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = raw.lines().next().unwrap_or("");
+                        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                        if path == "/Users/Me" {
+                            let n = disc.fetch_add(1, Ordering::SeqCst) + 1;
+                            let uid = if n == 1 { "stale-uid" } else { "fresh-uid" };
+                            let body = format!(r#"{{"Id":"{uid}","Name":"viewer"}}"#);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+
+                        if path.starts_with("/Items?") {
+                            let call_num = items.fetch_add(1, Ordering::SeqCst) + 1;
+                            let uid = parse_query_param(path, "userId").unwrap_or_default();
+                            // First browse warms cache with stale-uid (call 1 succeeds).
+                            // Second browse uses cached stale-uid -> server returns 401/403 (call 2).
+                            // Retry uses fresh-uid -> server returns 200 (call 3).
+                            // Third browse uses cached fresh-uid -> server rejects with 401/403 (call 4),
+                            // retry also fails with 401/403 (call 5) to verify single-retry cap.
+                            if call_num == 2 || call_num >= 4 {
+                                let status_line = if reject_status == 401 {
+                                    "401 Unauthorized"
+                                } else {
+                                    "403 Forbidden"
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                            let body = format!(
+                                r#"{{"TotalRecordCount":1,"Items":[{{"Id":"item-{uid}","Name":"Recovered","Type":"Movie","IsFolder":false}}]}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            let base = format!("http://{addr}");
+            let src = sample_jellyfin_source("jellyfin", base, "AuthRetrySecret");
+
+            // 1. Warm cache with stale-uid.
+            let first = browse_source(&src, "").await.unwrap();
+            assert_eq!(first[0].path, "item-stale-uid");
+            assert_eq!(discovery_calls.load(Ordering::SeqCst), 1);
+
+            // 2. Cached stale-uid triggers 401/403 -> evicts cache, rediscovers fresh-uid once, retries and succeeds.
+            let recovered = browse_source(&src, "").await.unwrap();
+            assert_eq!(recovered[0].path, "item-fresh-uid");
+            assert_eq!(discovery_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(items_calls.load(Ordering::SeqCst), 3);
+
+            // 3. Persistent 401/403 only retries once and surfaces formatted HTTP error.
+            let err = browse_source(&src, "").await.unwrap_err();
+            assert!(
+                err.contains(&format!("Jellyfin/Emby HTTP {reject_status}")),
+                "unexpected error: {err}"
+            );
+            assert_eq!(discovery_calls.load(Ordering::SeqCst), 3);
+            assert_eq!(items_calls.load(Ordering::SeqCst), 5);
+
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn browse_fetches_remaining_pages_in_parallel_with_bounded_concurrency_and_exact_parity()
+    {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let total_items = 1000usize;
+        let all_items: Arc<Vec<serde_json::Value>> =
+            Arc::new((0..total_items).map(make_synthetic_item_json).collect());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let page1_done = Arc::new(AtomicBool::new(false));
+        let later_page_started_before_page1_done = Arc::new(AtomicBool::new(false));
+
+        let items_c = Arc::clone(&all_items);
+        let in_flight_c = Arc::clone(&in_flight);
+        let peak_c = Arc::clone(&peak_in_flight);
+        let page1_done_c = Arc::clone(&page1_done);
+        let early_c = Arc::clone(&later_page_started_before_page1_done);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let items = Arc::clone(&items_c);
+                let cur_in_flight = Arc::clone(&in_flight_c);
+                let peak = Arc::clone(&peak_c);
+                let p1_done = Arc::clone(&page1_done_c);
+                let early = Arc::clone(&early_c);
+
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if path == "/Users/Me" {
+                        let body = r#"{"Id":"user-par","Name":"viewer"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    if path.starts_with("/Items?") {
+                        let start = parse_query_param(path, "StartIndex")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let limit = parse_query_param(path, "Limit")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(BROWSE_PAGE_SIZE);
+
+                        if start > 0 && !p1_done.load(Ordering::SeqCst) {
+                            early.store(true, Ordering::SeqCst);
+                        }
+
+                        let active = cur_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(active, Ordering::SeqCst);
+
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+
+                        let end = (start + limit).min(items.len());
+                        let slice = if start < items.len() {
+                            &items[start..end]
+                        } else {
+                            &[]
+                        };
+                        let body = serde_json::json!({
+                            "TotalRecordCount": items.len(),
+                            "Items": slice,
+                        })
+                        .to_string();
+
+                        cur_in_flight.fetch_sub(1, Ordering::SeqCst);
+                        if start == 0 {
+                            p1_done.store(true, Ordering::SeqCst);
+                        }
+
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let src = sample_jellyfin_source("jellyfin", base.clone(), "ParallelSecret");
+        let entries = browse_source(&src, "").await.unwrap();
+
+        assert_eq!(entries.len(), total_items);
+        assert!(
+            !later_page_started_before_page1_done.load(Ordering::SeqCst),
+            "Page 1 must complete before remaining pages are dispatched"
+        );
+        let observed_peak = peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            (2..=BROWSE_MAX_CONCURRENT_PAGES).contains(&observed_peak),
+            "Expected bounded concurrency in 2..=4, got {observed_peak}"
+        );
+
+        // Compute exact sequential reference entries and sort order.
+        let headers = jellyfin_auth_headers(&src.secret);
+        let mut expected: Vec<RemoteEntry> = all_items
+            .iter()
+            .map(|item| map_jellyfin_item(item, &base, src.id, &headers))
+            .collect();
+        expected.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        assert_eq!(entry_snapshot(&entries), entry_snapshot(&expected));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn browse_aborts_concurrent_pages_on_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if path == "/Users/Me" {
+                        let body = r#"{"Id":"user-err","Name":"viewer"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    if path.starts_with("/Items?") {
+                        let start = parse_query_param(path, "StartIndex")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if start == 0 {
+                            let items: Vec<serde_json::Value> = (0..BROWSE_PAGE_SIZE)
+                                .map(make_synthetic_item_json)
+                                .collect();
+                            let body = serde_json::json!({
+                                "TotalRecordCount": 1000,
+                                "Items": items,
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if start == 400 {
+                            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            // Slow sibling pages should be aborted once page 400 fails.
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            let body = r#"{"TotalRecordCount":1000,"Items":[]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let src = sample_jellyfin_source("jellyfin", base, "AbortErrSecret");
+        let started = Instant::now();
+        let err = browse_source(&src, "").await.unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.contains("Jellyfin/Emby HTTP 500"),
+            "Expected formatted HTTP 500 error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Expected remaining slow tasks to be aborted promptly, took {elapsed:?}"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn browse_falls_back_to_sequential_when_total_record_count_missing_or_zero() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for omit_total in [false, true] {
+            let total_items = 450usize;
+            let all_items: Arc<Vec<serde_json::Value>> =
+                Arc::new((0..total_items).map(make_synthetic_item_json).collect());
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let peak_in_flight = Arc::new(AtomicUsize::new(0));
+
+            let items_c = Arc::clone(&all_items);
+            let in_flight_c = Arc::clone(&in_flight);
+            let peak_c = Arc::clone(&peak_in_flight);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let items = Arc::clone(&items_c);
+                    let cur = Arc::clone(&in_flight_c);
+                    let peak = Arc::clone(&peak_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let raw = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = raw.lines().next().unwrap_or("");
+                        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                        if path == "/Users/Me" {
+                            let body = r#"{"Id":"user-seq","Name":"viewer"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+
+                        if path.starts_with("/Items?") {
+                            let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(active, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+
+                            let start = parse_query_param(path, "StartIndex")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            let limit = parse_query_param(path, "Limit")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(BROWSE_PAGE_SIZE);
+                            let end = (start + limit).min(items.len());
+                            let slice = if start < items.len() {
+                                &items[start..end]
+                            } else {
+                                &[]
+                            };
+                            let body = if omit_total {
+                                serde_json::json!({ "Items": slice }).to_string()
+                            } else {
+                                serde_json::json!({
+                                    "TotalRecordCount": 0,
+                                    "Items": slice,
+                                })
+                                .to_string()
+                            };
+
+                            cur.fetch_sub(1, Ordering::SeqCst);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            let base = format!("http://{addr}");
+            let src = sample_jellyfin_source("jellyfin", base, "SeqFallbackSecret");
+            let entries = browse_source(&src, "").await.unwrap();
+            assert_eq!(entries.len(), total_items);
+            assert_eq!(
+                peak_in_flight.load(Ordering::SeqCst),
+                1,
+                "Expected sequential fallback with peak_in_flight == 1"
+            );
+
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn browse_bounded_concurrency_reduces_wall_clock_time_under_latency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let total_items = BROWSE_MAX_ITEMS; // 2000 items = 10 pages
+        let per_request_delay = Duration::from_millis(40);
+        let all_items: Arc<Vec<serde_json::Value>> =
+            Arc::new((0..total_items).map(make_synthetic_item_json).collect());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let discovery_calls = Arc::new(AtomicUsize::new(0));
+
+        let items_c = Arc::clone(&all_items);
+        let in_flight_c = Arc::clone(&in_flight);
+        let peak_c = Arc::clone(&peak_in_flight);
+        let disc_c = Arc::clone(&discovery_calls);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let items = Arc::clone(&items_c);
+                let cur = Arc::clone(&in_flight_c);
+                let peak = Arc::clone(&peak_c);
+                let disc = Arc::clone(&disc_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if path == "/Users/Me" {
+                        tokio::time::sleep(per_request_delay).await;
+                        disc.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"Id":"user-bench","Name":"viewer"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    if path.starts_with("/Items?") {
+                        let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(per_request_delay).await;
+
+                        let parent = parse_query_param(path, "ParentId").unwrap_or_default();
+                        let body = if parent == "warmup" {
+                            r#"{"TotalRecordCount":0,"Items":[]}"#.to_string()
+                        } else {
+                            let start = parse_query_param(path, "StartIndex")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            let limit = parse_query_param(path, "Limit")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(BROWSE_PAGE_SIZE);
+                            let end = (start + limit).min(items.len());
+                            let slice = if start < items.len() {
+                                &items[start..end]
+                            } else {
+                                &[]
+                            };
+                            serde_json::json!({
+                                "TotalRecordCount": items.len(),
+                                "Items": slice,
+                            })
+                            .to_string()
+                        };
+
+                        cur.fetch_sub(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let src = sample_jellyfin_source("jellyfin", base, "BenchSecret");
+
+        // Warm user ID cache so the timed call measures cached 10-page browse (4 waves vs 10 sequential).
+        let _ = browse_source(&src, "warmup").await.unwrap();
+        assert_eq!(discovery_calls.load(Ordering::SeqCst), 1);
+
+        let started = Instant::now();
+        let entries = browse_source(&src, "").await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(entries.len(), total_items);
+        assert_eq!(discovery_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            peak_in_flight.load(Ordering::SeqCst) <= BROWSE_MAX_CONCURRENT_PAGES,
+            "Peak concurrency exceeded limit of 4"
+        );
+
+        // 10 sequential pages at 40ms each would take >= 400ms; 4 waves take ~160ms.
+        // Use a generous 320ms bound to avoid flakiness while proving wall-clock improvement.
+        let sequential_lower_bound = per_request_delay * 10;
+        assert!(
+            elapsed < sequential_lower_bound * 4 / 5,
+            "Expected cached concurrent browse ({elapsed:?}) to beat sequential baseline (>= {sequential_lower_bound:?})"
+        );
 
         srv.abort();
     }

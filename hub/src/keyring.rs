@@ -57,6 +57,10 @@ pub trait SecretStore: Send + Sync {
 // (FIPS 180-4 SHA-256 + RFC 8439 ChaCha20-Poly1305 AEAD, zero external crates)
 // ============================================================================
 
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    crypto::sha256(data)
+}
+
 mod crypto {
     use super::*;
 
