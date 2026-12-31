@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lumacinema.io/schemas/benchmark-baseline.v1.json",
+  "title": "LumaCinema Benchmark Baseline & Comparison Schema (v1)",
+  "description": "Versioned schema for LumaCinema stress (tests/performance_stress.py), HIL (scripts/luma-hil-check.sh), and frame-pacer (player/tests/frame_pacer_benchmark.cpp) benchmark baselines.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "harness",
+    "template",
+    "captured_at",
+    "git_commit",
+    "host",
+    "metrics"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "harness": {
+      "type": "string",
+      "enum": [
+        "performance_stress",
+        "luma_hil",
+        "frame_pacer_benchmark"
+      ]
+    },
+    "template": {
+      "type": "boolean",
+      "description": "True for committed reference templates; false for real measured runs."
+    },
+    "captured_at": {
+      "type": "string",
+      "description": "ISO-8601 timestamp when the baseline was captured."
+    },
+    "git_commit": {
+      "type": "string",
+      "description": "Git commit SHA (or 'template' for uncommitted reference templates)."
+    },
+    "host": {
+      "type": "object",
+      "required": [
+        "os",
+        "kernel",
+        "arch",
+        "cpu_model",
+        "logical_cpus",
+        "ram_total_mb",
+        "gpu_device",
+        "renderer",
+        "is_software_rasterizer",
+        "qt_version"
+      ],
+      "properties": {
+        "os": { "type": "string" },
+        "kernel": { "type": "string" },
+        "platform": { "type": "string" },
+        "arch": { "type": "string" },
+        "cpu_model": { "type": "string" },
+        "logical_cpus": { "type": ["integer", "null"], "minimum": 1 },
+        "ram_total_mb": { "type": ["number", "null"], "minimum": 0 },
+        "gpu_device": { "type": "string" },
+        "gpu_driver": { "type": ["string", "null"] },
+        "renderer": { "type": "string" },
+        "is_software_rasterizer": { "type": "boolean" },
+        "software_decode": { "type": ["boolean", "null"] },
+        "qt_version": { "type": "string" },
+        "display_session": { "type": "string" }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "scenarios": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "p50_ms": { "type": ["number", "null"] },
+              "p95_ms": { "type": ["number", "null"] },
+              "p99_ms": { "type": ["number", "null"] },
+              "requests_per_second": { "type": ["number", "null"] },
+              "errors": { "type": ["integer", "null"] }
+            }
+          }
+        },
+        "cold_start": {
+          "type": ["object", "null"],
+          "properties": {
+            "verify_ready_ms": { "type": ["number", "null"] },
+            "first_composited_frame_ms": { "type": ["number", "null"] },
+            "engine_startup_ms": { "type": ["number", "null"] },
+            "engine_first_frame_ms": { "type": ["number", "null"] },
+            "first_frame_status": { "type": "string", "enum": ["ok", "unavailable"] },
+            "first_frame_reason": { "type": ["string", "null"] },
+            "probe_method": { "type": ["string", "null"] }
+          }
+        },
+        "gui_routes": {
+          "type": ["object", "null"],
+          "properties": {
+            "route_count": { "type": ["integer", "null"] },
+            "command_group_p50_ms": { "type": ["number", "null"] },
+            "command_group_p95_ms": { "type": ["number", "null"] },
+            "command_group_p99_ms": { "type": ["number", "null"] },
+            "rss_delta_mb": { "type": ["number", "null"] }
+          }
+        },
+        "playback": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "p50_frame_ms": { "type": ["number", "null"] },
+              "p95_frame_ms": { "type": ["number", "null"] },
+              "p99_frame_ms": { "type": ["number", "null"] },
+              "steady_dropped_frames": { "type": ["integer", "null"] },
+              "rss_peak_mb": { "type": ["number", "null"] }
+            }
+          }
+        },
+        "blur_ab": {
+          "type": ["object", "null"],
+          "properties": {
+            "status": { "type": "string", "enum": ["ok", "matte_only", "unavailable"] },
+            "live_backdrop_blur_supported": { "type": "boolean" },
+            "surface_mode": { "type": "string" },
+            "reason": { "type": ["string", "null"] },
+            "fixture": { "type": ["string", "null"] },
+            "window_size": { "type": ["string", "null"] },
+            "blur_on": { "type": ["object", "null"] },
+            "blur_off": { "type": ["object", "null"] },
+            "delta_p50_ms": { "type": ["number", "null"] },
+            "delta_p95_ms": { "type": ["number", "null"] },
+            "delta_p99_ms": { "type": ["number", "null"] }
+          }
+        },
+        "soak": {
+          "type": ["object", "null"],
+          "properties": {
+            "mode": { "type": "string", "enum": ["in_process", "multi_process", "unavailable"] },
+            "cycles": { "type": ["integer", "null"], "minimum": 0 },
+            "pid_constant": { "type": ["boolean", "null"] },
+            "rss_start_mb": { "type": ["number", "null"] },
+            "rss_peak_mb": { "type": ["number", "null"] },
+            "rss_end_mb": { "type": ["number", "null"] },
+            "rss_delta_mb": { "type": ["number", "null"] },
+            "pss_start_mb": { "type": ["number", "null"] },
+            "pss_peak_mb": { "type": ["number", "null"] },
+            "pss_end_mb": { "type": ["number", "null"] },
+            "pss_delta_mb": { "type": ["number", "null"] },
+            "fd_start": { "type": ["integer", "null"] },
+            "fd_peak": { "type": ["integer", "null"] },
+            "fd_end": { "type": ["integer", "null"] },
+            "fd_delta": { "type": ["integer", "null"] },
+            "checkpoints": { "type": "array" }
+          }
+        },
+        "power": {
+          "type": ["object", "null"],
+          "properties": {
+            "rapl_available": { "type": "boolean" },
+            "rapl_reason": { "type": ["string", "null"] },
+            "power_supply_available": { "type": "boolean" },
+            "power_supply_reason": { "type": ["string", "null"] },
+            "certification_eligible": { "type": "boolean" },
+            "certification_note": { "type": ["string", "null"] },
+            "phases": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "status": { "type": "string", "enum": ["ok", "unavailable"] },
+                  "duration_s": { "type": ["number", "null"] },
+                  "rapl_joules": { "type": ["number", "null"] },
+                  "rapl_avg_watts": { "type": ["number", "null"] },
+                  "power_supply_avg_watts": { "type": ["number", "null"] },
+                  "voluntary_ctxt_per_sec": { "type": ["number", "null"] },
+                  "rss_peak_mb": { "type": ["number", "null"] },
+                  "pss_peak_mb": { "type": ["number", "null"] },
+                  "fd_peak": { "type": ["integer", "null"] }
+                }
+              }
+            }
+          }
+        },
+        "frame_pacer_benchmark": {
+          "type": ["object", "null"],
+          "description": "Schema reference for player/tests/frame_pacer_benchmark.cpp stdout JSON (zero-allocation unit check).",
+          "properties": {
+            "iterations": { "type": "integer" },
+            "heapAllocations": { "type": "integer" },
+            "elapsedUs": { "type": "integer" },
+            "checksum": { "type": "number" },
+            "callbackCopyAllocations": { "type": "integer" },
+            "callbackSnapshotAllocations": { "type": "integer" },
+            "callbackCopyElapsedUs": { "type": "integer" },
+            "callbackSnapshotElapsedUs": { "type": "integer" }
+          }
+        }
+      }
+    },
+    "thresholds": {
+      "type": "object",
+      "properties": {
+        "max_latency_regression_pct": { "type": "number" },
+        "max_rss_regression_pct": { "type": "number" },
+        "max_rss_regression_mb": { "type": "number" },
+        "max_fd_regression": { "type": "integer" },
+        "max_blur_delta_ms": { "type": "number" },
+        "max_power_regression_pct": { "type": "number" }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}
