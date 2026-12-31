@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Static parity gate for site/public/*.html, docs, and CI packaging outputs."""
+
+from __future__ import annotations
+
+import fnmatch
+from html.parser import HTMLParser
+from pathlib import Path
+import re
+import shlex
+import unittest
+from urllib.parse import urlsplit
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SITE_DIR = REPO_ROOT / "site/public"
+CI_PACKAGING = REPO_ROOT / ".github/workflows/ci-packaging.yml"
+BUILD_DEB_SH = REPO_ROOT / "packaging/debian/build-deb.sh"
+CMAKE_LISTS = REPO_ROOT / "CMakeLists.txt"
+README_MD = REPO_ROOT / "README.md"
+LICENSING_MD = REPO_ROOT / "docs/LICENSING_AND_COMPLIANCE.md"
+
+EXPECTED_LOCAL_PAGES = (
+    "index.html",
+    "downloads.html",
+    "architecture.html",
+    "compliance.html",
+)
+
+STALE_BRANCH_NAME = "refactor/bottom-layer-v2"
+
+# Matches hardcoded short commit badges in site HTML (e.g. "main · 78cfe8d",
+# "v2 / 78cfe8d", "CI VERIFIED (78cfe8d)", "main @ 78cfe8d"), while ignoring
+# CSS hex colors (#abcdef) and pinned upstream 40-char hashes or ellipsis refs
+# (e.g. CamillaDSP 0f5d56a9d5d393e81ab065292827629dcc500ba9 / 0f5d56a9...).
+STALE_COMMIT_BADGE_PATTERNS = (
+    re.compile(r"\b78cfe8d\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:main|v2)\s*(?:·|/|@)\s*([0-9a-f]{7,12})\b(?!\.\.\.)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bCI\s+VERIFIED\s*\(\s*([0-9a-f]{7,12})\s*\)",
+        re.IGNORECASE,
+    ),
+)
+
+
+def extract_project_version(cmake_text: str) -> str:
+    match = re.search(
+        r"^\s*project\(\s*LumaCinema\s+VERSION\s+([0-9]+(?:\.[0-9]+)+)",
+        cmake_text,
+        re.MULTILINE,
+    )
+    if not match:
+        raise AssertionError("Could not find project(LumaCinema VERSION ...) in CMakeLists.txt")
+    return match.group(1)
+
+
+def extract_ci_packaging_outputs(
+    ci_packaging_text: str,
+    build_deb_text: str,
+    version: str,
+) -> dict[str, str]:
+    """Derive concrete x86_64/amd64 artifact filenames from CI packaging workflows."""
+    # RPM template & matrix distros
+    rpm_tpl = re.search(
+        r'package="dist-rpm/(lumacinema-\$\{VER\}-\$\{\{\s*matrix\.distro\s*\}\}\.x86_64\.rpm)"',
+        ci_packaging_text,
+    )
+    if not rpm_tpl:
+        raise AssertionError("Could not locate RPM package output template in ci-packaging.yml")
+    rpm_distros = re.findall(r"^\s*-\s*distro:\s*([A-Za-z0-9._-]+)\s*$", ci_packaging_text, re.MULTILINE)
+    if "fedora42" not in rpm_distros or "opensuse-tumbleweed" not in rpm_distros:
+        raise AssertionError(f"Expected fedora42 and opensuse-tumbleweed in RPM matrix, got {rpm_distros}")
+
+    rpm_template = rpm_tpl.group(1)
+    fedora_rpm = rpm_template.replace("${VER}", version).replace("${{ matrix.distro }}", "fedora42")
+    opensuse_rpm = rpm_template.replace("${VER}", version).replace(
+        "${{ matrix.distro }}", "opensuse-tumbleweed"
+    )
+
+    # Flatpak bundle
+    flatpak_match = re.search(r"^\s*bundle:\s*([^\s#]+\.flatpak)\s*$", ci_packaging_text, re.MULTILINE)
+    if not flatpak_match:
+        raise AssertionError("Could not locate Flatpak bundle filename in ci-packaging.yml")
+    flatpak_bundle = flatpak_match.group(1)
+
+    # AppImage output
+    appimage_match = re.search(r"dist-appimage/([^\s\"']+\.AppImage)", ci_packaging_text)
+    if not appimage_match:
+        raise AssertionError("Could not locate AppImage output filename in ci-packaging.yml")
+    appimage_name = appimage_match.group(1)
+
+    # DEB output pattern from build-deb.sh + distro_tag matrix in ci-packaging.yml
+    deb_tpl = re.search(
+        r'DEB_PATH="\$\{OUT_DIR\}/(lumacinema_\$\{VERSION\}-1\$\{TAG_SUFFIX\}_\$\{ARCH\}\.deb)"',
+        build_deb_text,
+    )
+    if not deb_tpl:
+        raise AssertionError("Could not locate DEB_PATH template in packaging/debian/build-deb.sh")
+    deb_tags = re.findall(r"^\s*-\s*distro_tag:\s*([A-Za-z0-9._-]+)\s*$", ci_packaging_text, re.MULTILINE)
+    if "debian13" not in deb_tags or "ubuntu2404" not in deb_tags:
+        raise AssertionError(f"Expected debian13 and ubuntu2404 in DEB matrix, got {deb_tags}")
+
+    debian_deb = f"lumacinema_{version}-1+debian13_amd64.deb"
+    ubuntu_deb = f"lumacinema_{version}-1+ubuntu2404_amd64.deb"
+
+    # Arch output pattern
+    if "lumacinema-[0-9]*.pkg.tar.zst" not in ci_packaging_text:
+        raise AssertionError("Could not locate Arch .pkg.tar.zst pattern in ci-packaging.yml")
+    arch_pkg = f"lumacinema-{version}-1-x86_64.pkg.tar.zst"
+
+    return {
+        "debian13": debian_deb,
+        "ubuntu2404": ubuntu_deb,
+        "fedora42": fedora_rpm,
+        "opensuse-tumbleweed": opensuse_rpm,
+        "arch": arch_pkg,
+        "flatpak": flatpak_bundle,
+        "appimage": appimage_name,
+    }
+
+
+def find_stale_commit_badges(html_text: str) -> list[str]:
+    findings: list[str] = []
+    for pattern in STALE_COMMIT_BADGE_PATTERNS:
+        for match in pattern.finditer(html_text):
+            findings.append(match.group(0))
+    return findings
+
+
+class SiteHtmlInspector(HTMLParser):
+    """Collects IDs, links, footer links, and paired code/copy-button blocks."""
+
+    VOID_TAGS = {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.ids: set[str] = set()
+        self.links: list[tuple[str, str, str]] = []  # (tag, attr, value)
+        self.footer_hrefs: list[str] = []
+        self.copy_pairs: list[tuple[str | None, str, str, str]] = []
+        # (aria_label, attr_name, button_cmd, paired_code_text)
+        self.copy_targets: list[str] = []
+        self._stack: list[tuple[str, dict[str, str]]] = []
+        self._in_footer = False
+        self._in_code = False
+        self._code_buf: list[str] = []
+        self._current_pre_label: str | None = None
+        # Maps container depth -> (aria_label, last_code_text)
+        self._container_code: dict[int, tuple[str | None, str]] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k: (v if v is not None else "") for k, v in attrs}
+        if "id" in attr_map and attr_map["id"]:
+            self.ids.add(attr_map["id"])
+
+        if tag in ("a", "link") and "href" in attr_map:
+            self.links.append((tag, "href", attr_map["href"]))
+            if tag == "a" and self._in_footer:
+                self.footer_hrefs.append(attr_map["href"])
+        if tag in ("img", "script") and "src" in attr_map:
+            self.links.append((tag, "src", attr_map["src"]))
+
+        if tag == "footer":
+            self._in_footer = True
+        elif tag == "pre":
+            self._current_pre_label = attr_map.get("aria-label")
+        elif tag == "code":
+            self._in_code = True
+            self._code_buf = []
+        elif tag == "button":
+            for copy_attr in ("data-copy-text", "data-cmd"):
+                if copy_attr in attr_map:
+                    parent_depth = len(self._stack)
+                    label, code_text = self._container_code.get(parent_depth, (None, ""))
+                    self.copy_pairs.append((label, copy_attr, attr_map[copy_attr], code_text))
+            if "data-copy-target" in attr_map and attr_map["data-copy-target"]:
+                self.copy_targets.append(attr_map["data-copy-target"])
+
+        if tag not in self.VOID_TAGS:
+            self._stack.append((tag, attr_map))
+
+    def handle_data(self, data: str) -> None:
+        if self._in_code:
+            self._code_buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "code" and self._in_code:
+            code_text = "".join(self._code_buf).strip()
+            self._in_code = False
+            self._code_buf = []
+            # Associate this code text with its enclosing container (skipping <pre> if wrapped).
+            for depth in range(len(self._stack) - 1, -1, -1):
+                anc_tag, _ = self._stack[depth]
+                if anc_tag not in ("code", "pre"):
+                    self._container_code[depth + 1] = (self._current_pre_label, code_text)
+                    break
+        elif tag == "pre":
+            self._current_pre_label = None
+        elif tag == "footer":
+            self._in_footer = False
+
+        # Pop stack back to matching tag and clear exited container states.
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == tag:
+                for depth in list(self._container_code):
+                    if depth > idx:
+                        del self._container_code[depth]
+                del self._stack[idx:]
+                break
+
+
+def parse_html(html_text: str) -> SiteHtmlInspector:
+    parser = SiteHtmlInspector()
+    parser.feed(html_text)
+    parser.close()
+    return parser
+
+
+def extract_package_glob_from_command(cmd: str, suffixes: tuple[str, ...]) -> str:
+    tokens = shlex.split(cmd)
+    for token in tokens:
+        cleaned = token.removeprefix("./")
+        if any(cleaned.endswith(suffix) for suffix in suffixes):
+            return cleaned
+    raise AssertionError(f"Could not find package filename with suffixes {suffixes} in command: {cmd!r}")
+
+
+class TestSiteDocsParity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.version = extract_project_version(CMAKE_LISTS.read_text(encoding="utf-8"))
+        cls.ci_outputs = extract_ci_packaging_outputs(
+            CI_PACKAGING.read_text(encoding="utf-8"),
+            BUILD_DEB_SH.read_text(encoding="utf-8"),
+            cls.version,
+        )
+        cls.site_pages: dict[str, tuple[str, SiteHtmlInspector]] = {}
+        for html_path in sorted(SITE_DIR.glob("*.html")):
+            text = html_path.read_text(encoding="utf-8")
+            cls.site_pages[html_path.name] = (text, parse_html(text))
+
+    def test_expected_site_pages_exist(self) -> None:
+        for page in EXPECTED_LOCAL_PAGES:
+            self.assertIn(page, self.site_pages, f"Missing expected site page: site/public/{page}")
+
+    def test_downloads_install_commands_match_ci_packaging_outputs(self) -> None:
+        _, inspector = self.site_pages["downloads.html"]
+        by_label = {label: (cmd_attr, code_text) for label, _, cmd_attr, code_text in inspector.copy_pairs if label}
+
+        expectations = (
+            ("Debian 13 install command", "debian13", (".deb",)),
+            ("Ubuntu 24.04 install command", "ubuntu2404", (".deb",)),
+            ("Fedora 42 install command", "fedora42", (".rpm",)),
+            ("openSUSE Tumbleweed install command", "opensuse-tumbleweed", (".rpm",)),
+            ("Arch and CachyOS install command", "arch", (".pkg.tar.zst",)),
+            ("Flatpak install command", "flatpak", (".flatpak",)),
+            ("Portable AppImage launch command", "appimage", (".AppImage",)),
+        )
+
+        for aria_label, output_key, suffixes in expectations:
+            self.assertIn(aria_label, by_label, f"Missing install command block {aria_label!r} in downloads.html")
+            button_cmd, code_text = by_label[aria_label]
+            self.assertEqual(
+                button_cmd,
+                code_text,
+                f"Copy button command does not match visible <code> text for {aria_label!r}",
+            )
+            pattern = extract_package_glob_from_command(code_text, suffixes)
+            expected_artifact = self.ci_outputs[output_key]
+            self.assertTrue(
+                fnmatch.fnmatchcase(expected_artifact, pattern),
+                f"{aria_label!r} pattern {pattern!r} does not match CI output {expected_artifact!r}",
+            )
+
+        # Explicitly reject the drifted Fedora .fc42 and un-arched Flatpak filenames.
+        downloads_text, _ = self.site_pages["downloads.html"]
+        self.assertNotIn(".fc42.x86_64.rpm", downloads_text)
+        self.assertNotIn("./LumaCinema.flatpak", downloads_text)
+
+    def test_all_copy_buttons_match_visible_code_and_valid_targets(self) -> None:
+        for page_name, (_, inspector) in self.site_pages.items():
+            for label, attr_name, button_cmd, code_text in inspector.copy_pairs:
+                self.assertTrue(
+                    code_text,
+                    f"{page_name}: copy button ({attr_name}={button_cmd!r}) has no paired <code> element",
+                )
+                self.assertEqual(
+                    button_cmd,
+                    code_text,
+                    f"{page_name} ({label}): {attr_name}={button_cmd!r} != <code>{code_text!r}</code>",
+                )
+            for target_id in inspector.copy_targets:
+                self.assertIn(
+                    target_id,
+                    inspector.ids,
+                    f"{page_name}: data-copy-target={target_id!r} references missing element id",
+                )
+
+    def test_no_stale_branch_references_in_active_docs_and_site(self) -> None:
+        checked_files = [README_MD, LICENSING_MD, *sorted(SITE_DIR.glob("*.html"))]
+        for path in checked_files:
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn(
+                STALE_BRANCH_NAME,
+                text,
+                f"Stale branch reference {STALE_BRANCH_NAME!r} found in {path.relative_to(REPO_ROOT)}",
+            )
+
+    def test_no_hardcoded_stale_commit_badges_in_site_pages(self) -> None:
+        for page_name, (text, _) in self.site_pages.items():
+            findings = find_stale_commit_badges(text)
+            self.assertEqual(
+                findings,
+                [],
+                f"Hardcoded stale short commit badge(s) found in site/public/{page_name}: {findings}",
+            )
+
+    def test_pinned_upstream_hashes_remain_allowed(self) -> None:
+        licensing_text = LICENSING_MD.read_text(encoding="utf-8")
+        camilladsp_sha = "0f5d56a9d5d393e81ab065292827629dcc500ba9"
+        self.assertIn(camilladsp_sha, licensing_text)
+        self.assertEqual(find_stale_commit_badges(licensing_text), [])
+        # Synthetic stale badges must still be caught.
+        self.assertTrue(find_stale_commit_badges("<span>main · 78cfe8d</span>"))
+        self.assertTrue(find_stale_commit_badges("<span>main · deadbee</span>"))
+        self.assertTrue(find_stale_commit_badges("<span>x86_64 · CI VERIFIED (deadbee)</span>"))
+        self.assertEqual(find_stale_commit_badges("<span>main · v0.7.0</span>"), [])
+        self.assertEqual(find_stale_commit_badges("<code>0f5d56a9...</code>"), [])
+
+    def test_local_site_links_and_fragments_resolve(self) -> None:
+        for page_name, (_, inspector) in self.site_pages.items():
+            for tag, attr, raw_url in inspector.links:
+                if not raw_url or raw_url.startswith(("http://", "https://", "mailto:", "data:", "javascript:")):
+                    continue
+                parsed = urlsplit(raw_url)
+                target_path = SITE_DIR / (parsed.path if parsed.path else page_name)
+                self.assertTrue(
+                    target_path.exists(),
+                    f"site/public/{page_name}: <{tag} {attr}={raw_url!r}> targets missing file {target_path}",
+                )
+                if parsed.fragment:
+                    target_page_name = target_path.name
+                    self.assertIn(
+                        target_page_name,
+                        self.site_pages,
+                        f"site/public/{page_name}: fragment link {raw_url!r} does not target an HTML page",
+                    )
+                    _, target_inspector = self.site_pages[target_page_name]
+                    self.assertIn(
+                        parsed.fragment,
+                        target_inspector.ids,
+                        f"site/public/{page_name}: <{tag} {attr}={raw_url!r}> targets missing id #{parsed.fragment}",
+                    )
+
+    def test_footer_links_point_to_local_site_pages(self) -> None:
+        for page_name, (_, inspector) in self.site_pages.items():
+            for expected_page in EXPECTED_LOCAL_PAGES:
+                self.assertIn(
+                    expected_page,
+                    inspector.footer_hrefs,
+                    f"site/public/{page_name}: footer missing local link to {expected_page!r}",
+                )
+
+    def test_compliance_and_aarch64_guardrails_intact(self) -> None:
+        for page_name in ("index.html", "downloads.html"):
+            text, _ = self.site_pages[page_name]
+            self.assertIn("aarch64", text, f"site/public/{page_name} missing aarch64 warning")
+            self.assertIn("unbuilt / uncertified", text, f"site/public/{page_name} missing unbuilt/uncertified notice")
+        for page_name, (text, _) in self.site_pages.items():
+            self.assertIn("NOT MIT-only", text, f"site/public/{page_name} missing NOT MIT-only disclaimer")
+
+
+if __name__ == "__main__":
+    unittest.main()

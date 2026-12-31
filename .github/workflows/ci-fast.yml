@@ -344,6 +344,8 @@ jobs:
         run: python3 tests/test_mpv_observation.py
       - name: Qt SDK source record & LD_LIBRARY_PATH override tests
         run: python3 tests/test_qt_sdk_source.py
+      - name: Site, docs & packaging parity verification
+        run: python3 tests/test_site_docs_parity.py
       - name: Python & VapourSynth syntax check
         run: python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py
       - name: Shell script lint (shellcheck + bash -n)
