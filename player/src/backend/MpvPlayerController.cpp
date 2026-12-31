@@ -3602,7 +3602,8 @@ void MpvPlayerController::setDisplayColorMode(const QString &mode) {
         norm = QStringLiteral("auto");
     }
     if (m_displayColorMode == norm) return;
-    if (deferNativeUnsupported(QStringLiteral("display color mode"), [this, norm] { setDisplayColorMode(norm); })) return;
+    if (norm != QLatin1String("auto") && norm != QLatin1String("icc")
+        && deferNativeUnsupported(QStringLiteral("display color mode"), [this, norm] { setDisplayColorMode(norm); })) return;
     m_displayColorMode = norm;
     applyColorManagement();
     emit colorManagementChanged();
@@ -3640,7 +3641,6 @@ void MpvPlayerController::setCustomIccPath(const QString &path) {
         clean = QUrl(clean).toLocalFile();
     }
     if (m_customIccPath == clean) return;
-    if (deferNativeUnsupported(QStringLiteral("custom display ICC profile"), [this, clean] { setCustomIccPath(clean); })) return;
     m_customIccPath = clean;
     applyColorManagement();
     emit colorManagementChanged();

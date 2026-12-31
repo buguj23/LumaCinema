@@ -1,9 +1,12 @@
 #include "audio/PipeWireController.hpp"
 #include "backend/MpvPlayerController.hpp"
 #include "gpu/VulkanTelemetry.hpp"
+#include "video/ShaderChainManager.hpp"
+#include "video/native/NativeVideoBridge.hpp"
 
 #include <mpv/client.h>
 
+#include <QColorSpace>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
@@ -467,6 +470,123 @@ void testSingleFileLoadClearsOldQueue() {
     ctrl.stop();
 }
 
+void testNativeSdrIccAndDebandContract() {
+    // 1. ShaderChainManager preset deband flags
+    for (const char *preset : {"artcnn", "artcnn-lite", "cunny", "chroma"}) {
+        ShaderChainRequest req;
+        req.preset = QString::fromLatin1(preset);
+        const ResolvedShaderChain chain = ShaderChainManager::resolve(req);
+        expect(chain.deband, "ShaderChainManager enables deband for neural/chroma presets");
+    }
+    for (const char *preset : {"fsrcnnx", "ssim", "none"}) {
+        ShaderChainRequest req;
+        req.preset = QString::fromLatin1(preset);
+        const ResolvedShaderChain chain = ShaderChainManager::resolve(req);
+        expect(!chain.deband, "ShaderChainManager leaves deband disabled for fsrcnnx/ssim/none presets");
+    }
+
+    // 2. NativeVideoBridge renderSettingsDiagnostics exposes deband, dither, ICC, and LUT fields
+    {
+        NativeVideoBridge bridge;
+        const auto defaults = bridge.renderSettingsDiagnostics();
+        expect(!defaults.value(QStringLiteral("requestedDeband")).toBool()
+               && defaults.value(QStringLiteral("requestedDitherMethod")).toString() == QStringLiteral("fruit")
+               && defaults.value(QStringLiteral("requestedDitherDepth")).toInt() == 8
+               && !defaults.value(QStringLiteral("requestedIccActive")).toBool()
+               && !defaults.value(QStringLiteral("requestedLutActive")).toBool(),
+               "NativeVideoBridge defaults expose 8-bit fruit dithering and inactive deband/ICC/LUT");
+
+        NativeRenderSettings updated;
+        updated.deband = true;
+        updated.ditherMethod = QStringLiteral("ordered");
+        updated.ditherDepth = 10;
+        updated.iccProfile = QByteArray("icc");
+        updated.lutCubePath = QStringLiteral("/tmp/test.cube");
+        bridge.setSettings(updated);
+        const auto after = bridge.renderSettingsDiagnostics();
+        expect(after.value(QStringLiteral("requestedDeband")).toBool()
+               && after.value(QStringLiteral("requestedDitherMethod")).toString() == QStringLiteral("ordered")
+               && after.value(QStringLiteral("requestedDitherDepth")).toInt() == 10
+               && after.value(QStringLiteral("requestedIccActive")).toBool()
+               && after.value(QStringLiteral("requestedLutActive")).toBool()
+               && after.value(QStringLiteral("requestedLutPath")).toString() == QStringLiteral("/tmp/test.cube"),
+               "NativeVideoBridge renderSettingsDiagnostics reflects updated deband, dither, ICC, and LUT settings");
+    }
+
+    // 3. MpvPlayerController custom SDR .icc admission vs HDR/display override rejection
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "Temporary directory created for SDR ICC admission test");
+    const QString iccPath = tmp.filePath(QStringLiteral("srgb.icc"));
+    {
+        QFile f(iccPath);
+        const QByteArray iccBytes = QColorSpace(QColorSpace::SRgb).iccProfile();
+        expect(f.open(QIODevice::WriteOnly) && !iccBytes.isEmpty() && f.write(iccBytes) == iccBytes.size(),
+               "Valid sRGB ICC fixture written");
+    }
+    const QString dummyVideo = tmp.filePath(QStringLiteral("sample.mkv"));
+    {
+        QFile f(dummyVideo);
+        expect(f.open(QIODevice::WriteOnly), "Dummy video path created for compatibility gate checks");
+    }
+
+    PipeWireController pipewire(nullptr);
+    AudioCapabilitySnapshot nullCaps;
+    nullCaps.pipewireAvailable = false;
+    nullCaps.alsaAvailable = false;
+    pipewire.outputArbiter()->setCapabilities(nullCaps);
+
+    MpvPlayerController ctrl(nullptr, &pipewire, nullptr);
+    ctrl.ensureInitialized();
+    mpv_set_property_string(ctrl.rawHandle(), "ao", "null");
+    ctrl.setNativeVideoEngineEnabled(true);
+
+    ctrl.setDisplayColorMode(QStringLiteral("icc"));
+    ctrl.setCustomIccPath(iccPath);
+    expect(ctrl.displayColorMode() == QStringLiteral("icc") && ctrl.customIccPath() == iccPath,
+           "Controller accepts displayColorMode='icc' and customIccPath");
+    ctrl.loadMedia(dummyVideo, 0.0, QStringLiteral("SDR ICC Admission"));
+#if LUMA_HAS_NATIVE_PLACEBO
+    expect(ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
+           "Custom SDR .icc profile + displayColorMode='icc' is admitted on native path");
+#else
+    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("compiled")).toBool(),
+           "Native-OFF build reports compiled=false cleanly");
+#endif
+    ctrl.stop();
+
+    // Unsupported display overrides must still route to mpv
+    ctrl.setDisplayColorMode(QStringLiteral("manual"));
+    ctrl.loadMedia(dummyVideo, 0.0, QStringLiteral("Manual Mode Rejection"));
+    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
+           "displayColorMode='manual' is rejected by native compatibility gate");
+    ctrl.stop();
+
+    ctrl.setDisplayColorMode(QStringLiteral("auto"));
+    ctrl.setDisplayPrimaries(QStringLiteral("display-p3"));
+    ctrl.loadMedia(dummyVideo, 0.0, QStringLiteral("Non-Rec709 Primaries Rejection"));
+    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
+           "Non-Rec.709 displayPrimaries override is rejected by native compatibility gate");
+    ctrl.stop();
+
+    ctrl.setDisplayPrimaries(QStringLiteral("auto"));
+    ctrl.setDisplayTrc(QStringLiteral("pq"));
+    ctrl.loadMedia(dummyVideo, 0.0, QStringLiteral("Non-BT1886 TRC Rejection"));
+    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
+           "Non-BT.1886 displayTrc override is rejected by native compatibility gate");
+    ctrl.stop();
+
+    ctrl.setDisplayTrc(QStringLiteral("auto"));
+    ctrl.setSdrToHdrEnabled(true);
+    ctrl.loadMedia(dummyVideo, 0.0, QStringLiteral("SDR-to-HDR Rejection"));
+    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
+           "SDR-to-HDR override is rejected by native compatibility gate");
+    ctrl.stop();
+
+    ctrl.setSdrToHdrEnabled(false);
+    ctrl.setCustomIccPath(QString());
+    ctrl.setNativeVideoEngineEnabled(false);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -476,6 +596,7 @@ int main(int argc, char **argv) {
     testGaplessPreQueueAndClearBehaviors();
     testBoundedCueClipPlaybackAndReset();
     testSingleFileLoadClearsOldQueue();
+    testNativeSdrIccAndDebandContract();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";

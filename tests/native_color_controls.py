@@ -255,8 +255,30 @@ def main() -> int:
                 # after the native engine has acknowledged its first frame.
                 baseline = capture_when("spline-perceptual", lambda bars: bars[4][0] >= 180, stable_for=0.6)
                 print(f"Spline/perceptual RGB {baseline!r}, render settings {last_render_settings!r}", flush=True)
+                if (last_render_settings.get("requestedDitherMethod") != "fruit"
+                        or last_render_settings.get("requestedDitherDepth") != 8
+                        or last_render_settings.get("requestedDeband") is not False):
+                    raise AssertionError(f"Unexpected default native dither/deband settings: {last_render_settings!r}")
                 if not all(baseline[index][0] < baseline[index + 1][0] for index in range(3)):
                     raise AssertionError(f"Neutral HDR bars did not map monotonically: {baseline[:4]}")
+
+                # Verify shader preset deband propagation (chroma -> requestedDeband=True, none -> False)
+                command("set_shader_preset", mode="chroma")
+                wait_for(
+                    lambda: (
+                        rs if (rs := native_state().get("renderSettings", {})).get("requestedDeband") is True
+                        and rs.get("requestedRevision") == rs.get("sceneGraphRevision") else None
+                    ),
+                    "chroma preset propagating requestedDeband=True to native renderer", 6, interval=0.15,
+                )
+                command("set_shader_preset", mode="none")
+                wait_for(
+                    lambda: (
+                        rs if (rs := native_state().get("renderSettings", {})).get("requestedDeband") is False
+                        and rs.get("requestedRevision") == rs.get("sceneGraphRevision") else None
+                    ),
+                    "none preset clearing requestedDeband=False on native renderer", 6, interval=0.15,
+                )
 
                 results = {"spline/perceptual": baseline}
                 previous = baseline

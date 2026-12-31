@@ -5,7 +5,9 @@
 #include "video/native/NativeVulkanContext.hpp"
 #endif
 
+#include <QCoreApplication>
 #include <QFile>
+#include <QFileInfo>
 #include <QRandomGenerator>
 #include <QQuickWindow>
 #include <QUrl>
@@ -219,7 +221,7 @@ QString MpvPlayerController::nativeCompatibilityReason(const PlaybackSession::Re
             || m_subBorderSize != 2.2 || m_subBgOpacity != 0.0 || !m_subAssPreserve)
             return QStringLiteral("Native subtitle style overrides are unsupported; using mpv");
     }
-    if (m_displayColorMode != QLatin1String("auto") || !m_customIccPath.isEmpty()
+    if ((m_displayColorMode != QLatin1String("auto") && m_displayColorMode != QLatin1String("icc"))
         || m_sdrToHdrEnabled || m_sdrEscapeOverride
         || (m_displayPrimaries != QLatin1String("auto") && m_displayPrimaries != QLatin1String("bt.709"))
         || (m_displayTrc != QLatin1String("auto") && m_displayTrc != QLatin1String("bt.1886"))
@@ -699,19 +701,43 @@ void MpvPlayerController::applyNativeRenderSettings() {
     settings.contrastRecovery = (m_toneMode == QLatin1String("detail")) ? 0.3f : 0.0f;
     settings.peakDetection = (settings.toneMapping != QLatin1String("clip"));
     settings.mapDovi = true;
+    settings.ditherMethod = QStringLiteral("fruit");
+    settings.ditherDepth = 8;
     const bool dp4a = m_vulkan && m_vulkan->dp4aSupported();
-    settings.shaderPaths = m_native->shaderOverride.value_or(resolvePresetShaderPaths(dp4a) + resolveActiveCustomShaderPaths());
-    settings.linearDownscaling = m_native->shaderOverride ? m_native->overrideLinearDownscaling : std::none_of(settings.shaderPaths.begin(), settings.shaderPaths.end(), [](const QString &path) {
-        return path.contains(QStringLiteral("SSimDownscaler"), Qt::CaseInsensitive);
-    });
+    ShaderChainRequest sreq;
+    sreq.preset = m_shaderPreset;
+    sreq.customShaderNames = m_activeCustomShaders;
+    sreq.customShadersDir = customShadersDir();
+    sreq.searchDirs = ShaderChainManager::defaultSearchDirs(QCoreApplication::applicationDirPath());
+    sreq.rendererSupportsDp4a = dp4a;
+    sreq.highVramHeadroom = (!m_vulkan || !m_vulkan->initialized() || m_vulkan->heavyAiAllowed());
+    const ResolvedShaderChain resolvedChain = ShaderChainManager::resolve(sreq);
+    settings.deband = resolvedChain.deband;
+    if (m_native->shaderOverride) {
+        settings.shaderPaths = *m_native->shaderOverride;
+        settings.linearDownscaling = m_native->overrideLinearDownscaling;
+    } else {
+        settings.shaderPaths = resolvedChain.shaderPaths;
+        settings.linearDownscaling = resolvedChain.linearDownscaling;
+    }
+    if (!m_customIccPath.isEmpty() && !QFileInfo::exists(m_customIccPath)) {
+        requestNativeFallback(QStringLiteral("Native display ICC profile file not found"));
+        return;
+    }
     m_lastColorDecision = computeColorDecision(false);
     if (!m_lastColorDecision.iccProfilePath.isEmpty()) {
+        constexpr qint64 kMaxIccBytes = 8 * 1024 * 1024;
         QFile profile(m_lastColorDecision.iccProfilePath);
-        if (!profile.open(QIODevice::ReadOnly) || profile.size() > 8 * 1024 * 1024) {
+        if (!profile.open(QIODevice::ReadOnly) || profile.size() > kMaxIccBytes) {
             requestNativeFallback(QStringLiteral("Native display ICC read/budget validation failed"));
             return;
         }
-        settings.iccProfile = profile.read(8 * 1024 * 1024 + 1);
+        const QByteArray iccBytes = profile.read(kMaxIccBytes + 1);
+        if (iccBytes.size() > kMaxIccBytes) {
+            requestNativeFallback(QStringLiteral("Native display ICC read/budget validation failed"));
+            return;
+        }
+        settings.iccProfile = iccBytes;
     }
     m_native->engine->setRenderSettings(std::move(settings));
 #endif

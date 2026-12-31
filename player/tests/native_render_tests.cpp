@@ -305,6 +305,164 @@ void exerciseRenderer(luma::NativePlaceboRenderer &renderer, const luma::NativeR
     ++snapshot.settings.revision;
     expect(renderer.renderToImage(snapshot, QSize(96, 64), image)
            && !renderer.diagnostics().value(QStringLiteral("iccApplied")).toBool(), "Clearing native ICC removes the active transform");
+    // Default 8-bit fruit dithering and configurable dithering validation
+    {
+        const auto diag = renderer.diagnostics();
+        expect(diag.value(QStringLiteral("ditherActive")).toBool()
+               && diag.value(QStringLiteral("ditherMethod")).toString() == QStringLiteral("fruit")
+               && diag.value(QStringLiteral("ditherDepth")).toInt() == 8
+               && !diag.value(QStringLiteral("deband")).toBool()
+               && !diag.value(QStringLiteral("lutApplied")).toBool(),
+               "Default native render settings enable 8-bit fruit dithering with deband/LUT off");
+
+        snapshot.settings.ditherMethod = QStringLiteral("none");
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), image)
+               && !renderer.diagnostics().value(QStringLiteral("ditherActive")).toBool()
+               && renderer.diagnostics().value(QStringLiteral("ditherDepth")).toInt() == 0,
+               "Disabling native dithering clears dither_params cleanly");
+
+        snapshot.settings.ditherMethod = QStringLiteral("ordered");
+        snapshot.settings.ditherDepth = 4;
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), image)
+               && renderer.diagnostics().value(QStringLiteral("ditherActive")).toBool()
+               && renderer.diagnostics().value(QStringLiteral("ditherMethod")).toString() == QStringLiteral("ordered")
+               && renderer.diagnostics().value(QStringLiteral("ditherDepth")).toInt() == 4,
+               "Configurable native dither method and bit depth apply cleanly");
+
+        snapshot.settings.ditherMethod = QStringLiteral("unsupported_method");
+        ++snapshot.settings.revision;
+        expect(!renderer.renderToImage(snapshot, QSize(96, 64), image) && !renderer.error().isEmpty(),
+               "Unsupported dither method is rejected with a clear diagnostic error");
+
+        snapshot.settings.ditherMethod = QStringLiteral("fruit");
+        snapshot.settings.ditherDepth = 24;
+        ++snapshot.settings.revision;
+        expect(!renderer.renderToImage(snapshot, QSize(96, 64), image) && !renderer.error().isEmpty(),
+               "Out-of-range dither depth is rejected with a clear diagnostic error");
+
+        snapshot.settings.ditherDepth = 8;
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), image) && renderer.error().isEmpty(),
+               "Native renderer recovers cleanly after rejected dither settings");
+    }
+    // Deband toggle propagation into pl_deband_params
+    {
+        snapshot.settings.deband = true;
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), image)
+               && renderer.diagnostics().value(QStringLiteral("deband")).toBool(),
+               "Enabling deband activates pl_deband_params on native renderer");
+        snapshot.settings.deband = false;
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), image)
+               && !renderer.diagnostics().value(QStringLiteral("deband")).toBool(),
+               "Disabling deband clears pl_deband_params cleanly");
+    }
+    // 3D .cube LUT parsing (bytes + path), reload, clear, and malformed/oversized rejection
+    {
+        QImage baselineImg;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), baselineImg), "Baseline SDR frame renders before LUT test");
+        const QByteArray swapRbCube = QByteArrayLiteral(
+            "TITLE \"Swap R and B\"\n"
+            "LUT_3D_SIZE 2\n"
+            "0.0 0.0 0.0\n"
+            "0.0 0.0 1.0\n"
+            "0.0 1.0 0.0\n"
+            "0.0 1.0 1.0\n"
+            "1.0 0.0 0.0\n"
+            "1.0 0.0 1.0\n"
+            "1.0 1.0 0.0\n"
+            "1.0 1.0 1.0\n");
+        const QByteArray identityCube = QByteArrayLiteral(
+            "TITLE \"Identity\"\n"
+            "LUT_3D_SIZE 2\n"
+            "0.0 0.0 0.0\n"
+            "1.0 0.0 0.0\n"
+            "0.0 1.0 0.0\n"
+            "1.0 1.0 0.0\n"
+            "0.0 0.0 1.0\n"
+            "1.0 0.0 1.0\n"
+            "0.0 1.0 1.0\n"
+            "1.0 1.0 1.0\n");
+
+        QImage swappedImg;
+        snapshot.settings.lutCubeData = swapRbCube;
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), swappedImg)
+               && renderer.diagnostics().value(QStringLiteral("lutApplied")).toBool(),
+               "Valid 3D .cube LUT bytes parse and apply via pl_lut_parse_cube");
+        expect(maxImageDelta(baselineImg, swappedImg) >= 20,
+               "3D .cube LUT visibly transforms rendered GPU pixels");
+        expect(swappedImg.save(directory + QLatin1Char('/') + name + QStringLiteral("-lut.png")),
+               "3D .cube LUT pixel evidence saved");
+
+        // Reload a second LUT to verify old pl_custom_lut is safely replaced with zero leaks
+        QImage identityImg;
+        snapshot.settings.lutCubeData = identityCube;
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), identityImg)
+               && renderer.diagnostics().value(QStringLiteral("lutApplied")).toBool(),
+               "Reloading a new 3D .cube LUT replaces the previous pl_custom_lut cleanly");
+        expect(maxImageDelta(baselineImg, identityImg) <= 4,
+               "Identity 3D .cube LUT preserves baseline pixels");
+
+        // Clear LUT bytes and load from file path
+        snapshot.settings.lutCubeData.clear();
+        QFile cubeFile(directory + QStringLiteral("/swap-rb.cube"));
+        expect(cubeFile.open(QIODevice::WriteOnly) && cubeFile.write(swapRbCube) == swapRbCube.size(),
+               "3D .cube LUT fixture file writable");
+        cubeFile.close();
+        QImage fileLutImg;
+        snapshot.settings.lutCubePath = cubeFile.fileName();
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), fileLutImg)
+               && renderer.diagnostics().value(QStringLiteral("lutApplied")).toBool()
+               && maxImageDelta(baselineImg, fileLutImg) >= 20,
+               "3D .cube LUT file path loads, parses, and transforms GPU pixels");
+
+        // Malformed .cube LUT is rejected cleanly without corrupting active state
+        snapshot.settings.lutCubePath.clear();
+        snapshot.settings.lutCubeData = QByteArrayLiteral("LUT_3D_SIZE 2\nnot_a_number\n");
+        ++snapshot.settings.revision;
+        expect(!renderer.renderToImage(snapshot, QSize(96, 64), image) && !renderer.error().isEmpty(),
+               "Malformed 3D .cube LUT is rejected with diagnostic error");
+
+        // Oversized (> 8 MiB) .cube LUT bytes are rejected
+        snapshot.settings.lutCubeData = QByteArray(8 * 1024 * 1024 + 1, ' ');
+        ++snapshot.settings.revision;
+        expect(!renderer.renderToImage(snapshot, QSize(96, 64), image)
+               && renderer.error().contains(QStringLiteral("8 MiB")),
+               "Oversized (> 8 MiB) 3D .cube LUT bytes are rejected");
+
+        // Oversized (> 8 MiB) .cube LUT file is rejected
+        snapshot.settings.lutCubeData.clear();
+        QFile oversizedCube(directory + QStringLiteral("/oversized.cube"));
+        expect(oversizedCube.open(QIODevice::WriteOnly) && oversizedCube.resize(8 * 1024 * 1024 + 16),
+               "Oversized 3D .cube fixture created");
+        oversizedCube.close();
+        snapshot.settings.lutCubePath = oversizedCube.fileName();
+        ++snapshot.settings.revision;
+        expect(!renderer.renderToImage(snapshot, QSize(96, 64), image)
+               && renderer.error().contains(QStringLiteral("8 MiB")),
+               "Oversized (> 8 MiB) 3D .cube LUT file is rejected");
+
+        // Oversized (> 8 MiB) .icc profile is rejected
+        snapshot.settings.lutCubePath.clear();
+        snapshot.settings.iccProfile = QByteArray(8 * 1024 * 1024 + 1, '\0');
+        ++snapshot.settings.revision;
+        expect(!renderer.renderToImage(snapshot, QSize(96, 64), image) && !renderer.error().isEmpty(),
+               "Oversized (> 8 MiB) ICC profile is rejected");
+
+        // Clean recovery and clearing of LUT/ICC
+        snapshot.settings.iccProfile.clear();
+        ++snapshot.settings.revision;
+        expect(renderer.renderToImage(snapshot, QSize(96, 64), image)
+               && !renderer.diagnostics().value(QStringLiteral("lutApplied")).toBool()
+               && renderer.error().isEmpty(),
+               "Clearing LUT/ICC recovers cleanly and removes active LUT");
+    }
     auto subtitled = std::make_shared<luma::NativeVideoFrame>(*original.frame);
     ++subtitled->serial;
     subtitled->subtitle = QImage(12, 12, QImage::Format_RGBA8888_Premultiplied);
@@ -331,8 +489,17 @@ int main(int argc, char **argv) {
     {
         luma::NativePlaceboRenderer renderer;
         expect(renderer.initializeOffscreenVulkan(true), "Actual headless Vulkan/libplacebo device initializes");
-        if (renderer.ready()) exerciseRenderer(renderer, snapshot, directory, QStringLiteral("vulkan"));
-        else std::cerr << renderer.error().toStdString() << '\n';
+        if (renderer.ready()) {
+            exerciseRenderer(renderer, snapshot, directory, QStringLiteral("vulkan"));
+            renderer.reset();
+            const auto resetDiag = renderer.diagnostics();
+            expect(!renderer.ready()
+                   && !resetDiag.value(QStringLiteral("lutApplied")).toBool()
+                   && !resetDiag.value(QStringLiteral("iccApplied")).toBool()
+                   && !resetDiag.value(QStringLiteral("deband")).toBool()
+                   && !resetDiag.value(QStringLiteral("ditherActive")).toBool(),
+                   "NativePlaceboRenderer::reset clears LUT, ICC, deband, and dither state cleanly");
+        } else std::cerr << renderer.error().toStdString() << '\n';
     }
     QOpenGLContext context;
     expect(context.create(), "Actual OpenGL context initializes");

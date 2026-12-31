@@ -15,7 +15,12 @@ struct NativeRenderSettings {
     QString gamutMapping = QStringLiteral("perceptual");
     QStringList shaderPaths;
     QByteArray iccProfile;
+    QByteArray lutCubeData;
+    QString lutCubePath;
     bool linearDownscaling = true;
+    bool deband = false;
+    QString ditherMethod = QStringLiteral("fruit");
+    int ditherDepth = 8;
     float contrastRecovery = 0.0f;
     bool peakDetection = true;
     bool mapDovi = true;
@@ -239,6 +244,13 @@ public:
             {QStringLiteral("requestedContrastRecovery"), static_cast<double>(m_snapshot.settings.contrastRecovery)},
             {QStringLiteral("requestedPeakDetection"), m_snapshot.settings.peakDetection},
             {QStringLiteral("requestedMapDovi"), m_snapshot.settings.mapDovi},
+            {QStringLiteral("requestedDeband"), m_snapshot.settings.deband},
+            {QStringLiteral("requestedDitherMethod"), m_snapshot.settings.ditherMethod},
+            {QStringLiteral("requestedDitherDepth"), m_snapshot.settings.ditherDepth},
+            {QStringLiteral("requestedIccActive"), !m_snapshot.settings.iccProfile.isEmpty()},
+            {QStringLiteral("requestedLutActive"),
+                !m_snapshot.settings.lutCubeData.isEmpty() || !m_snapshot.settings.lutCubePath.isEmpty()},
+            {QStringLiteral("requestedLutPath"), m_snapshot.settings.lutCubePath},
         };
         if (m_renderReady) {
             result.insert(QStringLiteral("sceneGraphRevision"), static_cast<qulonglong>(m_renderedSettingsRevision));

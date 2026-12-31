@@ -15,6 +15,9 @@ extern "C" {
 #include <libplacebo/filters.h>
 #include <libplacebo/opengl.h>
 #include <libplacebo/shaders/custom.h>
+#include <libplacebo/shaders/dithering.h>
+#include <libplacebo/shaders/lut.h>
+#include <libplacebo/shaders/sampling.h>
 #define PL_LIBAV_IMPLEMENTATION 0
 #include <libplacebo/utils/libav.h>
 }
@@ -61,18 +64,27 @@ struct NativePlaceboRenderer::State {
             hooks.clear();
             if (renderer) pl_renderer_destroy(&renderer);
             pl_icc_close(&targetIcc);
+            pl_lut_free(&customLut);
             for (auto &texture : sourceTextures) pl_tex_destroy(gpu, &texture);
             pl_tex_destroy(gpu, &subtitleTexture);
             pl_tex_destroy(gpu, &glTarget);
             pl_tex_destroy(gpu, &downloadTarget);
         }
+        pl_icc_close(&targetIcc);
+        pl_lut_free(&customLut);
         if (gl) pl_opengl_destroy(&gl);
         if (ownedVulkan) pl_vulkan_destroy(&ownedVulkan);
         sharedVulkan.reset();
         gpu = nullptr;
         source = {};
+        renderParameters = {};
+        debandParams = pl_deband_default_params;
+        ditherParams = pl_dither_default_params;
+        appliedDitherMethod = QStringLiteral("fruit");
+        appliedDitherDepth = 8;
         generation = serial = settingsRevision = 0;
         mappedDovi = false;
+        settingsApplied = false;
         lastFrameZeroCopyImport = false;
         lastFramePixelFormat.clear();
         retained.reset();
@@ -83,9 +95,40 @@ struct NativePlaceboRenderer::State {
         return renderer || fail(QStringLiteral("Native libplacebo renderer creation failed: %1").arg(error()));
     }
     bool applySettings(const NativeRenderSettings &settings) {
+        constexpr qsizetype kMaxColorAssetBytes = 8 * 1024 * 1024;
         if (settingsRevision == settings.revision && settingsApplied) return true;
-        if (settings.shaderPaths.size() > 16 || settings.iccProfile.size() > 8 * 1024 * 1024)
+        if (settings.shaderPaths.size() > 16 || settings.iccProfile.size() > kMaxColorAssetBytes)
             return fail(QStringLiteral("Native shader/ICC budget exceeded"));
+        if (settings.lutCubeData.size() > kMaxColorAssetBytes)
+            return fail(QStringLiteral("Native 3D .cube LUT exceeds 8 MiB size limit"));
+        if (settings.ditherDepth < 0 || settings.ditherDepth > 16)
+            return fail(QStringLiteral("Native dither depth %1 is outside supported range (0..16)").arg(settings.ditherDepth));
+        const QString ditherNorm = settings.ditherMethod.trimmed().toLower();
+        bool candidateDitherEnabled = true;
+        pl_dither_method candidateDitherMethod = PL_DITHER_BLUE_NOISE;
+        QString candidateDitherName = QStringLiteral("fruit");
+        if (ditherNorm.isEmpty() || ditherNorm == QLatin1String("fruit")
+            || ditherNorm == QLatin1String("blue_noise") || ditherNorm == QLatin1String("blue-noise")) {
+            candidateDitherMethod = PL_DITHER_BLUE_NOISE;
+            candidateDitherName = QStringLiteral("fruit");
+        } else if (ditherNorm == QLatin1String("ordered")
+                   || ditherNorm == QLatin1String("ordered_lut") || ditherNorm == QLatin1String("ordered-lut")) {
+            candidateDitherMethod = PL_DITHER_ORDERED_LUT;
+            candidateDitherName = QStringLiteral("ordered");
+        } else if (ditherNorm == QLatin1String("ordered_fixed") || ditherNorm == QLatin1String("ordered-fixed")) {
+            candidateDitherMethod = PL_DITHER_ORDERED_FIXED;
+            candidateDitherName = QStringLiteral("ordered_fixed");
+        } else if (ditherNorm == QLatin1String("white_noise") || ditherNorm == QLatin1String("white-noise")
+                   || ditherNorm == QLatin1String("white")) {
+            candidateDitherMethod = PL_DITHER_WHITE_NOISE;
+            candidateDitherName = QStringLiteral("white_noise");
+        } else if (ditherNorm == QLatin1String("no") || ditherNorm == QLatin1String("none")
+                   || ditherNorm == QLatin1String("off")) {
+            candidateDitherEnabled = false;
+            candidateDitherName = QStringLiteral("none");
+        } else {
+            return fail(QStringLiteral("Native dither method '%1' is unsupported").arg(settings.ditherMethod));
+        }
         const auto *tone = pl_find_tone_map_function(settings.toneMapping.toUtf8().constData());
         const auto *gamut = pl_find_gamut_map_function(settings.gamutMapping.toUtf8().constData());
         if (!tone || !gamut) return fail(QStringLiteral("Native tone/gamut mapping algorithm unavailable"));
@@ -95,7 +138,20 @@ struct NativePlaceboRenderer::State {
         });
         pl_icc_object candidateIcc = nullptr;
         const auto discardIcc = qScopeGuard([&candidateIcc] { pl_icc_close(&candidateIcc); });
+        pl_custom_lut *candidateLut = nullptr;
+        const auto discardLut = qScopeGuard([&candidateLut] { pl_lut_free(&candidateLut); });
         QByteArray candidateIccBytes = settings.iccProfile;
+        QByteArray candidateLutBytes = settings.lutCubeData;
+        if (candidateLutBytes.isEmpty() && !settings.lutCubePath.isEmpty()) {
+            QFile lutFile(settings.lutCubePath);
+            if (!lutFile.open(QIODevice::ReadOnly))
+                return fail(QStringLiteral("Native 3D .cube LUT file could not be opened"));
+            if (lutFile.size() > kMaxColorAssetBytes)
+                return fail(QStringLiteral("Native 3D .cube LUT exceeds 8 MiB size limit"));
+            candidateLutBytes = lutFile.read(kMaxColorAssetBytes + 1);
+            if (candidateLutBytes.size() > kMaxColorAssetBytes)
+                return fail(QStringLiteral("Native 3D .cube LUT exceeds 8 MiB size limit"));
+        }
         size_t shaderBytes = 0;
         for (const auto &path : settings.shaderPaths) {
             QFile shader(path);
@@ -121,26 +177,42 @@ struct NativePlaceboRenderer::State {
             if (!pl_icc_update(log, &candidateIcc, &profile, nullptr))
                 return fail(QStringLiteral("Native display ICC profile parsing/support failed"));
         }
+        if (!candidateLutBytes.isEmpty()) {
+            candidateLut = pl_lut_parse_cube(log, candidateLutBytes.constData(), static_cast<size_t>(candidateLutBytes.size()));
+            if (!candidateLut)
+                return fail(QStringLiteral("Native 3D .cube LUT parsing failed"));
+        }
         for (auto &hook : hooks) pl_mpv_user_shader_destroy(&hook);
         hooks.swap(candidateHooks);
         pl_icc_close(&targetIcc);
         std::swap(targetIcc, candidateIcc);
         iccBytes = std::move(candidateIccBytes);
+        pl_lut_free(&customLut);
+        std::swap(customLut, candidateLut);
         colorMapping = pl_color_map_default_params;
         colorMapping.tone_mapping_function = tone;
         colorMapping.gamut_mapping = gamut;
         colorMapping.contrast_recovery = std::isfinite(settings.contrastRecovery)
             ? std::clamp(settings.contrastRecovery, 0.0f, 3.0f) : 0.0f;
         peakDetect = pl_peak_detect_default_params;
+        debandParams = pl_deband_default_params;
+        ditherParams = pl_dither_default_params;
+        ditherParams.method = candidateDitherMethod;
+        appliedDitherMethod = candidateDitherName;
+        appliedDitherDepth = candidateDitherEnabled ? settings.ditherDepth : 0;
         const bool dynamicToneMapping = (tone != &pl_tone_map_clip);
         const bool canPeakDetect = gpu && gpu->glsl.compute && gpu->glsl.max_shmem_size > 0 && gpu->limits.max_ssbo_size > 0;
         renderParameters = pl_render_default_params;
         renderParameters.upscaler = &pl_filter_ewa_lanczos;
         renderParameters.downscaler = &pl_filter_ewa_lanczos;
         renderParameters.disable_linear_scaling = !settings.linearDownscaling;
+        renderParameters.deband_params = settings.deband ? &debandParams : nullptr;
+        renderParameters.dither_params = candidateDitherEnabled ? &ditherParams : nullptr;
         renderParameters.color_map_params = &colorMapping;
         renderParameters.peak_detect_params = (settings.peakDetection && dynamicToneMapping && canPeakDetect)
             ? &peakDetect : nullptr;
+        renderParameters.lut = customLut;
+        renderParameters.lut_type = customLut ? PL_LUT_NATIVE : PL_LUT_UNKNOWN;
         renderParameters.hooks = hooks.data();
         renderParameters.num_hooks = static_cast<int>(hooks.size());
         settingsRevision = settings.revision;
@@ -256,6 +328,9 @@ struct NativePlaceboRenderer::State {
         target.planes[0].components = 4;
         for (int component = 0; component < 4; ++component) target.planes[0].component_mapping[component] = component;
         target.repr = pl_color_repr_rgb;
+        if (renderParameters.dither_params && appliedDitherDepth > 0) {
+            target.repr.bits.color_depth = appliedDitherDepth;
+        }
         target.color = pl_color_space_bt709;
         target.color.hdr.max_luma = 100.0f;
         target.crop = {0, 0, static_cast<float>(texture->params.w), static_cast<float>(texture->params.h)};
@@ -277,6 +352,7 @@ struct NativePlaceboRenderer::State {
     std::shared_ptr<NativeVulkanContext> sharedVulkan;
     pl_renderer renderer = nullptr;
     pl_icc_object targetIcc = nullptr;
+    pl_custom_lut *customLut = nullptr;
     std::array<pl_tex, 4> sourceTextures{};
     pl_tex subtitleTexture = nullptr;
     pl_tex glTarget = nullptr;
@@ -286,9 +362,13 @@ struct NativePlaceboRenderer::State {
     pl_overlay_part overlayPart{};
     pl_color_map_params colorMapping{};
     pl_peak_detect_params peakDetect = pl_peak_detect_default_params;
+    pl_deband_params debandParams = pl_deband_default_params;
+    pl_dither_params ditherParams = pl_dither_default_params;
     pl_render_params renderParameters{};
     std::vector<const pl_hook *> hooks;
     QByteArray iccBytes;
+    QString appliedDitherMethod = QStringLiteral("fruit");
+    int appliedDitherDepth = 8;
     std::shared_ptr<const NativeVideoFrame> retained;
     mutable std::mutex errorMutex;
     QString lastError;
@@ -421,6 +501,11 @@ QVariantMap NativePlaceboRenderer::diagnostics() const {
         {QStringLiteral("ready"), ready()}, {QStringLiteral("renderedFrames"), static_cast<qulonglong>(state.renderedFrames)},
         {QStringLiteral("outputColorSpace"), QStringLiteral("bt709_bt1886_100nits")},
         {QStringLiteral("hdrScanout"), false}, {QStringLiteral("iccApplied"), state.targetIcc != nullptr},
+        {QStringLiteral("lutApplied"), state.customLut != nullptr},
+        {QStringLiteral("deband"), state.renderParameters.deband_params != nullptr},
+        {QStringLiteral("ditherActive"), state.renderParameters.dither_params != nullptr},
+        {QStringLiteral("ditherMethod"), state.appliedDitherMethod},
+        {QStringLiteral("ditherDepth"), state.appliedDitherDepth},
         {QStringLiteral("contrastRecovery"), static_cast<double>(state.colorMapping.contrast_recovery)},
         {QStringLiteral("peakDetection"), state.renderParameters.peak_detect_params != nullptr},
         {QStringLiteral("mapDovi"), state.mappedDovi},
