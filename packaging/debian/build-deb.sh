@@ -32,7 +32,7 @@ Options:
   --hub-bin <path>         Path to release luma-hub binary (default: ${HUB_BIN})
   --camilladsp-bin <path>  Optional bundled camilladsp binary to install as luma-camilladsp
   --bundle-qt-dir <dir>    Optional private Qt prefix (e.g. Ubuntu 24.04 Qt 6.7) installed under /usr/lib/lumacinema/qt6
-  --record-qt-sdk-source   Package the pinned Qt 6.7.3 SDK source record (requires --bundle-qt-dir)
+  --record-qt-sdk-source   Deprecated backward-compatible no-op when paired with --bundle-qt-dir (Qt SDK source notices are always recorded)
   --version <ver>          Package version (default: parsed from CMakeLists.txt)
   --distro-tag <tag>       Suffix tag for filename (e.g. debian13, ubuntu2404)
   --out-dir <dir>          Output directory for .deb (default: ${OUT_DIR})
@@ -125,6 +125,10 @@ if [[ -n "${BUNDLE_QT_DIR}" ]]; then
         exit 1
     fi
     cp -a "${qt_libs[@]}" "${QT_DST}/lib/"
+    # Exclude GPL-3.0-only QtShaderTools and unused optional QtQuick3D / SpatialAudio libraries
+    rm -f "${QT_DST}/lib"/libQt6ShaderTools*.so* \
+          "${QT_DST}/lib"/libQt6Quick3D*.so* \
+          "${QT_DST}/lib"/libQt6SpatialAudio*.so*
     if [[ ${#icu_libs[@]} -gt 0 ]]; then
         cp -a "${icu_libs[@]}" "${QT_DST}/lib/"
     fi
@@ -146,7 +150,12 @@ if [[ -n "${BUNDLE_QT_DIR}" ]]; then
     cat > "${PKG_ROOT}/usr/bin/luma-cinema" <<'WRAPPER'
 #!/bin/bash
 set -euo pipefail
-export LD_LIBRARY_PATH="/usr/lib/lumacinema/qt6/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+# Append private Qt libraries AFTER any explicit user LD_LIBRARY_PATH for LGPL-3.0 relinking
+if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:/usr/lib/lumacinema/qt6/lib"
+else
+    export LD_LIBRARY_PATH="/usr/lib/lumacinema/qt6/lib"
+fi
 export QT_PLUGIN_PATH="/usr/lib/lumacinema/qt6/plugins${QT_PLUGIN_PATH:+:${QT_PLUGIN_PATH}}"
 export QML2_IMPORT_PATH="/usr/lib/lumacinema/qt6/qml${QML2_IMPORT_PATH:+:${QML2_IMPORT_PATH}}"
 export QML_IMPORT_PATH="${QML2_IMPORT_PATH}"
@@ -204,11 +213,9 @@ if [[ -n "${QT_DST}" ]]; then
             chmod 0644 "$qt_file"
         fi
     done < <(find "${QT_DST}" -type f -print0)
-    if [[ ${RECORD_QT_SDK_SOURCE} -eq 1 ]]; then
-        install -Dm0644 "${ROOT_DIR}/LICENSES/THIRD_PARTY/ICU-73.2-LICENSE.txt" \
-            "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/ICU-73.2-LICENSE.txt"
-        python3 "${ROOT_DIR}/packaging/ci/qt-sdk-source.py" record "${PKG_ROOT}" usr/lib/lumacinema/qt6/lib
-    fi
+    install -Dm0644 "${ROOT_DIR}/LICENSES/THIRD_PARTY/ICU-73.2-LICENSE.txt" \
+        "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/ICU-73.2-LICENSE.txt"
+    python3 "${ROOT_DIR}/packaging/ci/qt-sdk-source.py" record "${PKG_ROOT}" usr/lib/lumacinema/qt6/lib
 fi
 
 for elf in "${ELFS[@]}"; do
@@ -344,6 +351,31 @@ License: MPL-2.0 and GPL-3.0-or-later
   /usr/share/doc/lumacinema/camilladsp/SOURCE.txt
 EOF
     fi
+    if [[ -n "${BUNDLE_QT_DIR}" ]]; then
+        cat <<'EOF'
+
+Files: usr/lib/lumacinema/qt6/*
+Copyright: The Qt Company Ltd. and Qt contributors
+License: LGPL-3.0-or-later
+ Bundled private Qt 6.7.3 runtime libraries, plugins, and QML modules are
+ distributed under the GNU Lesser General Public License version 3 or later.
+ On Debian/Ubuntu systems, the LGPL version 3 is installed at
+ /usr/share/common-licenses/LGPL-3 and the incorporated GPL version 3 at
+ /usr/share/common-licenses/GPL-3. The complete bundled license text and
+ upstream source record are installed at:
+  /usr/share/licenses/lumacinema/LGPL-3.0-or-later.txt
+  /usr/share/doc/lumacinema/qt-sdk/SOURCE.txt
+
+Files: usr/lib/lumacinema/qt6/lib/libicu*.so*
+Copyright: 1991-2023 Unicode, Inc. and ICU contributors
+License: Unicode-3.0 and ICU
+ Bundled ICU 73.2 runtime libraries shipped with the private Qt 6.7.3 SDK are
+ distributed under the Unicode-3.0 / ICU License and accompanying third-party
+ notices. The complete license text and upstream source record are installed at:
+  /usr/share/licenses/lumacinema/third-party/ICU-73.2-LICENSE.txt
+  /usr/share/doc/lumacinema/qt-sdk/ICU-SOURCE.txt
+EOF
+    fi
 } > "${PKG_ROOT}/usr/share/doc/lumacinema/copyright"
 chmod 0644 "${PKG_ROOT}/usr/share/doc/lumacinema/copyright"
 
@@ -397,6 +429,18 @@ if [[ -n "${CAMILLADSP_BIN}" ]]; then
             exit 1
         fi
     done
+fi
+if [[ -n "${BUNDLE_QT_DIR}" ]]; then
+    for qt_notice in \
+        "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/ICU-73.2-LICENSE.txt" \
+        "${PKG_ROOT}/usr/share/doc/lumacinema/qt-sdk/SOURCE.txt" \
+        "${PKG_ROOT}/usr/share/doc/lumacinema/qt-sdk/ICU-SOURCE.txt"; do
+        if [[ ! -s "${qt_notice}" ]]; then
+            echo "[ERROR] Missing or empty mandatory bundled Qt/ICU notice: ${qt_notice}" >&2
+            exit 1
+        fi
+    done
+    python3 "${ROOT_DIR}/packaging/ci/qt-sdk-source.py" verify "${PKG_ROOT}" usr/lib/lumacinema/qt6/lib
 fi
 if command -v desktop-file-validate >/dev/null 2>&1; then
     desktop-file-validate "${PKG_ROOT}/usr/share/applications/io.lumacinema.LumaCinema.desktop"

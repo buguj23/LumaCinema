@@ -19,6 +19,23 @@ ICU_SOURCE_SHA512 = ("76dd782db6205833f289d7eb68b60860dddfa3f614f0ba03fe7ec13117
 ICU_LICENSE = Path("usr/share/licenses/lumacinema/third-party/ICU-73.2-LICENSE.txt")
 ICU_LICENSE_SHA256 = "f3005e195ff74d8812cc1f182a1c446fab678d70a10e3dada497585befee5416"
 ICU_RECORD = RECORD.with_name("ICU-SOURCE.txt")
+FORBIDDEN_QT_LIB_PATTERNS = (
+    "libQt6ShaderTools*.so*",
+    "libQt6Quick3D*.so*",
+    "libQt6SpatialAudio*.so*",
+)
+
+
+def check_forbidden_libraries(libdir):
+    found = sorted({
+        path.name
+        for pattern in FORBIDDEN_QT_LIB_PATTERNS
+        for path in libdir.glob(pattern)
+    })
+    if found:
+        raise ValueError(
+            f"Forbidden Qt libraries found in {libdir}: {', '.join(found)}"
+        )
 
 
 def source_record(libdir):
@@ -121,6 +138,7 @@ def main():
         if sha256_file(args.root / ICU_LICENSE) != ICU_LICENSE_SHA256:
             raise ValueError(f"ICU license does not match the upstream text: {ICU_LICENSE}")
         libdir = args.root / args.libdir
+        check_forbidden_libraries(libdir)
         shared_appdir = args.libdir == "usr/lib"
         for relative, expected in ((RECORD, source_record(libdir)), (ICU_RECORD, icu_record(libdir, shared_appdir=shared_appdir))):
             path = args.root / relative

@@ -158,11 +158,11 @@ jobs:
             --hub-bin hub/target/release/luma-hub \
             --camilladsp-bin /tmp/camilladsp-dist/luma-camilladsp \
             --bundle-qt-dir "${QT_ROOT_DIR}" \
-            --record-qt-sdk-source \
             --distro-tag ubuntu2404 \
             --out-dir dist-deb
           sudo apt-get install -y ./dist-deb/lumacinema_*_amd64.deb
           python3 packaging/ci/qt-sdk-source.py verify / usr/lib/lumacinema/qt6/lib
+          bash packaging/debian/check-qt-override.sh /usr/bin/luma-cinema /usr/lib/lumacinema/qt6/lib
           QT_QPA_PLATFORM=offscreen luma-cinema --version
           python3 packaging/ci/verify-package-compliance.py / \
             --camilladsp-bin /usr/libexec/lumacinema/luma-camilladsp \
@@ -537,8 +537,8 @@ jobs:
           if [[ "${#qt_qml[@]}" -gt 0 ]]; then
             cp -a "${qt_qml[@]}" AppDir/usr/qml/
           fi
-          # Remove unused optional QtQuick3D / SpatialAudio libraries shipped with qtmultimedia
-          rm -f AppDir/usr/lib/libQt6Quick3D*.so* AppDir/usr/lib/libQt6SpatialAudio*.so*
+          # Remove unused GPL-3.0-only QtShaderTools and optional QtQuick3D / SpatialAudio libraries
+          rm -f AppDir/usr/lib/libQt6ShaderTools*.so* AppDir/usr/lib/libQt6Quick3D*.so* AppDir/usr/lib/libQt6SpatialAudio*.so*
 
           curl -fsSL https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage \
             -o /tmp/linuxdeploy
