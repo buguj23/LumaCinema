@@ -24,6 +24,72 @@ const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
 const DEFAULT_CLIENT_IDLE_TIMEOUT_SECS: u64 = 300;
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LOCAL_M3U_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB local M3U cap
+const MAX_EPG_FEEDS_PER_REFRESH: usize = 16;
+
+async fn refresh_epg_feeds(db: LibraryDb, urls: Vec<String>) -> Value {
+    let now_utc = chrono::Utc::now().timestamp();
+    let db_prune = db.clone();
+    let _ = tokio::task::spawn_blocking(move || db_prune.prune_expired_iptv_epg(now_utc)).await;
+
+    let feeds: Vec<String> = urls.into_iter().take(MAX_EPG_FEEDS_PER_REFRESH).collect();
+    if feeds.is_empty() {
+        return json!({
+            "ok": true,
+            "feedsAttempted": 0,
+            "feedsSucceeded": 0,
+            "programsStored": 0,
+            "errors": [],
+            "error": ""
+        });
+    }
+
+    let mut feeds_succeeded = 0usize;
+    let mut programs_stored = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    for feed_url in &feeds {
+        match crate::providers::iptv::fetch_epg_xml(feed_url).await {
+            Ok(xml) => {
+                let db_store = db.clone();
+                let url_owned = feed_url.clone();
+                let parse_and_store = tokio::task::spawn_blocking(move || {
+                    let parsed = crate::providers::iptv::parse_xmltv_programs(&xml, now_utc)?;
+                    db_store
+                        .replace_iptv_epg_programs(&url_owned, &parsed, now_utc)
+                        .map_err(|e| format!("EPG 数据库写入失败: {e}"))
+                })
+                .await;
+                match parse_and_store {
+                    Ok(Ok(stored)) => {
+                        feeds_succeeded += 1;
+                        programs_stored += stored;
+                    }
+                    Ok(Err(e)) => errors.push(e),
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+
+    let ok = feeds_succeeded > 0;
+    let summary_err = if ok {
+        String::new()
+    } else {
+        errors
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "EPG 节目单刷新失败".into())
+    };
+    json!({
+        "ok": ok,
+        "feedsAttempted": feeds.len(),
+        "feedsSucceeded": feeds_succeeded,
+        "programsStored": programs_stored,
+        "errors": errors,
+        "error": summary_err
+    })
+}
 
 fn configured_max_connections() -> usize {
     std::env::var("LUMA_HUB_MAX_CONNS")
@@ -2415,14 +2481,32 @@ async fn dispatch_rpc_value(
             match content_res {
                 Ok(content) => {
                     let db_c = db.clone();
-                    match tokio::task::spawn_blocking(move || db_c.import_m3u_content(&content))
-                        .await
+                    match tokio::task::spawn_blocking(move || {
+                        let imported = db_c.import_m3u_content(&content)?;
+                        let epg_urls = if imported > 0 {
+                            db_c.list_distinct_iptv_epg_urls().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        Ok::<_, rusqlite::Error>((imported, epg_urls))
+                    })
+                    .await
                     {
-                        Ok(Ok(imported)) => json!({
-                            "ok": imported > 0,
-                            "imported": imported,
-                            "error": if imported == 0 { "未解析到有效频道条目" } else { "" }
-                        }),
+                        Ok(Ok((imported, epg_urls))) => {
+                            let epg_refresh_triggered = !epg_urls.is_empty();
+                            if epg_refresh_triggered {
+                                let db_bg = db.clone();
+                                tokio::spawn(async move {
+                                    let _ = refresh_epg_feeds(db_bg, epg_urls).await;
+                                });
+                            }
+                            json!({
+                                "ok": imported > 0,
+                                "imported": imported,
+                                "epgRefreshTriggered": epg_refresh_triggered,
+                                "error": if imported == 0 { "未解析到有效频道条目" } else { "" }
+                            })
+                        }
                         Ok(Err(e)) => {
                             json!({ "ok": false, "imported": 0, "error": e.to_string() })
                         }
@@ -2430,6 +2514,34 @@ async fn dispatch_rpc_value(
                     }
                 }
                 Err(e) => json!({ "ok": false, "imported": 0, "error": e }),
+            }
+        }
+        "iptv.refresh_epg" => {
+            let explicit_url = params
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let urls_res = if let Some(u) = explicit_url {
+                Ok(vec![u])
+            } else {
+                let db_c = db.clone();
+                tokio::task::spawn_blocking(move || db_c.list_distinct_iptv_epg_urls())
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+            };
+            match urls_res {
+                Ok(urls) => refresh_epg_feeds(db.clone(), urls).await,
+                Err(e) => json!({
+                    "ok": false,
+                    "feedsAttempted": 0,
+                    "feedsSucceeded": 0,
+                    "programsStored": 0,
+                    "errors": [e],
+                    "error": e
+                }),
             }
         }
         "iptv.toggle_fav" => {
@@ -3184,6 +3296,101 @@ mod tests {
         assert_eq!(iresp["result"]["imported"], 1);
 
         let _ = std::fs::remove_file(&decoded_file);
+        drop(db);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.to_string_lossy()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.to_string_lossy()));
+    }
+
+    #[tokio::test]
+    async fn api_iptv_epg_refresh_and_now_next_list_roundtrip() {
+        let pid = std::process::id();
+        let db_path = std::env::temp_dir().join(format!("luma_api_iptv_epg_{pid}.db"));
+        let td = std::env::temp_dir().join(format!("luma_api_iptv_epg_thumbs_{pid}"));
+        let _ = std::fs::remove_file(&db_path);
+        let db = LibraryDb::open(&db_path).unwrap();
+        let mcp = test_mcp_info();
+
+        let m3u = "#EXTM3U\n\
+                   #EXTINF:-1 tvg-id=\"ch_news\" group-title=\"News\",News HD\n\
+                   http://example.com/news.m3u8\n\
+                   #EXTINF:-1 group-title=\"Other\",Plain Channel\n\
+                   http://example.com/plain.m3u8\n";
+        let imp_req = json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "iptv.import",
+            "params": { "source": m3u }
+        });
+        let imp_resp = dispatch_rpc(&imp_req.to_string(), &db, &td, &mcp).await;
+        assert_eq!(imp_resp["result"]["ok"], true);
+        assert_eq!(imp_resp["result"]["imported"], 2);
+        assert_eq!(imp_resp["result"]["epgRefreshTriggered"], false);
+
+        // Seed EPG rows around current UTC time
+        let now_utc = chrono::Utc::now().timestamp();
+        let seeded = vec![
+            crate::providers::iptv::EpgProgram {
+                tvg_id: "ch_news".into(),
+                start_utc: now_utc - 600,
+                end_utc: now_utc + 1800,
+                title: "Evening Broadcast".into(),
+                description: String::new(),
+            },
+            crate::providers::iptv::EpgProgram {
+                tvg_id: "ch_news".into(),
+                start_utc: now_utc + 1800,
+                end_utc: now_utc + 5400,
+                title: "Late Cinema".into(),
+                description: String::new(),
+            },
+        ];
+        db.replace_iptv_epg_programs("https://epg.example.com/test.xml", &seeded, now_utc)
+            .unwrap();
+
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "iptv.list",
+            "params": { "limit": 20, "offset": 0 }
+        });
+        let list_resp = dispatch_rpc(&list_req.to_string(), &db, &td, &mcp).await;
+        assert_eq!(list_resp["result"]["ok"], true);
+        let chs = list_resp["result"]["channels"].as_array().unwrap();
+        assert_eq!(chs.len(), 2);
+        assert_eq!(chs[0]["nowTitle"], "Evening Broadcast");
+        assert!(!chs[0]["nowStart"].as_str().unwrap().is_empty());
+        assert!(!chs[0]["nowEnd"].as_str().unwrap().is_empty());
+        assert_eq!(chs[0]["nextTitle"], "Late Cinema");
+        assert!(!chs[0]["nextStart"].as_str().unwrap().is_empty());
+        assert_eq!(chs[1]["nowTitle"], "");
+        assert_eq!(chs[1]["nowStart"], "");
+        assert_eq!(chs[1]["nowEnd"], "");
+        assert_eq!(chs[1]["nextTitle"], "");
+        assert_eq!(chs[1]["nextStart"], "");
+
+        // iptv.refresh_epg rejects private/loopback URLs via SSRF protection
+        let ssrf_req = json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "iptv.refresh_epg",
+            "params": { "url": "http://127.0.0.1:9999/epg.xml" }
+        });
+        let ssrf_resp = dispatch_rpc(&ssrf_req.to_string(), &db, &td, &mcp).await;
+        assert_eq!(ssrf_resp["result"]["ok"], false);
+        assert_eq!(ssrf_resp["result"]["feedsAttempted"], 1);
+        assert_eq!(ssrf_resp["result"]["feedsSucceeded"], 0);
+
+        // iptv.clear purges both channels and EPG programs
+        let clr_req = json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "iptv.clear",
+            "params": {}
+        });
+        let clr_resp = dispatch_rpc(&clr_req.to_string(), &db, &td, &mcp).await;
+        assert_eq!(clr_resp["result"]["ok"], true);
+
         drop(db);
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.to_string_lossy()));

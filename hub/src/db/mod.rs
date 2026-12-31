@@ -2,6 +2,8 @@ use crate::keyring::{
     KEYRING_SENTINEL_PREFIX, MEMORY_SECRET_SENTINEL_PREFIX, SecretStore, default_store,
     make_source_key,
 };
+use crate::providers::iptv::EpgProgram;
+use chrono::{DateTime, SecondsFormat, Utc};
 mod cursor;
 use cursor::MEDIA_SELECT_COLUMNS;
 pub use cursor::{HistoryCursor, HistoryPageRequest, MediaCursor, MediaPageRequest, MediaSort};
@@ -241,6 +243,16 @@ pub struct IptvChannel {
     pub epg_url: String,
     #[serde(default)]
     pub catchup: String,
+    #[serde(default)]
+    pub now_title: String,
+    #[serde(default)]
+    pub now_start: String,
+    #[serde(default)]
+    pub now_end: String,
+    #[serde(default)]
+    pub next_title: String,
+    #[serde(default)]
+    pub next_start: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -736,6 +748,21 @@ impl LibraryDb {
                 catchup TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_iptv_group ON iptv_channels(group_name);
+
+            CREATE TABLE IF NOT EXISTS iptv_epg_programs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tvg_id TEXT NOT NULL,
+                start_utc INTEGER NOT NULL,
+                end_utc INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                source_url TEXT NOT NULL DEFAULT '',
+                UNIQUE(tvg_id, start_utc, end_utc)
+            );
+            CREATE INDEX IF NOT EXISTS idx_iptv_epg_lookup
+                ON iptv_epg_programs(tvg_id, start_utc, end_utc);
+            CREATE INDEX IF NOT EXISTS idx_iptv_epg_end
+                ON iptv_epg_programs(end_utc);
 
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
@@ -3819,10 +3846,97 @@ impl LibraryDb {
                 tvg_id: row.get::<_, Option<String>>(8)?.unwrap_or_default(),
                 epg_url: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                 catchup: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                now_title: String::new(),
+                now_start: String::new(),
+                now_end: String::new(),
+                next_title: String::new(),
+                next_start: String::new(),
             })
         })?;
         let channels = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((channels, total))
+    }
+
+    fn format_utc_rfc3339(ts: i64) -> String {
+        DateTime::<Utc>::from_timestamp(ts, 0)
+            .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+            .unwrap_or_default()
+    }
+
+    fn enrich_iptv_now_next(
+        conn: &Connection,
+        channels: &mut [IptvChannel],
+        now_utc: i64,
+    ) -> rusqlite::Result<()> {
+        let mut distinct_ids: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for ch in channels.iter() {
+            let id = ch.tvg_id.trim();
+            if !id.is_empty() && seen.insert(id.to_string()) {
+                distinct_ids.push(id.to_string());
+            }
+        }
+        if distinct_ids.is_empty() {
+            return Ok(());
+        }
+
+        let mut now_stmt = conn.prepare_cached(
+            "SELECT title, start_utc, end_utc FROM iptv_epg_programs \
+             WHERE tvg_id = ?1 AND start_utc <= ?2 AND end_utc > ?2 \
+             ORDER BY start_utc DESC LIMIT 1",
+        )?;
+        let mut next_stmt = conn.prepare_cached(
+            "SELECT title, start_utc FROM iptv_epg_programs \
+             WHERE tvg_id = ?1 AND start_utc >= ?2 AND end_utc > ?2 \
+             ORDER BY start_utc ASC LIMIT 1",
+        )?;
+
+        type NowNextMeta = (String, String, String, String, String);
+        let mut lookup: HashMap<String, NowNextMeta> = HashMap::with_capacity(distinct_ids.len());
+        for tvg_id in distinct_ids {
+            let now_row: Option<(String, i64, i64)> = match now_stmt
+                .query_row(params![&tvg_id, now_utc], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                }) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e),
+            };
+            let next_floor = now_row
+                .as_ref()
+                .map(|(_, _, end)| *end)
+                .unwrap_or_else(|| now_utc.saturating_add(1));
+            let next_row: Option<(String, i64)> = match next_stmt
+                .query_row(params![&tvg_id, next_floor], |r| Ok((r.get(0)?, r.get(1)?)))
+            {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e),
+            };
+            let (now_title, now_start, now_end) = match now_row {
+                Some((t, s, e)) => (t, Self::format_utc_rfc3339(s), Self::format_utc_rfc3339(e)),
+                None => (String::new(), String::new(), String::new()),
+            };
+            let (next_title, next_start) = match next_row {
+                Some((t, s)) => (t, Self::format_utc_rfc3339(s)),
+                None => (String::new(), String::new()),
+            };
+            lookup.insert(
+                tvg_id,
+                (now_title, now_start, now_end, next_title, next_start),
+            );
+        }
+
+        for ch in channels.iter_mut() {
+            if let Some((nt, ns, ne, xt, xs)) = lookup.get(ch.tvg_id.trim()) {
+                ch.now_title = nt.clone();
+                ch.now_start = ns.clone();
+                ch.now_end = ne.clone();
+                ch.next_title = xt.clone();
+                ch.next_start = xs.clone();
+            }
+        }
+        Ok(())
     }
 
     pub fn list_iptv(
@@ -3831,6 +3945,17 @@ impl LibraryDb {
         query: Option<&str>,
         limit: usize,
         offset: usize,
+    ) -> rusqlite::Result<(Vec<IptvChannel>, Vec<String>, i64)> {
+        self.list_iptv_at(group, query, limit, offset, Utc::now().timestamp())
+    }
+
+    pub fn list_iptv_at(
+        &self,
+        group: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+        now_utc: i64,
     ) -> rusqlite::Result<(Vec<IptvChannel>, Vec<String>, i64)> {
         let conn = self.lock_reader();
         let mut groups = vec!["全部".to_string()];
@@ -3856,16 +3981,90 @@ impl LibraryDb {
         });
 
         if can_use_fts
-            && let Ok((channels, total)) =
+            && let Ok((mut channels, total)) =
                 self.run_iptv_query(&conn, group, trimmed_q, limit, offset, true)
             && (total > 0 || trimmed_q.is_some_and(|q| q.chars().all(char::is_alphanumeric)))
         {
+            Self::enrich_iptv_now_next(&conn, &mut channels, now_utc)?;
             return Ok((channels, groups, total));
         }
 
-        let (channels, total) =
+        let (mut channels, total) =
             self.run_iptv_query(&conn, group, trimmed_q, limit, offset, false)?;
+        Self::enrich_iptv_now_next(&conn, &mut channels, now_utc)?;
         Ok((channels, groups, total))
+    }
+
+    pub fn list_distinct_iptv_epg_urls(&self) -> rusqlite::Result<Vec<String>> {
+        let conn = self.lock_reader();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT epg_url FROM iptv_channels WHERE epg_url != '' ORDER BY epg_url ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
+        for row in rows {
+            let raw = row?;
+            for part in raw.split(',') {
+                let u = part.trim();
+                if (u.starts_with("http://") || u.starts_with("https://"))
+                    && seen.insert(u.to_string())
+                {
+                    urls.push(u.to_string());
+                }
+            }
+        }
+        Ok(urls)
+    }
+
+    pub fn replace_iptv_epg_programs(
+        &self,
+        source_url: &str,
+        programs: &[EpgProgram],
+        now_utc: i64,
+    ) -> rusqlite::Result<usize> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM iptv_epg_programs WHERE end_utc <= ?1",
+            params![now_utc],
+        )?;
+        tx.execute(
+            "DELETE FROM iptv_epg_programs WHERE source_url = ?1",
+            params![source_url],
+        )?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO iptv_epg_programs \
+                 (tvg_id, start_utc, end_utc, title, description, source_url) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for prog in programs {
+                if prog.end_utc <= now_utc || prog.end_utc <= prog.start_utc {
+                    continue;
+                }
+                stmt.execute(params![
+                    prog.tvg_id,
+                    prog.start_utc,
+                    prog.end_utc,
+                    prog.title,
+                    prog.description,
+                    source_url
+                ])?;
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn prune_expired_iptv_epg(&self, now_utc: i64) -> rusqlite::Result<usize> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM iptv_epg_programs WHERE end_utc <= ?1",
+            params![now_utc],
+        )
     }
 
     #[cfg(test)]
@@ -3894,8 +4093,11 @@ impl LibraryDb {
     }
 
     pub fn clear_iptv(&self) -> rusqlite::Result<()> {
-        let conn = self.lock_conn();
-        conn.execute("DELETE FROM iptv_channels", [])?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM iptv_channels", [])?;
+        tx.execute("DELETE FROM iptv_epg_programs", [])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -5382,6 +5584,83 @@ mod tests {
         let (all_ch, _, total_all) = db.list_iptv(None, None, 2000, 0).unwrap();
         assert_eq!(total_all, 1200);
         assert_eq!(all_ch.len(), 1200);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn iptv_epg_persistence_pruning_clear_and_now_next_enrichment() {
+        let (db, path) = temp_db("iptv_epg_now_next");
+        let m3u = "#EXTM3U x-tvg-url=\"https://epg.example.com/guide.xml.gz\"\n\
+                   #EXTINF:-1 tvg-id=\"cctv1\" group-title=\"News\",CCTV-1\n\
+                   http://tv.example/cctv1.m3u8\n\
+                   #EXTINF:-1 tvg-id=\"unmatched\" group-title=\"Other\",Unmatched Ch\n\
+                   http://tv.example/unmatched.m3u8\n\
+                   #EXTINF:-1 group-title=\"Other\",No TvgId Ch\n\
+                   http://tv.example/notvg.m3u8\n";
+        assert_eq!(db.import_m3u_content(m3u).unwrap(), 3);
+        assert_eq!(
+            db.list_distinct_iptv_epg_urls().unwrap(),
+            vec!["https://epg.example.com/guide.xml.gz".to_string()]
+        );
+
+        let now_utc =
+            crate::providers::iptv::parse_xmltv_timestamp("20261231103000 +0000").unwrap();
+        let xml = r#"<tv>
+          <programme start="20261231080000 +0000" stop="20261231090000 +0000" channel="cctv1">
+            <title>Already Expired</title>
+          </programme>
+          <programme start="20261231180000 +0800" stop="20261231190000 +0800" channel="cctv1">
+            <title>Morning News</title>
+          </programme>
+          <programme start="20261231190000 +0800" stop="20261231203000 +0800" channel="cctv1">
+            <title>Cinema Special</title>
+          </programme>
+        </tv>"#;
+        let programs = crate::providers::iptv::parse_xmltv_programs(xml, now_utc).unwrap();
+        assert_eq!(programs.len(), 2);
+
+        let stored = db
+            .replace_iptv_epg_programs("https://epg.example.com/guide.xml.gz", &programs, now_utc)
+            .unwrap();
+        assert_eq!(stored, 2);
+
+        // Matched channel gets Now & Next; unmatched channels get empty strings
+        let (chs, _, total) = db.list_iptv_at(None, None, 50, 0, now_utc).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(chs[0].name, "CCTV-1");
+        assert_eq!(chs[0].now_title, "Morning News");
+        assert_eq!(chs[0].now_start, "2026-12-31T10:00:00Z");
+        assert_eq!(chs[0].now_end, "2026-12-31T11:00:00Z");
+        assert_eq!(chs[0].next_title, "Cinema Special");
+        assert_eq!(chs[0].next_start, "2026-12-31T11:00:00Z");
+
+        assert_eq!(chs[1].now_title, "");
+        assert_eq!(chs[1].now_start, "");
+        assert_eq!(chs[1].now_end, "");
+        assert_eq!(chs[1].next_title, "");
+        assert_eq!(chs[1].next_start, "");
+        assert_eq!(chs[2].now_title, "");
+        assert_eq!(chs[2].next_title, "");
+
+        // Pruning expired rows after Morning News ends removes 1 row
+        let after_first =
+            crate::providers::iptv::parse_xmltv_timestamp("20261231110500 +0000").unwrap();
+        let pruned = db.prune_expired_iptv_epg(after_first).unwrap();
+        assert_eq!(pruned, 1);
+
+        let (chs_later, _, _) = db.list_iptv_at(None, None, 50, 0, after_first).unwrap();
+        assert_eq!(chs_later[0].now_title, "Cinema Special");
+        assert_eq!(chs_later[0].next_title, "");
+
+        // clear_iptv purges both iptv_channels and iptv_epg_programs
+        db.clear_iptv().unwrap();
+        let remaining_epg: i64 = db
+            .lock_reader()
+            .query_row("SELECT COUNT(*) FROM iptv_epg_programs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_epg, 0);
 
         drop(db);
         cleanup_db(&path);
