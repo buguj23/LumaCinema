@@ -25,6 +25,128 @@ const DEFAULT_CLIENT_IDLE_TIMEOUT_SECS: u64 = 300;
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LOCAL_M3U_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB local M3U cap
 const MAX_EPG_FEEDS_PER_REFRESH: usize = 16;
+const REMOTE_SYNC_DEBOUNCE_WINDOW: Duration = Duration::from_secs(5);
+const REMOTE_SYNC_SEEK_DELTA_SEC: f64 = 30.0;
+const MAX_REMOTE_SYNC_TRACKED_KEYS: usize = 512;
+
+#[derive(Debug, Clone)]
+struct RemoteSyncDebounceEntry {
+    last_sent_at: std::time::Instant,
+    last_position_sec: f64,
+    started: bool,
+}
+
+fn remote_sync_debounce_map()
+-> &'static std::sync::Mutex<std::collections::HashMap<(i64, String), RemoteSyncDebounceEntry>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(i64, String), RemoteSyncDebounceEntry>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn schedule_remote_playback_sync(
+    src: crate::db::RemoteSource,
+    item_path: String,
+    position_sec: f64,
+    duration_sec: f64,
+    completed: bool,
+    event_hint: Option<&str>,
+    is_paused: bool,
+) -> bool {
+    use crate::providers::{
+        PLAYBACK_REPORT_TIMEOUT, PlaybackEventKind, PlaybackReport, protocol_supports_playback_sync,
+    };
+
+    if !protocol_supports_playback_sync(&src.protocol) || item_path.trim().is_empty() {
+        return false;
+    }
+
+    let now = std::time::Instant::now();
+    let key = (src.id, item_path.clone());
+    let event = {
+        let mut guard = remote_sync_debounce_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let existing = guard.get(&key).cloned();
+        let resolved_event = match event_hint.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("start") => PlaybackEventKind::Start,
+            Some("stop") | Some("stopped") => PlaybackEventKind::Stop,
+            Some("progress") => PlaybackEventKind::Progress,
+            _ if completed => PlaybackEventKind::Stop,
+            _ if existing.as_ref().is_none_or(|e| !e.started) => PlaybackEventKind::Start,
+            _ => PlaybackEventKind::Progress,
+        };
+
+        let is_terminal = completed || resolved_event == PlaybackEventKind::Stop;
+        if !is_terminal
+            && resolved_event == PlaybackEventKind::Progress
+            && let Some(prev) = &existing
+        {
+            let elapsed = now.saturating_duration_since(prev.last_sent_at);
+            let delta = (position_sec - prev.last_position_sec).abs();
+            if elapsed < REMOTE_SYNC_DEBOUNCE_WINDOW && delta < REMOTE_SYNC_SEEK_DELTA_SEC {
+                return false;
+            }
+        }
+
+        if is_terminal {
+            guard.remove(&key);
+        } else {
+            if guard.len() >= MAX_REMOTE_SYNC_TRACKED_KEYS && !guard.contains_key(&key) {
+                guard.retain(|_, v| {
+                    now.saturating_duration_since(v.last_sent_at) < Duration::from_secs(300)
+                });
+                if guard.len() >= MAX_REMOTE_SYNC_TRACKED_KEYS {
+                    guard.clear();
+                }
+            }
+            guard.insert(
+                key,
+                RemoteSyncDebounceEntry {
+                    last_sent_at: now,
+                    last_position_sec: position_sec,
+                    started: true,
+                },
+            );
+        }
+        resolved_event
+    };
+
+    let report = PlaybackReport {
+        item_path,
+        position_sec,
+        duration_sec,
+        completed,
+        event,
+        is_paused,
+    };
+
+    tokio::spawn(async move {
+        let source_id = src.id;
+        let protocol = src.protocol.clone();
+        match tokio::time::timeout(
+            PLAYBACK_REPORT_TIMEOUT,
+            crate::providers::report_playback(&src, &report),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!(
+                    "[luma-hub] remote playback sync failed (source_id={source_id}, protocol={protocol}): {err}"
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "[luma-hub] remote playback sync timed out after {}s (source_id={source_id}, protocol={protocol})",
+                    PLAYBACK_REPORT_TIMEOUT.as_secs()
+                );
+            }
+        }
+    });
+
+    true
+}
 
 async fn refresh_epg_feeds(db: LibraryDb, urls: Vec<String>) -> Value {
     let now_utc = chrono::Utc::now().timestamp();
@@ -1105,19 +1227,35 @@ async fn dispatch_rpc_value(
                 .get("completed")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let event_hint = params
+                .get("event")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let is_paused = params
+                .get("isPaused")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let db_c = db.clone();
             let path_c = path.clone();
-            match tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
-                db_c.save_progress(&path_c, &title, pos, dur, source_id, completed)?;
-                Ok(source_id == 0
-                    && !path_c.starts_with("http://")
-                    && !path_c.starts_with("https://")
-                    && Path::new(&path_c).is_file()
-                    && db_c.needs_media_enrichment(&path_c))
-            })
+            match tokio::task::spawn_blocking(
+                move || -> rusqlite::Result<(bool, Option<crate::db::RemoteSource>)> {
+                    db_c.save_progress(&path_c, &title, pos, dur, source_id, completed)?;
+                    let needs_enrich = source_id == 0
+                        && !path_c.starts_with("http://")
+                        && !path_c.starts_with("https://")
+                        && Path::new(&path_c).is_file()
+                        && db_c.needs_media_enrichment(&path_c);
+                    let remote_src = if source_id > 0 {
+                        db_c.get_source(source_id).ok()
+                    } else {
+                        None
+                    };
+                    Ok((needs_enrich, remote_src))
+                },
+            )
             .await
             {
-                Ok(Ok(needs_enrich)) => {
+                Ok(Ok((needs_enrich, remote_src))) => {
                     let enrichment_started = if needs_enrich {
                         scanner::spawn_single_media_enrichment(
                             db.clone(),
@@ -1127,7 +1265,24 @@ async fn dispatch_rpc_value(
                     } else {
                         false
                     };
-                    json!({ "ok": true, "enrichmentStarted": enrichment_started })
+                    let remote_sync_scheduled = if let Some(src) = remote_src {
+                        schedule_remote_playback_sync(
+                            src,
+                            path.clone(),
+                            pos,
+                            dur,
+                            completed,
+                            event_hint.as_deref(),
+                            is_paused,
+                        )
+                    } else {
+                        false
+                    };
+                    json!({
+                        "ok": true,
+                        "enrichmentStarted": enrichment_started,
+                        "remoteSyncScheduled": remote_sync_scheduled
+                    })
                 }
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
@@ -5815,6 +5970,243 @@ mod tests {
         .await;
         assert_eq!(bad_ext["result"]["ok"], false);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn history_save_non_blocking_remote_sync_debounces_and_never_stalls_local_write() {
+        use std::sync::Mutex;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("luma_history_remote_sync_{pid}"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db = LibraryDb::open(&base.join("test.db")).unwrap();
+        let thumb_dir = base.join("thumbs");
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        let mcp = test_mcp_info();
+
+        // 1. Mock Jellyfin server that records playback sync POST requests
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_c = received.clone();
+        let jf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jf_addr = jf_listener.local_addr().unwrap();
+        let jf_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = jf_listener.accept().await else {
+                    break;
+                };
+                let rec = rec_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    rec.lock().unwrap().push(req);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let jf_sid = db
+            .add_source_ex(
+                "Mock JF",
+                "jellyfin",
+                &format!("http://{jf_addr}"),
+                "viewer",
+                "SyncSecretTok1",
+                false,
+            )
+            .unwrap()
+            .id;
+
+        let item_url = format!("http://{jf_addr}/Videos/item-sync-1/stream?static=true");
+
+        // First save triggers Start event immediately
+        let r1 = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "history.save",
+                "params": {
+                    "path": item_url,
+                    "title": "Sync Test Movie",
+                    "position": 10.0,
+                    "duration": 1000.0,
+                    "sourceId": jf_sid,
+                    "completed": false
+                }
+            })
+            .to_string(),
+            &db,
+            &thumb_dir,
+            &mcp,
+        )
+        .await;
+        assert_eq!(r1["result"]["ok"], true);
+        assert_eq!(r1["result"]["remoteSyncScheduled"], true);
+
+        // Immediate second save with small delta is debounced
+        let r2 = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "history.save",
+                "params": {
+                    "path": item_url,
+                    "title": "Sync Test Movie",
+                    "position": 12.0,
+                    "duration": 1000.0,
+                    "sourceId": jf_sid,
+                    "completed": false
+                }
+            })
+            .to_string(),
+            &db,
+            &thumb_dir,
+            &mcp,
+        )
+        .await;
+        assert_eq!(r2["result"]["ok"], true);
+        assert_eq!(r2["result"]["remoteSyncScheduled"], false);
+
+        // Completed save bypasses debounce and posts Stopped
+        let r3 = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "history.save",
+                "params": {
+                    "path": item_url,
+                    "title": "Sync Test Movie",
+                    "position": 995.0,
+                    "duration": 1000.0,
+                    "sourceId": jf_sid,
+                    "completed": true
+                }
+            })
+            .to_string(),
+            &db,
+            &thumb_dir,
+            &mcp,
+        )
+        .await;
+        assert_eq!(r3["result"]["ok"], true);
+        assert_eq!(r3["result"]["remoteSyncScheduled"], true);
+
+        // Wait briefly for spawned tasks to reach mock server
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while received.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        {
+            let reqs = received.lock().unwrap();
+            assert!(
+                reqs.iter()
+                    .any(|r| r.starts_with("POST /Sessions/Playing HTTP/")),
+                "Expected Start sync call, got: {reqs:?}"
+            );
+            assert!(
+                reqs.iter()
+                    .any(|r| r.starts_with("POST /Sessions/Playing/Stopped HTTP/")),
+                "Expected Stopped sync call, got: {reqs:?}"
+            );
+        }
+
+        // 2. Stalled/hanging remote server must NEVER block history.save
+        let hang_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang_listener.local_addr().unwrap();
+        let hang_srv = tokio::spawn(async move {
+            if let Ok((_sock, _)) = hang_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let plex_sid = db
+            .add_source_ex(
+                "Hanging Plex",
+                "plex",
+                &format!("http://{hang_addr}"),
+                "",
+                "HangPlexTok",
+                false,
+            )
+            .unwrap()
+            .id;
+
+        let t0 = std::time::Instant::now();
+        let r_hang = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "history.save",
+                "params": {
+                    "path": format!("http://{hang_addr}/library/parts/1/file.mkv?ratingKey=777"),
+                    "title": "Stalled Remote Film",
+                    "position": 42.0,
+                    "duration": 600.0,
+                    "sourceId": plex_sid,
+                    "completed": false
+                }
+            })
+            .to_string(),
+            &db,
+            &thumb_dir,
+            &mcp,
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        assert_eq!(r_hang["result"]["ok"], true);
+        assert_eq!(r_hang["result"]["remoteSyncScheduled"], true);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "history.save must not block on stalled remote server; took {elapsed:?}"
+        );
+
+        // 3. Read-only provider (WebDAV) does not schedule remote sync
+        let dav_sid = db
+            .add_source_ex(
+                "ReadOnly WebDAV",
+                "webdav",
+                "http://127.0.0.1:9/dav",
+                "u",
+                "p",
+                false,
+            )
+            .unwrap()
+            .id;
+        let r_dav = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "history.save",
+                "params": {
+                    "path": "http://127.0.0.1:9/dav/movie.mkv",
+                    "title": "WebDAV Film",
+                    "position": 20.0,
+                    "duration": 500.0,
+                    "sourceId": dav_sid,
+                    "completed": false
+                }
+            })
+            .to_string(),
+            &db,
+            &thumb_dir,
+            &mcp,
+        )
+        .await;
+        assert_eq!(r_dav["result"]["ok"], true);
+        assert_eq!(r_dav["result"]["remoteSyncScheduled"], false);
+
+        jf_srv.abort();
+        hang_srv.abort();
         let _ = std::fs::remove_dir_all(&base);
     }
 }
