@@ -714,8 +714,6 @@ jobs:
     name: Native Arch ARM64 (.pkg.tar.zst + namcap)
     needs: [build-camilladsp-aarch64]
     runs-on: ubuntu-24.04-arm
-    container:
-      image: lopsided/archlinux:latest
     steps:
       - uses: actions/checkout@v4
       - name: Download bundled luma-camilladsp (aarch64)
@@ -723,38 +721,50 @@ jobs:
         with:
           name: luma-camilladsp-aarch64
           path: /tmp/camilladsp-dist
-      - name: Build aarch64 .pkg.tar.zst via makepkg & lint with namcap
+      - name: Make luma-camilladsp executable
         run: |
           chmod +x /tmp/camilladsp-dist/luma-camilladsp
-          pacman -Syu --noconfirm --needed \
-            base-devel namcap cmake ninja pkgconf rust python \
-            qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-wayland qt6-svg \
-            mpv libplacebo libass pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
-            wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
-            liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp libsecret vapoursynth wireplumber pipewire-audio
-          useradd -m builder
-          mkdir -p /tmp/arch-build dist-arch
-          cp packaging/arch/PKGBUILD /tmp/arch-build/PKGBUILD
-          chown -R builder:builder /tmp/arch-build
-          chmod -R a+rX "${PWD}" /tmp/camilladsp-dist
-          su - builder -c "cd /tmp/arch-build && \
-            cargo fetch --locked --manifest-path '${PWD}/hub/Cargo.toml' && \
-            LUMA_LOCAL_SRC='${PWD}' \
-            LUMA_CAMILLADSP_BIN='/tmp/camilladsp-dist/luma-camilladsp' \
-            makepkg --noconfirm --nodeps --noextract"
-          cp /tmp/arch-build/lumacinema-[0-9]*.pkg.tar.zst dist-arch/
-          LUMA_CAMILLADSP_BIN=/tmp/camilladsp-dist/luma-camilladsp \
-            ./packaging/arch/check-namcap.sh /tmp/arch-build/PKGBUILD dist-arch/lumacinema-[0-9]*.pkg.tar.zst
-          pacman -U --noconfirm dist-arch/lumacinema-[0-9]*.pkg.tar.zst
-          QT_QPA_PLATFORM=offscreen luma-cinema --version
-          python3 packaging/ci/verify-package-compliance.py / \
-            --camilladsp-bin /usr/lib/lumacinema/luma-camilladsp \
-            --camilladsp-notice-dir /usr/share/licenses/lumacinema/camilladsp \
-            --camilladsp-version "${CAMILLADSP_REPORTED_VERSION}" \
-            --camilladsp-commit "${CAMILLADSP_COMMIT}"
-          dbus-run-session -- python3 tests/test_camilladsp_route.py \
-            --driver /tmp/arch-build/src/build/player/luma_camilladsp_integration \
-            --camilladsp /usr/lib/lumacinema/luma-camilladsp
+          chmod -R a+rX /tmp/camilladsp-dist
+      - name: Build aarch64 .pkg.tar.zst via makepkg & lint with namcap
+        run: |
+          mkdir -p dist-arch
+          docker run --rm \
+            -e "CAMILLADSP_COMMIT=${CAMILLADSP_COMMIT}" \
+            -e "CAMILLADSP_REPORTED_VERSION=${CAMILLADSP_REPORTED_VERSION}" \
+            -v "${PWD}:/src" \
+            -v "/tmp/camilladsp-dist:/cdsp:ro" \
+            -w /src \
+            lopsided/archlinux:latest bash -euxo pipefail -c '
+              pacman -Syu --noconfirm --needed \
+                base-devel tar namcap cmake ninja pkgconf rust python \
+                qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-wayland qt6-svg \
+                mpv libplacebo libass pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
+                wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
+                liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp libsecret vapoursynth wireplumber pipewire-audio
+              useradd -m builder
+              mkdir -p /tmp/arch-build dist-arch
+              cp packaging/arch/PKGBUILD /tmp/arch-build/PKGBUILD
+              chown -R builder:builder /tmp/arch-build
+              chmod -R a+rX /src
+              su - builder -c "cd /tmp/arch-build && \
+                cargo fetch --locked --manifest-path /src/hub/Cargo.toml && \
+                LUMA_LOCAL_SRC=/src \
+                LUMA_CAMILLADSP_BIN=/cdsp/luma-camilladsp \
+                makepkg --noconfirm --nodeps --noextract"
+              cp /tmp/arch-build/lumacinema-[0-9]*.pkg.tar.zst dist-arch/
+              LUMA_CAMILLADSP_BIN=/cdsp/luma-camilladsp \
+                ./packaging/arch/check-namcap.sh /tmp/arch-build/PKGBUILD dist-arch/lumacinema-[0-9]*.pkg.tar.zst
+              pacman -U --noconfirm dist-arch/lumacinema-[0-9]*.pkg.tar.zst
+              QT_QPA_PLATFORM=offscreen luma-cinema --version
+              python3 packaging/ci/verify-package-compliance.py / \
+                --camilladsp-bin /usr/lib/lumacinema/luma-camilladsp \
+                --camilladsp-notice-dir /usr/share/licenses/lumacinema/camilladsp \
+                --camilladsp-version "${CAMILLADSP_REPORTED_VERSION}" \
+                --camilladsp-commit "${CAMILLADSP_COMMIT}"
+              dbus-run-session -- python3 tests/test_camilladsp_route.py \
+                --driver /tmp/arch-build/src/build/player/luma_camilladsp_integration \
+                --camilladsp /usr/lib/lumacinema/luma-camilladsp
+            '
       - name: Upload Arch package artifact (aarch64)
         uses: actions/upload-artifact@v4
         with:
