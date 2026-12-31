@@ -417,6 +417,61 @@ void testBoundedCueClipPlaybackAndReset() {
     ctrl.stop();
 }
 
+void testExternalPrimaryAndSecondarySubtitles() {
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "Temporary directory created for external subtitle fixtures");
+
+    const QString mediaWav = tmp.filePath(QStringLiteral("movie_audio.wav"));
+    const QString primarySrt = tmp.filePath(QStringLiteral("primary_en.srt"));
+    const QString secondarySrt = tmp.filePath(QStringLiteral("secondary_zh.srt"));
+    expect(writeSilentWav(mediaWav, 4000), "Generated WAV fixture for subtitle attachment test");
+
+    auto writeSrt = [](const QString &path, const QByteArray &text) {
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+        return f.write(text) == text.size();
+    };
+    expect(writeSrt(primarySrt, "1\n00:00:00,000 --> 00:00:02,000\nHello primary\n"),
+           "Generated primary SRT fixture");
+    expect(writeSrt(secondarySrt, "1\n00:00:00,000 --> 00:00:02,000\n你好第二字幕\n"),
+           "Generated secondary SRT fixture");
+
+    PipeWireController pipewire(nullptr);
+    AudioCapabilitySnapshot nullCaps;
+    nullCaps.pipewireAvailable = false;
+    nullCaps.alsaAvailable = false;
+    pipewire.outputArbiter()->setCapabilities(nullCaps);
+
+    MpvPlayerController ctrl(nullptr, &pipewire, nullptr);
+    ctrl.ensureInitialized();
+    ctrl.loadMedia(mediaWav, 0.0, QStringLiteral("Subtitle Test Media"));
+    ctrl.setPaused(true);
+
+    const bool mediaLoaded = waitForCondition([&]() {
+        return ctrl.currentPath() == mediaWav && ctrl.duration() > 3.0;
+    }, 5000);
+    expect(mediaLoaded, "Subtitle test media loaded in libmpv");
+
+    ctrl.addExternalSubtitle(primarySrt, false);
+    const bool primaryAttached = waitForCondition([&]() {
+        return ctrl.subtitleTracks().size() == 1 && ctrl.activeSubtitleTrack() > 0;
+    }, 4000);
+    expect(primaryAttached, "addExternalSubtitle(path, false) attaches primary subtitle track");
+    const int primarySid = ctrl.activeSubtitleTrack();
+
+    ctrl.addExternalSubtitle(secondarySrt, true);
+    const bool secondaryAttached = waitForCondition([&]() {
+        return ctrl.subtitleTracks().size() == 2
+               && ctrl.activeSubtitleTrack() == primarySid
+               && ctrl.secondarySubtitleTrack() > 0
+               && ctrl.secondarySubtitleTrack() != primarySid;
+    }, 4000);
+    expect(secondaryAttached,
+           "addExternalSubtitle(path, true) attaches secondary subtitle without replacing primary track");
+
+    ctrl.stop();
+}
+
 void testSingleFileLoadClearsOldQueue() {
     QTemporaryDir dir;
     expect(dir.isValid(), "Temporary directory created for queue isolation test");
@@ -475,12 +530,13 @@ int main(int argc, char **argv) {
     testRuntimeAoAndAlsaReleaseSignals();
     testGaplessPreQueueAndClearBehaviors();
     testBoundedCueClipPlaybackAndReset();
+    testExternalPrimaryAndSecondarySubtitles();
     testSingleFileLoadClearsOldQueue();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";
         return 1;
     }
-    std::cout << "\n[SUMMARY] All MpvPlayerController audiophile/gapless/CUE tests PASSED.\n";
+    std::cout << "\n[SUMMARY] All MpvPlayerController audiophile/gapless/CUE/subtitle tests PASSED.\n";
     return 0;
 }

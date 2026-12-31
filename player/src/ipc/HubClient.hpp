@@ -100,6 +100,14 @@ class HubClient : public QObject {
     Q_PROPERTY(QVariantList activeDialogueCues READ activeDialogueCues NOTIFY activeDialogueCuesChanged)
     Q_PROPERTY(QVariantList dialogueHits READ dialogueHits NOTIFY dialogueHitsChanged)
     Q_PROPERTY(bool dialogueSearching READ dialogueSearching NOTIFY dialogueHitsChanged)
+    Q_PROPERTY(QVariantList onlineSubtitleResults READ onlineSubtitleResults NOTIFY onlineSubtitlesChanged)
+    Q_PROPERTY(bool onlineSubtitleSearching READ onlineSubtitleSearching NOTIFY onlineSubtitlesChanged)
+    Q_PROPERTY(bool onlineSubtitleDownloading READ onlineSubtitleDownloading NOTIFY onlineSubtitlesChanged)
+    Q_PROPERTY(QString onlineSubtitleError READ onlineSubtitleError NOTIFY onlineSubtitlesChanged)
+    Q_PROPERTY(bool onlineSubtitleNeedsSetup READ onlineSubtitleNeedsSetup NOTIFY onlineSubtitlesChanged)
+    Q_PROPERTY(QString onlineSubtitleSetupMessage READ onlineSubtitleSetupMessage NOTIFY onlineSubtitlesChanged)
+    Q_PROPERTY(bool onlineSubtitleApiKeyConfigured READ onlineSubtitleApiKeyConfigured NOTIFY subtitleProviderConfigChanged)
+    Q_PROPERTY(QString onlineSubtitleDerivedQuery READ onlineSubtitleDerivedQuery NOTIFY onlineSubtitlesChanged)
     Q_PROPERTY(QVariantList scrapbookFrames READ scrapbookFrames NOTIFY scrapbookChanged)
     Q_PROPERTY(bool capturingScrapbook READ capturingScrapbook NOTIFY scrapbookChanged)
     Q_PROPERTY(QVariantList similarColorItems READ similarColorItems NOTIFY similarColorChanged)
@@ -168,6 +176,14 @@ public:
     QVariantList activeDialogueCues() const { return m_activeDialogueCues; }
     QVariantList dialogueHits() const { return m_dialogueHits; }
     bool dialogueSearching() const { return m_dialogueSearching; }
+    QVariantList onlineSubtitleResults() const { return m_onlineSubtitleResults; }
+    bool onlineSubtitleSearching() const { return m_onlineSubtitleSearching; }
+    bool onlineSubtitleDownloading() const { return m_onlineSubtitleDownloading; }
+    QString onlineSubtitleError() const { return m_onlineSubtitleError; }
+    bool onlineSubtitleNeedsSetup() const { return m_onlineSubtitleNeedsSetup; }
+    QString onlineSubtitleSetupMessage() const { return m_onlineSubtitleSetupMessage; }
+    bool onlineSubtitleApiKeyConfigured() const { return m_onlineSubtitleApiKeyConfigured; }
+    QString onlineSubtitleDerivedQuery() const { return m_onlineSubtitleDerivedQuery; }
     QVariantList scrapbookFrames() const { return m_scrapbookFrames; }
     bool capturingScrapbook() const { return m_capturingScrapbook; }
     QVariantList similarColorItems() const { return m_similarColorItems; }
@@ -260,6 +276,15 @@ public:
     Q_INVOKABLE void searchDialogue(const QString &query, int limit = 16);
     Q_INVOKABLE void clearDialogueHits();
     Q_INVOKABLE void indexDialogues(const QString &mediaPath = QString());
+    Q_INVOKABLE void searchOnlineSubtitles(const QString &query,
+                                           const QString &language = QStringLiteral("all"),
+                                           const QString &provider = QStringLiteral("all"),
+                                           const QString &mediaPath = QString(),
+                                           int sourceId = 0);
+    Q_INVOKABLE void downloadOnlineSubtitle(const QVariantMap &candidate, bool asSecondary = false);
+    Q_INVOKABLE void clearOnlineSubtitles();
+    Q_INVOKABLE void refreshSubtitleProviderConfig();
+    Q_INVOKABLE void savePublicSubtitleApiKey(const QString &apiKey, const QString &baseUrl = QString());
     Q_INVOKABLE void captureScrapbookFrame(const QString &mediaPath,
                                            const QString &title,
                                            double timestampSec,
@@ -343,6 +368,9 @@ signals:
                               const QString &errorMsg);
     void activeDialogueCuesChanged();
     void dialogueHitsChanged();
+    void onlineSubtitlesChanged();
+    void onlineSubtitleDownloaded(bool ok, const QString &localPath, bool asSecondary, const QString &errorMsg);
+    void subtitleProviderConfigChanged();
     void scrapbookChanged();
     void scrapbookCaptured(bool ok, const QVariantMap &frame);
     void similarColorChanged();
@@ -484,6 +512,14 @@ private:
     QVariantList m_activeDialogueCues;
     QVariantList m_dialogueHits;
     bool m_dialogueSearching = false;
+    QVariantList m_onlineSubtitleResults;
+    bool m_onlineSubtitleSearching = false;
+    bool m_onlineSubtitleDownloading = false;
+    QString m_onlineSubtitleError;
+    bool m_onlineSubtitleNeedsSetup = false;
+    QString m_onlineSubtitleSetupMessage;
+    bool m_onlineSubtitleApiKeyConfigured = false;
+    QString m_onlineSubtitleDerivedQuery;
     QVariantList m_scrapbookFrames;
     bool m_capturingScrapbook = false;
     QVariantList m_similarColorItems;
@@ -536,6 +572,9 @@ private:
     LatestRequest m_previewRequest;
     LatestRequest m_dialogueRequest;
     LatestRequest m_dialogueCuesRequest;
+    LatestRequest m_onlineSubtitleSearchRequest;
+    LatestRequest m_onlineSubtitleDownloadRequest;
+    LatestRequest m_subtitleConfigRequest;
     LatestRequest m_similarRequest;
     LatestRequest m_forgeRequest;
     LatestRequest m_singleFrameRequest;

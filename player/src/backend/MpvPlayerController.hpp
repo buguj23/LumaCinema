@@ -512,7 +512,7 @@ public:
     Q_INVOKABLE void selectAudioTrack(int trackId);
     Q_INVOKABLE void selectSubtitleTrack(int trackId);
     Q_INVOKABLE void selectSecondarySubtitleTrack(int trackId);
-    Q_INVOKABLE void addExternalSubtitle(const QString &path);
+    Q_INVOKABLE void addExternalSubtitle(const QString &path, bool asSecondary = false);
     Q_INVOKABLE void setSubDelay(double sec);
     Q_INVOKABLE void adjustSubDelay(double delta);
     Q_INVOKABLE void setAudioDelay(double sec);

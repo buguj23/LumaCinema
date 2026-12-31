@@ -2128,24 +2128,61 @@ void MpvPlayerController::selectSecondarySubtitleTrack(int trackId) {
     showOsd(trackId <= 0 ? QStringLiteral("双字幕已关闭") : QStringLiteral("第二字幕 #%1").arg(trackId));
 }
 
-void MpvPlayerController::addExternalSubtitle(const QString &path) {
-    if (deferNativeUnsupported(QStringLiteral("external subtitles"), [this, path] { addExternalSubtitle(path); })) return;
+void MpvPlayerController::addExternalSubtitle(const QString &path, bool asSecondary) {
+    if (deferNativeUnsupported(QStringLiteral("external subtitles"), [this, path, asSecondary] { addExternalSubtitle(path, asSecondary); })) return;
     if (path.trimmed().isEmpty()) return;
     QString target = path.trimmed();
     if (target.startsWith(QStringLiteral("file://"))) {
         target = QUrl(target).toLocalFile();
     }
     if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("sub-add"), target, QStringLiteral("select")});
-        showOsd(QStringLiteral("已加载外挂字幕：%1").arg(QFileInfo(target).fileName()));
+        m_directLauncher->sendCommandAsync(QJsonArray{
+            QStringLiteral("sub-add"),
+            target,
+            asSecondary ? QStringLiteral("auto") : QStringLiteral("select"),
+        });
+        showOsd(asSecondary
+                    ? QStringLiteral("已加载第二字幕：%1").arg(QFileInfo(target).fileName())
+                    : QStringLiteral("已加载外挂字幕：%1").arg(QFileInfo(target).fileName()));
         return;
     }
     if (!m_mpv) return;
+    QSet<int> prevIds;
+    if (asSecondary) {
+        for (const QVariant &v : m_subtitleTracks) {
+            const int id = v.toMap().value(QStringLiteral("id")).toInt();
+            if (id > 0) prevIds.insert(id);
+        }
+    }
     const QByteArray utf8 = target.toUtf8();
-    const char *cmd[] = {"sub-add", utf8.constData(), "select", nullptr};
+    const char *flags = asSecondary ? "auto" : "select";
+    const char *cmd[] = {"sub-add", utf8.constData(), flags, nullptr};
     mpv_command_async(m_mpv, 0, cmd);
-    QTimer::singleShot(250, this, [this]() { refreshTracksAndChapters(); });
-    showOsd(QStringLiteral("已加载外挂字幕：%1").arg(QFileInfo(target).fileName()));
+    QTimer::singleShot(250, this, [this, target, asSecondary, prevIds]() {
+        refreshTracksAndChapters();
+        if (!asSecondary) return;
+        int matchedId = 0;
+        int newestId = 0;
+        for (const QVariant &v : m_subtitleTracks) {
+            const QVariantMap m = v.toMap();
+            const int id = m.value(QStringLiteral("id")).toInt();
+            if (id <= 0) continue;
+            const QString extFile = m.value(QStringLiteral("external-filename")).toString();
+            if (!extFile.isEmpty() && extFile == target) {
+                matchedId = id;
+            }
+            if (!prevIds.contains(id) && id > newestId) {
+                newestId = id;
+            }
+        }
+        const int chosen = matchedId > 0 ? matchedId : newestId;
+        if (chosen > 0 && chosen != m_activeSubtitleTrack) {
+            selectSecondarySubtitleTrack(chosen);
+        }
+    });
+    showOsd(asSecondary
+                ? QStringLiteral("已加载第二字幕：%1").arg(QFileInfo(target).fileName())
+                : QStringLiteral("已加载外挂字幕：%1").arg(QFileInfo(target).fileName()));
 }
 
 void MpvPlayerController::setSubDelay(double sec) {

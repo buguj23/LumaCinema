@@ -11,8 +11,57 @@ GlassIsland {
     radius: 16
 
     property string activeTab: "subtitle" // "subtitle" | "audio"
+    property bool onlineSearchExpanded: false
+    property bool showApiKeyEditor: false
+    property string selectedSubLang: "zh"
+    property string selectedSubProvider: "all"
+    property string lastSyncedMediaPath: ""
     signal tabSelected(string tab)
     signal loadExternalSubtitleRequested()
+
+    function triggerOnlineSubtitleSearch() {
+        let q = subSearchInput.text.trim()
+        if (q.length === 0 && Player.mediaTitle.trim().length > 0) {
+            q = Player.mediaTitle.trim()
+            subSearchInput.text = q
+        }
+        Hub.searchOnlineSubtitles(q, drawer.selectedSubLang, drawer.selectedSubProvider, Player.currentPath, Player.currentSourceId)
+    }
+
+    function openOnlineSubtitleSearch() {
+        drawer.onlineSearchExpanded = true
+        if (subSearchInput.text.trim().length === 0 && Player.mediaTitle.trim().length > 0) {
+            subSearchInput.text = Player.mediaTitle.trim()
+        }
+        if (Hub.connected) {
+            Hub.refreshSubtitleProviderConfig()
+        }
+    }
+
+    Connections {
+        target: Player
+        function onMediaStateChanged() {
+            if (Player.currentPath !== drawer.lastSyncedMediaPath) {
+                drawer.lastSyncedMediaPath = Player.currentPath
+                subSearchInput.text = Player.mediaTitle.trim()
+                Hub.clearOnlineSubtitles()
+            }
+        }
+    }
+
+    Connections {
+        target: Hub
+        function onOnlineSubtitleDownloaded(ok, localPath, asSecondary, errorMsg) {
+            if (ok && localPath.length > 0) {
+                Player.addExternalSubtitle(localPath, asSecondary)
+            }
+        }
+        function onOnlineSubtitlesChanged() {
+            if (subSearchInput.text.trim().length === 0 && Hub.onlineSubtitleDerivedQuery.length > 0) {
+                subSearchInput.text = Hub.onlineSubtitleDerivedQuery
+            }
+        }
+    }
 
     function formatTrackLabel(m, fallback) {
         if (!m) return fallback
@@ -133,6 +182,18 @@ GlassIsland {
                             onClicked: { Player.setHdrSubtitleDim(!Player.hdrSubtitleDim); Hub.setSetting("hdrSubtitleDim", Player.hdrSubtitleDim ? "1" : "0") }
                         }
                         IconButton {
+                            iconName: "search"; label: "在线搜索"; compact: true; buttonHeight: 26; onDarkSurface: true; outlined: true
+                            active: drawer.onlineSearchExpanded
+                            tooltip: "通过 luma-hub 搜索 Jellyfin/Emby 远程字幕或在线字幕"
+                            onClicked: {
+                                if (drawer.onlineSearchExpanded) {
+                                    drawer.onlineSearchExpanded = false
+                                } else {
+                                    drawer.openOnlineSubtitleSearch()
+                                }
+                            }
+                        }
+                        IconButton {
                             iconName: "folder-open"; label: "外挂"; compact: true; buttonHeight: 26; onDarkSurface: true; outlined: true
                             onClicked: drawer.loadExternalSubtitleRequested()
                         }
@@ -161,12 +222,280 @@ GlassIsland {
                     // Helpful empty-state cue when file has no embedded subtitles (e.g. raw BDRip!)
                     Rectangle {
                         visible: Player.subtitleTracks.length === 0
-                        width: parent.width; height: 34; radius: 8
+                        width: parent.width; height: emptySubCol.implicitHeight + 16; radius: 10
                         color: "#14ffffff"; border.width: 1; border.color: "#1affffff"
+                        Column {
+                            id: emptySubCol
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                            anchors.leftMargin: 10; anchors.rightMargin: 10
+                            spacing: 6
+                            Text {
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                                text: "当前无内嵌字幕 · 可加载本地外挂或在线搜索"
+                                color: "#9aa2b1"; font.pixelSize: 11
+                            }
+                            Row {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                spacing: 8
+                                IconButton {
+                                    iconName: "folder-open"; label: "选择本地文件"; compact: true; buttonHeight: 26; onDarkSurface: true; outlined: true
+                                    onClicked: drawer.loadExternalSubtitleRequested()
+                                }
+                                IconButton {
+                                    iconName: "search"; label: "在线搜索字幕"; compact: true; buttonHeight: 26; onDarkSurface: true; accentFilled: true
+                                    onClicked: drawer.openOnlineSubtitleSearch()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Online / Remote Subtitle Search Section (Hub-managed, matte dark surface)
+                Rectangle {
+                    visible: drawer.onlineSearchExpanded
+                    width: parent.width
+                    height: onlineSubCol.implicitHeight + 20
+                    radius: 10
+                    color: "#14ffffff"
+                    border.width: 1
+                    border.color: "#22ffffff"
+
+                    Column {
+                        id: onlineSubCol
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                        anchors.margins: 10
+                        spacing: 8
+
+                        Item {
+                            width: parent.width; height: 24
+                            Text {
+                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                text: "在线 / 远程字幕搜索"
+                                color: "#ffffff"; font.pixelSize: 12; font.weight: Font.DemiBold
+                            }
+                            IconButton {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                label: Hub.onlineSubtitleApiKeyConfigured ? "Key 已配置" : "配置 Key"
+                                compact: true; buttonHeight: 22; onDarkSurface: true; outlined: true
+                                active: drawer.showApiKeyEditor
+                                onClicked: drawer.showApiKeyEditor = !drawer.showApiKeyEditor
+                            }
+                        }
+
+                        // Query input + Search trigger
+                        Row {
+                            width: parent.width; spacing: 6
+                            Rectangle {
+                                width: parent.width - searchGoBtn.implicitWidth - 6
+                                height: 30; radius: 8
+                                color: "#1c0b0d12"
+                                border.width: 1
+                                border.color: subSearchInput.activeFocus ? Theme.uiAccent : "#28ffffff"
+                                TextInput {
+                                    id: subSearchInput
+                                    anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 12; clip: true
+                                    activeFocusOnTab: true
+                                    Accessible.name: "在线字幕搜索关键词"
+                                    onAccepted: drawer.triggerOnlineSubtitleSearch()
+                                    Text {
+                                        visible: subSearchInput.text.length === 0
+                                        text: "输入片名、剧集 (如 S01E02)…"
+                                        color: "#7f8899"; font.pixelSize: 11
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+                            }
+                            IconButton {
+                                id: searchGoBtn
+                                label: Hub.onlineSubtitleSearching ? "搜索中…" : "搜索"
+                                compact: true; buttonHeight: 30; onDarkSurface: true; accentFilled: true
+                                enabled: !Hub.onlineSubtitleSearching && !Hub.onlineSubtitleDownloading
+                                onClicked: drawer.triggerOnlineSubtitleSearch()
+                            }
+                        }
+
+                        // Language selector
+                        SegmentedControl {
+                            width: parent.width; onDarkSurface: true
+                            currentValue: drawer.selectedSubLang
+                            options: [
+                                { value: "all", label: "全部" },
+                                { value: "zh",  label: "中文" },
+                                { value: "en",  label: "英文" },
+                                { value: "ja",  label: "日文" },
+                                { value: "ko",  label: "韩文" }
+                            ]
+                            onSelected: function(v) { drawer.selectedSubLang = String(v) }
+                        }
+
+                        // Provider filter
+                        SegmentedControl {
+                            width: parent.width; onDarkSurface: true
+                            currentValue: drawer.selectedSubProvider
+                            options: [
+                                { value: "all",           label: "全部来源" },
+                                { value: "jellyfin",      label: "Jellyfin/Emby" },
+                                { value: "opensubtitles", label: "OpenSubtitles" }
+                            ]
+                            onSelected: function(v) { drawer.selectedSubProvider = String(v) }
+                        }
+
+                        // Setup prompt & secure Hub keyring API key input
+                        Rectangle {
+                            visible: Hub.onlineSubtitleNeedsSetup || drawer.showApiKeyEditor
+                            width: parent.width
+                            height: setupCol.implicitHeight + 16
+                            radius: 8
+                            color: "#22181c26"
+                            border.width: 1
+                            border.color: "#36ffffff"
+
+                            Column {
+                                id: setupCol
+                                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                anchors.margins: 8
+                                spacing: 6
+                                Text {
+                                    width: parent.width
+                                    wrapMode: Text.Wrap
+                                    text: Hub.onlineSubtitleSetupMessage.length > 0
+                                          ? Hub.onlineSubtitleSetupMessage
+                                          : "OpenSubtitles API Key 将保存在 luma-hub 系统钥匙串中，不会写入明文配置或日志。"
+                                    color: "#cfd5e0"; font.pixelSize: 11
+                                }
+                                Row {
+                                    width: parent.width; spacing: 6
+                                    Rectangle {
+                                        width: parent.width - saveKeyBtn.implicitWidth - 6
+                                        height: 28; radius: 7
+                                        color: "#1c0b0d12"
+                                        border.width: 1
+                                        border.color: apiKeyInput.activeFocus ? Theme.uiAccent : "#28ffffff"
+                                        TextInput {
+                                            id: apiKeyInput
+                                            anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8
+                                            verticalAlignment: TextInput.AlignVCenter
+                                            echoMode: TextInput.Password
+                                            color: "#ffffff"; font.family: Theme.fontMono; font.pixelSize: 11; clip: true
+                                            activeFocusOnTab: true
+                                            Accessible.name: "OpenSubtitles API Key"
+                                            onAccepted: saveKeyBtn.submitKey()
+                                            Text {
+                                                visible: apiKeyInput.text.length === 0
+                                                text: "输入 OpenSubtitles API Key"
+                                                color: "#7f8899"; font.pixelSize: 11
+                                                anchors.verticalCenter: parent.verticalCenter
+                                            }
+                                        }
+                                    }
+                                    IconButton {
+                                        id: saveKeyBtn
+                                        label: "保存"
+                                        compact: true; buttonHeight: 28; onDarkSurface: true; outlined: true
+                                        function submitKey() {
+                                            Hub.savePublicSubtitleApiKey(apiKeyInput.text)
+                                            apiKeyInput.text = ""
+                                            drawer.showApiKeyEditor = false
+                                        }
+                                        onClicked: submitKey()
+                                    }
+                                }
+                            }
+                        }
+
+                        // Error feedback banner
+                        Rectangle {
+                            visible: Hub.onlineSubtitleError.length > 0
+                            width: parent.width
+                            height: errText.implicitHeight + 12
+                            radius: 8
+                            color: "#2a7f1d1d"
+                            border.width: 1
+                            border.color: "#55ef4444"
+                            Text {
+                                id: errText
+                                anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                anchors.leftMargin: 8; anchors.rightMargin: 8
+                                wrapMode: Text.Wrap
+                                text: Hub.onlineSubtitleError
+                                color: "#fecaca"; font.pixelSize: 11
+                            }
+                        }
+
+                        // Downloading indicator
                         Text {
-                            anchors.centerIn: parent
-                            text: "当前无内嵌字幕 · 点击「外挂」或将 .ass / .srt 拖入窗口"
-                            color: "#9aa2b1"; font.pixelSize: 11
+                            visible: Hub.onlineSubtitleDownloading
+                            width: parent.width
+                            text: "正在通过 luma-hub 安全下载并校验字幕…"
+                            color: "#93c5fd"; font.pixelSize: 11
+                        }
+
+                        // Ranked results list
+                        Column {
+                            visible: Hub.onlineSubtitleResults.length > 0
+                            width: parent.width; spacing: 6
+
+                            Repeater {
+                                model: Hub.onlineSubtitleResults
+                                Rectangle {
+                                    id: subResCard
+                                    required property var modelData
+                                    width: onlineSubCol.width
+                                    height: subResCol.implicitHeight + 14
+                                    radius: 8
+                                    color: "#16ffffff"
+                                    border.width: 1
+                                    border.color: "#20ffffff"
+
+                                    Column {
+                                        id: subResCol
+                                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                        anchors.margins: 7
+                                        spacing: 5
+
+                                        Text {
+                                            width: parent.width
+                                            elide: Text.ElideRight
+                                            text: String(subResCard.modelData.title || subResCard.modelData.filename || "Subtitle")
+                                            color: "#ffffff"; font.pixelSize: 11; font.weight: Font.Medium
+                                        }
+
+                                        Item {
+                                            width: parent.width; height: 24
+                                            Text {
+                                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                                width: parent.width - attachRow.implicitWidth - 6
+                                                elide: Text.ElideRight
+                                                text: String(subResCard.modelData.providerName || subResCard.modelData.provider || "")
+                                                      + " · " + String(subResCard.modelData.language || "und").toUpperCase()
+                                                      + " · ." + String(subResCard.modelData.format || "srt").toUpperCase()
+                                                      + (subResCard.modelData.hashMatch ? " · 精准匹配" : "")
+                                                color: "#9aa2b1"; font.family: Theme.fontMono; font.pixelSize: 10
+                                            }
+                                            Row {
+                                                id: attachRow
+                                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                                spacing: 4
+                                                IconButton {
+                                                    label: "主字幕"; compact: true; buttonHeight: 22; onDarkSurface: true; accentFilled: true
+                                                    enabled: !Hub.onlineSubtitleDownloading
+                                                    onClicked: Hub.downloadOnlineSubtitle(subResCard.modelData, false)
+                                                }
+                                                IconButton {
+                                                    label: "第二"; compact: true; buttonHeight: 22; onDarkSurface: true; outlined: true
+                                                    enabled: !Hub.onlineSubtitleDownloading
+                                                    tooltip: "下载并作为第二字幕叠加显示"
+                                                    onClicked: Hub.downloadOnlineSubtitle(subResCard.modelData, true)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

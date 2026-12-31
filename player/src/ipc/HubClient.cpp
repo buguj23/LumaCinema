@@ -2535,4 +2535,159 @@ void HubClient::clearCache(const QString &scope) {
                  });
 }
 
+void HubClient::searchOnlineSubtitles(const QString &query,
+                                      const QString &language,
+                                      const QString &provider,
+                                      const QString &mediaPath,
+                                      int sourceId) {
+    const uint64_t seq = m_onlineSubtitleSearchRequest.begin();
+    m_onlineSubtitleSearching = true;
+    m_onlineSubtitleError.clear();
+    emit onlineSubtitlesChanged();
+
+    QVariantMap params;
+    const QString trimmedQuery = query.trimmed();
+    if (!trimmedQuery.isEmpty()) {
+        params[QStringLiteral("query")] = trimmedQuery;
+    }
+    params[QStringLiteral("language")] = language.trimmed().isEmpty() ? QStringLiteral("all") : language.trimmed();
+    params[QStringLiteral("provider")] = provider.trimmed().isEmpty() ? QStringLiteral("all") : provider.trimmed();
+    if (!mediaPath.trimmed().isEmpty()) {
+        params[QStringLiteral("mediaPath")] = UrlSanitizer::redact(mediaPath.trimmed());
+    }
+    if (sourceId > 0) {
+        params[QStringLiteral("sourceId")] = sourceId;
+    }
+    params[QStringLiteral("limit")] = 25;
+
+    callRpcAsync(
+        QStringLiteral("subtitles.search"),
+        params,
+        20000,
+        [this, seq](bool ok, const QVariantMap &res) {
+            if (!m_onlineSubtitleSearchRequest.isCurrent(seq)) return;
+            m_onlineSubtitleSearching = false;
+            if (!ok) {
+                m_onlineSubtitleResults.clear();
+                m_onlineSubtitleError = QStringLiteral("无法连接到 luma-hub 字幕搜索服务");
+                emit onlineSubtitlesChanged();
+                return;
+            }
+            m_onlineSubtitleResults = res.value(QStringLiteral("results")).toList();
+            m_onlineSubtitleNeedsSetup = res.value(QStringLiteral("needsSetup")).toBool();
+            m_onlineSubtitleSetupMessage = res.value(QStringLiteral("setupMessage")).toString();
+            m_onlineSubtitleDerivedQuery = res.value(QStringLiteral("derivedQuery")).toString();
+            m_onlineSubtitleError = res.value(QStringLiteral("error")).toString();
+            emit onlineSubtitlesChanged();
+        },
+        [this, seq]() { return !m_onlineSubtitleSearchRequest.isCurrent(seq); });
+}
+
+void HubClient::downloadOnlineSubtitle(const QVariantMap &candidate, bool asSecondary) {
+    const uint64_t seq = m_onlineSubtitleDownloadRequest.begin();
+    m_onlineSubtitleDownloading = true;
+    m_onlineSubtitleError.clear();
+    emit onlineSubtitlesChanged();
+
+    QVariantMap params;
+    params[QStringLiteral("provider")] = candidate.value(QStringLiteral("provider")).toString();
+    params[QStringLiteral("subtitleId")] = candidate.value(QStringLiteral("id")).toString();
+    params[QStringLiteral("filename")] = candidate.value(QStringLiteral("filename")).toString();
+    params[QStringLiteral("format")] = candidate.value(QStringLiteral("format")).toString();
+    params[QStringLiteral("language")] = candidate.value(QStringLiteral("language")).toString();
+    if (candidate.contains(QStringLiteral("sourceId"))) {
+        params[QStringLiteral("sourceId")] = candidate.value(QStringLiteral("sourceId")).toInt();
+    }
+    if (candidate.contains(QStringLiteral("itemId"))) {
+        params[QStringLiteral("itemId")] = candidate.value(QStringLiteral("itemId")).toString();
+    }
+    if (candidate.contains(QStringLiteral("mediaSourceId"))) {
+        params[QStringLiteral("mediaSourceId")] = candidate.value(QStringLiteral("mediaSourceId")).toString();
+    }
+    if (candidate.contains(QStringLiteral("streamIndex"))) {
+        params[QStringLiteral("streamIndex")] = candidate.value(QStringLiteral("streamIndex")).toInt();
+    }
+    if (candidate.contains(QStringLiteral("remoteSubtitleId"))) {
+        params[QStringLiteral("remoteSubtitleId")] = candidate.value(QStringLiteral("remoteSubtitleId")).toString();
+    }
+
+    callRpcAsync(
+        QStringLiteral("subtitles.download"),
+        params,
+        25000,
+        [this, seq, asSecondary](bool ok, const QVariantMap &res) {
+            if (!m_onlineSubtitleDownloadRequest.isCurrent(seq)) return;
+            m_onlineSubtitleDownloading = false;
+            const bool rpcOk = ok && res.value(QStringLiteral("ok")).toBool();
+            const QString localPath = res.value(QStringLiteral("localPath")).toString();
+            const QString err = rpcOk
+                                    ? QString()
+                                    : (res.value(QStringLiteral("error")).toString().isEmpty()
+                                           ? QStringLiteral("字幕下载失败")
+                                           : res.value(QStringLiteral("error")).toString());
+            if (!rpcOk || localPath.isEmpty()) {
+                m_onlineSubtitleError = err;
+                emit onlineSubtitlesChanged();
+                emit onlineSubtitleDownloaded(false, QString(), asSecondary, err);
+                emit toastMessage(err, true);
+                return;
+            }
+            emit onlineSubtitlesChanged();
+            emit onlineSubtitleDownloaded(true, localPath, asSecondary, QString());
+        });
+}
+
+void HubClient::clearOnlineSubtitles() {
+    m_onlineSubtitleSearchRequest.invalidate();
+    if (!m_onlineSubtitleResults.isEmpty() || m_onlineSubtitleSearching || !m_onlineSubtitleError.isEmpty() || m_onlineSubtitleNeedsSetup) {
+        m_onlineSubtitleResults.clear();
+        m_onlineSubtitleSearching = false;
+        m_onlineSubtitleError.clear();
+        m_onlineSubtitleNeedsSetup = false;
+        m_onlineSubtitleSetupMessage.clear();
+        emit onlineSubtitlesChanged();
+    }
+}
+
+void HubClient::refreshSubtitleProviderConfig() {
+    const uint64_t seq = m_subtitleConfigRequest.begin();
+    callRpcAsync(QStringLiteral("subtitles.config_get"), {}, 5000, [this, seq](bool ok, const QVariantMap &res) {
+        if (!ok || !m_subtitleConfigRequest.isCurrent(seq) || !res.value(QStringLiteral("ok")).toBool()) return;
+        const bool configured = res.value(QStringLiteral("apiKeyConfigured")).toBool();
+        if (m_onlineSubtitleApiKeyConfigured != configured) {
+            m_onlineSubtitleApiKeyConfigured = configured;
+            emit subtitleProviderConfigChanged();
+        }
+    });
+}
+
+void HubClient::savePublicSubtitleApiKey(const QString &apiKey, const QString &baseUrl) {
+    QVariantMap params;
+    params[QStringLiteral("apiKey")] = apiKey.trimmed();
+    if (!baseUrl.trimmed().isEmpty()) {
+        params[QStringLiteral("baseUrl")] = baseUrl.trimmed();
+    }
+    callRpcAsync(QStringLiteral("subtitles.config_set"), params, 8000, [this](bool ok, const QVariantMap &res) {
+        if (ok && res.value(QStringLiteral("ok")).toBool()) {
+            m_onlineSubtitleApiKeyConfigured = res.value(QStringLiteral("apiKeyConfigured")).toBool();
+            if (m_onlineSubtitleApiKeyConfigured) {
+                m_onlineSubtitleNeedsSetup = false;
+                m_onlineSubtitleSetupMessage.clear();
+            }
+            emit subtitleProviderConfigChanged();
+            emit onlineSubtitlesChanged();
+            const QString warn = res.value(QStringLiteral("warning")).toString();
+            emit toastMessage(
+                warn.isEmpty()
+                    ? (m_onlineSubtitleApiKeyConfigured ? QStringLiteral("OpenSubtitles API Key 已安全保存")
+                                                        : QStringLiteral("已清除 OpenSubtitles API Key"))
+                    : warn,
+                false);
+        } else {
+            const QString err = res.value(QStringLiteral("error")).toString();
+            emit toastMessage(err.isEmpty() ? QStringLiteral("保存字幕 API Key 失败") : err, true);
+        }
+    });
+}
+
 } // namespace luma

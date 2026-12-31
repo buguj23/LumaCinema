@@ -6,6 +6,7 @@
 
 pub mod iptv;
 pub mod jellyfin_emby;
+pub mod subtitles;
 pub mod webdav;
 
 use crate::db::RemoteSource;
