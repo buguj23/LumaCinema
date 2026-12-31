@@ -74,6 +74,15 @@ pub fn pending_thumb_count() -> usize {
     PENDING_THUMBS.load(Ordering::Acquire)
 }
 
+/// Async equivalent of `Path::is_file()` that offloads the `stat` syscall off Tokio worker threads
+/// while preserving exact regular-file semantics (returns `false` for directories and missing paths).
+pub(crate) async fn is_regular_file_async(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+}
+
 struct PendingGuard;
 impl Drop for PendingGuard {
     fn drop(&mut self) {
@@ -847,7 +856,7 @@ async fn probe_media_info(media_path: &Path) -> ProbedMedia {
             "json",
             &input_arg,
         ]);
-    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[]);
+    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[]).await;
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
         return ProbedMedia::default();
     };
@@ -1091,9 +1100,10 @@ async fn run_ffmpeg_thumb_inner(
 
             let timeout_secs = if smart_scene { 8 } else { 6 };
             if let Some(out_dir) = out_p.parent() {
-                crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[mp.as_path()], &[out_dir]);
+                crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[mp.as_path()], &[out_dir])
+                    .await;
             } else {
-                crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[mp.as_path()], &[]);
+                crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[mp.as_path()], &[]).await;
             }
             let status_ok = matches!(
                 tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.status()).await,
@@ -1357,7 +1367,7 @@ pub async fn extract_forge_frames_async(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if NON_THUMB_EXTS.contains(&ext.as_str()) || !media_path.is_file() {
+    if NON_THUMB_EXTS.contains(&ext.as_str()) || !is_regular_file_async(media_path).await {
         return (0.0, Vec::new());
     }
 
@@ -1573,7 +1583,7 @@ async fn extract_audio_waveform_bins(audio_path: &Path, bins: usize) -> Vec<f32>
             "s16le",
             "pipe:1",
         ]);
-    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[audio_path], &[]);
+    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[audio_path], &[]).await;
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await else {
         return vec![0.25; n_bins];
     };
@@ -1593,7 +1603,7 @@ pub async fn extract_ticket_audio_clip_async(
     duration_sec: f64,
     cache_dir: &Path,
 ) -> Result<TicketAudioClip, String> {
-    if !media_path.is_file() {
+    if !is_regular_file_async(media_path).await {
         return Err("影片原文件不存在或已移动".to_string());
     }
     let probe = probe_media_info(media_path).await;
@@ -1738,16 +1748,20 @@ pub async fn extract_ticket_audio_clip_async(
                         &mut cmd,
                         &[mp.as_path()],
                         &[ad.as_path()],
-                    );
+                    )
+                    .await;
                     let out_res = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await;
                     let Ok(Ok(out)) = out_res else {
-                        let _ = std::fs::remove_file(&tmp_p);
+                        let _ = tokio::fs::remove_file(&tmp_p).await;
                         return None;
                     };
                     let ok_bytes = out.status.success()
-                        && tmp_p.metadata().map(|m| m.len() > 256).unwrap_or(false);
+                        && tokio::fs::metadata(&tmp_p)
+                            .await
+                            .map(|m| m.len() > 256)
+                            .unwrap_or(false);
                     if !ok_bytes {
-                        let _ = std::fs::remove_file(&tmp_p);
+                        let _ = tokio::fs::remove_file(&tmp_p).await;
                         return None;
                     }
                     let wf = compute_waveform_bins_from_s16le(&out.stdout, 120);
@@ -1803,7 +1817,7 @@ pub fn spawn_single_media_enrichment(
     thumb_cache_dir: PathBuf,
 ) -> bool {
     let key = media_path.to_string_lossy().to_string();
-    if key.is_empty() || !media_path.is_file() {
+    if key.is_empty() {
         return false;
     }
     {
@@ -1835,7 +1849,10 @@ pub fn spawn_single_media_enrichment(
         }
         let _inflight = InflightGuard(key.clone());
 
-        let _ = std::fs::create_dir_all(&thumb_cache_dir);
+        if !is_regular_file_async(&media_path).await {
+            return;
+        }
+        let _ = tokio::fs::create_dir_all(&thumb_cache_dir).await;
         let Ok(_permit) = thumb_semaphore().acquire_owned().await else {
             return;
         };
@@ -1893,7 +1910,11 @@ async fn generate_thumbnail_with_duration_async(
     is_hdr: bool,
 ) -> Option<String> {
     let out = thumb_cache_path(media_path, cache_dir);
-    if out.is_file() && out.metadata().map(|m| m.len() > 256).unwrap_or(false) {
+    if tokio::fs::metadata(&out)
+        .await
+        .map(|m| m.is_file() && m.len() > 256)
+        .unwrap_or(false)
+    {
         return Some(out.to_string_lossy().to_string());
     }
     // Duration-proportional seek + smart scene-selection picks a crisp 1280px HD cinema still (avoiding logos/black fades!)
@@ -2060,7 +2081,7 @@ async fn probe_duration_and_hdr(media_path: &Path) -> (f64, bool) {
             "json",
             &input_arg,
         ]);
-    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[]);
+    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[]).await;
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
         return (12.0, false);
     };
@@ -2340,7 +2361,7 @@ async fn barcode_single_pass_fps(
         "rgb24",
         "pipe:1",
     ]);
-    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[]);
+    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[]).await;
     let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
         .await
         .ok()?
@@ -2422,7 +2443,7 @@ async fn barcode_batch_seeks(
         "rgb24",
         "pipe:1",
     ]);
-    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[]);
+    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[]).await;
     let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
         .await
         .ok()?
@@ -2466,7 +2487,7 @@ fn resample_barcode_slices(raw: Vec<String>, target: usize) -> Vec<String> {
 /// - Short/medium media (`<= 90s`): SINGLE `ffmpeg` pass with `fps=96/dur` outputting raw RGB24 to stdout.
 /// - Feature-length media (`> 90s`): 3 parallel batched multi-input `ffmpeg` keyframe-seek jobs (32 seeks each = 96 slices).
 pub async fn extract_real_movie_barcode_async(media_path: &Path) -> Vec<String> {
-    if !media_path.is_file() {
+    if !is_regular_file_async(media_path).await {
         return Vec::new();
     }
     const SLICES: usize = 96;
@@ -2566,7 +2587,7 @@ async fn extract_embedded_cover_async(
             "3",
             &tmp.to_string_lossy(),
         ]);
-    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[cache_dir]);
+    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[cache_dir]).await;
     let status_ok = tokio::time::timeout(Duration::from_secs(4), cmd.status())
         .await
         .ok()
@@ -2596,7 +2617,7 @@ async fn extract_embedded_cover_async(
 /// Extracts ambient Oklch accent color from a local image in <1 ms via ZERO-subprocess in-process
 /// JPEG/PNG/WebP decoding (`imgdecode`), falling back to Landlocked `ffmpeg` only for exotic formats.
 async fn extract_image_accent_hex(image_path: &Path) -> Option<String> {
-    if !image_path.is_file() {
+    if !is_regular_file_async(image_path).await {
         return None;
     }
     let ip_c = image_path.to_path_buf();
@@ -2628,7 +2649,7 @@ async fn extract_image_accent_hex(image_path: &Path) -> Option<String> {
             "rgb24",
             "pipe:1",
         ]);
-    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[image_path], &[]);
+    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[image_path], &[]).await;
     let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
         .await
         .ok()?
@@ -4201,6 +4222,75 @@ FILE "Album.flac" WAVE
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].path, standalone.to_string_lossy());
         assert!(items[0].backing_path.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spawn_single_media_enrichment_rejects_directory_and_missing_file_on_two_thread_runtime() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "luma_single_enrich_reject_{}_{nanos}",
+            std::process::id()
+        ));
+        let dir_path = base.join("not_a_file_dir");
+        let missing_path = base.join("missing.mkv");
+        let thumb_dir = base.join("thumbs");
+        std::fs::create_dir_all(&dir_path).unwrap();
+
+        let db_path = base.join("library.db");
+        let db = LibraryDb::open(&db_path).unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Confirm is_regular_file_async matches Path::is_file semantics exactly
+            assert!(!is_regular_file_async(&dir_path).await);
+            assert!(!is_regular_file_async(&missing_path).await);
+
+            let dir_key = dir_path.to_string_lossy().to_string();
+            let missing_key = missing_path.to_string_lossy().to_string();
+
+            assert!(spawn_single_media_enrichment(
+                db.clone(),
+                dir_path.clone(),
+                thumb_dir.clone()
+            ));
+            assert!(spawn_single_media_enrichment(
+                db.clone(),
+                missing_path.clone(),
+                thumb_dir.clone()
+            ));
+
+            // Wait for both background tasks to reject the invalid paths and release their guards
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let both_released = {
+                    let set = inflight_single_enrich()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    !set.contains(&dir_key) && !set.contains(&missing_key)
+                };
+                if both_released && pending_thumb_count() == 0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "INFLIGHT_SINGLE_ENRICH and PENDING_THUMBS guards did not drain cleanly"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            // Thumb directory should NOT have been created since neither path was a regular file
+            assert!(!thumb_dir.exists());
+        });
 
         let _ = std::fs::remove_dir_all(&base);
     }

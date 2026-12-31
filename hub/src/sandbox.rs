@@ -332,11 +332,6 @@ mod landlock_linux {
         )
     }
 
-    fn is_broad_home_or_root(p: &Path) -> bool {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        is_broad_home_or_root_with_home(p, home.as_deref())
-    }
-
     pub(super) fn collect_gpu_shader_cache_dirs(
         xdg_cache_home: Option<&Path>,
         home_dir: Option<&Path>,
@@ -543,57 +538,116 @@ mod landlock_linux {
         }
     }
 
-    /// Applies a least-privilege Linux Landlock LSM filesystem sandbox to a spawned `ffmpeg`/`ffprobe`
-    /// child process via `pre_exec`.
-    /// - Read-only access to system libraries/drivers (`/usr`, `/lib*`, `/etc`, `/proc`, `/sys`, `/opt`)
-    ///   and strictly to the specific media file(s) being decoded (NEVER exposing `$HOME/.ssh` or `$HOME/.gnupg`).
-    /// - Device access to `/dev` (for `/dev/null`, `/dev/dri`, `/dev/nvidia*`).
-    /// - Read/write access ONLY to explicitly provided output directories (e.g. `thumbs_dir`) and `/tmp`.
-    /// - Graceful no-op on kernels without Landlock support.
-    pub fn apply_to_tokio_command(
-        cmd: &mut tokio::process::Command,
-        read_files: &[&Path],
-        write_dirs: &[&Path],
-    ) {
-        let st = probe_landlock_status();
-        if !st.enforced || st.abi < 1 {
-            return;
-        }
-        let abi = st.abi;
+    pub(super) struct StaticLandlockPaths {
+        pub ro_dirs: Vec<CString>,
+        pub ro_data_dirs: Vec<CString>,
+        pub dev_dirs: Vec<CString>,
+        pub gpu_cache_dirs: Vec<(PathBuf, CString)>,
+        pub fallback_tmp_dir: Option<(PathBuf, CString)>,
+        pub home_dir: Option<PathBuf>,
+    }
+
+    #[cfg(test)]
+    static STATIC_ALLOWLIST_INIT_COUNT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(test)]
+    pub(super) fn static_allowlist_init_count() -> usize {
+        STATIC_ALLOWLIST_INIT_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Computes and caches process-invariant Landlock base paths once per Hub process.
+    /// Note: newly created GPU shader cache directories or Flatpak portal directories will not
+    /// enter the cached allowlist until Hub restarts.
+    pub(super) fn static_landlock_paths() -> &'static StaticLandlockPaths {
+        static STATIC_PATHS: OnceLock<StaticLandlockPaths> = OnceLock::new();
+        STATIC_PATHS.get_or_init(|| {
+            #[cfg(test)]
+            STATIC_ALLOWLIST_INIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+            let env = SandboxPathEnv::detect();
+            let allowlist =
+                build_ro_allowlist(&env, |p| p.is_dir(), |p| std::fs::canonicalize(p).ok());
+            let ro_dirs: Vec<CString> = allowlist
+                .exec_dirs
+                .iter()
+                .filter_map(|p| to_cstring(p))
+                .collect();
+            let ro_data_dirs: Vec<CString> = allowlist
+                .data_dirs
+                .iter()
+                .filter_map(|p| to_cstring(p))
+                .collect();
+
+            let mut dev_dirs: Vec<CString> = Vec::new();
+            if Path::new("/dev").exists()
+                && let Some(cs) = to_cstring(Path::new("/dev"))
+            {
+                dev_dirs.push(cs);
+            }
+
+            // Only grant /tmp if no write_dirs already covers it (and never if temp_dir is somehow /)
+            let tmp = std::env::temp_dir();
+            let fallback_tmp_dir = std::fs::canonicalize(&tmp)
+                .ok()
+                .filter(|canon_tmp| {
+                    canon_tmp.is_dir()
+                        && !is_broad_home_or_root_with_home(canon_tmp, env.home_dir.as_deref())
+                })
+                .and_then(|canon_tmp| to_cstring(&canon_tmp).map(|cs| (canon_tmp, cs)));
+
+            // Scope GPU shader cache strictly to driver subdirs (NEVER expose all of $XDG_CACHE_HOME!)
+            let xdg_cache = std::env::var_os("XDG_CACHE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let gpu_cache_dirs = collect_gpu_shader_cache_dirs(
+                xdg_cache.as_deref(),
+                env.home_dir.as_deref(),
+                |p| p.is_dir(),
+                |p| std::fs::canonicalize(p).ok(),
+            )
+            .into_iter()
+            .filter_map(|cp| to_cstring(&cp).map(|cs| (cp, cs)))
+            .collect();
+
+            StaticLandlockPaths {
+                ro_dirs,
+                ro_data_dirs,
+                dev_dirs,
+                gpu_cache_dirs,
+                fallback_tmp_dir,
+                home_dir: env.home_dir,
+            }
+        })
+    }
+
+    pub(super) struct PreparedLandlockRules {
+        pub allow_network: bool,
+        pub static_paths: &'static StaticLandlockPaths,
+        pub ro_files: Vec<CString>,
+        pub rw_dirs: Vec<CString>,
+    }
+
+    pub(super) fn prepare_landlock_rules_sync(
+        read_files: &[PathBuf],
+        write_dirs: &[PathBuf],
+    ) -> PreparedLandlockRules {
         let allow_network = read_files
             .iter()
             .any(|p| p.to_string_lossy().contains("://"));
 
-        let env = SandboxPathEnv::detect();
-        let allowlist = build_ro_allowlist(&env, |p| p.is_dir(), |p| std::fs::canonicalize(p).ok());
-        let ro_dirs: Vec<CString> = allowlist
-            .exec_dirs
-            .iter()
-            .filter_map(|p| to_cstring(p))
-            .collect();
-        let ro_data_dirs: Vec<CString> = allowlist
-            .data_dirs
-            .iter()
-            .filter_map(|p| to_cstring(p))
-            .collect();
-
-        let mut dev_dirs: Vec<CString> = Vec::new();
-        if Path::new("/dev").exists()
-            && let Some(cs) = to_cstring(Path::new("/dev"))
-        {
-            dev_dirs.push(cs);
-        }
+        let static_paths = static_landlock_paths();
 
         // Allow reading strictly the exact media file(s) (plus canonical target if symlinked),
         // NEVER granting directory-wide access to `$HOME` or unrelated sibling directories.
         let mut ro_files: Vec<CString> = Vec::with_capacity(read_files.len() * 2);
         let mut seen_paths: Vec<PathBuf> = Vec::new();
-        for &rf in read_files {
+        for rf in read_files {
             if rf.is_file() {
                 if !seen_paths.iter().any(|x| x == rf)
                     && let Some(cs) = to_cstring(rf)
                 {
-                    seen_paths.push(rf.to_path_buf());
+                    seen_paths.push(rf.clone());
                     ro_files.push(cs);
                 }
                 if let Ok(canon) = std::fs::canonicalize(rf)
@@ -607,12 +661,13 @@ mod landlock_linux {
             }
         }
 
-        let mut rw_dirs: Vec<CString> = Vec::with_capacity(write_dirs.len() + 4);
+        let mut rw_dirs: Vec<CString> =
+            Vec::with_capacity(write_dirs.len() + static_paths.gpu_cache_dirs.len() + 1);
         let mut seen_rw: Vec<PathBuf> = Vec::new();
-        for &wd in write_dirs {
+        for wd in write_dirs {
             if let Ok(canon) = std::fs::canonicalize(wd)
                 && canon.is_dir()
-                && !is_broad_home_or_root(&canon)
+                && !is_broad_home_or_root_with_home(&canon, static_paths.home_dir.as_deref())
                 && !seen_rw.iter().any(|x| x == &canon)
                 && let Some(cs) = to_cstring(&canon)
             {
@@ -621,38 +676,76 @@ mod landlock_linux {
             }
         }
         // Only grant /tmp if no write_dirs already covers it (and never if temp_dir is somehow /)
-        let tmp = std::env::temp_dir();
         if write_dirs.is_empty()
-            && let Ok(canon_tmp) = std::fs::canonicalize(&tmp)
-            && canon_tmp.is_dir()
-            && !is_broad_home_or_root(&canon_tmp)
-            && !seen_rw.iter().any(|x| x == &canon_tmp)
-            && let Some(cs) = to_cstring(&canon_tmp)
+            && let Some((ref canon_tmp, ref cs)) = static_paths.fallback_tmp_dir
+            && !seen_rw.iter().any(|x| x == canon_tmp)
         {
-            seen_rw.push(canon_tmp);
-            rw_dirs.push(cs);
+            seen_rw.push(canon_tmp.clone());
+            rw_dirs.push(cs.clone());
         }
 
-        // Scope GPU shader cache strictly to driver subdirs (NEVER expose all of $XDG_CACHE_HOME!)
-        let xdg_cache = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let home_dir = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        for cp in collect_gpu_shader_cache_dirs(
-            xdg_cache.as_deref(),
-            home_dir.as_deref(),
-            |p| p.is_dir(),
-            |p| std::fs::canonicalize(p).ok(),
-        ) {
-            if !seen_rw.iter().any(|x| x == &cp)
-                && let Some(cs) = to_cstring(&cp)
-            {
-                seen_rw.push(cp);
-                rw_dirs.push(cs);
+        for (cp, cs) in &static_paths.gpu_cache_dirs {
+            if !seen_rw.iter().any(|x| x == cp) {
+                seen_rw.push(cp.clone());
+                rw_dirs.push(cs.clone());
             }
         }
+
+        PreparedLandlockRules {
+            allow_network,
+            static_paths,
+            ro_files,
+            rw_dirs,
+        }
+    }
+
+    /// Applies a least-privilege Linux Landlock LSM filesystem sandbox to a spawned `ffmpeg`/`ffprobe`
+    /// child process via `pre_exec`.
+    /// - Read-only access to system libraries/drivers (`/usr`, `/lib*`, `/etc`, `/proc`, `/sys`, `/opt`)
+    ///   and strictly to the specific media file(s) being decoded (NEVER exposing `$HOME/.ssh` or `$HOME/.gnupg`).
+    /// - Device access to `/dev` (for `/dev/null`, `/dev/dri`, `/dev/nvidia*`).
+    /// - Read/write access ONLY to explicitly provided output directories (e.g. `thumbs_dir`) and `/tmp`.
+    /// - Graceful no-op on kernels without Landlock support.
+    pub async fn apply_to_tokio_command(
+        cmd: &mut tokio::process::Command,
+        read_files: &[&Path],
+        write_dirs: &[&Path],
+    ) {
+        let read_files_owned: Vec<PathBuf> = read_files.iter().map(|p| p.to_path_buf()).collect();
+        let write_dirs_owned: Vec<PathBuf> = write_dirs.iter().map(|p| p.to_path_buf()).collect();
+
+        let prepared = tokio::task::spawn_blocking(move || {
+            let st = probe_landlock_status();
+            if !st.enforced || st.abi < 1 {
+                return None;
+            }
+            let rules = prepare_landlock_rules_sync(&read_files_owned, &write_dirs_owned);
+            Some((st.abi, rules))
+        })
+        .await;
+
+        let (abi, rules) = match prepared {
+            Ok(Some(v)) => v,
+            Ok(None) => return,
+            Err(_) => {
+                // Fail-closed: never silently exec an unsandboxed child if blocking setup failed
+                // unexpectedly on a Landlock-enforced runtime.
+                if probe_landlock_status().enforced {
+                    // SAFETY: Returns a static raw OS error with zero heap allocations.
+                    unsafe {
+                        cmd.pre_exec(|| Err(std::io::Error::from_raw_os_error(libc::EPERM)));
+                    }
+                }
+                return;
+            }
+        };
+
+        let PreparedLandlockRules {
+            allow_network,
+            static_paths,
+            ro_files,
+            rw_dirs,
+        } = rules;
 
         let (attr, attr_size) = ruleset_attr_for_abi(abi, allow_network);
         let ro_dir_access =
@@ -681,7 +774,7 @@ mod landlock_linux {
             };
 
         // SAFETY: Closure only executes async-signal-safe raw syscalls (`prctl`, `open`, `syscall`, `close`)
-        // on pre-allocated `CString` buffers captured by value.
+        // on pre-allocated `CString` buffers (`'static` cached base paths + per-call vectors captured by value).
         // LNX-16: Fail-closed whenever startup verified enforcement — NEVER silently exec an
         // unsandboxed child if prctl / create_ruleset / restrict_self unexpectedly fails!
         unsafe {
@@ -699,13 +792,13 @@ mod landlock_linux {
                     return Err(std::io::Error::last_os_error());
                 }
                 let rfd = ruleset_fd as i32;
-                for p in &ro_dirs {
+                for p in &static_paths.ro_dirs {
                     add_rule_raw(rfd, p, ro_dir_access);
                 }
-                for p in &ro_data_dirs {
+                for p in &static_paths.ro_data_dirs {
                     add_rule_raw(rfd, p, ro_data_dir_access);
                 }
-                for p in &dev_dirs {
+                for p in &static_paths.dev_dirs {
                     add_rule_raw(rfd, p, dev_access);
                 }
                 for p in &ro_files {
@@ -732,14 +825,14 @@ mod landlock_linux {
 
 /// Applies Linux Landlock LSM sandboxing to a spawned `ffmpeg`/`ffprobe` child process.
 /// Graceful no-op on non-Linux OSes or kernels without Landlock.
-pub fn configure_ffmpeg_landlock(
+pub async fn configure_ffmpeg_landlock(
     cmd: &mut tokio::process::Command,
     read_files: &[&Path],
     write_dirs: &[&Path],
 ) {
     #[cfg(target_os = "linux")]
     {
-        landlock_linux::apply_to_tokio_command(cmd, read_files, write_dirs);
+        landlock_linux::apply_to_tokio_command(cmd, read_files, write_dirs).await;
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -808,7 +901,7 @@ mod tests {
         // 1. Allowed file read MUST succeed
         let mut cmd_ok = tokio::process::Command::new("/bin/cat");
         cmd_ok.arg(&allowed_file);
-        configure_ffmpeg_landlock(&mut cmd_ok, &[&allowed_file], &[&out_dir]);
+        configure_ffmpeg_landlock(&mut cmd_ok, &[&allowed_file], &[&out_dir]).await;
         let res_ok = cmd_ok.output().await.unwrap();
         assert!(res_ok.status.success());
         assert_eq!(res_ok.stdout, b"ALLOWED_MEDIA_BYTES");
@@ -818,7 +911,7 @@ mod tests {
         cmd_wr
             .args(["-c", "printf 'OK' > \"$1\"", "sh"])
             .arg(&out_file);
-        configure_ffmpeg_landlock(&mut cmd_wr, &[&allowed_file], &[&out_dir]);
+        configure_ffmpeg_landlock(&mut cmd_wr, &[&allowed_file], &[&out_dir]).await;
         let res_wr = cmd_wr.output().await.unwrap();
         assert!(res_wr.status.success());
         assert_eq!(std::fs::read(&out_file).unwrap(), b"OK");
@@ -826,7 +919,7 @@ mod tests {
         // 3. Reading forbidden secret_file outside allowed media/out dirs MUST FAIL with EACCES!
         let mut cmd_deny = tokio::process::Command::new("/bin/cat");
         cmd_deny.arg(&secret_file);
-        configure_ffmpeg_landlock(&mut cmd_deny, &[&allowed_file], &[&out_dir]);
+        configure_ffmpeg_landlock(&mut cmd_deny, &[&allowed_file], &[&out_dir]).await;
         let res_deny = cmd_deny.output().await.unwrap();
         assert!(
             !res_deny.status.success(),
@@ -846,7 +939,7 @@ mod tests {
                 "import socket, sys; s = socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', int(sys.argv[1]))); s.sendall(b'LEAK')",
                 &port.to_string(),
             ]);
-            configure_ffmpeg_landlock(&mut cmd_net, &[&allowed_file], &[&out_dir]);
+            configure_ffmpeg_landlock(&mut cmd_net, &[&allowed_file], &[&out_dir]).await;
             let res_net = cmd_net.output().await.unwrap();
             assert!(
                 !res_net.status.success(),
@@ -1042,5 +1135,129 @@ mod tests {
         assert!(!cache_dirs.contains(&PathBuf::from("/home/alice/.cache")));
         assert!(cache_dirs.contains(&PathBuf::from("/home/alice/.cache/mesa_shader_cache")));
         assert!(cache_dirs.contains(&PathBuf::from("/home/alice/.cache/nvidia")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn configure_ffmpeg_landlock_caches_static_allowlist_across_repeated_calls() {
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("luma_landlock_cache_test_{pid}"));
+        let media_a = base.join("media_a");
+        let media_b = base.join("media_b");
+        let out_a = base.join("out_a");
+        let out_b = base.join("out_b");
+        let secret_dir = base.join("secret");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&media_a).unwrap();
+        std::fs::create_dir_all(&media_b).unwrap();
+        std::fs::create_dir_all(&out_a).unwrap();
+        std::fs::create_dir_all(&out_b).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+
+        let file_a = media_a.join("a.bin");
+        let file_b = media_b.join("b.bin");
+        let secret_file = secret_dir.join("secret.key");
+        std::fs::write(&file_a, b"MEDIA_A").unwrap();
+        std::fs::write(&file_b, b"MEDIA_B").unwrap();
+        std::fs::write(&secret_file, b"FORBIDDEN_SECRET").unwrap();
+
+        // Repeated rule preparations must reuse the exact same OnceLock-cached static allowlist
+        // while still resolving distinct per-call media files and output directories.
+        let rules_a = landlock_linux::prepare_landlock_rules_sync(
+            std::slice::from_ref(&file_a),
+            std::slice::from_ref(&out_a),
+        );
+        let rules_b = landlock_linux::prepare_landlock_rules_sync(
+            std::slice::from_ref(&file_b),
+            std::slice::from_ref(&out_b),
+        );
+        assert_eq!(
+            landlock_linux::static_allowlist_init_count(),
+            1,
+            "Static Landlock allowlist must be initialized exactly once per process"
+        );
+        assert!(std::ptr::eq(rules_a.static_paths, rules_b.static_paths));
+        assert!(
+            rules_a
+                .ro_files
+                .iter()
+                .any(|c| c.to_string_lossy().ends_with("a.bin"))
+        );
+        assert!(
+            !rules_a
+                .ro_files
+                .iter()
+                .any(|c| c.to_string_lossy().ends_with("b.bin"))
+        );
+        assert!(
+            rules_b
+                .ro_files
+                .iter()
+                .any(|c| c.to_string_lossy().ends_with("b.bin"))
+        );
+        assert!(
+            !rules_b
+                .ro_files
+                .iter()
+                .any(|c| c.to_string_lossy().ends_with("a.bin"))
+        );
+        let canon_out_a = std::fs::canonicalize(&out_a).unwrap();
+        let canon_out_b = std::fs::canonicalize(&out_b).unwrap();
+        assert!(
+            rules_a
+                .rw_dirs
+                .iter()
+                .any(|c| c.to_string_lossy() == canon_out_a.to_string_lossy())
+        );
+        assert!(
+            rules_b
+                .rw_dirs
+                .iter()
+                .any(|c| c.to_string_lossy() == canon_out_b.to_string_lossy())
+        );
+
+        // Exercise configure_ffmpeg_landlock across repeated calls; when Landlock is enforced
+        // by the kernel, verify per-call media/out access works while forbidden files remain blocked.
+        for (media, out, expected) in [
+            (&file_a, &out_a, b"MEDIA_A".as_slice()),
+            (&file_b, &out_b, b"MEDIA_B".as_slice()),
+        ] {
+            let mut cmd_ok = tokio::process::Command::new("/bin/cat");
+            cmd_ok.arg(media);
+            configure_ffmpeg_landlock(&mut cmd_ok, &[media.as_path()], &[out.as_path()]).await;
+            let res_ok = cmd_ok.output().await.unwrap();
+            assert!(res_ok.status.success());
+            assert_eq!(res_ok.stdout, expected);
+
+            let out_file = out.join("ok.txt");
+            let mut cmd_wr = tokio::process::Command::new("/bin/sh");
+            cmd_wr
+                .args(["-c", "printf 'W' > \"$1\"", "sh"])
+                .arg(&out_file);
+            configure_ffmpeg_landlock(&mut cmd_wr, &[media.as_path()], &[out.as_path()]).await;
+            let res_wr = cmd_wr.output().await.unwrap();
+            assert!(res_wr.status.success());
+            assert_eq!(std::fs::read(&out_file).unwrap(), b"W");
+
+            if landlock_status().enforced {
+                let mut cmd_deny = tokio::process::Command::new("/bin/cat");
+                cmd_deny.arg(&secret_file);
+                configure_ffmpeg_landlock(&mut cmd_deny, &[media.as_path()], &[out.as_path()])
+                    .await;
+                let res_deny = cmd_deny.output().await.unwrap();
+                assert!(
+                    !res_deny.status.success(),
+                    "Landlock MUST block forbidden file after static allowlist caching"
+                );
+                assert!(res_deny.stdout.is_empty());
+            }
+        }
+        assert_eq!(
+            landlock_linux::static_allowlist_init_count(),
+            1,
+            "Repeated configure_ffmpeg_landlock calls must not re-initialize static allowlist"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

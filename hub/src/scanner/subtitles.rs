@@ -476,7 +476,7 @@ pub fn discover_sidecar_subtitles(media_path: &Path) -> Vec<PathBuf> {
 
 /// Extracts the first text subtitle track embedded inside an MKV/MP4 via `ffmpeg` (strict 6s timeout).
 async fn extract_embedded_subtitles_async(media_path: &Path) -> Vec<SubtitleCue> {
-    if !media_path.is_file() {
+    if !super::is_regular_file_async(media_path).await {
         return Vec::new();
     }
     let raw = media_path.to_string_lossy();
@@ -503,7 +503,7 @@ async fn extract_embedded_subtitles_async(media_path: &Path) -> Vec<SubtitleCue>
             "srt",
             "pipe:1",
         ]);
-    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[]);
+    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[media_path], &[]).await;
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await else {
         return Vec::new();
     };
@@ -559,7 +559,7 @@ pub async fn index_media_subtitles_async(
 /// Extracts a curated 5-color perceptual Oklab palette from a still image (sorted dark → light).
 /// Uses zero-subprocess in-process JPEG/PNG/WebP decoding (<1 ms), with Landlocked ffmpeg fallback.
 pub async fn extract_frame_palette_5_async(img_path: &Path) -> Vec<String> {
-    if !img_path.is_file() {
+    if !super::is_regular_file_async(img_path).await {
         return Vec::new();
     }
     let ip_c = img_path.to_path_buf();
@@ -597,7 +597,7 @@ pub async fn extract_frame_palette_5_async(img_path: &Path) -> Vec<String> {
             "rgb24",
             "pipe:1",
         ]);
-    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[img_path], &[]);
+    crate::sandbox::configure_ffmpeg_landlock(&mut cmd, &[img_path], &[]).await;
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
         return Vec::new();
     };
