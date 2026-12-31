@@ -288,6 +288,7 @@ struct GpuCapabilities {
     bool nvOpticalFlowSupported = false;
     bool isSoftwareRasterizer = false;
     double vramTotalMB = 0.0;
+    QString rhiFallbackReason;
 
     GpuDeviceIdentity deviceIdentity() const;
     QString deviceUuidHex() const;

@@ -1301,6 +1301,7 @@ QJsonObject GpuCapabilities::toJson() const {
     }
     return QJsonObject{
         {QStringLiteral("rhiBackend"), rhiBackend},
+        {QStringLiteral("rhiFallbackReason"), rhiFallbackReason},
         {QStringLiteral("renderPath"), renderPath},
         {QStringLiteral("vulkanDevice"), vulkanDevice},
         {QStringLiteral("vulkanDeviceType"), vulkanDeviceType},
