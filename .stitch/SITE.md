@@ -17,13 +17,14 @@ Provide a public, Cinema Atelier-themed web portal for **LumaCinema** (`https://
 - [x] `index` — Landing page (`site/public/index.html`, Stitch screen `d619c399675b4e7da777b41f01492f05`): Cinema Atelier hero with real `player_hdr.png` / `library.png` screenshots, dual-engine overview, verified Linux matrix (`78cfe8d`, 29/29 CI green), native-first packaging preview, and honest MIT vs third-party compliance footer
 - [x] `downloads` — Distribution packages & build matrix (`site/public/downloads.html`, Stitch screen `bb74dac8d6ce47efb1aa03968f8c70ab`): Track 1 native packages, Track 2 Flatpak/AppImage, real build-from-source commands, and `aarch64` unbuilt disclosure
 - [x] `architecture` — Five-layer capability architecture explorer (`site/public/architecture.html`, Stitch screen `c40cf26d19e2473d8861b5f6bed88f75`): `CapabilityProbe`, `VulkanRingInterop`, dual `IVideoEngine`, `AudioOutputArbiter` + `CamillaDSP 4.1`, Rust `luma-hub`, and real RTX 4060 `--check-native-hdr` JSON sample
-- [ ] `compliance` — Per-package licensing, LGPL `libluma-placebo-libav.so.1` ABI isolation, Ubuntu media source archives, Qt 6.7.3 + ICU 73.2 notices, and CamillaDSP attribution
+- [x] `compliance` — Per-package licensing & LGPL compliance matrix (`site/public/compliance.html`, Stitch screen `37d0e4c2f8184e98af628018c27c98fd`): filterable 10-component license table, 7-artifact matrix, ABI isolation gates, and honest pre-tag checklist
 
 ## 5. Roadmap (Ordered Backlog)
 1. ~~Generate and integrate `index.html` into `site/public/index.html`~~ (Completed via Stitch screen `d619c399675b4e7da777b41f01492f05`, audited for factual/license accuracy and self-contained real screenshots).
 2. ~~Generate `downloads.html` with distro-specific install commands~~ (Completed via Stitch screen `bb74dac8d6ce47efb1aa03968f8c70ab`, wired into `index.html`).
 3. ~~Generate `architecture.html` mapping the five-layer stack~~ (Completed via Stitch screen `c40cf26d19e2473d8861b5f6bed88f75`, wired across `index.html` and `downloads.html`).
-4. Generate `compliance.html` turning `docs/LICENSING_AND_COMPLIANCE.md` into an interactive auditable matrix.
+4. ~~Generate `compliance.html` turning `docs/LICENSING_AND_COMPLIANCE.md` into an interactive auditable matrix~~ (Completed via Stitch screen `37d0e4c2f8184e98af628018c27c98fd`, wired across all 4 pages).
+5. **All 4 core sitemap pages complete.** Next creative iteration baton: `roadmap.html` (Phase A 95–97% vs Phase B 73–77% visual progress tracker + Ivory Gallery theme preview toggle).
 
 ## 6. Creative Freedom (Ideas Backlog)
 - Interactive Cinema Atelier dark/ivory theme preview toggle showcasing `#090a0c` Darkroom Charcoal vs `#f4f2ed` Ivory Gallery paper.

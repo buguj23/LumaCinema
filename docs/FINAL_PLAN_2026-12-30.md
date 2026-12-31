@@ -5,7 +5,8 @@
 - `buguj23/LumaCinema` 已确认为 **`public`** 公开仓库；Stitch 设计项目 [`projects/2479353728526915907`](https://stitch.withgoogle.com/projects/2479353728526915907) 已设为 **`PUBLIC`**。
 - `refactor/bottom-layer-v2`（115 个提交）已无冲突 fast-forward 合入 `main`（`78cfe8d482d08fb4fb28e4fc25ac43eea7b0998b`），原分支保留未删。
 - `78cfe8d` 四条 GitHub Actions 全绿（29/29 job）：[CI Fast 52896785161](https://github.com/buguj23/LumaCinema/actions/runs/52896785161)（8/8，含真·无开发包 Native-OFF）、[Cross-Distro 52896785225](https://github.com/buguj23/LumaCinema/actions/runs/52896785225)（4/4）、[Headless 52896785247](https://github.com/buguj23/LumaCinema/actions/runs/52896785247)（9/9）、[Packaging 52896785138](https://github.com/buguj23/LumaCinema/actions/runs/52896785138)（8/8，含 AppImage Qt 6.7.3 + ICU 73.2 与并存发行版 ICU 校验）。
-- 已启动 `stitch-loop` 公开展示站点工作流（`.stitch/` + `site/public/index.html`），下一棒接力页为 `downloads`。
+- 已完成 `stitch-loop` 公开展示站点 4 大核心页面闭环（`.stitch/` + `site/public/{index,downloads,architecture,compliance}.html`，全部经人工事实与许可口径审计修正），下一棒接力页为 `roadmap`。
+- `main @ 78cfe8d` 首轮云端验证：`CI Fast` 8/8、`Cross-Distro` 4/4、`Headless` 9/9、`GHCR Images` 全部通过；`Packaging` 6/8 通过（`Flatpak` 与 `openSUSE` 依赖/构建步骤失败，待新 `main` run 复核）。
 
 ## 2026-12-31 11:50 CST 审计检查点（`8078cc4` + 两处 CI 回归修复 + 真机 `--check-native-hdr` 通过）
 

@@ -1,7 +1,7 @@
 ---
-page: compliance
+page: roadmap
 ---
-A darkroom auditable licensing and LGPL compliance matrix page for **LumaCinema**, reflecting `docs/LICENSING_AND_COMPLIANCE.md`: first-party MIT source code vs combined binary obligations across all 7 distribution artifacts, `libluma-placebo-libav.so.1` 2-symbol ABI isolation, CamillaDSP MPL-2.0 + GPL-3.0-or-later notices, AppImage Ubuntu media source archiving, and private Qt 6.7.3 + ICU 73.2 records.
+A darkroom release-readiness and milestone roadmap page for **LumaCinema**, honestly separating completed Phase A bottom-layer refactoring (`95–97%`, `main @ 78cfe8d` verified across 6 compositors, 4 distros, and 7 package formats) from open Phase B full-vision tracks (`73–77%`: physical HDR scanout + native zero-copy decode, Phase 9 audiophile DAC/DSD/HBR deep dive, Phase 8 network/casting/lyrics ecosystem, and ARM64/multi-GPU HIL), plus an interactive Darkroom Charcoal (`#090a0c`) vs Ivory Gallery (`#f4f2ed`) theme swatch preview.
 
 **DESIGN SYSTEM (REQUIRED):**
 - Theme: Darkroom editorial ("Cinema Atelier"), `#090a0c` canvas, `#0c0d10` sunken rails, `#121418` raised cards, `#050608` theater frames, zero purple/neon gradients.
@@ -13,9 +13,8 @@ A darkroom auditable licensing and LGPL compliance matrix page for **LumaCinema*
 - Restraint & Authenticity: Authentic Linux cinema & audiophile engineering tone, high contrast, honest capability labels (default `libmpv` + Direct HDR vs experimental default-off native FFmpeg/`libplacebo` SDR output; MIT source code vs third-party LGPL/GPL binary notices).
 
 **Page Structure:**
-1. Floating translucent `56px` top navigation bar matching `index.html`, `downloads.html`, and `architecture.html`: Overview, Downloads, Architecture, Compliance (active gold), status pill (`main · 78cfe8d`), GitHub CTA.
-2. Compact editorial page header: serif title "Licensing & LGPL Compliance Matrix", explicit amber notice banner: "Combined binary packages are NEVER MIT-only."
-3. Component License Inventory table (LumaCinema MIT, `libluma-placebo-libav.so.1` LGPL-2.1, `libplacebo` LGPL-2.1, FFmpeg, `libass` ISC, `libmpv`, Qt 6 LGPL-3.0, ICU 73.2, GLSL Shaders MIT/LGPL-3.0, CamillaDSP 4.1 MPL-2.0 + GPL-3.0-or-later).
-4. Per-Package Distribution Matrix covering all 7 artifacts (Debian 13 `.deb`, Ubuntu 24.04 `.deb`, Fedora 42 `.rpm`, openSUSE `.rpm`, Arch `.pkg.tar.zst`, Flatpak KDE 6.12, Portable AppImage `x86_64`), highlighting relink/replacement mechanisms and corresponding source status.
-5. ABI Isolation & Pre-Tag Governance Checklist (`readelf -d` zero native `DT_NEEDED` in Native-OFF, 2-symbol export check in Native-ON, Arch `PKGBUILD` SHA-256 pinning, and remaining Qt/ICU/CamillaDSP pre-tag review items).
-6. Honest footer matching the rest of the site (`© 2026 LumaCinema Contributors`, MIT first-party source vs third-party obligations).
+1. Floating translucent `56px` top navigation bar matching `index.html`, `downloads.html`, `architecture.html`, and `compliance.html`: Overview, Downloads, Architecture, Compliance, Roadmap (active gold), status pill (`main · 78cfe8d`), GitHub CTA.
+2. Dual-Gauge Progress Hero: Track A (Bottom-Layer Refactor & Ship-Ready Beta: `95–97%`) vs Track B (Full 2026 Audiophile/Ecosystem Vision: `73–77%`), with clear status disclaimers.
+3. Four Future Milestone Cards (`#121418`): Native Hardware Zero-Copy & Physical HDR/DV P7; Phase 9 Audiophile DAC/DSD/HDMI HBR Deep Dive; Phase 8 Network/Casting/Lyrics & Confined Extensions; Multi-GPU & ARM64 HIL Expansion.
+4. Interactive Darkroom Charcoal (`#090a0c`) vs Curated Ivory Gallery (`#f4f2ed`) theme swatch card.
+5. Honest footer matching the other 4 pages.

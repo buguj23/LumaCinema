@@ -4,7 +4,7 @@
   "title": "LumaCinema \u2014 Darkroom HDR Cinema Player",
   "visibility": "PUBLIC",
   "createTime": "2026-12-31T09:59:20.407950Z",
-  "updateTime": "2026-12-31T10:09:52.193553Z",
+  "updateTime": "2026-12-31T10:12:04.668772Z",
   "projectType": "PROJECT_DESIGN",
   "origin": "MCP",
   "deviceType": "DESKTOP",
@@ -170,6 +170,14 @@
       "y": 0,
       "width": 2560,
       "height": 4598
+    },
+    "compliance": {
+      "id": "37d0e4c2f8184e98af628018c27c98fd",
+      "sourceScreen": "projects/2479353728526915907/screens/37d0e4c2f8184e98af628018c27c98fd",
+      "x": 7920,
+      "y": 0,
+      "width": 2560,
+      "height": 4666
     }
   },
   "metadata": {
