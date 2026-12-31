@@ -16,13 +16,13 @@ Provide a public, Cinema Atelier-themed web portal for **LumaCinema** (`https://
 ## 4. Sitemap
 - [x] `index` — Landing page (`site/public/index.html`, Stitch screen `d619c399675b4e7da777b41f01492f05`): Cinema Atelier hero with real `player_hdr.png` / `library.png` screenshots, dual-engine overview, verified Linux matrix (`78cfe8d`, 29/29 CI green), native-first packaging preview, and honest MIT vs third-party compliance footer
 - [x] `downloads` — Distribution packages & build matrix (`site/public/downloads.html`, Stitch screen `bb74dac8d6ce47efb1aa03968f8c70ab`): Track 1 native packages, Track 2 Flatpak/AppImage, real build-from-source commands, and `aarch64` unbuilt disclosure
-- [ ] `architecture` — Five-layer capability-probing video/display/audio/hub architecture explorer and `schemaVersion: 1` `--self-test` diagnostic contract
+- [x] `architecture` — Five-layer capability architecture explorer (`site/public/architecture.html`, Stitch screen `c40cf26d19e2473d8861b5f6bed88f75`): `CapabilityProbe`, `VulkanRingInterop`, dual `IVideoEngine`, `AudioOutputArbiter` + `CamillaDSP 4.1`, Rust `luma-hub`, and real RTX 4060 `--check-native-hdr` JSON sample
 - [ ] `compliance` — Per-package licensing, LGPL `libluma-placebo-libav.so.1` ABI isolation, Ubuntu media source archives, Qt 6.7.3 + ICU 73.2 notices, and CamillaDSP attribution
 
 ## 5. Roadmap (Ordered Backlog)
 1. ~~Generate and integrate `index.html` into `site/public/index.html`~~ (Completed via Stitch screen `d619c399675b4e7da777b41f01492f05`, audited for factual/license accuracy and self-contained real screenshots).
 2. ~~Generate `downloads.html` with distro-specific install commands~~ (Completed via Stitch screen `bb74dac8d6ce47efb1aa03968f8c70ab`, wired into `index.html`).
-3. Generate `architecture.html` mapping `IVideoEngine`, `IVideoSurfaceHost`, `VulkanRingInterop`, `PipeWire` + `CamillaDSP`, and Rust `luma-hub`.
+3. ~~Generate `architecture.html` mapping the five-layer stack~~ (Completed via Stitch screen `c40cf26d19e2473d8861b5f6bed88f75`, wired across `index.html` and `downloads.html`).
 4. Generate `compliance.html` turning `docs/LICENSING_AND_COMPLIANCE.md` into an interactive auditable matrix.
 
 ## 6. Creative Freedom (Ideas Backlog)

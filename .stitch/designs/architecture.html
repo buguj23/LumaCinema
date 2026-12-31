@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>LumaCinema — Five-Layer Capability Architecture</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;family=Noto+Serif:wght@500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "status-emerald": "#34d399",
+            "tertiary": "#b2c8ec",
+            "inverse-on-surface": "#303033",
+            "surface-container-highest": "#343537",
+            "surface-container-high": "#292a2c",
+            "outline": "#9a8f82",
+            "inverse-primary": "#76592a",
+            "input-background": "#0d0f12",
+            "surface-variant": "#343537",
+            "surface-tint": "#e7c088",
+            "raised-card": "#121418",
+            "primary-fixed-dim": "#e7c088",
+            "surface-container-low": "#1b1c1e",
+            "surface-container-lowest": "#0d0e10",
+            "on-tertiary-fixed": "#031c38",
+            "on-secondary-fixed-variant": "#004395",
+            "ink-secondary": "#bcbec6",
+            "ink-tertiary": "#9298a6",
+            "on-tertiary": "#1b314e",
+            "spec-blue": "#3b82f6",
+            "on-primary-container": "#50370b",
+            "surface-dim": "#121315",
+            "primary": "#e7c088",
+            "error-container": "#93000a",
+            "secondary-fixed-dim": "#adc6ff",
+            "primary-container": "#c5a16b",
+            "surface": "#121315",
+            "on-background": "#e3e2e5",
+            "on-surface": "#e3e2e5",
+            "surface-bright": "#38393b",
+            "background": "#121315",
+            "gold-accent": "#c5a16b",
+            "audio-emerald": "#10b981",
+            "on-surface-variant": "#d1c5b6",
+            "ink-primary": "#f3f2ef",
+            "on-primary": "#432c01",
+            "inverse-surface": "#e3e2e5",
+            "secondary-fixed": "#d8e2ff",
+            "canvas-background": "#090a0c",
+            "outline-variant": "#4e453a",
+            "error": "#ffb4ab",
+            "on-tertiary-container": "#283d5b",
+            "on-primary-fixed": "#281800",
+            "error-red": "#d46a60",
+            "on-secondary-container": "#e6ecff",
+            "on-secondary-fixed": "#001a42",
+            "on-tertiary-fixed-variant": "#334866",
+            "sunken-chrome": "#0c0d10",
+            "on-error-container": "#ffdad6",
+            "hdr-gold": "#d99a26",
+            "on-error": "#690005",
+            "primary-fixed": "#ffddaf",
+            "dolby-violet": "#9333ea",
+            "surface-container": "#1f2022",
+            "tertiary-fixed-dim": "#b2c8ec",
+            "on-primary-fixed-variant": "#5c4215",
+            "secondary": "#adc6ff",
+            "on-secondary": "#002e6a",
+            "tertiary-container": "#93a8cb",
+            "secondary-container": "#0566d9",
+            "tertiary-fixed": "#d4e3ff",
+            "ink-muted": "#606572",
+            "theater-backdrop": "#050608"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "1rem",
+            "space-xl": "2.5rem",
+            "margin": "1.5rem",
+            "space-lg": "1.5rem",
+            "space-xs": "0.25rem",
+            "gutter": "1rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "body-md": ["Inter"],
+            "body-lg": ["Inter"],
+            "label-xs": ["JetBrains Mono"],
+            "headline-xl": ["Noto Serif"],
+            "headline-lg": ["Noto Serif"],
+            "headline-md": ["Noto Serif"],
+            "body-sm": ["Inter"]
+          },
+          "fontSize": {
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
+            "label-xs": ["11px", { "lineHeight": "16px", "letterSpacing": "0.05em", "fontWeight": "500" }],
+            "headline-xl": ["40px", { "lineHeight": "48px", "fontWeight": "600" }],
+            "headline-lg": ["28px", { "lineHeight": "36px", "fontWeight": "600" }],
+            "headline-md": ["20px", { "lineHeight": "28px", "fontWeight": "500" }],
+            "body-sm": ["13px", { "lineHeight": "18px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .specular-rim {
+      box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.12), 0 12px 32px rgba(0, 0, 0, 0.47);
+    }
+    .hairline-divider {
+      border-color: rgba(255, 255, 255, 0.08);
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body class="bg-canvas-background text-ink-primary font-body-md text-body-md antialiased selection:bg-primary-container/30 selection:text-ink-primary min-h-screen flex flex-col">
+<!-- Floating Translucent TopNavBar -->
+<header class="sticky top-4 z-50 px-4 sm:px-6">
+<nav class="bg-surface-container/80 dark:bg-surface-container/80 backdrop-blur-md floating h-14 rounded-xl mx-auto shadow-lg dark:shadow-lg flex justify-between items-center w-full max-w-7xl px-6 specular-rim">
+<div class="flex items-center gap-8">
+<a class="flex items-center gap-2.5 group" href="#">
+<span class="w-2 h-2 rounded-full bg-gold-accent"></span>
+<span class="font-headline-md text-headline-md text-ink-primary dark:text-ink-primary font-bold tracking-tight">LumaCinema</span>
+</a>
+<div class="hidden md:flex items-center gap-1">
+<a class="text-ink-secondary dark:text-ink-secondary font-body-md text-body-md px-3 py-1.5 rounded-lg hover:text-ink-primary dark:hover:text-ink-primary hover:bg-surface-container-high/50 dark:hover:bg-surface-container-high/50 transition-all duration-200" href="#">Features</a>
+<a class="text-primary dark:text-primary font-body-md text-body-md px-3 py-1.5 rounded-lg bg-primary-container/15 hover:text-ink-primary dark:hover:text-ink-primary transition-all duration-200" href="#">Architecture</a>
+<a class="text-ink-secondary dark:text-ink-secondary font-body-md text-body-md px-3 py-1.5 rounded-lg hover:text-ink-primary dark:hover:text-ink-primary hover:bg-surface-container-high/50 dark:hover:bg-surface-container-high/50 transition-all duration-200" href="#">Linux Matrix</a>
+<a class="text-ink-secondary dark:text-ink-secondary font-body-md text-body-md px-3 py-1.5 rounded-lg hover:text-ink-primary dark:hover:text-ink-primary hover:bg-surface-container-high/50 dark:hover:bg-surface-container-high/50 transition-all duration-200" href="#">Packages</a>
+</div>
+</div>
+<div class="flex items-center gap-3">
+<div class="hidden sm:flex items-center gap-2 px-3 py-1 rounded-full bg-sunken-chrome border hairline-divider">
+<span class="w-1.5 h-1.5 rounded-full bg-status-emerald"></span>
+<span class="font-label-xs text-label-xs text-ink-secondary tabular-nums">CI Passing</span>
+</div>
+<a class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-primary-container text-on-primary-fixed font-body-sm text-body-sm font-medium hover:bg-primary transition-all duration-200" href="#">
+<span>GitHub</span>
+<span class="material-symbols-outlined text-[16px]">arrow_outward</span>
+</a>
+</div>
+</nav>
+</header>
+<main class="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-12 pb-20 space-y-16">
+<!-- Compact Editorial Page Header -->
+<section class="max-w-3xl space-y-4">
+<div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-primary-container/15 border border-primary-container/30">
+<span class="w-1.5 h-1.5 rounded-full bg-gold-accent"></span>
+<span class="font-label-xs text-label-xs text-primary">CAPABILITY PROBING · LINUX STACK</span>
+</div>
+<h1 class="font-headline-xl text-headline-xl text-ink-primary tracking-tight">
+        Five-Layer Capability Architecture
+      </h1>
+<p class="font-body-lg text-body-lg text-ink-secondary leading-relaxed">
+        LumaCinema rejects brittle distro-name branching. Instead, it probes live Wayland globals, Vulkan Video queues, VA-API entrypoints, and PipeWire nodes at startup to assemble a deterministic, verifiable playback pipeline.
+      </p>
+</section>
+<!-- Stacked 5-Layer Diagram -->
+<section aria-label="Five-Layer Capability Stack" class="relative">
+<div class="flex items-center justify-between mb-6">
+<div class="flex items-center gap-3">
+<span class="font-label-xs text-label-xs text-ink-tertiary">PIPELINE TOPOLOGY</span>
+<span class="h-px w-12 bg-surface-container-highest"></span>
+<span class="font-label-xs text-label-xs text-gold-accent">5 DETERMINISTIC LAYERS</span>
+</div>
+<span class="hidden sm:inline-block font-label-xs text-label-xs text-ink-muted tabular-nums">PROBE → ISOLATE → RENDER → PACE → TELEMETRY</span>
+</div>
+<div class="relative space-y-4">
+<!-- Vertical Gold Connector Line -->
+<div class="hidden md:block absolute left-7 top-8 bottom-8 w-px bg-gradient-to-b from-gold-accent/60 via-gold-accent/30 to-gold-accent/60 pointer-events-none"></div>
+<!-- Layer 1: CapabilityProbe -->
+<article class="relative bg-raised-card rounded-xl p-6 specular-rim transition-all duration-200 hover:bg-surface-container-low">
+<div class="flex flex-col md:flex-row md:items-start gap-5">
+<div class="flex items-center gap-3 md:w-14 shrink-0">
+<div class="w-8 h-8 rounded-full bg-sunken-chrome border border-gold-accent/50 flex items-center justify-center font-label-xs text-label-xs text-gold-accent tabular-nums z-10">
+                01
+              </div>
+<span class="md:hidden font-label-xs text-label-xs text-ink-tertiary">LAYER 01</span>
+</div>
+<div class="flex-1 space-y-3">
+<div class="flex flex-wrap items-center justify-between gap-2">
+<div class="flex items-center gap-3">
+<h2 class="font-headline-md text-headline-md text-ink-primary">CapabilityProbe</h2>
+<span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-label-xs text-label-xs text-ink-secondary">STARTUP DISCOVERY</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-spec-blue/10 border border-spec-blue/30 font-label-xs text-label-xs text-spec-blue">
+<span class="w-1.5 h-1.5 rounded-full bg-spec-blue"></span>4K / HEVC
+                  </span>
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-hdr-gold/10 border border-hdr-gold/30 font-label-xs text-label-xs text-hdr-gold">
+<span class="w-1.5 h-1.5 rounded-full bg-hdr-gold"></span>HDR10
+                  </span>
+</div>
+</div>
+<p class="font-body-md text-body-md text-ink-secondary">
+                Enumerates runtime hardware and compositor capabilities without assuming distribution packages. Probes Wayland globals (<code class="font-label-xs text-label-xs text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">wp_color_manager_v1</code>, <code class="font-label-xs text-label-xs text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">zwp_linux_dmabuf_v1</code>), Vulkan Video per-codec decode profiles, <code class="font-label-xs text-label-xs text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">dlopen</code> VA-API drivers, GPU <code class="font-label-xs text-label-xs text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">deviceUUID</code> matching, and Flatpak/container sandbox boundaries.
+              </p>
+</div>
+</div>
+</article>
+<!-- Layer 2: IDisplayAdapter + IVideoSurfaceHost -->
+<article class="relative bg-raised-card rounded-xl p-6 specular-rim transition-all duration-200 hover:bg-surface-container-low">
+<div class="flex flex-col md:flex-row md:items-start gap-5">
+<div class="flex items-center gap-3 md:w-14 shrink-0">
+<div class="w-8 h-8 rounded-full bg-sunken-chrome border border-gold-accent/50 flex items-center justify-center font-label-xs text-label-xs text-gold-accent tabular-nums z-10">
+                02
+              </div>
+<span class="md:hidden font-label-xs text-label-xs text-ink-tertiary">LAYER 02</span>
+</div>
+<div class="flex-1 space-y-3">
+<div class="flex flex-wrap items-center justify-between gap-2">
+<div class="flex items-center gap-3">
+<h2 class="font-headline-md text-headline-md text-ink-primary">IDisplayAdapter + IVideoSurfaceHost</h2>
+<span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-label-xs text-label-xs text-ink-secondary">SURFACE ISOLATION</span>
+</div>
+<span class="font-label-xs text-label-xs text-gold-accent">VulkanRingInterop</span>
+</div>
+<p class="font-body-md text-body-md text-ink-secondary">
+                Decouples presentation from window-system specifics. Isolates Wayland, X11, and Headless CI surfaces behind a unified <code class="font-label-xs text-label-xs text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">VulkanRingInterop</code> swapchain bridge, guaranteeing zero WSI double-binding across toolkit and video threads.
+              </p>
+</div>
+</div>
+</article>
+<!-- Layer 3: IVideoEngine -->
+<article class="relative bg-raised-card rounded-xl p-6 specular-rim transition-all duration-200 hover:bg-surface-container-low">
+<div class="flex flex-col md:flex-row md:items-start gap-5">
+<div class="flex items-center gap-3 md:w-14 shrink-0">
+<div class="w-8 h-8 rounded-full bg-sunken-chrome border border-gold-accent/50 flex items-center justify-center font-label-xs text-label-xs text-gold-accent tabular-nums z-10">
+                03
+              </div>
+<span class="md:hidden font-label-xs text-label-xs text-ink-tertiary">LAYER 03</span>
+</div>
+<div class="flex-1 space-y-4">
+<div class="flex flex-wrap items-center justify-between gap-2">
+<div class="flex items-center gap-3">
+<h2 class="font-headline-md text-headline-md text-ink-primary">IVideoEngine</h2>
+<span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-label-xs text-label-xs text-ink-secondary">DUAL-BACKEND CONTRACT</span>
+</div>
+</div>
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+<div class="p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-label-xs text-label-xs text-primary">MpvPlayerController</span>
+<span class="px-2 py-0.5 rounded-full bg-status-emerald/10 border border-status-emerald/30 font-label-xs text-label-xs text-status-emerald">DEFAULT</span>
+</div>
+<p class="font-body-sm text-body-sm text-ink-secondary">
+                    Production <code class="font-label-xs text-label-xs text-ink-primary">libmpv</code> backend with Direct HDR <code class="font-label-xs text-label-xs text-ink-primary">gpu-next</code> rendering, hardware-accelerated decode, and full subtitle/chapter parity.
+                  </p>
+</div>
+<div class="p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-label-xs text-label-xs text-ink-secondary">NativeVideoEngine</span>
+<span class="px-2 py-0.5 rounded-full bg-surface-container border hairline-divider font-label-xs text-label-xs text-ink-tertiary">EXPERIMENTAL · DEFAULT-OFF</span>
+</div>
+<p class="font-body-sm text-body-sm text-ink-secondary">
+                    Isolated <code class="font-label-xs text-label-xs text-ink-primary">libluma-placebo-libav.so.1</code> shared object boundary for zero-copy SDR output experimentation.
+                  </p>
+</div>
+</div>
+</div>
+</div>
+</article>
+<!-- Layer 4: ColorPipelineController + FramePacer + AvSyncArbiter -->
+<article class="relative bg-raised-card rounded-xl p-6 specular-rim transition-all duration-200 hover:bg-surface-container-low">
+<div class="flex flex-col md:flex-row md:items-start gap-5">
+<div class="flex items-center gap-3 md:w-14 shrink-0">
+<div class="w-8 h-8 rounded-full bg-sunken-chrome border border-gold-accent/50 flex items-center justify-center font-label-xs text-label-xs text-gold-accent tabular-nums z-10">
+                04
+              </div>
+<span class="md:hidden font-label-xs text-label-xs text-ink-tertiary">LAYER 04</span>
+</div>
+<div class="flex-1 space-y-3">
+<div class="flex flex-wrap items-center justify-between gap-2">
+<div class="flex items-center gap-3">
+<h2 class="font-headline-md text-headline-md text-ink-primary">ColorPipelineController + FramePacer + AvSyncArbiter</h2>
+<span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-label-xs text-label-xs text-ink-secondary">TIMING &amp; COLORIMETRY</span>
+</div>
+</div>
+<p class="font-body-md text-body-md text-ink-secondary">
+                Performs perceptual Oklab gamut mapping, display-sync frame pacing locked to compositor presentation feedback, and bounded A/V sync arbitration to prevent drift during variable refresh or seek transitions.
+              </p>
+</div>
+</div>
+</article>
+<!-- Layer 5: PipelineDiagnostics -->
+<article class="relative bg-raised-card rounded-xl p-6 specular-rim transition-all duration-200 hover:bg-surface-container-low">
+<div class="flex flex-col md:flex-row md:items-start gap-5">
+<div class="flex items-center gap-3 md:w-14 shrink-0">
+<div class="w-8 h-8 rounded-full bg-sunken-chrome border border-gold-accent/50 flex items-center justify-center font-label-xs text-label-xs text-gold-accent tabular-nums z-10">
+                05
+              </div>
+<span class="md:hidden font-label-xs text-label-xs text-ink-tertiary">LAYER 05</span>
+</div>
+<div class="flex-1 space-y-3">
+<div class="flex flex-wrap items-center justify-between gap-2">
+<div class="flex items-center gap-3">
+<h2 class="font-headline-md text-headline-md text-ink-primary">PipelineDiagnostics</h2>
+<span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-label-xs text-label-xs text-gold-accent">schemaVersion: 1</span>
+</div>
+<span class="font-label-xs text-label-xs text-ink-tertiary tabular-nums">--self-test --dump-pipeline-json</span>
+</div>
+<p class="font-body-md text-body-md text-ink-secondary">
+                Emits a machine-verifiable telemetry contract capturing probed capabilities, selected backend, active runtime state, CPU fallback flags, and output color space for CI regression gates and user bug reports.
+              </p>
+</div>
+</div>
+</article>
+</div>
+</section>
+<!-- Two-Column Audio & Rust Hub Band -->
+<section aria-label="Audio and Hub Subsystems" class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+<!-- Left Card: AudioOutputArbiter -->
+<div class="bg-raised-card rounded-xl p-6 specular-rim flex flex-col justify-between space-y-5">
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-audio-emerald/10 border border-audio-emerald/30 font-label-xs text-label-xs text-audio-emerald">
+<span class="w-1.5 h-1.5 rounded-full bg-audio-emerald"></span>AUDIO SUBSYSTEM
+            </span>
+<span class="font-label-xs text-label-xs text-ink-tertiary">PipeWire · CamillaDSP 4.1</span>
+</div>
+<h3 class="font-headline-lg text-headline-lg text-ink-primary">AudioOutputArbiter</h3>
+<p class="font-body-md text-body-md text-ink-secondary">
+            Coordinates exclusive and shared audio graphs with managed <code class="font-label-xs text-label-xs text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">CamillaDSP 4.1</code> room-correction filters.
+          </p>
+</div>
+<div class="grid grid-cols-3 gap-3 pt-4 border-t hairline-divider">
+<div class="p-3 rounded-lg bg-sunken-chrome">
+<div class="font-label-xs text-label-xs text-ink-tertiary">ReserveDevice1</div>
+<div class="font-label-xs text-label-xs text-ink-primary mt-1 tabular-nums">3s release</div>
+</div>
+<div class="p-3 rounded-lg bg-sunken-chrome">
+<div class="font-label-xs text-label-xs text-ink-tertiary">Relink Debounce</div>
+<div class="font-label-xs text-label-xs text-ink-primary mt-1 tabular-nums">300ms transient</div>
+</div>
+<div class="p-3 rounded-lg bg-sunken-chrome">
+<div class="font-label-xs text-label-xs text-ink-tertiary">Hardware Path</div>
+<div class="font-label-xs text-label-xs text-audio-emerald mt-1">ALSA Exclusive</div>
+</div>
+</div>
+</div>
+<!-- Right Card: Rust luma-hub -->
+<div class="bg-raised-card rounded-xl p-6 specular-rim flex flex-col justify-between space-y-5">
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-primary-container/15 border border-primary-container/30 font-label-xs text-label-xs text-primary">
+<span class="w-1.5 h-1.5 rounded-full bg-gold-accent"></span>RUST DAEMON
+            </span>
+<span class="font-label-xs text-label-xs text-ink-tertiary">luma-hub</span>
+</div>
+<h3 class="font-headline-lg text-headline-lg text-ink-primary">Rust luma-hub</h3>
+<p class="font-body-md text-body-md text-ink-secondary">
+            Memory-safe background hub handling network range requests, local caching, and credential isolation outside the C++ playback process.
+          </p>
+</div>
+<div class="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-4 border-t hairline-divider">
+<div class="p-3 rounded-lg bg-sunken-chrome">
+<div class="font-label-xs text-label-xs text-ink-tertiary">Proxy</div>
+<div class="font-label-xs text-label-xs text-ink-primary mt-1 truncate">MediaStreamProxy</div>
+</div>
+<div class="p-3 rounded-lg bg-sunken-chrome">
+<div class="font-label-xs text-label-xs text-ink-tertiary">Cache</div>
+<div class="font-label-xs text-label-xs text-ink-primary mt-1 truncate">ConcurrentRangeCache</div>
+</div>
+<div class="p-3 rounded-lg bg-sunken-chrome">
+<div class="font-label-xs text-label-xs text-ink-tertiary">Sandbox</div>
+<div class="font-label-xs text-label-xs text-gold-accent mt-1">Landlock</div>
+</div>
+<div class="p-3 rounded-lg bg-sunken-chrome">
+<div class="font-label-xs text-label-xs text-ink-tertiary">Keyring</div>
+<div class="font-label-xs text-label-xs text-ink-primary mt-1 truncate">D-Bus / Portal</div>
+</div>
+</div>
+</div>
+</section>
+<!-- Code / Telemetry Viewer -->
+<section aria-label="Pipeline Diagnostics JSON Contract" class="space-y-4">
+<div class="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
+<div>
+<span class="font-label-xs text-label-xs text-gold-accent">DIAGNOSTIC CONTRACT</span>
+<h2 class="font-headline-lg text-headline-lg text-ink-primary mt-1">Telemetry Output Sample</h2>
+</div>
+<p class="font-body-sm text-body-sm text-ink-tertiary">
+          Distinguishes <code class="font-label-xs text-label-xs text-ink-primary">available</code>, <code class="font-label-xs text-label-xs text-ink-primary">selected</code>, <code class="font-label-xs text-label-xs text-ink-primary">active</code>, <code class="font-label-xs text-label-xs text-ink-primary">cpuDecode</code>, and <code class="font-label-xs text-label-xs text-ink-primary">outputColorSpace</code>.
+        </p>
+</div>
+<div class="rounded-xl overflow-hidden bg-theater-backdrop specular-rim">
+<!-- Sunken Chrome Header Bar -->
+<div class="bg-sunken-chrome px-4 py-3 border-b hairline-divider flex items-center justify-between">
+<div class="flex items-center gap-3">
+<div class="flex items-center gap-1.5">
+<span class="w-2.5 h-2.5 rounded-full bg-surface-container-highest"></span>
+<span class="w-2.5 h-2.5 rounded-full bg-surface-container-highest"></span>
+<span class="w-2.5 h-2.5 rounded-full bg-surface-container-highest"></span>
+</div>
+<code class="font-label-xs text-label-xs text-ink-secondary">lumacinema --self-test --dump-pipeline-json</code>
+</div>
+<button class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-container hover:bg-surface-container-high text-ink-secondary hover:text-ink-primary font-label-xs text-label-xs transition-colors duration-200" id="copy-json-btn" type="button">
+<span class="material-symbols-outlined text-[14px]">content_copy</span>
+<span id="copy-json-label">Copy JSON</span>
+</button>
+</div>
+<!-- JSON Payload -->
+<pre class="p-6 overflow-x-auto font-label-xs text-label-xs leading-relaxed tabular-nums text-ink-secondary" id="pipeline-json"><code>{
+  <span class="text-primary">"schemaVersion"</span>: <span class="text-hdr-gold">1</span>,
+  <span class="text-primary">"available"</span>: {
+    <span class="text-ink-primary">"displayBackend"</span>: [<span class="text-status-emerald">"wayland"</span>, <span class="text-status-emerald">"x11"</span>, <span class="text-status-emerald">"headless"</span>],
+    <span class="text-ink-primary">"videoEngine"</span>: [<span class="text-status-emerald">"MpvPlayerController"</span>, <span class="text-status-emerald">"NativeVideoEngine"</span>],
+    <span class="text-ink-primary">"vulkanVideo"</span>: { <span class="text-ink-primary">"hevc"</span>: <span class="text-spec-blue">true</span>, <span class="text-ink-primary">"av1"</span>: <span class="text-spec-blue">true</span> },
+    <span class="text-ink-primary">"vaapi"</span>: <span class="text-spec-blue">true</span>
+  },
+  <span class="text-primary">"selected"</span>: {
+    <span class="text-ink-primary">"displayBackend"</span>: <span class="text-status-emerald">"wayland"</span>,
+    <span class="text-ink-primary">"videoEngine"</span>: <span class="text-status-emerald">"MpvPlayerController"</span>,
+    <span class="text-ink-primary">"audioArbiter"</span>: <span class="text-status-emerald">"PipeWire+CamillaDSP"</span>
+  },
+  <span class="text-primary">"active"</span>: {
+    <span class="text-ink-primary">"interop"</span>: <span class="text-status-emerald">"VulkanRingInterop"</span>,
+    <span class="text-ink-primary">"hdrDirect"</span>: <span class="text-spec-blue">true</span>,
+    <span class="text-ink-primary">"cpuDecode"</span>: <span class="text-error-red">false</span>,
+    <span class="text-ink-primary">"outputColorSpace"</span>: <span class="text-hdr-gold">"BT.2020 / PQ"</span>
+  }
+}</code></pre>
+</div>
+</section>
+</main>
+<!-- Footer -->
+<footer class="bg-canvas-background dark:bg-canvas-background border-t border-outline-variant/20 dark:border-outline-variant/20">
+<div class="flex flex-col md:flex-row justify-between items-center w-full max-w-7xl mx-auto px-6 py-8 gap-4">
+<div class="flex flex-col sm:flex-row items-center gap-3 text-center sm:text-left">
+<span class="font-headline-md text-headline-md text-ink-primary dark:text-ink-primary">LumaCinema</span>
+<span class="hidden sm:inline text-ink-muted">·</span>
+<span class="font-body-sm text-body-sm text-ink-tertiary">© 2025 LumaCinema. Open-source under GPL-3.0.</span>
+</div>
+<div class="flex flex-wrap items-center justify-center gap-6">
+<a class="font-body-sm text-body-sm text-ink-tertiary dark:text-ink-tertiary hover:text-ink-primary dark:hover:text-ink-primary transition-colors duration-200" href="#">Documentation</a>
+<a class="font-body-sm text-body-sm text-ink-tertiary dark:text-ink-tertiary hover:text-ink-primary dark:hover:text-ink-primary transition-colors duration-200" href="#">GitHub</a>
+<a class="font-body-sm text-body-sm text-ink-tertiary dark:text-ink-tertiary hover:text-ink-primary dark:hover:text-ink-primary transition-colors duration-200" href="#">Release Notes</a>
+<a class="font-body-sm text-body-sm text-ink-tertiary dark:text-ink-tertiary hover:text-ink-primary dark:hover:text-ink-primary transition-colors duration-200" href="#">License</a>
+</div>
+</div>
+</footer>
+<script>
+    const copyBtn = document.getElementById('copy-json-btn');
+    const copyLabel = document.getElementById('copy-json-label');
+    const jsonPre = document.getElementById('pipeline-json');
+
+    if (copyBtn && jsonPre && copyLabel) {
+      copyBtn.addEventListener('click', () => {
+        navigator.clipboard.writeText(jsonPre.innerText).then(() => {
+          copyLabel.textContent = 'Copied';
+          setTimeout(() => {
+            copyLabel.textContent = 'Copy JSON';
+          }, 1800);
+        });
+      });
+    }
+  </script>
+</body></html>

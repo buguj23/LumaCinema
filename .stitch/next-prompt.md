@@ -1,7 +1,7 @@
 ---
-page: architecture
+page: compliance
 ---
-A darkroom technical architecture explorer page for **LumaCinema**, visualizing the five-layer Linux capability-probing video/display/audio/hub stack (`IVideoEngine`, `IVideoSurfaceHost`, `VulkanRingInterop`, `PipeWire` + managed `CamillaDSP 4.1`, and Rust `luma-hub`) plus the `schemaVersion: 1` `--self-test --dump-pipeline-json` diagnostic contract.
+A darkroom auditable licensing and LGPL compliance matrix page for **LumaCinema**, reflecting `docs/LICENSING_AND_COMPLIANCE.md`: first-party MIT source code vs combined binary obligations across all 7 distribution artifacts, `libluma-placebo-libav.so.1` 2-symbol ABI isolation, CamillaDSP MPL-2.0 + GPL-3.0-or-later notices, AppImage Ubuntu media source archiving, and private Qt 6.7.3 + ICU 73.2 records.
 
 **DESIGN SYSTEM (REQUIRED):**
 - Theme: Darkroom editorial ("Cinema Atelier"), `#090a0c` canvas, `#0c0d10` sunken rails, `#121418` raised cards, `#050608` theater frames, zero purple/neon gradients.
@@ -13,9 +13,9 @@ A darkroom technical architecture explorer page for **LumaCinema**, visualizing 
 - Restraint & Authenticity: Authentic Linux cinema & audiophile engineering tone, high contrast, honest capability labels (default `libmpv` + Direct HDR vs experimental default-off native FFmpeg/`libplacebo` SDR output; MIT source code vs third-party LGPL/GPL binary notices).
 
 **Page Structure:**
-1. Floating translucent `56px` top navigation bar matching `index.html` and `downloads.html`: Overview, Downloads, Architecture (active gold), Compliance, status pill (`main · 78cfe8d`), GitHub CTA.
-2. Compact editorial page header: serif title "Five-Layer Capability Architecture", concise subtitle explaining capability probing over distro-name branching.
-3. Stacked 5-Layer Diagram (`#121418` raised cards with gold connector markers): Layer 1 `CapabilityProbe` (Wayland globals, Vulkan Video per-codec, `dlopen` VA-API, `deviceUUID`, sandbox detection); Layer 2 `IDisplayAdapter` + `IVideoSurfaceHost` (`VulkanRingInterop`, Wayland/X11/Headless isolation, zero WSI double-binding); Layer 3 `IVideoEngine` (`MpvPlayerController` default vs `NativeVideoEngine` experimental default-off with `libluma-placebo-libav.so.1`); Layer 4 `ColorPipelineController` + `FramePacer` + `AvSyncArbiter`; Layer 5 `PipelineDiagnostics` (`schemaVersion: 1`).
-4. Two-column Audio & Rust Hub band: `AudioOutputArbiter` + `PipeWire` + managed `CamillaDSP 4.1` (3s `ReserveDevice1` release, 300ms transient relink debounce) vs Rust `luma-hub` (`MediaStreamProxy`, `ConcurrentRangeCache`, Landlock sandbox, native D-Bus/Portal Secret keyring).
-5. Code/telemetry viewer showing a concise `schemaVersion: 1` JSON sample from `--self-test --dump-pipeline-json` (distinguishing `available`, `selected`, `active`, `cpuDecode`, `outputColorSpace`).
-6. Honest footer matching `index.html` and `downloads.html` (`© 2026 LumaCinema Contributors`, MIT source vs third-party LGPL/GPL/MPL/ISC).
+1. Floating translucent `56px` top navigation bar matching `index.html`, `downloads.html`, and `architecture.html`: Overview, Downloads, Architecture, Compliance (active gold), status pill (`main · 78cfe8d`), GitHub CTA.
+2. Compact editorial page header: serif title "Licensing & LGPL Compliance Matrix", explicit amber notice banner: "Combined binary packages are NEVER MIT-only."
+3. Component License Inventory table (LumaCinema MIT, `libluma-placebo-libav.so.1` LGPL-2.1, `libplacebo` LGPL-2.1, FFmpeg, `libass` ISC, `libmpv`, Qt 6 LGPL-3.0, ICU 73.2, GLSL Shaders MIT/LGPL-3.0, CamillaDSP 4.1 MPL-2.0 + GPL-3.0-or-later).
+4. Per-Package Distribution Matrix covering all 7 artifacts (Debian 13 `.deb`, Ubuntu 24.04 `.deb`, Fedora 42 `.rpm`, openSUSE `.rpm`, Arch `.pkg.tar.zst`, Flatpak KDE 6.12, Portable AppImage `x86_64`), highlighting relink/replacement mechanisms and corresponding source status.
+5. ABI Isolation & Pre-Tag Governance Checklist (`readelf -d` zero native `DT_NEEDED` in Native-OFF, 2-symbol export check in Native-ON, Arch `PKGBUILD` SHA-256 pinning, and remaining Qt/ICU/CamillaDSP pre-tag review items).
+6. Honest footer matching the rest of the site (`© 2026 LumaCinema Contributors`, MIT first-party source vs third-party obligations).
