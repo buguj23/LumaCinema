@@ -1776,6 +1776,83 @@ void testDirectHdrInterpolationFallback() {
            "LNX-03 mpv 0.42+ enables full knee-offset and sub-hdr-peak=auto");
 }
 
+void testDirectHdrLaunchArgsArgumentInjection() {
+    using L = DirectHdrLauncher;
+    DirectHdrLaunchParams base;
+    base.mediaTitle = QStringLiteral("Test Media");
+
+    auto buildFor = [&](const QString &target, const QString &headerCfg = QString()) {
+        DirectHdrLaunchParams p = base;
+        p.mediaPath = target;
+        return L::buildLaunchArgs(p, {0, 42}, true, QStringLiteral("auto-safe"),
+                                  QStringLiteral("/tmp/ipc.sock"), headerCfg);
+    };
+
+    // Option-like targets must always be preceded by `--` as the second-to-last element
+    for (const QString &optionTarget : {QStringLiteral("--dump-stats=/tmp/canary.txt"),
+                                        QStringLiteral("--script=/tmp/test.lua"),
+                                        QStringLiteral("-trailer.mkv"),
+                                        QStringLiteral("-")}) {
+        const QStringList args = buildFor(optionTarget);
+        expect(args.size() >= 2
+                   && args.at(args.size() - 2) == QStringLiteral("--")
+                   && args.last() == optionTarget,
+               "DirectHdrLauncher::buildLaunchArgs places `--` immediately before option-like target");
+    }
+
+    // Valid local path remains intact after `--` (including when optional header include is present)
+    {
+        const QString localPath = QStringLiteral("/movies/Dune.mkv");
+        const QStringList args = buildFor(localPath, QStringLiteral("/run/user/1000/lumacinema-hdr.conf"));
+        expect(args.size() >= 3
+                   && args.contains(QStringLiteral("--include=/run/user/1000/lumacinema-hdr.conf"))
+                   && args.at(args.size() - 2) == QStringLiteral("--")
+                   && args.last() == localPath,
+               "DirectHdrLauncher::buildLaunchArgs preserves local path after `--` with optional include file");
+    }
+
+    // HTTP(S) URLs strip embedded credentials while preserving host/path/query after `--`
+    {
+        const QStringList httpsArgs = buildFor(
+            QStringLiteral("https://alice:s3cr3t@nas.local:5244/dav/movie.mkv?token=abc"));
+        expect(httpsArgs.size() >= 2
+                   && httpsArgs.at(httpsArgs.size() - 2) == QStringLiteral("--")
+                   && httpsArgs.last() == QStringLiteral("https://nas.local:5244/dav/movie.mkv?token=abc"),
+               "DirectHdrLauncher::buildLaunchArgs strips credentials from https:// URL and precedes with `--`");
+
+        const QStringList httpArgs = buildFor(
+            QStringLiteral("http://user:pass@127.0.0.1:8080/stream.m3u8"));
+        expect(httpArgs.size() >= 2
+                   && httpArgs.at(httpArgs.size() - 2) == QStringLiteral("--")
+                   && httpArgs.last() == QStringLiteral("http://127.0.0.1:8080/stream.m3u8"),
+               "DirectHdrLauncher::buildLaunchArgs strips credentials from http:// URL and precedes with `--`");
+
+        const QString plainUrl = QStringLiteral("https://cdn.example.test/video.mkv?quality=4k");
+        const QStringList plainArgs = buildFor(plainUrl);
+        expect(plainArgs.size() >= 2
+                   && plainArgs.at(plainArgs.size() - 2) == QStringLiteral("--")
+                   && plainArgs.last() == plainUrl,
+               "DirectHdrLauncher::buildLaunchArgs leaves credential-free https:// URL intact after `--`");
+    }
+
+    // Empty and NUL-containing targets are rejected cleanly
+    {
+        expect(!L::isValidLaunchTarget(QString())
+                   && buildFor(QString()).isEmpty(),
+               "DirectHdrLauncher rejects empty media target");
+
+        const QString embeddedNul = QStringLiteral("/movies/clip") + QChar(0) + QStringLiteral(".mkv");
+        expect(!L::isValidLaunchTarget(embeddedNul)
+                   && buildFor(embeddedNul).isEmpty(),
+               "DirectHdrLauncher rejects media target containing embedded NUL byte");
+
+        const QString leadingNul = QString(QChar(0)) + QStringLiteral("--script=/tmp/test.lua");
+        expect(!L::isValidLaunchTarget(leadingNul)
+                   && buildFor(leadingNul).isEmpty(),
+               "DirectHdrLauncher rejects media target starting with NUL byte");
+    }
+}
+
 void testPipeWireBs1770Lufs() {
     auto genStereoSine = [](double freqHz, double sampleRate, double amp, int durationMs) {
         const int frames = static_cast<int>(sampleRate * durationMs / 1000.0);
@@ -2256,6 +2333,7 @@ int main(int argc, char *argv[]) {
     testDisplayColorProbe();
     testVulkanTelemetryVramMath();
     testDirectHdrInterpolationFallback();
+    testDirectHdrLaunchArgsArgumentInjection();
     testPipeWireBs1770Lufs();
     testBatch6ThumbDrainAtomicSortPreParseDropAndHwdec();
     testBatch7LinuxEcosystemP2();
