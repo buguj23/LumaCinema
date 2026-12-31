@@ -1298,7 +1298,6 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
     flushProgress();
     clearPreQueuedEntries(false);
     cancelNativePlayback();
-    m_native->fallbackReason.clear();
     m_native->fallbackAudio = m_native->fallbackSubtitle = -2;
     if (m_directHdrActive) {
         stopDirectPlayback();
@@ -2938,8 +2937,8 @@ void MpvPlayerController::stopDirectPlayback(bool waitSynchronously) {
 
 void MpvPlayerController::applyCinemaToneCurve() {
     if (nativePlaybackSelected()) {
-        if (m_toneMode != QLatin1String("standard")) {
-            requestNativeFallback(QStringLiteral("tone detail mode requires mpv"));
+        if (m_toneMode != QLatin1String("standard") && m_toneMode != QLatin1String("detail")) {
+            requestNativeFallback(QStringLiteral("tone mode '%1' requires mpv").arg(m_toneMode));
         } else {
             applyNativeRenderSettings();
         }
@@ -3464,8 +3463,8 @@ void MpvPlayerController::setToneMode(const QString &mode) {
         norm = QStringLiteral("standard");
     }
     if (m_toneMode == norm) return;
-    if (norm != QLatin1String("standard")
-        && deferNativeUnsupported(QStringLiteral("tone detail mode"), [this, norm] { setToneMode(norm); })) return;
+    if (norm != QLatin1String("standard") && norm != QLatin1String("detail")
+        && deferNativeUnsupported(QStringLiteral("tone mode"), [this, norm] { setToneMode(norm); })) return;
     m_toneMode = norm;
     applyCinemaToneCurve();
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());

@@ -6,6 +6,7 @@
 #include <QScopeGuard>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <mutex>
 #include <vector>
 
@@ -71,6 +72,7 @@ struct NativePlaceboRenderer::State {
         gpu = nullptr;
         source = {};
         generation = serial = settingsRevision = 0;
+        mappedDovi = false;
         lastFrameZeroCopyImport = false;
         lastFramePixelFormat.clear();
         retained.reset();
@@ -127,11 +129,18 @@ struct NativePlaceboRenderer::State {
         colorMapping = pl_color_map_default_params;
         colorMapping.tone_mapping_function = tone;
         colorMapping.gamut_mapping = gamut;
+        colorMapping.contrast_recovery = std::isfinite(settings.contrastRecovery)
+            ? std::clamp(settings.contrastRecovery, 0.0f, 3.0f) : 0.0f;
+        peakDetect = pl_peak_detect_default_params;
+        const bool dynamicToneMapping = (tone != &pl_tone_map_clip);
+        const bool canPeakDetect = gpu && gpu->glsl.compute && gpu->glsl.max_shmem_size > 0 && gpu->limits.max_ssbo_size > 0;
         renderParameters = pl_render_default_params;
         renderParameters.upscaler = &pl_filter_ewa_lanczos;
         renderParameters.downscaler = &pl_filter_ewa_lanczos;
         renderParameters.disable_linear_scaling = !settings.linearDownscaling;
         renderParameters.color_map_params = &colorMapping;
+        renderParameters.peak_detect_params = (settings.peakDetection && dynamicToneMapping && canPeakDetect)
+            ? &peakDetect : nullptr;
         renderParameters.hooks = hooks.data();
         renderParameters.num_hooks = static_cast<int>(hooks.size());
         settingsRevision = settings.revision;
@@ -144,7 +153,8 @@ struct NativePlaceboRenderer::State {
         if (!snapshot.active || !snapshot.frame || !snapshot.frame->frame
             || snapshot.generation != snapshot.frame->generation)
             return fail(QStringLiteral("Native renderer received inactive/stale frame"));
-        if (mapped && generation == snapshot.generation && serial == snapshot.frame->serial) return true;
+        if (mapped && generation == snapshot.generation && serial == snapshot.frame->serial
+            && mappedDovi == snapshot.settings.mapDovi) return true;
         if (mapped) pl_unmap_avframe(gpu, &source);
         mapped = false;
         retained.reset();
@@ -159,7 +169,7 @@ struct NativePlaceboRenderer::State {
         pl_avframe_params parameters{};
         parameters.frame = avFrame;
         parameters.tex = isHardwareImport ? nullptr : sourceTextures.data();
-        parameters.map_dovi = false;
+        parameters.map_dovi = snapshot.settings.mapDovi;
         if (!pl_map_avframe_ex(gpu, &source, &parameters)) {
             lastFrameZeroCopyImport = false;
             return fail(isHardwareImport
@@ -167,6 +177,7 @@ struct NativePlaceboRenderer::State {
                 : QStringLiteral("Native libplacebo AVFrame upload/format mapping failed"));
         }
         mapped = true;
+        mappedDovi = snapshot.settings.mapDovi;
         bool zeroCopy = false;
         if (isHardwareImport) {
             zeroCopy = source.num_planes > 0;
@@ -274,6 +285,7 @@ struct NativePlaceboRenderer::State {
     pl_overlay overlay{};
     pl_overlay_part overlayPart{};
     pl_color_map_params colorMapping{};
+    pl_peak_detect_params peakDetect = pl_peak_detect_default_params;
     pl_render_params renderParameters{};
     std::vector<const pl_hook *> hooks;
     QByteArray iccBytes;
@@ -287,6 +299,7 @@ struct NativePlaceboRenderer::State {
     unsigned int glTargetTexture = 0;
     unsigned int glTargetFramebuffer = 0;
     bool mapped = false;
+    bool mappedDovi = false;
     bool settingsApplied = false;
     bool lastFrameZeroCopyImport = false;
     QString lastFramePixelFormat;
@@ -408,6 +421,9 @@ QVariantMap NativePlaceboRenderer::diagnostics() const {
         {QStringLiteral("ready"), ready()}, {QStringLiteral("renderedFrames"), static_cast<qulonglong>(state.renderedFrames)},
         {QStringLiteral("outputColorSpace"), QStringLiteral("bt709_bt1886_100nits")},
         {QStringLiteral("hdrScanout"), false}, {QStringLiteral("iccApplied"), state.targetIcc != nullptr},
+        {QStringLiteral("contrastRecovery"), static_cast<double>(state.colorMapping.contrast_recovery)},
+        {QStringLiteral("peakDetection"), state.renderParameters.peak_detect_params != nullptr},
+        {QStringLiteral("mapDovi"), state.mappedDovi},
         {QStringLiteral("shaderHookCount"), static_cast<int>(state.hooks.size())},
         {QStringLiteral("dmaBufImportSupported"), state.gpu != nullptr && (state.gpu->import_caps.tex & PL_HANDLE_DMA_BUF) != 0},
         {QStringLiteral("zeroCopyImport"), state.lastFrameZeroCopyImport},

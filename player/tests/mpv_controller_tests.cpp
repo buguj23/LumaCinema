@@ -308,6 +308,16 @@ void testGaplessPreQueueAndClearBehaviors() {
     }, 4000);
     expect(loadedLocalBeforeVideo, "Video queue item is NOT pre-queued via gapless audio append");
     ctrl.stop();
+
+    // 8. stop() clears stale native fallbackReason so prior diagnostics do not linger
+    ctrl.setNativeVideoEngineEnabled(true);
+    ctrl.loadMedia(t0, 0.0, QStringLiteral("Audio Fallback Check"));
+    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
+           "Audio-only load with native engine enabled records a non-empty fallbackReason");
+    ctrl.stop();
+    expect(ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
+           "stop() clears stale native fallbackReason");
+    ctrl.setNativeVideoEngineEnabled(false);
 }
 
 void testBoundedCueClipPlaybackAndReset() {

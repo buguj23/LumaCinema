@@ -33,6 +33,7 @@ struct VideoRenderBridge {
     std::atomic<bool> backoffWakeQueued{false};
     std::atomic<bool> backpressureActive{false};
     std::atomic<bool> pendingMpvWakeWhileBusy{false};
+    std::atomic<bool> mpvContextReadyReconfirmRequested{false};
     std::atomic<bool> sceneGraphFailed{false};
     std::shared_ptr<SafeEmitter<class VideoViewportItem>> emitter;
 
@@ -134,6 +135,7 @@ public:
     void attachNativeBridge(std::shared_ptr<NativeVideoBridge> bridge);
     void setNativeProbeOnly(bool probeOnly);
     void setMpvContextReadyCallback(std::function<void(bool)> callback);
+    void requestMpvContextConfirmation();
     void setPausedState(bool paused);
     void setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints);
     void setFramePresentedCallback(std::function<void(bool freshFrame)> cb);

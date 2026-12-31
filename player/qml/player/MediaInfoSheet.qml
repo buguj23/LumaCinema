@@ -108,7 +108,7 @@ GlassIsland {
             InfoRow { k: "视频码率"; v: sheet.formatVideoBitrate() }
             InfoRow { k: "色彩空间"; v: (Player.mediaInfo.primaries || "bt.709") + " / " + (Player.mediaInfo.gamma || "bt.1886") }
             InfoRow { k: "HDR 观感"; v: Player.toneMode + " · " + Player.toneMapping + " · Lift " + Player.toneLiftFactor.toFixed(2) + "×" }
-            InfoRow { k: "HDR 峰值"; v: Player.mediaInfo.isHdr ? ("HDR · Peak " + ((Player.mediaInfo.maxCll || (Player.mediaInfo.sigPeak || 1) * 203).toFixed(0)) + " nits") : "SDR" }
+            InfoRow { k: "HDR 峰值"; v: Player.mediaInfo.isHdr ? ((Player.hdrFormatTag || "HDR") + " · Peak " + ((Player.mediaInfo.maxCll || (Player.mediaInfo.sigPeak || 1) * 203).toFixed(0)) + " nits") : "SDR" }
             InfoRow {
                 k: "音频规格"
                 v: ((Player.mediaInfo.audioCodec || "-").toUpperCase())

@@ -14,6 +14,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
@@ -469,6 +470,8 @@ struct NativeMediaDecoder::State {
     bool vaapiRequested = false;
     bool vaapiNegotiated = false;
     bool vaapiActive = false;
+    bool doviSingleLayerAdmitted = false;
+    int doviProfile = -1;
     int lastVideoFrameFormat = AV_PIX_FMT_NONE;
     NativeMediaInfo info;
     QString error;
@@ -509,6 +512,70 @@ int NativeMediaDecoder::selectPixelFormat(const int *formats, bool vaapiEnabled)
         if (!State::isHardwarePixelFormat(static_cast<AVPixelFormat>(*fmt))) return *fmt;
     }
     return formats[0];
+}
+
+bool NativeMediaDecoder::admitDolbyVisionConfig(const void *data, size_t size, int *profileOut, QString *reasonOut) {
+    if (profileOut) *profileOut = -1;
+    if (reasonOut) reasonOut->clear();
+    if (!data || size < sizeof(AVDOVIDecoderConfigurationRecord)) {
+        if (reasonOut) *reasonOut = QStringLiteral("Native Dolby Vision configuration record is malformed; requires mpv gpu-next");
+        return false;
+    }
+    const auto *dovi = static_cast<const AVDOVIDecoderConfigurationRecord *>(data);
+    if (profileOut) *profileOut = static_cast<int>(dovi->dv_profile);
+    if (dovi->dv_profile == 7) {
+        if (reasonOut) *reasonOut = QStringLiteral("Native Dolby Vision Profile 7 (FEL/enhancement layer) is unsupported; requires mpv gpu-next");
+        return false;
+    }
+    if (dovi->el_present_flag != 0) {
+        if (reasonOut) {
+            *reasonOut = QStringLiteral("Native dual-layer Dolby Vision (Profile %1, enhancement layer present) is unsupported; requires mpv gpu-next")
+                .arg(static_cast<int>(dovi->dv_profile));
+        }
+        return false;
+    }
+    if (dovi->dv_profile == 5 || dovi->dv_profile == 8) {
+        return true;
+    }
+    if (reasonOut) {
+        *reasonOut = QStringLiteral("Native Dolby Vision Profile %1 is unsupported (only single-layer Profile 5 and Profile 8 are admitted); requires mpv gpu-next")
+            .arg(static_cast<int>(dovi->dv_profile));
+    }
+    return false;
+}
+
+bool NativeMediaDecoder::inspectFrameHdrSideData(const AVFrame *frame, bool doviSingleLayerAdmitted,
+                                                 QString &hdrFormat, QString *rejectReason) {
+    if (rejectReason) rejectReason->clear();
+    if (!frame) return true;
+    const AVFrameSideData *doviRpu = av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
+    const AVFrameSideData *doviMeta = av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA);
+    if (doviRpu || doviMeta) {
+        if (!doviSingleLayerAdmitted) {
+            if (rejectReason) *rejectReason = QStringLiteral("Native Dolby Vision layer/RPU path requires mpv gpu-next");
+            return false;
+        }
+        if (doviMeta) {
+            if (!doviMeta->data || doviMeta->size < sizeof(AVDOVIMetadata)) {
+                if (rejectReason) *rejectReason = QStringLiteral("Native Dolby Vision frame metadata is malformed; requires mpv gpu-next");
+                return false;
+            }
+            const auto *metadata = reinterpret_cast<const AVDOVIMetadata *>(doviMeta->data);
+            const auto *header = av_dovi_get_header(metadata);
+            if (!header || header->disable_residual_flag == 0) {
+                if (rejectReason) *rejectReason = QStringLiteral("Native Dolby Vision frame requires enhancement/residual layer; requires mpv gpu-next");
+                return false;
+            }
+        }
+        hdrFormat = QStringLiteral("Dolby Vision");
+        return true;
+    }
+    if (av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS)) {
+        if (hdrFormat != QLatin1String("Dolby Vision")) {
+            hdrFormat = QStringLiteral("HDR10+");
+        }
+    }
+    return true;
 }
 
 bool NativeMediaDecoder::open(const MediaOpenRequest &request) {
@@ -555,8 +622,15 @@ bool NativeMediaDecoder::open(const MediaOpenRequest &request, const HwdecOption
     const auto *parameters = stream->codecpar;
     if (parameters->width < 1 || parameters->height < 1 || parameters->width > 8192 || parameters->height > 8192)
         return state.fail(QStringLiteral("Native coded extent outside 1..8192"));
-    if (av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF))
-        return state.fail(QStringLiteral("Native Dolby Vision layer/RPU path requires mpv gpu-next"));
+    if (const auto *doviConf = av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF)) {
+        QString doviReason;
+        int profile = -1;
+        if (!admitDolbyVisionConfig(doviConf->data, doviConf->size, &profile, &doviReason)) {
+            return state.fail(doviReason);
+        }
+        state.doviSingleLayerAdmitted = true;
+        state.doviProfile = profile;
+    }
     if (av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX))
         return state.fail(QStringLiteral("Native container rotation requires mpv"));
     state.videoCodec = state.openCodec(state.videoIndex, hwdec);
@@ -584,8 +658,10 @@ bool NativeMediaDecoder::open(const MediaOpenRequest &request, const HwdecOption
     video.primaries = parameters->color_primaries == AVCOL_PRI_BT2020 ? QStringLiteral("bt.2020") : QStringLiteral("bt.709");
     video.gamma = parameters->color_trc == AVCOL_TRC_SMPTE2084 ? QStringLiteral("pq")
         : (parameters->color_trc == AVCOL_TRC_ARIB_STD_B67 ? QStringLiteral("hlg") : QStringLiteral("bt.1886"));
-    video.isHdr = video.gamma == QLatin1String("pq") || video.gamma == QLatin1String("hlg");
-    video.hdrFormat = video.isHdr ? (video.gamma == QLatin1String("pq") ? QStringLiteral("HDR10") : QStringLiteral("HLG")) : QString();
+    video.isHdr = state.doviSingleLayerAdmitted || video.gamma == QLatin1String("pq") || video.gamma == QLatin1String("hlg");
+    video.hdrFormat = state.doviSingleLayerAdmitted
+        ? QStringLiteral("Dolby Vision")
+        : (video.isHdr ? (video.gamma == QLatin1String("pq") ? QStringLiteral("HDR10") : QStringLiteral("HLG")) : QString());
     state.info.sourceColor = NativeFrameColor{parameters->color_primaries, parameters->color_trc,
         parameters->color_space, parameters->color_range}.diagnostics();
     state.info.mediaInfo = {
@@ -593,7 +669,8 @@ bool NativeMediaDecoder::open(const MediaOpenRequest &request, const HwdecOption
         {QStringLiteral("height"), video.height}, {QStringLiteral("fps"), video.fps},
         {QStringLiteral("bitDepth"), video.bitDepth}, {QStringLiteral("pixelFormat"), video.pixelFormat},
         {QStringLiteral("primaries"), video.primaries}, {QStringLiteral("gamma"), video.gamma},
-        {QStringLiteral("isHdr"), video.isHdr}, {QStringLiteral("nativeCpuDecode"), true},
+        {QStringLiteral("isHdr"), video.isHdr}, {QStringLiteral("hdrFormatTag"), video.hdrFormat},
+        {QStringLiteral("nativeCpuDecode"), true},
     };
     int defaultSubtitle = -1;
     for (unsigned index = 0; index < state.format->nb_streams; ++index) {
@@ -657,10 +734,17 @@ NativeMediaDecoder::Result NativeMediaDecoder::next(NativeVideoFrame &video, Nat
                 return Result::Error;
             } else if (state.receiving == state.videoCodec) {
                 video = {};
-                if (av_frame_get_side_data(frame.get(), AV_FRAME_DATA_DOVI_RPU_BUFFER)
-                    || av_frame_get_side_data(frame.get(), AV_FRAME_DATA_DOVI_METADATA)) {
-                    state.fail(QStringLiteral("Native Dolby Vision layer/RPU path requires mpv gpu-next"));
+                QString updatedHdrFormat = state.info.video.hdrFormat;
+                QString hdrRejectReason;
+                if (!inspectFrameHdrSideData(frame.get(), state.doviSingleLayerAdmitted, updatedHdrFormat, &hdrRejectReason)) {
+                    state.fail(hdrRejectReason);
                     return Result::Error;
+                }
+                if (updatedHdrFormat != state.info.video.hdrFormat) {
+                    state.info.video.hdrFormat = updatedHdrFormat;
+                    if (!updatedHdrFormat.isEmpty()) state.info.video.isHdr = true;
+                    state.info.mediaInfo[QStringLiteral("isHdr")] = state.info.video.isHdr;
+                    state.info.mediaInfo[QStringLiteral("hdrFormatTag")] = state.info.video.hdrFormat;
                 }
                 video.frame = std::move(frame);
                 const bool hwSurface = State::isHardwarePixelFormat(static_cast<AVPixelFormat>(video.frame->format));

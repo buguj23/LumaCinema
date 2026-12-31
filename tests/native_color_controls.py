@@ -49,7 +49,7 @@ def create_hdr_fixture(path: Path, transfer: str = "smpte2084") -> None:
     )
 
 
-def sample_video_bars(image: Path, width: int, height: int) -> Bars:
+def sample_video_row(image: Path, width: int, height: int) -> bytes:
     result = subprocess.run(
         [
             "ffmpeg", "-v", "error", "-threads", "1", "-filter_threads", "1",
@@ -63,10 +63,21 @@ def sample_video_bars(image: Path, width: int, height: int) -> Bars:
     row = result.stdout
     if len(row) != width * 3:
         raise AssertionError(f"Expected one RGB row from {image}, received {len(row)} bytes")
+    return row
+
+
+def sample_video_bars(image: Path, width: int, height: int) -> Bars:
+    row = sample_video_row(image, width, height)
     return tuple(
         tuple(row[x * 3:x * 3 + 3])
         for x in ((2 * index + 1) * width // 16 for index in range(8))
     )
+
+
+def max_row_delta(first: bytes, second: bytes) -> int:
+    if len(first) != len(second):
+        raise AssertionError(f"Row size mismatch: {len(first)} vs {len(second)}")
+    return max(abs(a - b) for a, b in zip(first, second))
 
 
 def max_pixel_delta(first: Rgb, second: Rgb) -> int:
@@ -286,6 +297,46 @@ def main() -> int:
                 command("gamut_mapping", mode="perceptual")
                 capture_when("spline-perceptual-restored", lambda bars: max_bar_delta(bars, baseline) <= 2)
 
+                # Verify toneMode="detail" stays in the native engine, forwards contrastRecovery=0.3,
+                # and produces distinct composed pixels across the HDR bar transitions vs "standard".
+                def capture_row(name: str, expected_contrast: float) -> tuple[bytes, dict]:
+                    response = call("capture_composited_frame", {"filename": f"{name}.png"})
+                    if response.get("ok") is not True:
+                        raise AssertionError(f"Frame capture failed for {name}: {response}")
+                    current = native_state()
+                    if not current.get("active") or current.get("fallbackReason"):
+                        raise AssertionError(f"Native playback left active state during {name}: {current}")
+                    rs = current.get("renderSettings", {})
+                    if (rs.get("requestedRevision") != rs.get("sceneGraphRevision")
+                            or abs(float(rs.get("requestedContrastRecovery", -1.0)) - expected_contrast) > 1e-4):
+                        return b"", rs
+                    return sample_video_row(Path(response["path"]), response["width"], response["height"]), rs
+
+                standard_row = wait_for(
+                    lambda: row if (row := capture_row("tone-mode-standard", 0.0)[0]) else None,
+                    "standard tone mode composed row", 6, interval=0.15,
+                )
+                command("tone_mode", mode="detail")
+                detail_observed = call("inspect_color_pipeline")
+                if detail_observed.get("toneMode") != "detail":
+                    raise AssertionError(f"Tone mode state mismatch for detail: {detail_observed}")
+                detail_delta = wait_for(
+                    lambda: (
+                        delta if (row := capture_row("tone-mode-detail", 0.3)[0])
+                        and (delta := max_row_delta(row, standard_row)) >= 2 else None
+                    ),
+                    "distinct composed pixels for toneMode='detail' (contrastRecovery=0.3)", 6, interval=0.15,
+                )
+                print(f"Native toneMode standard vs detail max row delta: {detail_delta}", flush=True)
+                command("tone_mode", mode="standard")
+                wait_for(
+                    lambda: (
+                        True if (row := capture_row("tone-mode-standard-restored", 0.0)[0])
+                        and max_row_delta(row, standard_row) <= 2 else None
+                    ),
+                    "restored standard tone mode composed row", 6, interval=0.15,
+                )
+
                 hlg_color = {**pq_color, "transfer": "arib-std-b67"}
                 command("load", path=str(hlg_media))
 
@@ -316,6 +367,8 @@ def main() -> int:
                     "sampledRgb": results,
                     "hlg": {"pipeline": hlg_pipeline, "sampledRgb": hlg_pixels},
                     "toneCurves": ["spline", "bt.2390", "bt.2446a", "st2094-40"],
+                    "toneModes": ["standard", "detail"],
+                    "toneModeDetailRowDelta": detail_delta,
                     "gamutModes": ["perceptual", "clip", "relative", "saturation"],
                 }
                 (output / "color-controls.json").write_text(json.dumps(report, indent=2) + "\n")

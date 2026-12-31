@@ -191,7 +191,7 @@ QString MpvPlayerController::nativeCompatibilityReason(const PlaybackSession::Re
     if (request.confinedProxy && m_activeProxyToken.isEmpty()) return QStringLiteral("Native hub proxy lease is not active");
     if (!qFuzzyCompare(m_speed, 1.0) || m_interpolationMode != QLatin1String("off"))
         return QStringLiteral("Native speed/interpolation is unsupported; using mpv");
-    if (m_toneMode != QLatin1String("standard") || m_enhanceEnabled
+    if ((m_toneMode != QLatin1String("standard") && m_toneMode != QLatin1String("detail")) || m_enhanceEnabled
         || m_hdrAnalysisMode > 0 || m_abSplitEnabled || m_hdrSaturation > 0)
         return QStringLiteral("Native enhancement overlays or tone detail controls require mpv");
     if (m_preferredAudioLang != QLatin1String("ja,jpn,zh,chi,en,eng")
@@ -279,6 +279,7 @@ void MpvPlayerController::cancelNativePlayback() {
     m_native->startingMpv = false;
     m_native->startSeen = false;
     m_native->activeFallbackEntry = -1;
+    m_native->fallbackReason.clear();
     m_native->deadline.stop();
     if (selected) m_native->suppressMpv = true;
     if (m_viewportItem) m_viewportItem->requestFrameUpdate();
@@ -364,7 +365,10 @@ void MpvPlayerController::continueNativeTransition() {
         }
         startNativePlayback(*m_native->pendingNative);
     } else if (m_native->pendingMpv && (m_renderContextReady || m_native->pendingMpv->audioOnly)) {
-        if (!m_native->pendingMpv->audioOnly && !m_native->mpvContextReady) return;
+        if (!m_native->pendingMpv->audioOnly && !m_native->mpvContextReady) {
+            if (m_viewportItem) m_viewportItem->requestMpvContextConfirmation();
+            return;
+        }
         const auto request = *m_native->pendingMpv;
         m_native->pendingMpv.reset();
         m_native->startingMpv = true;
@@ -692,6 +696,9 @@ void MpvPlayerController::applyNativeRenderSettings() {
         ? QStringLiteral("bt2390")
         : (m_toneMapping == QLatin1String("bt.2446a") ? QStringLiteral("bt2446a") : m_toneMapping);
     settings.gamutMapping = m_gamutMode;
+    settings.contrastRecovery = (m_toneMode == QLatin1String("detail")) ? 0.3f : 0.0f;
+    settings.peakDetection = (settings.toneMapping != QLatin1String("clip"));
+    settings.mapDovi = true;
     const bool dp4a = m_vulkan && m_vulkan->dp4aSupported();
     settings.shaderPaths = m_native->shaderOverride.value_or(resolvePresetShaderPaths(dp4a) + resolveActiveCustomShaderPaths());
     settings.linearDownscaling = m_native->shaderOverride ? m_native->overrideLinearDownscaling : std::none_of(settings.shaderPaths.begin(), settings.shaderPaths.end(), [](const QString &path) {
