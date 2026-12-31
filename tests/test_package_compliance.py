@@ -23,7 +23,7 @@ TEST_COMMIT = "0f5d56a9d5d393e81ab065292827629dcc500ba9"
 TEST_VERSION = "4.1.0-alpha.1"
 EXPECTED_LICENSE = (
     "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND Apache-2.0 "
-    "AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND Unicode-3.0"
+    "AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND LicenseRef-Unicode-3.0"
 )
 VALID_METAINFO = f"""<?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">

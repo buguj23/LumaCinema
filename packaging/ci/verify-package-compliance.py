@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 
 DEFAULT_EXPECTED_LICENSE = (
     "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND Apache-2.0 "
-    "AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND Unicode-3.0"
+    "AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND LicenseRef-Unicode-3.0"
 )
 HELPER_LIB_NAME = "libluma-placebo-libav.so.1"
 METAINFO_REL_PATH = Path("usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml")
