@@ -54,6 +54,7 @@
 #include <clocale>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -245,8 +246,9 @@ private:
 };
 #endif
 
-QString pickInstalledFont(const QStringList &candidates, const QString &fallback) {
-    const QStringList available = QFontDatabase::families();
+QString pickInstalledFont(const QStringList &available,
+                          const QStringList &candidates,
+                          const QString &fallback) {
     for (const QString &c : candidates) {
         if (available.contains(c, Qt::CaseInsensitive)) {
             return c;
@@ -259,32 +261,35 @@ void maybeAutoStartHub(const QString &hubSockPath) {
     if (qEnvironmentVariableIntValue("LUMA_NO_AUTOSPAWN_HUB") == 1) {
         return;
     }
-    if (QFileInfo::exists(hubSockPath)) {
-        QLocalSocket probe;
-        probe.connectToServer(hubSockPath);
-        if (probe.waitForConnected(80)) {
-            probe.disconnectFromServer();
-            return;
+    QString sockPath = hubSockPath;
+    QString appDir = QCoreApplication::applicationDirPath();
+    std::thread([sockPath = std::move(sockPath), appDir = std::move(appDir)]() {
+        if (QFileInfo::exists(sockPath)) {
+            QLocalSocket probe;
+            probe.connectToServer(sockPath);
+            if (probe.waitForConnected(80)) {
+                probe.disconnectFromServer();
+                return;
+            }
         }
-    }
-    const QString appDir = QCoreApplication::applicationDirPath();
-    QStringList candidates = {
-        appDir + QStringLiteral("/luma-hub"),
-        appDir + QStringLiteral("/../hub/target/release/luma-hub"),
-        QStringLiteral("/usr/local/bin/luma-hub"),
-        QStringLiteral("/usr/bin/luma-hub"),
-    };
-    const QString inPath = QStandardPaths::findExecutable(QStringLiteral("luma-hub"));
-    if (!inPath.isEmpty() && !candidates.contains(inPath)) {
-        candidates << inPath;
-    }
-    for (const QString &bin : candidates) {
-        const QFileInfo fi(bin);
-        if (fi.exists() && fi.isExecutable()) {
-            QProcess::startDetached(bin, {});
-            return;
+        QStringList candidates = {
+            appDir + QStringLiteral("/luma-hub"),
+            appDir + QStringLiteral("/../hub/target/release/luma-hub"),
+            QStringLiteral("/usr/local/bin/luma-hub"),
+            QStringLiteral("/usr/bin/luma-hub"),
+        };
+        const QString inPath = QStandardPaths::findExecutable(QStringLiteral("luma-hub"));
+        if (!inPath.isEmpty() && !candidates.contains(inPath)) {
+            candidates << inPath;
         }
-    }
+        for (const QString &bin : candidates) {
+            const QFileInfo fi(bin);
+            if (fi.exists() && fi.isExecutable()) {
+                QProcess::startDetached(bin, {});
+                return;
+            }
+        }
+    }).detach();
 }
 
 } // namespace
@@ -423,7 +428,9 @@ int main(int argc, char *argv[]) {
     app.setDesktopFileName(qEnvironmentVariable("FLATPAK_ID", QStringLiteral("io.lumacinema.LumaCinema")));
     app.setApplicationVersion(QStringLiteral(LUMA_APP_VERSION));
 
+    const QStringList availableFonts = QFontDatabase::families();
     const QString sansFont = pickInstalledFont(
+        availableFonts,
         {
             QStringLiteral("Noto Sans CJK SC"),
             QStringLiteral("Source Han Sans SC"),
@@ -436,6 +443,7 @@ int main(int argc, char *argv[]) {
         QStringLiteral("sans-serif"));
 
     const QString monoFont = pickInstalledFont(
+        availableFonts,
         {
             QStringLiteral("JetBrains Mono"),
             QStringLiteral("JetBrainsMono Nerd Font Mono"),
@@ -619,10 +627,6 @@ int main(int argc, char *argv[]) {
 
     luma::VerificationServer verifyServer(&player, verifyEnabled, parser.value(verifySockOpt));
     luma::AppFonts appFontsSingleton(appFonts);
-
-    if (!selfTestMode) {
-        maybeAutoStartHub(hub.socketPath());
-    }
 
     QObject::connect(&player, &luma::MpvPlayerController::progressSnapshot,
                      &hub, [&hub, selfTestMode](const QString &path, const QString &title, double pos, double dur, int sourceId) {
@@ -838,6 +842,9 @@ int main(int argc, char *argv[]) {
             // LNX-19: Main.qml starts with visible: false so QQuickWindow::setGraphicsConfiguration()
             // and all window bridges are installed strictly BEFORE the first show() call.
             win->show();
+            if (!selfTestMode) {
+                maybeAutoStartHub(hub.socketPath());
+            }
         }
     }
 
