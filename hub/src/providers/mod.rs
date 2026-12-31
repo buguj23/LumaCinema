@@ -11,8 +11,8 @@ pub mod webdav;
 use crate::db::RemoteSource;
 use crate::media_io::BoxFuture;
 use serde::Serialize;
-use std::net::IpAddr;
-use std::sync::OnceLock;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use url::Url;
 
@@ -62,10 +62,30 @@ pub struct StreamResolveError {
     pub message: String,
 }
 
+/// Walks a `reqwest::Error` source chain (without accessing `err.url()`) and returns
+/// the innermost sanitized SSRF / blocked-redirect error message, if any.
+pub fn extract_ssrf_error_message(err: &reqwest::Error) -> Option<String> {
+    let mut matched = None;
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(source) = cur {
+        let msg = source.to_string();
+        if msg.contains("SSRF") || msg.contains("Blocked redirect") {
+            matched = Some(msg);
+        }
+        cur = source.source();
+    }
+    matched
+}
+
 /// Strips request URL (including any query-string credentials) from `reqwest::Error`
 /// before returning or logging provider/media errors.
 pub fn format_reqwest_error(err: reqwest::Error) -> String {
-    err.without_url().to_string()
+    let ssrf_detail = extract_ssrf_error_message(&err);
+    let base = err.without_url().to_string();
+    match ssrf_detail {
+        Some(detail) if !base.contains(&detail) => format!("{base}: {detail}"),
+        _ => base,
+    }
 }
 
 /// Pluggable remote source provider trait (implemented by WebDAV, Jellyfin/Emby, HTTP;
@@ -227,8 +247,86 @@ pub fn is_restricted_ip(ip: IpAddr) -> bool {
             let seg0 = segs[0];
             let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
             let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+            // Block IPv6 NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+            // and local-use prefix 64:ff9b:1::/48 (RFC 8215).
+            let is_nat64_well_known = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_nat64_well_known
+                || is_nat64_local
         }
+    }
+}
+
+pub fn validate_public_resolved_addrs(host: &str, addrs: &[SocketAddr]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err(format!("DNS 未返回有效地址: {host}"));
+    }
+    for addr in addrs {
+        if is_restricted_ip(addr.ip()) {
+            return Err(format!(
+                "已拦截 SSRF / DNS 重绑定：主机 '{host}' 解析到了受限地址 {}",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Shared connect-time DNS resolver for public HTTP clients (`shared_client`,
+/// `stream_http_client`, and `public_fetch_client`).
+/// Resolves via `tokio::net::lookup_host` at connect time and rejects ANY restricted/private/
+/// loopback/link-local/CGNAT/ULA/IPv4-mapped/NAT64 IP — defeating DNS rebinding
+/// (e.g. `127.0.0.1.nip.io`) and redirect-to-private SSRF.
+pub struct SsrfSafeDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if is_restricted_hostname(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Blocked SSRF local hostname: {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Ok(ip) = host
+                .trim_matches(|c| c == '[' || c == ']')
+                .parse::<IpAddr>()
+            {
+                if is_restricted_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("Blocked SSRF restricted IP: {ip}"),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let iter: reqwest::dns::Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(iter);
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            validate_public_resolved_addrs(&host, &addrs).map_err(|msg| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
     }
 }
 
@@ -314,6 +412,7 @@ fn shared_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
             .pool_max_idle_per_host(4)
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .redirect(ssrf_safe_redirect_policy())
             .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -410,4 +509,179 @@ pub fn is_path_under_base(decoded_norm: &str, base_norm: &str) -> bool {
         || decoded_norm
             .strip_prefix(base_norm)
             .is_some_and(|r| r.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn is_restricted_ip_blocks_nat64_prefixes_and_allows_public_ips() {
+        for restricted in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::8.8.8.8",
+            "64:ff9b:1::1",
+            "64:ff9b:1:abcd::42",
+        ] {
+            let ip: IpAddr = restricted.parse().unwrap();
+            assert!(
+                is_restricted_ip(ip),
+                "Expected NAT64 IP {restricted} to be restricted"
+            );
+            assert!(
+                validate_public_resolved_addrs("nat64.attacker.test", &[SocketAddr::new(ip, 0)])
+                    .is_err(),
+                "Expected validate_public_resolved_addrs to reject {restricted}"
+            );
+            let url = Url::parse(&format!("http://[{restricted}]/media")).unwrap();
+            assert!(
+                is_private_or_loopback_host(&url),
+                "Expected is_private_or_loopback_host to reject {url}"
+            );
+        }
+
+        for public in [
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+        ] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(
+                !is_restricted_ip(ip),
+                "Expected public IP {public} to be allowed"
+            );
+            assert!(
+                validate_public_resolved_addrs("public.example.com", &[SocketAddr::new(ip, 0)])
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_client_blocks_connect_time_ssrf_without_leaking_credentials() {
+        let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_port = canary.local_addr().unwrap().port();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = canary_hits.clone();
+        let canary_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = canary.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let err = shared_client()
+            .head(format!(
+                "http://localhost:{canary_port}/secret?api_key=SharedClientSecret999"
+            ))
+            .send()
+            .await
+            .expect_err("shared_client must reject localhost via SsrfSafeDnsResolver");
+        let sanitized = format_reqwest_error(err);
+        assert!(
+            sanitized.contains("SSRF"),
+            "Expected SSRF reason in sanitized error, got: {sanitized}"
+        );
+        assert!(
+            !sanitized.contains("SharedClientSecret999") && !sanitized.contains("api_key"),
+            "Sanitized error leaked credentials: {sanitized}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "Canary listener must receive 0 connections"
+        );
+        canary_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dns_rebinding_redirect_blocked_at_connect_time_without_hitting_canary() {
+        struct MockRebindResolver;
+
+        impl reqwest::dns::Resolve for MockRebindResolver {
+            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let host = name.as_str().to_string();
+                Box::pin(async move {
+                    if host == "public-media.example" {
+                        let iter: reqwest::dns::Addrs =
+                            Box::new(std::iter::once(SocketAddr::from(([127, 0, 0, 1], 0))));
+                        return Ok(iter);
+                    }
+                    let simulated = [SocketAddr::from(([127, 0, 0, 1], 0))];
+                    validate_public_resolved_addrs(&host, &simulated).map_err(|msg| {
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            msg,
+                        )) as Box<dyn std::error::Error + Send + Sync>
+                    })?;
+                    let iter: reqwest::dns::Addrs = Box::new(simulated.into_iter());
+                    Ok(iter)
+                })
+            }
+        }
+
+        let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_port = canary.local_addr().unwrap().port();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = canary_hits.clone();
+        let canary_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = canary.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://rebind-canary.example:{canary_port}/ssrf-canary-provider?token=CanarySecret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(MockRebindResolver))
+            .redirect(ssrf_safe_redirect_policy())
+            .build()
+            .unwrap();
+
+        let err = client
+            .head(format!(
+                "http://public-media.example:{origin_port}/provider-redirect?api_key=OriginSecret"
+            ))
+            .send()
+            .await
+            .expect_err("DNS-rebinding redirect must be blocked at connect time");
+        let sanitized = format_reqwest_error(err);
+        assert!(
+            sanitized.contains("SSRF"),
+            "Expected SSRF reason in sanitized error, got: {sanitized}"
+        );
+        assert!(
+            !sanitized.contains("OriginSecret") && !sanitized.contains("CanarySecret"),
+            "Sanitized error leaked credentials: {sanitized}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "Canary listener must receive 0 requests on DNS-rebinding redirect"
+        );
+        origin_srv.await.unwrap();
+        canary_srv.abort();
+    }
 }

@@ -3,6 +3,8 @@
 #include <QQuickGraphicsDevice>
 #include <QQuickWindow>
 #include <QVersionNumber>
+#include <array>
+#include <cstring>
 #include <vector>
 
 namespace luma {
@@ -88,8 +90,20 @@ bool NativeVulkanContext::prepareForWindow(QQuickWindow *window, const QByteArra
         vkGetPhysicalDeviceProperties(device, &properties);
         if (properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) onlySoftware = false;
     }
+    QByteArrayList requestedExtensions = optionalExtensions;
+    static const std::array<const char *, 4> kDmaBufExtensions = {
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
+    };
+    for (const char *ext : kDmaBufExtensions) {
+        const QByteArray name(ext);
+        if (!requestedExtensions.contains(name)) requestedExtensions.append(name);
+    }
     std::vector<const char *> extensions;
-    for (const auto &extension : optionalExtensions) extensions.push_back(extension.constData());
+    extensions.reserve(static_cast<size_t>(requestedExtensions.size()));
+    for (const auto &extension : requestedExtensions) extensions.push_back(extension.constData());
     pl_vulkan_params parameters = pl_vulkan_default_params;
     parameters.instance = m_instance.vkInstance();
     parameters.surface = surface;
@@ -104,6 +118,14 @@ bool NativeVulkanContext::prepareForWindow(QQuickWindow *window, const QByteArra
         const QString err = error();
         detachOnFailure();
         return fail(QStringLiteral("Native libplacebo Vulkan device creation failed: %1").arg(err));
+    }
+    m_dmaBufImportSupported = m_vulkan->gpu && (m_vulkan->gpu->import_caps.tex & PL_HANDLE_DMA_BUF) != 0;
+    m_drmFormatModifierSupported = false;
+    for (int index = 0; index < m_vulkan->num_extensions; ++index) {
+        if (std::strcmp(m_vulkan->extensions[index], VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) {
+            m_drmFormatModifierSupported = true;
+            break;
+        }
     }
     vkGetDeviceQueue(m_vulkan->device, m_vulkan->queue_graphics.index, 0, &m_queue);
     if (m_queue == VK_NULL_HANDLE) {

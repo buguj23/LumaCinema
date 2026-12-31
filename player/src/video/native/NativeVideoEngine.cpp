@@ -25,6 +25,7 @@ struct NativeVideoEngine::Work {
         uint64_t generation = 0;
         int audio = -2;
         int subtitle = -2;
+        std::optional<NativeMediaDecoder::HwdecOptions> hwdec;
     };
     mutable std::mutex mutex;
     std::condition_variable changed;
@@ -42,6 +43,7 @@ struct NativeVideoEngine::Work {
     uint64_t decodedAudioChunks = 0;
     uint64_t generation = 0;
     uint64_t metadataGeneration = 0;
+    uint64_t decoderInfoGeneration = 0;
     bool opened = false;
     bool ended = false;
     bool stopping = false;
@@ -139,7 +141,10 @@ bool NativeVideoEngine::openMedia(const MediaOpenRequest &request) {
             if (owner) owner->wake(current);
         }, Qt::QueuedConnection);
     };
-    m_worker = std::thread([this, work, request, notify] {
+    QString hwdecFallback;
+    const auto hwdecOptions = effectiveHwdecOptions(&hwdecFallback);
+    m_hwdecFallbackReason = hwdecFallback;
+    m_worker = std::thread([this, work, request, hwdecOptions, notify] {
         NativeMediaDecoder decoder(work->cancelled);
         uint64_t generation;
         { std::lock_guard lock(work->mutex); generation = work->generation; }
@@ -147,13 +152,15 @@ bool NativeVideoEngine::openMedia(const MediaOpenRequest &request) {
             { std::lock_guard lock(work->mutex); if (!work->stopping) work->error = reason; }
             notify();
         };
-        if (!decoder.open(request)) { publishError(decoder.error()); return; }
+        if (!decoder.open(request, hwdecOptions)) { publishError(decoder.error()); return; }
         double discardBefore = request.startPositionSec;
+        QVariantMap publishedVideoDecoder = decoder.info().videoDecoder;
         {
             std::lock_guard lock(work->mutex);
             work->info = decoder.info();
             work->opened = true;
             work->metadataGeneration = generation;
+            ++work->decoderInfoGeneration;
         }
         notify();
         for (;;) {
@@ -174,7 +181,9 @@ bool NativeVideoEngine::openMedia(const MediaOpenRequest &request) {
                 }
             }
             if (control) {
-                const bool selected = (control->audio == -2 || control->audio == decoder.info().audioTrack || decoder.selectAudio(control->audio))
+                const bool hwdecApplied = !control->hwdec || decoder.reconfigureVideoHwdec(*control->hwdec);
+                const bool selected = hwdecApplied
+                    && (control->audio == -2 || control->audio == decoder.info().audioTrack || decoder.selectAudio(control->audio))
                     && (control->subtitle == -2 || control->subtitle == decoder.info().subtitleTrack || decoder.selectSubtitle(control->subtitle));
                 const bool sought = selected && decoder.seek(control->position);
                 {
@@ -184,7 +193,9 @@ bool NativeVideoEngine::openMedia(const MediaOpenRequest &request) {
                     if (!sought) work->error = decoder.error();
                     else {
                         work->info = decoder.info();
+                        publishedVideoDecoder = work->info.videoDecoder;
                         work->metadataGeneration = generation;
+                        ++work->decoderInfoGeneration;
                         work->ended = false;
                         discardBefore = control->position;
                     }
@@ -213,10 +224,17 @@ bool NativeVideoEngine::openMedia(const MediaOpenRequest &request) {
                 }
                 video.generation = generation;
                 auto frame = std::make_shared<const NativeVideoFrame>(std::move(video));
+                const bool decoderChanged = decoder.info().videoDecoder != publishedVideoDecoder;
                 {
                     std::lock_guard lock(work->mutex);
                     if (work->stopping) return;
                     if (generation != work->generation || work->control) continue;
+                    if (decoderChanged) {
+                        work->info.videoDecoder = decoder.info().videoDecoder;
+                        work->info.mediaInfo = decoder.info().mediaInfo;
+                        publishedVideoDecoder = work->info.videoDecoder;
+                        ++work->decoderInfoGeneration;
+                    }
                     work->video.push_back(std::move(frame));
                     ++work->decodedFrames;
                     work->peakVideoQueue = std::max(work->peakVideoQueue, work->video.size());
@@ -324,7 +342,7 @@ double NativeVideoEngine::position() const {
     return std::max(m_origin, current);
 }
 
-void NativeVideoEngine::requestSeek(double seconds) {
+void NativeVideoEngine::requestSeek(double seconds, std::optional<NativeMediaDecoder::HwdecOptions> hwdec) {
     if (!m_work) return;
     if (m_info.duration > 0 && seconds >= m_info.duration)
         seconds = std::max(0.0, m_info.duration - 1.0 / std::max(1.0, m_info.video.fps));
@@ -348,7 +366,7 @@ void NativeVideoEngine::requestSeek(double seconds) {
         m_work->generation = m_generation;
         m_work->ended = false;
         m_work->preview = true;
-        m_work->control = Work::Control{seconds, m_generation, m_audioTrack, m_subtitleTrack};
+        m_work->control = Work::Control{seconds, m_generation, m_audioTrack, m_subtitleTrack, std::move(hwdec)};
         if (m_work->opened) m_work->cancelled.store(true, std::memory_order_release);
     }
     m_work->changed.notify_all();
@@ -405,8 +423,45 @@ void NativeVideoEngine::applyShaderChain(const QStringList &paths, bool linearDo
     settings.linearDownscaling = linearDownscaling;
     setRenderSettings(std::move(settings));
 }
+NativeMediaDecoder::HwdecOptions NativeVideoEngine::effectiveHwdecOptions(QString *fallbackReason) const {
+    if (fallbackReason) fallbackReason->clear();
+    NativeMediaDecoder::HwdecOptions options;
+    if (m_hwdecOption == QLatin1String("no")) {
+        options.policy = NativeMediaDecoder::HwdecPolicy::Disabled;
+        return options;
+    }
+    const auto vulkan = m_bridge->snapshot().vulkan;
+    if (!vulkan || !vulkan->ready()) {
+        if (fallbackReason) *fallbackReason = QStringLiteral("Native Vulkan context unavailable for VA-API DMA-BUF import; using software decode");
+        return options;
+    }
+    if (!vulkan->hardwareDevice()) {
+        if (fallbackReason) *fallbackReason = QStringLiteral("Software Vulkan device does not support VA-API DMA-BUF import; using software decode");
+        return options;
+    }
+    if (!vulkan->dmaBufImportSupported() || !vulkan->drmFormatModifierSupported()) {
+        if (fallbackReason) *fallbackReason = QStringLiteral("Vulkan device lacks DMA-BUF or DRM format-modifier import extensions; using software decode");
+        return options;
+    }
+    options.policy = (m_hwdecOption == QLatin1String("vaapi"))
+        ? NativeMediaDecoder::HwdecPolicy::Vaapi
+        : NativeMediaDecoder::HwdecPolicy::Auto;
+    return options;
+}
+
 void NativeVideoEngine::applyHwdecOption(const QString &option) {
-    if (option != QLatin1String("no")) fail(QStringLiteral("Native hardware decoding is not implemented; use mpv"));
+    if (option != QLatin1String("no") && option != QLatin1String("auto") && option != QLatin1String("vaapi")) {
+        fail(QStringLiteral("Native hardware decoding backend '%1' is not implemented; use mpv").arg(option.left(64)));
+        return;
+    }
+    if (m_hwdecOption == option) return;
+    m_hwdecOption = option;
+    QString hwdecFallback;
+    const auto hwdecOptions = effectiveHwdecOptions(&hwdecFallback);
+    m_hwdecFallbackReason = hwdecFallback;
+    if (m_hasMedia && m_work) {
+        requestSeek(position(), hwdecOptions);
+    }
 }
 
 bool NativeVideoEngine::feedAudio(const std::shared_ptr<Work> &work) {
@@ -490,6 +545,9 @@ void NativeVideoEngine::pump() {
     QString error;
     NativeMediaInfo metadata;
     uint64_t metadataGeneration = 0;
+    QVariantMap updatedVideoDecoder;
+    QVariantMap updatedMediaInfo;
+    bool hasDecoderUpdate = false;
     bool ended;
     {
         std::lock_guard lock(work->mutex);
@@ -498,9 +556,18 @@ void NativeVideoEngine::pump() {
         if (work->opened && work->metadataGeneration != m_metadataGeneration) {
             metadata = work->info;
             metadataGeneration = work->metadataGeneration;
+        } else if (work->opened && work->generation == m_generation
+                   && work->info.videoDecoder != m_info.videoDecoder) {
+            updatedVideoDecoder = work->info.videoDecoder;
+            updatedMediaInfo = work->info.mediaInfo;
+            hasDecoderUpdate = true;
         }
     }
     if (!error.isEmpty()) { fail(error); return; }
+    if (hasDecoderUpdate) {
+        m_info.videoDecoder = std::move(updatedVideoDecoder);
+        if (!updatedMediaInfo.isEmpty()) m_info.mediaInfo = std::move(updatedMediaInfo);
+    }
     if (metadataGeneration && metadataGeneration == m_generation) {
         const bool firstMetadata = m_metadataGeneration == 0;
         m_metadataGeneration = metadataGeneration;
@@ -630,8 +697,24 @@ QVariantMap NativeVideoEngine::diagnostics() const {
     result.insert(QStringLiteral("frameBudgetCount"), static_cast<qulonglong>(budget.frameLimit));
     result.insert(QStringLiteral("position"), position());
     result.insert(QStringLiteral("clockSource"), m_audio && !m_audioClockFinished ? QStringLiteral("estimated_pipewire_audible") : QStringLiteral("monotonic"));
-    result.insert(QStringLiteral("cpuDecode"), true);
-    if (!m_info.videoDecoder.isEmpty()) result.insert(QStringLiteral("videoDecoder"), m_info.videoDecoder);
+    const bool zeroCopy = m_bridge->zeroCopyImportActive();
+    const bool vaapiDecoded = m_info.videoDecoder.value(QStringLiteral("vaapiActive")).toBool();
+    const bool vaapiZeroCopy = vaapiDecoded && zeroCopy;
+    const QString activeMode = vaapiZeroCopy ? QStringLiteral("vaapi_dmabuf") : QStringLiteral("software");
+    result.insert(QStringLiteral("hwdecOption"), m_hwdecOption);
+    result.insert(QStringLiteral("cpuDecode"), !vaapiZeroCopy);
+    result.insert(QStringLiteral("zeroCopy"), vaapiZeroCopy);
+    if (!m_info.videoDecoder.isEmpty()) {
+        QVariantMap videoDecoder = m_info.videoDecoder;
+        videoDecoder.insert(QStringLiteral("mode"), activeMode);
+        videoDecoder.insert(QStringLiteral("zeroCopy"), vaapiZeroCopy);
+        videoDecoder.insert(QStringLiteral("requestedOption"), m_hwdecOption);
+        if (!vaapiZeroCopy && videoDecoder.value(QStringLiteral("fallbackReason")).toString().isEmpty()
+            && !m_hwdecFallbackReason.isEmpty()) {
+            videoDecoder.insert(QStringLiteral("fallbackReason"), m_hwdecFallbackReason);
+        }
+        result.insert(QStringLiteral("videoDecoder"), videoDecoder);
+    }
     if (!m_info.sourceColor.isEmpty()) result.insert(QStringLiteral("sourceColor"), m_info.sourceColor);
     result.insert(QStringLiteral("outputColorSpace"), QStringLiteral("rec709_bt1886_100nits_sdr"));
     result.insert(QStringLiteral("physicalHdrActive"), false);

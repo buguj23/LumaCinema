@@ -77,6 +77,7 @@ signals:
     void errorChanged();
 
 private:
+    void ensureBackendInitialized();
     double sampleWaveform(double posNorm) const;
     void updateVisualizer();
     void resetVisualizer();

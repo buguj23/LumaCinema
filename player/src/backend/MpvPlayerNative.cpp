@@ -538,6 +538,7 @@ void MpvPlayerController::startNativePlayback(PlaybackSession::Request request) 
             if (!m_hasVideoFrame) { m_hasVideoFrame = true; emit videoFrameChanged(); }
             if (!m_firstFrameEmittedForLoad) {
                 m_firstFrameEmittedForLoad = true;
+                refreshNativeMetadata();
                 emit firstFrameRendered();
                 emit nativeVideoEngineChanged();
                 emit backendChanged();
@@ -583,6 +584,7 @@ void MpvPlayerController::startNativePlayback(PlaybackSession::Request request) 
     m_native->engine->setMuted(m_muted);
     m_native->engine->setAudioTarget(m_activeAudioDevice.startsWith(QLatin1String("pipewire/"))
         ? m_activeAudioDevice.mid(9) : m_activeAudioDevice);
+    m_native->engine->applyHwdecOption(m_hwdecEnabled ? QStringLiteral("auto") : QStringLiteral("no"));
     applyNativeRenderSettings();
     if (!nativePlaybackSelected()) return;
     MediaOpenRequest nativeRequest;
@@ -611,9 +613,24 @@ void MpvPlayerController::refreshNativeMetadata() {
 #if LUMA_HAS_NATIVE_PLACEBO
     if (!nativePlaybackSelected() || !m_native->engine) return;
     const auto &info = m_native->engine->mediaInfo();
+    const auto playback = m_native->engine->diagnostics();
+    const auto videoDecoder = playback.value(QStringLiteral("videoDecoder")).toMap();
+    const QString decodeMode = videoDecoder.value(QStringLiteral("mode"), QStringLiteral("software")).toString();
+    const bool zeroCopy = playback.value(QStringLiteral("zeroCopy")).toBool();
+    const bool vaapiActive = (decodeMode == QLatin1String("vaapi_dmabuf")) && zeroCopy;
+    const QString fallbackReason = videoDecoder.value(QStringLiteral("fallbackReason")).toString();
     m_mediaInfo = info.mediaInfo;
-    m_mediaInfo.insert(QStringLiteral("hwdec"), QStringLiteral("no"));
-    m_mediaInfo.insert(QStringLiteral("hwdecLabel"), QStringLiteral("FFmpeg CPU (native experiment)"));
+    m_mediaInfo.insert(QStringLiteral("nativeCpuDecode"), !vaapiActive);
+    m_mediaInfo.insert(QStringLiteral("hwdec"), vaapiActive ? QStringLiteral("vaapi") : QStringLiteral("no"));
+    m_mediaInfo.insert(QStringLiteral("hwdecMode"), decodeMode);
+    m_mediaInfo.insert(QStringLiteral("hwdecZeroCopy"), zeroCopy);
+    m_mediaInfo.insert(QStringLiteral("hwdecLabel"),
+        vaapiActive ? QStringLiteral("VA-API DMA-BUF zero-copy (native)")
+                    : QStringLiteral("FFmpeg CPU (native experiment)"));
+    const QString decoderPixelFormat = videoDecoder.value(QStringLiteral("pixelFormat")).toString();
+    if (!decoderPixelFormat.isEmpty()) {
+        m_mediaInfo.insert(QStringLiteral("decoderPixelFormat"), decoderPixelFormat);
+    }
     m_mediaInfo.insert(QStringLiteral("nativeOutputColorSpace"), QStringLiteral("rec709_bt1886_100nits_sdr"));
     m_mediaInfo.insert(QStringLiteral("physicalHdrActive"), false);
     m_duration = info.duration;
@@ -642,8 +659,11 @@ void MpvPlayerController::refreshNativeMetadata() {
     m_secondarySubtitleTrack = 0;
     m_hdrFormatTag = info.video.hdrFormat;
     m_isAudioOnly = false;
-    m_hwdecActive = QStringLiteral("no");
-    m_hwdecReason = QStringLiteral("Experimental native engine uses FFmpeg CPU decoding");
+    m_hwdecActive = vaapiActive ? QStringLiteral("vaapi") : QStringLiteral("no");
+    m_hwdecReason = vaapiActive
+        ? QStringLiteral("Native VA-API DMA-BUF zero-copy hardware decoding")
+        : (!fallbackReason.isEmpty() ? fallbackReason
+                                     : QStringLiteral("Native engine using FFmpeg CPU decoding"));
     m_session.setPhase(m_paused ? PlaybackSession::Phase::Paused : PlaybackSession::Phase::Playing);
     applyColorManagement();
     syncTimers();

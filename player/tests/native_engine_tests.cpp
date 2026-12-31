@@ -318,8 +318,39 @@ void failuresAndEarlySeek(const QString &path) {
     expect(waitUntil([&] { return errors == 2; }), "Direct remote media is not silently opened outside confinement");
     expect(!engine.error().contains(QStringLiteral("secret")) && !engine.error().contains(QStringLiteral("example.invalid")), "Native failure diagnostics never expose private input URI");
     expect(engine.openMedia(requestFor(path)) && waitUntil([&] { return engine.bridge()->renderReady(); }), "A new real generation recovers after failure");
+    engine.applyHwdecOption(QStringLiteral("no"));
+    expect(errors == 2 && engine.hasMedia() && engine.hwdecOption() == QLatin1String("no"),
+        "applyHwdecOption(\"no\") preserves software decode without failure");
+    {
+        const auto diag = engine.diagnostics();
+        const auto vd = diag.value(QStringLiteral("videoDecoder")).toMap();
+        expect(diag.value(QStringLiteral("cpuDecode")).toBool() && !diag.value(QStringLiteral("zeroCopy")).toBool()
+            && vd.value(QStringLiteral("mode")).toString() == QStringLiteral("software")
+            && !vd.value(QStringLiteral("zeroCopy")).toBool()
+            && !vd.value(QStringLiteral("pixelFormat")).toString().isEmpty(),
+            "Software decode diagnostics report real runtime state");
+    }
+    engine.applyHwdecOption(QStringLiteral("auto"));
+    expect(waitUntil([&] { return engine.bridge()->renderReady(); }) && errors == 2 && engine.hasMedia()
+        && engine.hwdecOption() == QLatin1String("auto"),
+        "applyHwdecOption(\"auto\") is accepted and falls back cleanly without Vulkan DMA-BUF");
+    {
+        const auto diag = engine.diagnostics();
+        const auto vd = diag.value(QStringLiteral("videoDecoder")).toMap();
+        expect(diag.value(QStringLiteral("cpuDecode")).toBool() && !diag.value(QStringLiteral("zeroCopy")).toBool()
+            && vd.value(QStringLiteral("mode")).toString() == QStringLiteral("software")
+            && vd.value(QStringLiteral("requestedOption")).toString() == QStringLiteral("auto"),
+            "Headless auto hwdec never claims zero-copy and reports software mode");
+    }
+    engine.applyHwdecOption(QStringLiteral("vaapi"));
+    expect(waitUntil([&] { return engine.bridge()->renderReady(); }) && errors == 2 && engine.hasMedia()
+        && engine.hwdecOption() == QLatin1String("vaapi"),
+        "applyHwdecOption(\"vaapi\") is accepted and falls back cleanly when Vulkan DMA-BUF is unavailable");
     engine.applyHwdecOption(QStringLiteral("vulkan"));
     expect(errors == 3 && engine.error().contains(QStringLiteral("not implemented")), "Unsupported hardware decode explicitly requests fallback rather than a stub");
+    expect(engine.openMedia(requestFor(path)) && waitUntil([&] { return engine.bridge()->renderReady(); }), "Engine recovers after unsupported hwdec fallback");
+    engine.applyHwdecOption(QStringLiteral("nvdec"));
+    expect(errors == 4 && engine.error().contains(QStringLiteral("not implemented")), "Unimplemented nvdec backend explicitly triggers diagnosed fallback");
     engine.stop();
 }
 }

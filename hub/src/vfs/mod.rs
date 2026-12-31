@@ -326,9 +326,8 @@ pub async fn resolve_playback_stream_with_policy(
 mod tests {
     use super::*;
     use crate::db::RemoteSource;
-    use crate::providers::iptv::validate_public_resolved_addrs;
-    use crate::providers::is_private_or_loopback_host;
     use crate::providers::jellyfin_emby::jellyfin_auth_header_value;
+    use crate::providers::{is_private_or_loopback_host, validate_public_resolved_addrs};
     use std::net::SocketAddr;
 
     #[test]
@@ -569,6 +568,9 @@ mod tests {
             "http://[fe80::1]/m3u",
             "http://[::ffff:127.0.0.1]/m3u",
             "http://[::ffff:10.0.0.1]/m3u",
+            "http://[64:ff9b::127.0.0.1]/m3u",
+            "http://[64:ff9b::169.254.169.254]/m3u",
+            "http://[64:ff9b:1::1]/m3u",
             "http://0.0.0.0/m3u",
             "file:///etc/passwd",
             "gopher://127.0.0.1:6379/_INFO",
@@ -863,6 +865,17 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(req_proxy_err.confinement_mode, "rejected_unsafe");
+
+        // 6. Connect-time SsrfSafeDnsResolver errors must be classified as unsafe (never direct-fallback)
+        assert!(is_unsafe_probe_error(
+            "远程媒体安全校验失败: 已拦截 SSRF / DNS 重绑定：主机 'rebind-canary.example' 解析到了受限地址 127.0.0.1"
+        ));
+        assert!(is_unsafe_probe_error(
+            "远程媒体安全校验失败: Blocked SSRF local hostname: localhost"
+        ));
+        assert!(is_unsafe_probe_error(
+            "远程媒体安全校验失败: Blocked SSRF restricted IP: 64:ff9b::7f00:1"
+        ));
 
         srv.abort();
     }

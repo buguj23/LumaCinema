@@ -31,6 +31,7 @@ public:
                                unsigned int texture, const QSize &size, int internalFormat);
     bool renderToImage(const NativeRenderSnapshot &snapshot, const QSize &size, QImage &image);
     QString error() const;
+    bool lastFrameZeroCopyImport() const;
     QVariantMap diagnostics() const;
     void reset();
     void invalidateTargets();

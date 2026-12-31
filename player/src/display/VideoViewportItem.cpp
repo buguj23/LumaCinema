@@ -630,7 +630,8 @@ private:
                             presented = freshFrame;
                             publishNativeStats(size, freshFrame, !freshFrame);
                             published = true;
-                        });
+                        },
+                        m_nativeRenderer && m_nativeRenderer->lastFrameZeroCopyImport());
                     if (presented) m_bridge->notifyFramePresented(true);
                     if (becameReady && m_bridge->emitter)
                         m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyRenderReady(); });

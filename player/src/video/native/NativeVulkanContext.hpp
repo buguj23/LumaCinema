@@ -38,6 +38,8 @@ public:
         return m_deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
             || m_deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     }
+    bool dmaBufImportSupported() const { return m_dmaBufImportSupported; }
+    bool drmFormatModifierSupported() const { return m_drmFormatModifierSupported; }
     void markDeviceLost(const QString &reason);
 
 private:
@@ -51,6 +53,8 @@ private:
     QString m_deviceName;
     QByteArray m_deviceUuid;
     VkPhysicalDeviceType m_deviceType = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+    bool m_dmaBufImportSupported = false;
+    bool m_drmFormatModifierSupported = false;
     std::atomic<bool> m_deviceLost{false};
     std::atomic<bool> m_prepared{false};
     QPointer<QQuickWindow> m_window;
