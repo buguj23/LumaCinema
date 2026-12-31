@@ -237,20 +237,41 @@ void testVaapiPolicyAndFallback(const QString &directory) {
         && luma::NativeMediaDecoder::hwdecPolicyName(luma::NativeMediaDecoder::HwdecPolicy::Vaapi) == QStringLiteral("vaapi"),
         "Hardware decode policy names match option contract");
 
-    // 2. Generate a real H.264 fixture (advertises VA-API hw config in FFmpeg)
-    const QString h264Fixture = directory + QStringLiteral("/vaapi_fallback.mp4");
-    QProcess process;
+    // 2. Generate a real video fixture (prefer H.264; fall back to patent-free codecs on Fedora/openSUSE free FFmpeg)
+    struct FixtureEncoder {
+        const char *codec;
+        const char *ext;
+        bool useUltrafast;
+    };
+    const FixtureEncoder candidates[] = {
+        {"libx264", "mp4", true},
+        {"libopenh264", "mp4", false},
+        {"libvpx-vp9", "mkv", false},
+        {"mpeg4", "mkv", false},
+    };
     QProcessEnvironment environment;
     environment.insert(QStringLiteral("PATH"), QStringLiteral("/usr/local/bin:/usr/bin:/bin"));
-    process.setProcessEnvironment(environment);
-    process.start(QStringLiteral("ffmpeg"), {QStringLiteral("-v"), QStringLiteral("error"),
-        QStringLiteral("-nostdin"), QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("lavfi"),
-        QStringLiteral("-i"), QStringLiteral("testsrc2=size=128x64:rate=24:duration=1"),
-        QStringLiteral("-an"), QStringLiteral("-c:v"), QStringLiteral("libx264"),
-        QStringLiteral("-preset"), QStringLiteral("ultrafast"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
-        h264Fixture});
-    const bool hasH264 = process.waitForFinished(30000) && process.exitCode() == 0 && QFile::exists(h264Fixture);
-    expect(hasH264, "Real H.264 fixture encodes for VA-API fallback testing");
+    QString h264Fixture;
+    bool hasH264 = false;
+    for (const auto &cand : candidates) {
+        const QString outPath = directory + QStringLiteral("/vaapi_fallback.") + QLatin1String(cand.ext);
+        QFile::remove(outPath);
+        QStringList args = {QStringLiteral("-v"), QStringLiteral("error"),
+            QStringLiteral("-nostdin"), QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("lavfi"),
+            QStringLiteral("-i"), QStringLiteral("testsrc2=size=128x64:rate=24:duration=1"),
+            QStringLiteral("-an"), QStringLiteral("-c:v"), QLatin1String(cand.codec)};
+        if (cand.useUltrafast) args << QStringLiteral("-preset") << QStringLiteral("ultrafast");
+        args << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p") << outPath;
+        QProcess process;
+        process.setProcessEnvironment(environment);
+        process.start(QStringLiteral("ffmpeg"), args);
+        if (process.waitForFinished(30000) && process.exitCode() == 0 && QFile::exists(outPath)) {
+            h264Fixture = outPath;
+            hasH264 = true;
+            break;
+        }
+    }
+    expect(hasH264, "Real video fixture encodes for VA-API fallback testing");
     if (!hasH264) return;
 
     // 3. Verify deterministic software fallback when VA-API device creation fails
