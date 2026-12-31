@@ -407,6 +407,48 @@ void testBoundedCueClipPlaybackAndReset() {
     ctrl.stop();
 }
 
+void testSingleFileLoadClearsOldQueue() {
+    QTemporaryDir dir;
+    expect(dir.isValid(), "Temporary directory created for queue isolation test");
+    const QString a = dir.filePath(QStringLiteral("A.wav"));
+    const QString b = dir.filePath(QStringLiteral("B.wav"));
+    const QString c = dir.filePath(QStringLiteral("C.wav"));
+    const QString d = dir.filePath(QStringLiteral("D.wav"));
+    expect(writeSilentWav(a, 1000) && writeSilentWav(b, 1000)
+               && writeSilentWav(c, 1000) && writeSilentWav(d, 400),
+           "Generated synthetic WAV fixtures for queue isolation test");
+
+    MpvPlayerController ctrl(nullptr, nullptr, nullptr);
+    // 1. Seed queue [A, B, C] and load A (matches pending queue head -> keeps queue)
+    ctrl.setQueue({a, b, c}, {QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("C")}, 0);
+    ctrl.loadMedia(a, 0.0, QStringLiteral("A"));
+    ctrl.setPaused(true);
+    const bool loadedA = waitForCondition([&]() { return ctrl.currentPath() == a; }, 4000);
+    expect(loadedA && ctrl.queueCount() == 3 && ctrl.queueIndex() == 0,
+           "Queued loadMedia(A) matching setQueue preserves [A, B, C]");
+
+    // 2. Standalone loadMedia(D) MUST clear old queue so EOF never jumps into old item B
+    ctrl.loadMedia(d, 0.0, QStringLiteral("D"));
+    expect(ctrl.queueCount() == 0 && ctrl.queueIndex() == -1,
+           "Standalone loadMedia(D) clears prior queue state immediately");
+    ctrl.setPaused(false);
+    const bool dReachedEof = waitForCondition([&]() {
+        return ctrl.eofReached() || ctrl.currentPath() == b;
+    }, 5000);
+    expect(dReachedEof && ctrl.currentPath() == d && ctrl.currentPath() != b,
+           "Standalone D reaching EOF does NOT advance to old queue item B");
+    ctrl.stop();
+
+    // 3. After queued load consumes the one-shot match, re-opening the same path standalone clears the queue
+    ctrl.setQueue({a, b}, {QStringLiteral("A"), QStringLiteral("B")}, 0);
+    ctrl.loadMedia(a, 0.0, QStringLiteral("A"));
+    expect(ctrl.queueCount() == 2, "Initial queued loadMedia(A) keeps 2-item queue");
+    ctrl.loadMedia(a, 0.0, QStringLiteral("A Standalone"));
+    expect(ctrl.queueCount() == 0 && ctrl.queueIndex() == -1,
+           "Subsequent standalone loadMedia(A) clears prior queue");
+    ctrl.stop();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -415,6 +457,7 @@ int main(int argc, char **argv) {
     testRuntimeAoAndAlsaReleaseSignals();
     testGaplessPreQueueAndClearBehaviors();
     testBoundedCueClipPlaybackAndReset();
+    testSingleFileLoadClearsOldQueue();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";
