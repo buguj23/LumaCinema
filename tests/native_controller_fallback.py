@@ -45,21 +45,42 @@ def inject_dvcc_into_mp4(src: Path, dst: Path, profile: int = 7, el_present: int
     payload = struct.pack(">BBHB", 1, 0, bits, 0) + b"\x00" * 19
     dvcc = struct.pack(">I4s", 8 + len(payload), b"dvcC") + payload
 
+    def read_box_header(buf: bytes, pos: int, end: int) -> tuple[int, int, bytes] | None:
+        if pos + 8 > end:
+            return None
+        size, box_type = struct.unpack(">I4s", buf[pos:pos + 8])
+        header_size = 8
+        if size == 1:
+            if pos + 16 > end:
+                return None
+            size = struct.unpack(">Q", buf[pos + 8:pos + 16])[0]
+            header_size = 16
+        elif size == 0:
+            size = end - pos
+        if size < header_size or pos + size > end:
+            return None
+        return size, header_size, box_type
+
     def patch_container(buf: bytes, start: int, end: int) -> bytes:
         out = bytearray()
         pos = start
         while pos + 8 <= end:
-            size, box_type = struct.unpack(">I4s", buf[pos:pos + 8])
-            if size < 8 or pos + size > end:
+            header = read_box_header(buf, pos, end)
+            if header is None:
                 out.extend(buf[pos:end])
                 break
-            body = buf[pos + 8:pos + size]
+            size, header_size, box_type = header
+            body = buf[pos + header_size:pos + size]
             if box_type in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
-                new_body = patch_container(buf, pos + 8, pos + size)
+                new_body = patch_container(buf, pos + header_size, pos + size)
                 out.extend(struct.pack(">I4s", 8 + len(new_body), box_type) + new_body)
             elif box_type == b"stsd":
-                new_entries = patch_container(buf, pos + 16, pos + size)
-                out.extend(struct.pack(">I4s", 16 + len(new_entries), box_type) + buf[pos + 8:pos + 16] + new_entries)
+                new_entries = patch_container(buf, pos + header_size + 8, pos + size)
+                out.extend(
+                    struct.pack(">I4s", 16 + len(new_entries), box_type)
+                    + buf[pos + header_size:pos + header_size + 8]
+                    + new_entries
+                )
             elif box_type == b"avc1":
                 new_body = body + dvcc
                 out.extend(struct.pack(">I4s", 8 + len(new_body), box_type) + new_body)
@@ -68,7 +89,79 @@ def inject_dvcc_into_mp4(src: Path, dst: Path, profile: int = 7, el_present: int
             pos += size
         return bytes(out)
 
-    dst.write_bytes(patch_container(data, 0, len(data)))
+    def shift_chunk_offsets(buf: bytes, start: int, end: int, threshold: int, delta: int) -> bytes:
+        out = bytearray()
+        pos = start
+        while pos + 8 <= end:
+            header = read_box_header(buf, pos, end)
+            if header is None:
+                out.extend(buf[pos:end])
+                break
+            size, header_size, box_type = header
+            if box_type in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+                new_body = shift_chunk_offsets(buf, pos + header_size, pos + size, threshold, delta)
+                out.extend(struct.pack(">I4s", 8 + len(new_body), box_type) + new_body)
+            elif box_type == b"stco" and size >= header_size + 8:
+                version_flags = buf[pos + header_size:pos + header_size + 4]
+                entry_count = struct.unpack(">I", buf[pos + header_size + 4:pos + header_size + 8])[0]
+                entries_start = pos + header_size + 8
+                entries_end = entries_start + entry_count * 4
+                if entries_end <= pos + size:
+                    shifted = bytearray(version_flags)
+                    shifted.extend(struct.pack(">I", entry_count))
+                    for idx in range(entry_count):
+                        offset = struct.unpack(">I", buf[entries_start + idx * 4:entries_start + (idx + 1) * 4])[0]
+                        if offset >= threshold:
+                            offset += delta
+                        shifted.extend(struct.pack(">I", offset))
+                    shifted.extend(buf[entries_end:pos + size])
+                    out.extend(struct.pack(">I4s", 8 + len(shifted), box_type) + shifted)
+                else:
+                    out.extend(buf[pos:pos + size])
+            elif box_type == b"co64" and size >= header_size + 8:
+                version_flags = buf[pos + header_size:pos + header_size + 4]
+                entry_count = struct.unpack(">I", buf[pos + header_size + 4:pos + header_size + 8])[0]
+                entries_start = pos + header_size + 8
+                entries_end = entries_start + entry_count * 8
+                if entries_end <= pos + size:
+                    shifted = bytearray(version_flags)
+                    shifted.extend(struct.pack(">I", entry_count))
+                    for idx in range(entry_count):
+                        offset = struct.unpack(">Q", buf[entries_start + idx * 8:entries_start + (idx + 1) * 8])[0]
+                        if offset >= threshold:
+                            offset += delta
+                        shifted.extend(struct.pack(">Q", offset))
+                    shifted.extend(buf[entries_end:pos + size])
+                    out.extend(struct.pack(">I4s", 8 + len(shifted), box_type) + shifted)
+                else:
+                    out.extend(buf[pos:pos + size])
+            else:
+                out.extend(buf[pos:pos + size])
+            pos += size
+        return bytes(out)
+
+    # Patch top-level boxes, shifting stco/co64 offsets for any chunks located after moov.
+    out = bytearray()
+    pos = 0
+    end = len(data)
+    while pos + 8 <= end:
+        header = read_box_header(data, pos, end)
+        if header is None:
+            out.extend(data[pos:end])
+            break
+        size, header_size, box_type = header
+        if box_type == b"moov":
+            new_moov_body = patch_container(data, pos + header_size, pos + size)
+            new_moov = struct.pack(">I4s", 8 + len(new_moov_body), box_type) + new_moov_body
+            delta = len(new_moov) - size
+            if delta != 0:
+                new_moov = shift_chunk_offsets(new_moov, 0, len(new_moov), pos + size, delta)
+            out.extend(new_moov)
+        else:
+            out.extend(data[pos:pos + size])
+        pos += size
+
+    dst.write_bytes(bytes(out))
 
 
 def rpc(socket_path: Path, method: str, params: dict | None = None, timeout: float = 4.0) -> dict:
@@ -310,11 +403,12 @@ def main() -> int:
             dovi_p7_fallback_reason = ""
             if codec == "h264":
                 dovi_p7_media = directory / "dovi-p7-fel.mp4"
-                inject_dvcc_into_mp4(short_media, dovi_p7_media, profile=7, el_present=1)
+                inject_dvcc_into_mp4(media, dovi_p7_media, profile=7, el_present=1)
                 call("player_command", {"action": "stop"})
                 call("player_command", {"action": "set_aspect_mode", "mode": "auto"})
                 call("player_command", {"action": "set_speed", "value": 1.0})
                 call("player_command", {"action": "set_native_video_engine", "enabled": True})
+                last_fallback_observation.clear()
                 call("player_command", {"action": "load", "path": str(dovi_p7_media)})
                 try:
                     p7_recovered = wait_for(mpv_recovered, "mpv fallback for Dolby Vision Profile 7 FEL", 18)
@@ -322,11 +416,23 @@ def main() -> int:
                     raise AssertionError(
                         f"{error}; last diagnostics: {json.dumps(last_fallback_observation, sort_keys=True)}"
                     )
-                wait_for(
-                    lambda: (cur if cur.get("hasVideoFrame") else None)
-                    if (cur := call("player_command", {"action": "status"})) else None,
-                    "mpv rendered frame after Dolby Vision Profile 7 FEL fallback", 10,
-                )
+                last_p7_frame_observation: dict = {}
+
+                def p7_frame_rendered() -> dict | None:
+                    cur = call("player_command", {"action": "status"})
+                    last_p7_frame_observation.clear()
+                    last_p7_frame_observation.update({"pipeline": pipeline(), "status": cur})
+                    return cur if cur.get("hasVideoFrame") else None
+
+                try:
+                    wait_for(
+                        p7_frame_rendered,
+                        "mpv rendered frame after Dolby Vision Profile 7 FEL fallback", 10,
+                    )
+                except AssertionError as error:
+                    raise AssertionError(
+                        f"{error}; last diagnostics: {json.dumps(last_p7_frame_observation, sort_keys=True)}"
+                    )
                 dovi_p7_fallback_reason = p7_recovered["pipeline"]["video"]["nativeEngine"].get("fallbackReason", "")
                 if "Profile 7" not in dovi_p7_fallback_reason:
                     raise AssertionError(
