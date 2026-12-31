@@ -2,7 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 
-// Remote VFS (WebDAV/OpenList, Jellyfin, Emby, HTTP) & Local File Browser
+// Remote VFS (WebDAV/OpenList, Jellyfin, Emby, Plex, OpenSubsonic, HTTP) & Local File Browser
 // - Passes ephemeral HTTP auth headers in-memory (NEVER in playUrl!)
 // - Real parent-directory stack navigation (hub.browseRemoteParent())
 // - Bounded elided paths safe at 960x600 minimum window width
@@ -12,7 +12,7 @@ Item {
     signal playMedia(string path, double resumeSec, bool directHdr, string title, var httpHeaders, int sourceId)
     signal confirmDeleteSource(int id, string name)
 
-    property string selectedProto: "webdav" // webdav | jellyfin | emby | http
+    property string selectedProto: "webdav" // webdav | jellyfin | emby | plex | subsonic | http
     property bool addDrawerOpen: Hub.sources.length === 0
     readonly property real scrollY: serversFlick.contentY
 
@@ -59,8 +59,8 @@ Item {
                 eyebrow: ""
                 title: "媒体源与文件库"
                 subtitle: Hub.sources.length > 0
-                          ? ("已连接 " + Hub.sources.length + " 个远程节点 · 支持 WebDAV、OpenList、Jellyfin 与 Emby")
-                          : "支持 WebDAV / OpenList、Jellyfin、Emby 与本地目录浏览"
+                          ? ("已连接 " + Hub.sources.length + " 个远程节点 · 支持 WebDAV、Jellyfin、Emby、Plex 与 OpenSubsonic")
+                          : "支持 WebDAV / OpenList、Jellyfin、Emby、Plex、OpenSubsonic 与本地目录浏览"
                 accentTint: "#2b3d63"
                 sidePadding: 28
 
@@ -108,12 +108,14 @@ Item {
                     }
 
                     SegmentedControl {
-                        width: Math.min(580, parent.width); onDarkSurface: false
+                        width: Math.min(720, parent.width); onDarkSurface: false
                         currentValue: serversView.selectedProto
                         options: [
-                            { value: "webdav",   label: "WebDAV / OpenList" },
+                            { value: "webdav",   label: "WebDAV" },
                             { value: "jellyfin", label: "Jellyfin" },
                             { value: "emby",     label: "Emby" },
+                            { value: "plex",     label: "Plex" },
+                            { value: "subsonic", label: "OpenSubsonic" },
                             { value: "http",     label: "HTTP 直链" }
                         ]
                         onSelected: function(v) { serversView.selectedProto = v }
@@ -144,8 +146,15 @@ Item {
                                 Accessible.name: "服务器地址"
                                 Text {
                                     visible: urlInput.text.length === 0
-                                    text: serversView.selectedProto === "webdav" ? "http://127.0.0.1:5244/dav"
-                                        : (serversView.selectedProto === "http" ? "https://example.com/movie.mkv" : "http://192.168.1.10:8096")
+                                    text: serversView.selectedProto === "webdav"
+                                          ? "http://127.0.0.1:5244/dav"
+                                          : serversView.selectedProto === "plex"
+                                              ? "http://192.168.1.10:32400"
+                                              : serversView.selectedProto === "subsonic"
+                                                  ? "http://192.168.1.10:4533"
+                                                  : serversView.selectedProto === "http"
+                                                      ? "https://example.com/movie.mkv"
+                                                      : "http://192.168.1.10:8096"
                                     color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter
                                 }
                             }
@@ -156,24 +165,29 @@ Item {
                         width: parent.width
                         spacing: 10
                         Row {
+                            id: credRow
                             width: parent.width; spacing: 8
-                            readonly property bool hasUser: serversView.selectedProto !== "http"
+                            readonly property bool hasUser: serversView.selectedProto !== "http" && serversView.selectedProto !== "plex"
                             Rectangle {
-                                visible: parent.hasUser
-                                width: Math.min(240, parent.width * 0.3); height: 36; radius: 8; color: Theme.fieldBg
+                                visible: credRow.hasUser
+                                width: Math.min(240, credRow.width * 0.3); height: 36; radius: 8; color: Theme.fieldBg
                                 border.width: 1; border.color: userInput.activeFocus ? Theme.uiAccent : Theme.cardRim
                                 TextInput {
                                     id: userInput
                                     anchors.fill: parent; anchors.margins: 8; color: Theme.ink1; font.pixelSize: 12; clip: true
                                     activeFocusOnTab: true
                                     Accessible.role: Accessible.EditableText
-                                    Accessible.name: "服务器用户名"
-                                    Text { visible: userInput.text.length === 0; text: "用户名（可选）"; color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                                    Accessible.name: serversView.selectedProto === "subsonic" ? "OpenSubsonic 用户名" : "服务器用户名"
+                                    Text {
+                                        visible: userInput.text.length === 0
+                                        text: serversView.selectedProto === "subsonic" ? "用户名（Navidrome / Subsonic）" : "用户名（可选）"
+                                        color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter
+                                    }
                                 }
                             }
                             Rectangle {
                                 visible: serversView.selectedProto !== "http"
-                                width: Math.max(120, parent.width - (parent.hasUser ? Math.min(240, parent.width * 0.3) + 8 : 0)); height: 36; radius: 8; color: Theme.fieldBg
+                                width: Math.max(120, credRow.width - (credRow.hasUser ? Math.min(240, credRow.width * 0.3) + 8 : 0)); height: 36; radius: 8; color: Theme.fieldBg
                                 border.width: 1; border.color: secretInput.activeFocus ? Theme.uiAccent : Theme.cardRim
                                 TextInput {
                                     id: secretInput
@@ -181,10 +195,22 @@ Item {
                                     echoMode: TextInput.Password
                                     activeFocusOnTab: true
                                     Accessible.role: Accessible.EditableText
-                                    Accessible.name: serversView.selectedProto === "webdav" ? "服务器密码" : "API Key 或 Access Token"
+                                    Accessible.name: serversView.selectedProto === "webdav"
+                                                     ? "服务器密码"
+                                                     : serversView.selectedProto === "plex"
+                                                         ? "Plex X-Plex-Token"
+                                                         : serversView.selectedProto === "subsonic"
+                                                             ? "OpenSubsonic 密码"
+                                                             : "API Key 或 Access Token"
                                     Text {
                                         visible: secretInput.text.length === 0
-                                        text: serversView.selectedProto === "webdav" ? "密码（支持 Basic Auth）" : "API Key / Access Token"
+                                        text: serversView.selectedProto === "webdav"
+                                              ? "密码（支持 Basic Auth）"
+                                              : serversView.selectedProto === "plex"
+                                                  ? "X-Plex-Token"
+                                                  : serversView.selectedProto === "subsonic"
+                                                      ? "密码（Basic Auth，仅内存鉴权）"
+                                                      : "API Key / Access Token"
                                         color: Theme.ink3; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter
                                     }
                                 }

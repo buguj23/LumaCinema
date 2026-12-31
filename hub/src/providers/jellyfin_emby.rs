@@ -3,8 +3,9 @@
 use crate::db::RemoteSource;
 use crate::media_io::BoxFuture;
 use crate::providers::{
-    MAX_HTTP_RESPONSE_BYTES, MediaProvider, RemoteEntry, client_for_url, format_http_status_err,
-    format_reqwest_error, read_body_bounded,
+    MAX_HTTP_RESPONSE_BYTES, MediaProvider, PLAYBACK_REPORT_TIMEOUT, PlaybackEventKind,
+    PlaybackReport, RemoteEntry, client_for_url, format_http_status_err, format_reqwest_error,
+    read_body_bounded,
 };
 
 pub struct JellyfinEmbyProvider {
@@ -279,15 +280,113 @@ impl MediaProvider for JellyfinEmbyProvider {
     fn auth_headers(&self, src: &RemoteSource) -> Vec<String> {
         jellyfin_auth_headers(&src.secret)
     }
+
+    fn supports_playback_sync(&self) -> bool {
+        true
+    }
+
+    fn report_playback<'a>(
+        &'a self,
+        src: &'a RemoteSource,
+        report: &'a PlaybackReport,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if src.secret.is_empty() {
+                return Err("Jellyfin / Emby 未配置 API Key 或 Access Token".into());
+            }
+            let item_id = extract_item_id_from_url(&report.item_path)
+                .or_else(|| {
+                    let t = report.item_path.trim();
+                    if !t.is_empty()
+                        && !t.contains('/')
+                        && !t.contains('\\')
+                        && !t.contains("..")
+                        && !t.contains("://")
+                    {
+                        Some(t.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| "无法从 Jellyfin / Emby 播放路径提取 ItemId".to_string())?;
+
+            let base = src.url.trim_end_matches('/');
+            let client = client_for_url(base);
+            let auth = jellyfin_auth_header_value(&src.secret);
+            let position_ticks: u64 =
+                if report.position_sec.is_finite() && report.position_sec > 0.0 {
+                    (report.position_sec * 10_000_000.0).round() as u64
+                } else {
+                    0
+                };
+
+            let (endpoint, payload) = if report.completed || report.event == PlaybackEventKind::Stop
+            {
+                (
+                    format!("{base}/Sessions/Playing/Stopped"),
+                    serde_json::json!({
+                        "ItemId": item_id,
+                        "PositionTicks": position_ticks,
+                    }),
+                )
+            } else if report.event == PlaybackEventKind::Start {
+                (
+                    format!("{base}/Sessions/Playing"),
+                    serde_json::json!({
+                        "ItemId": item_id,
+                        "PositionTicks": position_ticks,
+                        "IsPaused": report.is_paused,
+                        "CanSeek": true,
+                        "PlayMethod": "DirectStream",
+                    }),
+                )
+            } else {
+                (
+                    format!("{base}/Sessions/Playing/Progress"),
+                    serde_json::json!({
+                        "ItemId": item_id,
+                        "PositionTicks": position_ticks,
+                        "IsPaused": report.is_paused,
+                        "CanSeek": true,
+                        "PlayMethod": "DirectStream",
+                        "EventName": "timeupdate",
+                    }),
+                )
+            };
+
+            let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+            let resp = client
+                .post(&endpoint)
+                .header("Authorization", &auth)
+                .header("Content-Type", "application/json")
+                .timeout(PLAYBACK_REPORT_TIMEOUT)
+                .body(body)
+                .send()
+                .await
+                .map_err(format_reqwest_error)?;
+            if !resp.status().is_success() {
+                return Err(format_http_status_err(
+                    &src.protocol.to_uppercase(),
+                    resp.status(),
+                ));
+            }
+            let _ = read_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await?;
+            Ok(())
+        })
+    }
 }
 
 /// Extracts a Jellyfin/Emby item ID from a playback URL such as
-/// `{base}/Videos/{itemId}/stream?static=true` or `{base}/Items/{itemId}/...`.
+/// `{base}/Videos/{itemId}/stream?static=true`, `{base}/Audio/{itemId}/stream?static=true`,
+/// or `{base}/Items/{itemId}/...`.
 pub fn extract_item_id_from_url(raw_url: &str) -> Option<String> {
     let parsed = url::Url::parse(raw_url.trim()).ok()?;
     let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
     for pair in segs.windows(2) {
-        if pair[0].eq_ignore_ascii_case("Videos") || pair[0].eq_ignore_ascii_case("Items") {
+        if pair[0].eq_ignore_ascii_case("Videos")
+            || pair[0].eq_ignore_ascii_case("Audio")
+            || pair[0].eq_ignore_ascii_case("Items")
+        {
             let decoded = urlencoding::decode(pair[1])
                 .map(|c| c.into_owned())
                 .unwrap_or_else(|_| pair[1].to_string());
@@ -661,4 +760,173 @@ pub async fn download_subtitle_bytes(
         req.filename.clone()
     };
     Ok((bytes, suggested_name, format.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::{auth_headers_for_source, browse_source, report_playback, test_source};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_jellyfin_source(protocol: &str, url: String, token: &str) -> RemoteSource {
+        RemoteSource {
+            id: 21,
+            name: "Living Room Jellyfin".into(),
+            protocol: protocol.into(),
+            url,
+            username: "viewer".into(),
+            secret: token.into(),
+            has_secret: !token.is_empty(),
+            secret_storage: "memory".into(),
+            online: false,
+            last_error: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn jellyfin_emby_provider_test_browse_auth_headers_and_report_playback_ticks() {
+        let recorded: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_c = recorded.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = rec_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (head, body_part) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                    let first_line = head.lines().next().unwrap_or("");
+                    let method = first_line.split_whitespace().next().unwrap_or("GET");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    let has_token = head.lines().any(|l| {
+                        l.to_ascii_lowercase().starts_with("authorization:")
+                            && l.contains("Token=\"JfSecretKey777\"")
+                    });
+                    if !has_token {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+
+                    rec.lock()
+                        .unwrap()
+                        .push((format!("{method} {path}"), body_part.to_string()));
+
+                    if method == "POST" && path.starts_with("/Sessions/Playing") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+
+                    let resp_body = if path == "/Users/Me" {
+                        r#"{"Id":"user-1","Name":"viewer"}"#
+                    } else if path.starts_with("/Items?") {
+                        r#"{"TotalRecordCount":1,"Items":[{"Id":"ep-101","Name":"Pilot","Type":"Episode","IsFolder":false,"RunTimeTicks":36000000000,"MediaSources":[{"Size":1073741824}]}]}"#
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let src = sample_jellyfin_source("jellyfin", base.clone(), "JfSecretKey777");
+
+        // 1. Test connection
+        let msg = test_source(&src).await.unwrap();
+        assert!(msg.contains("JELLYFIN"), "got: {msg}");
+
+        // 2. Browse items & verify credential-free play_url
+        let entries = browse_source(&src, "").await.unwrap();
+        assert_eq!(entries.len(), 1);
+        let ep = &entries[0];
+        assert_eq!(ep.name, "Pilot");
+        assert!(!ep.play_url.contains("JfSecretKey777"));
+        assert!(!ep.http_headers.is_empty());
+
+        // 3. auth_headers_for_source origin & base-path scoping
+        let scoped = sample_jellyfin_source("emby", format!("{base}/emby"), "JfSecretKey777");
+        assert_eq!(
+            auth_headers_for_source(&scoped, &format!("{base}/emby/Videos/ep-101/stream")).len(),
+            1
+        );
+        assert!(
+            auth_headers_for_source(&scoped, &format!("{base}/other/Videos/ep-101/stream"))
+                .is_empty()
+        );
+
+        // 4. report_playback: Start, Progress, Stop with 100-nanosecond ticks
+        for (event, pos, completed) in [
+            (PlaybackEventKind::Start, 12.5, false),
+            (PlaybackEventKind::Progress, 65.0, false),
+            (PlaybackEventKind::Stop, 3590.0, true),
+        ] {
+            let rep = PlaybackReport {
+                item_path: ep.play_url.clone(),
+                position_sec: pos,
+                duration_sec: 3600.0,
+                completed,
+                event,
+                is_paused: false,
+            };
+            report_playback(&src, &rep).await.unwrap();
+        }
+
+        let calls = recorded.lock().unwrap();
+        let (_, start_body) = calls
+            .iter()
+            .find(|(k, _)| k == "POST /Sessions/Playing")
+            .expect("Expected POST /Sessions/Playing");
+        let start_json: serde_json::Value = serde_json::from_str(start_body).unwrap();
+        assert_eq!(start_json["ItemId"], "ep-101");
+        assert_eq!(start_json["PositionTicks"], 125_000_000u64);
+
+        let (_, prog_body) = calls
+            .iter()
+            .find(|(k, _)| k == "POST /Sessions/Playing/Progress")
+            .expect("Expected POST /Sessions/Playing/Progress");
+        let prog_json: serde_json::Value = serde_json::from_str(prog_body).unwrap();
+        assert_eq!(prog_json["ItemId"], "ep-101");
+        assert_eq!(prog_json["PositionTicks"], 650_000_000u64);
+
+        let (_, stop_body) = calls
+            .iter()
+            .find(|(k, _)| k == "POST /Sessions/Playing/Stopped")
+            .expect("Expected POST /Sessions/Playing/Stopped");
+        let stop_json: serde_json::Value = serde_json::from_str(stop_body).unwrap();
+        assert_eq!(stop_json["ItemId"], "ep-101");
+        assert_eq!(stop_json["PositionTicks"], 35_900_000_000u64);
+
+        srv.abort();
+    }
 }

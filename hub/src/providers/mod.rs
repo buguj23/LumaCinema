@@ -6,6 +6,8 @@
 
 pub mod iptv;
 pub mod jellyfin_emby;
+pub mod plex;
+pub mod subsonic;
 pub mod subtitles;
 pub mod webdav;
 
@@ -18,6 +20,24 @@ use std::time::Duration;
 use url::Url;
 
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB response body cap
+pub const PLAYBACK_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackEventKind {
+    Start,
+    Progress,
+    Stop,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaybackReport {
+    pub item_path: String,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub completed: bool,
+    pub event: PlaybackEventKind,
+    pub is_paused: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,8 +109,8 @@ pub fn format_reqwest_error(err: reqwest::Error) -> String {
     }
 }
 
-/// Pluggable remote source provider trait (implemented by WebDAV, Jellyfin/Emby, HTTP;
-/// ready for future Plex, OpenSubsonic, SFTP, and SMB providers).
+/// Pluggable remote source provider trait (implemented by WebDAV, Jellyfin/Emby, Plex,
+/// OpenSubsonic, and HTTP; extensible to future SFTP and SMB providers).
 pub trait MediaProvider: Send + Sync {
     #[allow(dead_code)]
     fn protocol(&self) -> &'static str;
@@ -101,6 +121,16 @@ pub trait MediaProvider: Send + Sync {
         subpath: &'a str,
     ) -> BoxFuture<'a, Result<Vec<RemoteEntry>, String>>;
     fn auth_headers(&self, src: &RemoteSource) -> Vec<String>;
+    fn supports_playback_sync(&self) -> bool {
+        false
+    }
+    fn report_playback<'a>(
+        &'a self,
+        _src: &'a RemoteSource,
+        _report: &'a PlaybackReport,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 pub struct HttpProvider;
@@ -133,7 +163,10 @@ impl MediaProvider for HttpProvider {
         _subpath: &'a str,
     ) -> BoxFuture<'a, Result<Vec<RemoteEntry>, String>> {
         Box::pin(async move {
-            Err("仅 WebDAV / OpenList 与 Jellyfin / Emby 支持远程目录浏览".into())
+            Err(
+                "仅 WebDAV / OpenList、Jellyfin / Emby、Plex 与 OpenSubsonic 支持远程目录浏览"
+                    .into(),
+            )
         })
     }
 
@@ -151,8 +184,21 @@ pub fn provider_for_protocol(protocol: &str) -> Option<Box<dyn MediaProvider>> {
         "emby" => Some(Box::new(jellyfin_emby::JellyfinEmbyProvider {
             kind: "emby",
         })),
+        "plex" => Some(Box::new(plex::PlexProvider)),
+        "subsonic" => Some(Box::new(subsonic::OpenSubsonicProvider)),
         "http" => Some(Box::new(HttpProvider)),
         _ => None,
+    }
+}
+
+pub fn protocol_supports_playback_sync(protocol: &str) -> bool {
+    provider_for_protocol(protocol).is_some_and(|p| p.supports_playback_sync())
+}
+
+pub async fn report_playback(src: &RemoteSource, report: &PlaybackReport) -> Result<(), String> {
+    match provider_for_protocol(src.protocol.as_str()) {
+        Some(p) if p.supports_playback_sync() => p.report_playback(src, report).await,
+        _ => Ok(()),
     }
 }
 
@@ -169,7 +215,9 @@ pub async fn test_source(src: &RemoteSource) -> Result<String, String> {
 pub async fn browse_source(src: &RemoteSource, subpath: &str) -> Result<Vec<RemoteEntry>, String> {
     match provider_for_protocol(src.protocol.as_str()) {
         Some(p) => p.browse(src, subpath).await,
-        None => Err("仅 WebDAV / OpenList 与 Jellyfin / Emby 支持远程目录浏览".into()),
+        None => Err(
+            "仅 WebDAV / OpenList、Jellyfin / Emby、Plex 与 OpenSubsonic 支持远程目录浏览".into(),
+        ),
     }
 }
 

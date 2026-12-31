@@ -155,6 +155,7 @@ pub fn url_has_credential_query(url: &Url) -> bool {
                 | "session_token"
                 | "x-emby-token"
                 | "x-mediabrowser-token"
+                | "x-plex-token"
         )
     })
 }
@@ -209,6 +210,7 @@ pub fn redact_sensitive_headers(headers: &[String]) -> Vec<String> {
                     | "set-cookie"
                     | "x-emby-token"
                     | "x-mediabrowser-token"
+                    | "x-plex-token"
                     | "x-api-key"
                     | "api-key"
                     | "x-auth-token"
