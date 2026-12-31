@@ -83,6 +83,10 @@ impl Drop for PendingGuard {
 
 const THUMB_CHANNEL_CAPACITY: usize = 64;
 const THUMB_WORKER_CONCURRENCY: usize = 4;
+pub const MAX_SCAN_DEPTH: usize = 8;
+pub const SCAN_SYNC_CHUNK_SIZE: usize = 256;
+pub const MAX_PENDING_ENRICH_JOBS: usize = 512;
+const DIR_ARTWORK_CACHE_LIMIT: usize = 512;
 
 struct BatchPendingGuard {
     remaining: usize,
@@ -227,14 +231,24 @@ pub struct ScanReport {
     pub indexed: usize,
     pub pruned: usize,
     pub pending_jobs: Vec<PendingEnrichJob>,
-    /// False when any subtree/file could not be traversed or stat'ed (e.g. EACCES/IO error).
+    /// Number of additional items needing enrichment deferred beyond the in-memory queue cap.
+    pub pending_jobs_deferred: usize,
+    /// Number of bounded DB sync chunks flushed during the scan.
+    #[allow(dead_code)]
+    pub sync_batches: usize,
+    /// False when any subtree/file could not be traversed or stat'ed (e.g. EACCES/IO error)
+    /// or when directory traversal hit `MAX_SCAN_DEPTH`.
     pub traversal_complete: bool,
+    /// True when directory traversal reached `MAX_SCAN_DEPTH` and skipped deeper entries.
+    pub depth_limited: bool,
+    /// Number of directories at `MAX_SCAN_DEPTH` whose children were skipped due to the depth cap.
+    pub depth_limited_dirs: usize,
     pub errors: Vec<String>,
 }
 
 impl ScanReport {
     pub fn is_complete(&self) -> bool {
-        self.traversal_complete && self.errors.is_empty()
+        self.traversal_complete && !self.depth_limited && self.errors.is_empty()
     }
 }
 
@@ -270,6 +284,24 @@ pub fn scan_directory(
     root: &Path,
     thumb_cache_dir: &Path,
 ) -> Result<ScanReport, ScanError> {
+    scan_directory_with_limits(
+        db,
+        root,
+        thumb_cache_dir,
+        MAX_SCAN_DEPTH,
+        SCAN_SYNC_CHUNK_SIZE,
+        MAX_PENDING_ENRICH_JOBS,
+    )
+}
+
+fn scan_directory_with_limits(
+    db: &LibraryDb,
+    root: &Path,
+    thumb_cache_dir: &Path,
+    max_depth: usize,
+    sync_chunk_size: usize,
+    max_pending_jobs: usize,
+) -> Result<ScanReport, ScanError> {
     if !root.exists() {
         return Err(ScanError::NotFound(root.to_path_buf()));
     }
@@ -292,18 +324,126 @@ pub fn scan_directory(
         .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
         .unwrap_or(true);
 
-    let mut batch: Vec<MediaItem> = Vec::new();
+    let sync_chunk_size = sync_chunk_size.max(1);
+    let mut chunk: Vec<MediaItem> = Vec::with_capacity(sync_chunk_size);
     let mut claimed_backing_paths: HashSet<PathBuf> = HashSet::new();
+    let mut seen_virtual_paths: HashSet<String> = HashSet::new();
     let mut needs_thumb_set: HashSet<String> = HashSet::new();
     let mut dir_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut pending_jobs: Vec<PendingEnrichJob> = Vec::new();
+    let mut pending_jobs_deferred = 0usize;
+    let mut indexed = 0usize;
+    let mut sync_batches = 0usize;
     #[cfg(unix)]
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
     #[cfg(not(unix))]
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
 
+    let flush_chunk = |chunk: &mut Vec<MediaItem>,
+                       needs_thumb_set: &mut HashSet<String>,
+                       claimed_backing_paths: &HashSet<PathBuf>,
+                       seen_virtual_paths: &mut HashSet<String>,
+                       pending_jobs: &mut Vec<PendingEnrichJob>,
+                       pending_jobs_deferred: &mut usize,
+                       indexed: &mut usize,
+                       sync_batches: &mut usize|
+     -> Result<(), ScanError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        // Deduplicate backing audio images already claimed by valid CUE sheets.
+        if !claimed_backing_paths.is_empty() {
+            chunk.retain(|item| {
+                if !item.backing_path.is_empty() {
+                    return true;
+                }
+                let p = Path::new(&item.path);
+                if claimed_backing_paths.contains(p) {
+                    return false;
+                }
+                if let Ok(canon) = std::fs::canonicalize(p)
+                    && claimed_backing_paths.contains(&canon)
+                {
+                    return false;
+                }
+                true
+            });
+        }
+        if chunk.is_empty() {
+            needs_thumb_set.clear();
+            return Ok(());
+        }
+        for item in chunk.iter() {
+            if !item.backing_path.is_empty() {
+                seen_virtual_paths.insert(item.path.clone());
+            }
+        }
+        let upserted = db
+            .upsert_media_chunk(&root_str, chunk)
+            .map_err(ScanError::Db)?;
+        *indexed += upserted;
+        *sync_batches += 1;
+
+        // Fast zero-fork sidecar subtitle indexing (.srt/.ass/.ssa/.vtt) for instant Dialogue Jump search
+        for item in chunk.iter() {
+            if !item.backing_path.is_empty() {
+                continue;
+            }
+            let sidecars = subtitles::discover_sidecar_subtitles(Path::new(&item.path));
+            if !sidecars.is_empty() {
+                let mut merged = Vec::new();
+                for sub in sidecars.into_iter().take(2) {
+                    merged.extend(subtitles::parse_subtitle_file(&sub));
+                    if merged.len() >= 5000 {
+                        merged.truncate(5000);
+                        break;
+                    }
+                }
+                if !merged.is_empty() {
+                    let _ = db.replace_subtitle_cues(&item.path, &merged);
+                }
+            }
+        }
+
+        // Enqueue background ffprobe + ambient color extraction for ANY media file still missing
+        // duration_sec or accent_color, bounded to `max_pending_jobs` in memory.
+        let chunk_paths: Vec<String> = chunk.iter().map(|m| m.path.clone()).collect();
+        let missing_enrich = db.paths_missing_duration(&chunk_paths);
+        for item in chunk.drain(..) {
+            let needs_thumb = needs_thumb_set.contains(&item.path);
+            if needs_thumb || missing_enrich.contains(&item.path) {
+                if pending_jobs.len() < max_pending_jobs {
+                    let existing_art_path = if !item.backdrop_path.is_empty() {
+                        Some(PathBuf::from(&item.backdrop_path))
+                    } else if !item.poster_path.is_empty() {
+                        Some(PathBuf::from(&item.poster_path))
+                    } else {
+                        None
+                    };
+                    pending_jobs.push(PendingEnrichJob {
+                        path: PathBuf::from(item.path),
+                        needs_thumb,
+                        existing_art_path,
+                        backing_path: if item.backing_path.is_empty() {
+                            None
+                        } else {
+                            Some(PathBuf::from(item.backing_path))
+                        },
+                        clip_start_sec: item.clip_start_sec,
+                        clip_end_sec: item.clip_end_sec,
+                    });
+                } else {
+                    *pending_jobs_deferred += 1;
+                }
+            }
+        }
+        needs_thumb_set.clear();
+        Ok(())
+    };
+
     let walker = WalkDir::new(root)
         .follow_links(follow_symlinks)
-        .max_depth(8)
+        .max_depth(max_depth)
         .into_iter()
         .filter_entry(move |entry| {
             if !follow_symlinks && entry.depth() > 0 && entry.path_is_symlink() {
@@ -333,6 +473,7 @@ pub fn scan_directory(
         });
 
     let mut traversal_errors: Vec<String> = Vec::new();
+    let mut depth_limited_dirs = 0usize;
     for entry_res in walker {
         let entry = match entry_res {
             Ok(e) => e,
@@ -356,6 +497,24 @@ pub fn scan_directory(
                 continue;
             }
         };
+        if fmeta.is_dir() {
+            if entry.depth() >= max_depth {
+                match std::fs::read_dir(path) {
+                    Ok(mut rd) => match rd.next() {
+                        Some(Ok(_)) => depth_limited_dirs += 1,
+                        Some(Err(e)) => {
+                            depth_limited_dirs += 1;
+                            traversal_errors.push(format!("{}: {e}", path.display()));
+                        }
+                        None => {}
+                    },
+                    Err(e) => {
+                        traversal_errors.push(format!("{}: {e}", path.display()));
+                    }
+                }
+            }
+            continue;
+        }
         if !fmeta.is_file() {
             continue;
         }
@@ -370,6 +529,10 @@ pub fn scan_directory(
         };
         if !MEDIA_EXTS.contains(&ext.as_str()) {
             continue;
+        }
+
+        if dir_cache.len() >= DIR_ARTWORK_CACHE_LIMIT {
+            dir_cache.clear();
         }
 
         if ext == "cue" {
@@ -436,7 +599,7 @@ pub fn scan_directory(
                     resolved.track.title.clone()
                 };
                 let virtual_path = format!("{cue_path_str}#track={:02}", resolved.track.number);
-                batch.push(MediaItem {
+                chunk.push(MediaItem {
                     id: 0,
                     path: virtual_path,
                     title: track_title,
@@ -471,6 +634,18 @@ pub fn scan_directory(
                     backing_path: resolved.backing_path.to_string_lossy().to_string(),
                     mtime_sec: cue_mtime_sec.max(backing_mtime),
                 });
+            }
+            if chunk.len() >= sync_chunk_size {
+                flush_chunk(
+                    &mut chunk,
+                    &mut needs_thumb_set,
+                    &claimed_backing_paths,
+                    &mut seen_virtual_paths,
+                    &mut pending_jobs,
+                    &mut pending_jobs_deferred,
+                    &mut indexed,
+                    &mut sync_batches,
+                )?;
             }
             continue;
         }
@@ -540,7 +715,7 @@ pub fn scan_directory(
             }
         }
 
-        batch.push(MediaItem {
+        chunk.push(MediaItem {
             id: 0,
             path: path_str,
             title,
@@ -575,19 +750,48 @@ pub fn scan_directory(
             backing_path: String::new(),
             mtime_sec,
         });
+
+        if chunk.len() >= sync_chunk_size {
+            flush_chunk(
+                &mut chunk,
+                &mut needs_thumb_set,
+                &claimed_backing_paths,
+                &mut seen_virtual_paths,
+                &mut pending_jobs,
+                &mut pending_jobs_deferred,
+                &mut indexed,
+                &mut sync_batches,
+            )?;
+        }
     }
 
-    // Deduplicate backing audio images claimed by valid CUE sheets regardless of directory walk order.
+    flush_chunk(
+        &mut chunk,
+        &mut needs_thumb_set,
+        &claimed_backing_paths,
+        &mut seen_virtual_paths,
+        &mut pending_jobs,
+        &mut pending_jobs_deferred,
+        &mut indexed,
+        &mut sync_batches,
+    )?;
+
+    // Deduplicate backing audio images claimed by valid CUE sheets even if the backing file was
+    // flushed in an earlier chunk before its CUE sheet was walked.
     if !claimed_backing_paths.is_empty() {
-        batch.retain(|item| {
-            if !item.backing_path.is_empty() {
-                return true;
-            }
-            let p = Path::new(&item.path);
-            if claimed_backing_paths.contains(p) {
+        let claimed_strs: Vec<String> = claimed_backing_paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let removed_claimed = db
+            .delete_claimed_backing_media(&claimed_strs)
+            .map_err(ScanError::Db)?;
+        indexed = indexed.saturating_sub(removed_claimed);
+        pending_jobs.retain(|job| {
+            if claimed_backing_paths.contains(&job.path) {
                 return false;
             }
-            if let Ok(canon) = std::fs::canonicalize(p)
+            if let Ok(canon) = std::fs::canonicalize(&job.path)
                 && claimed_backing_paths.contains(&canon)
             {
                 return false;
@@ -596,17 +800,24 @@ pub fn scan_directory(
         });
     }
 
+    let depth_limited = depth_limited_dirs > 0;
+    if depth_limited {
+        traversal_errors.push(format!(
+            "Scan depth limit ({max_depth}) reached: {depth_limited_dirs} director{} skipped",
+            if depth_limited_dirs == 1 { "y" } else { "ies" }
+        ));
+    }
+
     // Only prune ghost records when the whole subtree walk was complete; permission/IO errors
-    // in an unreadable subdirectory must never be interpreted as deletion of existing media.
-    let mut traversal_complete = traversal_errors.is_empty();
-    let (indexed, pruned) = if traversal_complete {
-        db.batch_sync_folder(&root_str, &batch)
+    // or depth-limit truncation must never be interpreted as deletion of existing media.
+    let mut traversal_complete = traversal_errors.is_empty() && !depth_limited;
+    let pruned = if traversal_complete {
+        db.prune_ghost_media_under_folder(&root_str, &seen_virtual_paths, indexed)
             .map_err(ScanError::Db)?
     } else {
-        db.batch_sync_folder_with_prune(&root_str, &batch, false)
-            .map_err(ScanError::Db)?
+        0
     };
-    if traversal_complete && batch.is_empty() && pruned == 0 {
+    if traversal_complete && indexed == 0 && pruned == 0 {
         let existing_count = db
             .count_media_under_folder(&root_str)
             .map_err(ScanError::Db)?;
@@ -619,61 +830,15 @@ pub fn scan_directory(
     }
     let _ = db.prune_orphan_thumbnails(thumb_cache_dir);
 
-    // Fast zero-fork sidecar subtitle indexing (.srt/.ass/.ssa/.vtt) for instant Dialogue Jump search
-    for item in &batch {
-        if !item.backing_path.is_empty() {
-            continue;
-        }
-        let sidecars = subtitles::discover_sidecar_subtitles(Path::new(&item.path));
-        if !sidecars.is_empty() {
-            let mut merged = Vec::new();
-            for sub in sidecars.into_iter().take(2) {
-                merged.extend(subtitles::parse_subtitle_file(&sub));
-                if merged.len() >= 5000 {
-                    merged.truncate(5000);
-                    break;
-                }
-            }
-            if !merged.is_empty() {
-                let _ = db.replace_subtitle_cues(&item.path, &merged);
-            }
-        }
-    }
-
-    // Enqueue background ffprobe + ambient color extraction for ANY media file still missing
-    // duration_sec or accent_color (including videos with local poster.jpg and audio-only FLAC/MP3 tracks!).
-    let all_paths: Vec<String> = batch.iter().map(|m| m.path.clone()).collect();
-    let missing_enrich = db.paths_missing_duration(&all_paths);
-    let mut pending_jobs: Vec<PendingEnrichJob> = Vec::new();
-    for item in batch {
-        let needs_thumb = needs_thumb_set.contains(&item.path);
-        if needs_thumb || missing_enrich.contains(&item.path) {
-            let existing_art_path = if !item.backdrop_path.is_empty() {
-                Some(PathBuf::from(&item.backdrop_path))
-            } else if !item.poster_path.is_empty() {
-                Some(PathBuf::from(&item.poster_path))
-            } else {
-                None
-            };
-            pending_jobs.push(PendingEnrichJob {
-                path: PathBuf::from(item.path),
-                needs_thumb,
-                existing_art_path,
-                backing_path: if item.backing_path.is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(item.backing_path))
-                },
-                clip_start_sec: item.clip_start_sec,
-                clip_end_sec: item.clip_end_sec,
-            });
-        }
-    }
     Ok(ScanReport {
         indexed,
         pruned,
         pending_jobs,
+        pending_jobs_deferred,
+        sync_batches,
         traversal_complete,
+        depth_limited,
+        depth_limited_dirs,
         errors: traversal_errors,
     })
 }
@@ -801,11 +966,14 @@ async fn enrich_single_job(
 /// `thumb_semaphore()`, atomic `.tmp` rename, duration-proportional seek, and leak-free live pending counter).
 pub fn spawn_background_thumbnails(
     db: LibraryDb,
-    jobs: Vec<PendingEnrichJob>,
+    mut jobs: Vec<PendingEnrichJob>,
     thumb_cache_dir: PathBuf,
 ) {
     if jobs.is_empty() {
         return;
+    }
+    if jobs.len() > MAX_PENDING_ENRICH_JOBS {
+        jobs.truncate(MAX_PENDING_ENRICH_JOBS);
     }
     let batch_guard = BatchPendingGuard::new(jobs.len());
     tokio::spawn(async move {
@@ -4202,6 +4370,203 @@ FILE "Album.flac" WAVE
         assert_eq!(items[0].path, standalone.to_string_lossy());
         assert!(items[0].backing_path.is_empty());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scanner_reports_depth_limited_and_incomplete_beyond_max_depth() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "luma_scan_depth_over_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("library");
+        // Depth 8 directories (root/d1/.../d8) with children at depth 9
+        let depth7 = root.join("d1/d2/d3/d4/d5/d6/d7");
+        let depth8_a = depth7.join("d8_a");
+        let depth8_b = depth7.join("d8_b");
+        std::fs::create_dir_all(depth8_a.join("d9")).unwrap();
+        std::fs::create_dir_all(&depth8_b).unwrap();
+        std::fs::write(root.join("Shallow.2024.mkv"), b"shallow_bytes").unwrap();
+        std::fs::write(depth8_a.join("d9/Deep.2025.mkv"), b"deep_bytes").unwrap();
+        std::fs::write(depth8_b.join("HiddenAtDepth9.2025.mkv"), b"hidden_bytes").unwrap();
+
+        let td = base.join("thumbs");
+        let db = LibraryDb::open(&base.join("test.db")).unwrap();
+
+        // Seed a pre-existing ghost record under root to confirm truncated scan does NOT prune it.
+        db.upsert_media_chunk(
+            &root.to_string_lossy(),
+            &[MediaItem {
+                path: root.join("Ghost.2020.mkv").to_string_lossy().to_string(),
+                title: "Ghost".into(),
+                container: "mkv".into(),
+                folder_root: root.to_string_lossy().to_string(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        let report = scan_directory(&db, &root, &td).expect("scan should return report");
+        assert!(
+            report.depth_limited,
+            "directory tree deeper than depth 8 must set depth_limited=true"
+        );
+        assert_eq!(
+            report.depth_limited_dirs, 2,
+            "both non-empty depth-8 directories must be counted"
+        );
+        assert!(
+            !report.traversal_complete,
+            "depth-limited scan must set traversal_complete=false"
+        );
+        assert!(
+            !report.is_complete(),
+            "depth-limited scan must never report complete"
+        );
+        assert!(
+            !report.errors.is_empty(),
+            "depth-limited scan must include diagnostic error message"
+        );
+        assert_eq!(report.indexed, 1);
+        assert_eq!(
+            report.pruned, 0,
+            "depth-limited scan must not prune existing records"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scanner_within_max_depth_reports_not_depth_limited_and_complete() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("luma_scan_depth_ok_{}_{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("library");
+        let depth7 = root.join("d1/d2/d3/d4/d5/d6/d7");
+        let empty_depth8 = depth7.join("empty_d8");
+        std::fs::create_dir_all(&empty_depth8).unwrap();
+        // File directly at depth 8 (d1..d7 = 7 dirs + file = depth 8)
+        std::fs::write(depth7.join("AtDepth8.2024.mkv"), b"depth8_file_bytes").unwrap();
+
+        let td = base.join("thumbs");
+        let db = LibraryDb::open(&base.join("test.db")).unwrap();
+
+        let report = scan_directory(&db, &root, &td).expect("scan should succeed");
+        assert!(!report.depth_limited);
+        assert_eq!(report.depth_limited_dirs, 0);
+        assert!(report.traversal_complete);
+        assert!(report.is_complete());
+        assert!(report.errors.is_empty());
+        assert_eq!(report.indexed, 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scanner_chunks_db_sync_and_bounds_pending_enrichment_queue() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "luma_scan_chunk_bound_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+
+        for i in 0..20 {
+            std::fs::write(
+                root.join(format!("Film_{i:02}.2024.mkv")),
+                format!("payload_{i:02}").as_bytes(),
+            )
+            .unwrap();
+        }
+        // Include a CUE sheet + backing FLAC to verify deduplication works across chunk boundaries
+        let flac_path = root.join("00_Album.flac");
+        let cue_path = root.join("zz_Album.cue");
+        std::fs::write(&flac_path, b"fLaC000000000000").unwrap();
+        std::fs::write(
+            &cue_path,
+            "TITLE \"Chunked Album\"\nFILE \"00_Album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Two\"\n    INDEX 01 03:00:00\n",
+        )
+        .unwrap();
+
+        let td = base.join("thumbs");
+        let db = LibraryDb::open(&base.join("test.db")).unwrap();
+
+        let sync_chunk_size = 4;
+        let max_pending_jobs = 5;
+        let report = scan_directory_with_limits(
+            &db,
+            &root,
+            &td,
+            MAX_SCAN_DEPTH,
+            sync_chunk_size,
+            max_pending_jobs,
+        )
+        .expect("chunked scan should succeed");
+
+        assert!(report.is_complete());
+        assert!(!report.depth_limited);
+        assert!(
+            report.sync_batches > 1,
+            "expected multiple chunked DB sync batches, got {}",
+            report.sync_batches
+        );
+        assert_eq!(
+            report.indexed, 22,
+            "expected 20 mkvs + 2 CUE tracks (backing FLAC deduplicated)"
+        );
+        assert_eq!(db.item_count(), 22);
+        assert!(
+            report.pending_jobs.len() <= max_pending_jobs,
+            "pending_jobs ({}) must not exceed cap ({max_pending_jobs})",
+            report.pending_jobs.len()
+        );
+        assert!(
+            report.pending_jobs_deferred > 0,
+            "overflow enrichment jobs must be accounted in pending_jobs_deferred"
+        );
+        assert!(
+            db.get_media_by_path(&flac_path.to_string_lossy())
+                .unwrap()
+                .is_none(),
+            "backing FLAC claimed by CUE must not remain in DB after chunked scan"
+        );
+        assert!(
+            report.pending_jobs.iter().all(|j| j.path != flac_path),
+            "claimed backing FLAC must not remain in pending_jobs"
+        );
+
+        // Delete one media file and confirm ghost pruning works after chunked scan
+        std::fs::remove_file(root.join("Film_00.2024.mkv")).unwrap();
+        let rescan = scan_directory_with_limits(
+            &db,
+            &root,
+            &td,
+            MAX_SCAN_DEPTH,
+            sync_chunk_size,
+            max_pending_jobs,
+        )
+        .expect("rescan should succeed");
+        assert!(rescan.is_complete());
+        assert_eq!(rescan.pruned, 1);
+        assert_eq!(db.item_count(), 21);
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

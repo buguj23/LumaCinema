@@ -1288,6 +1288,7 @@ impl LibraryDb {
     }
 
     /// 100x faster batched scan commit + safe ghost file pruning (with unmounted-drive anti-wipe guard!)
+    #[cfg(test)]
     pub fn batch_sync_folder(
         &self,
         folder_root: &str,
@@ -1296,31 +1297,18 @@ impl LibraryDb {
         self.batch_sync_folder_with_prune(folder_root, items, true)
     }
 
-    /// Like `batch_sync_folder`, but callers can disable ghost pruning when directory traversal
-    /// was incomplete (permission/IO errors) so unseen-but-existing media is never deleted.
-    pub fn batch_sync_folder_with_prune(
-        &self,
-        folder_root: &str,
+    fn upsert_media_items_tx(
+        tx: &rusqlite::Transaction<'_>,
+        norm_root: &str,
         items: &[MediaItem],
-        allow_prune_ghosts: bool,
-    ) -> rusqlite::Result<(usize, usize)> {
-        let norm_root = folder_root.trim().trim_end_matches('/');
-        if is_forbidden_scan_root(norm_root) {
-            eprintln!("[luma-hub] Refusing to sync forbidden or empty scan root: '{folder_root}'");
-            return Ok((0, 0));
-        }
-
-        let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
+    ) -> rusqlite::Result<HashSet<String>> {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-
         let mut seen = HashSet::with_capacity(items.len());
-        {
-            let mut existing_stmt = tx.prepare_cached(
-                "SELECT badges_json, size_bytes, mtime_sec, enrichment_done FROM media_items WHERE path = ?1",
-            )?;
-            let mut stmt = tx.prepare_cached(
-                r#"
+        let mut existing_stmt = tx.prepare_cached(
+            "SELECT badges_json, size_bytes, mtime_sec, enrichment_done FROM media_items WHERE path = ?1",
+        )?;
+        let mut stmt = tx.prepare_cached(
+            r#"
                 INSERT INTO media_items (
                     path, title, year, season_episode, container, badges_json, spec_flags, is_uhd_hdr,
                     size_bytes, mtime_sec, duration_sec, folder_root, poster_path, backdrop_path, is_extra, file_name,
@@ -1370,103 +1358,222 @@ impl LibraryDb {
                     backing_path = excluded.backing_path,
                     updated_at = excluded.updated_at
                 "#,
-            )?;
+        )?;
 
-            for item in items {
-                let mut merged_badges = item.badges.clone();
-                let mut file_replaced = false;
-                if let Ok((existing_json, old_size, old_mtime, enriched)) =
-                    existing_stmt.query_row(params![&item.path], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, i64>(3).unwrap_or(0),
-                        ))
-                    })
+        for item in items {
+            let mut merged_badges = item.badges.clone();
+            let mut file_replaced = false;
+            if let Ok((existing_json, old_size, old_mtime, enriched)) =
+                existing_stmt.query_row(params![&item.path], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3).unwrap_or(0),
+                    ))
+                })
+            {
+                let size_changed =
+                    old_size > 0 && item.size_bytes > 0 && old_size != item.size_bytes;
+                let mtime_changed =
+                    old_mtime > 0 && item.mtime_sec > 0 && old_mtime != item.mtime_sec;
+                file_replaced = size_changed || mtime_changed;
+                // Preserve real probed badges when underlying media file has NOT been replaced in-place;
+                // if already ffprobe-enriched, let probed category badges override conflicting filename guesses!
+                if !file_replaced
+                    && let Ok(existing) = serde_json::from_str::<Vec<String>>(&existing_json)
                 {
-                    let size_changed =
-                        old_size > 0 && item.size_bytes > 0 && old_size != item.size_bytes;
-                    let mtime_changed =
-                        old_mtime > 0 && item.mtime_sec > 0 && old_mtime != item.mtime_sec;
-                    file_replaced = size_changed || mtime_changed;
-                    // Preserve real probed badges when underlying media file has NOT been replaced in-place;
-                    // if already ffprobe-enriched, let probed category badges override conflicting filename guesses!
-                    if !file_replaced
-                        && let Ok(existing) = serde_json::from_str::<Vec<String>>(&existing_json)
-                    {
-                        if enriched != 0 {
-                            if existing.iter().any(|b| is_res_badge(b)) {
-                                merged_badges.retain(|x| !is_res_badge(x));
-                            }
-                            if existing.iter().any(|b| is_video_codec_badge(b)) {
-                                merged_badges.retain(|x| !is_video_codec_badge(x));
-                            }
-                            if existing.iter().any(|b| is_audio_codec_badge(b)) {
-                                merged_badges.retain(|x| !is_audio_codec_badge(x));
-                            }
-                            if existing.iter().any(|b| is_bitdepth_badge(b)) {
-                                merged_badges.retain(|x| !is_bitdepth_badge(x));
-                            }
+                    if enriched != 0 {
+                        if existing.iter().any(|b| is_res_badge(b)) {
+                            merged_badges.retain(|x| !is_res_badge(x));
                         }
-                        for b in existing {
-                            if !merged_badges.iter().any(|x| x.eq_ignore_ascii_case(&b)) {
-                                merged_badges.push(b);
-                            }
+                        if existing.iter().any(|b| is_video_codec_badge(b)) {
+                            merged_badges.retain(|x| !is_video_codec_badge(x));
+                        }
+                        if existing.iter().any(|b| is_audio_codec_badge(b)) {
+                            merged_badges.retain(|x| !is_audio_codec_badge(x));
+                        }
+                        if existing.iter().any(|b| is_bitdepth_badge(b)) {
+                            merged_badges.retain(|x| !is_bitdepth_badge(x));
+                        }
+                    }
+                    for b in existing {
+                        if !merged_badges.iter().any(|x| x.eq_ignore_ascii_case(&b)) {
+                            merged_badges.push(b);
                         }
                     }
                 }
-                let badges_json =
-                    serde_json::to_string(&merged_badges).unwrap_or_else(|_| "[]".into());
-                let spec_flags = compute_spec_flags(&merged_badges);
-                let is_uhd_hdr = compute_is_uhd_hdr(spec_flags);
-                let genres_json =
-                    serde_json::to_string(&item.genres).unwrap_or_else(|_| "[]".into());
-                let actors_json =
-                    serde_json::to_string(&item.actors).unwrap_or_else(|_| "[]".into());
-                let fname = Path::new(&item.path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                let oklab_hue = oklab_spectrum_key(&item.accent_color);
-                stmt.execute(params![
-                    item.path,
-                    item.title,
-                    item.year,
-                    item.season_episode,
-                    item.container,
-                    badges_json,
-                    spec_flags,
-                    is_uhd_hdr,
-                    item.size_bytes,
-                    item.mtime_sec,
-                    norm_root,
-                    item.poster_path,
-                    item.backdrop_path,
-                    if item.is_extra { 1 } else { 0 },
-                    fname,
-                    item.overview,
-                    item.rating,
-                    item.clearlogo_path,
-                    item.accent_color,
-                    genres_json,
-                    item.director,
-                    item.studio,
-                    actors_json,
-                    item.tmdb_id,
-                    item.imdb_id,
-                    now,
-                    if file_replaced { 1 } else { 0 },
-                    oklab_hue,
-                    item.duration_sec,
-                    item.clip_start_sec,
-                    item.clip_end_sec,
-                    item.backing_path
-                ])?;
-                seen.insert(item.path.clone());
+            }
+            let badges_json = serde_json::to_string(&merged_badges).unwrap_or_else(|_| "[]".into());
+            let spec_flags = compute_spec_flags(&merged_badges);
+            let is_uhd_hdr = compute_is_uhd_hdr(spec_flags);
+            let genres_json = serde_json::to_string(&item.genres).unwrap_or_else(|_| "[]".into());
+            let actors_json = serde_json::to_string(&item.actors).unwrap_or_else(|_| "[]".into());
+            let fname = Path::new(&item.path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let oklab_hue = oklab_spectrum_key(&item.accent_color);
+            stmt.execute(params![
+                item.path,
+                item.title,
+                item.year,
+                item.season_episode,
+                item.container,
+                badges_json,
+                spec_flags,
+                is_uhd_hdr,
+                item.size_bytes,
+                item.mtime_sec,
+                norm_root,
+                item.poster_path,
+                item.backdrop_path,
+                if item.is_extra { 1 } else { 0 },
+                fname,
+                item.overview,
+                item.rating,
+                item.clearlogo_path,
+                item.accent_color,
+                genres_json,
+                item.director,
+                item.studio,
+                actors_json,
+                item.tmdb_id,
+                item.imdb_id,
+                now,
+                if file_replaced { 1 } else { 0 },
+                oklab_hue,
+                item.duration_sec,
+                item.clip_start_sec,
+                item.clip_end_sec,
+                item.backing_path
+            ])?;
+            seen.insert(item.path.clone());
+        }
+        Ok(seen)
+    }
+
+    /// Upsert a bounded chunk of scanned media items without pruning ghost records.
+    pub fn upsert_media_chunk(
+        &self,
+        folder_root: &str,
+        items: &[MediaItem],
+    ) -> rusqlite::Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let norm_root = folder_root.trim().trim_end_matches('/');
+        if is_forbidden_scan_root(norm_root) {
+            eprintln!("[luma-hub] Refusing to sync forbidden or empty scan root: '{folder_root}'");
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        Self::upsert_media_items_tx(&tx, norm_root, items)?;
+        tx.commit()?;
+        self.refresh_cached_item_count_with(&conn);
+        Ok(items.len())
+    }
+
+    /// Remove standalone audio rows (`backing_path = ''`) that were later claimed by a valid CUE sheet.
+    pub fn delete_claimed_backing_media(&self, paths: &[String]) -> rusqlite::Result<usize> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt =
+                tx.prepare_cached("DELETE FROM media_items WHERE path = ?1 AND backing_path = ''")?;
+            for path in paths {
+                deleted += stmt.execute(params![path])?;
             }
         }
+        tx.commit()?;
+        if deleted > 0 {
+            self.refresh_cached_item_count_with(&conn);
+        }
+        Ok(deleted)
+    }
+
+    /// Prune deleted ghost records under `folder_root` after a complete chunked scan,
+    /// preserving virtual CUE track paths in `seen_virtual_paths` and enforcing the zero-media anti-wipe guard.
+    pub fn prune_ghost_media_under_folder(
+        &self,
+        folder_root: &str,
+        seen_virtual_paths: &HashSet<String>,
+        discovered_count: usize,
+    ) -> rusqlite::Result<usize> {
+        let norm_root = folder_root.trim().trim_end_matches('/');
+        if is_forbidden_scan_root(norm_root) {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let (prefix_lo, prefix_hi) = path_prefix_range(norm_root);
+        let mut candidates: Vec<(i64, String)> = Vec::new();
+        {
+            let mut q = tx.prepare(
+                "SELECT id, path FROM media_items WHERE folder_root = ?1 OR (path >= ?2 AND path < ?3)",
+            )?;
+            let rows = q.query_map(params![norm_root, prefix_lo, prefix_hi], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                candidates.push(row?);
+            }
+        }
+
+        if discovered_count == 0 && !candidates.is_empty() {
+            eprintln!(
+                "[luma-hub] Refusing to prune {} items from {} when 0 supported media files were discovered (preserving library and user state)",
+                candidates.len(),
+                norm_root
+            );
+            tx.commit()?;
+            return Ok(0);
+        }
+
+        let mut stale_ids: Vec<i64> = Vec::new();
+        for (id, path) in candidates {
+            if !seen_virtual_paths.contains(&path) && !Path::new(&path).exists() {
+                stale_ids.push(id);
+            }
+        }
+        let pruned = stale_ids.len();
+        if !stale_ids.is_empty() {
+            let mut del = tx.prepare_cached("DELETE FROM media_items WHERE id = ?1")?;
+            for id in stale_ids {
+                del.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        if pruned > 0 {
+            self.refresh_cached_item_count_with(&conn);
+        }
+        Ok(pruned)
+    }
+
+    /// Like `batch_sync_folder`, but callers can disable ghost pruning when directory traversal
+    /// was incomplete (permission/IO errors) so unseen-but-existing media is never deleted.
+    #[cfg(test)]
+    pub fn batch_sync_folder_with_prune(
+        &self,
+        folder_root: &str,
+        items: &[MediaItem],
+        allow_prune_ghosts: bool,
+    ) -> rusqlite::Result<(usize, usize)> {
+        let norm_root = folder_root.trim().trim_end_matches('/');
+        if is_forbidden_scan_root(norm_root) {
+            eprintln!("[luma-hub] Refusing to sync forbidden or empty scan root: '{folder_root}'");
+            return Ok((0, 0));
+        }
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let seen = Self::upsert_media_items_tx(&tx, norm_root, items)?;
 
         let mut stale_ids: Vec<i64> = Vec::new();
         if allow_prune_ghosts {
