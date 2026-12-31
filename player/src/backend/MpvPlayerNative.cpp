@@ -365,7 +365,10 @@ void MpvPlayerController::continueNativeTransition() {
         }
         startNativePlayback(*m_native->pendingNative);
     } else if (m_native->pendingMpv && (m_renderContextReady || m_native->pendingMpv->audioOnly)) {
-        if (!m_native->pendingMpv->audioOnly && !m_native->mpvContextReady) return;
+        if (!m_native->pendingMpv->audioOnly && !m_native->mpvContextReady) {
+            if (m_viewportItem) m_viewportItem->requestMpvContextConfirmation();
+            return;
+        }
         const auto request = *m_native->pendingMpv;
         m_native->pendingMpv.reset();
         m_native->startingMpv = true;

@@ -316,7 +316,12 @@ def main() -> int:
                 call("player_command", {"action": "set_speed", "value": 1.0})
                 call("player_command", {"action": "set_native_video_engine", "enabled": True})
                 call("player_command", {"action": "load", "path": str(dovi_p7_media)})
-                p7_recovered = wait_for(mpv_recovered, "mpv fallback for Dolby Vision Profile 7 FEL", 18)
+                try:
+                    p7_recovered = wait_for(mpv_recovered, "mpv fallback for Dolby Vision Profile 7 FEL", 18)
+                except AssertionError as error:
+                    raise AssertionError(
+                        f"{error}; last diagnostics: {json.dumps(last_fallback_observation, sort_keys=True)}"
+                    )
                 wait_for(
                     lambda: (cur if cur.get("hasVideoFrame") else None)
                     if (cur := call("player_command", {"action": "status"})) else None,

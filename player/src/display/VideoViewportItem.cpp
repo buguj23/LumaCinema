@@ -926,7 +926,16 @@ private:
     }
 
     bool ensureMpvContext() {
-        if (m_renderCtx && !m_renderCtxIsSw) return true;
+        if (m_renderCtx && !m_renderCtxIsSw) {
+            if (m_bridge && m_bridge->mpvContextReadyReconfirmRequested.exchange(false, std::memory_order_acq_rel)
+                && m_bridge->emitter) {
+                m_bridge->emitter->post([](VideoViewportItem *item) {
+                    item->notifyRenderReady();
+                    item->notifyMpvContextReady(true);
+                });
+            }
+            return true;
+        }
         if (m_renderCtx && m_renderCtxIsSw) {
             freeMpvRenderContext();
         }
@@ -964,6 +973,7 @@ private:
             m_renderCtxIsSw = false;
             m_cbCtx = new CallbackContext{m_bridge};
             mpv_render_context_set_update_callback(m_renderCtx, onMpvRenderUpdate, m_cbCtx);
+            m_bridge->mpvContextReadyReconfirmRequested.store(false, std::memory_order_release);
             if (m_bridge->emitter) {
                 m_bridge->emitter->post([](VideoViewportItem *item) {
                     item->notifyRenderReady();
@@ -979,7 +989,16 @@ private:
     }
 
     bool ensureMpvSwContext() {
-        if (m_renderCtx && m_renderCtxIsSw) return true;
+        if (m_renderCtx && m_renderCtxIsSw) {
+            if (m_bridge && m_bridge->mpvContextReadyReconfirmRequested.exchange(false, std::memory_order_acq_rel)
+                && m_bridge->emitter) {
+                m_bridge->emitter->post([](VideoViewportItem *item) {
+                    item->notifyRenderReady();
+                    item->notifyMpvContextReady(true);
+                });
+            }
+            return true;
+        }
         if (m_renderCtx && !m_renderCtxIsSw) {
             freeMpvRenderContext();
         }
@@ -997,6 +1016,7 @@ private:
             m_renderCtxIsSw = true;
             m_cbCtx = new CallbackContext{m_bridge};
             mpv_render_context_set_update_callback(m_renderCtx, onMpvRenderUpdate, m_cbCtx);
+            m_bridge->mpvContextReadyReconfirmRequested.store(false, std::memory_order_release);
             if (m_bridge->emitter) {
                 m_bridge->emitter->post([](VideoViewportItem *item) {
                     item->notifyRenderReady();
@@ -1549,6 +1569,11 @@ void VideoViewportItem::setNativeProbeOnly(bool probeOnly) {
 
 void VideoViewportItem::setMpvContextReadyCallback(std::function<void(bool)> callback) {
     m_mpvContextReadyCallback = std::move(callback);
+}
+
+void VideoViewportItem::requestMpvContextConfirmation() {
+    m_bridge->mpvContextReadyReconfirmRequested.store(true, std::memory_order_release);
+    requestFrameUpdate();
 }
 
 void VideoViewportItem::notifyMpvContextReady(bool ready) {
