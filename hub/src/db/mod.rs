@@ -4126,12 +4126,93 @@ impl LibraryDb {
         let mut map = HashMap::new();
         for row in rows {
             let (k, v) = row?;
-            if k == crate::config::CONFIG_SCHEMA_VERSION_KEY {
+            if k == crate::config::CONFIG_SCHEMA_VERSION_KEY || k.starts_with("_secret_ref:") {
                 continue;
             }
             map.insert(k, v);
         }
         Ok(map)
+    }
+
+    pub fn set_provider_secret(
+        &self,
+        secret_key: &str,
+        secret: &str,
+    ) -> rusqlite::Result<(String, Option<String>)> {
+        let setting_key = format!("_secret_ref:{secret_key}");
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            let _ = self.secret_store.delete(secret_key);
+            self.memory_secrets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(secret_key);
+            let conn = self.lock_conn();
+            conn.execute(
+                "DELETE FROM app_settings WHERE key = ?1",
+                params![setting_key],
+            )?;
+            return Ok(("none".to_string(), None));
+        }
+
+        let (sentinel, storage, warning) = match self.secret_store.store(secret_key, trimmed) {
+            Ok(()) => {
+                self.memory_secrets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(secret_key);
+                (
+                    format!("{KEYRING_SENTINEL_PREFIX}{secret_key}"),
+                    "keyring".to_string(),
+                    None,
+                )
+            }
+            Err(reason) => {
+                self.memory_secrets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(secret_key.to_string(), trimmed.to_string());
+                (
+                    format!("{MEMORY_SECRET_SENTINEL_PREFIX}{secret_key}"),
+                    "memory".to_string(),
+                    Some(format!(
+                        "系统钥匙串不可用（{reason}）：API Key 仅在当前会话内存中保留，未明文写入磁盘"
+                    )),
+                )
+            }
+        };
+
+        self.set_setting(&setting_key, &sentinel)?;
+        Ok((storage, warning))
+    }
+
+    pub fn get_provider_secret(&self, secret_key: &str) -> Option<String> {
+        let setting_key = format!("_secret_ref:{secret_key}");
+        let stored = self.get_setting(&setting_key)?;
+        let resolved = self.resolve_stored_secret(&stored);
+        if resolved.trim().is_empty() {
+            None
+        } else {
+            Some(resolved)
+        }
+    }
+
+    pub fn provider_secret_status(&self, secret_key: &str) -> (bool, String) {
+        let setting_key = format!("_secret_ref:{secret_key}");
+        let Some(stored) = self.get_setting(&setting_key) else {
+            return (false, "none".to_string());
+        };
+        let storage = Self::classify_secret_storage(&stored);
+        let resolved = self.resolve_stored_secret(&stored);
+        let configured = !resolved.trim().is_empty();
+        (
+            configured,
+            if configured {
+                storage
+            } else {
+                "none".to_string()
+            },
+        )
     }
 
     pub fn get_all_settings(&self) -> HashMap<String, String> {

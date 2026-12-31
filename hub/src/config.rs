@@ -266,7 +266,7 @@ pub fn normalize_setting_detailed(
     strict_unknown: bool,
     v0_migration: bool,
 ) -> Result<(String, Option<String>), FieldError> {
-    if key == CONFIG_SCHEMA_VERSION_KEY {
+    if key == CONFIG_SCHEMA_VERSION_KEY || key.starts_with("_secret_ref:") {
         return Err(FieldError::new(
             key,
             "reserved_key",
