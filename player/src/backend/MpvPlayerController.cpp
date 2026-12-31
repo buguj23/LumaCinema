@@ -281,7 +281,9 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             if (!m_session.embeddedLoadedForCurrent()) {
                 // Direct HDR was launched cold (e.g. from DetailSheet / --direct-hdr):
                 // hand off seamlessly to embedded playback at the exact synced timestamp!
-                loadMedia(resumeTarget, std::max(0.0, pos), m_mediaTitle, sessionReq.httpHeaders, m_currentSourceId, m_isLiveStream);
+                loadMedia(resumeTarget, std::max(0.0, pos), m_mediaTitle, sessionReq.httpHeaders,
+                          m_currentSourceId, m_isLiveStream,
+                          sessionReq.clipStartSec, sessionReq.clipEndSec, sessionReq.safePath);
             } else if (m_renderContextReady && m_mpv) {
                 const QByteArray sec = QByteArray::number(std::max(0.0, pos), 'f', 3);
                 const char *cmd[] = {"seek", sec.constData(), "absolute", nullptr};
@@ -479,7 +481,9 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         const QString target = req.target.isEmpty() ? m_currentPath : req.target;
         qWarning().noquote() << "[LumaCinema] Direct HDR startup failed (" << reason
                              << "); falling back automatically to embedded playback for" << UrlSanitizer::redact(target);
-        loadMedia(target, std::max(0.0, m_position), m_mediaTitle, req.httpHeaders, m_currentSourceId, m_isLiveStream);
+        loadMedia(target, std::max(0.0, m_position), m_mediaTitle, req.httpHeaders,
+                  m_currentSourceId, m_isLiveStream,
+                  req.clipStartSec, req.clipEndSec, req.safePath);
         showOsd(QStringLiteral("Direct HDR 不可用，已自动回退内嵌播放"));
     });
 
@@ -1104,7 +1108,8 @@ void MpvPlayerController::setRenderContextReady(bool ready) {
     if (ready && m_session.hasPending() && !m_directHdrActive) {
         const std::optional<PlaybackSession::PendingRequest> pending = m_session.takePending();
         loadMedia(pending->target, pending->resumeSec, pending->title,
-                  pending->httpHeaders, pending->sourceId, pending->liveStream);
+                  pending->httpHeaders, pending->sourceId, pending->liveStream,
+                  pending->clipStartSec, pending->clipEndSec, pending->logicalPath);
     } else if (ready && m_session.pendingDirectReturnPos() >= 0.0 && !m_directHdrActive && m_mpv) {
         const double pos = m_session.pendingDirectReturnPos();
         m_session.clearPendingDirectReturnPos();
@@ -1121,25 +1126,51 @@ PlaybackSession::Request MpvPlayerController::makeSessionRequest(const QString &
                                                                 const QString &displayTitle,
                                                                 const QStringList &httpHeaders,
                                                                 int sourceId,
-                                                                bool liveStream) const {
+                                                                bool liveStream,
+                                                                double clipStartSec,
+                                                                double clipEndSec,
+                                                                const QString &logicalPath) const {
     PlaybackSession::Request req;
     QString target = pathOrUrl.trimmed();
     if (target.startsWith(QStringLiteral("file://"))) {
         target = QUrl(target).toLocalFile();
     }
+    const QString trimmedLogical = logicalPath.trimmed();
     req.target = target;
     req.originalTarget = target;
-    req.safePath = UrlSanitizer::redact(target);
+    req.safePath = trimmedLogical.isEmpty() ? UrlSanitizer::redact(target)
+                                            : UrlSanitizer::redact(trimmedLogical);
     req.httpHeaders = httpHeaders;
     req.sourceId = sourceId;
-    req.resumeSec = resumeSec;
+    req.resumeSec = (std::isfinite(resumeSec) && resumeSec > 0.0) ? resumeSec : 0.0;
+    const double cleanStart = (std::isfinite(clipStartSec) && clipStartSec > 0.0) ? clipStartSec : 0.0;
+    const double cleanEnd = (std::isfinite(clipEndSec) && clipEndSec > cleanStart) ? clipEndSec : 0.0;
+    req.clipStartSec = cleanStart;
+    req.clipEndSec = cleanEnd;
     const QString trimmedTitle = displayTitle.trimmed();
     req.explicitTitle = !trimmedTitle.isEmpty();
     req.title = req.explicitTitle ? trimmedTitle : QFileInfo(req.safePath).completeBaseName();
     if (req.title.isEmpty()) req.title = req.safePath;
-    req.audioOnly = isAudioPath(req.safePath);
+    req.audioOnly = isAudioPath(req.target) || isAudioPath(req.safePath);
     req.liveStream = liveStream || detectLiveUrl(req.safePath);
     return req;
+}
+
+double MpvPlayerController::activeClipStartSec() const {
+    if (m_isLiveStream) return 0.0;
+    const double s = m_session.request().clipStartSec;
+    return (std::isfinite(s) && s > 0.0) ? s : 0.0;
+}
+
+double MpvPlayerController::activeClipEndSec() const {
+    if (m_isLiveStream) return 0.0;
+    const double s = activeClipStartSec();
+    const double e = m_session.request().clipEndSec;
+    return (std::isfinite(e) && e > s) ? e : 0.0;
+}
+
+bool MpvPlayerController::isBoundedClipActive() const {
+    return !m_isLiveStream && m_session.request().isBoundedClip();
 }
 
 void MpvPlayerController::resetSessionMetadata(bool embedded) {
@@ -1149,6 +1180,7 @@ void MpvPlayerController::resetSessionMetadata(bool embedded) {
     resetAbLoopSilent();
     m_position = 0.0;
     m_duration = 0.0;
+    m_rawDuration = 0.0;
     m_videoBitrateKbps = 0.0;
     m_bitrateHistory.clear();
     m_liveStats.clear();
@@ -1181,7 +1213,10 @@ void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
                                              const QString &displayTitle,
                                              const QStringList &httpHeaders,
                                              int sourceId,
-                                             bool liveStream) {
+                                             bool liveStream,
+                                             double clipStartSec,
+                                             double clipEndSec,
+                                             const QString &logicalPath) {
     if (pathOrUrl.trimmed().isEmpty()) {
         return;
     }
@@ -1193,9 +1228,13 @@ void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
     }
 
     const PlaybackSession::Request req = makeSessionRequest(
-        pathOrUrl, resumeSec, displayTitle, httpHeaders, sourceId, liveStream);
+        pathOrUrl, resumeSec, displayTitle, httpHeaders, sourceId, liveStream,
+        clipStartSec, clipEndSec, logicalPath);
     resetSessionMetadata(false);
-    m_position = std::max(0.0, resumeSec);
+    m_position = std::max(0.0, req.resumeSec);
+    if (req.clipEndSec > req.clipStartSec) {
+        m_duration = req.clipEndSec - req.clipStartSec;
+    }
     m_session.beginLoad(req, false, 0.0);
     loadSyncedLyrics(req.target);
     m_currentPath = req.safePath;
@@ -1235,7 +1274,10 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
                                     const QString &displayTitle,
                                     const QStringList &httpHeaders,
                                     int sourceId,
-                                    bool liveStream) {
+                                    bool liveStream,
+                                    double clipStartSec,
+                                    double clipEndSec,
+                                    const QString &logicalPath) {
     if (pathOrUrl.trimmed().isEmpty()) {
         return;
     }
@@ -1253,13 +1295,17 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
     }
 
     const PlaybackSession::Request req = makeSessionRequest(
-        pathOrUrl, resumeSec, displayTitle, httpHeaders, sourceId, liveStream);
+        pathOrUrl, resumeSec, displayTitle, httpHeaders, sourceId, liveStream,
+        clipStartSec, clipEndSec, logicalPath);
     resetSessionMetadata(true);
+    if (req.clipEndSec > req.clipStartSec) {
+        m_duration = req.clipEndSec - req.clipStartSec;
+    }
     if (m_hasVideoFrame) {
         m_hasVideoFrame = false;
         emit videoFrameChanged();
     }
-    const double resumedFromSec = (resumeSec > 5.0) ? resumeSec : 0.0;
+    const double resumedFromSec = (req.resumeSec > 5.0) ? req.resumeSec : 0.0;
     m_session.beginLoad(req, true, resumedFromSec);
     emit resumeHintChanged();
     loadSyncedLyrics(req.target);
@@ -1406,11 +1452,41 @@ void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &r
         mpv_set_property_string(m_mpv, "http-header-fields", "");
     }
 
-    if (req.resumeSec > (preciseResume ? 0.0 : 1.0) && !m_isLiveStream) {
+    const double clipStart = (!m_isLiveStream && std::isfinite(req.clipStartSec) && req.clipStartSec > 0.0)
+                                 ? req.clipStartSec
+                                 : 0.0;
+    const double clipEnd = (!m_isLiveStream && std::isfinite(req.clipEndSec) && req.clipEndSec > clipStart)
+                               ? req.clipEndSec
+                               : 0.0;
+    const bool bounded = !m_isLiveStream && (clipStart > 0.0 || clipEnd > 0.0);
+
+    if (bounded) {
+        double relResume = (std::isfinite(req.resumeSec) && req.resumeSec > (preciseResume ? 0.0 : 1.0))
+                               ? req.resumeSec
+                               : 0.0;
+        if (clipEnd > clipStart && relResume > 0.0) {
+            const double maxResume = std::max(0.0, clipEnd - clipStart - 0.5);
+            relResume = std::min(relResume, maxResume);
+        }
+        const double effectiveStart = clipStart + relResume;
+        if (effectiveStart > 0.0) {
+            const QByteArray startOpt = QByteArray::number(effectiveStart, 'f', 6);
+            mpv_set_property_string(m_mpv, "start", startOpt.constData());
+        } else {
+            mpv_set_property_string(m_mpv, "start", "none");
+        }
+    } else if (req.resumeSec > (preciseResume ? 0.0 : 1.0) && !m_isLiveStream) {
         const QByteArray startOpt = QByteArray::number(req.resumeSec, 'f', preciseResume ? 6 : 2);
         mpv_set_property_string(m_mpv, "start", startOpt.constData());
     } else {
         mpv_set_property_string(m_mpv, "start", "none");
+    }
+
+    if (bounded && clipEnd > 0.0) {
+        const QByteArray endOpt = QByteArray::number(clipEnd, 'f', 6);
+        mpv_set_property_string(m_mpv, "end", endOpt.constData());
+    } else {
+        mpv_set_property_string(m_mpv, "end", "none");
     }
 
     if (m_alsaDetachedForPause && !paused.value_or(false)) {
@@ -1437,14 +1513,25 @@ void MpvPlayerController::setQueue(const QStringList &paths,
                                    const QStringList &titles,
                                    int startIndex,
                                    const QVariantList &sourceIds,
-                                   const QVariantList &headersList) {
+                                   const QVariantList &headersList,
+                                   const QVariantList &clipStarts,
+                                   const QVariantList &clipEnds,
+                                   const QStringList &logicalPaths) {
     m_queuePaths = paths;
     m_queueTitles = titles;
     m_queueSourceIds.clear();
     m_queueHeaders.clear();
+    m_queueClipStarts.clear();
+    m_queueClipEnds.clear();
+    m_queueLogicalPaths.clear();
     for (int i = 0; i < paths.size(); ++i) {
         m_queueSourceIds.append(i < sourceIds.size() ? sourceIds[i].toInt() : 0);
         m_queueHeaders.append(i < headersList.size() ? headersList[i].toStringList() : QStringList{});
+        const double cs = (i < clipStarts.size()) ? clipStarts[i].toDouble() : 0.0;
+        const double ce = (i < clipEnds.size()) ? clipEnds[i].toDouble() : 0.0;
+        m_queueClipStarts.append((std::isfinite(cs) && cs > 0.0) ? cs : 0.0);
+        m_queueClipEnds.append((std::isfinite(ce) && ce > 0.0) ? ce : 0.0);
+        m_queueLogicalPaths.append(i < logicalPaths.size() ? logicalPaths[i] : QString());
     }
     m_queueIndex = std::clamp(startIndex, -1, static_cast<int>(paths.size()) - 1);
     clearPreQueuedEntries(true);
@@ -1463,6 +1550,9 @@ bool MpvPlayerController::playNextInQueue() {
         const QString title = (m_queueIndex < m_queueTitles.size()) ? m_queueTitles[m_queueIndex] : QString();
         const int sid = (m_queueIndex < m_queueSourceIds.size()) ? m_queueSourceIds[m_queueIndex] : 0;
         const QStringList hdrs = (m_queueIndex < m_queueHeaders.size()) ? m_queueHeaders[m_queueIndex] : QStringList{};
+        const double cs = (m_queueIndex < m_queueClipStarts.size()) ? m_queueClipStarts[m_queueIndex] : 0.0;
+        const double ce = (m_queueIndex < m_queueClipEnds.size()) ? m_queueClipEnds[m_queueIndex] : 0.0;
+        const QString lpath = (m_queueIndex < m_queueLogicalPaths.size()) ? m_queueLogicalPaths[m_queueIndex] : QString();
         emit queueChanged();
         if (sid > 0 && hdrs.isEmpty() && !m_isLiveStream) {
             // Remote episode needs live auth header resolution via HubClient before loadMedia!
@@ -1470,7 +1560,7 @@ bool MpvPlayerController::playNextInQueue() {
             showOsd(QStringLiteral("下一项：%1").arg(title.isEmpty() ? QFileInfo(path).completeBaseName() : title));
             return true;
         }
-        loadMedia(path, 0.0, title, hdrs, sid, m_isLiveStream);
+        loadMedia(path, 0.0, title, hdrs, sid, m_isLiveStream, cs, ce, lpath);
         showOsd(QStringLiteral("下一项：%1").arg(m_mediaTitle));
         return true;
     }
@@ -1494,13 +1584,16 @@ bool MpvPlayerController::playQueueIndex(int index) {
     const QString title = (m_queueIndex < m_queueTitles.size()) ? m_queueTitles[m_queueIndex] : QString();
     const int sid = (m_queueIndex < m_queueSourceIds.size()) ? m_queueSourceIds[m_queueIndex] : 0;
     const QStringList hdrs = (m_queueIndex < m_queueHeaders.size()) ? m_queueHeaders[m_queueIndex] : QStringList{};
+    const double cs = (m_queueIndex < m_queueClipStarts.size()) ? m_queueClipStarts[m_queueIndex] : 0.0;
+    const double ce = (m_queueIndex < m_queueClipEnds.size()) ? m_queueClipEnds[m_queueIndex] : 0.0;
+    const QString lpath = (m_queueIndex < m_queueLogicalPaths.size()) ? m_queueLogicalPaths[m_queueIndex] : QString();
     emit queueChanged();
     if (sid > 0 && hdrs.isEmpty() && !m_isLiveStream) {
         emit queueRemoteItemRequested(path, title, sid);
         showOsd(QStringLiteral("切换：%1").arg(title.isEmpty() ? QFileInfo(path).completeBaseName() : title));
         return true;
     }
-    loadMedia(path, 0.0, title, hdrs, sid, m_isLiveStream);
+    loadMedia(path, 0.0, title, hdrs, sid, m_isLiveStream, cs, ce, lpath);
     showOsd(QStringLiteral("播放：%1").arg(m_mediaTitle));
     return true;
 }
@@ -1585,6 +1678,8 @@ void MpvPlayerController::stop() {
     if (m_mpv) {
         const char *cmd[] = {"stop", nullptr};
         mpv_command_async(m_mpv, 0, cmd);
+        mpv_set_property_string(m_mpv, "start", "none");
+        mpv_set_property_string(m_mpv, "end", "none");
         // P2-05: Shrink demuxer cache ceilings while idle via CacheBudgetPolicy
         CacheBudgetRequest idleReq;
         idleReq.profile = MediaCacheProfile::Idle;
@@ -1621,6 +1716,7 @@ void MpvPlayerController::stop() {
     emit resumeHintChanged();
     m_position = 0.0;
     m_duration = 0.0;
+    m_rawDuration = 0.0;
     m_videoBitrateKbps = 0.0;
     m_bitrateHistory.clear();
     m_liveStats.clear();
@@ -1645,7 +1741,13 @@ void MpvPlayerController::stop() {
 
 void MpvPlayerController::seekAbsolute(double seconds) {
     if (!std::isfinite(seconds)) return;
-    const double clamped = std::max(0.0, seconds);
+    double clamped = std::max(0.0, seconds);
+    const double clipStart = activeClipStartSec();
+    const bool bounded = isBoundedClipActive();
+    if (bounded && m_duration > 0.0) {
+        clamped = std::min(clamped, std::max(0.0, m_duration - 0.05));
+    }
+    const double mpvTarget = bounded ? (clipStart + clamped) : clamped;
     m_eofReached = false;
     if (nativePlaybackSelected() || nativeTransitionPending()) {
         m_position = m_seekTarget = clamped;
@@ -1661,7 +1763,7 @@ void MpvPlayerController::seekAbsolute(double seconds) {
         return;
     }
     if (m_directHdrActive) {
-        m_directLauncher->seekAbsoluteAsync(clamped);
+        m_directLauncher->seekAbsoluteAsync(mpvTarget);
         m_position = clamped;
         emit positionChanged();
         return;
@@ -1678,7 +1780,7 @@ void MpvPlayerController::seekAbsolute(double seconds) {
     if (m_seekPendingGuardTimer) {
         m_seekPendingGuardTimer->start();
     }
-    const QByteArray sec = QByteArray::number(clamped, 'f', 3);
+    const QByteArray sec = QByteArray::number(mpvTarget, 'f', 3);
     const char *cmd[] = {"seek", sec.constData(), "absolute", nullptr};
     mpv_command_async(m_mpv, 0, cmd);
 }
@@ -1686,6 +1788,12 @@ void MpvPlayerController::seekAbsolute(double seconds) {
 void MpvPlayerController::seekRelative(double deltaSeconds) {
     if (!std::isfinite(deltaSeconds)) return;
     if (nativePlaybackSelected() || nativeTransitionPending()) { seekAbsolute(m_position + deltaSeconds); return; }
+    if (isBoundedClipActive()) {
+        seekAbsolute(m_position + deltaSeconds);
+        showOsd(deltaSeconds >= 0 ? QStringLiteral("快进 %1 秒").arg(static_cast<int>(std::round(deltaSeconds)))
+                                  : QStringLiteral("后退 %1 秒").arg(static_cast<int>(std::round(-deltaSeconds))));
+        return;
+    }
     m_eofReached = false;
     if (m_directHdrActive) {
         m_directLauncher->seekRelativeAsync(deltaSeconds);
@@ -2351,6 +2459,9 @@ void MpvPlayerController::removeQueueIndex(int index) {
     if (index < m_queueTitles.size()) m_queueTitles.removeAt(index);
     if (index < m_queueSourceIds.size()) m_queueSourceIds.removeAt(index);
     if (index < m_queueHeaders.size()) m_queueHeaders.removeAt(index);
+    if (index < m_queueClipStarts.size()) m_queueClipStarts.removeAt(index);
+    if (index < m_queueClipEnds.size()) m_queueClipEnds.removeAt(index);
+    if (index < m_queueLogicalPaths.size()) m_queueLogicalPaths.removeAt(index);
     if (m_queuePaths.isEmpty()) {
         m_queueIndex = -1;
     } else if (index < m_queueIndex) {
@@ -2373,6 +2484,9 @@ void MpvPlayerController::moveQueueItem(int fromIndex, int toIndex) {
     if (fromIndex < m_queueTitles.size() && toIndex < m_queueTitles.size()) m_queueTitles.move(fromIndex, toIndex);
     if (fromIndex < m_queueSourceIds.size() && toIndex < m_queueSourceIds.size()) m_queueSourceIds.move(fromIndex, toIndex);
     if (fromIndex < m_queueHeaders.size() && toIndex < m_queueHeaders.size()) m_queueHeaders.move(fromIndex, toIndex);
+    if (fromIndex < m_queueClipStarts.size() && toIndex < m_queueClipStarts.size()) m_queueClipStarts.move(fromIndex, toIndex);
+    if (fromIndex < m_queueClipEnds.size() && toIndex < m_queueClipEnds.size()) m_queueClipEnds.move(fromIndex, toIndex);
+    if (fromIndex < m_queueLogicalPaths.size() && toIndex < m_queueLogicalPaths.size()) m_queueLogicalPaths.move(fromIndex, toIndex);
     if (m_queueIndex == fromIndex) {
         m_queueIndex = toIndex;
     } else if (fromIndex < m_queueIndex && toIndex >= m_queueIndex) {
@@ -3978,11 +4092,12 @@ void MpvPlayerController::cycleAbLoop() {
     if (m_abLoopA < 0.0) {
         m_abLoopA = std::max(0.0, m_position);
         m_abLoopB = -1.0;
+        double mpvLoopA = activeClipStartSec() + m_abLoopA;
         if (m_directHdrActive) {
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("ab-loop-a"), m_abLoopA});
+            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("ab-loop-a"), mpvLoopA});
             m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("ab-loop-b"), QStringLiteral("no")});
         } else {
-            mpv_set_property_async(m_mpv, 0, "ab-loop-a", MPV_FORMAT_DOUBLE, &m_abLoopA);
+            mpv_set_property_async(m_mpv, 0, "ab-loop-a", MPV_FORMAT_DOUBLE, &mpvLoopA);
             mpv_set_property_string(m_mpv, "ab-loop-b", "no");
         }
         emit abLoopChanged();
@@ -3993,10 +4108,11 @@ void MpvPlayerController::cycleAbLoop() {
             return;
         }
         m_abLoopB = m_position;
+        double mpvLoopB = activeClipStartSec() + m_abLoopB;
         if (m_directHdrActive) {
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("ab-loop-b"), m_abLoopB});
+            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("ab-loop-b"), mpvLoopB});
         } else {
-            mpv_set_property_async(m_mpv, 0, "ab-loop-b", MPV_FORMAT_DOUBLE, &m_abLoopB);
+            mpv_set_property_async(m_mpv, 0, "ab-loop-b", MPV_FORMAT_DOUBLE, &mpvLoopB);
         }
         emit abLoopChanged();
         showOsd(QStringLiteral("A-B 循环已开启 (%1 → %2)").arg(fmtTime(m_abLoopA), fmtTime(m_abLoopB)));
@@ -4175,6 +4291,12 @@ bool MpvPlayerController::canPreQueueIndex(int index,
                                            int *sourceIdOut,
                                            QStringList *headersOut) const {
     if (index < 0 || index >= m_queuePaths.size()) return false;
+    // Bounded virtual tracks (CUE sheets) require explicit start/end reconfiguration per track,
+    // so they advance cleanly via MPV_EVENT_END_FILE -> playNextInQueue instead of mpv append.
+    if (isBoundedClipActive()) return false;
+    const double nextClipStart = (index < m_queueClipStarts.size()) ? m_queueClipStarts[index] : 0.0;
+    const double nextClipEnd = (index < m_queueClipEnds.size()) ? m_queueClipEnds[index] : 0.0;
+    if (nextClipStart > 0.0 || nextClipEnd > 0.0) return false;
     QString target = m_queuePaths[index].trimmed();
     if (target.isEmpty()) return false;
     if (target.startsWith(QStringLiteral("file://"))) {
@@ -4527,15 +4649,34 @@ void MpvPlayerController::drainMpvEvents() {
                 syncTimers();
                 emit playbackStateChanged();
                 break;
-            case 2:
-                m_position = *static_cast<double *>(prop->data);
+            case 2: {
+                const double rawPos = *static_cast<double *>(prop->data);
+                if (isBoundedClipActive()) {
+                    const double relPos = std::max(0.0, rawPos - activeClipStartSec());
+                    m_position = (m_duration > 0.0) ? std::min(relPos, m_duration) : relPos;
+                } else {
+                    m_position = rawPos;
+                }
                 emit positionChanged();
                 updateCurrentLyricIndex();
                 break;
-            case 3:
-                m_duration = *static_cast<double *>(prop->data);
+            }
+            case 3: {
+                const double rawDur = *static_cast<double *>(prop->data);
+                m_rawDuration = rawDur;
+                const double clipStart = activeClipStartSec();
+                const double clipEnd = activeClipEndSec();
+                if (clipEnd > clipStart) {
+                    const double effectiveEnd = (rawDur > clipStart && clipEnd > rawDur) ? rawDur : clipEnd;
+                    m_duration = std::max(0.0, effectiveEnd - clipStart);
+                } else if (clipStart > 0.0) {
+                    m_duration = std::max(0.0, rawDur - clipStart);
+                } else {
+                    m_duration = rawDur;
+                }
                 emit mediaStateChanged();
                 break;
+            }
             case 4:
                 m_volume = *static_cast<double *>(prop->data);
                 emit audioStateChanged();

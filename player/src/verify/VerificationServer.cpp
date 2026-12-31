@@ -285,7 +285,10 @@ QJsonObject VerificationServer::handleRequest(const QString &method, const QJson
             (m_player->*load)(params.value(QStringLiteral("path")).toString(),
                               params.value(QStringLiteral("resume")).toDouble(0.0),
                               params.value(QStringLiteral("title")).toString(), {},
-                              params.value(QStringLiteral("sourceId")).toInt(), false);
+                              params.value(QStringLiteral("sourceId")).toInt(), false,
+                              params.value(QStringLiteral("clipStartSec")).toDouble(0.0),
+                              params.value(QStringLiteral("clipEndSec")).toDouble(0.0),
+                              params.value(QStringLiteral("logicalPath")).toString());
         } else if (action == QStringLiteral("load_live")) {
             m_player->loadLiveChannel(params.value(QStringLiteral("path")).toString(),
                                       params.value(QStringLiteral("title")).toString(),
