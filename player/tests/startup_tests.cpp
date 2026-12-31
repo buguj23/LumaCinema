@@ -306,6 +306,30 @@ void testPlayerStartupHubAutostart(const QString &playerBin) {
         }
         terminateCleanly(proc);
     }
+
+    // 4. Immediate exit right after startup joins hub auto-start worker cleanly before Qt teardown.
+    {
+        const QString marker = tmp.filePath(QStringLiteral("early_exit_spawned.flag"));
+        const QString hubSock = tmp.filePath(QStringLiteral("early_exit_hub.sock"));
+        const QString verifySock = tmp.filePath(QStringLiteral("early_exit_verify.sock"));
+        expect(writeFakeHubScript(fakeHub, marker), "Created fake luma-hub script for early-exit lifecycle check");
+        expect(createStaleUnixSocket(hubSock), "Created stale hub socket for early-exit lifecycle check");
+
+        QProcess proc;
+        proc.setProgram(playerBin);
+        proc.setArguments({
+            QStringLiteral("--new-instance"),
+            QStringLiteral("--enable-verify"),
+            QStringLiteral("--verify-sock"), verifySock,
+        });
+        proc.setProcessEnvironment(makeBaseEnv(hubSock));
+        proc.start();
+        const bool ready = waitForVerifyServerReady(verifySock, 10000);
+        expect(ready, "luma-cinema enters event loop for early-exit lifecycle check");
+        terminateCleanly(proc);
+        expect(proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0,
+               "Immediate shutdown after startup joins hub auto-start thread cleanly with exit code 0");
+    }
 }
 
 } // namespace

@@ -257,13 +257,16 @@ QString pickInstalledFont(const QStringList &available,
     return fallback;
 }
 
-void maybeAutoStartHub(const QString &hubSockPath) {
+std::jthread maybeAutoStartHub(const QString &hubSockPath) {
     if (qEnvironmentVariableIntValue("LUMA_NO_AUTOSPAWN_HUB") == 1) {
-        return;
+        return {};
     }
     QString sockPath = hubSockPath;
     QString appDir = QCoreApplication::applicationDirPath();
-    std::thread([sockPath = std::move(sockPath), appDir = std::move(appDir)]() {
+    return std::jthread([sockPath = std::move(sockPath), appDir = std::move(appDir)](std::stop_token stopToken) {
+        if (stopToken.stop_requested()) {
+            return;
+        }
         if (QFileInfo::exists(sockPath)) {
             QLocalSocket probe;
             probe.connectToServer(sockPath);
@@ -271,6 +274,9 @@ void maybeAutoStartHub(const QString &hubSockPath) {
                 probe.disconnectFromServer();
                 return;
             }
+        }
+        if (stopToken.stop_requested()) {
+            return;
         }
         QStringList candidates = {
             appDir + QStringLiteral("/luma-hub"),
@@ -283,13 +289,16 @@ void maybeAutoStartHub(const QString &hubSockPath) {
             candidates << inPath;
         }
         for (const QString &bin : candidates) {
+            if (stopToken.stop_requested()) {
+                return;
+            }
             const QFileInfo fi(bin);
             if (fi.exists() && fi.isExecutable()) {
                 QProcess::startDetached(bin, {});
                 return;
             }
         }
-    }).detach();
+    });
 }
 
 } // namespace
@@ -646,7 +655,11 @@ int main(int argc, char *argv[]) {
     QObject::connect(&player, &luma::MpvPlayerController::playbackStateChanged,
                      &ticketAudio, stopTicketAudioOnMoviePlay);
 
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, &vulkan, selfTestMode]() {
+    // Owned in main() after QGuiApplication so it is always stopped and joined before Qt teardown.
+    std::jthread hubAutoStartThread;
+
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, &vulkan, &hubAutoStartThread, selfTestMode]() {
+        hubAutoStartThread.request_stop();
         vulkan.shutdownWorker();
         ticketAudio.stop();
         player.stop(); // Release the stream lease while the hub event loop is alive.
@@ -843,7 +856,7 @@ int main(int argc, char *argv[]) {
             // and all window bridges are installed strictly BEFORE the first show() call.
             win->show();
             if (!selfTestMode) {
-                maybeAutoStartHub(hub.socketPath());
+                hubAutoStartThread = maybeAutoStartHub(hub.socketPath());
             }
         }
     }
