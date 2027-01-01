@@ -30,7 +30,7 @@ The v0.7.0 highlights below describe baseline application features rather than b
 
 3. **C++23 / Qt 6 Player & Accessible Cinema UI**
    - **Direct HDR Parity**: Ordered persistent IPC queue (`DirectHdrLauncher`), live telemetry sync, `stretch`/`1:1` aspect parity, and subtitle vertical positioning (`10%–100%`).
-   - **Embedded Scene-Graph Video Presenter**: `VideoViewportItem` samples a two-slot DMA-BUF interop ring directly, with a GL/software fallback when sharing is unavailable. Shared GPU buffers and zero intermediate UI FBOs do not by themselves prove decoder zero-copy or compositor direct scanout.
+   - **Embedded Scene-Graph Video Presenter**: `VideoViewportItem` samples a three-slot DMA-BUF interop ring directly, with a GL/software fallback when sharing is unavailable. Shared GPU buffers and zero intermediate UI FBOs do not by themselves prove decoder zero-copy or compositor direct scanout.
    - **svgtoqml Precompiled Vector Icons**: `tools/gen_vector_icons.py` converts the 68 SVGs in `player/icons/` at build time into themeable QtQuick.Shapes curve components (`VectorIcon.qml`), removing runtime SVG rasterization.
    - **UI Craft & Keyboard Accessibility**: Discrete-bucket `RoundedImage` caching, Cinema Atelier ticket stubs / 3D ticket deck / dialogue jump / frame scrapbook, clean compact secondary page headers, undoable history removal, keyboard navigation and accessibility semantics across modals, drawers, and views, and uninterrupted background Hi-Res audio with a floating mini-bar. QML is lint-clean module-wide with Qt 6.12 `qmllint` (zero unqualified accesses, zero block-scope `var` declarations, zero missing properties).
 

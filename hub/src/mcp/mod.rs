@@ -1014,6 +1014,10 @@ async fn handle_mcp_jsonrpc(
                         "outputSchema": {
                             "type": "object",
                             "properties": {
+                                "ok": { "type": "boolean" },
+                                "incomplete": { "type": "boolean" },
+                                "depthLimited": { "type": "boolean" },
+                                "depthLimitedDirs": { "type": "integer" },
                                 "indexed": { "type": "integer" },
                                 "pruned": { "type": "integer" },
                                 "pendingThumbs": { "type": "integer" },
@@ -1281,10 +1285,13 @@ async fn handle_mcp_jsonrpc(
                                         "ok": complete,
                                         "error": if complete { String::new() } else { err_msg },
                                         "incomplete": !complete,
+                                        "depthLimited": report.depth_limited,
+                                        "depthLimitedDirs": report.depth_limited_dirs,
                                         "errors": report.errors,
                                         "indexed": report.indexed,
                                         "pruned": report.pruned,
                                         "pendingThumbs": pending_count,
+                                        "pendingThumbsDeferred": report.pending_jobs_deferred,
                                         "total": total
                                     }),
                                     is_err,
@@ -1754,5 +1761,80 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_scan_folder_reports_depth_limited_and_complete_fields() {
+        let base = std::env::temp_dir().join(format!(
+            "luma_mcp_scan_depth_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let deep_root = base.join("deep_lib");
+        let deep_leaf = deep_root.join("d1/d2/d3/d4/d5/d6/d7/d8/d9");
+        std::fs::create_dir_all(&deep_leaf).unwrap();
+        std::fs::write(deep_root.join("Top.2024.mkv"), b"top_bytes").unwrap();
+        std::fs::write(deep_leaf.join("Deep.2025.mkv"), b"deep_bytes").unwrap();
+
+        let ok_root = base.join("ok_lib");
+        let ok_leaf = ok_root.join("d1/d2/d3/d4/d5/d6/d7");
+        std::fs::create_dir_all(&ok_leaf).unwrap();
+        std::fs::write(ok_leaf.join("AtDepth8.2024.mkv"), b"ok_bytes").unwrap();
+
+        let td = base.join("thumbs");
+        let db = LibraryDb::open(&base.join("test.db")).unwrap();
+        db.set_setting("mcp_read_only", "0").unwrap();
+        let ro = AtomicBool::new(false);
+
+        let deep_resp = handle_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": { "name": "scan_folder", "arguments": { "path": deep_root.to_string_lossy() } }
+            }),
+            &db,
+            Path::new(""),
+            &td,
+            &ro,
+        )
+        .await;
+        assert_eq!(deep_resp["result"]["isError"], true);
+        let deep_payload: Value =
+            serde_json::from_str(deep_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(deep_payload["ok"], false);
+        assert_eq!(deep_payload["incomplete"], true);
+        assert_eq!(deep_payload["depthLimited"], true);
+        assert_eq!(deep_payload["depthLimitedDirs"], 1);
+
+        let ok_resp = handle_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": { "name": "scan_folder", "arguments": { "path": ok_root.to_string_lossy() } }
+            }),
+            &db,
+            Path::new(""),
+            &td,
+            &ro,
+        )
+        .await;
+        assert_eq!(ok_resp["result"]["isError"], false);
+        let ok_payload: Value =
+            serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(ok_payload["ok"], true);
+        assert_eq!(ok_payload["incomplete"], false);
+        assert_eq!(ok_payload["depthLimited"], false);
+        assert_eq!(ok_payload["depthLimitedDirs"], 0);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
