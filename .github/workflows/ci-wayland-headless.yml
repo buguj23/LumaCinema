@@ -88,20 +88,31 @@ jobs:
           max-size: 1G
       - name: Configure & build luma-cinema
         run: |
-          cmake --preset ci-headless -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON -DBUILD_TESTING=OFF
+          cmake --preset ci-headless -DBUILD_TESTING=OFF
           cmake --build --preset ci-headless --target luma-cinema -j"$(nproc)"
-      - name: Preserve native helper SONAME chain for compositor jobs
+      - name: Verify default Wayland luma-cinema ELF isolation (no native engine linkage)
         run: |
-          helper_dir=build-ci-headless/player
-          test -e "$helper_dir/libluma-placebo-libav.so.1"
-          (cd "$helper_dir" && tar -czf native-runtime-libs.tar.gz libluma-placebo-libav.so*)
+          player_bin="build-ci-headless/player/luma-cinema"
+          test -x "$player_bin"
+          if compgen -G "build-ci-headless/player/libluma-placebo-libav.so*" > /dev/null; then
+            echo "[FAIL] Unexpected libluma-placebo-libav helper built in default frozen configuration" >&2
+            exit 1
+          fi
+          needed="$(readelf -d "$player_bin" | awk '/\(NEEDED\)/ { print }')"
+          for forbidden in libluma-placebo-libav libplacebo libavcodec libavformat libswresample libass; do
+            if grep -Fq "$forbidden" <<< "$needed"; then
+              echo "[FAIL] Default Wayland luma-cinema unexpectedly links forbidden native library: $forbidden" >&2
+              printf '%s\n' "$needed" >&2
+              exit 1
+            fi
+          done
+          echo "[OK] Default Wayland luma-cinema ELF isolation verified (zero native engine DT_NEEDED entries)."
       - name: Upload x86_64 Wayland luma-cinema artifact
         uses: actions/upload-artifact@v4
         with:
           name: luma-cinema-wayland-x86_64
           path: |
             build-ci-headless/player/luma-cinema
-            build-ci-headless/player/native-runtime-libs.tar.gz
             build-ci-headless/player/shaders/**
           retention-days: 1
 
@@ -131,10 +142,6 @@ jobs:
         with:
           name: luma-cinema-wayland-x86_64
           path: build-ci-headless/player
-      - name: Restore native helper SONAME chain
-        run: |
-          tar -xzf build-ci-headless/player/native-runtime-libs.tar.gz -C build-ci-headless/player
-          test -e build-ci-headless/player/libluma-placebo-libav.so.1
       - name: Download synthetic fixtures
         uses: actions/download-artifact@v4
         with:
@@ -193,10 +200,6 @@ jobs:
         with:
           name: luma-cinema-wayland-x86_64
           path: build-ci-headless/player
-      - name: Restore native helper SONAME chain
-        run: |
-          tar -xzf build-ci-headless/player/native-runtime-libs.tar.gz -C build-ci-headless/player
-          test -e build-ci-headless/player/libluma-placebo-libav.so.1
       - name: Download synthetic fixtures
         uses: actions/download-artifact@v4
         with:
@@ -260,10 +263,6 @@ jobs:
         with:
           name: luma-cinema-wayland-x86_64
           path: build-ci-headless/player
-      - name: Restore native helper SONAME chain
-        run: |
-          tar -xzf build-ci-headless/player/native-runtime-libs.tar.gz -C build-ci-headless/player
-          test -e build-ci-headless/player/libluma-placebo-libav.so.1
       - name: Download synthetic fixtures
         uses: actions/download-artifact@v4
         with:
