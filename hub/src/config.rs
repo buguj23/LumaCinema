@@ -817,7 +817,7 @@ pub fn compile_import(params: &Value) -> Result<CompiledImport, ValidationFailur
     };
 
     let doc = match params.get("document") {
-        Some(Value::Object(_)) => params.get("document").unwrap(),
+        Some(doc @ Value::Object(_)) => doc,
         Some(_) => {
             field_errors.push(FieldError::new(
                 "document",

@@ -414,23 +414,33 @@ pub fn should_bypass_proxy(url: &Url) -> bool {
     matches!(url.host(), Some(url::Host::Domain(d)) if is_lan_only_domain(d))
 }
 
+pub(crate) fn evaluate_ssrf_redirect(previous: &[Url], dest: &Url) -> Result<(), &'static str> {
+    if previous.len() >= 5 {
+        return Err("Too many HTTP redirects");
+    }
+    if !matches!(dest.scheme(), "http" | "https") {
+        return Err("Blocked redirect to unsupported URI scheme");
+    }
+    if let Some(origin) = previous.first() {
+        if origin.scheme() == "https" && dest.scheme() == "http" {
+            return Err("Blocked redirect: HTTPS-to-HTTP scheme downgrade");
+        }
+        if !is_private_or_loopback_host(origin) && is_private_or_loopback_host(dest) {
+            return Err("Blocked SSRF redirect to private or loopback address");
+        }
+        if origin.origin() != dest.origin() {
+            return Err("Blocked SSRF cross-origin redirect");
+        }
+    }
+    Ok(())
+}
+
 pub fn ssrf_safe_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("Too many HTTP redirects");
+        match evaluate_ssrf_redirect(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
         }
-        let dest = attempt.url();
-        if !matches!(dest.scheme(), "http" | "https") {
-            return attempt.error("Blocked redirect to unsupported URI scheme");
-        }
-        let origin_was_private = attempt
-            .previous()
-            .first()
-            .is_some_and(is_private_or_loopback_host);
-        if !origin_was_private && is_private_or_loopback_host(dest) {
-            return attempt.error("Blocked SSRF redirect to private or loopback address");
-        }
-        attempt.follow()
     })
 }
 
@@ -455,7 +465,7 @@ pub fn format_http_status_err(prefix: &str, status: reqwest::StatusCode) -> Stri
     }
 }
 
-fn shared_client() -> &'static reqwest::Client {
+pub fn shared_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
@@ -730,6 +740,158 @@ mod tests {
             0,
             "Canary listener must receive 0 requests on DNS-rebinding redirect"
         );
+        origin_srv.await.unwrap();
+        canary_srv.abort();
+    }
+
+    #[test]
+    fn ssrf_redirect_policy_blocks_cross_origin_and_https_downgrade_while_allowing_same_origin() {
+        let https_origin = Url::parse("https://api.opensubtitles.com/api/v1/subtitles").unwrap();
+
+        // Valid same-origin HTTPS redirects (including explicit default :443 port) are allowed.
+        for allowed in [
+            "https://api.opensubtitles.com/api/v2/subtitles",
+            "https://api.opensubtitles.com:443/api/v1/download",
+        ] {
+            let dest = Url::parse(allowed).unwrap();
+            assert!(
+                evaluate_ssrf_redirect(std::slice::from_ref(&https_origin), &dest).is_ok(),
+                "Expected same-origin HTTPS redirect to {allowed} to be allowed"
+            );
+        }
+
+        // HTTPS-to-HTTP scheme downgrade must be rejected even on the exact same host.
+        let downgrade = Url::parse("http://api.opensubtitles.com/api/v1/subtitles").unwrap();
+        let err = evaluate_ssrf_redirect(std::slice::from_ref(&https_origin), &downgrade)
+            .expect_err("HTTPS-to-HTTP downgrade must be rejected");
+        assert!(
+            err.contains("downgrade"),
+            "Expected downgrade error, got: {err}"
+        );
+
+        // Cross-origin host, port, and scheme changes must be rejected.
+        for cross_origin in [
+            "https://evil.example/steal-key",
+            "https://api.opensubtitles.com:8443/api/v1/subtitles",
+            "https://cdn.opensubtitles.com/file.srt",
+        ] {
+            let dest = Url::parse(cross_origin).unwrap();
+            let err = evaluate_ssrf_redirect(std::slice::from_ref(&https_origin), &dest)
+                .expect_err("Cross-origin redirect must be rejected");
+            assert!(
+                err.contains("cross-origin"),
+                "Expected cross-origin error for {cross_origin}, got: {err}"
+            );
+        }
+
+        // HTTP-to-HTTPS scheme change is also cross-origin and must be rejected.
+        let http_origin = Url::parse("http://plex.example:32400/library/sections").unwrap();
+        let https_dest = Url::parse("https://plex.example:32400/library/sections").unwrap();
+        assert!(
+            evaluate_ssrf_redirect(&[http_origin], &https_dest).is_err(),
+            "Scheme change across redirect must be rejected"
+        );
+
+        // Public-to-private SSRF hops must be rejected with SSRF error.
+        for private_dest in [
+            "https://127.0.0.1/admin",
+            "https://10.0.0.1/internal",
+            "https://[64:ff9b::127.0.0.1]/nat64",
+        ] {
+            let dest = Url::parse(private_dest).unwrap();
+            let err = evaluate_ssrf_redirect(std::slice::from_ref(&https_origin), &dest)
+                .expect_err("Public-to-private redirect must be rejected");
+            assert!(
+                err.contains("SSRF"),
+                "Expected SSRF error for {private_dest}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ssrf_redirect_policy_blocks_cross_origin_auth_header_leak_and_allows_same_origin() {
+        let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_port = canary.local_addr().unwrap().port();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = canary_hits.clone();
+        let canary_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = canary.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_srv = tokio::spawn(async move {
+            // 1) Cross-origin redirect (different port) carrying custom auth headers -> blocked
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{canary_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            // 2) Same-origin redirect -> allowed
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{origin_port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(ssrf_safe_redirect_policy())
+            .build()
+            .unwrap();
+
+        let err = client
+            .get(format!("http://127.0.0.1:{origin_port}/auth-check"))
+            .header("X-Plex-Token", "PLEX_SECRET_TOKEN_XYZ")
+            .header("Api-Key", "OS_SECRET_KEY_XYZ")
+            .send()
+            .await
+            .expect_err("Cross-origin redirect must be blocked before sending auth headers");
+        let sanitized = format_reqwest_error(err);
+        assert!(
+            sanitized.contains("cross-origin"),
+            "Expected cross-origin error, got: {sanitized}"
+        );
+        assert!(
+            !sanitized.contains("PLEX_SECRET_TOKEN_XYZ")
+                && !sanitized.contains("OS_SECRET_KEY_XYZ"),
+            "Sanitized error leaked credentials: {sanitized}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "Cross-origin canary must receive 0 hits"
+        );
+
+        let ok_resp = client
+            .get(format!("http://127.0.0.1:{origin_port}/same-origin"))
+            .header("X-Plex-Token", "PLEX_SECRET_TOKEN_XYZ")
+            .send()
+            .await
+            .expect("Same-origin redirect should succeed");
+        assert!(ok_resp.status().is_success());
+
         origin_srv.await.unwrap();
         canary_srv.abort();
     }
