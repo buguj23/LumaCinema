@@ -18,6 +18,8 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QProcess>
 #include <QGuiApplication>
 #include <QImage>
@@ -515,7 +517,6 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     m_mvtoolsAvailable = probeMvtoolsAvailable();
     m_rifeAvailable = probeRifeAvailable();
     m_nvofAvailable = probeNvofAvailable();
-    probeVapourSynthCapabilitiesAsync();
     refreshCustomShaders();
 }
 
@@ -3172,40 +3173,79 @@ bool MpvPlayerController::probeRifeAvailable() {
     return false;
 }
 
+namespace {
+QMutex g_nvofPathCacheMutex;
+bool g_nvofPathCached = false;
+QString g_nvofPathCachedEnvKey;
+QString g_nvofPathCachedResult;
+int g_nvofResolveScanCount = 0;
+} // namespace
+
+int MpvPlayerController::nvofResolveScanCountForTest() {
+    QMutexLocker lk(&g_nvofPathCacheMutex);
+    return g_nvofResolveScanCount;
+}
+
+void MpvPlayerController::clearNvofPluginPathCacheForTest() {
+    QMutexLocker lk(&g_nvofPathCacheMutex);
+    g_nvofPathCached = false;
+    g_nvofPathCachedEnvKey.clear();
+    g_nvofPathCachedResult.clear();
+    g_nvofResolveScanCount = 0;
+}
+
 QString MpvPlayerController::resolveNvofPluginPath() {
     // LNX-11: Single authoritative search order matching shaders/luma_nvof_interp.vpy:
     // 1. LUMA_NVOF_PLUGIN env override
     // 2. Same install prefix as executable (lib, lib64, and Debian/Ubuntu multiarch lib/<triplet>)
     // 3. System multiarch & standard fallbacks (never lets stale /usr/local hijack ~/.local or /usr!)
     const QString envPlugin = qEnvironmentVariable("LUMA_NVOF_PLUGIN").trimmed();
-    if (!envPlugin.isEmpty() && QFileInfo(envPlugin).isFile()) {
-        return QFileInfo(envPlugin).canonicalFilePath();
-    }
-    const QString appDir = QCoreApplication::applicationDirPath();
-    QStringList candidates;
-    candidates << appDir + QStringLiteral("/libluma_nvof.so")
-               << appDir + QStringLiteral("/../lib/lumacinema/libluma_nvof.so")
-               << appDir + QStringLiteral("/../lib64/lumacinema/libluma_nvof.so");
-    const QDir prefixLib(appDir + QStringLiteral("/../lib"));
-    for (const QString &multi : prefixLib.entryList({QStringLiteral("*-linux-*")}, QDir::Dirs)) {
-        candidates << prefixLib.filePath(multi + QStringLiteral("/lumacinema/libluma_nvof.so"));
-    }
-    const QDir usrLib(QStringLiteral("/usr/lib"));
-    for (const QString &multi : usrLib.entryList({QStringLiteral("*-linux-*")}, QDir::Dirs)) {
-        candidates << usrLib.filePath(multi + QStringLiteral("/lumacinema/libluma_nvof.so"));
-    }
-    candidates << QStringLiteral("/usr/lib/lumacinema/libluma_nvof.so")
-               << QStringLiteral("/usr/lib64/lumacinema/libluma_nvof.so")
-               << QStringLiteral("/usr/local/lib/lumacinema/libluma_nvof.so")
-               << QStringLiteral("/usr/lib/vapoursynth/libluma_nvof.so")
-               << QStringLiteral("/usr/lib64/vapoursynth/libluma_nvof.so")
-               << QStringLiteral("/usr/local/lib/vapoursynth/libluma_nvof.so");
-    for (const QString &p : candidates) {
-        if (!p.isEmpty() && QFileInfo(p).isFile()) {
-            return QFileInfo(p).canonicalFilePath();
+    {
+        QMutexLocker lk(&g_nvofPathCacheMutex);
+        if (g_nvofPathCached && g_nvofPathCachedEnvKey == envPlugin) {
+            return g_nvofPathCachedResult;
         }
     }
-    return {};
+
+    QString resolved;
+    if (!envPlugin.isEmpty() && QFileInfo(envPlugin).isFile()) {
+        resolved = QFileInfo(envPlugin).canonicalFilePath();
+    } else {
+        const QString appDir = QCoreApplication::applicationDirPath();
+        QStringList candidates;
+        candidates << appDir + QStringLiteral("/libluma_nvof.so")
+                   << appDir + QStringLiteral("/../lib/lumacinema/libluma_nvof.so")
+                   << appDir + QStringLiteral("/../lib64/lumacinema/libluma_nvof.so");
+        const QDir prefixLib(appDir + QStringLiteral("/../lib"));
+        for (const QString &multi : prefixLib.entryList({QStringLiteral("*-linux-*")}, QDir::Dirs)) {
+            candidates << prefixLib.filePath(multi + QStringLiteral("/lumacinema/libluma_nvof.so"));
+        }
+        const QDir usrLib(QStringLiteral("/usr/lib"));
+        for (const QString &multi : usrLib.entryList({QStringLiteral("*-linux-*")}, QDir::Dirs)) {
+            candidates << usrLib.filePath(multi + QStringLiteral("/lumacinema/libluma_nvof.so"));
+        }
+        candidates << QStringLiteral("/usr/lib/lumacinema/libluma_nvof.so")
+                   << QStringLiteral("/usr/lib64/lumacinema/libluma_nvof.so")
+                   << QStringLiteral("/usr/local/lib/lumacinema/libluma_nvof.so")
+                   << QStringLiteral("/usr/lib/vapoursynth/libluma_nvof.so")
+                   << QStringLiteral("/usr/lib64/vapoursynth/libluma_nvof.so")
+                   << QStringLiteral("/usr/local/lib/vapoursynth/libluma_nvof.so");
+        for (const QString &p : candidates) {
+            if (!p.isEmpty() && QFileInfo(p).isFile()) {
+                resolved = QFileInfo(p).canonicalFilePath();
+                break;
+            }
+        }
+    }
+
+    {
+        QMutexLocker lk(&g_nvofPathCacheMutex);
+        g_nvofPathCached = true;
+        g_nvofPathCachedEnvKey = envPlugin;
+        g_nvofPathCachedResult = resolved;
+        ++g_nvofResolveScanCount;
+    }
+    return resolved;
 }
 
 bool MpvPlayerController::probeNvofAvailable() const {
@@ -3222,19 +3262,42 @@ bool MpvPlayerController::probeNvofAvailable() const {
     return true;
 }
 
+void MpvPlayerController::ensureVapourSynthProbed() {
+    probeVapourSynthCapabilitiesAsync();
+}
+
 void MpvPlayerController::probeVapourSynthCapabilitiesAsync() {
+    if (!m_vsProbeState) return;
+    int expected = 0;
+    if (!m_vsProbeState->compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        return;
+    }
+
     // LNX-10: Verify in an isolated background subprocess that:
     // 1. mpv actually has the `vapoursynth` video filter compiled in (Debian/Ubuntu official mpv does NOT!)
     // 2. VapourSynth plugins load cleanly without broken shared-lib ABI (e.g. missing libLLVM.so.x)
     const QString vspipe = QStandardPaths::findExecutable(QStringLiteral("vspipe"));
-    if (vspipe.isEmpty()) return;
+    if (vspipe.isEmpty()) {
+        m_vsProbeState->store(2, std::memory_order_release);
+        return;
+    }
 
     const QString nvofSo = resolveNvofPluginPath();
     const bool rifeFast = m_rifeAvailable;
     const bool nvofFast = m_nvofAvailable;
     auto emitter = m_emitter;
+    auto probeState = m_vsProbeState;
 
-    std::thread([emitter, nvofSo, rifeFast, nvofFast]() {
+    std::thread([emitter, probeState, nvofSo, rifeFast, nvofFast]() {
+        struct DoneGuard {
+            std::shared_ptr<std::atomic<int>> state;
+            ~DoneGuard() {
+                if (state) {
+                    state->store(2, std::memory_order_release);
+                }
+            }
+        } doneGuard{probeState};
+
         bool mpvHasVs = true;
         const QString mpvBin = QStandardPaths::findExecutable(QStringLiteral("mpv"));
         if (!mpvBin.isEmpty()) {
@@ -3803,6 +3866,9 @@ void MpvPlayerController::setInterpolationMode(const QString &mode) {
         && norm != QStringLiteral("mvtools") && norm != QStringLiteral("rife")
         && norm != QStringLiteral("nvof")) {
         norm = QStringLiteral("off");
+    }
+    if (norm == QStringLiteral("mvtools") || norm == QStringLiteral("rife") || norm == QStringLiteral("nvof")) {
+        ensureVapourSynthProbed();
     }
     if (norm == QStringLiteral("rife") && !m_rifeAvailable) {
         showOsd(QStringLiteral("未检测到 RIFE 运行时，已回退原生防抖动"));

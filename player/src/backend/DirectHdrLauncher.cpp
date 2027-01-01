@@ -5,6 +5,7 @@
 
 #include <QCoreApplication>
 #include <QDebug>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -18,6 +19,7 @@
 #include <QThreadPool>
 #include <QTimer>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 #ifdef Q_OS_UNIX
@@ -29,12 +31,20 @@
 namespace luma {
 
 namespace {
+constexpr qint64 kDefaultNegativeMpvProbeTtlMs = 30000;
+constexpr qint64 kSyncIpcReadBudgetMs = 25;
+constexpr qint64 kSyncIpcWriteBudgetMs = 15;
+constexpr qint64 kSyncTerminateBudgetMs = 250;
+constexpr qint64 kSyncKillBudgetMs = 100;
+
 QMutex g_mpvProbeMutex;
 QString g_cachedHealthyMpv;
 QString g_cachedMpvDiag;
 DirectHdrLauncher::MpvVersion g_cachedMpvVersion;
-std::atomic<bool> g_mpvProbeStarted{false};
-std::atomic<bool> g_mpvProbeDone{false};
+std::chrono::steady_clock::time_point g_mpvProbeTimestamp{};
+bool g_mpvProbeDone = false;
+qint64 g_negativeMpvProbeTtlMs = kDefaultNegativeMpvProbeTtlMs;
+DirectHdrLauncher::MpvProbeFn g_mpvProbeFnForTest;
 
 QString probeMpvCandidatesSync(QString *diagOut, DirectHdrLauncher::MpvVersion *verOut = nullptr) {
     QStringList candidates;
@@ -70,6 +80,59 @@ QString probeMpvCandidatesSync(QString *diagOut, DirectHdrLauncher::MpvVersion *
     }
     return {};
 }
+
+QString runMpvProbe(QString *diagOut, DirectHdrLauncher::MpvVersion *verOut) {
+    DirectHdrLauncher::MpvProbeFn testFn;
+    {
+        QMutexLocker lk(&g_mpvProbeMutex);
+        testFn = g_mpvProbeFnForTest;
+    }
+    if (testFn) {
+        return testFn(diagOut, verOut);
+    }
+    return probeMpvCandidatesSync(diagOut, verOut);
+}
+
+bool tryGetCachedMpvBinary(QString *binOut, QString *diagOut, DirectHdrLauncher::MpvVersion *verOut) {
+    QMutexLocker lk(&g_mpvProbeMutex);
+    if (!g_mpvProbeDone) {
+        return false;
+    }
+    if (!g_cachedHealthyMpv.isEmpty()) {
+        if (QFileInfo::exists(g_cachedHealthyMpv)) {
+            if (binOut) *binOut = g_cachedHealthyMpv;
+            if (verOut) *verOut = g_cachedMpvVersion;
+            return true;
+        }
+        g_mpvProbeDone = false;
+        g_cachedHealthyMpv.clear();
+        return false;
+    }
+    const auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - g_mpvProbeTimestamp)
+                           .count();
+    if (ageMs >= 0 && ageMs < g_negativeMpvProbeTtlMs) {
+        if (binOut) binOut->clear();
+        if (diagOut) {
+            *diagOut = g_cachedMpvDiag.isEmpty()
+                           ? QStringLiteral("未找到可用的 mpv 可执行文件")
+                           : g_cachedMpvDiag;
+        }
+        if (verOut) *verOut = {};
+        return true;
+    }
+    g_mpvProbeDone = false;
+    return false;
+}
+
+void recordMpvProbeResult(const QString &found, const QString &diag, DirectHdrLauncher::MpvVersion ver) {
+    QMutexLocker lk(&g_mpvProbeMutex);
+    g_cachedHealthyMpv = found;
+    g_cachedMpvDiag = diag;
+    g_cachedMpvVersion = ver;
+    g_mpvProbeTimestamp = std::chrono::steady_clock::now();
+    g_mpvProbeDone = true;
+}
 } // namespace
 
 DirectHdrLauncher::DirectHdrLauncher(QObject *parent)
@@ -77,9 +140,6 @@ DirectHdrLauncher::DirectHdrLauncher(QObject *parent)
     m_ipcConnectTimer = new QTimer(this);
     m_ipcConnectTimer->setInterval(120);
     connect(m_ipcConnectTimer, &QTimer::timeout, this, &DirectHdrLauncher::ensureIpcConnected);
-
-    // Warm the mpv binary probe off the GUI thread right on startup!
-    prewarmMpvBinaryAsync();
 }
 
 DirectHdrLauncher::~DirectHdrLauncher() {
@@ -87,22 +147,31 @@ DirectHdrLauncher::~DirectHdrLauncher() {
     stop(true);
 }
 
-void DirectHdrLauncher::prewarmMpvBinaryAsync() {
-    if (g_mpvProbeStarted.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-    QThreadPool::globalInstance()->start([]() {
-        QString diag;
-        DirectHdrLauncher::MpvVersion ver;
-        const QString found = probeMpvCandidatesSync(&diag, &ver);
-        {
-            QMutexLocker lk(&g_mpvProbeMutex);
-            g_cachedHealthyMpv = found;
-            g_cachedMpvDiag = diag;
-            g_cachedMpvVersion = ver;
-        }
-        g_mpvProbeDone.store(true, std::memory_order_release);
-    });
+void DirectHdrLauncher::clearMpvProbeCache() {
+    QMutexLocker lk(&g_mpvProbeMutex);
+    g_mpvProbeDone = false;
+    g_cachedHealthyMpv.clear();
+    g_cachedMpvDiag.clear();
+    g_cachedMpvVersion = {};
+    g_mpvProbeTimestamp = {};
+}
+
+void DirectHdrLauncher::setMpvProbeFnForTest(MpvProbeFn fn) {
+    QMutexLocker lk(&g_mpvProbeMutex);
+    g_mpvProbeFnForTest = std::move(fn);
+}
+
+void DirectHdrLauncher::setNegativeMpvProbeTtlMsForTest(qint64 ttlMs) {
+    QMutexLocker lk(&g_mpvProbeMutex);
+    g_negativeMpvProbeTtlMs = ttlMs >= 0 ? ttlMs : kDefaultNegativeMpvProbeTtlMs;
+}
+
+QString DirectHdrLauncher::findWorkingMpvBinaryForTest(QString *diagOut, MpvVersion *versionOut) {
+    return findWorkingMpvBinary(diagOut, versionOut);
+}
+
+void DirectHdrLauncher::attachProcessForTest(QProcess *proc) {
+    m_proc = proc;
 }
 
 QString DirectHdrLauncher::sanitizeHeaderValue(const QString &raw) {
@@ -139,24 +208,19 @@ bool DirectHdrLauncher::writePrivateFile0600(const QString &path, const QByteArr
 }
 
 QString DirectHdrLauncher::findWorkingMpvBinary(QString *diagOut, MpvVersion *versionOut) {
-    if (g_mpvProbeDone.load(std::memory_order_acquire)) {
-        QMutexLocker lk(&g_mpvProbeMutex);
-        if (!g_cachedHealthyMpv.isEmpty() && QFileInfo::exists(g_cachedHealthyMpv)) {
-            if (versionOut) *versionOut = g_cachedMpvVersion;
-            return g_cachedHealthyMpv;
-        }
-        if (diagOut && !g_cachedMpvDiag.isEmpty()) {
-            *diagOut = g_cachedMpvDiag;
-        }
+    QString cachedBin;
+    if (tryGetCachedMpvBinary(&cachedBin, diagOut, versionOut)) {
+        return cachedBin;
     }
+    QString diag;
     MpvVersion ver;
-    const QString found = probeMpvCandidatesSync(diagOut, &ver);
-    if (!found.isEmpty()) {
-        QMutexLocker lk(&g_mpvProbeMutex);
-        g_cachedHealthyMpv = found;
-        g_cachedMpvVersion = ver;
-        g_mpvProbeDone.store(true, std::memory_order_release);
-        if (versionOut) *versionOut = ver;
+    const QString found = runMpvProbe(&diag, &ver);
+    recordMpvProbeResult(found, diag, ver);
+    if (diagOut && !diag.isEmpty()) {
+        *diagOut = diag;
+    }
+    if (versionOut && !found.isEmpty()) {
+        *versionOut = ver;
     }
     return found;
 }
@@ -186,21 +250,57 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &rawParams, QString *
         emit lowVramWarning(vramDecision.warningMessage);
     }
 
+    const uint64_t gen = ++m_launchGen;
+
+    QString mpvBin;
     QString probeDiag;
     MpvVersion mpvVer;
-    const QString mpvBin = findWorkingMpvBinary(&probeDiag, &mpvVer);
-    if (mpvBin.isEmpty()) {
-        const QString msg = QStringLiteral("Cinema Direct HDR 启动失败：%1").arg(probeDiag);
-        if (errorOut) *errorOut = msg;
-        emit processError(msg);
-        emit fallbackToEmbeddedRequested(msg);
-        return false;
+    if (tryGetCachedMpvBinary(&mpvBin, &probeDiag, &mpvVer)) {
+        if (mpvBin.isEmpty()) {
+            const QString msg = QStringLiteral("Cinema Direct HDR 启动失败：%1").arg(probeDiag);
+            if (errorOut) *errorOut = msg;
+            emit processError(msg);
+            emit fallbackToEmbeddedRequested(msg);
+            return false;
+        }
+        return finishLaunchWithMpv(gen, p, mpvBin, mpvVer, errorOut);
     }
 
+    // Probe mpv off the UI thread so launch() never stalls on synchronous QProcess::waitForFinished.
+    auto emitter = m_emitter;
+    QThreadPool::globalInstance()->start([emitter, gen, p]() {
+        QString diag;
+        MpvVersion ver;
+        const QString found = runMpvProbe(&diag, &ver);
+        recordMpvProbeResult(found, diag, ver);
+        emitter->post([gen, p, found, diag, ver](DirectHdrLauncher *self) {
+            if (self->m_launchGen != gen) {
+                return;
+            }
+            if (found.isEmpty()) {
+                const QString effectiveDiag = diag.isEmpty()
+                                                  ? QStringLiteral("未找到可用的 mpv 可执行文件")
+                                                  : diag;
+                const QString msg = QStringLiteral("Cinema Direct HDR 启动失败：%1").arg(effectiveDiag);
+                emit self->processError(msg);
+                emit self->fallbackToEmbeddedRequested(msg);
+                return;
+            }
+            self->finishLaunchWithMpv(gen, p, found, ver, nullptr);
+        });
+    });
+    return true;
+}
+
+bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
+                                            const DirectHdrLaunchParams &p,
+                                            const QString &mpvBin,
+                                            MpvVersion mpvVer,
+                                            QString *errorOut) {
+    Q_UNUSED(errorOut);
     const bool isWayland = QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
     const QString runtimeDir = UrlSanitizer::privateRuntimeDir();
     const qint64 pid = QCoreApplication::applicationPid();
-    const uint64_t gen = ++m_launchGen;
     m_ipcPath = runtimeDir + QStringLiteral("/lumacinema-direct-%1-%2.sock").arg(pid).arg(gen);
     QFile::remove(m_ipcPath);
 
@@ -295,6 +395,7 @@ bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &rawParams, QString *
 
     connect(m_proc, &QProcess::errorOccurred, this, [this, mpvBin](QProcess::ProcessError err) {
         if (err == QProcess::FailedToStart) {
+            clearMpvProbeCache();
             m_ipcConnectTimer->stop();
             resetIpcSocket();
             cleanupTempFiles();
@@ -520,13 +621,16 @@ void DirectHdrLauncher::onIpcReadyRead() {
 }
 
 void DirectHdrLauncher::stop(bool waitSynchronously) {
+    ++m_launchGen;
     m_ipcConnectTimer->stop();
     if (m_proc) {
         if (waitSynchronously) {
+            QElapsedTimer deadline;
+            deadline.start();
             if (m_ipcSock && m_ipcSock->state() == QLocalSocket::ConnectedState) {
                 m_ipcSock->write("{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n");
                 m_ipcSock->flush();
-                if (m_ipcSock->waitForReadyRead(60)) {
+                if (m_ipcSock->waitForReadyRead(static_cast<int>(kSyncIpcReadBudgetMs))) {
                     while (m_ipcSock->canReadLine()) {
                         const QJsonObject obj = QJsonDocument::fromJson(m_ipcSock->readLine()).object();
                         if (obj.value(QStringLiteral("request_id")).toInt() == 1) {
@@ -537,14 +641,15 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
                 }
                 m_ipcSock->write("{\"command\":[\"quit\"]}\n");
                 m_ipcSock->flush();
-                m_ipcSock->waitForBytesWritten(30);
+                m_ipcSock->waitForBytesWritten(static_cast<int>(kSyncIpcWriteBudgetMs));
             }
             resetIpcSocket();
             m_proc->disconnect(this);
             m_proc->terminate();
-            if (!m_proc->waitForFinished(800)) {
+            const qint64 remainingTerminateMs = std::max<qint64>(1, kSyncTerminateBudgetMs - deadline.elapsed());
+            if (!m_proc->waitForFinished(static_cast<int>(remainingTerminateMs))) {
                 m_proc->kill();
-                m_proc->waitForFinished(300);
+                m_proc->waitForFinished(static_cast<int>(kSyncKillBudgetMs));
             }
             m_proc->deleteLater();
             m_proc = nullptr;

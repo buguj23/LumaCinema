@@ -33,6 +33,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QTimer>
 #include <chrono>
 #include <cmath>
@@ -3746,6 +3747,238 @@ void testHubClientWatchdogIdleAndTrafficReset() {
            "HubClient::setBackgroundIdle(false) triggers one immediate liveness hub.ping on resume");
 }
 
+void testDirectHdrDeferredProbeNegativeCacheAndAsyncLaunch() {
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 2000) -> bool {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return pred();
+    };
+
+    struct ProbeTestGuard {
+        ~ProbeTestGuard() {
+            DirectHdrLauncher::setMpvProbeFnForTest({});
+            DirectHdrLauncher::setNegativeMpvProbeTtlMsForTest(30000);
+            DirectHdrLauncher::clearMpvProbeCache();
+        }
+    } guard;
+
+    std::atomic<int> probeCalls{0};
+    DirectHdrLauncher::clearMpvProbeCache();
+    DirectHdrLauncher::setNegativeMpvProbeTtlMsForTest(30000);
+    DirectHdrLauncher::setMpvProbeFnForTest([&](QString *diagOut, DirectHdrLauncher::MpvVersion *) -> QString {
+        probeCalls.fetch_add(1, std::memory_order_relaxed);
+        if (diagOut) *diagOut = QStringLiteral("mock mpv missing");
+        return {};
+    });
+
+    // 1. Construction must NOT spawn any mpv probe
+    {
+        DirectHdrLauncher launcher;
+        QElapsedTimer settle;
+        settle.start();
+        while (settle.elapsed() < 80) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        expect(probeCalls.load(std::memory_order_relaxed) == 0,
+               "DirectHdrLauncher construction spawns zero eager mpv probes");
+    }
+
+    // 2. Negative mpv probe results are cached within TTL, cleared on explicit retry, and expire after TTL
+    {
+        QString diag1;
+        const QString bin1 = DirectHdrLauncher::findWorkingMpvBinaryForTest(&diag1);
+        expect(bin1.isEmpty() && diag1 == QStringLiteral("mock mpv missing") && probeCalls.load() == 1,
+               "First missing mpv probe runs once and reports diagnostic");
+
+        QString diag2;
+        const QString bin2 = DirectHdrLauncher::findWorkingMpvBinaryForTest(&diag2);
+        expect(bin2.isEmpty() && diag2 == QStringLiteral("mock mpv missing") && probeCalls.load() == 1,
+               "Second probe within TTL returns cached negative result without re-probing");
+
+        DirectHdrLauncher::clearMpvProbeCache();
+        QString diag3;
+        const QString bin3 = DirectHdrLauncher::findWorkingMpvBinaryForTest(&diag3);
+        expect(bin3.isEmpty() && probeCalls.load() == 2,
+               "Explicit clearMpvProbeCache() allows immediate retry probe");
+
+        DirectHdrLauncher::setNegativeMpvProbeTtlMsForTest(40);
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        QString diag4;
+        const QString bin4 = DirectHdrLauncher::findWorkingMpvBinaryForTest(&diag4);
+        expect(bin4.isEmpty() && probeCalls.load() == 3,
+               "Expired negative mpv probe cache entry triggers a fresh probe after TTL");
+    }
+
+    // 3. Async Direct HDR launch probes off UI thread and emits fallbackToEmbeddedRequested when mpv is absent
+    {
+        DirectHdrLauncher::clearMpvProbeCache();
+        DirectHdrLauncher::setNegativeMpvProbeTtlMsForTest(30000);
+        probeCalls.store(0);
+        std::atomic<bool> probedOffUiThread{false};
+        const QThread *uiThread = QThread::currentThread();
+        DirectHdrLauncher::setMpvProbeFnForTest([&](QString *diagOut, DirectHdrLauncher::MpvVersion *) -> QString {
+            probeCalls.fetch_add(1, std::memory_order_relaxed);
+            probedOffUiThread.store(QThread::currentThread() != uiThread, std::memory_order_relaxed);
+            if (diagOut) *diagOut = QStringLiteral("mpv absent in async launch");
+            return {};
+        });
+
+        DirectHdrLauncher launcher;
+        QString fallbackReason;
+        QString errorMsg;
+        QObject::connect(&launcher, &DirectHdrLauncher::fallbackToEmbeddedRequested, &launcher,
+                         [&](const QString &reason) { fallbackReason = reason; });
+        QObject::connect(&launcher, &DirectHdrLauncher::processError, &launcher,
+                         [&](const QString &msg) { errorMsg = msg; });
+
+        DirectHdrLaunchParams params;
+        params.mediaPath = QStringLiteral("/tmp/test-direct-hdr-missing-mpv.mkv");
+        params.mediaTitle = QStringLiteral("Test Film");
+        const bool started = launcher.launch(params);
+        expect(started, "Uncached DirectHdrLauncher::launch() returns immediately while async probe runs");
+        expect(waitUntil([&]() { return !fallbackReason.isEmpty(); }),
+               "Async DirectHdrLauncher::launch() emits fallbackToEmbeddedRequested when mpv is absent");
+        expect(probedOffUiThread.load(std::memory_order_relaxed),
+               "Uncached DirectHdrLauncher::launch() runs mpv probe off the Qt UI thread");
+        expect(fallbackReason.contains(QStringLiteral("mpv absent in async launch"))
+                   && !errorMsg.isEmpty()
+                   && probeCalls.load() == 1,
+               "Async launch failure surfaces probe diagnostic and caches negative result");
+
+        // Immediate second launch hits negative cache synchronously without re-probing
+        QString cachedFallback;
+        QString cachedErr;
+        QObject::connect(&launcher, &DirectHdrLauncher::fallbackToEmbeddedRequested, &launcher,
+                         [&](const QString &reason) { cachedFallback = reason; });
+        const bool secondStarted = launcher.launch(params, &cachedErr);
+        expect(!secondStarted && !cachedFallback.isEmpty() && !cachedErr.isEmpty() && probeCalls.load() == 1,
+               "Subsequent DirectHdrLauncher::launch() hits negative cache immediately without re-probing");
+    }
+
+    // 4. Stale generation guard discards in-flight async probe completion if stop() arrives while probing
+    {
+        DirectHdrLauncher::clearMpvProbeCache();
+        probeCalls.store(0);
+        std::atomic<bool> probeEntered{false};
+        std::atomic<bool> releaseProbe{false};
+        DirectHdrLauncher::setMpvProbeFnForTest([&](QString *diagOut, DirectHdrLauncher::MpvVersion *) -> QString {
+            probeCalls.fetch_add(1, std::memory_order_relaxed);
+            probeEntered.store(true, std::memory_order_release);
+            QElapsedTimer w;
+            w.start();
+            while (!releaseProbe.load(std::memory_order_acquire) && w.elapsed() < 2000) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (diagOut) *diagOut = QStringLiteral("stale probe result");
+            return {};
+        });
+
+        DirectHdrLauncher launcher;
+        int fallbackCount = 0;
+        QObject::connect(&launcher, &DirectHdrLauncher::fallbackToEmbeddedRequested, &launcher,
+                         [&](const QString &) { ++fallbackCount; });
+
+        DirectHdrLaunchParams params;
+        params.mediaPath = QStringLiteral("/tmp/test-direct-hdr-stale-gen.mkv");
+        launcher.launch(params);
+        expect(waitUntil([&]() { return probeEntered.load(std::memory_order_acquire); }),
+               "Async probe started on worker thread before stop() cancels generation");
+
+        // Cancel via stop() while probe is still in flight
+        launcher.stop(false);
+        releaseProbe.store(true, std::memory_order_release);
+
+        QElapsedTimer settle;
+        settle.start();
+        while (settle.elapsed() < 120) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        expect(fallbackCount == 0 && !launcher.isActive(),
+               "Stale async mpv probe completion is discarded cleanly after stop() increments m_launchGen");
+    }
+}
+
+void testBoundedSynchronousTeardown() {
+    auto spawnTermIgnoringChild = [](QObject *parent) -> QProcess * {
+        auto *proc = new QProcess(parent);
+        proc->start(QStringLiteral("/bin/sh"),
+                    {QStringLiteral("-c"), QStringLiteral("trap '' TERM; echo READY; sleep 30")});
+        if (!proc->waitForStarted(2000)) {
+            delete proc;
+            return nullptr;
+        }
+        proc->waitForReadyRead(2000);
+        return proc;
+    };
+
+    // 1. DirectHdrLauncher::stop(true) escalates to kill() within bounded deadline
+    {
+        DirectHdrLauncher launcher;
+        QProcess *stubborn = spawnTermIgnoringChild(&launcher);
+        expect(stubborn != nullptr, "Spawned SIGTERM-ignoring child process for DirectHdrLauncher teardown test");
+        if (stubborn) {
+            launcher.attachProcessForTest(stubborn);
+            QElapsedTimer timer;
+            timer.start();
+            launcher.stop(true);
+            const qint64 elapsedMs = timer.elapsed();
+            expect(stubborn->state() == QProcess::NotRunning && elapsedMs < 650,
+                   "DirectHdrLauncher::stop(true) reaps SIGTERM-ignoring child within bounded deadline (<650 ms)");
+        }
+    }
+
+    // 2. CamillaDspManager::stop(true) signals terminate() on all tracked children and waits against one shared deadline
+    {
+        QTemporaryDir tmpDir;
+        expect(tmpDir.isValid(), "Temporary directory created for CamillaDspManager bounded teardown configs");
+
+        CamillaDspManager mgr;
+        QList<QPointer<QProcess>> children;
+        QStringList cfgPaths;
+        for (int i = 0; i < 3; ++i) {
+            QProcess *child = spawnTermIgnoringChild(&mgr);
+            if (!child) continue;
+            const QString cfgPath = tmpDir.filePath(QStringLiteral("camilla-teardown-%1.yml").arg(i));
+            QFile f(cfgPath);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                f.write("test: true\n");
+                f.close();
+            }
+            mgr.attachStoppingProcessForTest(child, cfgPath);
+            children.append(QPointer<QProcess>(child));
+            cfgPaths.append(cfgPath);
+        }
+        expect(children.size() == 3,
+               "Spawned 3 SIGTERM-ignoring tracked children for CamillaDspManager shared-deadline teardown test");
+
+        QElapsedTimer timer;
+        timer.start();
+        mgr.stop(true);
+        const qint64 elapsedMs = timer.elapsed();
+
+        bool allReaped = true;
+        for (const auto &cp : children) {
+            if (cp && cp->state() != QProcess::NotRunning) {
+                allReaped = false;
+            }
+        }
+        bool allConfigsRemoved = true;
+        for (const QString &cfg : cfgPaths) {
+            if (QFileInfo::exists(cfg)) {
+                allConfigsRemoved = false;
+            }
+        }
+        expect(allReaped && allConfigsRemoved && elapsedMs < 750,
+               "CamillaDspManager::stop(true) reaps 3 SIGTERM-ignoring children against one shared deadline (<750 ms) and cleans configs");
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -3782,5 +4015,7 @@ int main(int argc, char *argv[]) {
     testQueueShuffleTraversalPolicy();
     testCamillaDspTimerGating();
     testHubClientWatchdogIdleAndTrafficReset();
+    testDirectHdrDeferredProbeNegativeCacheAndAsyncLaunch();
+    testBoundedSynchronousTeardown();
     return g_failures == 0 ? 0 : 1;
 }

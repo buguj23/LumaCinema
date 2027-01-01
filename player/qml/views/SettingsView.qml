@@ -32,15 +32,25 @@ Item {
         if (activeSection === "audio" || showAudio) {
             PipeWire.ensureAudioSubsystemInitialized()
         }
+        if (activeSection === "playback" || showPlayback || activeSection === "library" || showHardware) {
+            Player.ensureVapourSynthProbed()
+        }
     }
 
     onActiveSectionChanged: {
+        if (activeSection === "playback") {
+            Player.ensureVapourSynthProbed()
+        }
         if (activeSection === "library") {
             Vulkan.ensureInitialized()
+            Player.ensureVapourSynthProbed()
             Hub.refreshCacheStats()
         }
         if (activeSection === "audio") PipeWire.ensureAudioSubsystemInitialized()
         if (activeSection === "ai") Hub.refreshMcpInfo()
+    }
+    onShowPlaybackChanged: {
+        if (showPlayback) Player.ensureVapourSynthProbed()
     }
     onShowAudioChanged: {
         if (showAudio) PipeWire.ensureAudioSubsystemInitialized()
@@ -48,6 +58,7 @@ Item {
     onShowHardwareChanged: {
         if (showHardware) {
             Vulkan.ensureInitialized()
+            Player.ensureVapourSynthProbed()
             Hub.refreshCacheStats()
         }
     }

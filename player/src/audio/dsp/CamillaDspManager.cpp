@@ -1441,66 +1441,101 @@ void CamillaDspManager::stop(bool waitSynchronously) {
     }
     resetWebSocket();
 
-    if (m_proc) {
-        if (waitSynchronously) {
-            m_proc->disconnect(this);
-            m_proc->terminate();
-            if (!m_proc->waitForFinished(600)) {
-                m_proc->kill();
-                m_proc->waitForFinished(250);
-            }
-            m_proc->deleteLater();
-            m_proc = nullptr;
-            cleanupConfigFile();
-        } else {
-            QProcess *proc = m_proc;
-            m_proc->disconnect(this);
-            m_proc = nullptr;
-            const QString oldCfg = m_status.configPath;
-            m_status.configPath.clear();
-
-            // Track detached stopping process so stop(true) / ~CamillaDspManager() reaps it
-            // cleanly with zero orphan processes or leaked 0600 YAML files!
-            m_stoppingProcs.append(StoppingProcess{QPointer<QProcess>(proc), oldCfg});
-            proc->terminate();
-            connect(proc, &QProcess::finished, this, [this, proc, oldCfg]() {
-                if (!oldCfg.isEmpty()) QFile::remove(oldCfg);
-                m_stoppingProcs.erase(
-                    std::remove_if(m_stoppingProcs.begin(), m_stoppingProcs.end(),
-                                   [proc](const StoppingProcess &sp) { return sp.proc == proc || sp.proc.isNull(); }),
-                    m_stoppingProcs.end());
-                proc->deleteLater();
-            });
-            QTimer::singleShot(900, proc, [proc]() {
-                if (proc->state() != QProcess::NotRunning) {
-                    proc->kill();
-                }
-            });
-        }
-    } else {
-        cleanupConfigFile();
-    }
-
     if (waitSynchronously) {
-        // Reap any previously detached non-blocking stop() children synchronously on teardown!
+        QList<QProcess *> toReap;
+        QStringList configsToRemove;
+        if (m_proc) {
+            m_proc->disconnect(this);
+            toReap.append(m_proc);
+            m_proc = nullptr;
+        }
         const auto pending = m_stoppingProcs;
         m_stoppingProcs.clear();
         for (const auto &sp : pending) {
             if (QProcess *p = sp.proc.data()) {
                 p->disconnect(this);
-                if (p->state() != QProcess::NotRunning) {
-                    p->terminate();
-                    if (!p->waitForFinished(400)) {
-                        p->kill();
-                        p->waitForFinished(200);
-                    }
+                if (!toReap.contains(p)) {
+                    toReap.append(p);
                 }
-                p->deleteLater();
             }
             if (!sp.configPath.isEmpty()) {
-                QFile::remove(sp.configPath);
+                configsToRemove.append(sp.configPath);
             }
         }
+
+        // Signal terminate() on all tracked children up front, then wait against one shared deadline.
+        for (QProcess *p : toReap) {
+            if (p->state() != QProcess::NotRunning) {
+                p->terminate();
+            }
+        }
+
+        constexpr qint64 kSharedTerminateBudgetMs = 250;
+        constexpr qint64 kSharedKillBudgetMs = 150;
+        QElapsedTimer terminateDeadline;
+        terminateDeadline.start();
+        for (QProcess *p : toReap) {
+            if (p->state() != QProcess::NotRunning) {
+                const qint64 remaining = kSharedTerminateBudgetMs - terminateDeadline.elapsed();
+                if (remaining > 0) {
+                    p->waitForFinished(static_cast<int>(remaining));
+                }
+            }
+        }
+
+        bool anyAlive = false;
+        for (QProcess *p : toReap) {
+            if (p->state() != QProcess::NotRunning) {
+                p->kill();
+                anyAlive = true;
+            }
+        }
+        if (anyAlive) {
+            QElapsedTimer killDeadline;
+            killDeadline.start();
+            for (QProcess *p : toReap) {
+                if (p->state() != QProcess::NotRunning) {
+                    const qint64 remaining = kSharedKillBudgetMs - killDeadline.elapsed();
+                    if (remaining > 0) {
+                        p->waitForFinished(static_cast<int>(remaining));
+                    }
+                }
+            }
+        }
+
+        for (QProcess *p : toReap) {
+            p->deleteLater();
+        }
+        cleanupConfigFile();
+        for (const QString &cfg : configsToRemove) {
+            QFile::remove(cfg);
+        }
+    } else if (m_proc) {
+        QProcess *proc = m_proc;
+        m_proc->disconnect(this);
+        m_proc = nullptr;
+        const QString oldCfg = m_status.configPath;
+        m_status.configPath.clear();
+
+        // Track detached stopping process so stop(true) / ~CamillaDspManager() reaps it
+        // cleanly with zero orphan processes or leaked 0600 YAML files!
+        m_stoppingProcs.append(StoppingProcess{QPointer<QProcess>(proc), oldCfg});
+        proc->terminate();
+        connect(proc, &QProcess::finished, this, [this, proc, oldCfg]() {
+            if (!oldCfg.isEmpty()) QFile::remove(oldCfg);
+            m_stoppingProcs.erase(
+                std::remove_if(m_stoppingProcs.begin(), m_stoppingProcs.end(),
+                               [proc](const StoppingProcess &sp) { return sp.proc == proc || sp.proc.isNull(); }),
+                m_stoppingProcs.end());
+            proc->deleteLater();
+        });
+        QTimer::singleShot(900, proc, [proc]() {
+            if (proc->state() != QProcess::NotRunning) {
+                proc->kill();
+            }
+        });
+    } else {
+        cleanupConfigFile();
     }
 
     const bool wasActive = m_status.running || m_status.active;
@@ -1820,6 +1855,11 @@ void CamillaDspManager::handleWsTextMessage(const QByteArray &msg) {
 
 void CamillaDspManager::emitStatus() {
     emit statusChanged(m_status);
+}
+
+void CamillaDspManager::attachStoppingProcessForTest(QProcess *proc, const QString &configPath) {
+    if (!proc) return;
+    m_stoppingProcs.append(StoppingProcess{QPointer<QProcess>(proc), configPath});
 }
 
 } // namespace luma
