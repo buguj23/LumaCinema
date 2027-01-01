@@ -231,6 +231,12 @@ public:
              << QStringLiteral("--keep-open=yes");
         if (useWaylandSubsurface) {
             args << QStringLiteral("--no-border");
+            if (v.atLeast(0, 40)) {
+                // Stock mpv >= 0.40 initializes clipboard-wayland during mp_initialize(),
+                // which calls wl_display_connect(NULL) and consumes the one-shot WAYLAND_SOCKET
+                // FD before vo/gpu-next opens its Wayland display. Keep clipboard on the VO backend.
+                args << QStringLiteral("--clipboard-backends=vo");
+            }
         }
         if (useX11Wid) {
             args << QStringLiteral("--wid=%1").arg(p.embedWid);

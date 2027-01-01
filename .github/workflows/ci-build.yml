@@ -190,6 +190,11 @@ jobs:
           ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1'
           UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
         run: ctest --preset ci-qt612
+      - name: Verify mock Wayland subsurface CTest suite
+        env:
+          ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1'
+          UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
+        run: ctest --test-dir build-ci-qt612 -R '^wayland_subsurface_tests$' --output-on-failure --verbose
       - name: Report allocation-free frame statistics measurement
         run: ctest --test-dir build-ci-qt612 -R luma_frame_pacer_benchmark --verbose
       - name: Run qmllint module check (Qt 6.12)
@@ -217,6 +222,7 @@ jobs:
           python3 packaging/ci/generate-rust-notices.py --check-lockfile-only
           python3 tests/test_rust_notices.py
           python3 tests/test_mpv_observation.py
+          python3 tests/test_headless_matrix_subsurface.py
           python3 tests/test_site_docs_parity.py
           python3 tests/test_shader_assets.py
           python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py

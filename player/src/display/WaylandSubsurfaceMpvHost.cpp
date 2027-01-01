@@ -197,10 +197,13 @@ struct WaylandSubsurfaceMpvHost::Impl {
 
     bool serverRunning = false;
     bool subsurfaceAttached = false;
+    bool placedBelowParent = false;
+    bool emptyInputRegion = false;
     bool syncResizeActive = false;
     bool resizeConfigurePending = false;
     bool tearingDown = false;
     bool ready = false;
+    int completedSyncResizeCount = 0;
     uint32_t nextConfigureSerial = 1;
     uint32_t lastSentConfigureSerial = 0;
     uint32_t lastAckedConfigureSerial = 0;
@@ -253,6 +256,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
     std::unordered_map<wl_proxy *, ProxyObject *> hostToProxy;
     std::unordered_map<wl_resource *, LocalSurface *> localSurfaces;
     std::unordered_set<XdgSurfaceState *> xdgSurfaces;
+    std::unordered_map<wl_surface *, wp_viewport *> clientViewportsBySurface;
 
     wl_surface *activeMpvHostSurface = nullptr;
     wl_subsurface *hostSubsurface = nullptr;
@@ -318,6 +322,8 @@ struct WaylandSubsurfaceMpvHost::Impl {
         }
         activeMpvHostSurface = nullptr;
         subsurfaceAttached = false;
+        placedBelowParent = false;
+        emptyInputRegion = false;
         syncResizeActive = false;
         resizeConfigurePending = false;
         flushHostDisplay();
@@ -382,6 +388,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
         if (!syncResizeActive) return;
         syncResizeActive = false;
         resizeConfigurePending = false;
+        ++completedSyncResizeCount;
         if (syncFallbackTimer) syncFallbackTimer->stop();
         if (hostSubsurface) {
             wl_host::setSubsurfaceDesync(hostSubsurface);
@@ -404,8 +411,16 @@ struct WaylandSubsurfaceMpvHost::Impl {
                 adapter->subcompositor(), xdg->hostSurface, adapter->parentSurface());
             if (hostSubsurface) {
                 wl_host::placeSubsurfaceBelow(hostSubsurface, adapter->parentSurface());
-                wl_host::setEmptyInputRegion(adapter->compositor(), xdg->hostSurface);
-                if (adapter->viewporter()) {
+                placedBelowParent = true;
+                if (adapter->compositor()) {
+                    wl_host::setEmptyInputRegion(adapter->compositor(), xdg->hostSurface);
+                    emptyInputRegion = true;
+                }
+                if (auto vpIt = clientViewportsBySurface.find(xdg->hostSurface);
+                    vpIt != clientViewportsBySurface.end() && vpIt->second) {
+                    hostViewport = vpIt->second;
+                    hostViewportOwned = false;
+                } else if (adapter->viewporter()) {
                     hostViewport = wl_host::createHostViewport(adapter->viewporter(), xdg->hostSurface);
                     hostViewportOwned = (hostViewport != nullptr);
                 }
@@ -442,6 +457,14 @@ struct WaylandSubsurfaceMpvHost::Impl {
                 }
                 if (reinterpret_cast<wp_viewport *>(obj->hostProxy) == impl->hostViewport && !impl->hostViewportOwned) {
                     impl->hostViewport = nullptr;
+                }
+                for (auto vpIt = impl->clientViewportsBySurface.begin(); vpIt != impl->clientViewportsBySurface.end(); ) {
+                    if (reinterpret_cast<wl_proxy *>(vpIt->first) == obj->hostProxy
+                        || reinterpret_cast<wl_proxy *>(vpIt->second) == obj->hostProxy) {
+                        vpIt = impl->clientViewportsBySurface.erase(vpIt);
+                    } else {
+                        ++vpIt;
+                    }
                 }
                 impl->hostToProxy.erase(obj->hostProxy);
             }
@@ -585,8 +608,10 @@ struct WaylandSubsurfaceMpvHost::Impl {
             }
         }
 
-        // Avoid wp_viewporter::viewport_exists if mpv creates its own wp_viewport on the active subsurface.
+        // Avoid wp_viewporter::viewport_exists if mpv creates its own wp_viewport on the active subsurface
+        // (either before or after xdg_surface.get_toplevel).
         bool mpvCreatingViewportOnActive = false;
+        wl_surface *mpvViewportTargetSurf = nullptr;
         if (std::strcmp(ifaceName, "wp_viewporter") == 0
             && std::strcmp(msg->name, "get_viewport") == 0) {
             auto *surfRes = reinterpret_cast<wl_resource *>(args[1].o);
@@ -594,6 +619,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
             wl_surface *targetSurf = (it != impl->resourceToProxy.end() && it->second)
                                          ? reinterpret_cast<wl_surface *>(it->second->hostProxy)
                                          : nullptr;
+            mpvViewportTargetSurf = targetSurf;
             if (targetSurf && targetSurf == impl->activeMpvHostSurface && impl->hostViewport && impl->hostViewportOwned) {
                 wl_host::destroyHostViewport(impl->hostViewport);
                 impl->hostViewport = nullptr;
@@ -668,6 +694,10 @@ struct WaylandSubsurfaceMpvHost::Impl {
                 wl_resource_get_client(clientRes), newIdIface, static_cast<int>(childVer), newIdValue);
             if (childRes) {
                 impl->registerProxyPair(childRes, childHostProxy, newIdIface);
+                if (mpvViewportTargetSurf) {
+                    impl->clientViewportsBySurface[mpvViewportTargetSurf] =
+                        reinterpret_cast<wp_viewport *>(childHostProxy);
+                }
                 if (mpvCreatingViewportOnActive) {
                     impl->hostViewport = reinterpret_cast<wp_viewport *>(childHostProxy);
                     impl->hostViewportOwned = false;
@@ -738,7 +768,26 @@ struct WaylandSubsurfaceMpvHost::Impl {
             return;
         }
         impl->registerProxyPair(res, hostProxy, fg->interface);
-        impl->flushHostDisplay();
+        // Globals that advertise initial capabilities/formats immediately upon bind
+        // (wl_shm, wl_output, wp_presentation, zwp_linux_dmabuf_v1, wp_color_manager_v1)
+        // are queried by clients (including Mesa Vulkan WSI and stock mpv) via a subsequent
+        // wl_display.sync roundtrip. Roundtrip the host display now so those initial events
+        // are queued onto the client socket BEFORE libwayland-server replies to sync.
+        const char *ifaceName = fg->interface->name ? fg->interface->name : "";
+        const bool emitsInitialCapabilities =
+            std::strcmp(ifaceName, "wl_shm") == 0
+            || std::strcmp(ifaceName, "wl_output") == 0
+            || std::strcmp(ifaceName, "wp_presentation") == 0
+            || std::strcmp(ifaceName, "zwp_linux_dmabuf_v1") == 0
+            || std::strcmp(ifaceName, "wp_color_manager_v1") == 0;
+        if (emitsInitialCapabilities) {
+            if (wl_display *dpy = impl->hostDisplay()) {
+                wl_display_roundtrip(dpy);
+                impl->flushServerClients();
+            }
+        } else {
+            impl->flushHostDisplay();
+        }
     }
 
     // --- Local fallback wl_compositor (used only in standalone/offscreen test mode without host wl_display) ---
@@ -1318,6 +1367,7 @@ void WaylandSubsurfaceMpvHost::teardown() {
     }
 
     m_impl->resourceToProxy.clear();
+    m_impl->clientViewportsBySurface.clear();
     m_impl->hostToProxy.clear();
     m_impl->localSurfaces.clear();
     m_impl->xdgSurfaces.clear();
@@ -1327,8 +1377,11 @@ void WaylandSubsurfaceMpvHost::teardown() {
 
     m_impl->serverRunning = false;
     m_impl->subsurfaceAttached = false;
+    m_impl->placedBelowParent = false;
+    m_impl->emptyInputRegion = false;
     m_impl->syncResizeActive = false;
     m_impl->resizeConfigurePending = false;
+    m_impl->completedSyncResizeCount = 0;
     m_impl->lastSentConfigureSerial = 0;
     m_impl->lastAckedConfigureSerial = 0;
     m_impl->tearingDown = false;
@@ -1373,8 +1426,40 @@ bool WaylandSubsurfaceMpvHost::isSubsurfaceAttached() const {
     return m_impl && m_impl->subsurfaceAttached;
 }
 
+bool WaylandSubsurfaceMpvHost::isPlacedBelowParent() const {
+    return m_impl && m_impl->placedBelowParent;
+}
+
+bool WaylandSubsurfaceMpvHost::hasEmptyInputRegion() const {
+    return m_impl && m_impl->emptyInputRegion;
+}
+
+bool WaylandSubsurfaceMpvHost::isColorManagementForwarded() const {
+#if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER)
+    if (!m_impl) return false;
+    for (const auto &fg : m_impl->forwardedGlobals) {
+        if (fg && fg->interface && fg->interface->name
+            && std::strcmp(fg->interface->name, "wp_color_manager_v1") == 0) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
 bool WaylandSubsurfaceMpvHost::isSyncResizeActive() const {
     return m_impl && m_impl->syncResizeActive;
+}
+
+int WaylandSubsurfaceMpvHost::completedSyncResizeCount() const {
+    return m_impl ? m_impl->completedSyncResizeCount : 0;
+}
+
+QSize WaylandSubsurfaceMpvHost::currentLogicalSize() const {
+    if (!m_impl) return {};
+    return QSize(
+        std::max(1, static_cast<int>(std::lround(std::max(1.0, m_impl->logicalRect.width())))),
+        std::max(1, static_cast<int>(std::lround(std::max(1.0, m_impl->logicalRect.height())))));
 }
 
 uint32_t WaylandSubsurfaceMpvHost::lastSentConfigureSerial() const {

@@ -6,6 +6,7 @@
 #endif
 #include "core/MediaHelpers.hpp"
 #include "core/UrlSanitizer.hpp"
+#include "display/WaylandSubsurfaceMpvHost.hpp"
 #include "ipc/HubClient.hpp"
 #include "video/MpvRenderPolicy.hpp"
 
@@ -1376,6 +1377,52 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     if (!desktopSection.isEmpty()) {
         rep.desktopSection = desktopSection;
     }
+
+    // Populate structured Wayland subsurface & fallback telemetry (protocol-driven, zero XDG_CURRENT_DESKTOP branching)
+    rep.subsurface.available = (m_directLauncher != nullptr && m_directLauncher->canUseWaylandSubsurface());
+    rep.subsurface.colorManagementAdvertised = rep.system.wayland.hasColorManagement;
+    if (m_directLauncher) {
+        if (const WaylandSubsurfaceMpvHost *subHost = m_directLauncher->subsurfaceHost()) {
+            rep.subsurface.attached = subHost->isSubsurfaceAttached();
+            rep.subsurface.placedBelowParent = subHost->isPlacedBelowParent();
+            rep.subsurface.emptyInputRegion = subHost->hasEmptyInputRegion();
+            rep.subsurface.colorManagementForwarded = subHost->isColorManagementForwarded();
+            rep.subsurface.completedSyncResizeCount = subHost->completedSyncResizeCount();
+            rep.subsurface.forwardedGlobals = subHost->forwardedGlobalNames();
+            const QSize logical = subHost->currentLogicalSize();
+            rep.subsurface.finalLogicalWidth = logical.width();
+            rep.subsurface.finalLogicalHeight = logical.height();
+        }
+    }
+    if (rep.subsurface.attached) {
+        rep.subsurface.fallbackMode = QStringLiteral("wayland_subsurface");
+        rep.subsurface.fallbackReason.clear();
+    } else if (m_directHdrActive && m_directLauncher) {
+        if (m_directLauncher->activeEmbedMode() == DirectEmbedMode::X11Wid) {
+            rep.subsurface.fallbackMode = QStringLiteral("x11_wid");
+            rep.subsurface.fallbackReason = QStringLiteral("X11 child window embedding active");
+        } else {
+            rep.subsurface.fallbackMode = QStringLiteral("external_window");
+            rep.subsurface.fallbackReason = QStringLiteral("Wayland subsurface unavailable; using external window");
+        }
+    } else if (!rep.system.wayland.connected) {
+        if (rep.system.env.displayServer == DisplayServerKind::X11) {
+            rep.subsurface.fallbackMode = QStringLiteral("x11_embedded_opengl");
+            rep.subsurface.fallbackReason = QStringLiteral("X11 session; Wayland subsurface unavailable");
+        } else {
+            rep.subsurface.fallbackMode = QStringLiteral("software_opengl");
+            rep.subsurface.fallbackReason = QStringLiteral("Non-Wayland session; embedded fallback active");
+        }
+    } else if (rep.system.gpu.rhiBackend == QLatin1String("opengl")
+               || rep.system.gpu.rhiBackend == QLatin1String("software")
+               || rep.system.gpu.isSoftwareRasterizer) {
+        rep.subsurface.fallbackMode = QStringLiteral("wayland_embedded_opengl");
+        rep.subsurface.fallbackReason = QStringLiteral("Wayland embedded software/OpenGL fallback active");
+    } else {
+        rep.subsurface.fallbackMode = QStringLiteral("wayland_embedded_scenegraph");
+        rep.subsurface.fallbackReason = QStringLiteral("Wayland embedded scenegraph active");
+    }
+
     rep.process = PipelineDiagnostics::readCurrentProcessTelemetry(startupMs, firstFrameMs, qmlErrorCount);
     rep.invariants = PipelineDiagnostics::evaluateInvariants(rep);
     return rep;

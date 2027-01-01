@@ -133,7 +133,7 @@ jobs:
           dnf -y install --setopt=install_weak_deps=False \
             python3 python3-gobject dbus-daemon dbus-tools glib2 \
             qt6-qtbase-gui qt6-qtdeclarative qt6-qtmultimedia qt6-qtshadertools qt6-qtwayland \
-            mpv-libs pipewire pipewire-utils alsa-lib vulkan-loader \
+            mpv mpv-libs pipewire pipewire-utils alsa-lib vulkan-loader \
             mesa-dri-drivers mesa-vulkan-drivers \
             weston \
             fontconfig dejavu-sans-fonts dejavu-sans-mono-fonts
@@ -191,7 +191,7 @@ jobs:
           dnf -y install --setopt=install_weak_deps=False \
             python3 python3-gobject dbus-daemon dbus-tools glib2 \
             qt6-qtbase-gui qt6-qtdeclarative qt6-qtmultimedia qt6-qtshadertools qt6-qtwayland \
-            mpv-libs pipewire pipewire-utils alsa-lib vulkan-loader \
+            mpv mpv-libs pipewire pipewire-utils alsa-lib vulkan-loader \
             mesa-dri-drivers mesa-vulkan-drivers \
             labwc xorg-x11-server-Xwayland \
             fontconfig dejavu-sans-fonts dejavu-sans-mono-fonts
@@ -249,7 +249,7 @@ jobs:
           dnf -y install --setopt=install_weak_deps=False \
             python3 python3-gobject dbus-daemon dbus-tools glib2 \
             qt6-qtbase-gui qt6-qtdeclarative qt6-qtmultimedia qt6-qtshadertools qt6-qtwayland \
-            mpv-libs pipewire pipewire-utils alsa-lib vulkan-loader \
+            mpv mpv-libs pipewire pipewire-utils alsa-lib vulkan-loader \
             mesa-dri-drivers mesa-vulkan-drivers \
             kwin-wayland \
             fontconfig dejavu-sans-fonts dejavu-sans-mono-fonts

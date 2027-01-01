@@ -53,6 +53,30 @@ QJsonObject VideoPipelineTelemetry::toJson() const {
     };
 }
 
+QJsonObject SubsurfaceTelemetry::toJson() const {
+    QJsonArray globalsArr;
+    for (const QString &g : forwardedGlobals) {
+        globalsArr.append(g);
+    }
+    return QJsonObject{
+        {QStringLiteral("available"), available},
+        {QStringLiteral("attached"), attached},
+        {QStringLiteral("placedBelowParent"), placedBelowParent},
+        {QStringLiteral("emptyInputRegion"), emptyInputRegion},
+        {QStringLiteral("colorManagementAdvertised"), colorManagementAdvertised},
+        {QStringLiteral("colorManagementForwarded"), colorManagementForwarded},
+        {QStringLiteral("rapidPausedResizeTested"), rapidPausedResizeTested},
+        {QStringLiteral("rapidPausedResizeCompleted"), rapidPausedResizeCompleted},
+        {QStringLiteral("rapidPausedResizeSteps"), rapidPausedResizeSteps},
+        {QStringLiteral("completedSyncResizeCount"), completedSyncResizeCount},
+        {QStringLiteral("finalLogicalWidth"), finalLogicalWidth},
+        {QStringLiteral("finalLogicalHeight"), finalLogicalHeight},
+        {QStringLiteral("fallbackMode"), fallbackMode},
+        {QStringLiteral("fallbackReason"), fallbackReason},
+        {QStringLiteral("forwardedGlobals"), globalsArr},
+    };
+}
+
 QJsonObject ProcessTelemetry::toJson() const {
     return QJsonObject{
         {QStringLiteral("rssMB"), rssMB},
@@ -264,6 +288,7 @@ QJsonObject PipelineDiagnostics::serialize(const PipelineDiagnosticReport &repor
         {QStringLiteral("gpu"), report.system.gpu.toJson()},
         {QStringLiteral("displayColor"), report.displayColor.toJson()},
         {QStringLiteral("video"), report.video.toJson()},
+        {QStringLiteral("subsurface"), report.subsurface.toJson()},
         {QStringLiteral("audio"), audio},
         {QStringLiteral("sync"), sync},
         {QStringLiteral("desktop"), desktop},

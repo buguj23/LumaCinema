@@ -840,6 +840,25 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME luma_bottom_layer_tests COMMAND luma_bottom_layer_tests)
 
+    if(LUMA_HAS_WAYLAND_NATIVE AND WAYLAND_SERVER_FOUND)
+        add_executable(wayland_subsurface_tests
+            tests/wayland_subsurface_tests.cpp
+        )
+        target_link_libraries(wayland_subsurface_tests PRIVATE
+            luma-core
+            PkgConfig::WAYLAND_SERVER
+        )
+        target_compile_options(wayland_subsurface_tests PRIVATE
+            -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+        if(LUMA_SANITIZER_FLAGS)
+            target_link_options(wayland_subsurface_tests PRIVATE ${LUMA_SANITIZER_FLAGS})
+        endif()
+        add_test(NAME wayland_subsurface_tests COMMAND wayland_subsurface_tests)
+        set_tests_properties(wayland_subsurface_tests PROPERTIES
+                             TIMEOUT 60
+                             ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endif()
+
     add_executable(luma_decode_probe_tests
         tests/decode_probe_tests.cpp
         src/gpu/VulkanTelemetry.hpp

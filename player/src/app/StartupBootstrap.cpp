@@ -6,6 +6,7 @@
 #include "video/native/NativeVulkanContext.hpp"
 #endif
 #include "display/VideoViewportItem.hpp"
+#include "display/WaylandSubsurfaceMpvHost.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "gpu/VulkanWsiProbe.hpp"
 
@@ -430,7 +431,7 @@ StartupCliOptions parseStartupCli(const QCoreApplication &app) {
                                            QStringLiteral("ms"),
                                            QStringLiteral("2000"));
     QCommandLineOption selfTestProfileOpt(QStringLiteral("self-test-profile"),
-                                          QStringLiteral("Self-test profile: probe-only | video | hdr | audio"),
+                                          QStringLiteral("Self-test profile: probe-only | video | hdr | audio | subsurface"),
                                           QStringLiteral("profile"),
                                           QStringLiteral("probe-only"));
     QCommandLineOption unmuteOpt(QStringLiteral("unmute"),
@@ -681,11 +682,20 @@ int runSelfTestMode(QGuiApplication &app,
         player.setVolume(0.0);
     }
 
+    struct SubsurfaceResizeBurstState {
+        bool tested = false;
+        bool completed = false;
+        int steps = 0;
+        int finalW = 0;
+        int finalH = 0;
+    };
+    auto resizeBurst = std::make_shared<SubsurfaceResizeBurstState>();
+
     auto finalized = std::make_shared<bool>(false);
     auto deferredForAudio = std::make_shared<bool>(false);
     auto deferredForFirstFrame = std::make_shared<bool>(false);
     auto finishSelfTestFn = std::make_shared<std::function<void(int)>>();
-    *finishSelfTestFn = [&, finalized, deferredForAudio, deferredForFirstFrame, finishSelfTestFn](int forcedExitCode) {
+    *finishSelfTestFn = [&, finalized, deferredForAudio, deferredForFirstFrame, resizeBurst, finishSelfTestFn](int forcedExitCode) {
         if (*finalized) return;
         const bool requiresVideoFrame =
             (cli.selfTestProfile == QLatin1String("video") || cli.selfTestProfile == QLatin1String("hdr"))
@@ -725,7 +735,18 @@ int runSelfTestMode(QGuiApplication &app,
         }
         *finalized = true;
 
-        const auto rep = buildFullReport();
+        auto rep = buildFullReport();
+        if (resizeBurst->tested) {
+            rep.subsurface.rapidPausedResizeTested = true;
+            rep.subsurface.rapidPausedResizeCompleted = resizeBurst->completed;
+            rep.subsurface.rapidPausedResizeSteps = resizeBurst->steps;
+            if (rep.subsurface.finalLogicalWidth <= 0) {
+                rep.subsurface.finalLogicalWidth = resizeBurst->finalW;
+            }
+            if (rep.subsurface.finalLogicalHeight <= 0) {
+                rep.subsurface.finalLogicalHeight = resizeBurst->finalH;
+            }
+        }
         const auto evaluated = PipelineDiagnostics::evaluateInvariants(rep);
         QString writeErr;
         if (!cli.dumpJsonPath.isEmpty()) {
@@ -744,6 +765,10 @@ int runSelfTestMode(QGuiApplication &app,
                 ok = false;
             }
             if (cli.selfTestProfile == QLatin1String("hdr") && rep.video.hdrFormat.trimmed().isEmpty()) {
+                ok = false;
+            }
+            if (cli.selfTestProfile == QLatin1String("subsurface")
+                && (!rep.subsurface.rapidPausedResizeTested || !rep.subsurface.rapidPausedResizeCompleted)) {
                 ok = false;
             }
             exitCode = ok ? 0 : 1;
@@ -769,6 +794,90 @@ int runSelfTestMode(QGuiApplication &app,
         QTimer::singleShot(std::min(cli.selfTestDurationMs, 400), &app, [finishSelfTest]() {
             finishSelfTest(-1);
         });
+    } else if (cli.selfTestProfile == QLatin1String("subsurface")) {
+        if (mainWindow) {
+            mainWindow->setProperty("currentRoute", QStringLiteral("player"));
+        }
+        const QString firstMedia = cli.firstMedia;
+        const bool preferWaylandSubsurface = player.canUseWaylandSubsurface();
+        QTimer::singleShot(100, &player, [&player, firstMedia, preferWaylandSubsurface]() {
+            if (preferWaylandSubsurface) {
+                player.loadMediaDirectHdr(firstMedia);
+            } else {
+                MediaOpenRequest request;
+                request.targetUri = firstMedia;
+                request.muted = player.muted();
+                IVideoEngine &videoEngine = player;
+                videoEngine.openMedia(request);
+            }
+        });
+
+        auto burstStarted = std::make_shared<bool>(false);
+        auto waitStart = std::make_shared<QElapsedTimer>();
+        waitStart->start();
+        auto *readyPoll = new QTimer(&app);
+        readyPoll->setInterval(50);
+        const int attachTimeoutMs = std::max(cli.selfTestDurationMs, 2500);
+        QObject::connect(readyPoll, &QTimer::timeout, &app, [&, readyPoll, burstStarted, waitStart, resizeBurst, finishSelfTest, attachTimeoutMs]() {
+            if (*burstStarted) return;
+            const WaylandSubsurfaceMpvHost *subHost = player.subsurfaceHost();
+            const bool subAttached = (subHost != nullptr && subHost->isSubsurfaceAttached());
+            const bool fallbackDecoded = (!player.canUseWaylandSubsurface() && player.decodedFrameCount() > 0);
+            const bool timedOut = (waitStart->elapsed() >= attachTimeoutMs);
+            if (!subAttached && !fallbackDecoded && !timedOut) {
+                return;
+            }
+            *burstStarted = true;
+            readyPoll->stop();
+
+            // Pause playback and execute a deterministic 12-step rapid paused resize burst.
+            player.setPaused(true);
+            static const std::vector<QSize> kBurstSizes = {
+                {960, 540}, {1024, 576}, {1120, 630}, {800, 450},
+                {1200, 675}, {896, 504}, {1280, 720}, {928, 522},
+                {1152, 648}, {864, 486}, {1184, 666}, {1040, 585},
+            };
+            auto stepIdx = std::make_shared<size_t>(0);
+            auto *burstTimer = new QTimer(&app);
+            burstTimer->setInterval(12);
+            QObject::connect(burstTimer, &QTimer::timeout, &app, [&, burstTimer, stepIdx, resizeBurst, finishSelfTest]() {
+                if (*stepIdx < kBurstSizes.size()) {
+                    const QSize sz = kBurstSizes[*stepIdx];
+                    ++(*stepIdx);
+                    if (mainWindow) {
+                        mainWindow->resize(sz);
+                        mainWindow->requestUpdate();
+                    }
+                    const double dpr = mainWindow ? mainWindow->devicePixelRatio() : 1.0;
+                    if (player.subsurfaceHost() && player.subsurfaceHost()->isServerRunning()) {
+                        player.syncDirectSubsurfaceGeometry(QRectF(0.0, 0.0, sz.width(), sz.height()), dpr, true);
+                    }
+                    return;
+                }
+                burstTimer->stop();
+                resizeBurst->tested = true;
+                resizeBurst->steps = static_cast<int>(kBurstSizes.size());
+                resizeBurst->finalW = kBurstSizes.back().width();
+                resizeBurst->finalH = kBurstSizes.back().height();
+
+                auto settleStart = std::make_shared<QElapsedTimer>();
+                settleStart->start();
+                auto *settleTimer = new QTimer(&app);
+                settleTimer->setInterval(25);
+                QObject::connect(settleTimer, &QTimer::timeout, &app, [&, settleTimer, settleStart, resizeBurst, finishSelfTest]() {
+                    const WaylandSubsurfaceMpvHost *host = player.subsurfaceHost();
+                    const bool settled = (!host || !host->isSyncResizeActive());
+                    if (settled || settleStart->elapsed() >= 1200) {
+                        settleTimer->stop();
+                        resizeBurst->completed = settled;
+                        finishSelfTest(-1);
+                    }
+                });
+                settleTimer->start();
+            });
+            burstTimer->start();
+        });
+        readyPoll->start();
     } else {
         if (mainWindow) {
             mainWindow->setProperty("currentRoute", QStringLiteral("player"));

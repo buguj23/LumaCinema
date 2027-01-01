@@ -65,7 +65,12 @@ public:
     // Introspection & diagnostics
     bool isServerRunning() const;
     bool isSubsurfaceAttached() const;
+    bool isPlacedBelowParent() const;
+    bool hasEmptyInputRegion() const;
+    bool isColorManagementForwarded() const;
     bool isSyncResizeActive() const;
+    int completedSyncResizeCount() const;
+    QSize currentLogicalSize() const;
     uint32_t lastSentConfigureSerial() const;
     uint32_t lastAckedConfigureSerial() const;
     QStringList forwardedGlobalNames() const;
