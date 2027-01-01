@@ -230,11 +230,11 @@ public:
              << QStringLiteral("--force-window=%1").arg(useX11Wid ? QStringLiteral("no") : QStringLiteral("yes"))
              << QStringLiteral("--keep-open=yes");
         if (useWaylandSubsurface) {
-            args << QStringLiteral("--no-border");
+            args << QStringLiteral("--no-border")
+                 << QStringLiteral("--no-keepaspect-window");
             if (v.atLeast(0, 40)) {
-                // Stock mpv >= 0.40 initializes clipboard-wayland during mp_initialize(),
-                // which calls wl_display_connect(NULL) and consumes the one-shot WAYLAND_SOCKET
-                // FD before vo/gpu-next opens its Wayland display. Keep clipboard on the VO backend.
+                // Keep clipboard on the VO backend so stock mpv >= 0.40 avoids an extra
+                // clipboard-wayland connection (and protects the one-shot WAYLAND_SOCKET fallback).
                 args << QStringLiteral("--clipboard-backends=vo");
             }
         }

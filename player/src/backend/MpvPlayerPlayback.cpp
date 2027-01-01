@@ -1127,7 +1127,9 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     p.httpHeaders = sessionReq.httpHeaders;
     p.codec = vCodec;
     p.isNvidia = m_vulkan && m_vulkan->primaryGpuName().contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
-    p.supportsVulkanVideo = m_vulkan && m_vulkan->supportsVulkanVideoCodec(vCodec);
+    p.supportsVulkanVideo = m_vulkan
+                            && (vCodec.isEmpty() ? m_vulkan->supportsVulkanVideo()
+                                                 : m_vulkan->supportsVulkanVideoCodec(vCodec));
     p.hwdecEnabled = m_hwdecEnabled;
     p.softwareRenderer = m_vulkan && m_vulkan->isSoftwareRasterizer();
     if (m_vulkan && m_vulkan->vramTotalMB() > 0.0 && !m_vulkan->isSoftwareRasterizer()) {
