@@ -20,6 +20,7 @@ const PAGES = [
   {
     file: "index.html",
     expectedScrollRegions: 1,
+    expectedCopyButtons: 1,
     expectedIconCopyButtons: 0,
     expectedMobileLinks: 6,
     activeNav: { label: "Overview", desktopHref: "#features", mobileHref: "#features", footerHref: "index.html" },
@@ -28,6 +29,7 @@ const PAGES = [
   {
     file: "downloads.html",
     expectedScrollRegions: 10,
+    expectedCopyButtons: 10,
     expectedIconCopyButtons: 10,
     expectedMobileLinks: 4,
     activeNav: { label: "Downloads", desktopHref: "downloads.html", mobileHref: "downloads.html", footerHref: "downloads.html" },
@@ -36,6 +38,7 @@ const PAGES = [
   {
     file: "architecture.html",
     expectedScrollRegions: 2,
+    expectedCopyButtons: 1,
     expectedIconCopyButtons: 0,
     expectedMobileLinks: 4,
     activeNav: { label: "Architecture", desktopHref: "architecture.html", mobileHref: "architecture.html", footerHref: "architecture.html" },
@@ -44,6 +47,7 @@ const PAGES = [
   {
     file: "compliance.html",
     expectedScrollRegions: 1,
+    expectedCopyButtons: 2,
     expectedIconCopyButtons: 2,
     expectedMobileLinks: 4,
     activeNav: { label: "Compliance", desktopHref: "compliance.html", mobileHref: "compliance.html", footerHref: "compliance.html" },
@@ -139,7 +143,10 @@ async function run() {
 
   const failures = [];
   let totalScrollRegions = 0;
+  let totalCopyButtons = 0;
   let totalIconCopyButtons = 0;
+  const globalScrollRegionLabels = new Set();
+  const globalCopyButtonNames = new Set();
 
   try {
     const context = await browser.newContext({
@@ -343,6 +350,73 @@ async function run() {
         if (screenshotsDir && vp.name === "320x568") {
           await page.screenshot({ path: path.join(screenshotsDir, `${stem}-320px.png`) });
         }
+
+        // Verify keyboard ArrowRight/ArrowLeft scrolling & :focus-visible on overflowing scroll regions at 390x844
+        if (vp.name === "390x844") {
+          const scrollLocators = page.locator(".overflow-x-auto");
+          const scrollCount = await scrollLocators.count();
+          let overflowingTested = 0;
+          for (let i = 0; i < scrollCount; i += 1) {
+            const region = scrollLocators.nth(i);
+            const metrics = await region.evaluate((el) => ({
+              scrollWidth: el.scrollWidth,
+              clientWidth: el.clientWidth,
+              ariaLabel: el.getAttribute("aria-label") || "",
+            }));
+            if (metrics.scrollWidth > metrics.clientWidth + 1) {
+              overflowingTested += 1;
+              await region.scrollIntoViewIfNeeded();
+              await page.keyboard.press("Shift");
+              await region.evaluate((el) => {
+                el.scrollLeft = 0;
+                el.focus();
+              });
+              const focusInfo = await region.evaluate((el) => {
+                const style = getComputedStyle(el);
+                return {
+                  isFocused: document.activeElement === el,
+                  matchesFocusVisible: el.matches(":focus-visible"),
+                  outlineStyle: style.outlineStyle,
+                  outlineWidth: parseFloat(style.outlineWidth || "0"),
+                };
+              });
+              assert(
+                focusInfo.isFocused &&
+                  focusInfo.matchesFocusVisible &&
+                  focusInfo.outlineStyle !== "none" &&
+                  focusInfo.outlineWidth >= 2,
+                failures,
+                `[${entry.file} @ ${vp.name}] Overflowing scroll region "${metrics.ariaLabel}" missing visible :focus-visible ring: ${JSON.stringify(focusInfo)}`
+              );
+
+              await page.keyboard.press("ArrowRight");
+              await page.keyboard.press("ArrowRight");
+              await page.waitForTimeout(250);
+              const afterRight = await region.evaluate((el) => el.scrollLeft);
+              assert(
+                afterRight > 0,
+                failures,
+                `[${entry.file} @ ${vp.name}] Scroll region "${metrics.ariaLabel}" did not scroll horizontally on ArrowRight (scrollLeft=${afterRight}, scrollWidth=${metrics.scrollWidth}, clientWidth=${metrics.clientWidth})`
+              );
+
+              await page.keyboard.press("ArrowLeft");
+              await page.keyboard.press("ArrowLeft");
+              await page.keyboard.press("ArrowLeft");
+              await page.waitForTimeout(250);
+              const afterLeft = await region.evaluate((el) => el.scrollLeft);
+              assert(
+                afterLeft < afterRight,
+                failures,
+                `[${entry.file} @ ${vp.name}] Scroll region "${metrics.ariaLabel}" did not scroll back on ArrowLeft (afterLeft=${afterLeft}, afterRight=${afterRight})`
+              );
+            }
+          }
+          assert(
+            overflowingTested >= 1,
+            failures,
+            `[${entry.file} @ ${vp.name}] Expected at least 1 overflowing scroll region to verify ArrowRight keyboard scrolling`
+          );
+        }
       }
 
       // Per-page structural & interactive checks (run once at 1280x800)
@@ -469,15 +543,24 @@ async function run() {
         );
       }
 
-      // 7. All overflow-x-auto containers focusable with role="region" and aria-label
+      // 7. All overflow-x-auto containers focusable with role="region", unique aria-label, logical Tab order & :focus-visible
       const scrollRegions = await page.evaluate(() => {
         const els = Array.from(document.querySelectorAll(".overflow-x-auto"));
-        return els.map((el) => ({
-          tag: el.tagName,
-          tabindex: el.getAttribute("tabindex"),
-          role: el.getAttribute("role"),
-          ariaLabel: el.getAttribute("aria-label"),
-        }));
+        return els.map((el) => {
+          const siblingCopyBtn = el.parentElement
+            ? el.parentElement.querySelector(":scope > button[data-copy-text], :scope > button[data-copy-target]")
+            : null;
+          const precedesCopyBtn = siblingCopyBtn
+            ? Boolean(el.compareDocumentPosition(siblingCopyBtn) & Node.DOCUMENT_POSITION_FOLLOWING)
+            : true;
+          return {
+            tag: el.tagName,
+            tabindex: el.getAttribute("tabindex"),
+            role: el.getAttribute("role"),
+            ariaLabel: (el.getAttribute("aria-label") || "").trim(),
+            precedesCopyBtn,
+          };
+        });
       });
       totalScrollRegions += scrollRegions.length;
       assert(
@@ -485,13 +568,48 @@ async function run() {
         failures,
         `[${entry.file}] Expected ${entry.expectedScrollRegions} overflow-x-auto containers, got ${scrollRegions.length}`
       );
-      scrollRegions.forEach((r, idx) => {
+      const pageScrollLabels = new Set();
+      for (let idx = 0; idx < scrollRegions.length; idx += 1) {
+        const r = scrollRegions[idx];
         assert(
-          r.tabindex === "0" && r.role === "region" && Boolean(r.ariaLabel && r.ariaLabel.trim()),
+          r.tabindex === "0" && r.role === "region" && Boolean(r.ariaLabel),
           failures,
           `[${entry.file}] overflow-x-auto #${idx} missing tabindex/role/aria-label: ${JSON.stringify(r)}`
         );
-      });
+        assert(
+          !pageScrollLabels.has(r.ariaLabel) && !globalScrollRegionLabels.has(r.ariaLabel),
+          failures,
+          `[${entry.file}] Duplicate scroll region aria-label: "${r.ariaLabel}"`
+        );
+        pageScrollLabels.add(r.ariaLabel);
+        globalScrollRegionLabels.add(r.ariaLabel);
+        assert(
+          r.precedesCopyBtn,
+          failures,
+          `[${entry.file}] Scroll region "${r.ariaLabel}" does not precede its companion copy button in Tab order`
+        );
+
+        const regionLocator = page.locator(".overflow-x-auto").nth(idx);
+        await page.keyboard.press("Shift");
+        await regionLocator.evaluate((el) => el.focus());
+        const regionFocus = await regionLocator.evaluate((el) => {
+          const style = getComputedStyle(el);
+          return {
+            isFocused: document.activeElement === el,
+            matchesFocusVisible: el.matches(":focus-visible"),
+            outlineStyle: style.outlineStyle,
+            outlineWidth: parseFloat(style.outlineWidth || "0"),
+          };
+        });
+        assert(
+          regionFocus.isFocused &&
+            regionFocus.matchesFocusVisible &&
+            regionFocus.outlineStyle !== "none" &&
+            regionFocus.outlineWidth >= 2,
+          failures,
+          `[${entry.file}] Scroll region "${r.ariaLabel}" missing visible :focus-visible ring: ${JSON.stringify(regionFocus)}`
+        );
+      }
 
       // 8. All Material Symbols spans carry aria-hidden="true"
       const exposedIcons = await page.evaluate(() => {
@@ -505,7 +623,15 @@ async function run() {
         `[${entry.file}] Material Symbols spans missing aria-hidden="true": ${exposedIcons.join(", ")}`
       );
 
-      // 9. Icon-only copy buttons >= 32x32 CSS px with aria-label
+      // 9. All 14 copy buttons >= 44x44 CSS px, non-overlapping flex layout, unique clean ARIA names & :focus-visible
+      const allCopyButtons = page.locator("button[data-copy-text], button[data-copy-target]");
+      const copyBtnCount = await allCopyButtons.count();
+      totalCopyButtons += copyBtnCount;
+      assert(
+        copyBtnCount === entry.expectedCopyButtons,
+        failures,
+        `[${entry.file}] Expected ${entry.expectedCopyButtons} total copy buttons, got ${copyBtnCount}`
+      );
       const iconCopyButtons = page.locator("button[data-copy-text]");
       const iconCopyCount = await iconCopyButtons.count();
       totalIconCopyButtons += iconCopyCount;
@@ -514,24 +640,119 @@ async function run() {
         failures,
         `[${entry.file}] Expected ${entry.expectedIconCopyButtons} icon-only copy buttons, got ${iconCopyCount}`
       );
-      for (let i = 0; i < iconCopyCount; i += 1) {
-        const btn = iconCopyButtons.nth(i);
+
+      const pageCopyNames = new Set();
+      for (let i = 0; i < copyBtnCount; i += 1) {
+        const btn = allCopyButtons.nth(i);
         const box = await btn.boundingBox();
-        const ariaLabel = await btn.getAttribute("aria-label");
         assert(
-          box && box.width >= 32 && box.height >= 32,
+          box && box.width >= 44 && box.height >= 44,
           failures,
-          `[${entry.file}] Icon-only copy button #${i} smaller than 32x32: ${JSON.stringify(box)}`
+          `[${entry.file}] Copy button #${i} smaller than 44x44: ${JSON.stringify(box)}`
+        );
+
+        const copyAudit = await btn.evaluate((el) => {
+          const style = getComputedStyle(el);
+          const ariaLabel = (el.getAttribute("aria-label") || "").trim();
+          // Compute accessible name excluding aria-hidden descendants
+          let visibleText = "";
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          let node = walker.nextNode();
+          while (node) {
+            const parentEl = node.parentElement;
+            if (!parentEl || !parentEl.closest('[aria-hidden="true"]')) {
+              visibleText += node.textContent || "";
+            }
+            node = walker.nextNode();
+          }
+          const accessibleName = (ariaLabel || visibleText).replace(/\s+/g, " ").trim();
+          const unhiddenIcons = Array.from(el.querySelectorAll(".material-symbols-outlined")).filter(
+            (ic) => ic.getAttribute("aria-hidden") !== "true"
+          ).length;
+
+          // Check non-overlap with sibling <pre> or <code> in the same parent container
+          const siblingCode = el.parentElement
+            ? el.parentElement.querySelector("pre, code")
+            : null;
+          let overlapsCode = false;
+          let overlapDetail = null;
+          if (siblingCode && siblingCode !== el) {
+            const bRect = el.getBoundingClientRect();
+            const cRect = siblingCode.getBoundingClientRect();
+            const xOverlap = bRect.left < cRect.right - 0.5 && bRect.right > cRect.left + 0.5;
+            const yOverlap = bRect.top < cRect.bottom - 0.5 && bRect.bottom > cRect.top + 0.5;
+            overlapsCode = xOverlap && yOverlap;
+            if (overlapsCode) {
+              overlapDetail = { btn: bRect.toJSON(), code: cRect.toJSON() };
+            }
+          }
+
+          return {
+            position: style.position,
+            accessibleName,
+            unhiddenIcons,
+            overlapsCode,
+            overlapDetail,
+          };
+        });
+
+        assert(
+          copyAudit.position !== "absolute",
+          failures,
+          `[${entry.file}] Copy button #${i} ("${copyAudit.accessibleName}") uses disallowed position: absolute`
         );
         assert(
-          Boolean(ariaLabel && ariaLabel.trim()),
+          !copyAudit.overlapsCode,
           failures,
-          `[${entry.file}] Icon-only copy button #${i} missing aria-label`
+          `[${entry.file}] Copy button #${i} ("${copyAudit.accessibleName}") overlaps sibling code/pre: ${JSON.stringify(copyAudit.overlapDetail)}`
+        );
+        assert(
+          copyAudit.unhiddenIcons === 0,
+          failures,
+          `[${entry.file}] Copy button #${i} ("${copyAudit.accessibleName}") has unhidden Material Symbols icon`
+        );
+        assert(
+          Boolean(copyAudit.accessibleName) &&
+            !/content_copy/i.test(copyAudit.accessibleName) &&
+            !/^check$/i.test(copyAudit.accessibleName),
+          failures,
+          `[${entry.file}] Copy button #${i} has invalid or ligature-leaking accessible name: "${copyAudit.accessibleName}"`
+        );
+        assert(
+          !pageCopyNames.has(copyAudit.accessibleName) && !globalCopyButtonNames.has(copyAudit.accessibleName),
+          failures,
+          `[${entry.file}] Duplicate copy button accessible name: "${copyAudit.accessibleName}"`
+        );
+        pageCopyNames.add(copyAudit.accessibleName);
+        globalCopyButtonNames.add(copyAudit.accessibleName);
+
+        // Verify :focus-visible ring on copy button
+        await page.keyboard.press("Shift");
+        await btn.evaluate((el) => el.focus());
+        const btnFocus = await btn.evaluate((el) => {
+          const style = getComputedStyle(el);
+          return {
+            isFocused: document.activeElement === el,
+            matchesFocusVisible: el.matches(":focus-visible"),
+            outlineStyle: style.outlineStyle,
+            outlineWidth: parseFloat(style.outlineWidth || "0"),
+          };
+        });
+        assert(
+          btnFocus.isFocused &&
+            btnFocus.matchesFocusVisible &&
+            btnFocus.outlineStyle !== "none" &&
+            btnFocus.outlineWidth >= 2,
+          failures,
+          `[${entry.file}] Copy button #${i} ("${copyAudit.accessibleName}") missing visible :focus-visible ring: ${JSON.stringify(btnFocus)}`
         );
       }
 
-      // 10. Copy button live region announcement
-      const firstCopyBtn = page.locator("button[data-copy-text], button[data-copy-target]").first();
+      // 10. Copy button live region announcement (success + mocked clipboard failure) without moving focus
+      const firstCopyBtn = allCopyButtons.first();
+      await firstCopyBtn.scrollIntoViewIfNeeded();
+      await page.keyboard.press("Shift");
+      await firstCopyBtn.focus();
       await firstCopyBtn.click();
       await page.waitForTimeout(100);
       const liveText = await page.locator("#luma-status-announcer").textContent();
@@ -540,6 +761,49 @@ async function run() {
         failures,
         `[${entry.file}] Clicking copy button did not announce confirmation in #luma-status-announcer (got: "${liveText}")`
       );
+      const focusPreservedOnSuccess = await firstCopyBtn.evaluate((el) => document.activeElement === el);
+      assert(
+        focusPreservedOnSuccess,
+        failures,
+        `[${entry.file}] Copy button success moved keyboard focus away from button`
+      );
+
+      // Mock clipboard failure and verify polite error announcement without moving focus
+      await page.evaluate(() => {
+        window.__origExecCommand = document.execCommand;
+        document.execCommand = () => false;
+        window.__origClipboard = Object.getOwnPropertyDescriptor(Navigator.prototype, "clipboard");
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: () => Promise.reject(new Error("Clipboard permission denied")),
+          },
+        });
+      });
+      await firstCopyBtn.focus();
+      await firstCopyBtn.click();
+      await page.waitForTimeout(100);
+      const errorLiveText = await page.locator("#luma-status-announcer").textContent();
+      assert(
+        Boolean(errorLiveText && errorLiveText.toLowerCase().includes("unable to copy")),
+        failures,
+        `[${entry.file}] Mocked clipboard failure did not announce error in #luma-status-announcer (got: "${errorLiveText}")`
+      );
+      const focusPreservedOnError = await firstCopyBtn.evaluate((el) => document.activeElement === el);
+      assert(
+        focusPreservedOnError,
+        failures,
+        `[${entry.file}] Mocked clipboard failure moved keyboard focus away from copy button`
+      );
+      await page.evaluate(() => {
+        if (window.__origExecCommand) {
+          document.execCommand = window.__origExecCommand;
+        }
+        delete navigator.clipboard;
+        if (window.__origClipboard) {
+          Object.defineProperty(Navigator.prototype, "clipboard", window.__origClipboard);
+        }
+      });
 
       // 11. Page-specific checks
       if (entry.file === "compliance.html") {
@@ -679,6 +943,7 @@ async function run() {
     }
 
     assert(totalScrollRegions === 14, failures, `Expected 14 total overflow-x-auto containers across 4 pages, got ${totalScrollRegions}`);
+    assert(totalCopyButtons === 14, failures, `Expected 14 total copy buttons across 4 pages, got ${totalCopyButtons}`);
     assert(totalIconCopyButtons === 12, failures, `Expected 12 total icon-only copy buttons across 4 pages, got ${totalIconCopyButtons}`);
   } finally {
     await browser.close();
@@ -694,7 +959,7 @@ async function run() {
   }
 
   console.log(
-    `WCAG 2.2 verification PASSED: 4 pages x 3 viewports (320x568, 390x844, 1280x800), 0 axe-core violations, 0 horizontal overflow, ${totalScrollRegions} focusable scroll regions, ${totalIconCopyButtons} icon-only 32px+ copy buttons.`
+    `WCAG 2.2 verification PASSED: 4 pages x 3 viewports (320x568, 390x844, 1280x800), 0 axe-core violations, 0 horizontal overflow, ${totalScrollRegions} focusable scroll regions, ${totalCopyButtons} 44px+ non-overlapping copy buttons.`
   );
 }
 

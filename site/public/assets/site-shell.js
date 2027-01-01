@@ -31,6 +31,7 @@
   }
 
   function fallbackCopy(text) {
+    const previouslyFocused = document.activeElement;
     const textarea = document.createElement("textarea");
     textarea.value = text;
     textarea.setAttribute("readonly", "");
@@ -46,6 +47,13 @@
       ok = false;
     }
     document.body.removeChild(textarea);
+    if (previouslyFocused && typeof previouslyFocused.focus === "function") {
+      try {
+        previouslyFocused.focus({ preventScroll: true });
+      } catch (_focusErr) {
+        previouslyFocused.focus();
+      }
+    }
     return ok;
   }
 
@@ -131,6 +139,10 @@
   function initCopyButtons() {
     const buttons = document.querySelectorAll("[data-copy-text], [data-copy-target]");
     buttons.forEach(function (btn) {
+      const icon = btn.querySelector(".material-symbols-outlined");
+      const labelEl = btn.querySelector("[data-copy-btn-label]");
+      const originalText = labelEl ? labelEl.textContent : (!icon ? btn.textContent : null);
+
       btn.addEventListener("click", function () {
         let text = btn.getAttribute("data-copy-text") || "";
         if (!text) {
@@ -143,9 +155,6 @@
         if (!text) return;
 
         const label = btn.getAttribute("data-copy-label") || "command";
-        const icon = btn.querySelector(".material-symbols-outlined");
-        const labelEl = btn.querySelector("[data-copy-btn-label]");
-        const originalText = labelEl ? labelEl.textContent : (!icon ? btn.textContent : null);
 
         copyText(text)
           .then(function () {
