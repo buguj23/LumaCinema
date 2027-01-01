@@ -230,7 +230,8 @@ public:
              << QStringLiteral("--force-window=%1").arg(useX11Wid ? QStringLiteral("no") : QStringLiteral("yes"))
              << QStringLiteral("--keep-open=yes");
         if (useWaylandSubsurface) {
-            args << QStringLiteral("--no-border");
+            args << QStringLiteral("--no-border")
+                 << QStringLiteral("--no-keepaspect-window");
         }
         if (useX11Wid) {
             args << QStringLiteral("--wid=%1").arg(p.embedWid);
