@@ -459,6 +459,7 @@ private:
     void patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll = false, bool completed = false);
     void patchHistoryProgressInPlace(const QString &path, const QString &title, double resumeSec, double durationSec, int sourceId, bool completed);
     void patchHistoryFavoritesInPlace(const QSet<QString> &paths, bool favorite);
+    void patchFavoritesInPlace(const QStringList &paths, bool favorite);
     void rebuildLibraryPathIndex();
     void failOversizedRequestFromPrefix(const QByteArray &prefix);
 

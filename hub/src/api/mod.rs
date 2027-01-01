@@ -1809,6 +1809,7 @@ async fn dispatch_rpc_value(
                     .and_then(Value::as_str)
                     .map(str::to_string)
             };
+            let resolved_accent = computed_accent.clone();
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || {
                 db_c.update_ticket(
@@ -1826,7 +1827,18 @@ async fn dispatch_rpc_value(
             })
             .await
             {
-                Ok(Ok(updated)) => json!({ "ok": true, "updated": updated }),
+                Ok(Ok(updated)) => {
+                    let mut out = json!({ "ok": true, "updated": updated });
+                    if updated
+                        && let Some(ac) = resolved_accent
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        out["accentColor"] = Value::String(ac.to_string());
+                    }
+                    out
+                }
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
@@ -6620,6 +6632,123 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn tickets_update_returns_resolved_accent_color() {
+        let dir = std::env::temp_dir().join(format!(
+            "luma_ticket_update_accent_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = LibraryDb::open(&dir.join("test.db")).unwrap();
+        let td = dir.join("thumbs");
+        std::fs::create_dir_all(&td).unwrap();
+        let mcp = test_mcp_info();
+
+        let created = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tickets.create",
+                "params": {
+                    "path": "/movies/accent_demo.mkv",
+                    "title": "Accent Demo",
+                    "rating": 4,
+                    "note": "Initial"
+                }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(created["result"]["ok"], true);
+        let tid = created["result"]["ticket"]["id"].as_i64().unwrap();
+
+        // 1. Explicit accentColor is echoed back alongside ok and updated
+        let explicit = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tickets.update",
+                "params": {
+                    "id": tid,
+                    "note": "Explicit accent",
+                    "accentColor": "#2266aa"
+                }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(explicit["result"]["ok"], true);
+        assert_eq!(explicit["result"]["updated"], true);
+        assert_eq!(explicit["result"]["accentColor"], "#2266aa");
+
+        // 2. Updating note without stillPath/accentColor preserves ok and updated and omits accentColor
+        let note_only = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tickets.update",
+                "params": {
+                    "id": tid,
+                    "note": "Note only"
+                }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(note_only["result"]["ok"], true);
+        assert_eq!(note_only["result"]["updated"], true);
+        assert!(note_only["result"].get("accentColor").is_none());
+
+        // 3. Updating stillPath with a real PNG still returns the extracted accentColor
+        let png_path = td.join("solid_red.png");
+        // Valid 1x1 solid red PNG (#ff0000)
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xC9, 0xFE, 0x92,
+            0xEF, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&png_path, png_bytes).unwrap();
+        let with_still = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tickets.update",
+                "params": {
+                    "id": tid,
+                    "stillPath": png_path.to_string_lossy()
+                }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(with_still["result"]["ok"], true);
+        assert_eq!(with_still["result"]["updated"], true);
+        let extracted = with_still["result"]["accentColor"]
+            .as_str()
+            .expect("tickets.update with valid stillPath must return extracted accentColor");
+        assert!(
+            extracted.starts_with('#') && extracted.len() == 7,
+            "Expected #rrggbb accentColor, got {extracted}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

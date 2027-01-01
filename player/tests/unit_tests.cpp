@@ -3582,6 +3582,418 @@ void testQueueShuffleTraversalPolicy() {
     }
 }
 
+void testMediaLibraryModelTargetedRowRemovals() {
+    auto makeItem = [](const QString &path,
+                       const QString &title,
+                       const QString &se = QString(),
+                       bool fav = true,
+                       bool watched = false) {
+        QVariantMap m;
+        m[QStringLiteral("path")] = path;
+        m[QStringLiteral("title")] = title;
+        m[QStringLiteral("seasonEpisode")] = se;
+        m[QStringLiteral("year")] = 2025;
+        m[QStringLiteral("isFavorite")] = fav;
+        m[QStringLiteral("isWatched")] = watched;
+        m[QStringLiteral("durationSec")] = 1800.0;
+        m[QStringLiteral("resumeSec")] = 0.0;
+        m[QStringLiteral("progress")] = 0.0;
+        return m;
+    };
+
+    MediaLibraryModel model;
+    model.setServerOrdered(true);
+    model.setRawItems(QVariantList{
+        makeItem(QStringLiteral("/rm/m1.mkv"), QStringLiteral("Movie 1")),
+        makeItem(QStringLiteral("/rm/s1_e01.mkv"), QStringLiteral("Show A"), QStringLiteral("S01E01")),
+        makeItem(QStringLiteral("/rm/s1_e02.mkv"), QStringLiteral("Show A"), QStringLiteral("S01E02")),
+        makeItem(QStringLiteral("/rm/m2.mkv"), QStringLiteral("Movie 2")),
+        makeItem(QStringLiteral("/rm/s2_e01.mkv"), QStringLiteral("Show B"), QStringLiteral("S01E01")),
+        makeItem(QStringLiteral("/rm/s2_e02.mkv"), QStringLiteral("Show B"), QStringLiteral("S01E02")),
+    });
+    expect(model.rowCount() == 4, "Targeted removal test: initial grouped model has 4 rows");
+
+    int resetCount = 0;
+    int rowsRemovedCount = 0;
+    int dataChangedCount = 0;
+    int countChangedCount = 0;
+    QObject::connect(&model, &QAbstractItemModel::modelReset, &model, [&]() { ++resetCount; });
+    QObject::connect(&model, &QAbstractItemModel::rowsRemoved, &model,
+                     [&](const QModelIndex &, int, int) { ++rowsRemovedCount; });
+    QObject::connect(&model, &QAbstractItemModel::dataChanged, &model,
+                     [&](const QModelIndex &, const QModelIndex &, const QList<int> &) { ++dataChangedCount; });
+    QObject::connect(&model, &MediaLibraryModel::countChanged, &model, [&]() { ++countChangedCount; });
+
+    // 1. Single standalone movie removal via patchFavorite(..., false, true)
+    model.patchFavorite(QSet<QString>{QStringLiteral("/rm/m1.mkv")}, false, true);
+    expect(model.rowCount() == 3 && resetCount == 0 && rowsRemovedCount == 1 && countChangedCount == 1,
+           "Targeted removal test: single movie removal emits rowsRemoved + countChanged with zero modelReset");
+
+    // 2. Partial grouped series episode removal via patchFavorite(..., false, true)
+    model.patchFavorite(QSet<QString>{QStringLiteral("/rm/s1_e01.mkv")}, false, true);
+    expect(model.rowCount() == 3 && resetCount == 0 && rowsRemovedCount == 1
+               && dataChangedCount == 1 && countChangedCount == 1,
+           "Targeted removal test: partial series removal keeps row and emits dataChanged with zero modelReset");
+    expect(model.itemAt(0).value(QStringLiteral("episodeCount")).toInt() == 1
+               && model.itemAt(0).value(QStringLiteral("path")).toString() == QStringLiteral("/rm/s1_e02.mkv"),
+           "Targeted removal test: partial series removal syncs representative to remaining episode S01E02");
+
+    // Verify subsequent O(1) patchProgress still resolves remaining episode and shifted movie
+    model.patchProgress(QStringLiteral("/rm/s1_e02.mkv"), 900.0, 1800.0, false, false);
+    model.patchProgress(QStringLiteral("/rm/m2.mkv"), 450.0, 1800.0, false, false);
+    expect(qFuzzyCompare(model.itemAt(0).value(QStringLiteral("progress")).toDouble(), 0.5)
+               && qFuzzyCompare(model.itemAt(1).value(QStringLiteral("progress")).toDouble(), 0.25),
+           "Targeted removal test: patchProgress stays accurate after movie and partial series removals");
+
+    // 3. Removing last episode of Show A via patchWatched(..., true, true) removes the series row
+    model.patchWatched(QSet<QString>{QStringLiteral("/rm/s1_e02.mkv")}, true, true);
+    expect(model.rowCount() == 2 && resetCount == 0 && rowsRemovedCount == 2 && countChangedCount == 2,
+           "Targeted removal test: removing last episode of series emits rowsRemoved + countChanged with zero modelReset");
+    expect(model.itemAt(0).value(QStringLiteral("path")).toString() == QStringLiteral("/rm/m2.mkv")
+               && model.itemAt(1).value(QStringLiteral("title")).toString() == QStringLiteral("Show B"),
+           "Targeted removal test: remaining rows shift cleanly after series row removal");
+
+    // Verify m_seriesGroupRows was refreshed: appending Show B S01E03 merges into row 1,
+    // and appending Show A S01E03 creates a new row 2 instead of colliding with stale index!
+    model.appendRawItems(QVariantList{
+        makeItem(QStringLiteral("/rm/s2_e03.mkv"), QStringLiteral("Show B"), QStringLiteral("S01E03")),
+        makeItem(QStringLiteral("/rm/s1_e03.mkv"), QStringLiteral("Show A"), QStringLiteral("S01E03")),
+    });
+    expect(model.rowCount() == 3 && resetCount == 0
+               && model.itemAt(1).value(QStringLiteral("episodeCount")).toInt() == 3
+               && model.itemAt(2).value(QStringLiteral("title")).toString() == QStringLiteral("Show A"),
+           "Targeted removal test: m_seriesGroupRows stays synchronized for subsequent appendRawItems");
+
+    // 4. Combined batch removal (standalone movie + partial series) via patchWatched(..., true, true)
+    const int removedBeforeBatch = rowsRemovedCount;
+    const int changedBeforeBatch = dataChangedCount;
+    model.patchWatched(QSet<QString>{QStringLiteral("/rm/m2.mkv"), QStringLiteral("/rm/s2_e01.mkv")}, true, true);
+    expect(model.rowCount() == 2 && resetCount == 0
+               && rowsRemovedCount == removedBeforeBatch + 1
+               && dataChangedCount == changedBeforeBatch + 1,
+           "Targeted removal test: batch removal across movie and partial series emits targeted signals with zero modelReset");
+    expect(model.itemAt(0).value(QStringLiteral("title")).toString() == QStringLiteral("Show B")
+               && model.itemAt(0).value(QStringLiteral("episodeCount")).toInt() == 2
+               && model.itemAt(0).value(QStringLiteral("path")).toString() == QStringLiteral("/rm/s2_e02.mkv"),
+           "Targeted removal test: Show B keeps remaining 2 episodes with updated representative");
+
+    // Subsequent patchArtworkBatch on shifted Show B S01E03 and Show A S01E03 still resolves cleanly
+    QVariantMap artPatch;
+    artPatch[QStringLiteral("path")] = QStringLiteral("/rm/s1_e03.mkv");
+    artPatch[QStringLiteral("posterPath")] = QStringLiteral("/art/show_a_e03.jpg");
+    const int artUpdated = model.patchArtworkBatch(QVariantList{artPatch});
+    expect(artUpdated == 1
+               && model.itemAt(1).value(QStringLiteral("posterPath")).toString() == QStringLiteral("/art/show_a_e03.jpg")
+               && resetCount == 0,
+           "Targeted removal test: patchArtworkBatch resolves shifted series row after batch removals");
+}
+
+void testHubClientInPlaceRpcCachePatching() {
+    const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                             QStringLiteral("/luma-ctest-inplace-rpc-%1.sock").arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "Mock Unix RPC server (in-place cache patching) listens cleanly");
+
+    QHash<QString, int> rpcCounts;
+    bool favAState = true;
+
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
+        while (QLocalSocket *c = srv.nextPendingConnection()) {
+            QObject::connect(c, &QLocalSocket::readyRead, c, [c, &rpcCounts, &favAState]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+                    rpcCounts[method] = rpcCounts.value(method) + 1;
+                    QJsonObject result;
+
+                    if (method == QStringLiteral("library.list")) {
+                        const int limit = params.value(QStringLiteral("limit")).toInt();
+                        const bool append = params.contains(QStringLiteral("cursor"));
+                        QJsonArray items;
+                        if (limit >= 2000) {
+                            // refreshCatalog()
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/a.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Film A")},
+                                                     {QStringLiteral("isFavorite"), true},
+                                                     {QStringLiteral("posterPath"), QStringLiteral("/old/a.jpg")},
+                                                     {QStringLiteral("backdropPath"), QStringLiteral("/old/a.jpg")},
+                                                     {QStringLiteral("accentColor"), QStringLiteral("#111111")}});
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/b.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Film B")},
+                                                     {QStringLiteral("isFavorite"), false}});
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/c.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Film C")},
+                                                     {QStringLiteral("isFavorite"), true},
+                                                     {QStringLiteral("posterPath"), QStringLiteral("/old/c.jpg")},
+                                                     {QStringLiteral("backdropPath"), QStringLiteral("/old/c.jpg")},
+                                                     {QStringLiteral("accentColor"), QStringLiteral("#222222")}});
+                            result = QJsonObject{{QStringLiteral("items"), items}, {QStringLiteral("total"), 3}};
+                        } else if (!append) {
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/a.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Film A")},
+                                                     {QStringLiteral("isFavorite"), true}});
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/b.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Film B")},
+                                                     {QStringLiteral("isFavorite"), false}});
+                            result = QJsonObject{{QStringLiteral("items"), items},
+                                                 {QStringLiteral("total"), 3},
+                                                 {QStringLiteral("hasMore"), true},
+                                                 {QStringLiteral("nextCursor"), QJsonObject{{QStringLiteral("id"), 2}}}};
+                        } else {
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/c.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Film C")},
+                                                     {QStringLiteral("isFavorite"), true},
+                                                     {QStringLiteral("posterPath"), QStringLiteral("/old/c.jpg")},
+                                                     {QStringLiteral("backdropPath"), QStringLiteral("/old/c.jpg")},
+                                                     {QStringLiteral("accentColor"), QStringLiteral("#222222")}});
+                            result = QJsonObject{{QStringLiteral("items"), items},
+                                                 {QStringLiteral("total"), 3},
+                                                 {QStringLiteral("hasMore"), false},
+                                                 {QStringLiteral("nextCursor"), QJsonValue::Null}};
+                        }
+                    } else if (method == QStringLiteral("history.list")) {
+                        QJsonArray items;
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/c.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("Film C")},
+                                                 {QStringLiteral("posterPath"), QStringLiteral("/old/c.jpg")},
+                                                 {QStringLiteral("backdropPath"), QStringLiteral("/old/c.jpg")},
+                                                 {QStringLiteral("accentColor"), QStringLiteral("#222222")}});
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/hist_only.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("History Only")},
+                                                 {QStringLiteral("isFavorite"), false}});
+                        result = QJsonObject{{QStringLiteral("items"), items}, {QStringLiteral("total"), 2}, {QStringLiteral("hasMore"), false}};
+                    } else if (method == QStringLiteral("favorites.list")) {
+                        QJsonArray items;
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/a.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("Film A")},
+                                                 {QStringLiteral("isFavorite"), true}});
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/c.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("Film C")},
+                                                 {QStringLiteral("isFavorite"), true},
+                                                 {QStringLiteral("posterPath"), QStringLiteral("/old/c.jpg")},
+                                                 {QStringLiteral("backdropPath"), QStringLiteral("/old/c.jpg")},
+                                                 {QStringLiteral("accentColor"), QStringLiteral("#222222")}});
+                        if (rpcCounts.value(QStringLiteral("favorites.list")) > 1) {
+                            items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/uncached.mkv")},
+                                                     {QStringLiteral("title"), QStringLiteral("Uncached Film")},
+                                                     {QStringLiteral("isFavorite"), true}});
+                        }
+                        result = QJsonObject{{QStringLiteral("items"), items}};
+                    } else if (method == QStringLiteral("tickets.list")) {
+                        QJsonArray tickets;
+                        tickets.append(QJsonObject{{QStringLiteral("id"), 101},
+                                                   {QStringLiteral("path"), QStringLiteral("/m/c.mkv")},
+                                                   {QStringLiteral("title"), QStringLiteral("Film C")},
+                                                   {QStringLiteral("rating"), 3},
+                                                   {QStringLiteral("note"), QStringLiteral("Initial")},
+                                                   {QStringLiteral("materialTheme"), QStringLiteral("classic")},
+                                                   {QStringLiteral("stillPath"), QString()},
+                                                   {QStringLiteral("accentColor"), QString()}});
+                        tickets.append(QJsonObject{{QStringLiteral("id"), 102},
+                                                   {QStringLiteral("path"), QStringLiteral("/m/c.mkv")},
+                                                   {QStringLiteral("title"), QStringLiteral("Film C Custom")},
+                                                   {QStringLiteral("rating"), 5},
+                                                   {QStringLiteral("note"), QStringLiteral("Custom still")},
+                                                   {QStringLiteral("materialTheme"), QStringLiteral("film")},
+                                                   {QStringLiteral("stillPath"), QStringLiteral("/custom/t102.jpg")},
+                                                   {QStringLiteral("accentColor"), QStringLiteral("#abcdef")}});
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("tickets"), tickets}};
+                    } else if (method == QStringLiteral("scrapbook.list")) {
+                        QJsonArray frames;
+                        frames.append(QJsonObject{{QStringLiteral("id"), 201}, {QStringLiteral("title"), QStringLiteral("Frame 1")}});
+                        frames.append(QJsonObject{{QStringLiteral("id"), 202}, {QStringLiteral("title"), QStringLiteral("Frame 2")}});
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("frames"), frames}};
+                    } else if (method == QStringLiteral("favorites.toggle")) {
+                        const QString p = params.value(QStringLiteral("path")).toString();
+                        if (p == QStringLiteral("/m/a.mkv")) {
+                            favAState = !favAState;
+                            result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("isFavorite"), favAState}};
+                        } else {
+                            result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("isFavorite"), true}};
+                        }
+                    } else if (method == QStringLiteral("favorites.set_batch")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true},
+                                             {QStringLiteral("updated"), params.value(QStringLiteral("paths")).toArray().size()}};
+                    } else if (method == QStringLiteral("tickets.update")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true},
+                                             {QStringLiteral("updated"), true},
+                                             {QStringLiteral("accentColor"), QStringLiteral("#33aa77")}};
+                    } else if (method == QStringLiteral("tickets.delete")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true}};
+                    } else if (method == QStringLiteral("media.capture_still")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true},
+                                             {QStringLiteral("stillPath"), QStringLiteral("/stills/c_cover.jpg")},
+                                             {QStringLiteral("accentColor"), QStringLiteral("#dd6622")}};
+                    } else if (method == QStringLiteral("scrapbook.delete")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true}};
+                    } else {
+                        result = QJsonObject{{QStringLiteral("ok"), true}};
+                    }
+
+                    QJsonObject env;
+                    env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                    env[QStringLiteral("id")] = id;
+                    env[QStringLiteral("result")] = result;
+                    QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                    out.append('\n');
+                    QTimer::singleShot(2, c, [c, out]() {
+                        if (c) {
+                            c->write(out);
+                            c->flush();
+                        }
+                    });
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 2000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+    };
+
+    HubClient client(nullptr);
+    client.setSocketPath(sockPath);
+
+    // Warm all caches including library pages 1 and 2, catalog, history, favorites, tickets, scrapbook
+    client.scanFolder(QStringLiteral("/m"));
+    client.refreshHistory();
+    client.refreshFavorites();
+    client.refreshTickets();
+    client.refreshScrapbook();
+    expect(waitUntil([&]() {
+               return client.libraryLoadedCount() == 2 && client.libraryHasMore()
+                   && client.allLibraryItems().size() == 3 && client.historyItems().size() == 2
+                   && client.favoriteItems().size() == 2 && client.tickets().size() == 2
+                   && client.scrapbookFrames().size() == 2;
+           }),
+           "In-place RPC test: initial warm caches populated");
+    client.loadMoreLibrary();
+    expect(waitUntil([&]() { return client.libraryLoadedCount() == 3; }),
+           "In-place RPC test: page 2 of library loaded");
+
+    // Reset RPC counters and track signals
+    rpcCounts.clear();
+    int favSig = 0, ticketsSig = 0, scrapbookSig = 0, libResetSig = 0;
+    QObject::connect(&client, &HubClient::favoritesChanged, &client, [&]() { ++favSig; });
+    QObject::connect(&client, &HubClient::ticketsChanged, &client, [&]() { ++ticketsSig; });
+    QObject::connect(&client, &HubClient::scrapbookChanged, &client, [&]() { ++scrapbookSig; });
+    QObject::connect(client.libraryModel(), &QAbstractItemModel::modelReset, &client, [&]() { ++libResetSig; });
+
+    // 1. toggleFavorite unfavorite -> removes /m/a.mkv from m_favoriteItems in place
+    client.toggleFavorite(QStringLiteral("/m/a.mkv"));
+    expect(waitUntil([&]() { return favSig == 1 && client.favoriteItems().size() == 1; }),
+           "In-place RPC test: toggleFavorite removes unfavorited item in place");
+    expect(rpcCounts.value(QStringLiteral("favorites.list")) == 0,
+           "In-place RPC test: toggleFavorite unfavorite issues zero favorites.list RPCs");
+
+    // 2. toggleFavorite re-favorite -> copies /m/a.mkv from m_libraryItems in place
+    client.toggleFavorite(QStringLiteral("/m/a.mkv"));
+    expect(waitUntil([&]() { return favSig == 2 && client.favoriteItems().size() == 2; }),
+           "In-place RPC test: toggleFavorite adds cached favorite in place");
+    expect(rpcCounts.value(QStringLiteral("favorites.list")) == 0,
+           "In-place RPC test: toggleFavorite favorite from warm cache issues zero favorites.list RPCs");
+
+    // 3. setFavoriteBatch add from m_libraryItems (/m/b.mkv) and m_historyItems (/m/hist_only.mkv)
+    client.setFavoriteBatch({QStringLiteral("/m/b.mkv"), QStringLiteral("/m/hist_only.mkv")}, true);
+    expect(waitUntil([&]() { return favSig == 3 && client.favoriteItems().size() == 4; }),
+           "In-place RPC test: setFavoriteBatch adds cached items from library and history in place");
+    expect(rpcCounts.value(QStringLiteral("favorites.list")) == 0,
+           "In-place RPC test: setFavoriteBatch add on warm cache issues zero favorites.list RPCs");
+
+    // 4. setFavoriteBatch remove -> removes in place
+    client.setFavoriteBatch({QStringLiteral("/m/b.mkv"), QStringLiteral("/m/hist_only.mkv")}, false);
+    expect(waitUntil([&]() { return favSig == 4 && client.favoriteItems().size() == 2; }),
+           "In-place RPC test: setFavoriteBatch removes unfavorited items in place");
+    expect(rpcCounts.value(QStringLiteral("favorites.list")) == 0,
+           "In-place RPC test: setFavoriteBatch remove issues zero favorites.list RPCs");
+
+    // 5. captureStillAsCover on page-2 item /m/c.mkv updates all 6 caches in place without full-list RPCs
+    client.captureStillAsCover(QStringLiteral("/m/c.mkv"), 42.0);
+    expect(waitUntil([&]() {
+               return client.libraryModel()->itemAt(2).value(QStringLiteral("posterPath")).toString()
+                   == QStringLiteral("/stills/c_cover.jpg");
+           }),
+           "In-place RPC test: captureStillAsCover patches MediaLibraryModel page-2 item in place");
+    expect(client.libraryLoadedCount() == 3 && libResetSig == 0,
+           "In-place RPC test: captureStillAsCover preserves loaded library pages and emits zero modelReset");
+    expect(client.allLibraryItems().at(2).toMap().value(QStringLiteral("posterPath")).toString() == QStringLiteral("/stills/c_cover.jpg")
+               && client.historyItems().at(0).toMap().value(QStringLiteral("accentColor")).toString() == QStringLiteral("#dd6622"),
+           "In-place RPC test: captureStillAsCover updates allLibraryItems and historyItems in place");
+    bool favCPatched = false;
+    for (const QVariant &v : client.favoriteItems()) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("path")).toString() == QStringLiteral("/m/c.mkv")) {
+            favCPatched = (m.value(QStringLiteral("posterPath")).toString() == QStringLiteral("/stills/c_cover.jpg")
+                           && m.value(QStringLiteral("accentColor")).toString() == QStringLiteral("#dd6622"));
+        }
+    }
+    expect(favCPatched, "In-place RPC test: captureStillAsCover updates favoriteItems in place");
+    // Ticket 101 had empty stillPath & accentColor -> filled; Ticket 102 had custom values -> preserved!
+    expect(client.tickets().at(0).toMap().value(QStringLiteral("stillPath")).toString() == QStringLiteral("/stills/c_cover.jpg")
+               && client.tickets().at(0).toMap().value(QStringLiteral("accentColor")).toString() == QStringLiteral("#dd6622")
+               && client.tickets().at(1).toMap().value(QStringLiteral("stillPath")).toString() == QStringLiteral("/custom/t102.jpg")
+               && client.tickets().at(1).toMap().value(QStringLiteral("accentColor")).toString() == QStringLiteral("#abcdef"),
+           "In-place RPC test: captureStillAsCover applies list_tickets_paged fallback rules to m_tickets");
+    expect(rpcCounts.value(QStringLiteral("library.list")) == 0
+               && rpcCounts.value(QStringLiteral("history.list")) == 0
+               && rpcCounts.value(QStringLiteral("favorites.list")) == 0
+               && rpcCounts.value(QStringLiteral("tickets.list")) == 0,
+           "In-place RPC test: captureStillAsCover issues zero full-list RPCs");
+
+    // 6. updateTicket patches matching ticket in place including resolved accentColor from response
+    const int ticketsSigBeforeUpdate = ticketsSig;
+    client.updateTicket(101, QVariantMap{
+                                 {QStringLiteral("note"), QStringLiteral("Updated note")},
+                                 {QStringLiteral("rating"), 4},
+                                 {QStringLiteral("materialTheme"), QStringLiteral("obsidian")},
+                                 {QStringLiteral("stillPath"), QStringLiteral("/stills/t101_new.jpg")},
+                             });
+    expect(waitUntil([&]() { return ticketsSig > ticketsSigBeforeUpdate; }),
+           "In-place RPC test: updateTicket emits ticketsChanged");
+    const QVariantMap t101 = client.tickets().at(0).toMap();
+    expect(t101.value(QStringLiteral("note")).toString() == QStringLiteral("Updated note")
+               && t101.value(QStringLiteral("rating")).toInt() == 4
+               && t101.value(QStringLiteral("materialTheme")).toString() == QStringLiteral("velvet")
+               && t101.value(QStringLiteral("stillPath")).toString() == QStringLiteral("/stills/t101_new.jpg")
+               && t101.value(QStringLiteral("accentColor")).toString() == QStringLiteral("#33aa77"),
+           "In-place RPC test: updateTicket patches ticket fields and response accentColor in place");
+    expect(rpcCounts.value(QStringLiteral("tickets.list")) == 0,
+           "In-place RPC test: updateTicket issues zero tickets.list RPCs");
+
+    // 7. deleteTicket removes matching ticket in place
+    client.deleteTicket(102);
+    expect(waitUntil([&]() { return client.tickets().size() == 1; }),
+           "In-place RPC test: deleteTicket removes ticket in place");
+    expect(client.tickets().at(0).toMap().value(QStringLiteral("id")).toInt() == 101
+               && rpcCounts.value(QStringLiteral("tickets.list")) == 0,
+           "In-place RPC test: deleteTicket issues zero tickets.list RPCs");
+
+    // 8. deleteScrapbookFrame removes frame in place
+    client.deleteScrapbookFrame(201);
+    expect(waitUntil([&]() { return scrapbookSig == 1 && client.scrapbookFrames().size() == 1; }),
+           "In-place RPC test: deleteScrapbookFrame removes frame in place");
+    expect(client.scrapbookFrames().at(0).toMap().value(QStringLiteral("id")).toInt() == 202
+               && rpcCounts.value(QStringLiteral("scrapbook.list")) == 0,
+           "In-place RPC test: deleteScrapbookFrame issues zero scrapbook.list RPCs");
+
+    // 9. Cache-miss fallback: adding an uncached favorite falls back to favorites.list
+    client.toggleFavorite(QStringLiteral("/m/uncached.mkv"));
+    expect(waitUntil([&]() { return rpcCounts.value(QStringLiteral("favorites.list")) == 1; }),
+           "In-place RPC test: adding uncached favorite falls back to favorites.list");
+}
+
 void testCamillaDspTimerGating() {
     auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 1500) -> bool {
         QElapsedTimer timer;
@@ -3897,6 +4309,8 @@ int main(int argc, char *argv[]) {
     testVulkanWsiValidationAndFallbackGuards();
     testTicketAudioPlayerLazyBackendInit();
     testQueueShuffleTraversalPolicy();
+    testMediaLibraryModelTargetedRowRemovals();
+    testHubClientInPlaceRpcCachePatching();
     testCamillaDspTimerGating();
     testHubClientWatchdogIdleAndTrafficReset();
     return g_failures == 0 ? 0 : 1;

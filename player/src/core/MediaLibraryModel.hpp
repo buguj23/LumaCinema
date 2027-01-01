@@ -80,6 +80,7 @@ private:
     void rebuildRawPathIndex();
     void rebuildDisplayPathIndex();
     void indexDisplayRow(int row);
+    void removePaths(const QSet<QString> &paths);
     static QVariantList buildGrouped(const QVariantList &raw,
                                      bool groupSeries,
                                      QHash<QString, QList<std::pair<int, int>>> *groupIndexOut = nullptr);
