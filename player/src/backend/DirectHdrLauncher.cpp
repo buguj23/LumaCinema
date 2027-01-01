@@ -379,6 +379,7 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     }
 
     int waylandClientFd = -1;
+    QString waylandSocketName;
     bool useWaylandSubsurface = false;
 #ifdef Q_OS_UNIX
     const bool wantsWaylandSubsurface =
@@ -398,8 +399,13 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
             m_subsurfaceHost->setDisplayAdapter(m_waylandAdapter.data());
         }
         if (m_subsurfaceHost->start()) {
-            waylandClientFd = m_subsurfaceHost->takeClientSocketFd();
-            useWaylandSubsurface = (waylandClientFd >= 0);
+            waylandSocketName = m_subsurfaceHost->waylandSocketName();
+            if (!waylandSocketName.isEmpty()) {
+                useWaylandSubsurface = true;
+            } else {
+                waylandClientFd = m_subsurfaceHost->takeClientSocketFd();
+                useWaylandSubsurface = (waylandClientFd >= 0);
+            }
             if (useWaylandSubsurface && m_lastViewportVisible
                 && m_lastViewportRect.width() > 0.0 && m_lastViewportRect.height() > 0.0) {
                 m_subsurfaceHost->setViewportGeometry(m_lastViewportRect, m_lastViewportDpr);
@@ -534,7 +540,11 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
         hasCustomEnv = true;
     }
 #ifdef Q_OS_UNIX
-    if (waylandClientFd >= 0) {
+    if (!waylandSocketName.isEmpty()) {
+        procEnv.remove(QStringLiteral("WAYLAND_SOCKET"));
+        procEnv.insert(QStringLiteral("WAYLAND_DISPLAY"), waylandSocketName);
+        hasCustomEnv = true;
+    } else if (waylandClientFd >= 0) {
         procEnv.remove(QStringLiteral("WAYLAND_DISPLAY"));
         procEnv.insert(QStringLiteral("WAYLAND_SOCKET"), QString::number(waylandClientFd));
         hasCustomEnv = true;

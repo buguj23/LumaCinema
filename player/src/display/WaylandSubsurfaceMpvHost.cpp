@@ -2,6 +2,8 @@
 #include "display/WaylandDisplayAdapter.hpp"
 #include "display/WaylandSubsurfaceHostClient.hpp"
 
+#include <QAbstractEventDispatcher>
+#include <QCoreApplication>
 #include <QDebug>
 #include <QPointer>
 #include <QQuickWindow>
@@ -10,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -20,6 +23,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -205,6 +209,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
     uint32_t lastSentConfigureSerial = 0;
     uint32_t lastAckedConfigureSerial = 0;
     int clientSocketFd = -1;
+    QString listeningSocketName;
 
 #if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER)
     struct ForwardedGlobal {
@@ -243,6 +248,9 @@ struct WaylandSubsurfaceMpvHost::Impl {
     wl_listener clientDestroyListener{};
     bool clientDestroyListenerRegistered = false;
     QSocketNotifier *socketNotifier = nullptr;
+    wl_event_queue *hostQueue = nullptr;
+    QMetaObject::Connection hostQueueAwakeConn;
+    QMetaObject::Connection hostQueueBlockConn;
 
     wl_host::HostRegistry *hostRegistry = nullptr;
     std::vector<std::unique_ptr<ForwardedGlobal>> forwardedGlobals;
@@ -253,6 +261,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
     std::unordered_map<wl_proxy *, ProxyObject *> hostToProxy;
     std::unordered_map<wl_resource *, LocalSurface *> localSurfaces;
     std::unordered_set<XdgSurfaceState *> xdgSurfaces;
+    std::unordered_map<wl_surface *, wp_viewport *> clientOwnedViewports;
 
     wl_surface *activeMpvHostSurface = nullptr;
     wl_subsurface *hostSubsurface = nullptr;
@@ -273,6 +282,22 @@ struct WaylandSubsurfaceMpvHost::Impl {
     void flushServerClients() const {
         if (serverDisplay) {
             wl_display_flush_clients(serverDisplay);
+        }
+    }
+
+    void pumpHostQueue() const {
+        if (tearingDown || !hostQueue) return;
+        if (wl_display *dpy = hostDisplay()) {
+            wl_display_dispatch_queue_pending(dpy, hostQueue);
+            flushServerClients();
+        }
+    }
+
+    void roundtripHostQueue() const {
+        if (tearingDown || !hostQueue) return;
+        if (wl_display *dpy = hostDisplay()) {
+            wl_display_roundtrip_queue(dpy, hostQueue);
+            flushServerClients();
         }
     }
 
@@ -331,7 +356,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
                 static_cast<int32_t>(std::lround(logicalRect.x())),
                 static_cast<int32_t>(std::lround(logicalRect.y())));
         }
-        if (hostViewport) {
+        if (hostViewport && hostViewportOwned) {
             wl_host::setHostViewportDestination(hostViewport, logical.width(), logical.height());
         }
         flushHostDisplay();
@@ -345,9 +370,21 @@ struct WaylandSubsurfaceMpvHost::Impl {
         const QSize logical = computeLogicalSize();
         wl_array states;
         wl_array_init(&states);
-        auto *state = static_cast<uint32_t *>(wl_array_add(&states, sizeof(uint32_t)));
-        if (state) {
-            *state = XDG_TOPLEVEL_STATE_ACTIVATED;
+        // Include all four tiled states (xdg_toplevel v2+) so stock mpv strictly constrains
+        // its swapchain and wp_viewport destination to the exact Qt video-hole logical rect
+        // instead of expanding to the raw 4K/8K video frame size.
+        static constexpr uint32_t kEmbeddedStates[] = {
+            XDG_TOPLEVEL_STATE_MAXIMIZED,
+            XDG_TOPLEVEL_STATE_ACTIVATED,
+            XDG_TOPLEVEL_STATE_TILED_LEFT,
+            XDG_TOPLEVEL_STATE_TILED_RIGHT,
+            XDG_TOPLEVEL_STATE_TILED_TOP,
+            XDG_TOPLEVEL_STATE_TILED_BOTTOM,
+        };
+        for (uint32_t st : kEmbeddedStates) {
+            if (auto *slot = static_cast<uint32_t *>(wl_array_add(&states, sizeof(uint32_t)))) {
+                *slot = st;
+            }
         }
         xdg_toplevel_send_configure(activeXdgSurface->toplevelRes, logical.width(), logical.height(), &states);
         wl_array_release(&states);
@@ -405,7 +442,11 @@ struct WaylandSubsurfaceMpvHost::Impl {
             if (hostSubsurface) {
                 wl_host::placeSubsurfaceBelow(hostSubsurface, adapter->parentSurface());
                 wl_host::setEmptyInputRegion(adapter->compositor(), xdg->hostSurface);
-                if (adapter->viewporter()) {
+                auto vit = clientOwnedViewports.find(xdg->hostSurface);
+                if (vit != clientOwnedViewports.end() && vit->second) {
+                    hostViewport = vit->second;
+                    hostViewportOwned = false;
+                } else if (adapter->viewporter()) {
                     hostViewport = wl_host::createHostViewport(adapter->viewporter(), xdg->hostSurface);
                     hostViewportOwned = (hostViewport != nullptr);
                 }
@@ -440,6 +481,18 @@ struct WaylandSubsurfaceMpvHost::Impl {
                 if (reinterpret_cast<wl_surface *>(obj->hostProxy) == impl->activeMpvHostSurface) {
                     impl->detachActiveSubsurface();
                 }
+                if (obj->interface && obj->interface->name && std::strcmp(obj->interface->name, "wl_surface") == 0) {
+                    impl->clientOwnedViewports.erase(reinterpret_cast<wl_surface *>(obj->hostProxy));
+                }
+                if (obj->interface && obj->interface->name && std::strcmp(obj->interface->name, "wp_viewport") == 0) {
+                    for (auto it = impl->clientOwnedViewports.begin(); it != impl->clientOwnedViewports.end();) {
+                        if (it->second == reinterpret_cast<wp_viewport *>(obj->hostProxy)) {
+                            it = impl->clientOwnedViewports.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
                 if (reinterpret_cast<wp_viewport *>(obj->hostProxy) == impl->hostViewport && !impl->hostViewportOwned) {
                     impl->hostViewport = nullptr;
                 }
@@ -471,6 +524,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
         int fdsToClose[kMaxWaylandArgs];
         int fdCount = 0;
 
+        wl_client *targetClient = wl_resource_get_client(obj->clientRes);
         for (int i = 0; i < n; ++i) {
             outArgs[i] = args[i];
             switch (tokens[i]) {
@@ -482,15 +536,25 @@ struct WaylandSubsurfaceMpvHost::Impl {
             case 'o': {
                 auto *argProxy = reinterpret_cast<wl_proxy *>(args[i].o);
                 if (!argProxy) {
-                    outArgs[i].o = nullptr;
+                    if (nullable[i]) {
+                        outArgs[i].o = nullptr;
+                    } else {
+                        for (int k = 0; k < fdCount; ++k) {
+#ifdef Q_OS_UNIX
+                            ::close(fdsToClose[k]);
+#endif
+                        }
+                        return 0;
+                    }
                 } else {
                     auto it = impl->hostToProxy.find(argProxy);
-                    if (it != impl->hostToProxy.end() && it->second && it->second->clientRes) {
+                    if (it != impl->hostToProxy.end() && it->second && it->second->clientRes
+                        && wl_resource_get_client(it->second->clientRes) == targetClient) {
                         outArgs[i].o = reinterpret_cast<wl_object *>(it->second->clientRes);
                     } else if (nullable[i]) {
                         outArgs[i].o = nullptr;
                     } else {
-                        // Unmapped non-nullable object (e.g. wl_output not yet bound by client): skip safely.
+                        // Unmapped non-nullable object (e.g. host wl_output owned by Qt): skip safely.
                         for (int k = 0; k < fdCount; ++k) {
 #ifdef Q_OS_UNIX
                             ::close(fdsToClose[k]);
@@ -504,7 +568,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
             case 'n': {
                 auto *childProxy = reinterpret_cast<wl_proxy *>(args[i].o);
                 const wl_interface *childIface = msg->types ? msg->types[i] : nullptr;
-                if (!childProxy || !childIface || !impl->client) {
+                if (!childProxy || !childIface || !targetClient) {
                     for (int k = 0; k < fdCount; ++k) {
 #ifdef Q_OS_UNIX
                         ::close(fdsToClose[k]);
@@ -513,7 +577,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
                     return 0;
                 }
                 const uint32_t ver = wl_proxy_get_version(childProxy);
-                wl_resource *childRes = wl_resource_create(impl->client, childIface, static_cast<int>(ver), 0);
+                wl_resource *childRes = wl_resource_create(targetClient, childIface, static_cast<int>(ver), 0);
                 if (!childRes) {
                     wl_proxy_destroy(childProxy);
                     for (int k = 0; k < fdCount; ++k) {
@@ -585,8 +649,8 @@ struct WaylandSubsurfaceMpvHost::Impl {
             }
         }
 
-        // Avoid wp_viewporter::viewport_exists if mpv creates its own wp_viewport on the active subsurface.
-        bool mpvCreatingViewportOnActive = false;
+        // Avoid wp_viewporter::viewport_exists if mpv creates its own wp_viewport before or after get_toplevel.
+        wl_surface *mpvViewportTargetSurf = nullptr;
         if (std::strcmp(ifaceName, "wp_viewporter") == 0
             && std::strcmp(msg->name, "get_viewport") == 0) {
             auto *surfRes = reinterpret_cast<wl_resource *>(args[1].o);
@@ -594,11 +658,11 @@ struct WaylandSubsurfaceMpvHost::Impl {
             wl_surface *targetSurf = (it != impl->resourceToProxy.end() && it->second)
                                          ? reinterpret_cast<wl_surface *>(it->second->hostProxy)
                                          : nullptr;
+            mpvViewportTargetSurf = targetSurf;
             if (targetSurf && targetSurf == impl->activeMpvHostSurface && impl->hostViewport && impl->hostViewportOwned) {
                 wl_host::destroyHostViewport(impl->hostViewport);
                 impl->hostViewport = nullptr;
                 impl->hostViewportOwned = false;
-                mpvCreatingViewportOnActive = true;
             }
         }
 
@@ -643,6 +707,17 @@ struct WaylandSubsurfaceMpvHost::Impl {
             }
         }
 
+        // Clamp mpv's wp_viewport.set_destination on the active subsurface to the Qt video-hole
+        // logical geometry so a 4K/8K stream can never overflow the parent Qt window.
+        if (std::strcmp(ifaceName, "wp_viewport") == 0
+            && std::strcmp(msg->name, "set_destination") == 0
+            && reinterpret_cast<wp_viewport *>(obj->hostProxy) == impl->hostViewport
+            && n >= 2 && tokens[0] == 'i' && tokens[1] == 'i') {
+            const QSize logical = impl->computeLogicalSize();
+            hostArgs[0].i = logical.width();
+            hostArgs[1].i = logical.height();
+        }
+
         const bool isDestructor = isDestructorRequest(obj->interface, msg->name);
         const uint32_t flags = isDestructor ? WL_MARSHAL_FLAG_DESTROY : 0u;
         const uint32_t parentVer = wl_proxy_get_version(obj->hostProxy);
@@ -668,9 +743,12 @@ struct WaylandSubsurfaceMpvHost::Impl {
                 wl_resource_get_client(clientRes), newIdIface, static_cast<int>(childVer), newIdValue);
             if (childRes) {
                 impl->registerProxyPair(childRes, childHostProxy, newIdIface);
-                if (mpvCreatingViewportOnActive) {
-                    impl->hostViewport = reinterpret_cast<wp_viewport *>(childHostProxy);
-                    impl->hostViewportOwned = false;
+                if (mpvViewportTargetSurf) {
+                    impl->clientOwnedViewports[mpvViewportTargetSurf] = reinterpret_cast<wp_viewport *>(childHostProxy);
+                    if (mpvViewportTargetSurf == impl->activeMpvHostSurface) {
+                        impl->hostViewport = reinterpret_cast<wp_viewport *>(childHostProxy);
+                        impl->hostViewportOwned = false;
+                    }
                 }
             } else {
                 wl_proxy_destroy(childHostProxy);
@@ -703,6 +781,21 @@ struct WaylandSubsurfaceMpvHost::Impl {
         }
 
         impl->flushHostDisplay();
+
+        // Synchronize host reply bursts before libwayland-server answers a client's subsequent
+        // wl_display.sync (critical for NVIDIA Vulkan WSI zwp_linux_dmabuf_v1.get_surface_feedback
+        // and wp_color_manager_v1 queries).
+        if ((std::strcmp(ifaceName, "zwp_linux_dmabuf_v1") == 0
+             && (std::strcmp(msg->name, "get_default_feedback") == 0
+                 || std::strcmp(msg->name, "get_surface_feedback") == 0))
+            || (std::strcmp(ifaceName, "wp_color_manager_v1") == 0
+                && std::strcmp(msg->name, "get_surface_feedback") == 0)
+            || (std::strcmp(ifaceName, "wp_color_management_surface_feedback_v1") == 0
+                && std::strcmp(msg->name, "get_preferred") == 0)
+            || (std::strcmp(ifaceName, "wp_image_description_v1") == 0
+                && std::strcmp(msg->name, "get_information") == 0)) {
+            impl->roundtripHostQueue();
+        }
         return 0;
     }
 
@@ -717,6 +810,9 @@ struct WaylandSubsurfaceMpvHost::Impl {
         resourceToProxy[clientRes] = obj;
         hostToProxy[hostProxy] = obj;
 
+        if (hostQueue && hostProxy) {
+            wl_proxy_set_queue(hostProxy, hostQueue);
+        }
         wl_resource_set_dispatcher(clientRes, &Impl::onClientRequest, nullptr, obj, &Impl::onProxyResourceDestroy);
         wl_proxy_add_dispatcher(hostProxy, &Impl::onHostEvent, nullptr, obj);
         return obj;
@@ -739,6 +835,14 @@ struct WaylandSubsurfaceMpvHost::Impl {
         }
         impl->registerProxyPair(res, hostProxy, fg->interface);
         impl->flushHostDisplay();
+        const char *iname = fg->interface->name ? fg->interface->name : "";
+        if (std::strcmp(iname, "zwp_linux_dmabuf_v1") == 0
+            || std::strcmp(iname, "wl_shm") == 0
+            || std::strcmp(iname, "wl_output") == 0
+            || std::strcmp(iname, "wp_color_manager_v1") == 0
+            || std::strcmp(iname, "wp_color_representation_manager_v1") == 0) {
+            impl->roundtripHostQueue();
+        }
     }
 
     // --- Local fallback wl_compositor (used only in standalone/offscreen test mode without host wl_display) ---
@@ -885,10 +989,30 @@ struct WaylandSubsurfaceMpvHost::Impl {
     static void xdgToplevelResize(wl_client *, wl_resource *, wl_resource *, uint32_t, uint32_t) {}
     static void xdgToplevelSetMaxSize(wl_client *, wl_resource *, int32_t, int32_t) {}
     static void xdgToplevelSetMinSize(wl_client *, wl_resource *, int32_t, int32_t) {}
-    static void xdgToplevelSetMaximized(wl_client *, wl_resource *) {}
-    static void xdgToplevelUnsetMaximized(wl_client *, wl_resource *) {}
-    static void xdgToplevelSetFullscreen(wl_client *, wl_resource *, wl_resource *) {}
-    static void xdgToplevelUnsetFullscreen(wl_client *, wl_resource *) {}
+    static void xdgToplevelSetMaximized(wl_client *, wl_resource *res) {
+        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+        if (xdg && xdg->impl && xdg->impl->activeXdgSurface == xdg) {
+            xdg->impl->sendToplevelConfigureNow();
+        }
+    }
+    static void xdgToplevelUnsetMaximized(wl_client *, wl_resource *res) {
+        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+        if (xdg && xdg->impl && xdg->impl->activeXdgSurface == xdg) {
+            xdg->impl->sendToplevelConfigureNow();
+        }
+    }
+    static void xdgToplevelSetFullscreen(wl_client *, wl_resource *res, wl_resource *) {
+        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+        if (xdg && xdg->impl && xdg->impl->activeXdgSurface == xdg) {
+            xdg->impl->sendToplevelConfigureNow();
+        }
+    }
+    static void xdgToplevelUnsetFullscreen(wl_client *, wl_resource *res) {
+        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+        if (xdg && xdg->impl && xdg->impl->activeXdgSurface == xdg) {
+            xdg->impl->sendToplevelConfigureNow();
+        }
+    }
     static void xdgToplevelSetMinimized(wl_client *, wl_resource *) {}
 
     static void xdgSurfaceDestroyReq(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
@@ -1200,11 +1324,40 @@ bool WaylandSubsurfaceMpvHost::start() {
         return false;
     }
 
+    if (wl_display *dpy = m_impl->hostDisplay()) {
+        m_impl->hostQueue = wl_display_create_queue(dpy);
+        if (auto *disp = QCoreApplication::eventDispatcher()) {
+            m_impl->hostQueueAwakeConn = QObject::connect(disp, &QAbstractEventDispatcher::awake, this, [this]() {
+                if (m_impl) m_impl->pumpHostQueue();
+            });
+            m_impl->hostQueueBlockConn = QObject::connect(disp, &QAbstractEventDispatcher::aboutToBlock, this, [this]() {
+                if (m_impl) m_impl->pumpHostQueue();
+            });
+        }
+    }
+
     m_impl->setupHostGlobalForwarding();
 #ifdef LUMA_HAS_WL_XDG_SHELL
     m_impl->xdgWmBaseGlobal = wl_global_create(
         m_impl->serverDisplay, &xdg_wm_base_interface, 3, m_impl.get(), &Impl::onXdgWmBaseBind);
 #endif
+
+    // Bind a private 0600 Unix listening socket in $XDG_RUNTIME_DIR so multi-connection
+    // clients (mpv + Vulkan WSI / libplacebo probing wl_display_connect multiple times)
+    // connect cleanly without hitting libwayland-client's one-shot WAYLAND_SOCKET unsetenv.
+    const QByteArray xdgRuntime = qgetenv("XDG_RUNTIME_DIR");
+    if (!xdgRuntime.isEmpty()) {
+        static std::atomic<uint64_t> s_socketSeq{0};
+        const QString sockName = QStringLiteral("lumacinema-wl-%1-%2")
+                                     .arg(static_cast<qulonglong>(::getpid()))
+                                     .arg(static_cast<qulonglong>(++s_socketSeq));
+        const QByteArray sockNameUtf8 = sockName.toUtf8();
+        if (wl_display_add_socket(m_impl->serverDisplay, sockNameUtf8.constData()) == 0) {
+            const QByteArray fullPath = xdgRuntime + "/" + sockNameUtf8;
+            ::chmod(fullPath.constData(), 0600);
+            m_impl->listeningSocketName = sockName;
+        }
+    }
 
     // wl_client_create takes ownership of fds[0] on success.
     m_impl->client = wl_client_create(m_impl->serverDisplay, fds[0]);
@@ -1261,6 +1414,10 @@ int WaylandSubsurfaceMpvHost::takeClientSocketFd() {
     return fd;
 }
 
+QString WaylandSubsurfaceMpvHost::waylandSocketName() const {
+    return m_impl ? m_impl->listeningSocketName : QString();
+}
+
 void WaylandSubsurfaceMpvHost::teardown() {
     if (!m_impl || m_impl->tearingDown) return;
     m_impl->tearingDown = true;
@@ -1281,6 +1438,8 @@ void WaylandSubsurfaceMpvHost::teardown() {
         delete m_impl->socketNotifier;
         m_impl->socketNotifier = nullptr;
     }
+    QObject::disconnect(m_impl->hostQueueAwakeConn);
+    QObject::disconnect(m_impl->hostQueueBlockConn);
 
     m_impl->detachActiveSubsurface();
 
@@ -1316,11 +1475,16 @@ void WaylandSubsurfaceMpvHost::teardown() {
         wl_host::destroyHostRegistry(m_impl->hostRegistry);
         m_impl->hostRegistry = nullptr;
     }
+    if (m_impl->hostQueue) {
+        wl_event_queue_destroy(m_impl->hostQueue);
+        m_impl->hostQueue = nullptr;
+    }
 
     m_impl->resourceToProxy.clear();
     m_impl->hostToProxy.clear();
     m_impl->localSurfaces.clear();
     m_impl->xdgSurfaces.clear();
+    m_impl->clientOwnedViewports.clear();
     m_impl->activeXdgSurface = nullptr;
     m_impl->flushHostDisplay();
 #endif
@@ -1331,6 +1495,7 @@ void WaylandSubsurfaceMpvHost::teardown() {
     m_impl->resizeConfigurePending = false;
     m_impl->lastSentConfigureSerial = 0;
     m_impl->lastAckedConfigureSerial = 0;
+    m_impl->listeningSocketName.clear();
     m_impl->tearingDown = false;
 
     if (m_impl->ready) {

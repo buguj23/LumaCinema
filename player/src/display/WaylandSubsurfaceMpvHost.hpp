@@ -55,6 +55,10 @@ public:
     // Transfers ownership of the SOCK_CLOEXEC client socket FD to the caller (-1 if unavailable).
     int takeClientSocketFd();
 
+    // Private listening socket name bound in $XDG_RUNTIME_DIR via wl_display_add_socket
+    // (0600 permissions, safe for multi-connection Wayland clients such as mpv + Vulkan WSI).
+    QString waylandSocketName() const;
+
     // Cleanly destroys subsurface, proxy objects, server wl_display, and closes any open FDs.
     void teardown();
 
