@@ -2,7 +2,7 @@
 name = "luma-hub"
 version = "0.7.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/buguj23/LumaCinema"
 description = "LumaCinema Rust Media Hub Daemon — SQLite WAL/FTS5 Library, Async Artwork Queue, WebDAV/Jellyfin/Emby VFS, IPTV & Hardened MCP Server"

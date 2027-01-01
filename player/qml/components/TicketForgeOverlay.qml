@@ -836,8 +836,8 @@ Item {
                         border.color: pickMa.containsMouse ? "#e6c27a" : "#26ffffff"
                         clip: true
                         scale: (pickMa.pressed && !Theme.reducedMotion) ? 0.97 : 1.0
-                        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
-                        Behavior on border.color { ColorAnimation { duration: 120 } }
+                        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Theme.easeOut } }
+                        Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
 
                         Image {
                             anchors.fill: parent
@@ -966,7 +966,9 @@ Item {
                 color: titleFloatMa.containsMouse || forge.titleEditing ? "#e6191d28" : "#cc11141c"
                 border.width: 1
                 border.color: forge.titleEditing ? "#f3d285" : (titleFloatMa.containsMouse ? "#aae6c27a" : "#55e6c27a")
-                Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
+                scale: (titleFloatMa.pressed && !Theme.reducedMotion) ? Theme.bentoPressScale : 1.0
+                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Theme.easeOut } }
+                Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
 
                 // View mode: floating luminous film title + edit pencil hint
                 Row {
@@ -1094,7 +1096,7 @@ Item {
                 radius: 22
                 color: forge.materialApplied ? forge.materialMeta(forge.renderedMaterial).rim : "#d4b375"
                 opacity: forge.stage === "title" ? 0.18 : 0.13
-                Behavior on color { ColorAnimation { duration: 280 } }
+                Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durSlow } }
             }
 
             // PHYSICAL TICKET BODY (transitions live from pristine blank stock -> stamped -> photo -> embossed!)
@@ -1119,8 +1121,8 @@ Item {
                               ? "#c9a66b"
                               : (!forge.materialApplied ? "#42c9a66b"
                                  : (isSwiss ? "#d6cfc0" : (isFilm ? "#3a3731" : (isHanken ? "#cec3ae" : (isHolo ? "#d3d1c9" : (isVelvet ? "#3c3e44" : "#3f382c"))))))
-                Behavior on color { ColorAnimation { duration: 300 } }
-                Behavior on border.color { ColorAnimation { duration: 220 } }
+                Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durSlow } }
+                Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFeedbackSlow } }
 
                 // Letterpress inner blind-embossed frame
                 Rectangle {
@@ -1987,8 +1989,8 @@ Item {
                         Keys.onReturnPressed: forge.triggerMaterialRoll(matBtn.modelData.id)
                         Keys.onSpacePressed: forge.triggerMaterialRoll(matBtn.modelData.id)
                         scale: (matMa.pressed && !Theme.reducedMotion) ? 0.96 : 1.0
-                        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
-                        Behavior on border.color { ColorAnimation { duration: 150 } }
+                        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Theme.easeOut } }
+                        Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFeedbackFast } }
 
                         Row {
                             anchors.fill: parent; anchors.margins: 10; spacing: 9

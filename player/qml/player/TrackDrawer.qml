@@ -162,10 +162,19 @@ GlassIsland {
             // =================================================================
             // TAB 1: SUBTITLES (Primary, Secondary Dual Sub, Tactile Steppers)
             // =================================================================
-            Column {
+            BentoMotion {
                 visible: drawer.activeTab === "subtitle"
+                active: drawer.visible && drawer.activeTab === "subtitle"
                 width: parent.width
-                spacing: 8
+                height: subtitleTabCol.implicitHeight
+                enterOffsetY: 6
+                enterDuration: Theme.durFeedbackSlow
+                exitDuration: Theme.durFeedbackFast
+
+                Column {
+                    id: subtitleTabCol
+                    width: parent.width
+                    spacing: 8
 
                 Item {
                     width: parent.width; height: 28
@@ -715,15 +724,25 @@ GlassIsland {
                         }
                     }
                 }
+                }
             }
 
             // =================================================================
             // TAB 2: AUDIO TRACKS, AUDIO DELAY, PICTURE GEOMETRY, CHAPTERS
             // =================================================================
-            Column {
+            BentoMotion {
                 visible: drawer.activeTab === "audio"
+                active: drawer.visible && drawer.activeTab === "audio"
                 width: parent.width
-                spacing: 12
+                height: audioTabCol.implicitHeight
+                enterOffsetY: 6
+                enterDuration: Theme.durFeedbackSlow
+                exitDuration: Theme.durFeedbackFast
+
+                Column {
+                    id: audioTabCol
+                    width: parent.width
+                    spacing: 12
 
                 Text { text: "音轨选择"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.DemiBold }
                 Column {
@@ -850,6 +869,7 @@ GlassIsland {
                             onClicked: Player.selectChapter(index)
                         }
                     }
+                }
                 }
             }
         }

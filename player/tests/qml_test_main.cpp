@@ -23,6 +23,8 @@ public slots:
         const QString root = QStringLiteral(LUMA_QML_SRC_DIR);
         qmlRegisterSingletonType(QUrl::fromLocalFile(root + QStringLiteral("/theme/Theme.qml")),
                                  "LumaCinema", 1, 0, "Theme");
+        qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/BentoMotion.qml")),
+                        "LumaCinema", 1, 0, "BentoMotion");
         qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/GlassIsland.qml")),
                         "LumaCinema", 1, 0, "GlassIsland");
         qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/IconButton.qml")),
