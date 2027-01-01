@@ -1,0 +1,331 @@
+name: CI Wayland Headless (x86_64)
+
+on:
+  push:
+    branches: [main, 'refactor/**', 'feat/**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-wayland-headless-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect Wayland Paths
+    runs-on: ubuntu-24.04
+    outputs:
+      run_wayland: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.wayland }}
+    steps:
+      - name: Check whether Wayland/player/test paths changed
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            wayland:
+              - 'player/**'
+              - 'shaders/**'
+              - 'tests/**'
+              - 'CMakeLists.txt'
+              - 'CMakePresets.json'
+              - '.github/workflows/ci-wayland-headless.yml'
+
+  prepare-fixtures:
+    name: Generate Canonical Synthetic Media Fixtures
+    needs: [changes]
+    if: needs.changes.outputs.run_wayland == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache generated FFmpeg fixtures
+        id: fix-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/luma-ci-fixtures
+          key: luma-fixtures-v1-${{ hashFiles('tests/fixtures.py') }}
+      - name: Generate & verify fixtures if cache miss
+        if: steps.fix-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg python3
+          python3 tests/fixtures.py --out-dir /tmp/luma-ci-fixtures --check
+      - name: Upload synthetic fixtures artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-media-fixtures
+          path: /tmp/luma-ci-fixtures
+          retention-days: 1
+
+  build-wayland-x86_64:
+    name: Build Wayland Player (x86_64)
+    needs: [changes]
+    if: needs.changes.outputs.run_wayland == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:42
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Wayland player build dependencies (x86_64)
+        run: |
+          dnf -y install --setopt=install_weak_deps=False \
+            cmake ninja-build gcc gcc-c++ pkgconf-pkg-config ccache python3 \
+            qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
+            qt6-qtmultimedia-devel qt6-qtshadertools-devel \
+            mpv-devel libplacebo-devel libass-devel \
+            libavcodec-free-devel libavformat-free-devel libavutil-free-devel libswresample-free-devel \
+            pipewire-devel alsa-lib-devel \
+            vulkan-headers vulkan-loader-devel mesa-libGL-devel mesa-libEGL-devel libdrm-devel \
+            wayland-devel wayland-protocols-devel \
+            libX11-devel libXrandr-devel
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: cpp-wayland-x86_64-headless
+          max-size: 1G
+      - name: Configure & build luma-cinema
+        run: |
+          cmake --preset ci-headless -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON
+          cmake --build --preset ci-headless --target luma-cinema -j"$(nproc)"
+      - name: Preserve native helper SONAME chain for compositor jobs
+        run: |
+          helper_dir=build-ci-headless/player
+          test -e "$helper_dir/libluma-placebo-libav.so.1"
+          (cd "$helper_dir" && tar -czf native-runtime-libs.tar.gz libluma-placebo-libav.so*)
+      - name: Upload x86_64 Wayland luma-cinema artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luma-cinema-wayland-x86_64
+          path: |
+            build-ci-headless/player/luma-cinema
+            build-ci-headless/player/native-runtime-libs.tar.gz
+            build-ci-headless/player/shaders/**
+          retention-days: 1
+
+  weston-headless:
+    name: Weston Headless (x86_64)
+    needs: [changes, prepare-fixtures, build-wayland-x86_64]
+    if: needs.changes.outputs.run_wayland == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:42
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Weston & headless runtime dependencies
+        run: |
+          dnf -y install dnf-plugins-core
+          dnf -y install "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
+          dnf -y swap --allowerasing ffmpeg-free ffmpeg
+          dnf -y install --setopt=install_weak_deps=False \
+            python3 python3-gobject dbus-daemon dbus-tools glib2 \
+            qt6-qtbase-gui qt6-qtdeclarative qt6-qtmultimedia qt6-qtshadertools qt6-qtwayland \
+            mpv-libs pipewire pipewire-utils alsa-lib vulkan-loader \
+            mesa-dri-drivers mesa-vulkan-drivers \
+            weston \
+            fontconfig dejavu-sans-fonts dejavu-sans-mono-fonts
+      - name: Download luma-cinema artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: luma-cinema-wayland-x86_64
+          path: build-ci-headless/player
+      - name: Restore native helper SONAME chain
+        run: |
+          tar -xzf build-ci-headless/player/native-runtime-libs.tar.gz -C build-ci-headless/player
+          test -e build-ci-headless/player/libluma-placebo-libav.so.1
+      - name: Download synthetic fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-media-fixtures
+          path: /tmp/luma-ci-fixtures
+      - name: Run headless Wayland verification (weston)
+        run: |
+          export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/build-ci-headless/player${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          chmod +x build-ci-headless/player/luma-cinema
+          python3 tests/headless_matrix.py \
+            --compositor weston \
+            --player build-ci-headless/player/luma-cinema \
+            --fixtures-dir /tmp/luma-ci-fixtures \
+            --out-dir artifacts/weston \
+            --renderers auto,lavapipe \
+            --duration-ms 1200 \
+            --leak-cycles 5 \
+            --summary-md artifacts/weston/summary.md
+      - name: Publish scorecard to step summary
+        if: always()
+        run: |
+          if [ -f artifacts/weston/summary.md ]; then
+            cat artifacts/weston/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload Weston diagnostics & pipeline JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: headless-diagnostics-x86_64-weston
+          path: artifacts/weston
+          retention-days: 7
+
+  wlroots-headless:
+    name: wlroots Headless (x86_64)
+    needs: [changes, prepare-fixtures, build-wayland-x86_64]
+    if: needs.changes.outputs.run_wayland == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:42
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install labwc (wlroots) & headless runtime dependencies
+        run: |
+          dnf -y install dnf-plugins-core
+          dnf -y install "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
+          dnf -y swap --allowerasing ffmpeg-free ffmpeg
+          dnf -y install --setopt=install_weak_deps=False \
+            python3 python3-gobject dbus-daemon dbus-tools glib2 \
+            qt6-qtbase-gui qt6-qtdeclarative qt6-qtmultimedia qt6-qtshadertools qt6-qtwayland \
+            mpv-libs pipewire pipewire-utils alsa-lib vulkan-loader \
+            mesa-dri-drivers mesa-vulkan-drivers \
+            labwc \
+            fontconfig dejavu-sans-fonts dejavu-sans-mono-fonts
+      - name: Download luma-cinema artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: luma-cinema-wayland-x86_64
+          path: build-ci-headless/player
+      - name: Restore native helper SONAME chain
+        run: |
+          tar -xzf build-ci-headless/player/native-runtime-libs.tar.gz -C build-ci-headless/player
+          test -e build-ci-headless/player/libluma-placebo-libav.so.1
+      - name: Download synthetic fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-media-fixtures
+          path: /tmp/luma-ci-fixtures
+      - name: Run headless Wayland verification (labwc)
+        run: |
+          export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/build-ci-headless/player${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          chmod +x build-ci-headless/player/luma-cinema
+          python3 tests/headless_matrix.py \
+            --compositor labwc \
+            --player build-ci-headless/player/luma-cinema \
+            --fixtures-dir /tmp/luma-ci-fixtures \
+            --out-dir artifacts/labwc \
+            --renderers auto,lavapipe \
+            --duration-ms 1200 \
+            --leak-cycles 5 \
+            --summary-md artifacts/labwc/summary.md
+      - name: Publish scorecard to step summary
+        if: always()
+        run: |
+          if [ -f artifacts/labwc/summary.md ]; then
+            cat artifacts/labwc/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload wlroots diagnostics & pipeline JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: headless-diagnostics-x86_64-labwc
+          path: artifacts/labwc
+          retention-days: 7
+
+  kwin-color-management:
+    name: KWin Color Management (x86_64)
+    needs: [changes, prepare-fixtures, build-wayland-x86_64]
+    if: needs.changes.outputs.run_wayland == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:42
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install KWin 6 & headless runtime dependencies
+        run: |
+          dnf -y install dnf-plugins-core
+          dnf -y install "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
+          dnf -y swap --allowerasing ffmpeg-free ffmpeg
+          dnf -y install --setopt=install_weak_deps=False \
+            python3 python3-gobject dbus-daemon dbus-tools glib2 \
+            qt6-qtbase-gui qt6-qtdeclarative qt6-qtmultimedia qt6-qtshadertools qt6-qtwayland \
+            mpv-libs pipewire pipewire-utils alsa-lib vulkan-loader \
+            mesa-dri-drivers mesa-vulkan-drivers \
+            kwin-wayland \
+            fontconfig dejavu-sans-fonts dejavu-sans-mono-fonts
+          # Strip cap_sys_nice file capability on kwin_wayland (unprivileged containers return EPERM on execve)
+          if [ -x /usr/bin/kwin_wayland ]; then
+            cp /usr/bin/kwin_wayland /usr/local/bin/kwin_wayland
+            chmod 755 /usr/local/bin/kwin_wayland
+          fi
+      - name: Download luma-cinema artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: luma-cinema-wayland-x86_64
+          path: build-ci-headless/player
+      - name: Restore native helper SONAME chain
+        run: |
+          tar -xzf build-ci-headless/player/native-runtime-libs.tar.gz -C build-ci-headless/player
+          test -e build-ci-headless/player/libluma-placebo-libav.so.1
+      - name: Download synthetic fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-media-fixtures
+          path: /tmp/luma-ci-fixtures
+      - name: Run headless Wayland verification (kwin6)
+        run: |
+          export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/build-ci-headless/player${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          chmod +x build-ci-headless/player/luma-cinema
+          python3 tests/headless_matrix.py \
+            --compositor kwin6 \
+            --player build-ci-headless/player/luma-cinema \
+            --fixtures-dir /tmp/luma-ci-fixtures \
+            --out-dir artifacts/kwin6 \
+            --renderers auto,lavapipe \
+            --duration-ms 1200 \
+            --leak-cycles 5 \
+            --summary-md artifacts/kwin6/summary.md
+      - name: Publish scorecard to step summary
+        if: always()
+        run: |
+          if [ -f artifacts/kwin6/summary.md ]; then
+            cat artifacts/kwin6/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload KWin diagnostics & pipeline JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: headless-diagnostics-x86_64-kwin6
+          path: artifacts/kwin6
+          retention-days: 7
+
+  ci-wayland-headless-gate:
+    name: CI Wayland Headless Gate
+    if: always()
+    needs: [changes, weston-headless, wlroots-headless, kwin-color-management]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Enforce CI Wayland Headless gate status
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_WAYLAND: ${{ needs.changes.outputs.run_wayland }}
+          WESTON_RESULT: ${{ needs.weston-headless.result }}
+          WLROOTS_RESULT: ${{ needs.wlroots-headless.result }}
+          KWIN_RESULT: ${{ needs.kwin-color-management.result }}
+        run: |
+          echo "changes=${CHANGES_RESULT} run_wayland=${RUN_WAYLAND}"
+          echo "weston-headless=${WESTON_RESULT} wlroots-headless=${WLROOTS_RESULT} kwin-color-management=${KWIN_RESULT}"
+          if [[ "${CHANGES_RESULT}" != "success" ]]; then
+            echo "[FAIL] Wayland path detection job did not succeed (${CHANGES_RESULT})" >&2
+            exit 1
+          fi
+          for res in "${WESTON_RESULT}" "${WLROOTS_RESULT}" "${KWIN_RESULT}"; do
+            if [[ "${res}" != "success" && "${res}" != "skipped" ]]; then
+              echo "[FAIL] Upstream Wayland compositor job failed or was cancelled (${res})" >&2
+              exit 1
+            fi
+          done
+          if [[ "${RUN_WAYLAND}" == "true" ]]; then
+            if [[ "${WESTON_RESULT}" != "success" || "${WLROOTS_RESULT}" != "success" || "${KWIN_RESULT}" != "success" ]]; then
+              echo "[FAIL] Wayland jobs were expected to run and succeed (check prepare-fixtures/build-wayland-x86_64)" >&2
+              exit 1
+            fi
+          fi
+          echo "[OK] CI Wayland Headless Gate passed."

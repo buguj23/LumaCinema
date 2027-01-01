@@ -1,0 +1,472 @@
+name: CI Build (x86_64)
+
+on:
+  push:
+    branches: [main, 'refactor/**', 'feat/**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CAMILLADSP_TAG: 'v4.1.0'
+  CAMILLADSP_COMMIT: '0f5d56a9d5d393e81ab065292827629dcc500ba9'
+  CAMILLADSP_REPORTED_VERSION: '4.1.0-alpha.1'
+
+jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.code }}
+      packaging: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.packaging }}
+      docs_site: ${{ github.event_name != 'pull_request' && 'false' || steps.filter.outputs.docs_site }}
+    steps:
+      - name: Classify pull request file changes
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            code:
+              - '**'
+              - '!README.md'
+              - '!docs/**'
+              - '!site/**'
+              - '!**/*.md'
+            packaging:
+              - 'packaging/**'
+              - 'flake.nix'
+              - 'flake.lock'
+            docs_site:
+              - 'README.md'
+              - 'docs/**'
+              - 'site/**'
+              - '**/*.md'
+
+  rust-hub:
+    name: Rust Hub (x86_64)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: hub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hub
+      - name: Install hub build & runtime dependencies (sqlite3, io_uring, dbus, image decoders)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libsqlite3-dev liburing-dev libdbus-1-dev \
+            ffmpeg libturbojpeg libpng16-16t64 libwebp7
+          pkg-config --exists sqlite3 liburing
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings, with liburing FFI compiled)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test
+      - name: Range-cache shared storage and copy baseline
+        run: cargo test streaming_cache_reuses_payload_storage -- --nocapture
+      - name: Verify portable bundled-sqlite feature compiles
+        run: cargo check --features bundled-sqlite --bin luma-hub
+      - name: Verify Rust third-party license notices match hub/Cargo.lock
+        run: python3 ../packaging/ci/generate-rust-notices.py --check
+      - name: Verify declared Rust MSRV (Cargo.lock metadata + cargo check --locked)
+        run: |
+          MSRV="$(python3 - <<'PY'
+          import json, re, subprocess
+          from pathlib import Path
+
+          def parse_ver(ver: str) -> tuple[int, ...]:
+              parts = [int(x) for x in ver.split(".")]
+              while len(parts) < 3:
+                  parts.append(0)
+              return tuple(parts)
+
+          cargo_toml = Path("Cargo.toml").read_text(encoding="utf-8")
+          match = re.search(r'^\s*rust-version\s*=\s*"([0-9]+(?:\.[0-9]+)+)"', cargo_toml, re.MULTILINE)
+          assert match, "Missing rust-version in hub/Cargo.toml"
+          declared = match.group(1)
+          declared_tuple = parse_ver(declared)
+
+          for flags in ([], ["--all-features"]):
+              out = subprocess.check_output(
+                  ["cargo", "metadata", "--locked", "--format-version", "1", *flags],
+                  text=True,
+              )
+              meta = json.loads(out)
+              violators = []
+              for pkg in meta["packages"]:
+                  rv = pkg.get("rust_version")
+                  if rv and parse_ver(rv) > declared_tuple:
+                      violators.append(f"{pkg['name']} {pkg['version']} (requires {rv})")
+              assert not violators, (
+                  f"Locked dependencies exceed hub/Cargo.toml rust-version={declared} "
+                  f"(flags={flags}): {', '.join(violators)}"
+              )
+          print(declared)
+          PY
+          )"
+          echo "Verifying declared Rust MSRV: ${MSRV}"
+          rustup toolchain install "${MSRV}" --profile minimal --no-self-update
+          cargo +"${MSRV}" check --locked --all-targets
+          cargo +"${MSRV}" check --locked --features bundled-sqlite --bin luma-hub
+      - name: Build release luma-hub
+        run: cargo build --release --bin luma-hub
+      - name: Upload luma-hub artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luma-hub-x86_64
+          path: hub/target/release/luma-hub
+          retention-days: 1
+
+  native-rolling-x86_64:
+    name: Native Rolling Build & Tests (x86_64)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt 6.12.1 (with GuiPrivate, Multimedia, ShaderTools)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.12.1'
+          cache: true
+          modules: 'qtmultimedia qtshadertools'
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: cpp-ubuntu2404-qt-6.12.1
+          max-size: 1G
+      - name: Install C++ build, media, Wayland, Vulkan & static-check dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config g++ ccache ffmpeg mpv xvfb mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core \
+            libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
+            libpipewire-0.3-dev libasound2-dev pipewire-bin wireplumber dbus-daemon \
+            libvulkan-dev libgl-dev libegl-dev libdrm-dev \
+            libwayland-dev wayland-protocols \
+            libx11-dev libxrandr-dev \
+            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 \
+            desktop-file-utils appstream shellcheck \
+            python3 python3-yaml python3-gi gir1.2-glib-2.0
+      - name: Configure (ci-qt612)
+        run: cmake --preset ci-qt612 -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON
+      - name: Build
+        run: cmake --build --preset ci-qt612 -j"$(nproc)"
+      - name: Verify LGPL libav helper ABI is isolated
+        run: |
+          helper="build-ci-qt612/player/libluma-placebo-libav.so.1.0.0"
+          test -s "$helper"
+          readelf_out="$(readelf -d "$helper")"
+          grep -Fq 'Library soname: [libluma-placebo-libav.so.1]' <<< "$readelf_out"
+          actual="$(nm -D --defined-only "$helper" | awk '$2 ~ /^[A-Z]$/ && $3 ~ /^pl_/ { print $3 }' | sort)"
+          expected=$'pl_map_avframe_ex\npl_unmap_avframe'
+          test "$actual" = "$expected"
+      - name: Run CTest (C++ unit tests + QtQuickTest QML suite)
+        env:
+          ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1'
+          UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
+        run: ctest --preset ci-qt612
+      - name: Report allocation-free frame statistics measurement
+        run: ctest --test-dir build-ci-qt612 -R luma_frame_pacer_benchmark --verbose
+      - name: Run qmllint module check (Qt 6.12)
+        run: |
+          QMLLINT="$(command -v qmllint || echo "${Qt6_DIR}/../../../bin/qmllint")"
+          if [ ! -x "$QMLLINT" ]; then
+            echo "[ERROR] qmllint binary not found or not executable: $QMLLINT" >&2
+            exit 1
+          fi
+          help_out="$("$QMLLINT" --help 2>&1 || true)"
+          if ! grep -Fq -- ' -M' <<< "$help_out"; then
+            echo "[ERROR] qmllint does not support -M ($QMLLINT)" >&2
+            exit 1
+          fi
+          "$QMLLINT" -M -I "build-ci-qt612/player" LumaCinema
+      - name: Run Python static & parity verification suite
+        run: |
+          python3 tests/test_color_math.py
+          python3 tests/test_e2e_images.py
+          python3 tests/test_upscale_shader_regression.py
+          python3 tests/test_hil_native_hdr_checks.py
+          python3 tests/test_vector_icons.py
+          python3 tests/test_pipewire_snapshot.py
+          python3 tests/test_package_compliance.py
+          python3 packaging/ci/generate-rust-notices.py --check-lockfile-only
+          python3 tests/test_rust_notices.py
+          python3 tests/test_mpv_observation.py
+          python3 tests/test_site_docs_parity.py
+          python3 tests/test_shader_assets.py
+          python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py
+      - name: Shell script lint (shellcheck + bash -n)
+        run: |
+          bash -n scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
+            packaging/arch/check-namcap.sh
+          shellcheck -S warning scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
+            packaging/arch/check-namcap.sh
+      - name: Validate Freedesktop desktop & AppStream metainfo
+        run: |
+          desktop_file=""
+          for candidate in packaging/io.github.buguj23.LumaCinema.desktop packaging/io.lumacinema.LumaCinema.desktop; do
+            if [ -f "$candidate" ]; then
+              desktop_file="$candidate"
+              break
+            fi
+          done
+          test -n "$desktop_file"
+          desktop-file-validate "$desktop_file"
+
+          metainfo_file=""
+          for candidate in packaging/io.github.buguj23.LumaCinema.metainfo.xml packaging/io.lumacinema.LumaCinema.metainfo.xml; do
+            if [ -f "$candidate" ]; then
+              metainfo_file="$candidate"
+              break
+            fi
+          done
+          test -n "$metainfo_file"
+          appstreamcli validate --pedantic --no-net "$metainfo_file"
+      - name: Validate YAML workflows & Flatpak manifest
+        run: |
+          python3 - <<'PY'
+          import glob, json, pathlib, yaml
+
+          manifest_candidates = [
+              pathlib.Path("packaging/flatpak/io.github.buguj23.LumaCinema.yml"),
+              pathlib.Path("packaging/flatpak/io.lumacinema.LumaCinema.yml"),
+          ]
+          manifest = next((p for p in manifest_candidates if p.is_file()), None)
+          assert manifest is not None, "Missing Flatpak manifest under packaging/flatpak/"
+
+          files = sorted(glob.glob(".github/workflows/*.yml")) + [str(manifest)]
+          for f in files:
+              with open(f, "r", encoding="utf-8") as fh:
+                  data = yaml.safe_load(fh)
+              assert isinstance(data, dict) and data, f"Invalid YAML mapping in {f}"
+              print(f"[OK] {f}")
+
+          with open("packaging/flatpak/flathub-lint-exceptions.json", "r", encoding="utf-8") as fh:
+              exc = json.load(fh)
+          with open(manifest, "r", encoding="utf-8") as fh:
+              app_id = yaml.safe_load(fh)["app-id"]
+          assert manifest.stem == app_id, "Flatpak app ID and manifest filename differ"
+          assert isinstance(exc, dict) and app_id in exc, "Invalid flatpak lint exceptions JSON"
+          print("[OK] packaging/flatpak/flathub-lint-exceptions.json")
+          PY
+      - name: Reject live backdrop blur regressions in QML and public site
+        run: |
+          if grep -rnE 'blurEnabled[[:space:]]*:[[:space:]]*true' player/qml; then
+            echo "ERROR: live MultiEffect blur (blurEnabled: true) is disallowed in QML" >&2
+            exit 1
+          fi
+          if grep -rn 'backdrop-blur' site/public/*.html; then
+            echo "ERROR: CSS backdrop-blur is disallowed in site/public/*.html" >&2
+            exit 1
+          fi
+      - name: Self-test synthetic FFmpeg fixtures & D-Bus mock daemon
+        run: |
+          python3 tests/fixtures.py --check
+          python3 tests/dbus_mocks.py --self-test
+      - name: Retain native playback and surface evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-playback-x86_64
+          path: |
+            build-ci-qt612/native-*-evidence/
+            build-ci-qt612/Testing/Temporary/LastTest.log
+          retention-days: 14
+
+  flatpak-aur-nix-x86_64:
+    name: Flatpak, AUR & NixOS Check (x86_64)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.packaging == 'true' || github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint Flatpak manifest (flatpak-builder-lint)
+        run: |
+          manifest=""
+          for candidate in packaging/flatpak/io.github.buguj23.LumaCinema.yml packaging/flatpak/io.lumacinema.LumaCinema.yml; do
+            if [ -f "$candidate" ]; then
+              manifest="$candidate"
+              break
+            fi
+          done
+          test -n "$manifest"
+          docker run --rm \
+            -v "${PWD}:/src:ro" \
+            -w /src \
+            ghcr.io/flathub/flatpak-builder-lint:latest \
+            flatpak-builder-lint \
+              --exceptions --user-exceptions packaging/flatpak/flathub-lint-exceptions.json \
+              manifest "$manifest"
+      - name: Cache built luma-camilladsp binary (x86_64)
+        id: cdsp-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/camilladsp-dist
+          key: camilladsp-x86_64-ubuntu2404-${{ env.CAMILLADSP_TAG }}-${{ env.CAMILLADSP_COMMIT }}-pipewire-alsa-v3
+      - name: Setup Rust toolchain (CamillaDSP cache miss only)
+        if: steps.cdsp-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Compile pinned CamillaDSP if cache miss
+        if: steps.cdsp-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git pkg-config libasound2-dev libpipewire-0.3-dev libclang-dev clang
+          git clone --depth 1 --branch "${CAMILLADSP_TAG}" \
+            https://github.com/HEnquist/camilladsp.git /tmp/camilladsp-src
+          ACTUAL_COMMIT="$(git -C /tmp/camilladsp-src rev-parse HEAD)"
+          if [[ "${ACTUAL_COMMIT}" != "${CAMILLADSP_COMMIT}" ]]; then
+            echo "[ERROR] CamillaDSP tag ${CAMILLADSP_TAG} resolved to ${ACTUAL_COMMIT}, expected pinned ${CAMILLADSP_COMMIT}" >&2
+            exit 1
+          fi
+          cargo build --manifest-path /tmp/camilladsp-src/Cargo.toml \
+            --release --features pipewire-backend
+          mkdir -p /tmp/camilladsp-dist
+          install -Dm0755 /tmp/camilladsp-src/target/release/camilladsp \
+            /tmp/camilladsp-dist/luma-camilladsp
+          for lic in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt; do
+            test -s "/tmp/camilladsp-src/${lic}"
+            install -m0644 "/tmp/camilladsp-src/${lic}" "/tmp/camilladsp-dist/${lic}"
+          done
+          REPORTED_VER="$(/tmp/camilladsp-dist/luma-camilladsp --version)"
+          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" <<< "${REPORTED_VER}"
+          cat > /tmp/camilladsp-dist/SOURCE.txt <<EOF
+          CamillaDSP Companion Source & License Notice
+          Upstream repository: https://github.com/HEnquist/camilladsp
+          Upstream git tag:    ${CAMILLADSP_TAG}
+          Pinned commit SHA:   ${CAMILLADSP_COMMIT}
+          Source tree URL:     https://github.com/HEnquist/camilladsp/tree/${CAMILLADSP_COMMIT}
+          Reported --version:  ${REPORTED_VER}
+          Version note:        Upstream tag ${CAMILLADSP_TAG} at commit ${CAMILLADSP_COMMIT} reports pre-release version ${CAMILLADSP_REPORTED_VERSION} and is documented honestly as such (not advertised as a certified final 4.1.0 release).
+          Cargo build command: cargo build --release --features pipewire-backend
+          Enabled backends:    PipeWire (capture/playback), ALSA (capture/playback), WebSocket control
+          Licenses:            Upstream MPL-2.0 and feature-scoped GPL-3.0 (see accompanying LICENSE_MPL2.0.txt and LICENSE_GLPv3.txt)
+          EOF
+      - name: Build & lint Arch AUR PKGBUILD (.pkg.tar.zst + namcap + compliance)
+        run: |
+          chmod +x /tmp/camilladsp-dist/luma-camilladsp
+          chmod -R a+rX /tmp/camilladsp-dist
+          mkdir -p dist-arch
+          docker run --rm \
+            -e "CAMILLADSP_COMMIT=${CAMILLADSP_COMMIT}" \
+            -e "CAMILLADSP_REPORTED_VERSION=${CAMILLADSP_REPORTED_VERSION}" \
+            -v "${PWD}:/src" \
+            -v "/tmp/camilladsp-dist:/cdsp:ro" \
+            -w /src \
+            archlinux:latest bash -euxo pipefail -c '
+              pacman -Syu --noconfirm --needed \
+                base-devel namcap cmake ninja pkgconf rust python \
+                qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-wayland qt6-svg \
+                mpv libplacebo libass pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
+                wayland wayland-protocols libx11 libxrandr \
+                liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp libsecret vapoursynth wireplumber pipewire-audio
+              useradd -m builder
+              mkdir -p /tmp/arch-build dist-arch
+              cp packaging/arch/PKGBUILD /tmp/arch-build/PKGBUILD
+              chown -R builder:builder /tmp/arch-build
+              chmod -R a+rX /src
+              su - builder -c "cd /tmp/arch-build && \
+                cargo fetch --locked --manifest-path /src/hub/Cargo.toml && \
+                LUMA_LOCAL_SRC=/src \
+                LUMA_CAMILLADSP_BIN=/cdsp/luma-camilladsp \
+                PKGEXT=.pkg.tar.zst \
+                makepkg --noconfirm --nodeps --noextract"
+              cp /tmp/arch-build/lumacinema-[0-9]*.pkg.tar.zst dist-arch/
+              LUMA_CAMILLADSP_BIN=/cdsp/luma-camilladsp \
+                ./packaging/arch/check-namcap.sh /tmp/arch-build/PKGBUILD dist-arch/lumacinema-[0-9]*.pkg.tar.zst
+              pacman -U --noconfirm dist-arch/lumacinema-[0-9]*.pkg.tar.zst
+              QT_QPA_PLATFORM=offscreen luma-cinema --version
+              metainfo_arg=()
+              for candidate in /usr/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml /usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml; do
+                if [ -f "$candidate" ]; then
+                  metainfo_arg=(--metainfo "$candidate")
+                  break
+                fi
+              done
+              python3 packaging/ci/verify-package-compliance.py / \
+                --camilladsp-bin /usr/lib/lumacinema/luma-camilladsp \
+                --camilladsp-notice-dir /usr/share/licenses/lumacinema/camilladsp \
+                --camilladsp-version "${CAMILLADSP_REPORTED_VERSION}" \
+                --camilladsp-commit "${CAMILLADSP_COMMIT}" \
+                "${metainfo_arg[@]}"
+            '
+      - name: Install Nix (when flake.nix exists)
+        if: hashFiles('flake.nix') != ''
+        uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Run NixOS flake check (x86_64-linux)
+        if: hashFiles('flake.nix') != ''
+        run: nix flake check --system x86_64-linux
+
+  ci-build-gate:
+    name: CI Build Gate
+    if: always()
+    needs: [changes, rust-hub, native-rolling-x86_64, flatpak-aur-nix-x86_64]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository for docs/site-only parity check
+        if: >-
+          needs.changes.outputs.code != 'true' &&
+          needs.changes.outputs.packaging != 'true' &&
+          needs.changes.outputs.docs_site == 'true'
+        uses: actions/checkout@v4
+      - name: Run fast site & docs parity check
+        if: >-
+          needs.changes.outputs.code != 'true' &&
+          needs.changes.outputs.packaging != 'true' &&
+          needs.changes.outputs.docs_site == 'true'
+        run: python3 tests/test_site_docs_parity.py
+      - name: Enforce CI Build gate status
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          PACKAGING_CHANGED: ${{ needs.changes.outputs.packaging }}
+          RUST_RESULT: ${{ needs.rust-hub.result }}
+          NATIVE_RESULT: ${{ needs.native-rolling-x86_64.result }}
+          PKG_RESULT: ${{ needs.flatpak-aur-nix-x86_64.result }}
+        run: |
+          echo "changes=${CHANGES_RESULT} code=${CODE_CHANGED} packaging=${PACKAGING_CHANGED}"
+          echo "rust-hub=${RUST_RESULT} native-rolling-x86_64=${NATIVE_RESULT} flatpak-aur-nix-x86_64=${PKG_RESULT}"
+          if [[ "${CHANGES_RESULT}" != "success" ]]; then
+            echo "[FAIL] Path detection job did not succeed (${CHANGES_RESULT})" >&2
+            exit 1
+          fi
+          for res in "${RUST_RESULT}" "${NATIVE_RESULT}" "${PKG_RESULT}"; do
+            if [[ "${res}" != "success" && "${res}" != "skipped" ]]; then
+              echo "[FAIL] Upstream job failed or was cancelled (${res})" >&2
+              exit 1
+            fi
+          done
+          if [[ "${CODE_CHANGED}" == "true" || "${EVENT_NAME}" != "pull_request" ]]; then
+            if [[ "${RUST_RESULT}" != "success" || "${NATIVE_RESULT}" != "success" ]]; then
+              echo "[FAIL] Expected rust-hub and native-rolling-x86_64 to succeed" >&2
+              exit 1
+            fi
+          fi
+          if [[ "${CODE_CHANGED}" == "true" || "${PACKAGING_CHANGED}" == "true" || "${EVENT_NAME}" != "pull_request" ]]; then
+            if [[ "${PKG_RESULT}" != "success" ]]; then
+              echo "[FAIL] Expected flatpak-aur-nix-x86_64 to succeed" >&2
+              exit 1
+            fi
+          fi
+          echo "[OK] CI Build Gate passed."
