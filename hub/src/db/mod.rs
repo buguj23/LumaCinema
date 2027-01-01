@@ -255,6 +255,30 @@ pub struct IptvChannel {
     pub next_start: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IptvCursor {
+    pub after_fav: bool,
+    pub after_id: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IptvListRequest<'a> {
+    pub group: Option<&'a str>,
+    pub query: Option<&'a str>,
+    pub limit: usize,
+    pub offset: usize,
+    pub cursor: Option<IptvCursor>,
+    pub include_meta: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct IptvListPage {
+    pub channels: Vec<IptvChannel>,
+    pub groups: Option<Vec<String>>,
+    pub total: Option<i64>,
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleCue {
@@ -803,6 +827,8 @@ impl LibraryDb {
                 catchup TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_iptv_group ON iptv_channels(group_name);
+            CREATE INDEX IF NOT EXISTS idx_iptv_fav_id ON iptv_channels(is_favorite DESC, id ASC);
+            CREATE INDEX IF NOT EXISTS idx_iptv_group_fav_id ON iptv_channels(group_name, is_favorite DESC, id ASC);
 
             CREATE TABLE IF NOT EXISTS iptv_epg_programs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4163,47 +4189,54 @@ impl LibraryDb {
     fn run_iptv_query(
         &self,
         conn: &Connection,
-        group: Option<&str>,
-        query: Option<&str>,
-        limit: usize,
-        offset: usize,
+        req: IptvListRequest<'_>,
         use_fts: bool,
-    ) -> rusqlite::Result<(Vec<IptvChannel>, i64)> {
+    ) -> rusqlite::Result<(Vec<IptvChannel>, Option<i64>, bool)> {
         let mut from_join = String::from("FROM iptv_channels c");
         let mut wheres: Vec<String> = Vec::new();
-        let mut binds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
 
-        if let Some(g) = group
+        if let Some(g) = req
+            .group
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "全部")
         {
             wheres.push("c.group_name = ?".into());
-            binds.push(g.to_string());
+            binds.push(rusqlite::types::Value::Text(g.to_string()));
         }
-        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(q) = req.query.map(str::trim).filter(|s| !s.is_empty()) {
             if use_fts {
                 from_join.push_str(" INNER JOIN iptv_channels_fts f ON f.rowid = c.id");
                 wheres.push("iptv_channels_fts MATCH ?".into());
                 if self.has_trigram_fts {
                     let escaped = q.replace('"', "\"\"");
-                    binds.push(format!("\"{escaped}\""));
+                    binds.push(rusqlite::types::Value::Text(format!("\"{escaped}\"")));
                 } else {
                     let toks: Vec<String> = q
                         .split(|ch: char| !ch.is_alphanumeric())
                         .filter(|w| !w.is_empty())
                         .map(|w| format!("\"{w}\"*"))
                         .collect();
-                    binds.push(toks.join(" AND "));
+                    binds.push(rusqlite::types::Value::Text(toks.join(" AND ")));
                 }
             } else {
                 wheres.push(
                     "(c.name LIKE ? ESCAPE '\\' OR c.group_name LIKE ? ESCAPE '\\' OR c.tvg_id LIKE ? ESCAPE '\\')".into(),
                 );
                 let like = format!("%{}%", escape_like(q));
-                binds.push(like.clone());
-                binds.push(like.clone());
-                binds.push(like);
+                binds.push(rusqlite::types::Value::Text(like.clone()));
+                binds.push(rusqlite::types::Value::Text(like.clone()));
+                binds.push(rusqlite::types::Value::Text(like));
             }
+        }
+
+        if let Some(cursor) = req.cursor {
+            if cursor.after_fav {
+                wheres.push("(c.is_favorite < 1 OR (c.is_favorite = 1 AND c.id > ?))".into());
+            } else {
+                wheres.push("c.is_favorite = 0 AND c.id > ?".into());
+            }
+            binds.push(rusqlite::types::Value::Integer(cursor.after_id));
         }
 
         let where_sql = if wheres.is_empty() {
@@ -4211,19 +4244,45 @@ impl LibraryDb {
         } else {
             format!(" WHERE {}", wheres.join(" AND "))
         };
-        let eff_limit = if limit == 0 {
-            10_000
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            binds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let offset_clause = if req.cursor.is_none() && req.offset > 0 {
+            format!(" OFFSET {}", req.offset)
         } else {
-            limit.min(10_000)
+            String::new()
         };
-        let count_sql = format!("SELECT COUNT(*) {from_join}{where_sql}");
+
+        if req.limit == 0 {
+            if req.include_meta {
+                let count_sql = format!("SELECT COUNT(*) {from_join}{where_sql}");
+                let total: i64 =
+                    conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?;
+                let has_more = (req.offset as i64) < total;
+                return Ok((Vec::new(), Some(total), has_more));
+            }
+            let probe_sql = format!(
+                "SELECT 1 {from_join}{where_sql} ORDER BY c.is_favorite DESC, c.id ASC LIMIT 1{offset_clause}"
+            );
+            let has_more = match conn.query_row(&probe_sql, params_refs.as_slice(), |_| Ok(())) {
+                Ok(()) => true,
+                Err(rusqlite::Error::QueryReturnedNoRows) => false,
+                Err(e) => return Err(e),
+            };
+            return Ok((Vec::new(), None, has_more));
+        }
+
+        let eff_limit = req.limit.min(10_000);
+        let probe_limit = eff_limit + 1;
+        let total = if req.include_meta {
+            let count_sql = format!("SELECT COUNT(*) {from_join}{where_sql}");
+            Some(conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?)
+        } else {
+            None
+        };
         let select_sql = format!(
             "SELECT c.id, c.name, c.group_name, c.url, c.is_favorite, c.logo_url, c.user_agent, c.referrer, c.tvg_id, c.epg_url, c.catchup \
-             {from_join}{where_sql} ORDER BY c.is_favorite DESC, c.id ASC LIMIT {eff_limit} OFFSET {offset}"
+             {from_join}{where_sql} ORDER BY c.is_favorite DESC, c.id ASC LIMIT {probe_limit}{offset_clause}"
         );
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            binds.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-        let total: i64 = conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?;
         let mut stmt = conn.prepare(&select_sql)?;
         let rows = stmt.query_map(params_refs.as_slice(), |row| {
             Ok(IptvChannel {
@@ -4245,8 +4304,12 @@ impl LibraryDb {
                 next_start: String::new(),
             })
         })?;
-        let channels = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok((channels, total))
+        let mut channels = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more = channels.len() > eff_limit;
+        if has_more {
+            channels.truncate(eff_limit);
+        }
+        Ok((channels, total, has_more))
     }
 
     fn format_utc_rfc3339(ts: i64) -> String {
@@ -4331,6 +4394,7 @@ impl LibraryDb {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn list_iptv(
         &self,
         group: Option<&str>,
@@ -4341,6 +4405,7 @@ impl LibraryDb {
         self.list_iptv_at(group, query, limit, offset, Utc::now().timestamp())
     }
 
+    #[cfg(test)]
     pub fn list_iptv_at(
         &self,
         group: Option<&str>,
@@ -4349,9 +4414,37 @@ impl LibraryDb {
         offset: usize,
         now_utc: i64,
     ) -> rusqlite::Result<(Vec<IptvChannel>, Vec<String>, i64)> {
+        let page = self.list_iptv_page_at(
+            IptvListRequest {
+                group,
+                query,
+                limit,
+                offset,
+                cursor: None,
+                include_meta: true,
+            },
+            now_utc,
+        )?;
+        Ok((
+            page.channels,
+            page.groups.unwrap_or_else(|| vec!["全部".to_string()]),
+            page.total.unwrap_or(0),
+        ))
+    }
+
+    pub fn list_iptv_page(&self, req: IptvListRequest<'_>) -> rusqlite::Result<IptvListPage> {
+        self.list_iptv_page_at(req, Utc::now().timestamp())
+    }
+
+    pub fn list_iptv_page_at(
+        &self,
+        req: IptvListRequest<'_>,
+        now_utc: i64,
+    ) -> rusqlite::Result<IptvListPage> {
         let conn = self.lock_reader();
-        let mut groups = vec!["全部".to_string()];
-        {
+        let eff_include_meta = req.include_meta && req.cursor.is_none() && req.offset == 0;
+        let groups = if eff_include_meta {
+            let mut groups = vec!["全部".to_string()];
             let mut gstmt = conn
                 .prepare("SELECT DISTINCT group_name FROM iptv_channels ORDER BY group_name ASC")?;
             let grows = gstmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -4361,9 +4454,17 @@ impl LibraryDb {
                     groups.push(g);
                 }
             }
-        }
+            Some(groups)
+        } else {
+            None
+        };
 
-        let trimmed_q = query.map(str::trim).filter(|s| !s.is_empty());
+        let trimmed_q = req.query.map(str::trim).filter(|s| !s.is_empty());
+        let eff_req = IptvListRequest {
+            query: trimmed_q,
+            include_meta: eff_include_meta,
+            ..req
+        };
         let can_use_fts = trimmed_q.is_some_and(|q| {
             if self.has_trigram_fts {
                 q.chars().count() >= 3
@@ -4373,18 +4474,28 @@ impl LibraryDb {
         });
 
         if can_use_fts
-            && let Ok((mut channels, total)) =
-                self.run_iptv_query(&conn, group, trimmed_q, limit, offset, true)
-            && (total > 0 || trimmed_q.is_some_and(|q| q.chars().all(char::is_alphanumeric)))
+            && let Ok((mut channels, total, has_more)) = self.run_iptv_query(&conn, eff_req, true)
+            && (total.unwrap_or(0) > 0
+                || !channels.is_empty()
+                || trimmed_q.is_some_and(|q| q.chars().all(char::is_alphanumeric)))
         {
             Self::enrich_iptv_now_next(&conn, &mut channels, now_utc)?;
-            return Ok((channels, groups, total));
+            return Ok(IptvListPage {
+                channels,
+                groups,
+                total,
+                has_more,
+            });
         }
 
-        let (mut channels, total) =
-            self.run_iptv_query(&conn, group, trimmed_q, limit, offset, false)?;
+        let (mut channels, total, has_more) = self.run_iptv_query(&conn, eff_req, false)?;
         Self::enrich_iptv_now_next(&conn, &mut channels, now_utc)?;
-        Ok((channels, groups, total))
+        Ok(IptvListPage {
+            channels,
+            groups,
+            total,
+            has_more,
+        })
     }
 
     pub fn list_distinct_iptv_epg_urls(&self) -> rusqlite::Result<Vec<String>> {
@@ -4475,13 +4586,14 @@ impl LibraryDb {
         rows.collect::<rusqlite::Result<Vec<_>>>()
     }
 
-    pub fn toggle_iptv_fav(&self, id: i64) -> rusqlite::Result<()> {
+    pub fn toggle_iptv_fav(&self, id: i64) -> rusqlite::Result<bool> {
         let conn = self.lock_conn();
-        conn.execute(
-            "UPDATE iptv_channels SET is_favorite = 1 - is_favorite WHERE id = ?1",
+        let updated: i64 = conn.query_row(
+            "UPDATE iptv_channels SET is_favorite = 1 - is_favorite WHERE id = ?1 RETURNING is_favorite",
             params![id],
+            |r| r.get(0),
         )?;
-        Ok(())
+        Ok(updated != 0)
     }
 
     pub fn clear_iptv(&self) -> rusqlite::Result<()> {
@@ -6981,6 +7093,369 @@ mod tests {
         assert_eq!(item.clip_start_sec, 0.0);
         assert_eq!(item.clip_end_sec, 0.0);
         assert!(item.backing_path.is_empty());
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn iptv_composite_indexes_avoid_temp_btree_sort() {
+        let (db, path) = temp_db("iptv_composite_idx_plan");
+        let mut m3u = String::from("#EXTM3U\n");
+        for i in 0..40 {
+            let grp = if i % 2 == 0 { "News" } else { "Sports" };
+            m3u.push_str(&format!(
+                "#EXTINF:-1 group-title=\"{grp}\",Channel {i}\nhttp://tv.example/ch_{i}.m3u8\n"
+            ));
+        }
+        assert_eq!(db.import_m3u_content(&m3u).unwrap(), 40);
+
+        let conn = db.lock_reader();
+        let explain = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows.join(" | ")
+        };
+
+        let unfiltered_page0 = explain(
+            "SELECT c.id FROM iptv_channels c ORDER BY c.is_favorite DESC, c.id ASC LIMIT 21",
+        );
+        assert!(
+            unfiltered_page0.contains("idx_iptv_fav_id"),
+            "expected idx_iptv_fav_id for unfiltered page 0, got: {unfiltered_page0}"
+        );
+        assert!(
+            !unfiltered_page0.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree sort for unfiltered page 0: {unfiltered_page0}"
+        );
+
+        let unfiltered_cursor_nonfav = explain(
+            "SELECT c.id FROM iptv_channels c WHERE c.is_favorite = 0 AND c.id > 10 ORDER BY c.is_favorite DESC, c.id ASC LIMIT 21",
+        );
+        assert!(
+            unfiltered_cursor_nonfav.contains("idx_iptv_fav_id"),
+            "expected idx_iptv_fav_id for unfiltered non-fav cursor, got: {unfiltered_cursor_nonfav}"
+        );
+        assert!(
+            !unfiltered_cursor_nonfav.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree sort for unfiltered non-fav cursor: {unfiltered_cursor_nonfav}"
+        );
+
+        let unfiltered_cursor_fav = explain(
+            "SELECT c.id FROM iptv_channels c WHERE (c.is_favorite < 1 OR (c.is_favorite = 1 AND c.id > 10)) ORDER BY c.is_favorite DESC, c.id ASC LIMIT 21",
+        );
+        assert!(
+            unfiltered_cursor_fav.contains("idx_iptv_fav_id"),
+            "expected idx_iptv_fav_id for unfiltered fav cursor, got: {unfiltered_cursor_fav}"
+        );
+        assert!(
+            !unfiltered_cursor_fav.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree sort for unfiltered fav cursor: {unfiltered_cursor_fav}"
+        );
+
+        let group_page0 = explain(
+            "SELECT c.id FROM iptv_channels c WHERE c.group_name = 'News' ORDER BY c.is_favorite DESC, c.id ASC LIMIT 21",
+        );
+        assert!(
+            group_page0.contains("idx_iptv_group_fav_id"),
+            "expected idx_iptv_group_fav_id for group page 0, got: {group_page0}"
+        );
+        assert!(
+            !group_page0.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree sort for group page 0: {group_page0}"
+        );
+
+        let group_cursor_nonfav = explain(
+            "SELECT c.id FROM iptv_channels c WHERE c.group_name = 'News' AND c.is_favorite = 0 AND c.id > 10 ORDER BY c.is_favorite DESC, c.id ASC LIMIT 21",
+        );
+        assert!(
+            group_cursor_nonfav.contains("idx_iptv_group_fav_id"),
+            "expected idx_iptv_group_fav_id for group non-fav cursor, got: {group_cursor_nonfav}"
+        );
+        assert!(
+            !group_cursor_nonfav.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree sort for group non-fav cursor: {group_cursor_nonfav}"
+        );
+
+        let group_cursor_fav = explain(
+            "SELECT c.id FROM iptv_channels c WHERE c.group_name = 'News' AND (c.is_favorite < 1 OR (c.is_favorite = 1 AND c.id > 10)) ORDER BY c.is_favorite DESC, c.id ASC LIMIT 21",
+        );
+        assert!(
+            group_cursor_fav.contains("idx_iptv_group_fav_id"),
+            "expected idx_iptv_group_fav_id for group fav cursor, got: {group_cursor_fav}"
+        );
+        assert!(
+            !group_cursor_fav.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree sort for group fav cursor: {group_cursor_fav}"
+        );
+
+        drop(conn);
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn iptv_keyset_pagination_matches_offset_across_fav_boundary_and_filters() {
+        let (db, path) = temp_db("iptv_keyset_equiv");
+        let mut m3u = String::from("#EXTM3U\n");
+        let groups = ["News", "Sports", "Cinema"];
+        for i in 0..60 {
+            let grp = groups[i % 3];
+            let tag = if i % 4 == 0 {
+                "AlphaLive"
+            } else {
+                "BetaStream"
+            };
+            m3u.push_str(&format!(
+                "#EXTINF:-1 group-title=\"{grp}\",{tag} CH {i:02}\nhttp://tv.example/s_{i}.m3u8\n"
+            ));
+        }
+        assert_eq!(db.import_m3u_content(&m3u).unwrap(), 60);
+
+        let (initial, _, _) = db.list_iptv(None, None, 100, 0).unwrap();
+        // Favorite scattered IDs (high, middle, low) across all groups so fav->non-fav transition
+        // has both higher and lower non-favorite IDs.
+        for idx in [2usize, 7, 12, 19, 24, 33, 45, 58] {
+            assert!(db.toggle_iptv_fav(initial[idx].id).unwrap());
+        }
+
+        let assert_keyset_matches_offset =
+            |group: Option<&str>, query: Option<&str>, page_size: usize| {
+                // Collect via offset pagination
+                let mut expected: Vec<(i64, bool)> = Vec::new();
+                let mut offset = 0usize;
+                loop {
+                    let page = db
+                        .list_iptv_page(IptvListRequest {
+                            group,
+                            query,
+                            limit: page_size,
+                            offset,
+                            cursor: None,
+                            include_meta: offset == 0,
+                        })
+                        .unwrap();
+                    for ch in &page.channels {
+                        expected.push((ch.id, ch.is_favorite));
+                    }
+                    if !page.has_more {
+                        break;
+                    }
+                    offset += page.channels.len();
+                }
+
+                // Collect via keyset cursor pagination
+                let mut actual: Vec<(i64, bool)> = Vec::new();
+                let mut cursor: Option<IptvCursor> = None;
+                loop {
+                    let page = db
+                        .list_iptv_page(IptvListRequest {
+                            group,
+                            query,
+                            limit: page_size,
+                            offset: 0,
+                            cursor,
+                            include_meta: cursor.is_none(),
+                        })
+                        .unwrap();
+                    if cursor.is_some() {
+                        assert!(page.groups.is_none());
+                        assert!(page.total.is_none());
+                    } else {
+                        assert!(page.groups.is_some());
+                        assert_eq!(page.total, Some(expected.len() as i64));
+                    }
+                    for ch in &page.channels {
+                        actual.push((ch.id, ch.is_favorite));
+                    }
+                    if !page.has_more {
+                        break;
+                    }
+                    let last = page
+                        .channels
+                        .last()
+                        .expect("non-empty page when has_more=true");
+                    cursor = Some(IptvCursor {
+                        after_fav: last.is_favorite,
+                        after_id: last.id,
+                    });
+                }
+
+                assert_eq!(
+                    actual, expected,
+                    "keyset mismatch for group={group:?} query={query:?} page_size={page_size}"
+                );
+            };
+
+        // Page size 4 splits exactly on the 8-favorite boundary; page size 5 spans across it.
+        assert_keyset_matches_offset(None, None, 4);
+        assert_keyset_matches_offset(None, None, 5);
+        assert_keyset_matches_offset(Some("News"), None, 3);
+        assert_keyset_matches_offset(Some("Sports"), None, 4);
+        // FTS5 search (>= 3 chars)
+        assert_keyset_matches_offset(None, Some("AlphaLive"), 3);
+        assert_keyset_matches_offset(Some("News"), Some("AlphaLive"), 2);
+        // Short LIKE fallback (< 3 chars)
+        assert_keyset_matches_offset(None, Some("CH"), 7);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn iptv_include_meta_false_executes_single_select_and_accurate_has_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (db, path) = temp_db("iptv_single_select");
+        let mut m3u = String::from("#EXTM3U\n");
+        for i in 0..10 {
+            m3u.push_str(&format!(
+                "#EXTINF:-1 group-title=\"Grp{}\",Ch {i}\nhttp://tv.example/single_{i}.m3u8\n",
+                i % 3
+            ));
+        }
+        assert_eq!(db.import_m3u_content(&m3u).unwrap(), 10);
+
+        let select_count = Arc::new(AtomicUsize::new(0));
+        let install_counter = |conn: &Connection, counter: Arc<AtomicUsize>| {
+            conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                if matches!(ctx.action, rusqlite::hooks::AuthAction::Select) {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                rusqlite::hooks::Authorization::Allow
+            }));
+        };
+        for r in db.read_pool.iter() {
+            let conn = r.lock().unwrap();
+            install_counter(&conn, Arc::clone(&select_count));
+        }
+
+        // Page 0 with include_meta = true runs 3 SELECTs (DISTINCT groups, COUNT(*), page rows)
+        select_count.store(0, Ordering::SeqCst);
+        let p0 = db
+            .list_iptv_page(IptvListRequest {
+                group: None,
+                query: None,
+                limit: 4,
+                offset: 0,
+                cursor: None,
+                include_meta: true,
+            })
+            .unwrap();
+        assert_eq!(p0.channels.len(), 4);
+        assert_eq!(p0.total, Some(10));
+        assert!(p0.groups.is_some());
+        assert!(p0.has_more);
+        assert_eq!(select_count.load(Ordering::SeqCst), 3);
+
+        // Page 1 with cursor + include_meta = false runs ONLY 1 SELECT!
+        let last0 = p0.channels.last().unwrap();
+        select_count.store(0, Ordering::SeqCst);
+        let p1 = db
+            .list_iptv_page(IptvListRequest {
+                group: None,
+                query: None,
+                limit: 4,
+                offset: 0,
+                cursor: Some(IptvCursor {
+                    after_fav: last0.is_favorite,
+                    after_id: last0.id,
+                }),
+                include_meta: false,
+            })
+            .unwrap();
+        assert_eq!(select_count.load(Ordering::SeqCst), 1);
+        assert_eq!(p1.channels.len(), 4);
+        assert!(p1.groups.is_none());
+        assert!(p1.total.is_none());
+        assert!(p1.has_more);
+
+        // Final page (2 remaining rows) runs ONLY 1 SELECT and has_more = false
+        let last1 = p1.channels.last().unwrap();
+        select_count.store(0, Ordering::SeqCst);
+        let p2 = db
+            .list_iptv_page(IptvListRequest {
+                group: None,
+                query: None,
+                limit: 4,
+                offset: 0,
+                cursor: Some(IptvCursor {
+                    after_fav: last1.is_favorite,
+                    after_id: last1.id,
+                }),
+                include_meta: false,
+            })
+            .unwrap();
+        assert_eq!(select_count.load(Ordering::SeqCst), 1);
+        assert_eq!(p2.channels.len(), 2);
+        assert!(!p2.has_more);
+
+        // Exact-tail page (limit = 2 on 2 remaining rows) returns has_more = false
+        select_count.store(0, Ordering::SeqCst);
+        let p2_exact = db
+            .list_iptv_page(IptvListRequest {
+                group: None,
+                query: None,
+                limit: 2,
+                offset: 0,
+                cursor: Some(IptvCursor {
+                    after_fav: last1.is_favorite,
+                    after_id: last1.id,
+                }),
+                include_meta: false,
+            })
+            .unwrap();
+        assert_eq!(select_count.load(Ordering::SeqCst), 1);
+        assert_eq!(p2_exact.channels.len(), 2);
+        assert!(!p2_exact.has_more);
+
+        // limit = 0 count-only returns 0 channels with exact total and has_more = true
+        let count_only = db
+            .list_iptv_page(IptvListRequest {
+                group: None,
+                query: None,
+                limit: 0,
+                offset: 0,
+                cursor: None,
+                include_meta: true,
+            })
+            .unwrap();
+        assert!(count_only.channels.is_empty());
+        assert_eq!(count_only.total, Some(10));
+        assert!(count_only.has_more);
+
+        for r in db.read_pool.iter() {
+            let conn = r.lock().unwrap();
+            conn.authorizer(
+                None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+            );
+        }
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn iptv_toggle_fav_returns_updated_boolean_state() {
+        let (db, path) = temp_db("iptv_toggle_fav_ret");
+        let m3u = "#EXTM3U\n#EXTINF:-1 group-title=\"News\",News 1\nhttp://tv.example/1.m3u8\n";
+        assert_eq!(db.import_m3u_content(m3u).unwrap(), 1);
+        let (chs, _, _) = db.list_iptv(None, None, 10, 0).unwrap();
+        let id = chs[0].id;
+        assert!(!chs[0].is_favorite);
+
+        assert!(db.toggle_iptv_fav(id).unwrap());
+        assert!(!db.toggle_iptv_fav(id).unwrap());
+        assert!(db.toggle_iptv_fav(id).unwrap());
+
+        assert!(matches!(
+            db.toggle_iptv_fav(id + 9999),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ));
 
         drop(db);
         cleanup_db(&path);
