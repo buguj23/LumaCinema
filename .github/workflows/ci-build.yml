@@ -241,7 +241,7 @@ jobs:
           appstreamcli validate --pedantic --no-net "$metainfo_file"
       - name: Validate YAML workflows & Flatpak manifest
         run: |
-          python3 - <<'PY'
+          /usr/bin/python3 - <<'PY'
           import glob, json, pathlib, yaml
 
           manifest_candidates = [
@@ -278,8 +278,8 @@ jobs:
           fi
       - name: Self-test synthetic FFmpeg fixtures & D-Bus mock daemon
         run: |
-          python3 tests/fixtures.py --check
-          python3 tests/dbus_mocks.py --self-test
+          /usr/bin/python3 tests/fixtures.py --check
+          /usr/bin/python3 tests/dbus_mocks.py --self-test
       - name: Retain native playback and surface evidence
         if: always()
         uses: actions/upload-artifact@v4
