@@ -160,6 +160,7 @@ void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
     flushProgress();
     clearPreQueuedEntries(true);
     cancelNativePlayback();
+    m_autoSubsurfaceLaunchPending = false;
     if (m_directHdrActive) {
         stopDirectPlayback();
     }
@@ -215,6 +216,21 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
                                     double clipStartSec,
                                     double clipEndSec,
                                     const QString &logicalPath) {
+    loadMediaInternal(pathOrUrl, resumeSec, displayTitle, httpHeaders, sourceId,
+                      liveStream, clipStartSec, clipEndSec, logicalPath,
+                      /*forceEmbeddedFallback=*/false);
+}
+
+void MpvPlayerController::loadMediaInternal(const QString &pathOrUrl,
+                                            double resumeSec,
+                                            const QString &displayTitle,
+                                            const QStringList &httpHeaders,
+                                            int sourceId,
+                                            bool liveStream,
+                                            double clipStartSec,
+                                            double clipEndSec,
+                                            const QString &logicalPath,
+                                            bool forceEmbeddedFallback) {
     if (pathOrUrl.trimmed().isEmpty()) {
         return;
     }
@@ -228,6 +244,7 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
     flushProgress();
     clearPreQueuedEntries(false);
     cancelNativePlayback();
+    m_autoSubsurfaceLaunchPending = false;
     m_native->fallbackAudio = m_native->fallbackSubtitle = -2;
     if (m_directHdrActive) {
         stopDirectPlayback();
@@ -261,6 +278,29 @@ void MpvPlayerController::loadMedia(const QString &pathOrUrl,
             emit tracksChanged();
             return;
         }
+    }
+
+    // Tier 0: Default Wayland single-window subsurface routing when Wayland + wl_subcompositor
+    // are available (strictly capability-based; falls back cleanly to Tier 2 on failure).
+    if (evaluateDefaultPlaybackRoute(req, forceEmbeddedFallback) == DefaultPlaybackRoute::WaylandSubsurface) {
+        m_position = std::max(0.0, req.resumeSec);
+        m_session.setEmbeddedLoadedForCurrent(false);
+        m_autoSubsurfaceLaunchPending = true;
+        if (m_idleTrimTimer) m_idleTrimTimer->stop();
+        if (m_seekPendingGuardTimer) m_seekPendingGuardTimer->stop();
+        if (m_seekPending) {
+            m_seekPending = false;
+            m_seekTarget = -1.0;
+            emit seekPendingChanged();
+        }
+        emit mediaStateChanged();
+        emit mediaInfoChanged();
+        emit tracksChanged();
+        emit bitrateChanged();
+        if (!resolveSessionStream(req, true)) {
+            launchCinemaDirectHdrInternal(/*autoRoutedSubsurface=*/true);
+        }
+        return;
     }
 
     if (!m_renderContextReady && !m_isAudioOnly) {
@@ -348,7 +388,7 @@ bool MpvPlayerController::resolveSessionStream(const PlaybackSession::Request &r
             m_session.request() = effective;
             m_session.setPhase(PlaybackSession::Phase::Loading);
             m_currentSourceId = effective.sourceId;
-            if (directHdr) launchCinemaDirectHdr();
+            if (directHdr) launchCinemaDirectHdrInternal(m_autoSubsurfaceLaunchPending);
             else if (!tryNativePlayback(effective)) loadMediaDirectToMpv(effective);
         });
     return true;
@@ -605,7 +645,7 @@ bool MpvPlayerController::playQueueIndex(int index) {
 }
 
 void MpvPlayerController::togglePause() {
-    if (m_eofReached && !m_directHdrActive) {
+    if (m_eofReached && !externalDirectWindowActive()) {
         replayFromStart();
         return;
     }
@@ -658,6 +698,7 @@ void MpvPlayerController::stop() {
     flushProgress();
     clearPreQueuedEntries(true);
     m_alsaDetachedForPause = false;
+    m_autoSubsurfaceLaunchPending = false;
     cancelNativePlayback();
     stopDirectPlayback();
 
@@ -1095,7 +1136,17 @@ void MpvPlayerController::takeScreenshot(const QString &outputPath) {
 }
 
 void MpvPlayerController::launchCinemaDirectHdr() {
-    if (deferNativeUnsupported(QStringLiteral("external Direct HDR"), [this] { launchCinemaDirectHdr(); })) return;
+    if (m_directHdrActive && m_directLauncher && m_directLauncher->isActive()) {
+        return;
+    }
+    m_autoSubsurfaceLaunchPending = false;
+    launchCinemaDirectHdrInternal(/*autoRoutedSubsurface=*/false);
+}
+
+void MpvPlayerController::launchCinemaDirectHdrInternal(bool autoRoutedSubsurface) {
+    if (deferNativeUnsupported(QStringLiteral("external Direct HDR"), [this, autoRoutedSubsurface] {
+            launchCinemaDirectHdrInternal(autoRoutedSubsurface);
+        })) return;
     if (m_currentPath.isEmpty()) return;
     if (m_session.phase() == PlaybackSession::Phase::Resolving) {
         showOsd(QStringLiteral("正在解析媒体流，请稍后重试"));
@@ -1192,7 +1243,8 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     p.interpColorUserData = p.interpScriptFile.isEmpty() ? QString() : buildH273ColorUserData();
     // Use REAL hardware VkPhysicalDeviceShaderIntegerDotProductFeatures probe (ZERO blind guessing!)
     p.presetShaderFiles = resolvePresetShaderPaths(m_vulkan && m_vulkan->dp4aSupported());
-    p.embedMode = resolveDirectEmbedMode();
+    p.embedMode = autoRoutedSubsurface ? DirectEmbedMode::WaylandSubsurface : resolveDirectEmbedMode();
+    p.requireEmbeddedSubsurface = autoRoutedSubsurface;
     if (p.embedMode == DirectEmbedMode::WaylandSubsurface && m_viewportItem && m_directLauncher) {
         m_directLauncher->syncSubsurfaceGeometry(
             m_viewportItem->currentWindowGeometry(),
@@ -1271,7 +1323,19 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     p.customShaderFiles = resolveActiveCustomShaderPaths();
     p.shaderOpts = buildDirectShaderOpts();
 
-    m_directLauncher->launch(p);
+    const bool started = m_directLauncher->launch(p);
+    if (!started && m_autoSubsurfaceLaunchPending) {
+        m_autoSubsurfaceLaunchPending = false;
+        const auto &req = m_session.request();
+        const QString target = req.target.isEmpty() ? m_currentPath : req.target;
+        if (!target.isEmpty()) {
+            QScopedValueRollback<bool> keepQueue(m_preservingQueue, true);
+            loadMediaInternal(target, std::max(0.0, m_position), m_mediaTitle, req.httpHeaders,
+                              m_currentSourceId, m_isLiveStream,
+                              req.clipStartSec, req.clipEndSec, req.safePath,
+                              /*forceEmbeddedFallback=*/true);
+        }
+    }
 }
 
 void MpvPlayerController::stopCinemaDirectHdr() {

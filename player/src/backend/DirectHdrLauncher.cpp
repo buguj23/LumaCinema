@@ -160,8 +160,7 @@ DirectHdrLauncher::~DirectHdrLauncher() {
 
 bool DirectHdrLauncher::canUseWaylandSubsurface() const {
 #ifdef Q_OS_UNIX
-    const bool isWayland = !qgetenv("WAYLAND_DISPLAY").isEmpty()
-                           || QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
+    const bool isWayland = QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
     return isWayland && m_waylandAdapter && m_waylandAdapter->isConnected()
            && m_waylandAdapter->nativeDisplay() && m_waylandAdapter->subcompositor()
            && m_waylandAdapter->parentSurface();
@@ -410,6 +409,16 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     m_embeddedWaylandSubsurface = useWaylandSubsurface;
     DirectHdrLaunchParams launchParams = p;
     if (launchParams.embedMode == DirectEmbedMode::WaylandSubsurface && !useWaylandSubsurface) {
+        if (launchParams.requireEmbeddedSubsurface) {
+            if (m_subsurfaceHost) {
+                m_subsurfaceHost->teardown();
+            }
+            cleanupTempFiles();
+            const QString msg = QStringLiteral("Wayland subsurface host unavailable; falling back to embedded playback");
+            if (errorOut) *errorOut = msg;
+            emit fallbackToEmbeddedRequested(msg);
+            return false;
+        }
         launchParams.embedMode = DirectEmbedMode::ExternalWindow;
     }
 

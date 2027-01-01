@@ -167,6 +167,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     connect(m_directLauncher, &DirectHdrLauncher::activeChanged, this, [this](bool active) {
         m_directHdrActive = active;
         if (active) {
+            m_autoSubsurfaceLaunchPending = false;
             m_session.setPhase(PlaybackSession::Phase::DirectHdr);
         } else if (hasMedia()) {
             m_session.setPhase(PlaybackSession::Phase::Loading);
@@ -251,12 +252,14 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             const QString resumeTarget = sessionReq.originalTarget.isEmpty()
                                              ? m_currentPath : sessionReq.originalTarget;
             if (!m_session.embeddedLoadedForCurrent()) {
-                // Direct HDR was launched cold (e.g. from DetailSheet / --direct-hdr):
-                // hand off seamlessly to embedded playback at the exact synced timestamp!
+                // Direct HDR / Wayland subsurface was launched cold (e.g. default Wayland routing,
+                // DetailSheet, or --direct-hdr): hand off seamlessly to Tier 2 embedded playback
+                // at the exact synced timestamp without re-entering WaylandSubsurface.
                 QScopedValueRollback<bool> keepQueue(m_preservingQueue, true);
-                loadMedia(resumeTarget, std::max(0.0, pos), m_mediaTitle, sessionReq.httpHeaders,
-                          m_currentSourceId, m_isLiveStream,
-                          sessionReq.clipStartSec, sessionReq.clipEndSec, sessionReq.safePath);
+                loadMediaInternal(resumeTarget, std::max(0.0, pos), m_mediaTitle, sessionReq.httpHeaders,
+                                  m_currentSourceId, m_isLiveStream,
+                                  sessionReq.clipStartSec, sessionReq.clipEndSec, sessionReq.safePath,
+                                  /*forceEmbeddedFallback=*/true);
             } else if (m_renderContextReady && m_mpv) {
                 const QByteArray sec = QByteArray::number(std::max(0.0, pos), 'f', 3);
                 const char *cmd[] = {"seek", sec.constData(), "absolute", nullptr};
@@ -353,6 +356,17 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             if (m_mediaInfo.value(QStringLiteral("height")).toInt() != h) {
                 m_mediaInfo[QStringLiteral("height")] = h;
                 mediaInfoDirty = true;
+            }
+        }
+        if (!m_isAudioOnly && m_mediaInfo.value(QStringLiteral("width")).toInt() > 0
+            && m_mediaInfo.value(QStringLiteral("height")).toInt() > 0) {
+            if (!m_hasVideoFrame) {
+                m_hasVideoFrame = true;
+                emit videoFrameChanged();
+            }
+            if (!m_firstFrameEmittedForLoad) {
+                m_firstFrameEmittedForLoad = true;
+                emit firstFrameRendered();
             }
         }
         if (t.contains(QStringLiteral("fps")) && t.value(QStringLiteral("fps")).toDouble() > 0.1) {
@@ -521,6 +535,11 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         }
     });
     connect(m_directLauncher, &DirectHdrLauncher::processError, this, [this](const QString &msg) {
+        if (m_autoSubsurfaceLaunchPending) {
+            qWarning().noquote() << "[LumaCinema] Default Wayland subsurface startup error (" << msg
+                                 << "); deferring cleanly to Tier 2 embedded fallback.";
+            return;
+        }
         m_lastError = msg;
         emit errorOccurred(m_lastError);
         showOsd(msg);
@@ -529,16 +548,28 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         reportLowVramWarning(msg);
     });
     connect(m_directLauncher, &DirectHdrLauncher::fallbackToEmbeddedRequested, this, [this](const QString &reason) {
+        const bool wasAutoSubsurface = m_autoSubsurfaceLaunchPending;
+        m_autoSubsurfaceLaunchPending = false;
         if (m_currentPath.isEmpty()) return;
+        if (wasAutoSubsurface && !m_lastError.isEmpty()) {
+            m_lastError.clear();
+            emit errorOccurred(QString());
+        }
         const auto &req = m_session.request();
         const QString target = req.target.isEmpty() ? m_currentPath : req.target;
-        qWarning().noquote() << "[LumaCinema] Direct HDR startup failed (" << reason
-                             << "); falling back automatically to embedded playback for" << UrlSanitizer::redact(target);
+        qWarning().noquote() << "[LumaCinema]"
+                             << (wasAutoSubsurface ? "Default Wayland subsurface" : "Direct HDR")
+                             << "startup failed (" << reason
+                             << "); falling back automatically to Tier 2 embedded playback for"
+                             << UrlSanitizer::redact(target);
         QScopedValueRollback<bool> keepQueue(m_preservingQueue, true);
-        loadMedia(target, std::max(0.0, m_position), m_mediaTitle, req.httpHeaders,
-                  m_currentSourceId, m_isLiveStream,
-                  req.clipStartSec, req.clipEndSec, req.safePath);
-        showOsd(QStringLiteral("Direct HDR 不可用，已自动回退内嵌播放"));
+        loadMediaInternal(target, std::max(0.0, m_position), m_mediaTitle, req.httpHeaders,
+                          m_currentSourceId, m_isLiveStream,
+                          req.clipStartSec, req.clipEndSec, req.safePath,
+                          /*forceEmbeddedFallback=*/true);
+        if (!wasAutoSubsurface) {
+            showOsd(QStringLiteral("Direct HDR 不可用，已自动回退内嵌播放"));
+        }
     });
 
     if (m_pipewire) {
@@ -622,7 +653,7 @@ bool MpvPlayerController::openMedia(const MediaOpenRequest &request) {
     ensureInitialized();
     if (!m_mpv) return false;
     setMuted(request.muted);
-    if (m_directHdrActive) {
+    if (externalDirectWindowActive()) {
         loadMediaDirectHdr(request.targetUri, request.startPositionSec, request.displayTitle,
                            request.httpHeaders, 0, request.liveStream);
     } else {
@@ -1031,7 +1062,7 @@ void MpvPlayerController::attachViewport(QObject *viewportObj) {
     m_viewportItem->attachNativeBridge(m_native->bridge);
     connect(m_viewportItem, &VideoViewportItem::videoHoleGeometryChanged, this,
             [this](const QRectF &windowRect, qreal dpr, bool visible) {
-                if (m_directLauncher && m_directLauncher->isEmbeddedWaylandSubsurface()) {
+                if (m_directLauncher && (m_directLauncher->isEmbeddedWaylandSubsurface() || m_autoSubsurfaceLaunchPending)) {
                     m_directLauncher->syncSubsurfaceGeometry(windowRect, dpr, visible);
                 }
                 if (m_x11ChildWindow && m_x11ChildWindow->isValid()) {
@@ -1040,6 +1071,12 @@ void MpvPlayerController::attachViewport(QObject *viewportObj) {
                     m_x11ChildWindow->syncGeometry(windowRect, dpr, showX11);
                 }
             });
+    if (m_directLauncher && (m_autoSubsurfaceLaunchPending || m_directLauncher->isEmbeddedWaylandSubsurface())) {
+        m_directLauncher->syncSubsurfaceGeometry(
+            m_viewportItem->currentWindowGeometry(),
+            m_viewportItem->currentDevicePixelRatio(),
+            m_viewportItem->isVisible());
+    }
     syncViewportHoleState();
     if (m_viewportItem->renderReady()) {
         setRenderContextReady(true);
@@ -1066,6 +1103,29 @@ DirectEmbedMode MpvPlayerController::resolveDirectEmbedMode() const {
         return DirectEmbedMode::X11Wid;
     }
     return DirectEmbedMode::ExternalWindow;
+}
+
+DefaultPlaybackRoute MpvPlayerController::evaluateDefaultPlaybackRoute(const PlaybackSession::Request &req,
+                                                                       bool forceEmbeddedFallback) const {
+    if (forceEmbeddedFallback) {
+        return DefaultPlaybackRoute::EmbeddedFallback;
+    }
+    if (m_defaultRouteOverrideForTest.has_value()) {
+        if (req.audioOnly || req.isBoundedClip() || nativeVideoEngineEnabled()) {
+            return DefaultPlaybackRoute::EmbeddedFallback;
+        }
+        return *m_defaultRouteOverrideForTest;
+    }
+    DefaultPlaybackRoutingInput in;
+    in.platformName = QGuiApplication::platformName();
+    in.waylandSubsurfaceCapable = m_directLauncher && m_directLauncher->canUseWaylandSubsurface();
+    in.x11WidCapable = X11VideoChildWindow::isSupportedOnCurrentPlatform();
+    in.audioOnly = req.audioOnly;
+    in.boundedClip = req.isBoundedClip();
+    in.nativeEngineEnabled = nativeVideoEngineEnabled();
+    in.forceEmbeddedFallback = forceEmbeddedFallback;
+    in.embedModeOverride = QString::fromUtf8(qgetenv("LUMA_DIRECT_EMBED_MODE"));
+    return decideDefaultPlaybackRoute(in);
 }
 
 void MpvPlayerController::syncViewportHoleState() {
@@ -1193,9 +1253,10 @@ void MpvPlayerController::setRenderContextReady(bool ready) {
     if (ready && m_session.hasPending() && !m_directHdrActive) {
         const std::optional<PlaybackSession::PendingRequest> pending = m_session.takePending();
         QScopedValueRollback<bool> keepQueue(m_preservingQueue, true);
-        loadMedia(pending->target, pending->resumeSec, pending->title,
-                  pending->httpHeaders, pending->sourceId, pending->liveStream,
-                  pending->clipStartSec, pending->clipEndSec, pending->logicalPath);
+        loadMediaInternal(pending->target, pending->resumeSec, pending->title,
+                          pending->httpHeaders, pending->sourceId, pending->liveStream,
+                          pending->clipStartSec, pending->clipEndSec, pending->logicalPath,
+                          /*forceEmbeddedFallback=*/true);
     } else if (ready && m_session.pendingDirectReturnPos() >= 0.0 && !m_directHdrActive && m_mpv) {
         const double pos = m_session.pendingDirectReturnPos();
         m_session.clearPendingDirectReturnPos();

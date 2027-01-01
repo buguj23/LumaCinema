@@ -7,6 +7,7 @@
 #include "backend/IMpvTransport.hpp"
 #include "backend/MpvIpcBackendAdapter.hpp"
 #include "backend/MpvOpenGlFallbackAdapter.hpp"
+#include "backend/PlaybackRoutingPolicy.hpp"
 #include "backend/PlaybackSession.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
@@ -327,6 +328,9 @@ public:
     }
     DirectHdrLauncher *directLauncherForTest() const { return m_directLauncher; }
     X11VideoChildWindow *x11ChildWindowForTest() const { return m_x11ChildWindow; }
+    void setDefaultPlaybackRouteOverrideForTest(std::optional<DefaultPlaybackRoute> route) {
+        m_defaultRouteOverrideForTest = route;
+    }
     QString lowVramWarning() const { return m_lowVramWarning; }
     bool hwdecEnabled() const { return m_hwdecEnabled; }
     QString endAction() const { return m_endAction; }
@@ -738,6 +742,19 @@ private:
                                   QString *vfSpecOut,
                                   QString *nvofPluginOut) const;
     DirectEmbedMode resolveDirectEmbedMode() const;
+    DefaultPlaybackRoute evaluateDefaultPlaybackRoute(const PlaybackSession::Request &req,
+                                                      bool forceEmbeddedFallback) const;
+    void loadMediaInternal(const QString &pathOrUrl,
+                           double resumeSec,
+                           const QString &displayTitle,
+                           const QStringList &httpHeaders,
+                           int sourceId,
+                           bool liveStream,
+                           double clipStartSec,
+                           double clipEndSec,
+                           const QString &logicalPath,
+                           bool forceEmbeddedFallback);
+    void launchCinemaDirectHdrInternal(bool autoRoutedSubsurface);
     void syncViewportHoleState();
     QString buildH273ColorUserData() const;
     QStringList resolvePresetShaderPaths(bool vulkanDp4aCapable) const;
@@ -876,6 +893,8 @@ private:
     QString m_replayGainMode = QStringLiteral("no");
     double m_speed = 1.0;
     bool m_directHdrActive = false;
+    bool m_autoSubsurfaceLaunchPending = false;
+    std::optional<DefaultPlaybackRoute> m_defaultRouteOverrideForTest;
     QString m_lowVramWarning;
     bool m_suppressDirectReturn = false;
     bool m_hwdecEnabled = true;

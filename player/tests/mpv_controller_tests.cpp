@@ -934,6 +934,84 @@ void testVideoHoleViewportAndControllerTransportUnification() {
     controller.attachViewport(nullptr);
 }
 
+void testDefaultWaylandSubsurfaceGracefulFallbackAndLifecycle() {
+    std::cout << "\n[TEST] MpvPlayerController default WaylandSubsurface routing graceful fallback to Tier 2\n";
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "Created temporary directory for default Wayland subsurface fallback test");
+
+    const QString videoPath = tmp.filePath(QStringLiteral("route_test.mkv"));
+    QProcess ffmpeg;
+    ffmpeg.start(QStringLiteral("ffmpeg"),
+                 {QStringLiteral("-y"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+                  QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), QStringLiteral("color=c=blue:s=64x64:d=2"),
+                  QStringLiteral("-c:v"), QStringLiteral("mpeg4"), videoPath});
+    const bool createdVideo = ffmpeg.waitForFinished(5000) && ffmpeg.exitCode() == 0 && QFile::exists(videoPath);
+    expect(createdVideo, "Generated synthetic MKV fixture for default Wayland subsurface fallback test");
+    if (!createdVideo) {
+        return;
+    }
+
+    // 1. Force default routing to WaylandSubsurface while stock `mpv` probe fails (simulates headless CI without mpv CLI)
+    DirectHdrLauncher::clearMpvProbeCache();
+    int probeCount = 0;
+    DirectHdrLauncher::setMpvProbeFnForTest([&](QString *diagOut, DirectHdrLauncher::MpvVersion *) -> QString {
+        ++probeCount;
+        if (diagOut) *diagOut = QStringLiteral("stock mpv binary unavailable in headless CI");
+        return {};
+    });
+
+    MpvPlayerController ctrl(nullptr, nullptr, nullptr);
+    ctrl.ensureInitialized();
+    mpv_set_property_string(ctrl.rawHandle(), "vo", "null");
+    ctrl.setRenderContextReady(true);
+    ctrl.setDefaultPlaybackRouteOverrideForTest(DefaultPlaybackRoute::WaylandSubsurface);
+
+    int errorSignalCount = 0;
+    QObject::connect(&ctrl, &MpvPlayerController::errorOccurred, &ctrl, [&](const QString &msg) {
+        if (!msg.isEmpty()) ++errorSignalCount;
+    });
+
+    ctrl.loadMedia(videoPath, 0.0, QStringLiteral("Route Fallback Test"));
+    const bool fellBackToEmbedded = waitForCondition([&]() {
+        return probeCount >= 1
+               && !ctrl.directHdrActive()
+               && ctrl.hasMedia()
+               && ctrl.currentPath() == videoPath
+               && ctrl.activeTransport() != nullptr
+               && !ctrl.activeTransport()->isIpcTransport();
+    }, 4000);
+    expect(fellBackToEmbedded,
+           "Default WaylandSubsurface launch failure falls back cleanly to Tier 2 in-process libmpv without looping");
+    expect(errorSignalCount == 0 && ctrl.lastError().isEmpty(),
+           "Graceful Tier 2 fallback from default WaylandSubsurface does not emit errorOccurred or pollute lastError");
+    expect(probeCount == 1,
+           "Default WaylandSubsurface fallback does not re-trigger infinite mpv probe loops");
+
+    // 2. Audio-only media bypasses WaylandSubsurface completely (never invokes mpv probe)
+    const QString audioPath = tmp.filePath(QStringLiteral("route_audio.flac"));
+    QProcess ffmpegAudio;
+    ffmpegAudio.start(QStringLiteral("ffmpeg"),
+                      {QStringLiteral("-y"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+                       QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), QStringLiteral("sine=frequency=440:duration=1"),
+                       audioPath});
+    if (ffmpegAudio.waitForFinished(5000) && ffmpegAudio.exitCode() == 0 && QFile::exists(audioPath)) {
+        const int probesBeforeAudio = probeCount;
+        ctrl.loadMedia(audioPath, 0.0, QStringLiteral("Audio Bypass"));
+        QCoreApplication::processEvents();
+        expect(ctrl.isAudioOnly() && !ctrl.directHdrActive() && probeCount == probesBeforeAudio,
+               "Audio-only playback bypasses default WaylandSubsurface routing and stays on in-process libmpv");
+    }
+
+    // 3. Clean stop tears down state cleanly
+    ctrl.stop();
+    expect(!ctrl.hasMedia() && !ctrl.directHdrActive() && !ctrl.videoHoleActive(),
+           "stop() cleanly resets media, Direct HDR, and video-hole state");
+
+    ctrl.setDefaultPlaybackRouteOverrideForTest(std::nullopt);
+    DirectHdrLauncher::setMpvProbeFnForTest({});
+    DirectHdrLauncher::clearMpvProbeCache();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -950,6 +1028,7 @@ int main(int argc, char **argv) {
     testAsyncPropertyReadsWritesAndWorkerOffload();
     testHwdecCommaChainWhitelistValidation();
     testVideoHoleViewportAndControllerTransportUnification();
+    testDefaultWaylandSubsurfaceGracefulFallbackAndLifecycle();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";
