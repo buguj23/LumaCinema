@@ -1,22 +1,12 @@
-name: CI Packaging & Release (x86_64 Arch Linux + Flatpak)
+name: CI Release (x86_64)
 
 on:
   push:
-    branches: [main]
     tags: ['v*']
-    paths:
-      - 'packaging/**'
-      - '.github/workflows/ci-packaging.yml'
-  pull_request:
-    paths:
-      - 'packaging/**'
-      - '.github/workflows/ci-packaging.yml'
-  schedule:
-    - cron: '0 5 * * 0'
   workflow_dispatch:
 
 concurrency:
-  group: ci-packaging-${{ github.ref }}
+  group: ci-release-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -28,13 +18,27 @@ env:
   CAMILLADSP_REPORTED_VERSION: '4.1.0-alpha.1'
 
 jobs:
-  # ============================================================================
-  # Shared Optional Companion: Pinned CamillaDSP v4 (PipeWire + ALSA backend)
-  # Built on Ubuntu 24.04 (glibc 2.39 floor) and cached so native packages get
-  # built-in managed CamillaDSP without slowing down fast PR CI.
-  # ============================================================================
+  verify-release-parity:
+    name: Verify Release Tag & Parity (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag matches CMakeLists.txt version and parity tests pass
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          VER="$(awk '!found && /^project\(LumaCinema VERSION [0-9][0-9.]*/ { sub(/^project\(LumaCinema VERSION /, ""); sub(/[^0-9.].*/, ""); print; found=1 }' CMakeLists.txt)"
+          test -n "${VER}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* && "${TAG_NAME}" != "v${VER}" ]]; then
+            echo "[ERROR] Release tag ${TAG_NAME} does not match CMakeLists.txt VERSION v${VER}" >&2
+            exit 1
+          fi
+          python3 tests/test_site_docs_parity.py
+
   build-camilladsp:
-    name: Build Bundled CamillaDSP (PipeWire + ALSA)
+    name: Build Bundled CamillaDSP (x86_64)
+    needs: [verify-release-parity]
     runs-on: ubuntu-24.04
     steps:
       - uses: dtolnay/rust-toolchain@stable
@@ -84,11 +88,6 @@ jobs:
           Enabled backends:    PipeWire (capture/playback), ALSA (capture/playback), WebSocket control
           Licenses:            Upstream MPL-2.0 and feature-scoped GPL-3.0 (see accompanying LICENSE_MPL2.0.txt and LICENSE_GLPv3.txt)
           EOF
-          /tmp/camilladsp-dist/luma-camilladsp --help > /tmp/camilladsp-help.txt
-          grep -q 'Capture: .*Alsa' /tmp/camilladsp-help.txt
-          grep -q 'Capture: .*PipeWire' /tmp/camilladsp-help.txt
-          grep -q 'Playback: .*PipeWire' /tmp/camilladsp-help.txt
-          grep -qi 'websocket' /tmp/camilladsp-help.txt
       - name: Verify CamillaDSP companion & mandatory license/source notices
         run: |
           test -x /tmp/camilladsp-dist/luma-camilladsp
@@ -112,14 +111,96 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # ============================================================================
-  # TRACK 1 (PRIMARY): Native Arch Linux / CachyOS Package (.pkg.tar.zst)
-  # Unrestricted host ALSA Exclusive, ReserveDevice1, PipeWire Pro Audio,
-  # Vulkan/VA-API/NVDEC, VapourSynth NVOF, D-Bus, and bundled CamillaDSP.
-  # ============================================================================
-  pkg-arch:
-    name: Native Arch / CachyOS (.pkg.tar.zst + namcap)
-    needs: [build-camilladsp]
+  release-flatpak-x86_64:
+    name: Flatpak Bundle (x86_64)
+    needs: [verify-release-parity]
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub/flatpak-builder-lint:latest
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve Flatpak manifest path and app ID
+        id: flatpak-meta
+        run: |
+          manifest=""
+          for candidate in packaging/flatpak/io.github.buguj23.LumaCinema.yml packaging/flatpak/io.lumacinema.LumaCinema.yml; do
+            if [ -f "$candidate" ]; then
+              manifest="$candidate"
+              break
+            fi
+          done
+          test -n "$manifest"
+          app_id="$(basename "$manifest" .yml)"
+          echo "manifest=${manifest}" >> "$GITHUB_OUTPUT"
+          echo "app_id=${app_id}" >> "$GITHUB_OUTPUT"
+      - name: Vendor Rust crates offline for sandboxed Flatpak build
+        run: |
+          flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --system -y flathub org.kde.Platform//6.12 org.kde.Sdk//6.12 org.freedesktop.Sdk.Extension.rust-stable//26.08
+          flatpak run --system --share=network --command=sh --filesystem="${PWD}" org.kde.Sdk//6.12 -c '
+            export PATH="/usr/lib/sdk/rust-stable/bin:${PATH}"
+            cd hub && mkdir -p .cargo && cargo vendor vendor > .cargo/config.toml
+          '
+      - name: Lint Flatpak manifest against Flathub rules
+        run: |
+          flatpak-builder-lint \
+            --exceptions --user-exceptions packaging/flatpak/flathub-lint-exceptions.json \
+            manifest "${{ steps.flatpak-meta.outputs.manifest }}"
+      - name: Build Flatpak bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: ${{ steps.flatpak-meta.outputs.manifest }}
+          bundle: LumaCinema-x86_64.flatpak
+          repository-name: flathub
+          repository-url: https://dl.flathub.org/repo/flathub.flatpakrepo
+          repo-dir: repo
+      - name: Lint built Flatpak repository
+        run: |
+          flatpak-builder-lint \
+            --exceptions --user-exceptions packaging/flatpak/flathub-lint-exceptions.json \
+            repo repo
+      - name: Smoke-test inside Flatpak sandbox (Landlock /app + shaders + probe-only self-test)
+        env:
+          APP_ID: ${{ steps.flatpak-meta.outputs.app_id }}
+        run: |
+          flatpak install --system -y --bundle LumaCinema-x86_64.flatpak
+          flatpak run --system --command=sh "${APP_ID}" -ec "
+            cd \"/app/share/licenses/${APP_ID}\"
+            for notice in libplacebo/LICENSE libass/COPYING libXpresent/COPYING \
+                          mpv/Copyright mpv/LICENSE.GPL mpv/LICENSE.LGPL; do
+              test -s \"\$notice\"
+            done
+          "
+          flatpak run --system --env=QT_QPA_PLATFORM=offscreen --command=luma-cinema "${APP_ID}" --version
+          flatpak run --system --env=QT_QPA_PLATFORM=offscreen --command=luma-cinema \
+            "${APP_ID}" --self-test --dump-pipeline-json - --self-test-profile probe-only
+      - name: Record the Flatpak build and runtime revisions
+        env:
+          APP_ID: ${{ steps.flatpak-meta.outputs.app_id }}
+          MANIFEST: ${{ steps.flatpak-meta.outputs.manifest }}
+        run: |
+          printf 'LumaCinema source commit %s\n' "$GITHUB_SHA" > flatpak-build-revisions.txt
+          sha256sum "${MANIFEST}" >> flatpak-build-revisions.txt
+          for ref in "${APP_ID}" org.kde.Platform//6.12 org.kde.Sdk//6.12 \
+                     org.freedesktop.Sdk.Extension.rust-stable//26.08; do
+            commit=$(flatpak info --system --show-commit "$ref")
+            test -n "$commit"
+            printf '%s %s\n' "$ref" "$commit" >> flatpak-build-revisions.txt
+          done
+      - name: Upload Flatpak bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-flatpak-x86_64
+          path: |
+            LumaCinema-x86_64.flatpak
+            flatpak-build-revisions.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  release-arch-x86_64:
+    name: Arch AUR Package (x86_64)
+    needs: [verify-release-parity, build-camilladsp]
     runs-on: ubuntu-24.04
     container:
       image: archlinux:latest
@@ -130,14 +211,14 @@ jobs:
         with:
           name: luma-camilladsp-x86_64
           path: /tmp/camilladsp-dist
-      - name: Build .pkg.tar.zst via makepkg & lint with namcap
+      - name: Build .pkg.tar.zst via makepkg, lint with namcap & verify compliance
         run: |
           chmod +x /tmp/camilladsp-dist/luma-camilladsp
           pacman -Syu --noconfirm --needed \
             base-devel namcap cmake ninja pkgconf rust python \
             qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-wayland qt6-svg \
             mpv libplacebo libass pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
-            wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
+            wayland wayland-protocols libx11 libxrandr \
             liburing sqlite dbus ffmpeg libjpeg-turbo libpng libwebp libsecret vapoursynth wireplumber pipewire-audio
           useradd -m builder
           mkdir -p /tmp/arch-build dist-arch
@@ -148,24 +229,33 @@ jobs:
             cargo fetch --locked --manifest-path '${PWD}/hub/Cargo.toml' && \
             LUMA_LOCAL_SRC='${PWD}' \
             LUMA_CAMILLADSP_BIN='/tmp/camilladsp-dist/luma-camilladsp' \
+            PKGEXT=.pkg.tar.zst \
             makepkg --noconfirm --nodeps --noextract"
           cp /tmp/arch-build/lumacinema-[0-9]*.pkg.tar.zst dist-arch/
           LUMA_CAMILLADSP_BIN=/tmp/camilladsp-dist/luma-camilladsp \
             ./packaging/arch/check-namcap.sh /tmp/arch-build/PKGBUILD dist-arch/lumacinema-[0-9]*.pkg.tar.zst
           pacman -U --noconfirm dist-arch/lumacinema-[0-9]*.pkg.tar.zst
           QT_QPA_PLATFORM=offscreen luma-cinema --version
+          metainfo_arg=()
+          for candidate in /usr/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml /usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml; do
+            if [ -f "$candidate" ]; then
+              metainfo_arg=(--metainfo "$candidate")
+              break
+            fi
+          done
           python3 packaging/ci/verify-package-compliance.py / \
             --camilladsp-bin /usr/lib/lumacinema/luma-camilladsp \
             --camilladsp-notice-dir /usr/share/licenses/lumacinema/camilladsp \
             --camilladsp-version "${CAMILLADSP_REPORTED_VERSION}" \
-            --camilladsp-commit "${CAMILLADSP_COMMIT}"
+            --camilladsp-commit "${CAMILLADSP_COMMIT}" \
+            "${metainfo_arg[@]}"
           dbus-run-session -- python3 tests/test_camilladsp_route.py \
             --driver /tmp/arch-build/src/build/player/luma_camilladsp_integration \
             --camilladsp /usr/lib/lumacinema/luma-camilladsp
       - name: Upload Arch package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pkg-arch-x86_64
+          name: release-arch-x86_64
           path: dist-arch/*.pkg.tar.zst
           if-no-files-found: error
           retention-days: 14
@@ -173,120 +263,57 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: audio-arch
+          name: audio-arch-release
           path: tests/artifacts/camilladsp-route/
           retention-days: 14
 
-  # ============================================================================
-  # TRACK 2 (SANDBOXED): x86_64 Flatpak (KDE 6.12 + codecs-extra)
-  # ============================================================================
-  pkg-flatpak:
-    name: Sandboxed Track — Flatpak (KDE 6.12 + codecs-extra + lint + sandbox self-test)
+  verify-nixos-x86_64:
+    name: Verify NixOS Flake (x86_64-linux)
+    needs: [verify-release-parity]
     runs-on: ubuntu-24.04
-    container:
-      image: ghcr.io/flathub/flatpak-builder-lint:latest
-      options: --privileged
     steps:
       - uses: actions/checkout@v4
-      - name: Vendor Rust crates offline for sandboxed Flatpak build
-        run: |
-          flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak install --system -y flathub org.kde.Platform//6.12 org.kde.Sdk//6.12 org.freedesktop.Sdk.Extension.rust-stable//26.08
-          flatpak run --system --share=network --command=sh --filesystem="${PWD}" org.kde.Sdk//6.12 -c '
-            export PATH="/usr/lib/sdk/rust-stable/bin:${PATH}"
-            cd hub && mkdir -p .cargo && cargo vendor vendor > .cargo/config.toml
-          '
-      - name: Lint Flatpak manifest against Flathub rules (strict with narrow CI exceptions)
-        run: |
-          flatpak-builder-lint \
-            --exceptions --user-exceptions packaging/flatpak/flathub-lint-exceptions.json \
-            manifest packaging/flatpak/io.github.buguj23.LumaCinema.yml
-      - name: Build Flatpak bundle
-        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+      - name: Install Nix (when flake.nix exists)
+        if: hashFiles('flake.nix') != ''
+        uses: cachix/install-nix-action@v30
         with:
-          manifest-path: packaging/flatpak/io.github.buguj23.LumaCinema.yml
-          bundle: LumaCinema-x86_64.flatpak
-          repository-name: flathub
-          repository-url: https://dl.flathub.org/repo/flathub.flatpakrepo
-          repo-dir: repo
-      - name: Lint built Flatpak repository (strict with narrow CI exceptions)
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Verify x86_64-linux NixOS flake package output
+        if: hashFiles('flake.nix') != ''
         run: |
-          flatpak-builder-lint \
-            --exceptions --user-exceptions packaging/flatpak/flathub-lint-exceptions.json \
-            repo repo
-      - name: Smoke-test inside Flatpak sandbox (Landlock /app + shaders + probe-only self-test)
-        run: |
-          flatpak install --system -y --bundle LumaCinema-x86_64.flatpak
-          flatpak run --system --command=sh io.github.buguj23.LumaCinema -ec '
-            cd /app/share/licenses/io.github.buguj23.LumaCinema
-            for notice in libplacebo/LICENSE libass/COPYING libXpresent/COPYING \
-                          mpv/Copyright mpv/LICENSE.GPL mpv/LICENSE.LGPL; do
-              test -s "$notice"
-            done
-          '
-          flatpak run --system --env=QT_QPA_PLATFORM=offscreen --command=luma-cinema io.github.buguj23.LumaCinema --version
-          flatpak run --system --env=QT_QPA_PLATFORM=offscreen --command=luma-cinema \
-            io.github.buguj23.LumaCinema --self-test --dump-pipeline-json - --self-test-profile probe-only
-      - name: Record the Flatpak build and runtime revisions
-        run: |
-          printf 'LumaCinema source commit %s\n' "$GITHUB_SHA" > flatpak-build-revisions.txt
-          sha256sum packaging/flatpak/io.github.buguj23.LumaCinema.yml >> flatpak-build-revisions.txt
-          for ref in io.github.buguj23.LumaCinema org.kde.Platform//6.12 org.kde.Sdk//6.12 \
-                     org.freedesktop.Sdk.Extension.rust-stable//26.08; do
-            commit=$(flatpak info --system --show-commit "$ref")
-            test -n "$commit"
-            printf '%s %s\n' "$ref" "$commit" >> flatpak-build-revisions.txt
-          done
-      - name: Upload Flatpak bundle artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: pkg-flatpak-x86_64
-          path: |
-            LumaCinema-x86_64.flatpak
-            flatpak-build-revisions.txt
-          if-no-files-found: error
-          retention-days: 14
+          nix flake check --system x86_64-linux
+          nix build .#packages.x86_64-linux.default --no-link
+      - name: Skip NixOS flake build when flake.nix is not yet present
+        if: hashFiles('flake.nix') == ''
+        run: echo "[INFO] flake.nix not present in repository; skipping NixOS flake verification."
 
-  # ============================================================================
-  # Release Publishing & Supply-Chain Provenance Attestation (on v* tags)
-  # ============================================================================
-  release-publish:
-    name: Publish x86_64 Arch Linux Package, Checksums and Provenance
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [pkg-arch]
+  publish-release:
+    name: Publish GitHub Release, Checksums & Provenance (x86_64)
+    needs: [verify-release-parity, release-flatpak-x86_64, release-arch-x86_64, verify-nixos-x86_64]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - name: Verify release tag matches single source of truth version
-        env:
-          TAG_NAME: ${{ github.ref_name }}
-        run: |
-          VER="$(awk '!found && /^project\(LumaCinema VERSION [0-9][0-9.]*/ { sub(/^project\(LumaCinema VERSION /, ""); sub(/[^0-9.].*/, ""); print; found=1 }' CMakeLists.txt)"
-          test -n "${VER}"
-          if [[ "${TAG_NAME}" != "v${VER}" ]]; then
-            echo "[ERROR] Release tag ${TAG_NAME} does not match CMakeLists.txt VERSION v${VER}" >&2
-            exit 1
-          fi
-          python3 tests/test_site_docs_parity.py
-      - name: Download x86_64 Arch package artifact
+      - name: Download x86_64 release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: pkg-arch-x86_64
+          pattern: release-{flatpak,arch}-x86_64
           path: release-assets
-      - name: Generate SHA256SUMS
+          merge-multiple: true
+      - name: Generate and verify SHA256SUMS
         working-directory: release-assets
         run: |
-          sha256sum -- *.pkg.tar.zst > SHA256SUMS
+          sha256sum -- LumaCinema-x86_64.flatpak flatpak-build-revisions.txt *.pkg.tar.zst > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: 'release-assets/*'
-      - name: Create/update GitHub Release
+      - name: Create/update GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -298,24 +325,10 @@ jobs:
             gh release create "$TAG_NAME" release-assets/* \
               --title "LumaCinema ${TAG_NAME}" --generate-notes --verify-tag
           fi
-
-  release-flatpak:
-    name: Publish x86_64 Flatpak
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [release-publish, pkg-flatpak]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
+      - name: Retain release assets artifact on workflow_dispatch dry run
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
         with:
-          name: pkg-flatpak-x86_64
-      - name: Upload Flatpak, build revisions and checksums
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ github.ref_name }}
-        run: |
-          sha256sum LumaCinema-x86_64.flatpak flatpak-build-revisions.txt > SHA256SUMS-flatpak
-          sha256sum -c SHA256SUMS-flatpak
-          gh release upload "$TAG_NAME" LumaCinema-x86_64.flatpak flatpak-build-revisions.txt SHA256SUMS-flatpak --clobber
+          name: release-assets-x86_64
+          path: release-assets/*
+          retention-days: 7

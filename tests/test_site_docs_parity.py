@@ -15,12 +15,20 @@ from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SITE_DIR = REPO_ROOT / "site/public"
-CI_PACKAGING = REPO_ROOT / ".github/workflows/ci-packaging.yml"
+WORKFLOWS_DIR = REPO_ROOT / ".github/workflows"
+CI_BUILD = WORKFLOWS_DIR / "ci-build.yml"
+CI_WAYLAND_HEADLESS = WORKFLOWS_DIR / "ci-wayland-headless.yml"
+CI_RELEASE = WORKFLOWS_DIR / "ci-release.yml"
+DOCKERFILE_FEDORA42 = REPO_ROOT / "packaging/ci/Dockerfile.fedora42"
 CMAKE_LISTS = REPO_ROOT / "CMakeLists.txt"
 CMAKE_PRESETS = REPO_ROOT / "CMakePresets.json"
 HUB_CARGO_TOML = REPO_ROOT / "hub/Cargo.toml"
 ARCH_PKGBUILD = REPO_ROOT / "packaging/arch/PKGBUILD"
-METAINFO_XML = REPO_ROOT / "packaging/io.lumacinema.LumaCinema.metainfo.xml"
+FLAKE_NIX = REPO_ROOT / "flake.nix"
+METAINFO_XML_CANDIDATES = (
+    REPO_ROOT / "packaging/io.github.buguj23.LumaCinema.metainfo.xml",
+    REPO_ROOT / "packaging/io.lumacinema.LumaCinema.metainfo.xml",
+)
 SITE_README = REPO_ROOT / "site/README.md"
 README_MD = REPO_ROOT / "README.md"
 LICENSING_MD = REPO_ROOT / "docs/LICENSING_AND_COMPLIANCE.md"
@@ -135,25 +143,42 @@ def find_forbidden_distribution_references(text: str) -> list[str]:
     return findings
 
 
-def extract_ci_packaging_outputs(
-    ci_packaging_text: str,
+def resolve_metainfo_xml() -> Path:
+    for candidate in METAINFO_XML_CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    raise AssertionError(
+        "Could not locate AppStream metainfo XML in packaging/ "
+        f"(checked {', '.join(str(p.relative_to(REPO_ROOT)) for p in METAINFO_XML_CANDIDATES)})"
+    )
+
+
+def extract_ci_release_outputs(
+    ci_release_text: str,
     version: str,
 ) -> dict[str, str]:
-    """Derive concrete x86_64 artifact filenames from CI packaging workflows."""
+    """Derive concrete x86_64 artifact filenames from .github/workflows/ci-release.yml."""
     # Flatpak bundle
-    flatpak_match = re.search(r"^\s*bundle:\s*([^\s#]+\.flatpak)\s*$", ci_packaging_text, re.MULTILINE)
+    flatpak_match = re.search(r"^\s*bundle:\s*([^\s#]+\.flatpak)\s*$", ci_release_text, re.MULTILINE)
     if not flatpak_match:
-        raise AssertionError("Could not locate Flatpak bundle filename in ci-packaging.yml")
+        raise AssertionError("Could not locate Flatpak bundle filename in ci-release.yml")
     flatpak_bundle = flatpak_match.group(1)
 
     # Arch output pattern
-    if "lumacinema-[0-9]*.pkg.tar.zst" not in ci_packaging_text:
-        raise AssertionError("Could not locate Arch .pkg.tar.zst pattern in ci-packaging.yml")
+    if "PKGEXT=.pkg.tar.zst" not in ci_release_text:
+        raise AssertionError("Could not locate PKGEXT=.pkg.tar.zst in ci-release.yml")
+    if "lumacinema-[0-9]*.pkg.tar.zst" not in ci_release_text:
+        raise AssertionError("Could not locate Arch .pkg.tar.zst pattern in ci-release.yml")
     arch_pkg = f"lumacinema-{version}-1-x86_64.pkg.tar.zst"
+
+    # NixOS flake output verification
+    if "nix build .#packages.x86_64-linux.default" not in ci_release_text:
+        raise AssertionError("Could not locate x86_64-linux NixOS flake build verification in ci-release.yml")
 
     return {
         "arch": arch_pkg,
         "flatpak": flatpak_bundle,
+        "nixos": "packages.x86_64-linux.default",
     }
 
 
@@ -282,14 +307,50 @@ class TestSiteDocsParity(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.version = extract_project_version(CMAKE_LISTS.read_text(encoding="utf-8"))
-        cls.ci_outputs = extract_ci_packaging_outputs(
-            CI_PACKAGING.read_text(encoding="utf-8"),
+        cls.ci_outputs = extract_ci_release_outputs(
+            CI_RELEASE.read_text(encoding="utf-8"),
             cls.version,
         )
         cls.site_pages: dict[str, tuple[str, SiteHtmlInspector]] = {}
         for html_path in sorted(SITE_DIR.glob("*.html")):
             text = html_path.read_text(encoding="utf-8")
             cls.site_pages[html_path.name] = (text, parse_html(text))
+
+    def test_three_workflow_x86_64_layout(self) -> None:
+        workflow_files = sorted(p.name for p in WORKFLOWS_DIR.glob("*.yml"))
+        self.assertEqual(
+            workflow_files,
+            ["ci-build.yml", "ci-release.yml", "ci-wayland-headless.yml"],
+            f"Expected exactly 3 x86_64 workflow files, found {workflow_files}",
+        )
+        self.assertFalse(
+            DOCKERFILE_FEDORA42.exists(),
+            "Obsolete packaging/ci/Dockerfile.fedora42 must remain deleted",
+        )
+
+        build_text = CI_BUILD.read_text(encoding="utf-8")
+        wayland_text = CI_WAYLAND_HEADLESS.read_text(encoding="utf-8")
+        release_text = CI_RELEASE.read_text(encoding="utf-8")
+
+        for wf_name, text in (
+            ("ci-build.yml", build_text),
+            ("ci-wayland-headless.yml", wayland_text),
+            ("ci-release.yml", release_text),
+        ):
+            self.assertNotIn("ubuntu-24.04-arm", text, f"{wf_name} must not use ARM64 runners")
+            self.assertNotIn("plasma-wayland-protocols", text, f"{wf_name} must not install plasma-wayland-protocols")
+            self.assertNotIn("mutter", text, f"{wf_name} must not reference mutter")
+            self.assertNotIn("xvfb-x11", text, f"{wf_name} must not reference xvfb-x11")
+
+        self.assertIn("name: CI Build Gate", build_text)
+        self.assertIn("name: CI Wayland Headless Gate", wayland_text)
+        self.assertIn("tags: ['v*']", release_text)
+        self.assertIn("workflow_dispatch:", release_text)
+        self.assertNotIn("pull_request:", release_text)
+        self.assertNotIn("schedule:", release_text)
+
+        if FLAKE_NIX.is_file():
+            self.assertTrue(FLAKE_NIX.read_text(encoding="utf-8").strip(), "flake.nix must not be empty")
 
     def test_expected_site_pages_exist(self) -> None:
         for page in EXPECTED_LOCAL_PAGES:
@@ -425,7 +486,7 @@ class TestSiteDocsParity(unittest.TestCase):
                 f"Dropped packaging/provenance path must not be reintroduced: {rel_path}",
             )
 
-        checked_files = [CI_PACKAGING, ARCH_PKGBUILD, *sorted(SITE_DIR.glob("*.html"))]
+        checked_files = [CI_BUILD, CI_RELEASE, ARCH_PKGBUILD, *sorted(SITE_DIR.glob("*.html"))]
         for path in checked_files:
             findings = find_forbidden_distribution_references(path.read_text(encoding="utf-8"))
             self.assertEqual(
@@ -482,9 +543,10 @@ class TestSiteDocsParity(unittest.TestCase):
         self.assertIsNotNone(pkgbuild_match, "Could not parse pkgver in packaging/arch/PKGBUILD")
         self.assertEqual(pkgbuild_match.group(1), self.version, "PKGBUILD pkgver drifted from CMakeLists.txt")
 
+        metainfo_xml = resolve_metainfo_xml()
         metainfo_match = re.search(
             r'<release\s+version="([0-9]+(?:\.[0-9]+)+)"',
-            METAINFO_XML.read_text(encoding="utf-8"),
+            metainfo_xml.read_text(encoding="utf-8"),
         )
         self.assertIsNotNone(metainfo_match, "Could not parse latest <release version=...> in metainfo.xml")
         self.assertEqual(
