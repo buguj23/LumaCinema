@@ -179,9 +179,10 @@ int main(int argc, char **argv) {
                  {"idle", "yes"}, {"terminal", "no"}, {"osd-level", "0"}}) {
             requireMpv(mpv_set_option_string(mpv.get(), name, value));
         }
-        for (const char *name : {"scale", "cscale", "dscale"}) {
-            requireMpv(mpv_set_option_string(mpv.get(), name, luma::kEmbeddedScalingKernel));
-        }
+        requireMpv(mpv_set_option_string(mpv.get(), "scale", luma::kEmbeddedScalingKernel));
+        requireMpv(mpv_set_option_string(mpv.get(), "cscale", luma::kEmbeddedChromaScalingKernel));
+        requireMpv(mpv_set_option_string(mpv.get(), "dscale", luma::kEmbeddedDownscalingKernel));
+        requireMpv(mpv_set_option_string(mpv.get(), "correct-downscaling", "no"));
         requireMpv(mpv_initialize(mpv.get()));
         QQuickWindow window;
         window.setPersistentSceneGraph(false);

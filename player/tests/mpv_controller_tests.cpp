@@ -863,6 +863,36 @@ void testAsyncPropertyReadsWritesAndWorkerOffload() {
     ctrl.stop();
 }
 
+void testHwdecCommaChainWhitelistValidation() {
+    std::cout << "\n[TEST] applyHwdecOption accepts comma-separated HW decode fallback chains and rejects malformed tokens\n";
+    MpvPlayerController ctrl(nullptr, nullptr, nullptr);
+    ctrl.ensureInitialized();
+    expect(ctrl.rawHandle() != nullptr, "libmpv initialized for hwdec whitelist test");
+
+    ctrl.applyHwdecOption(QStringLiteral("nvdec,nvdec-copy,vulkan-copy"));
+    expect(waitForCondition([&]() {
+               return mpvString(ctrl.rawHandle(), "hwdec") == QStringLiteral("nvdec,nvdec-copy,vulkan-copy");
+           }, 2000),
+           "Comma-separated hwdec fallback chain propagated cleanly to libmpv");
+
+    ctrl.applyHwdecOption(QStringLiteral("vaapi, vaapi-copy"));
+    expect(waitForCondition([&]() {
+               return mpvString(ctrl.rawHandle(), "hwdec") == QStringLiteral("vaapi,vaapi-copy");
+           }, 2000),
+           "Trimmed comma-separated hwdec chain accepted");
+
+    // Malformed / injected options MUST be rejected without mutating libmpv's hwdec property
+    ctrl.applyHwdecOption(QString());
+    ctrl.applyHwdecOption(QStringLiteral("nvdec,"));
+    ctrl.applyHwdecOption(QStringLiteral("nvdec,bogus-backend"));
+    ctrl.applyHwdecOption(QStringLiteral("nvdec;rm -rf /"));
+    QCoreApplication::processEvents();
+    expect(mpvString(ctrl.rawHandle(), "hwdec") == QStringLiteral("vaapi,vaapi-copy"),
+           "Invalid/injected hwdec tokens rejected without clobbering active hwdec chain");
+
+    ctrl.stop();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -877,6 +907,7 @@ int main(int argc, char **argv) {
     testMidQueueShuffleEofTraversal();
     testDeferredVapourSynthProbeAndNvofCache();
     testAsyncPropertyReadsWritesAndWorkerOffload();
+    testHwdecCommaChainWhitelistValidation();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";

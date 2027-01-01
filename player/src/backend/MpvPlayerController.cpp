@@ -79,6 +79,15 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             emit colorManagementChanged();
         });
     }
+    if (m_vulkan) {
+        connect(m_vulkan, &VulkanTelemetry::telemetryChanged, this, [this]() {
+            if (!m_mpvInitialized || nativePlaybackSelected() || m_directHdrActive) return;
+            const auto &gpu = m_vulkan->gpuCapabilities();
+            if ((gpu.nvdecAvailable || gpu.vaapiAvailable) && !HwDecRouter::isHardwareBackend(m_hwdecActive)) {
+                applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
+            }
+        });
+    }
     m_osdTimer = new QTimer(this);
     m_osdTimer->setSingleShot(true);
     m_osdTimer->setInterval(1700);
@@ -492,25 +501,37 @@ void MpvPlayerController::applyHwdecOption(const QString &hwdecOption) {
         QStringLiteral("vaapi-copy"), QStringLiteral("nvdec"), QStringLiteral("nvdec-copy"),
         QStringLiteral("drm"), QStringLiteral("v4l2request"), QStringLiteral("v4l2request-copy"),
         QStringLiteral("v4l2m2m"), QStringLiteral("v4l2m2m-copy")};
-    if (!allowed.contains(hwdecOption)) return;
-    const bool nativeSupported = (hwdecOption == QLatin1String("no")
-        || hwdecOption == QLatin1String("auto")
-        || hwdecOption == QLatin1String("vaapi"));
+    const QStringList rawTokens = hwdecOption.split(QLatin1Char(','));
+    if (rawTokens.isEmpty() || rawTokens.size() > 8) return;
+    QStringList validatedTokens;
+    validatedTokens.reserve(rawTokens.size());
+    for (const QString &raw : rawTokens) {
+        const QString tok = raw.trimmed();
+        if (tok.isEmpty() || !allowed.contains(tok)) return;
+        if (!validatedTokens.contains(tok)) {
+            validatedTokens.append(tok);
+        }
+    }
+    if (validatedTokens.isEmpty()) return;
+    const QString normalizedOption = validatedTokens.join(QLatin1Char(','));
+    const bool nativeSupported = (normalizedOption == QLatin1String("no")
+        || normalizedOption == QLatin1String("auto")
+        || normalizedOption == QLatin1String("vaapi"));
     if (!nativeSupported && deferNativeUnsupported(QStringLiteral("hardware decoding"),
-        [this, hwdecOption] { applyHwdecOption(hwdecOption); })) return;
+        [this, normalizedOption] { applyHwdecOption(normalizedOption); })) return;
     if (nativePlaybackSelected()) {
 #if LUMA_HAS_NATIVE_PLACEBO
         if (m_native->engine) {
-            m_native->engine->applyHwdecOption(hwdecOption);
+            m_native->engine->applyHwdecOption(normalizedOption);
             refreshNativeMetadata();
         }
 #endif
         return;
     }
     if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hwdec"), hwdecOption});
+        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hwdec"), normalizedOption});
     } else if (m_mpv) {
-        mpvSetStringAsync("hwdec", hwdecOption);
+        mpvSetStringAsync("hwdec", normalizedOption);
     }
 }
 
@@ -920,6 +941,9 @@ VideoStreamSpec MpvPlayerController::buildCurrentVideoStreamSpec() const {
 
 void MpvPlayerController::applyHwDecRouting(const QString &codec) {
     if (nativePlaybackSelected()) return;
+    if (m_vulkan && !m_vulkan->initialized()) {
+        m_vulkan->ensureInitialized();
+    }
     const bool glRhiFallback = (qgetenv("QSG_RHI_BACKEND").trimmed().toLower() == "opengl")
                                || (m_embeddedBackendKind.load(std::memory_order_acquire) == 2);
     DecodePolicyRequest req;
