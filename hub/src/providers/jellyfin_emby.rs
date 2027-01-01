@@ -109,7 +109,7 @@ fn secret_cache_key_seed() -> &'static [u8; 32] {
         if getrandom::fill(&mut seed).is_err() {
             use std::collections::hash_map::RandomState;
             use std::hash::{BuildHasher, Hasher};
-            for chunk in seed.chunks_exact_mut(8) {
+            for chunk in seed.as_chunks_mut::<8>().0 {
                 let mut h = RandomState::new().build_hasher();
                 h.write_u8(0xA5);
                 chunk.copy_from_slice(&h.finish().to_le_bytes());
@@ -1332,16 +1332,16 @@ mod tests {
     }
 
     fn make_synthetic_item_json(idx: usize) -> serde_json::Value {
-        let is_folder = idx % 7 == 0;
+        let is_folder = idx.is_multiple_of(7);
         let item_type = if is_folder {
             "Folder"
-        } else if idx % 5 == 0 {
+        } else if idx.is_multiple_of(5) {
             "Audio"
         } else {
             "Movie"
         };
         // Intentionally include duplicate names across pages to verify stable sort parity.
-        let name = if idx % 50 == 0 {
+        let name = if idx.is_multiple_of(50) {
             "Shared Title".to_string()
         } else {
             format!("Item-{:04}", (idx * 37) % 1009)
