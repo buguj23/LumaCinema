@@ -720,7 +720,12 @@ void HubClient::rebuildLibraryPathIndex() {
     }
 }
 
-void HubClient::patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll, bool completed) {
+bool HubClient::patchLibraryProgressInPlace(const QString &path,
+                                            double resumeSec,
+                                            double durationSec,
+                                            bool clearAll,
+                                            bool completed,
+                                            bool emitSignal) {
     auto applyOne = [&](int i) {
         QVariantMap item = m_libraryItems[i].toMap();
         const double dur = clearAll ? item.value(QStringLiteral("durationSec")).toDouble() : durationSec;
@@ -758,8 +763,13 @@ void HubClient::patchLibraryProgressInPlace(const QString &path, double resumeSe
     }
     if (mutated) {
         m_libraryModel->patchProgress(path, resumeSec, durationSec, clearAll, completed);
-        emit libraryChanged();
+        if (clearAll) {
+            emit libraryChanged();
+        } else if (emitSignal) {
+            emit progressPatched(path, resumeSec, durationSec, completed);
+        }
     }
+    return mutated && !clearAll;
 }
 
 void HubClient::ping() {
@@ -824,12 +834,13 @@ void HubClient::refreshAll() {
     refreshTickets();
 }
 
-void HubClient::patchHistoryProgressInPlace(const QString &path,
+bool HubClient::patchHistoryProgressInPlace(const QString &path,
                                             const QString &title,
                                             double resumeSec,
                                             double durationSec,
                                             int sourceId,
-                                            bool completed) {
+                                            bool completed,
+                                            bool emitSignal) {
     const bool finished = completed;
     const bool nearEof = (durationSec > 1.0 && resumeSec >= durationSec * 0.99 && (durationSec - resumeSec) <= 1.0);
     const double storedPos = (finished || nearEof) ? 0.0 : std::max(0.0, resumeSec);
@@ -861,18 +872,25 @@ void HubClient::patchHistoryProgressInPlace(const QString &path,
         if (!matchesStatus) {
             m_historyItems.removeAt(foundIdx);
             m_historyTotal = std::max(0, m_historyTotal - 1);
+            emit historyChanged();
+            return false;
+        }
+        if (foundIdx == 0) {
+            m_historyItems[0] = item;
         } else {
             m_historyItems.removeAt(foundIdx);
             m_historyItems.prepend(item);
         }
-        emit historyChanged();
-        return;
+        if (emitSignal) {
+            emit progressPatched(path, resumeSec, durationSec, completed);
+        }
+        return true;
     }
 
     // Only prepend a newly played entry when the active history filter matches it
-    if (!m_lastHistQuery.isEmpty()) return;
-    if (m_lastHistStatus == QStringLiteral("watching") && finished) return;
-    if (m_lastHistStatus == QStringLiteral("finished") && !finished) return;
+    if (!m_lastHistQuery.isEmpty()) return false;
+    if (m_lastHistStatus == QStringLiteral("watching") && finished) return false;
+    if (m_lastHistStatus == QStringLiteral("finished") && !finished) return false;
 
     QVariantMap item;
     const auto libIt = m_libraryPathIndex.constFind(path);
@@ -896,6 +914,7 @@ void HubClient::patchHistoryProgressInPlace(const QString &path,
     m_historyItems.prepend(item);
     ++m_historyTotal;
     emit historyChanged();
+    return false;
 }
 
 void HubClient::saveProgress(const QString &path, const QString &title, double position, double duration, int sourceId, bool completed) {
@@ -972,8 +991,11 @@ void HubClient::dispatchDirtyProgress() {
                              m_lastAckProgressPath = cleanPath;
                              m_lastAckProgressPos = position;
                              m_lastAckProgressCompleted = completed;
-                             patchLibraryProgressInPlace(cleanPath, position, duration, false, completed);
-                             patchHistoryProgressInPlace(cleanPath, title, position, duration, sourceId, completed);
+                             const bool libPatched = patchLibraryProgressInPlace(cleanPath, position, duration, false, completed, false);
+                             const bool histPatchedInPlace = patchHistoryProgressInPlace(cleanPath, title, position, duration, sourceId, completed, false);
+                             if (libPatched || histPatchedInPlace) {
+                                 emit progressPatched(cleanPath, position, duration, completed);
+                             }
                              if (res.value(QStringLiteral("enrichmentStarted")).toBool()) {
                                  m_pendingThumbs = std::max(m_pendingThumbs, 1);
                                  emit thumbStatusChanged();

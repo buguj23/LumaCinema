@@ -135,8 +135,48 @@ Item {
         return parts.join(" · ")
     }
 
+    property bool _libraryDirty: false
+    property bool _historyDirty: false
+    property int _libraryRevision: 0
+    property var _historySnapshot: []
+
+    function markLibraryDirtyOrRefresh() {
+        if (libView.routeActive) {
+            libView._libraryDirty = false
+            libView._libraryRevision++
+        } else {
+            libView._libraryDirty = true
+        }
+    }
+
+    function markHistoryDirtyOrRefresh() {
+        if (libView.routeActive) {
+            libView._historyDirty = false
+            libView._historySnapshot = Hub.historyItems || []
+        } else {
+            libView._historyDirty = true
+        }
+    }
+
+    Connections {
+        target: Hub
+        function onLibraryChanged() { libView.markLibraryDirtyOrRefresh() }
+        function onHistoryChanged() { libView.markHistoryDirtyOrRefresh() }
+        function onProgressPatched(path, resumeSec, durationSec, completed) {
+            libView.markLibraryDirtyOrRefresh()
+            libView.markHistoryDirtyOrRefresh()
+        }
+    }
+
+    Connections {
+        target: Hub.libraryModel
+        function onCountChanged() { libView.markLibraryDirtyOrRefresh() }
+        function onSortChanged() { libView.markLibraryDirtyOrRefresh() }
+        function onGroupSeriesChanged() { libView.markLibraryDirtyOrRefresh() }
+    }
+
     readonly property var rawItems: {
-        var _a = Hub.libraryItems, _b = Hub.libraryModel.count, _c = Hub.libraryModel.sortBy, _d = Hub.libraryModel.sortAsc
+        var _rev = libView._libraryRevision
         return Hub.libraryModel.displayItems(0, 800)
     }
     function matchesFilter(it, f) {
@@ -183,7 +223,7 @@ Item {
     }
 
     readonly property var continueWatchingItems: {
-        var src = Hub.historyItems || [], out = []
+        var src = libView._historySnapshot || [], out = []
         for (let i = 0; i < src.length && out.length < 8; ++i) {
             let it = src[i]
             if (it && !it.isWatched && Number(it.resumeSec || 0) > 2) out.push(it)
@@ -213,7 +253,20 @@ Item {
     function openFilmStoryboardStage(a, b) { storyboardOpen = true }
     function showArchiveStage() { storyboardOpen = false }
 
-    onRouteActiveChanged: if (!libView.routeActive) libView.closePopovers()
+    onRouteActiveChanged: {
+        if (!libView.routeActive) {
+            libView.closePopovers()
+        } else {
+            if (libView._libraryDirty) {
+                libView._libraryDirty = false
+                libView._libraryRevision++
+            }
+            if (libView._historyDirty) {
+                libView._historyDirty = false
+                libView._historySnapshot = Hub.historyItems || []
+            }
+        }
+    }
     onVisibleChanged: if (!libView.visible) libView.closePopovers()
     onSelectedIndexChanged: libView.heroIndexUpdated(libView.selectedIndex)
     onActiveFilterChanged: {
@@ -803,6 +856,11 @@ Item {
     }
 
     Component.onCompleted: {
+        if (libView.routeActive) {
+            libView._historySnapshot = Hub.historyItems || []
+        } else {
+            libView._historyDirty = true
+        }
         Hub.refreshTickets()
         Hub.refreshScrapbook()
         selectedIndex = initialHeroIndex

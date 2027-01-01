@@ -4507,6 +4507,214 @@ void testBoundedSynchronousTeardown() {
     }
 }
 
+void testHubClientProgressSignalDecoupling() {
+    const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                             QStringLiteral("/luma-ctest-hub-prog-decouple-%1.sock").arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "Mock Unix RPC server (progress signal decoupling) listens cleanly");
+
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
+        while (QLocalSocket *c = srv.nextPendingConnection()) {
+            QObject::connect(c, &QLocalSocket::readyRead, c, [c]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+                    QJsonObject result;
+
+                    if (method == QStringLiteral("library.list")) {
+                        QJsonArray items;
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/movies/blade.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("Blade Runner")},
+                                                 {QStringLiteral("durationSec"), 7200.0},
+                                                 {QStringLiteral("resumeSec"), 60.0},
+                                                 {QStringLiteral("progress"), 60.0 / 7200.0},
+                                                 {QStringLiteral("isWatched"), false}});
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/movies/dune.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("Dune")},
+                                                 {QStringLiteral("durationSec"), 9000.0},
+                                                 {QStringLiteral("resumeSec"), 0.0},
+                                                 {QStringLiteral("progress"), 0.0},
+                                                 {QStringLiteral("isWatched"), false}});
+                        result = QJsonObject{{QStringLiteral("items"), items},
+                                             {QStringLiteral("total"), 2},
+                                             {QStringLiteral("hasMore"), false}};
+                    } else if (method == QStringLiteral("history.list")) {
+                        QJsonArray items;
+                        items.append(QJsonObject{{QStringLiteral("id"), 1},
+                                                 {QStringLiteral("path"), QStringLiteral("/movies/blade.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("Blade Runner")},
+                                                 {QStringLiteral("durationSec"), 7200.0},
+                                                 {QStringLiteral("resumeSec"), 60.0},
+                                                 {QStringLiteral("progress"), 60.0 / 7200.0},
+                                                 {QStringLiteral("isWatched"), false},
+                                                 {QStringLiteral("lastPlayedAt"), QStringLiteral("2026-12-30 20:00:00")}});
+                        result = QJsonObject{{QStringLiteral("items"), items},
+                                             {QStringLiteral("total"), 1},
+                                             {QStringLiteral("hasMore"), false}};
+                    } else if (method == QStringLiteral("history.save")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true}};
+                    } else if (method == QStringLiteral("history.remove")) {
+                        result = QJsonObject{
+                            {QStringLiteral("ok"), true},
+                            {QStringLiteral("snapshot"),
+                             QJsonObject{{QStringLiteral("id"), 1},
+                                         {QStringLiteral("path"), params.value(QStringLiteral("path")).toString()},
+                                         {QStringLiteral("title"), QStringLiteral("Blade Runner")},
+                                         {QStringLiteral("durationSec"), 7200.0},
+                                         {QStringLiteral("resumeSec"), 180.0},
+                                         {QStringLiteral("isWatched"), false},
+                                         {QStringLiteral("lastPlayedAt"), QStringLiteral("2026-12-30 20:05:00")}}}};
+                    } else if (method == QStringLiteral("history.restore") || method == QStringLiteral("history.clear")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true}};
+                    } else {
+                        result = QJsonObject{{QStringLiteral("ok"), true}};
+                    }
+
+                    QJsonObject env;
+                    env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                    env[QStringLiteral("id")] = id;
+                    env[QStringLiteral("result")] = result;
+                    QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                    out.append('\n');
+                    QTimer::singleShot(2, c, [c, out]() {
+                        if (c) {
+                            c->write(out);
+                            c->flush();
+                        }
+                    });
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 2000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+    };
+
+    HubClient client(nullptr);
+    client.setSocketPath(sockPath);
+
+    client.refreshLibrary(QString(), QStringLiteral("all"), QString());
+    client.refreshHistory(QString(), QStringLiteral("all"));
+    expect(waitUntil([&]() { return client.libraryLoadedCount() == 2 && client.historyItems().size() == 1; }),
+           "Progress decoupling test: initial library and history loaded");
+
+    int libChangedCount = 0;
+    int histChangedCount = 0;
+    int progressPatchedCount = 0;
+    int modelDataChangedCount = 0;
+    QString lastPatchedPath;
+    double lastPatchedResume = -1.0;
+    double lastPatchedDuration = -1.0;
+    bool lastPatchedCompleted = false;
+
+    QObject::connect(&client, &HubClient::libraryChanged, &client, [&]() { ++libChangedCount; });
+    QObject::connect(&client, &HubClient::historyChanged, &client, [&]() { ++histChangedCount; });
+    QObject::connect(&client, &HubClient::progressPatched, &client,
+                     [&](const QString &p, double r, double d, bool c) {
+                         ++progressPatchedCount;
+                         lastPatchedPath = p;
+                         lastPatchedResume = r;
+                         lastPatchedDuration = d;
+                         lastPatchedCompleted = c;
+                     });
+    QObject::connect(client.libraryModel(), &QAbstractItemModel::dataChanged, &client,
+                     [&](const QModelIndex &, const QModelIndex &, const QList<int> &) { ++modelDataChangedCount; });
+
+    // 1. Routine in-place progress ticks on an existing library+history entry:
+    //    must emit progressPatched once per tick + targeted model dataChanged,
+    //    and ZERO libraryChanged / historyChanged signals.
+    for (int tick = 1; tick <= 5; ++tick) {
+        const double pos = 60.0 + tick * 5.0;
+        client.saveProgress(QStringLiteral("/movies/blade.mkv"), QStringLiteral("Blade Runner"), pos, 7200.0, 0, false);
+        expect(waitUntil([&]() { return progressPatchedCount == tick; }),
+               "Routine progress tick emits progressPatched once");
+    }
+    expect(libChangedCount == 0, "Routine in-place progress ticks emit ZERO libraryChanged() signals");
+    expect(histChangedCount == 0, "Routine in-place progress ticks emit ZERO historyChanged() signals");
+    expect(modelDataChangedCount == 5, "Routine in-place progress ticks preserve targeted MediaLibraryModel::dataChanged()");
+    expect(lastPatchedPath == QStringLiteral("/movies/blade.mkv")
+               && qFuzzyCompare(lastPatchedResume, 85.0)
+               && qFuzzyCompare(lastPatchedDuration, 7200.0)
+               && !lastPatchedCompleted,
+           "progressPatched carries expected (path, resumeSec, durationSec, completed)");
+
+    // Verify in-memory m_libraryItems and m_historyItems were updated accurately (P0-03 preserved)
+    const QVariantMap libBlade = client.libraryItems().first().toMap();
+    const QVariantMap histBlade = client.historyItems().first().toMap();
+    expect(qFuzzyCompare(libBlade.value(QStringLiteral("resumeSec")).toDouble(), 85.0)
+               && !libBlade.value(QStringLiteral("isWatched")).toBool(),
+           "HubClient::libraryItems stays up to date in memory without emitting libraryChanged()");
+    expect(qFuzzyCompare(histBlade.value(QStringLiteral("resumeSec")).toDouble(), 85.0)
+               && !histBlade.value(QStringLiteral("isWatched")).toBool(),
+           "HubClient::historyItems stays up to date in memory without emitting historyChanged()");
+
+    // 2. Structural addition to history (first play of /movies/dune.mkv):
+    //    must emit historyChanged() once, libraryChanged() zero times, and progressPatched once (for library).
+    libChangedCount = histChangedCount = progressPatchedCount = 0;
+    client.saveProgress(QStringLiteral("/movies/dune.mkv"), QStringLiteral("Dune"), 120.0, 9000.0, 0, false);
+    expect(waitUntil([&]() { return histChangedCount == 1 && progressPatchedCount == 1; }),
+           "First play of new history entry emits historyChanged() (structural add) and progressPatched (library)");
+    expect(libChangedCount == 0, "First play of existing library item still emits ZERO libraryChanged()");
+    expect(client.historyItems().size() == 2
+               && client.historyItems().first().toMap().value(QStringLiteral("path")).toString() == QStringLiteral("/movies/dune.mkv"),
+           "Newly played entry is prepended to historyItems");
+
+    // 3. Structural removal from filtered history ("watching" + completed=true):
+    //    must emit historyChanged() when entry leaves the active status filter.
+    client.refreshHistory(QString(), QStringLiteral("watching"));
+    expect(waitUntil([&]() { return client.historyStatusFilter() == QStringLiteral("watching") && !client.historyLoading(); }),
+           "Switched history filter to watching");
+    libChangedCount = histChangedCount = progressPatchedCount = 0;
+    client.saveProgress(QStringLiteral("/movies/blade.mkv"), QStringLiteral("Blade Runner"), 7200.0, 7200.0, 0, true);
+    expect(waitUntil([&]() { return histChangedCount == 1 && progressPatchedCount == 1; }),
+           "Completed save under watching filter emits historyChanged() (structural removal) and progressPatched");
+    expect(libChangedCount == 0, "Completed save still emits ZERO libraryChanged()");
+    expect(client.historyItems().isEmpty(), "Completed item removed from watching historyItems");
+    expect(client.libraryItems().first().toMap().value(QStringLiteral("isWatched")).toBool(),
+           "Completed save sets isWatched=true in libraryItems");
+
+    // 4. removeHistory and restoreHistory emit historyChanged() (structural) + progressPatched (library), no libraryChanged()
+    client.refreshHistory(QString(), QStringLiteral("all"));
+    expect(waitUntil([&]() { return client.historyStatusFilter() == QStringLiteral("all") && !client.historyLoading() && client.historyItems().size() == 1; }),
+           "Reloaded all history");
+    QVariantMap removedSnap;
+    QObject::connect(&client, &HubClient::historyRemoved, &client,
+                     [&](const QString &, const QVariantMap &snap) { removedSnap = snap; });
+    libChangedCount = histChangedCount = progressPatchedCount = 0;
+    client.removeHistory(QStringLiteral("/movies/blade.mkv"));
+    expect(waitUntil([&]() { return !removedSnap.isEmpty(); }),
+           "removeHistory completes and emits historyRemoved snapshot");
+    expect(histChangedCount == 1 && progressPatchedCount == 1 && libChangedCount == 0,
+           "removeHistory emits historyChanged() + progressPatched() without libraryChanged()");
+
+    libChangedCount = histChangedCount = progressPatchedCount = 0;
+    client.restoreHistory(removedSnap);
+    expect(waitUntil([&]() { return client.historyItems().size() == 1; }),
+           "restoreHistory re-inserts entry in place");
+    expect(histChangedCount == 1 && progressPatchedCount == 1 && libChangedCount == 0,
+           "restoreHistory emits historyChanged() + progressPatched() without libraryChanged()");
+
+    // 5. clearHistory (clearAll=true) MUST emit BOTH historyChanged() and libraryChanged()
+    libChangedCount = histChangedCount = progressPatchedCount = 0;
+    client.clearHistory();
+    expect(waitUntil([&]() { return histChangedCount == 1 && libChangedCount == 1; }),
+           "clearHistory(clearAll=true) emits BOTH historyChanged() and libraryChanged()");
+    expect(progressPatchedCount == 0, "clearHistory does not emit redundant progressPatched()");
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -4548,5 +4756,6 @@ int main(int argc, char *argv[]) {
     testHubClientWatchdogIdleAndTrafficReset();
     testDirectHdrDeferredProbeNegativeCacheAndAsyncLaunch();
     testBoundedSynchronousTeardown();
+    testHubClientProgressSignalDecoupling();
     return g_failures == 0 ? 0 : 1;
 }

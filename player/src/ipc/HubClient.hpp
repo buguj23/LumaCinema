@@ -351,6 +351,7 @@ signals:
     void allLibraryChanged();
     void historyChanged();
     void historyRemoved(const QString &path, const QVariantMap &snapshot);
+    void progressPatched(const QString &path, double resumeSec, double durationSec, bool completed);
     void progressFlushed(const QString &path, bool ok);
     void favoritesChanged();
     void foldersChanged();
@@ -456,8 +457,19 @@ private:
                        bool afterFav,
                        qint64 afterId,
                        QVariantList accum);
-    void patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll = false, bool completed = false);
-    void patchHistoryProgressInPlace(const QString &path, const QString &title, double resumeSec, double durationSec, int sourceId, bool completed);
+    bool patchLibraryProgressInPlace(const QString &path,
+                                     double resumeSec,
+                                     double durationSec,
+                                     bool clearAll = false,
+                                     bool completed = false,
+                                     bool emitSignal = true);
+    bool patchHistoryProgressInPlace(const QString &path,
+                                     const QString &title,
+                                     double resumeSec,
+                                     double durationSec,
+                                     int sourceId,
+                                     bool completed,
+                                     bool emitSignal = true);
     void patchHistoryFavoritesInPlace(const QSet<QString> &paths, bool favorite);
     void patchFavoritesInPlace(const QStringList &paths, bool favorite);
     void rebuildLibraryPathIndex();
