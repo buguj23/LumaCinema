@@ -49,8 +49,8 @@ def populate_valid_tree(
     root: Path,
     *,
     helper_rel: str = "usr/lib/lumacinema/libluma-placebo-libav.so.1",
-    camilladsp_rel: str = "usr/libexec/lumacinema/luma-camilladsp",
-    notice_dir_rel: str = "usr/share/doc/lumacinema/camilladsp",
+    camilladsp_rel: str = "usr/lib/lumacinema/luma-camilladsp",
+    notice_dir_rel: str = "usr/share/licenses/lumacinema/camilladsp",
     rust_notices_rel: str = "usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt",
     rust_notices_body: str = VALID_RUST_NOTICES,
     metainfo_xml: str = VALID_METAINFO,
@@ -88,7 +88,7 @@ def populate_valid_tree(
 
 
 class PackageComplianceTests(unittest.TestCase):
-    def test_deb_and_appimage_layout_passes(self) -> None:
+    def test_arch_layout_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             populate_valid_tree(root)
@@ -99,55 +99,9 @@ class PackageComplianceTests(unittest.TestCase):
             )
             self.assertIn(TEST_VERSION, result["camilladsp_version"])
             self.assertTrue(result["helper_lib"].endswith("libluma-placebo-libav.so.1"))
-
-    def test_rpm_lib64_layout_passes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            populate_valid_tree(
-                root,
-                helper_rel="usr/lib64/lumacinema/libluma-placebo-libav.so.1",
-                camilladsp_rel="usr/libexec/lumacinema/luma-camilladsp",
-                notice_dir_rel="usr/share/licenses/lumacinema/camilladsp",
-                rust_notices_rel="usr/share/licenses/lumacinema/RUST_CRATES.txt",
-            )
-            result = MODULE.verify_package_tree(
-                root,
-                camilladsp_version=TEST_VERSION,
-                camilladsp_commit=TEST_COMMIT,
-            )
-            self.assertIn("usr/lib64/lumacinema", result["helper_lib"])
-            self.assertIn("usr/share/licenses/lumacinema/camilladsp", result["camilladsp_notice_dir"])
-            self.assertTrue(result["rust_notices"].endswith("usr/share/licenses/lumacinema/RUST_CRATES.txt"))
-
-    def test_arch_layout_passes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            populate_valid_tree(
-                root,
-                helper_rel="usr/lib/lumacinema/libluma-placebo-libav.so.1",
-                camilladsp_rel="usr/lib/lumacinema/luma-camilladsp",
-                notice_dir_rel="usr/share/licenses/lumacinema/camilladsp",
-            )
-            result = MODULE.verify_package_tree(
-                root,
-                camilladsp_version=TEST_VERSION,
-                camilladsp_commit=TEST_COMMIT,
-            )
             self.assertIn("usr/lib/lumacinema/luma-camilladsp", result["camilladsp_bin"])
-
-    def test_multiarch_debian_layout_passes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            populate_valid_tree(
-                root,
-                helper_rel="usr/lib/x86_64-linux-gnu/lumacinema/libluma-placebo-libav.so.1",
-            )
-            result = MODULE.verify_package_tree(
-                root,
-                camilladsp_version=TEST_VERSION,
-                camilladsp_commit=TEST_COMMIT,
-            )
-            self.assertIn("x86_64-linux-gnu/lumacinema", result["helper_lib"])
+            self.assertIn("usr/share/licenses/lumacinema/camilladsp", result["camilladsp_notice_dir"])
+            self.assertTrue(result["rust_notices"].endswith("usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt"))
 
     def test_missing_helper_lib_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,7 +157,7 @@ class PackageComplianceTests(unittest.TestCase):
             root = Path(tmp)
             populate_valid_tree(root)
             write_executable_script(
-                root / "usr/libexec/lumacinema/luma-camilladsp",
+                root / "usr/lib/lumacinema/luma-camilladsp",
                 "#!/bin/sh\necho 'boom' >&2\nexit 2\n",
             )
             with self.assertRaisesRegex(MODULE.ComplianceError, "exited with status 2"):
@@ -217,7 +171,7 @@ class PackageComplianceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             populate_valid_tree(root)
-            (root / "usr/share/doc/lumacinema/camilladsp/LICENSE_GLPv3.txt").write_text(
+            (root / "usr/share/licenses/lumacinema/camilladsp/LICENSE_GLPv3.txt").write_text(
                 "   \n", encoding="utf-8"
             )
             with self.assertRaisesRegex(MODULE.ComplianceError, "Empty mandatory CamillaDSP notice"):
@@ -314,7 +268,7 @@ class PackageComplianceTests(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("[OK] Package compliance verified", ok.stdout)
 
-            (root / "usr/share/doc/lumacinema/camilladsp/LICENSE_MPL2.0.txt").unlink()
+            (root / "usr/share/licenses/lumacinema/camilladsp/LICENSE_MPL2.0.txt").unlink()
             bad = subprocess.run(
                 [sys.executable, str(SCRIPT_PATH), str(root)],
                 capture_output=True,
@@ -341,13 +295,10 @@ class PackageComplianceTests(unittest.TestCase):
             "ISC",
             "Unicode-3.0",
         )
-        spec_text = (REPO_ROOT / "packaging/fedora/lumacinema.spec").read_text(encoding="utf-8")
         pkgbuild_text = (REPO_ROOT / "packaging/arch/PKGBUILD").read_text(encoding="utf-8")
         for token in required_spdx:
             self.assertIn(token, MODULE.DEFAULT_EXPECTED_LICENSE)
-            self.assertIn(token, spec_text, f"lumacinema.spec missing SPDX token {token}")
             self.assertIn(f"'{token}'", pkgbuild_text, f"PKGBUILD license() missing SPDX token {token}")
-        self.assertIn("LICENSES/THIRD_PARTY/RUST_CRATES.txt", spec_text)
         rust_notices = REPO_ROOT / "LICENSES/THIRD_PARTY/RUST_CRATES.txt"
         self.assertEqual(
             MODULE.verify_rust_notices(REPO_ROOT, explicit_notices=rust_notices),

@@ -408,28 +408,20 @@ jobs:
         run: |
           python3 packaging/ci/generate-rust-notices.py --check-lockfile-only
           python3 tests/test_rust_notices.py
-      - name: AppImage library provenance & source archive unit tests
-        run: python3 tests/test_appimage_provenance.py
       - name: Real mpv property observation, pause, seek and reconnect
         run: python3 tests/test_mpv_observation.py
-      - name: Qt SDK source record & LD_LIBRARY_PATH override tests
-        run: python3 tests/test_qt_sdk_source.py
       - name: Site, docs & packaging parity verification
         run: python3 tests/test_site_docs_parity.py
       - name: Shader dead-asset verification
         run: python3 tests/test_shader_assets.py
       - name: Python & VapourSynth syntax check
-        run: python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py packaging/appimage/*.py
+        run: python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py
       - name: Shell script lint (shellcheck + bash -n)
         run: |
           bash -n scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
-            packaging/appimage/AppRun packaging/appimage/bundle-media-libs.sh \
-            packaging/arch/check-namcap.sh packaging/debian/build-deb.sh \
-            packaging/debian/check-qt-override.sh
+            packaging/arch/check-namcap.sh
           shellcheck -S warning scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
-            packaging/appimage/AppRun packaging/appimage/bundle-media-libs.sh \
-            packaging/arch/check-namcap.sh packaging/debian/build-deb.sh \
-            packaging/debian/check-qt-override.sh
+            packaging/arch/check-namcap.sh
       - name: Validate Freedesktop desktop & AppStream metainfo
         run: |
           desktop-file-validate packaging/io.lumacinema.LumaCinema.desktop
@@ -437,7 +429,7 @@ jobs:
       - name: Validate YAML workflows, Flatpak manifest & packaging lint configs
         run: |
           python3 -c '
-          import glob, json, pathlib, py_compile, yaml
+          import glob, json, pathlib, yaml
           manifest = "packaging/flatpak/io.github.buguj23.LumaCinema.yml"
           files = sorted(glob.glob(".github/workflows/*.yml") + [manifest])
           for f in files:
@@ -452,8 +444,6 @@ jobs:
           assert pathlib.Path(manifest).stem == app_id, "Flatpak app ID and manifest filename differ"
           assert isinstance(exc, dict) and app_id in exc, "Invalid flatpak lint exceptions JSON"
           print("[OK] packaging/flatpak/flathub-lint-exceptions.json")
-          py_compile.compile("packaging/fedora/lumacinema.rpmlintrc", doraise=True)
-          print("[OK] packaging/fedora/lumacinema.rpmlintrc")
           '
       - name: Reject live backdrop blur regressions in QML and public site
         run: |

@@ -24,13 +24,9 @@
 #ifdef Q_OS_UNIX
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <linux/videodev2.h>
-#endif
 #endif
 
 namespace luma {
@@ -463,134 +459,10 @@ VkVideoComponentBitDepthFlagBitsKHR toVkDepthBit(int bitDepth) {
 }
 #endif
 
-constexpr uint32_t makeFourcc(char a, char b, char c, char d) {
-    return static_cast<uint32_t>(static_cast<uint8_t>(a))
-           | (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8)
-           | (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16)
-           | (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
-}
-
-struct V4l2CodedInfo {
-    const char *codec = nullptr;
-    const char *tag = nullptr;
-    bool stateless = false;
-    uint32_t allowedFormatMask = 0;
-};
-
-V4l2CodedInfo classifyV4l2CodedFourcc(uint32_t fourcc) {
-    constexpr uint32_t k420_8  = codecFormatCombinationBit(8, Chroma420);
-    constexpr uint32_t k420_10 = codecFormatCombinationBit(10, Chroma420);
-    constexpr uint32_t k422_8  = codecFormatCombinationBit(8, Chroma422);
-    constexpr uint32_t k422_10 = codecFormatCombinationBit(10, Chroma422);
-    constexpr uint32_t k444_8  = codecFormatCombinationBit(8, Chroma444);
-    constexpr uint32_t k444_10 = codecFormatCombinationBit(10, Chroma444);
-    constexpr uint32_t kAll8_10 = k420_8 | k420_10 | k422_8 | k422_10 | k444_8 | k444_10;
-
-    switch (fourcc) {
-    case makeFourcc('H', '2', '6', '4'):
-    case makeFourcc('A', 'V', 'C', '1'):
-        return {"h264", "v4l2_h264_m2m", false, k420_8};
-    case makeFourcc('S', '2', '6', '4'):
-        return {"h264", "v4l2_h264_stateless", true, k420_8};
-    case makeFourcc('H', 'E', 'V', 'C'):
-        return {"hevc", "v4l2_hevc_m2m", false, kAll8_10};
-    case makeFourcc('S', '2', '6', '5'):
-        return {"hevc", "v4l2_hevc_stateless", true, kAll8_10};
-    case makeFourcc('V', 'P', '8', '0'):
-        return {"vp8", "v4l2_vp8_m2m", false, k420_8};
-    case makeFourcc('V', 'P', '8', 'F'):
-        return {"vp8", "v4l2_vp8_stateless", true, k420_8};
-    case makeFourcc('V', 'P', '9', '0'):
-        return {"vp9", "v4l2_vp9_m2m", false, kAll8_10};
-    case makeFourcc('V', 'P', '9', 'F'):
-        return {"vp9", "v4l2_vp9_stateless", true, kAll8_10};
-    case makeFourcc('A', 'V', '0', '1'):
-        return {"av1", "v4l2_av1_m2m", false, kAll8_10};
-    case makeFourcc('A', 'V', '1', 'F'):
-        return {"av1", "v4l2_av1_stateless", true, kAll8_10};
-    case makeFourcc('M', 'P', 'G', '2'):
-        return {"mpeg2", "v4l2_mpeg2_m2m", false, k420_8};
-    case makeFourcc('M', 'G', '2', 'S'):
-        return {"mpeg2", "v4l2_mpeg2_stateless", true, k420_8};
-    default:
-        return {};
-    }
-}
-
-uint32_t classifyV4l2CaptureFourcc(uint32_t fourcc) {
-    // Strip big-endian flag bit if present (bit 31) for known BE tiled 10-bit formats check first
-    constexpr uint32_t kBeFlag = 1u << 31;
-    if (fourcc == (makeFourcc('A', 'X', '1', '2') | kBeFlag)
-        || fourcc == (makeFourcc('N', 'T', '1', '2') | kBeFlag)) {
-        return codecFormatCombinationBit(10, Chroma420);
-    }
-
-    switch (fourcc) {
-    // 8-bit 4:2:0
-    case makeFourcc('N', 'V', '1', '2'):
-    case makeFourcc('N', 'M', '1', '2'):
-    case makeFourcc('N', 'V', '2', '1'):
-    case makeFourcc('N', 'M', '2', '1'):
-    case makeFourcc('Y', 'U', '1', '2'):
-    case makeFourcc('Y', 'M', '1', '2'):
-    case makeFourcc('Y', 'V', '1', '2'):
-    case makeFourcc('Y', 'M', '2', '1'):
-    case makeFourcc('V', 'T', '1', '2'): // NV12_4L4
-    case makeFourcc('H', 'M', '1', '2'): // NV12_16L16
-    case makeFourcc('S', 'T', '1', '2'): // NV12_32L32
-    case makeFourcc('A', 'T', '1', '2'): // NV12_8L128
-    case makeFourcc('N', 'A', '1', '2'): // NV12M_8L128
-    case makeFourcc('T', 'M', '1', '2'): // NV12MT
-    case makeFourcc('V', 'M', '1', '2'): // NV12MT_16X16
-    case makeFourcc('M', 'M', '2', '1'): // MediaTek 8-bit 4:2:0 tiled
-        return codecFormatCombinationBit(8, Chroma420);
-
-    // 10-bit 4:2:0
-    case makeFourcc('P', '0', '1', '0'):
-    case makeFourcc('T', '0', '1', '0'): // P010_4L4
-    case makeFourcc('N', 'V', '1', '5'): // Rockchip/Hantro 10-bit 4:2:0
-    case makeFourcc('T', '0', '1', '5'): // NV15_4L4
-    case makeFourcc('M', 'T', '2', 'T'): // MediaTek 10-bit 4:2:0 tiled
-    case makeFourcc('Q', '1', '0', 'C'): // Qualcomm UBWC 10-bit 4:2:0
-        return codecFormatCombinationBit(10, Chroma420);
-
-    // 8-bit 4:2:2
-    case makeFourcc('N', 'V', '1', '6'):
-    case makeFourcc('N', 'M', '1', '6'):
-    case makeFourcc('4', '2', '2', 'P'):
-    case makeFourcc('Y', 'M', '1', '6'):
-    case makeFourcc('Y', 'U', 'Y', 'V'):
-    case makeFourcc('U', 'Y', 'V', 'Y'):
-        return codecFormatCombinationBit(8, Chroma422);
-
-    // 10-bit 4:2:2
-    case makeFourcc('P', '2', '1', '0'):
-    case makeFourcc('N', 'V', '2', '0'):
-    case makeFourcc('T', '0', '2', '0'):
-        return codecFormatCombinationBit(10, Chroma422);
-
-    // 8-bit 4:4:4
-    case makeFourcc('N', 'V', '2', '4'):
-    case makeFourcc('N', 'V', '4', '2'):
-    case makeFourcc('Y', '4', '4', '4'):
-    case makeFourcc('Y', 'M', '2', '4'):
-        return codecFormatCombinationBit(8, Chroma444);
-
-    // 10-bit 4:4:4
-    case makeFourcc('P', '4', '1', '0'):
-        return codecFormatCombinationBit(10, Chroma444);
-
-    default:
-        return 0u;
-    }
-}
-
 GpuCapabilities probeSingleVulkanDevice(VkPhysicalDevice dev,
                                         PFN_vkVoidFunction fnQueryVideoCapsRaw,
                                         const QString &rhiBackend,
                                         const QString &renderPath,
-                                        bool v4l2Available,
-                                        const QVector<CodecProfileEntry> &v4l2Profiles,
                                         bool includeExternalCodecProbes = true) {
     uint32_t extCount = 0;
     vkEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, nullptr);
@@ -673,8 +545,6 @@ GpuCapabilities probeSingleVulkanDevice(VkPhysicalDevice dev,
     cand.nvOpticalFlowSupported = hasNvOf;
     cand.isSoftwareRasterizer = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
                                 || (cand.driverIdName == QStringLiteral("lavapipe"));
-    cand.v4l2DecodeAvailable = v4l2Available;
-    cand.v4l2Profiles = v4l2Profiles;
 
     if (p.apiVersion >= VK_API_VERSION_1_3 || hasDp4aExt) {
         VkPhysicalDeviceFeatures2 feats2{};
@@ -1044,7 +914,6 @@ QJsonObject CodecProfileEntry::toJson() const {
         {QStringLiteral("exactFormatMask"), static_cast<qint64>(exactFormatMask)},
         {QStringLiteral("extent"), extent.toJson()},
     };
-    if (stateless) obj.insert(QStringLiteral("stateless"), true);
     if (!deviceNode.isEmpty()) obj.insert(QStringLiteral("deviceNode"), deviceNode);
     return obj;
 }
@@ -1299,10 +1168,6 @@ QJsonObject GpuCapabilities::toJson() const {
     for (const auto &p : nvdecProfiles) {
         nvdecArr.append(p.toJson());
     }
-    QJsonArray v4l2Arr;
-    for (const auto &p : v4l2Profiles) {
-        v4l2Arr.append(p.toJson());
-    }
     return QJsonObject{
         {QStringLiteral("rhiBackend"), rhiBackend},
         {QStringLiteral("rhiFallbackReason"), rhiFallbackReason},
@@ -1321,8 +1186,6 @@ QJsonObject GpuCapabilities::toJson() const {
         {QStringLiteral("vaapiProfileDetails"), vaDetailArr},
         {QStringLiteral("nvdecAvailable"), nvdecAvailable},
         {QStringLiteral("nvdecProfiles"), nvdecArr},
-        {QStringLiteral("v4l2DecodeAvailable"), v4l2DecodeAvailable},
-        {QStringLiteral("v4l2Profiles"), v4l2Arr},
         {QStringLiteral("dmabufZeroCopy"), dmabufZeroCopy},
         {QStringLiteral("dp4aSupported"), dp4aSupported},
         {QStringLiteral("isSoftwareRasterizer"), isSoftwareRasterizer},
@@ -1457,14 +1320,8 @@ QString CapabilityProbe::driverIdToName(uint32_t vkDriverId,
     case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA: return QStringLiteral("anv");
     case VK_DRIVER_ID_NVIDIA_PROPRIETARY: return QStringLiteral("nvidia_proprietary");
     case VK_DRIVER_ID_MESA_LLVMPIPE: return QStringLiteral("lavapipe");
-    case VK_DRIVER_ID_MESA_TURNIP: return QStringLiteral("turnip");
-    case VK_DRIVER_ID_MESA_V3DV: return QStringLiteral("v3dv");
-    case VK_DRIVER_ID_MESA_PANVK: return QStringLiteral("panvk");
 #ifdef VK_DRIVER_ID_MESA_NVK
     case VK_DRIVER_ID_MESA_NVK: return QStringLiteral("nvk");
-#endif
-#ifdef VK_DRIVER_ID_MESA_HONEYKRISP
-    case VK_DRIVER_ID_MESA_HONEYKRISP: return QStringLiteral("honeykrisp");
 #endif
 #ifdef VK_DRIVER_ID_MESA_HASVK
     case VK_DRIVER_ID_MESA_HASVK: return QStringLiteral("hasvk");
@@ -1894,151 +1751,9 @@ bool CapabilityProbe::probeNvdecRuntime() {
     return probeNvdecCaps(QByteArray(), nullptr);
 }
 
-QVector<CodecProfileEntry> CapabilityProbe::buildV4l2CodecProfiles(const V4l2RawFormatProbeInput &input) {
-    QVector<CodecProfileEntry> out;
-    if (input.outputFormats.isEmpty() || input.captureFourccs.isEmpty()) {
-        return out;
-    }
-
-    uint32_t captureFormatMask = 0u;
-    for (uint32_t capFourcc : input.captureFourccs) {
-        captureFormatMask |= classifyV4l2CaptureFourcc(capFourcc);
-    }
-    if (captureFormatMask == 0u) {
-        // Not a video decoder (no decoded raw YUV output formats on CAPTURE queue)
-        return out;
-    }
-
-    for (const auto &coded : input.outputFormats) {
-        const V4l2CodedInfo info = classifyV4l2CodedFourcc(coded.fourcc);
-        if (!info.codec) continue;
-        const uint32_t exactMask = captureFormatMask & info.allowedFormatMask;
-        if (exactMask == 0u) continue;
-
-        CodecProfileEntry entry;
-        entry.codec = QString::fromLatin1(info.codec);
-        entry.profileName = QString::fromLatin1(info.tag);
-        entry.exactFormatMask = exactMask;
-        masksFromExactFormats(exactMask, entry.bitDepthMask, entry.chromaMask);
-        entry.extent = coded.extent;
-        entry.stateless = info.stateless;
-        entry.deviceNode = input.deviceNode;
-        out.append(entry);
-    }
-    return out;
-}
-
-bool CapabilityProbe::probeV4l2Decoders(QVector<CodecProfileEntry> *profilesOut) {
-    if (profilesOut) profilesOut->clear();
-#if defined(Q_OS_UNIX) && defined(__linux__)
-    QDir devDir(QStringLiteral("/dev"));
-    const QStringList nodes = devDir.entryList({QStringLiteral("video*")},
-                                               QDir::System | QDir::Files | QDir::NoDotAndDotDot,
-                                               QDir::Name);
-    bool anyDecoder = false;
-    for (const QString &name : nodes) {
-        const QString fullPath = devDir.filePath(name);
-        // Safe non-mutating O_RDONLY | O_NONBLOCK | O_CLOEXEC RAII descriptor
-        ScopedFd fd(::open(fullPath.toLocal8Bit().constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
-        if (!fd.valid()) continue;
-
-        v4l2_capability cap{};
-        if (::ioctl(fd.get(), VIDIOC_QUERYCAP, &cap) != 0) continue;
-
-        const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS)
-                                  ? cap.device_caps
-                                  : cap.capabilities;
-        const bool isMplane = (caps & V4L2_CAP_VIDEO_M2M_MPLANE) != 0u;
-        const bool isSplane = (caps & V4L2_CAP_VIDEO_M2M) != 0u;
-        if (!isMplane && !isSplane) continue;
-
-        const uint32_t outBufType = isMplane ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
-                                             : V4L2_BUF_TYPE_VIDEO_OUTPUT;
-        const uint32_t capBufType = isMplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
-                                             : V4L2_BUF_TYPE_VIDEO_CAPTURE;
-
-        V4l2RawFormatProbeInput rawInput;
-        rawInput.deviceNode = fullPath;
-
-        // Enumerate OUTPUT (coded bitstream input) formats + per-format frame size bounds
-        for (uint32_t idx = 0; idx < 64u; ++idx) {
-            v4l2_fmtdesc fmt{};
-            fmt.index = idx;
-            fmt.type = outBufType;
-            if (::ioctl(fd.get(), VIDIOC_ENUM_FMT, &fmt) != 0) break;
-
-            const V4l2CodedInfo info = classifyV4l2CodedFourcc(fmt.pixelformat);
-            if (!info.codec) continue;
-
-            CodecExtentBounds bounds;
-            for (uint32_t fidx = 0; fidx < 64u; ++fidx) {
-                v4l2_frmsizeenum fsz{};
-                fsz.index = fidx;
-                fsz.pixel_format = fmt.pixelformat;
-                if (::ioctl(fd.get(), VIDIOC_ENUM_FRAMESIZES, &fsz) != 0) break;
-
-                if (fsz.type == V4L2_FRMSIZE_TYPE_STEPWISE || fsz.type == V4L2_FRMSIZE_TYPE_CONTINUOUS) {
-                    bounds.minCodedWidth = fsz.stepwise.min_width;
-                    bounds.minCodedHeight = fsz.stepwise.min_height;
-                    bounds.maxCodedWidth = fsz.stepwise.max_width;
-                    bounds.maxCodedHeight = fsz.stepwise.max_height;
-                    break;
-                }
-                if (fsz.type == V4L2_FRMSIZE_TYPE_DISCRETE) {
-                    if (fsz.discrete.width > 0u) {
-                        bounds.minCodedWidth = (bounds.minCodedWidth == 0u)
-                                                   ? fsz.discrete.width
-                                                   : std::min(bounds.minCodedWidth, fsz.discrete.width);
-                        bounds.maxCodedWidth = std::max(bounds.maxCodedWidth, fsz.discrete.width);
-                    }
-                    if (fsz.discrete.height > 0u) {
-                        bounds.minCodedHeight = (bounds.minCodedHeight == 0u)
-                                                    ? fsz.discrete.height
-                                                    : std::min(bounds.minCodedHeight, fsz.discrete.height);
-                        bounds.maxCodedHeight = std::max(bounds.maxCodedHeight, fsz.discrete.height);
-                    }
-                }
-            }
-
-            rawInput.outputFormats.append({fmt.pixelformat, bounds});
-        }
-
-        if (rawInput.outputFormats.isEmpty()) continue;
-
-        // Enumerate CAPTURE (decoded raw YUV output) pixel formats
-        for (uint32_t idx = 0; idx < 64u; ++idx) {
-            v4l2_fmtdesc fmt{};
-            fmt.index = idx;
-            fmt.type = capBufType;
-            if (::ioctl(fd.get(), VIDIOC_ENUM_FMT, &fmt) != 0) break;
-            rawInput.captureFourccs.append(fmt.pixelformat);
-        }
-
-        const QVector<CodecProfileEntry> nodeProfiles = buildV4l2CodecProfiles(rawInput);
-        if (!nodeProfiles.isEmpty()) {
-            anyDecoder = true;
-            if (profilesOut) {
-                for (const auto &entry : nodeProfiles) {
-                    profilesOut->append(entry);
-                }
-            }
-        }
-    }
-    return anyDecoder;
-#else
-    return false;
-#endif
-}
-
-bool CapabilityProbe::probeV4l2StatelessDecoders() {
-    return probeV4l2Decoders(nullptr);
-}
-
 QVector<GpuCapabilities> CapabilityProbe::probeAllGpus(const QString &rhiBackend,
                                                        const QString &renderPath) {
     QVector<GpuCapabilities> results;
-    QVector<CodecProfileEntry> v4l2Profiles;
-    const bool v4l2Ok = probeV4l2Decoders(&v4l2Profiles);
 
     uint32_t loaderApi = VK_API_VERSION_1_2;
     if (auto enumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
@@ -2074,8 +1789,7 @@ QVector<GpuCapabilities> CapabilityProbe::probeAllGpus(const QString &rhiBackend
 
     results.reserve(static_cast<qsizetype>(count));
     for (VkPhysicalDevice dev : devs) {
-        results.append(probeSingleVulkanDevice(dev, fnQueryVideoCaps, rhiBackend, renderPath,
-                                               v4l2Ok, v4l2Profiles));
+        results.append(probeSingleVulkanDevice(dev, fnQueryVideoCaps, rhiBackend, renderPath));
     }
     return results;
 }
@@ -2085,9 +1799,6 @@ uint64_t CapabilityProbe::vulkanInstanceCreateCount() {
 }
 
 void CapabilityProbe::probeExternalCodecCaps(GpuCapabilities &caps) {
-    caps.v4l2Profiles.clear();
-    caps.v4l2DecodeAvailable = probeV4l2Decoders(&caps.v4l2Profiles);
-
     caps.nvdecAvailable = false;
     caps.nvdecProfiles.clear();
     caps.vaapiAvailable = false;
@@ -2120,9 +1831,6 @@ GpuCapabilities CapabilityProbe::probeGpu(uint32_t preferredVendorId,
     GpuCapabilities out;
     out.rhiBackend = rhiBackend;
     out.renderPath = renderPath;
-    if (includeExternalCodecProbes) {
-        out.v4l2DecodeAvailable = probeV4l2Decoders(&out.v4l2Profiles);
-    }
 
     VkInstance instance = borrowedInstance;
     bool ownsInstance = false;
@@ -2226,7 +1934,6 @@ GpuCapabilities CapabilityProbe::probeGpu(uint32_t preferredVendorId,
         vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
 
     return probeSingleVulkanDevice(bestDev, fnQueryVideoCaps, rhiBackend, renderPath,
-                                   out.v4l2DecodeAvailable, out.v4l2Profiles,
                                    includeExternalCodecProbes);
 }
 

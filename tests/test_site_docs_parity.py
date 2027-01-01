@@ -16,12 +16,10 @@ from urllib.parse import urlsplit
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SITE_DIR = REPO_ROOT / "site/public"
 CI_PACKAGING = REPO_ROOT / ".github/workflows/ci-packaging.yml"
-BUILD_DEB_SH = REPO_ROOT / "packaging/debian/build-deb.sh"
 CMAKE_LISTS = REPO_ROOT / "CMakeLists.txt"
 CMAKE_PRESETS = REPO_ROOT / "CMakePresets.json"
 HUB_CARGO_TOML = REPO_ROOT / "hub/Cargo.toml"
 ARCH_PKGBUILD = REPO_ROOT / "packaging/arch/PKGBUILD"
-FEDORA_SPEC = REPO_ROOT / "packaging/fedora/lumacinema.spec"
 METAINFO_XML = REPO_ROOT / "packaging/io.lumacinema.LumaCinema.metainfo.xml"
 SITE_README = REPO_ROOT / "site/README.md"
 README_MD = REPO_ROOT / "README.md"
@@ -104,54 +102,49 @@ def extract_rust_msrv(cargo_toml_text: str) -> str:
     return match.group(1)
 
 
+DROPPED_PACKAGING_PATHS = (
+    "packaging/debian",
+    "packaging/fedora",
+    "packaging/appimage",
+    "packaging/ci/qt-sdk-source.py",
+    "LICENSES/THIRD_PARTY/ICU-73.2-LICENSE.txt",
+    "tests/test_appimage_provenance.py",
+    "tests/test_qt_sdk_source.py",
+)
+
+FORBIDDEN_DISTRIBUTION_PATTERNS = (
+    re.compile(r"\.deb\b", re.IGNORECASE),
+    re.compile(r"\.rpm\b", re.IGNORECASE),
+    re.compile(r"\bappimage\b", re.IGNORECASE),
+    re.compile(r"\baarch64\b", re.IGNORECASE),
+    re.compile(r"\barm64\b", re.IGNORECASE),
+    re.compile(r"\bdpkg-deb\b", re.IGNORECASE),
+    re.compile(r"\brpmbuild\b", re.IGNORECASE),
+    re.compile(r"\brpmlint\b", re.IGNORECASE),
+    re.compile(r"\bappimagetool\b", re.IGNORECASE),
+    re.compile(r"\bqt-sdk-source\b", re.IGNORECASE),
+    re.compile(r"\bICU-73\.2\b", re.IGNORECASE),
+)
+
+
+def find_forbidden_distribution_references(text: str) -> list[str]:
+    findings: list[str] = []
+    for pattern in FORBIDDEN_DISTRIBUTION_PATTERNS:
+        for match in pattern.finditer(text):
+            findings.append(match.group(0))
+    return findings
+
+
 def extract_ci_packaging_outputs(
     ci_packaging_text: str,
-    build_deb_text: str,
     version: str,
 ) -> dict[str, str]:
-    """Derive concrete x86_64/amd64 artifact filenames from CI packaging workflows."""
-    # RPM template & matrix distros
-    rpm_tpl = re.search(
-        r'package="dist-rpm/(lumacinema-\$\{VER\}-\$\{\{\s*matrix\.distro\s*\}\}\.x86_64\.rpm)"',
-        ci_packaging_text,
-    )
-    if not rpm_tpl:
-        raise AssertionError("Could not locate RPM package output template in ci-packaging.yml")
-    rpm_distros = re.findall(r"^\s*-\s*distro:\s*([A-Za-z0-9._-]+)\s*$", ci_packaging_text, re.MULTILINE)
-    if "fedora42" not in rpm_distros or "opensuse-tumbleweed" not in rpm_distros:
-        raise AssertionError(f"Expected fedora42 and opensuse-tumbleweed in RPM matrix, got {rpm_distros}")
-
-    rpm_template = rpm_tpl.group(1)
-    fedora_rpm = rpm_template.replace("${VER}", version).replace("${{ matrix.distro }}", "fedora42")
-    opensuse_rpm = rpm_template.replace("${VER}", version).replace(
-        "${{ matrix.distro }}", "opensuse-tumbleweed"
-    )
-
+    """Derive concrete x86_64 artifact filenames from CI packaging workflows."""
     # Flatpak bundle
     flatpak_match = re.search(r"^\s*bundle:\s*([^\s#]+\.flatpak)\s*$", ci_packaging_text, re.MULTILINE)
     if not flatpak_match:
         raise AssertionError("Could not locate Flatpak bundle filename in ci-packaging.yml")
     flatpak_bundle = flatpak_match.group(1)
-
-    # AppImage output
-    appimage_match = re.search(r"dist-appimage/([^\s\"']+\.AppImage)", ci_packaging_text)
-    if not appimage_match:
-        raise AssertionError("Could not locate AppImage output filename in ci-packaging.yml")
-    appimage_name = appimage_match.group(1)
-
-    # DEB output pattern from build-deb.sh + distro_tag matrix in ci-packaging.yml
-    deb_tpl = re.search(
-        r'DEB_PATH="\$\{OUT_DIR\}/(lumacinema_\$\{VERSION\}-1\$\{TAG_SUFFIX\}_\$\{ARCH\}\.deb)"',
-        build_deb_text,
-    )
-    if not deb_tpl:
-        raise AssertionError("Could not locate DEB_PATH template in packaging/debian/build-deb.sh")
-    deb_tags = re.findall(r"^\s*-\s*distro_tag:\s*([A-Za-z0-9._-]+)\s*$", ci_packaging_text, re.MULTILINE)
-    if "debian13" not in deb_tags or "ubuntu2404" not in deb_tags:
-        raise AssertionError(f"Expected debian13 and ubuntu2404 in DEB matrix, got {deb_tags}")
-
-    debian_deb = f"lumacinema_{version}-1+debian13_amd64.deb"
-    ubuntu_deb = f"lumacinema_{version}-1+ubuntu2404_amd64.deb"
 
     # Arch output pattern
     if "lumacinema-[0-9]*.pkg.tar.zst" not in ci_packaging_text:
@@ -159,13 +152,8 @@ def extract_ci_packaging_outputs(
     arch_pkg = f"lumacinema-{version}-1-x86_64.pkg.tar.zst"
 
     return {
-        "debian13": debian_deb,
-        "ubuntu2404": ubuntu_deb,
-        "fedora42": fedora_rpm,
-        "opensuse-tumbleweed": opensuse_rpm,
         "arch": arch_pkg,
         "flatpak": flatpak_bundle,
-        "appimage": appimage_name,
     }
 
 
@@ -296,7 +284,6 @@ class TestSiteDocsParity(unittest.TestCase):
         cls.version = extract_project_version(CMAKE_LISTS.read_text(encoding="utf-8"))
         cls.ci_outputs = extract_ci_packaging_outputs(
             CI_PACKAGING.read_text(encoding="utf-8"),
-            BUILD_DEB_SH.read_text(encoding="utf-8"),
             cls.version,
         )
         cls.site_pages: dict[str, tuple[str, SiteHtmlInspector]] = {}
@@ -313,13 +300,8 @@ class TestSiteDocsParity(unittest.TestCase):
         by_label = {label: (cmd_attr, code_text) for label, _, cmd_attr, code_text in inspector.copy_pairs if label}
 
         expectations = (
-            ("Debian 13 install command", "debian13", (".deb",)),
-            ("Ubuntu 24.04 install command", "ubuntu2404", (".deb",)),
-            ("Fedora 42 install command", "fedora42", (".rpm",)),
-            ("openSUSE Tumbleweed install command", "opensuse-tumbleweed", (".rpm",)),
             ("Arch and CachyOS install command", "arch", (".pkg.tar.zst",)),
             ("Flatpak install command", "flatpak", (".flatpak",)),
-            ("Portable AppImage launch command", "appimage", (".AppImage",)),
         )
 
         for aria_label, output_key, suffixes in expectations:
@@ -337,9 +319,11 @@ class TestSiteDocsParity(unittest.TestCase):
                 f"{aria_label!r} pattern {pattern!r} does not match CI output {expected_artifact!r}",
             )
 
-        # Explicitly reject the drifted Fedora .fc42 and un-arched Flatpak filenames.
+        # Explicitly reject dropped DEB/RPM/AppImage and un-arched Flatpak filenames.
         downloads_text, _ = self.site_pages["downloads.html"]
-        self.assertNotIn(".fc42.x86_64.rpm", downloads_text)
+        self.assertNotIn(".deb", downloads_text)
+        self.assertNotIn(".rpm", downloads_text)
+        self.assertNotIn(".AppImage", downloads_text)
         self.assertNotIn("./LumaCinema.flatpak", downloads_text)
 
     def test_all_copy_buttons_match_visible_code_and_valid_targets(self) -> None:
@@ -426,14 +410,50 @@ class TestSiteDocsParity(unittest.TestCase):
                     f"site/public/{page_name}: footer missing local link to {expected_page!r}",
                 )
 
-    def test_compliance_and_aarch64_guardrails_intact(self) -> None:
+    def test_compliance_and_x86_64_guardrails_intact(self) -> None:
         for page_name in ("index.html", "downloads.html"):
             text, _ = self.site_pages[page_name]
-            self.assertIn("aarch64", text, f"site/public/{page_name} missing aarch64 warning")
-            self.assertIn("unbuilt / uncertified", text, f"site/public/{page_name} missing unbuilt/uncertified notice")
+            self.assertIn("x86_64", text, f"site/public/{page_name} missing x86_64 target label")
         for page_name, (text, _) in self.site_pages.items():
             self.assertIn("NOT MIT-only", text, f"site/public/{page_name} missing NOT MIT-only disclaimer")
             self.assertNotIn("29/29", text, f"site/public/{page_name} contains stale hardcoded 29/29 CI count")
+
+    def test_no_reintroduced_dropped_packaging_or_arm64_references(self) -> None:
+        for rel_path in DROPPED_PACKAGING_PATHS:
+            self.assertFalse(
+                (REPO_ROOT / rel_path).exists(),
+                f"Dropped packaging/provenance path must not be reintroduced: {rel_path}",
+            )
+
+        checked_files = [CI_PACKAGING, ARCH_PKGBUILD, *sorted(SITE_DIR.glob("*.html"))]
+        for path in checked_files:
+            findings = find_forbidden_distribution_references(path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                findings,
+                [],
+                f"Forbidden DEB/RPM/AppImage/ARM64 reference(s) found in {path.relative_to(REPO_ROOT)}: {findings}",
+            )
+
+        # Verify fail-closed x86_64 CMake build guard and Arch PKGBUILD x86_64 narrowing.
+        cmake_text = CMAKE_LISTS.read_text(encoding="utf-8")
+        self.assertIn("CMAKE_SYSTEM_PROCESSOR", cmake_text)
+        self.assertIn("FATAL_ERROR", cmake_text)
+        self.assertIn("x86_64", cmake_text)
+
+        pkgbuild_text = ARCH_PKGBUILD.read_text(encoding="utf-8")
+        self.assertIn("arch=('x86_64')", pkgbuild_text)
+        self.assertIn("-DENABLE_NVOF_PLUGIN=ON", pkgbuild_text)
+
+        # Synthetic negative regression checks must catch reintroduced dropped formats/arches.
+        self.assertTrue(find_forbidden_distribution_references("sudo apt install ./lumacinema_0.7.0_amd64.deb"))
+        self.assertTrue(find_forbidden_distribution_references("sudo dnf install ./lumacinema-0.7.0.x86_64.rpm"))
+        self.assertTrue(find_forbidden_distribution_references("./LumaCinema-x86_64.AppImage"))
+        self.assertTrue(find_forbidden_distribution_references("arch=('x86_64' 'aarch64')"))
+        self.assertTrue(find_forbidden_distribution_references("runs-on: ubuntu-24.04-arm64"))
+        self.assertEqual(
+            find_forbidden_distribution_references("sudo pacman -U ./lumacinema-0.7.0-1-x86_64.pkg.tar.zst"),
+            [],
+        )
 
     def test_architecture_hil_caption_matches_snippet(self) -> None:
         arch_text, _ = self.site_pages["architecture.html"]
@@ -461,14 +481,6 @@ class TestSiteDocsParity(unittest.TestCase):
         )
         self.assertIsNotNone(pkgbuild_match, "Could not parse pkgver in packaging/arch/PKGBUILD")
         self.assertEqual(pkgbuild_match.group(1), self.version, "PKGBUILD pkgver drifted from CMakeLists.txt")
-
-        spec_match = re.search(
-            r"^Version:\s*([0-9]+(?:\.[0-9]+)+)\s*$",
-            FEDORA_SPEC.read_text(encoding="utf-8"),
-            re.MULTILINE,
-        )
-        self.assertIsNotNone(spec_match, "Could not parse Version in packaging/fedora/lumacinema.spec")
-        self.assertEqual(spec_match.group(1), self.version, "RPM spec Version drifted from CMakeLists.txt")
 
         metainfo_match = re.search(
             r'<release\s+version="([0-9]+(?:\.[0-9]+)+)"',
@@ -538,19 +550,6 @@ class TestSiteDocsParity(unittest.TestCase):
             f"README.md missing declared CMake minimum 'CMake >= {cmake_min}'",
         )
 
-        spec_text = FEDORA_SPEC.read_text(encoding="utf-8")
-        spec_cmake = re.search(
-            r"^\s*BuildRequires:\s+cmake\s*>=\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*$",
-            spec_text,
-            re.MULTILINE,
-        )
-        self.assertIsNotNone(spec_cmake, "Missing cmake BuildRequires in packaging/fedora/lumacinema.spec")
-        self.assertEqual(
-            spec_cmake.group(1),
-            cmake_min,
-            f"packaging/fedora/lumacinema.spec cmake >= {spec_cmake.group(1)} != CMakeLists.txt {cmake_min}",
-        )
-
     def test_rust_msrv_matches_docs_packaging_and_site(self) -> None:
         rust_msrv = extract_rust_msrv(HUB_CARGO_TOML.read_text(encoding="utf-8"))
 
@@ -560,20 +559,6 @@ class TestSiteDocsParity(unittest.TestCase):
             readme_text,
             f"README.md missing declared Rust MSRV 'Rust >= {rust_msrv}'",
         )
-
-        spec_text = FEDORA_SPEC.read_text(encoding="utf-8")
-        for pkg in ("cargo", "rust"):
-            match = re.search(
-                rf"^\s*BuildRequires:\s+{pkg}\s*>=\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*$",
-                spec_text,
-                re.MULTILINE,
-            )
-            self.assertIsNotNone(match, f"Missing {pkg} BuildRequires in packaging/fedora/lumacinema.spec")
-            self.assertEqual(
-                match.group(1),
-                rust_msrv,
-                f"packaging/fedora/lumacinema.spec {pkg} >= {match.group(1)} != hub/Cargo.toml {rust_msrv}",
-            )
 
         downloads_text, _ = self.site_pages["downloads.html"]
         self.assertIn(

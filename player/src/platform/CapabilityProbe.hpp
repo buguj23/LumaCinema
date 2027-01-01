@@ -182,13 +182,12 @@ struct CodecExtentBounds {
 
 struct CodecProfileEntry {
     QString codec;           // Canonical lowercase: "h264", "hevc", "av1", "vp9", "vvc", "vp8", "mpeg2"
-    QString profileName;     // Backend-native profile label (e.g. "HEVCMain10", "nvdec_hevc_444_10", "v4l2_h264_stateless")
+    QString profileName;     // Backend-native profile label (e.g. "HEVCMain10", "nvdec_hevc_444_10")
     uint32_t bitDepthMask = BitDepthNone;
     uint32_t chromaMask = ChromaNone;
     uint32_t exactFormatMask = 0; // Exact (chroma, bitDepth) bitmask via codecFormatCombinationBit()
     CodecExtentBounds extent;
-    bool stateless = false;  // Used for V4L2 stateless vs stateful M2M decoders
-    QString deviceNode;      // Optional node path (e.g. "/dev/video0" or "/dev/dri/renderD128")
+    QString deviceNode;      // Optional node path (e.g. "/dev/dri/renderD128")
 
     bool supportsFormat(int bitDepth, uint32_t chromaBit) const;
     bool supports(int bitDepth, uint32_t chromaBit = Chroma420, int width = 0, int height = 0) const;
@@ -247,16 +246,6 @@ struct VulkanVideoCodecCaps {
     QJsonObject toJson() const;
 };
 
-struct V4l2RawFormatProbeInput {
-    QString deviceNode;
-    struct CodedFormat {
-        uint32_t fourcc = 0;
-        CodecExtentBounds extent;
-    };
-    QVector<CodedFormat> outputFormats;
-    QVector<uint32_t> captureFourccs;
-};
-
 struct GpuCapabilities {
     QString rhiBackend = QStringLiteral("unknown");
     QString renderPath = QStringLiteral("unknown");
@@ -278,10 +267,8 @@ struct GpuCapabilities {
     QStringList vaapiProfiles;
     QVector<CodecProfileEntry> vaapiProfileDetails;
     QVector<CodecProfileEntry> nvdecProfiles;
-    QVector<CodecProfileEntry> v4l2Profiles;
     bool vaapiAvailable = false;
     bool nvdecAvailable = false;
-    bool v4l2DecodeAvailable = false;
     bool dmabufZeroCopy = false;
     bool externalSemaphoreFd = false;
     bool samplerYcbcrConversion = false;
@@ -308,7 +295,7 @@ struct SystemCapabilities {
 
 // Pure runtime capability probe (ZERO distro/DE hardcoding, ZERO blocking CLI forks).
 // Uses direct Vulkan profile queries, optional dlopen(libva.so.2 + libva-drm.so.2),
-// optional dlopen(libnvcuvid.so.1 + libcuda.so.1), safe O_RDONLY|O_NONBLOCK V4L2 probing,
+// optional dlopen(libnvcuvid.so.1 + libcuda.so.1),
 // /dev/dri & /dev/snd inspection, and bounded-timeout D-Bus portal/colord version queries.
 class CapabilityProbe {
 public:
@@ -343,10 +330,6 @@ public:
     static bool probeNvdecRuntime();
     static bool probeNvdecCaps(const QByteArray &preferredDeviceUuid,
                                QVector<CodecProfileEntry> *profilesOut);
-
-    static bool probeV4l2StatelessDecoders();
-    static bool probeV4l2Decoders(QVector<CodecProfileEntry> *profilesOut);
-    static QVector<CodecProfileEntry> buildV4l2CodecProfiles(const V4l2RawFormatProbeInput &input);
 
     static QString resolveDrmRenderNode(int64_t majorNum, int64_t minorNum);
     static QString driverIdToName(uint32_t vkDriverId,
