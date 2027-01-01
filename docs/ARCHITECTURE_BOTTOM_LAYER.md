@@ -28,7 +28,7 @@ An audit of `HEAD = 28601fc` identified structural bottom-layer bottlenecks that
 | **Embedded Vulkan Video Engine** | Wait for `MPV_RENDER_API_TYPE_VULKAN` (`vo=libmpv` `gpu-next`) | Verified upstream (Dec 2026): `mpv` Issue `#18343` was **closed NOT PLANNED**; PR `#16818` (OpenGL-only `vo_libmpv` `gpu-next`) remains unmerged. `mpv --wid` on Wayland forces XWayland and destroys HDR. | Clean **`IVideoEngine` + `IVideoSurfaceHost`** seam: **Phase A–C default** = `MpvVideoEngine` + zero-stall Route B `UnifiedSceneGraphHost` (3-slot `VulkanRingInterop`, explicit GPU sync, 0 `glFinish()`, direct `QSGImageNode` / fused `QSGMaterialShader`) + `ExternalWindowHost` (`DirectHdrLauncher`). **Phase D flagship** = in-process `PlaceboCinemaEngine` (`FFmpeg` + `libplacebo 7.387+` + `libass`) targeting Route A `SubsurfaceDirectHost` (`wl_subsurface` + `VkWaylandSurfaceCreateInfoKHR` + Luma-owned `wp_color_management_surface_v1`) & Route B, unlocking in-window HDR + Dolby Vision Profile 5/7(MEL+FEL)/8 + Direct Scanout even on Qt 6.7–6.9 LTS without breaking Mutter CSD. |
 | **Playback Core** | Rewrite on GStreamer | Breaks mpv `.glsl` neural shader ecosystem (`ArtCNN`, `CuNNy`, `FSRCNNX`, `SSimDownscaler`), weakens complex ASS/PGS/HDR subtitle control and `display-resample` cadence. | Keep `libmpv` behind `IVideoEngine`; add `PlaceboCinemaEngine` as a sibling engine behind the same interface. |
 | **Audiophile DSP (Updated by ADR-002)** | Uncoordinated external CamillaDSP (no A/V sync or passthrough bypass) | Unmanaged out-of-process 65k–131k tap FIR introduces 683–1,365 ms A/V drift and corrupts HBR/DSD bitstreams into static bursts. | **Built-in Managed `CamillaDSP` (`CamillaDspManager`) + In-Graph `lavfi` Fallback**: native distro packages bundle `/usr/libexec/lumacinema/luma-camilladsp` (with system `$PATH` fallback), managed with deterministic v3/v4 YAML generation (PEQ, REW `.wav` FIR up to 131k taps, crossfeed, SoXR/Rubato, auto preamp headroom), loopback WebSocket telemetry, **exact FIR + chunk group-delay compensation into `AvSyncArbiter`**, and **atomic suspend/bypass** on `BitPerfectPcm` / `BitstreamPassthrough` / `DsdDoP` / `DsdNative`; seamlessly falls back to in-graph `lavfi` DSP (preserving native sample rate) when the binary is absent. |
-| **Audio Exclusive vs Distribution Track (Updated by ADR-002)** | Flatpak-first distribution blocking host ALSA/DSP | Flatpak blocks `/dev/snd` and `ReserveDevice1` by default (Flathub rejects `--device=all`), handicapping native audiophile setups. | **Primary = Native Distro Packages** (`.deb`, `.rpm`, `.pkg.tar.zst` with unrestricted ALSA Exclusive `hw:`/`hdmi:`, `ReserveDevice1` 3s pause-release, PipeWire Pro Audio, bundled `CamillaDSP`, host Vulkan/VA-API/NVDEC & VapourSynth). **Secondary Optional Track = Flatpak & AppImage**, where `AudioOutputArbiter` cleanly gates ALSA exclusive to `blocked-sandbox` and uses PipeWire Native + XDG Portals + Landlock `/app`/`$APPDIR`/`/run/user/$UID/doc`. |
+| **Distribution Track (`x86_64` 3-Channel Convergence)** | Multi-distro `.deb`/`.rpm`/AppImage + `aarch64` matrix | High maintenance overhead across divergent distro Qt/FFmpeg versions and unbuilt `aarch64` runners. | **Three `x86_64` Channels**: **Flatpak** (`io.github.buguj23.LumaCinema`, `org.kde.Platform//6.12`, primary universal deliverable with PipeWire Native + XDG Portals + Landlock `/app` + `/run/user/$UID/doc`), **Arch AUR** (`.pkg.tar.zst` with unrestricted ALSA Exclusive `hw:`/`hdmi:`, `ReserveDevice1` 3s pause-release, PipeWire Pro Audio, bundled `CamillaDSP`, host Vulkan/VA-API/NVDEC & VapourSynth), and **NixOS Flake** (`flake.nix`, `packages.x86_64-linux.default`). |
 | **Keyring Backend** | Keep `secret-tool` CLI subprocess | Missing in Flatpak and Debian/Ubuntu unless `libsecret-tools` is installed separately; forces session-only RAM fallback. | Pure-Rust native Linux D-Bus v1 client in `hub/src/keyring.rs`: **`org.freedesktop.secrets`** (native desktop) + **`org.freedesktop.portal.Secret`** (`SCM_RIGHTS` FD-passing + RFC 8439 ChaCha20-Poly1305 encrypted local vault when sandboxed or as fallback), retaining `SecretStore` trait and graceful headless degradation. |
 | **Headless Cloud CI** | `modprobe vkms` + `snd-aloop` on GitHub Actions | `ubuntu-24.04` Azure runner kernels omit `vkms.ko` and `/dev/snd`; containers cannot load kernel modules. | Userspace headless compositors (`labwc`, `weston`, `kwin_wayland --virtual`, `mutter --headless`, `sway`, `Xvfb`) + Mesa `lavapipe`/`llvmpipe` + standalone PipeWire `support.null-audio-sink` + `dbus-run-session` mocks (`ReserveDevice1`, `ScreenSaver`, `portal.Desktop`, MPRIS2). |
 
@@ -39,10 +39,10 @@ An audit of `HEAD = 28601fc` identified structural bottom-layer bottlenecks that
 Capability-driven decisions span five layers (`Qt 6.7–6.12`, C++23, optional `LUMA_HAS_WL_*` / `LUMA_HAS_X11` / `LUMA_HAS_ALSA` guards). Runtime driver quirks remain explicit and testable; this is not a claim that every historical heuristic has disappeared:
 
 1. **Layer 1 — Unified Capability Probe (`player/src/platform/CapabilityProbe.{hpp,cpp}`)**:
-   - Single source of truth for `SandboxKind` (`None`, `Flatpak`, `AppImage`, `Snap`), `DisplayServerKind` (`Wayland`, `X11`, `Headless`), `PortalCapabilities`, `EnvironmentCapabilities`, `WaylandCapabilities`, `GpuCapabilities`, and `SystemCapabilities`.
-   - **Zero blocking subprocess forks**: uses `dlopen("libva.so.2")` + `libva-drm.so.2` for VA-API profiles, `VkPhysicalDeviceIDProperties::deviceUUID` + `VkPhysicalDeviceDrmPropertiesEXT` render node + per-codec `vkGetPhysicalDeviceVideoCapabilitiesKHR` (H.264/HEVC/AV1/VP9) + `VK_PHYSICAL_DEVICE_TYPE_CPU` software rasterizer detection, fast D-Bus portal/colord inspection, and `/.flatpak-info` / `$APPIMAGE` / `/dev/snd` detection.
+   - Single source of truth for `SandboxKind` (`None`, `Flatpak`, `Snap`), `DisplayServerKind` (`Wayland`, `X11`, `Headless`), `PortalCapabilities`, `EnvironmentCapabilities`, `WaylandCapabilities`, `GpuCapabilities`, and `SystemCapabilities` — with zero `XDG_CURRENT_DESKTOP` control-flow branching.
+   - **Zero blocking subprocess forks**: uses `dlopen("libva.so.2")` + `libva-drm.so.2` for VA-API profiles, `VkPhysicalDeviceIDProperties::deviceUUID` + `VkPhysicalDeviceDrmPropertiesEXT` render node + per-codec `vkGetPhysicalDeviceVideoCapabilitiesKHR` (H.264/HEVC/AV1/VP9) + `VK_PHYSICAL_DEVICE_TYPE_CPU` software rasterizer detection, fast D-Bus portal/colord inspection, and `/.flatpak-info` / `/dev/snd` detection.
 2. **Layer 2 — Display Adapters & Surface Hosts (`player/src/display/`, `player/src/gpu/VulkanRingInterop.*`)**:
-   - `IDisplayAdapter` implementations: `WaylandDisplayAdapter` (single `wl_registry` with `global_remove`, independent `#ifdef LUMA_HAS_WL_*` bindings for `wp_color_manager_v1` per-output probe, `wp_presentation` real VBlank + `ZERO_COPY` feedback, `zwp_linux_dmabuf_v1` v4 feedback, `zwp_idle_inhibit_manager_v1`, `wp_content_type_manager_v1`, `ext_background_effect_manager_v1`, `org_kde_kwin_blur_manager`, plus read-only inventory of `wp_fifo_manager_v1`, `wp_commit_timing_manager_v1`, `wp_linux_drm_syncobj_manager_v1`, `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_tearing_control_manager_v1`), `X11DisplayAdapter` (`_ICC_PROFILE`, XRandR refresh, X11 inhibit), and `HeadlessDisplayAdapter`.
+   - `IDisplayAdapter` implementations: `WaylandDisplayAdapter` (single `wl_registry` with `global_remove`, pure standard Wayland `#ifdef LUMA_HAS_WL_*` bindings for `wp_color_manager_v1` per-output probe, `wp_color_representation_v1`, `wp_presentation` real VBlank + `ZERO_COPY` feedback, `zwp_linux_dmabuf_v1` v4 feedback, `zwp_idle_inhibit_manager_v1`, `wp_content_type_manager_v1`, plus read-only inventory of `wp_fifo_manager_v1`, `wp_commit_timing_manager_v1`, `wp_linux_drm_syncobj_manager_v1`, `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_tearing_control_manager_v1`; private KWin blur protocols are permanently removed), `X11DisplayAdapter` (`_ICC_PROFILE`, XRandR refresh, X11 inhibit), and `HeadlessDisplayAdapter`.
    - Strict Wayland ownership rule: **never double-bind WSI-owned surface objects on Qt's `wl_surface`** (avoids `already_exists` compositor protocol kills).
    - `VulkanRingInterop`: 3-slot `VkImage` ring, `deviceUUID`/DRM-node EGL pairing, modifier intersection with `ABGR16161616F -> ABGR2101010 -> ABGR8888` fallback, explicit GPU synchronization (`VK_KHR_external_semaphore_fd` + `GL_EXT_semaphore_fd` -> `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` + `vkImportSemaphoreFdKHR` -> ring-rotated `glFenceSync`), **zero `glFinish()` stalls**.
    - `VideoViewportItem`: `QQuickItem` presenting directly via `QSGImageNode` / fused `QSGMaterialShader` (`luma_post.frag.qsb`), eliminating both the `QQuickRhiItem` intermediate FBO and the `ShaderEffectSource` FBO copy.
@@ -52,7 +52,7 @@ Capability-driven decisions span five layers (`Qt 6.7–6.12`, C++23, optional `
      * **Intel ANV/iHD**: keep VA-API Tier 1 first-class for VVC (H.266); expose SDR tone-map escape toggle while Intel Wayland HDR remains experimental.
      * **NVIDIA Turing–Blackwell (590–620+) & Legacy Pascal (`580xx`)**: Vulkan Video (580+) + NVDEC/CUDA (never depend on `nvidia-vaapi-driver`); Gamescope HDR SDR escape toggle.
      * **Mesa NVK**: runtime per-codec/bit-depth profiles, enabling verified profiles and falling back for missing profiles; no permanent H.264-only restriction.
-     * **ARM / Apple Silicon / Headless CI**: V4L2-stateless DMABUF (RPi5/Qualcomm) and clean SW fallback (Asahi M3, `lavapipe`/`llvmpipe`).
+     * **Headless CI / Software Rasterizers (`x86_64`)**: clean software fallback (`lavapipe`/`llvmpipe`) with no legacy ARM/Apple Silicon SoC branches.
    - `ShaderChainManager`: single source of truth for neural `.glsl` chains, active-renderer DP4a probe, `SSimDownscaler` `linear-downscaling=no` rule, and custom user shaders.
 4. **Layer 4 — Color Management & Frame Pacing (`player/src/video/{ColorPipelineController,FramePacer}.*`)**:
    - Priority: `wp_color_management_output_v1` -> colord D-Bus / X11 `_ICC_PROFILE` -> DRM EDID -> Rec.709; enforces `noDoubleIcc`, zero double SDR->HDR boost, `sub-hdr-peak=sdr`, and an explicit SDR tone-map escape override.
@@ -79,7 +79,7 @@ Capability-driven decisions span five layers (`Qt 6.7–6.12`, C++23, optional `
   - `AvSyncArbiter`: takes plain `FramePacingInput` + `AudioSessionMode` + external DSP latency + per-device latency offsets -> deterministic `SyncDecision` enforcing `passthroughNoDisplayResample` (forbidding `video-sync=display-resample` during passthrough/bit-perfect/DoP) and enabling `PureAudioFreeRun` + `gapless-audio=yes`.
   - `CacheBudgetPolicy`: bounds demuxer cache and pure-audio RAM preload from `/proc/meminfo` `MemAvailable` while preserving 1 MiB idle shrink.
 - **Linux Desktop Platform (`player/src/platform/`)**:
-  - `IdleInhibitCoordinator`: strictly single-owner (`noDoubleInhibit`) priority chain: Wayland `zwp_idle_inhibit_v1` callback -> `org.freedesktop.portal.Inhibit` -> D-Bus `ScreenSaver` chain -> X11 `xdg-screensaver`.
+  - `IdleInhibitCoordinator`: strictly single-owner (`noDoubleInhibit`) standard priority chain: Wayland `zwp_idle_inhibit_manager_v1` -> XDG Desktop Portal `org.freedesktop.portal.Inhibit` -> minimal X11 `xdg-screensaver` fallback (no private GNOME/KDE D-Bus inhibit chains).
   - `PortalAdapter`: Qt6 D-Bus adapter for `org.freedesktop.portal.Desktop` (`Inhibit`, `OpenURI.OpenDirectory` via `O_PATH` fd, `GlobalShortcuts`, `Background.RequestBackground`).
   - `Mpris2Adapter`: decoupled MPRIS2 service retaining multi-instance `instance<pid>` naming and adding `Seeked`, `LoopStatus`, `Shuffle`, `MinimumRate`/`MaximumRate`, and `mpris:artUrl`.
 
@@ -87,11 +87,10 @@ Capability-driven decisions span five layers (`Qt 6.7–6.12`, C++23, optional `
 
 ## 5. Rust `luma-hub` Media-IO, Range Proxy, Native Keyring & Landlock
 
-- **`hub/Cargo.toml`**: adds optional `bundled-sqlite = ["rusqlite/bundled"]` for self-contained AppImages while keeping default system `libsqlite3` unchanged for distro packages; adds **zero** new external crates.
+- **`hub/Cargo.toml`**: provides optional `bundled-sqlite = ["rusqlite/bundled"]` while keeping default system `libsqlite3` unchanged for distro builds.
 - **Landlock Sandbox (`hub/src/sandbox.rs`)**: cleanly builds read-only allowlists from runtime environment:
-  - Standard system dirs (`/usr`, `/lib*`, `/bin`, `/sbin`, `/etc`, `/proc`, `/sys`, `/opt`, `/run/opengl-driver`).
+  - Standard system dirs (`/usr`, `/lib*`, `/bin`, `/sbin`, `/etc`, `/proc`, `/sys`, `/opt`, `/run/opengl-driver`, `/nix/store` on NixOS).
   - Flatpak `/app` (read+exec when present) and XDG Document Portal `$XDG_RUNTIME_DIR/doc` / `/run/user/$UID/doc` (read-only, non-exec, strictly when `/.flatpak-info` or `FLATPAK_ID` is active).
-  - AppImage `$APPDIR` (read+exec when set to a valid absolute directory, rejecting broad paths like `/`, `/home`, `/root`, `$HOME`).
 - **Native D-Bus Keyring (`hub/src/keyring.rs`)**:
   - Eliminates the `secret-tool` CLI subprocess via a pure-Rust Linux D-Bus wire-protocol v1 client over the session Unix socket (supporting `EXTERNAL` auth, `NEGOTIATE_UNIX_FD`, `SCM_RIGHTS` FD passing, and UID ownership verification).
   - Native desktop: speaks `org.freedesktop.secrets` (`OpenSession("plain")`, `Unlock`, `CreateItem`, `SearchItems`, `GetSecrets`, `Delete`).
@@ -144,7 +143,7 @@ Because local developer hardware is a single rolling distro (CachyOS/Arch, 15 Gi
 ## 8. ADR-002 Amendment Summary (2026-12-29)
 
 ADR-002 supersedes two specific priorities in ADR-001 at explicit user direction while preserving all Phase 1–2 interfaces and invariants:
-1. **Primary Distribution Flip**: Native distro packages (`.deb`, `.rpm`, `.pkg.tar.zst`) are promoted from Track C to **Track 1 (Primary)** so users receive unrestricted ALSA exclusive, `ReserveDevice1`, PipeWire Pro Audio, host Vulkan/VA-API/NVDEC, VapourSynth, and D-Bus Secret Service out of the box. Flatpak and AppImage remain supported as **Track 2 (Optional Secondary)** with full Landlock (`/app`, `$APPDIR`, `/run/user/$UID/doc`) and XDG Portal (`Inhibit`, `OpenURI`, `Secret`) hygiene.
+1. **3-Channel `x86_64` Distribution Convergence**: Distribution is converged onto **Flatpak** (`io.github.buguj23.LumaCinema`, primary universal deliverable with Landlock `/app` + `/run/user/$UID/doc` and XDG Portal hygiene), **Arch AUR** (`.pkg.tar.zst` with unrestricted ALSA Exclusive, `ReserveDevice1`, PipeWire Pro Audio, host Vulkan/VA-API/NVDEC, VapourSynth, and bundled `CamillaDSP`), and **NixOS Flake** (`flake.nix`, `packages.x86_64-linux.default`). Legacy `.deb`, `.rpm`, and Portable AppImage tracks are retired.
 2. **Built-in Managed CamillaDSP**: `CamillaDspManager` is elevated from an external-only hook to a first-class bundled companion sidecar (`/usr/libexec/lumacinema/luma-camilladsp` with `$PATH` fallback), strictly governed by `AvSyncArbiter` latency compensation and `AudioOutputArbiter` atomic passthrough/bit-perfect bypass, with seamless fallback to in-graph `lavfi` DSP whenever the sidecar is unavailable.
 
 ## 9. Framework-First Amendment (2026-12-30)
@@ -203,21 +202,18 @@ audio tuning is deferred, not silently claimed complete.
   and triggers diagnosed mpv fallback even when container headers omit DV tags.
   `scripts/luma-hil-check.sh --check-native-hdr [--native-hdr-media <file>]`
   validates real discrete/integrated Vulkan GPU native HDR10-to-SDR playback.
-- **Native-OFF Isolation & Packaging Provenance**:
-  `.github/scripts/stage-ubuntu-libmpv.sh` verifies `ENABLE_NATIVE_PLACEBO_ENGINE=OFF`
+- **Native-OFF Isolation & Multi-Component Notice Verification**:
+  `.github/scripts/stage-ubuntu-libmpv.sh` and `ci-build.yml` verify `ENABLE_NATIVE_PLACEBO_ENGINE=OFF`
   without native media development packages present, plus `readelf -d` zero
-  native `DT_NEEDED` linkage. AppImage builds record Ubuntu media package
-  provenance (`packaging/appimage/media-provenance.py`), test `LD_LIBRARY_PATH`
-  `libmpv` replacement (`packaging/appimage/check-mpv-override.sh`), and archive
-  SHA-256-verified Ubuntu source packages (`packaging/appimage/archive-media-source.py`).
-  Ubuntu 24.04 `.deb` and AppImage also embed Qt 6.7.3 + ICU 73.2 source and
-  license records (`packaging/ci/qt-sdk-source.py`).
+  native `DT_NEEDED` linkage. `packaging/ci/generate-rust-notices.py` verifies
+  deterministic multi-component Rust crate notices in `LICENSES/THIRD_PARTY/RUST_CRATES.txt`
+  across both `hub/Cargo.lock` (`luma-hub`) and `packaging/ci/camilladsp-Cargo.lock` (`luma-camilladsp`).
 - **Embedded `libmpv` OpenGL Shader Constraint & 2x Upscale Regression Gate**:
   Embedded `libmpv` always uses `MPV_RENDER_API_TYPE_OPENGL` (only Direct HDR
   `gpu-next` and Native `libplacebo` run shaders on Vulkan). `tests/fixtures.py`
   generates `upscale_orient_320x180.mkv` (with patent-free FFmpeg encoder
   fallbacks), and `tests/upscale_shader_regression.py` (invoked by
-  `tests/headless_matrix.py` in `ci-headless-matrix.yml` and
+  `tests/headless_matrix.py` in `ci-wayland-headless.yml` and
   `scripts/luma-hil-check.sh`) renders it into a `>=640x360` (`>1.3x` WHEN
   trigger) surface across `artcnn`, `cunny`, `fsrcnnx`, and `chroma`, asserting
   reference-matched luminance (no `Y=0` / `RGB=[0, 13, 127]` collapse), upright

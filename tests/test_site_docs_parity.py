@@ -24,8 +24,11 @@ CMAKE_LISTS = REPO_ROOT / "CMakeLists.txt"
 CMAKE_PRESETS = REPO_ROOT / "CMakePresets.json"
 HUB_CARGO_TOML = REPO_ROOT / "hub/Cargo.toml"
 ARCH_PKGBUILD = REPO_ROOT / "packaging/arch/PKGBUILD"
-FEDORA_SPEC = REPO_ROOT / "packaging/fedora/lumacinema.spec"
 FLAKE_NIX = REPO_ROOT / "flake.nix"
+FLATPAK_MANIFEST_CANDIDATES = (
+    REPO_ROOT / "packaging/flatpak/io.github.buguj23.LumaCinema.yml",
+    REPO_ROOT / "packaging/flatpak/io.lumacinema.LumaCinema.yml",
+)
 METAINFO_XML_CANDIDATES = (
     REPO_ROOT / "packaging/io.github.buguj23.LumaCinema.metainfo.xml",
     REPO_ROOT / "packaging/io.lumacinema.LumaCinema.metainfo.xml",
@@ -109,6 +112,16 @@ def extract_rust_msrv(cargo_toml_text: str) -> str:
     if not match:
         raise AssertionError("Could not find rust-version in hub/Cargo.toml")
     return match.group(1)
+
+
+def resolve_flatpak_manifest() -> Path:
+    for candidate in FLATPAK_MANIFEST_CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    raise AssertionError(
+        "Could not locate Flatpak manifest in packaging/flatpak/ "
+        f"(checked {', '.join(str(p.relative_to(REPO_ROOT)) for p in FLATPAK_MANIFEST_CANDIDATES)})"
+    )
 
 
 def resolve_metainfo_xml() -> Path:
@@ -317,8 +330,16 @@ class TestSiteDocsParity(unittest.TestCase):
         self.assertNotIn("pull_request:", release_text)
         self.assertNotIn("schedule:", release_text)
 
+        flatpak_manifest = resolve_flatpak_manifest()
+        self.assertTrue(
+            flatpak_manifest.read_text(encoding="utf-8").strip(),
+            f"{flatpak_manifest.relative_to(REPO_ROOT)} must not be empty",
+        )
+
         if FLAKE_NIX.is_file():
-            self.assertTrue(FLAKE_NIX.read_text(encoding="utf-8").strip(), "flake.nix must not be empty")
+            flake_text = FLAKE_NIX.read_text(encoding="utf-8")
+            self.assertTrue(flake_text.strip(), "flake.nix must not be empty")
+            self.assertIn("x86_64-linux", flake_text, "flake.nix must target x86_64-linux")
 
     def test_expected_site_pages_exist(self) -> None:
         for page in EXPECTED_LOCAL_PAGES:
@@ -348,9 +369,22 @@ class TestSiteDocsParity(unittest.TestCase):
                 f"{aria_label!r} pattern {pattern!r} does not match CI output {expected_artifact!r}",
             )
 
-        # Explicitly reject the drifted Fedora .fc42 and un-arched Flatpak filenames.
+        # NixOS flake channel parity
+        nix_label = "NixOS flake run command"
+        self.assertIn(nix_label, by_label, f"Missing install command block {nix_label!r} in downloads.html")
+        nix_btn_cmd, nix_code_text = by_label[nix_label]
+        self.assertEqual(nix_btn_cmd, nix_code_text)
+        self.assertIn(
+            self.ci_outputs["nixos"],
+            nix_code_text,
+            f"{nix_label!r} must reference {self.ci_outputs['nixos']!r}",
+        )
+
+        # Explicitly reject legacy .deb, .rpm, .AppImage, and un-arched Flatpak filenames.
         downloads_text, _ = self.site_pages["downloads.html"]
-        self.assertNotIn(".fc42.x86_64.rpm", downloads_text)
+        self.assertNotIn(".deb", downloads_text)
+        self.assertNotIn(".rpm", downloads_text)
+        self.assertNotIn(".AppImage", downloads_text)
         self.assertNotIn("./LumaCinema.flatpak", downloads_text)
 
     def test_all_copy_buttons_match_visible_code_and_valid_targets(self) -> None:
@@ -437,14 +471,48 @@ class TestSiteDocsParity(unittest.TestCase):
                     f"site/public/{page_name}: footer missing local link to {expected_page!r}",
                 )
 
-    def test_compliance_and_aarch64_guardrails_intact(self) -> None:
-        for page_name in ("index.html", "downloads.html"):
-            text, _ = self.site_pages[page_name]
-            self.assertIn("aarch64", text, f"site/public/{page_name} missing aarch64 warning")
-            self.assertIn("unbuilt / uncertified", text, f"site/public/{page_name} missing unbuilt/uncertified notice")
+    def test_compliance_badges_paths_and_x86_64_guardrails(self) -> None:
+        # 1. Preserve NOT MIT-only disclaimer across every site page, README.md, and LICENSING_AND_COMPLIANCE.md
         for page_name, (text, _) in self.site_pages.items():
             self.assertIn("NOT MIT-only", text, f"site/public/{page_name} missing NOT MIT-only disclaimer")
             self.assertNotIn("29/29", text, f"site/public/{page_name} contains stale hardcoded 29/29 CI count")
+            self.assertNotIn("aarch64", text.lower(), f"site/public/{page_name} must not advertise aarch64")
+
+        readme_text = README_MD.read_text(encoding="utf-8")
+        licensing_text = LICENSING_MD.read_text(encoding="utf-8")
+        self.assertIn("NOT MIT-only", readme_text, "README.md missing NOT MIT-only disclaimer")
+        self.assertIn("NOT MIT-only", licensing_text, "docs/LICENSING_AND_COMPLIANCE.md missing NOT MIT-only disclaimer")
+        self.assertNotIn("aarch64", readme_text.lower(), "README.md must not advertise aarch64")
+        self.assertNotIn("aarch64", licensing_text.lower(), "docs/LICENSING_AND_COMPLIANCE.md must not advertise aarch64")
+
+        # 2. Reject leaked /home/ paths in README.md
+        self.assertNotIn("/home/", readme_text, "README.md must not contain local /home/ paths")
+
+        # 3. Verify all 3 CI badge links in README.md match actual .github/workflows/*.yml filenames
+        actual_workflows = sorted(p.name for p in WORKFLOWS_DIR.glob("*.yml"))
+        badge_workflows = sorted(
+            set(
+                re.findall(
+                    r"https://github\.com/buguj23/LumaCinema/actions/workflows/([A-Za-z0-9_.-]+\.yml)/badge\.svg",
+                    readme_text,
+                )
+            )
+        )
+        self.assertEqual(
+            badge_workflows,
+            actual_workflows,
+            f"README.md CI badge workflows {badge_workflows} != .github/workflows {actual_workflows}",
+        )
+
+        # 4. Zero live backdrop-filter: blur regressions in site/public/
+        for asset_path in sorted(SITE_DIR.rglob("*")):
+            if asset_path.is_file() and asset_path.suffix.lower() in (".html", ".css"):
+                content = asset_path.read_text(encoding="utf-8")
+                self.assertNotRegex(
+                    content,
+                    r"backdrop-filter\s*:\s*[^;]*blur\(",
+                    f"{asset_path.relative_to(REPO_ROOT)} must not use live backdrop-filter: blur()",
+                )
 
     def test_architecture_hil_caption_matches_snippet(self) -> None:
         arch_text, _ = self.site_pages["architecture.html"]
@@ -472,15 +540,6 @@ class TestSiteDocsParity(unittest.TestCase):
         )
         self.assertIsNotNone(pkgbuild_match, "Could not parse pkgver in packaging/arch/PKGBUILD")
         self.assertEqual(pkgbuild_match.group(1), self.version, "PKGBUILD pkgver drifted from CMakeLists.txt")
-
-        if FEDORA_SPEC.is_file():
-            spec_match = re.search(
-                r"^Version:\s*([0-9]+(?:\.[0-9]+)+)\s*$",
-                FEDORA_SPEC.read_text(encoding="utf-8"),
-                re.MULTILINE,
-            )
-            self.assertIsNotNone(spec_match, "Could not parse Version in packaging/fedora/lumacinema.spec")
-            self.assertEqual(spec_match.group(1), self.version, "RPM spec Version drifted from CMakeLists.txt")
 
         metainfo_xml = resolve_metainfo_xml()
         metainfo_match = re.search(
@@ -551,20 +610,6 @@ class TestSiteDocsParity(unittest.TestCase):
             f"README.md missing declared CMake minimum 'CMake >= {cmake_min}'",
         )
 
-        if FEDORA_SPEC.is_file():
-            spec_text = FEDORA_SPEC.read_text(encoding="utf-8")
-            spec_cmake = re.search(
-                r"^\s*BuildRequires:\s+cmake\s*>=\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*$",
-                spec_text,
-                re.MULTILINE,
-            )
-            self.assertIsNotNone(spec_cmake, "Missing cmake BuildRequires in packaging/fedora/lumacinema.spec")
-            self.assertEqual(
-                spec_cmake.group(1),
-                cmake_min,
-                f"packaging/fedora/lumacinema.spec cmake >= {spec_cmake.group(1)} != CMakeLists.txt {cmake_min}",
-            )
-
     def test_rust_msrv_matches_docs_packaging_and_site(self) -> None:
         rust_msrv = extract_rust_msrv(HUB_CARGO_TOML.read_text(encoding="utf-8"))
 
@@ -574,21 +619,6 @@ class TestSiteDocsParity(unittest.TestCase):
             readme_text,
             f"README.md missing declared Rust MSRV 'Rust >= {rust_msrv}'",
         )
-
-        if FEDORA_SPEC.is_file():
-            spec_text = FEDORA_SPEC.read_text(encoding="utf-8")
-            for pkg in ("cargo", "rust"):
-                match = re.search(
-                    rf"^\s*BuildRequires:\s+{pkg}\s*>=\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*$",
-                    spec_text,
-                    re.MULTILINE,
-                )
-                self.assertIsNotNone(match, f"Missing {pkg} BuildRequires in packaging/fedora/lumacinema.spec")
-                self.assertEqual(
-                    match.group(1),
-                    rust_msrv,
-                    f"packaging/fedora/lumacinema.spec {pkg} >= {match.group(1)} != hub/Cargo.toml {rust_msrv}",
-                )
 
         downloads_text, _ = self.site_pages["downloads.html"]
         self.assertIn(

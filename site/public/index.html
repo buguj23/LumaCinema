@@ -165,19 +165,19 @@
       </div>
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="bg-raised-card bento-tile p-5">
-          <div class="font-serif text-[40px] leading-[48px] text-ink-primary tabular-nums mb-1">6</div>
-          <div class="text-[14px] text-ink-primary font-medium mb-2">Headless Compositors</div>
-          <p class="font-mono text-[11px] text-ink-tertiary">X11 · Sway · Mutter · Weston · Labwc · KWin 6</p>
+          <div class="font-serif text-[40px] leading-[48px] text-ink-primary tabular-nums mb-1">3</div>
+          <div class="text-[14px] text-ink-primary font-medium mb-2">Wayland Compositors</div>
+          <p class="font-mono text-[11px] text-ink-tertiary">Weston · Labwc · KWin 6 (Headless)</p>
         </div>
         <div class="bg-raised-card bento-tile p-5">
-          <div class="font-serif text-[40px] leading-[48px] text-ink-primary tabular-nums mb-1">4</div>
-          <div class="text-[14px] text-ink-primary font-medium mb-2">Distro Targets</div>
-          <p class="font-mono text-[11px] text-ink-tertiary">Debian 13 · Fedora 42 · openSUSE · Arch</p>
+          <div class="font-serif text-[40px] leading-[48px] text-ink-primary tabular-nums mb-1">3</div>
+          <div class="text-[14px] text-ink-primary font-medium mb-2">x86_64 Channels</div>
+          <p class="font-mono text-[11px] text-ink-tertiary">Flatpak · Arch AUR · NixOS Flake</p>
         </div>
         <div class="bg-raised-card bento-tile p-5">
-          <div class="font-serif text-[40px] leading-[48px] text-ink-primary tabular-nums mb-1">7</div>
-          <div class="text-[14px] text-ink-primary font-medium mb-2">Distribution Artifacts</div>
-          <p class="font-mono text-[11px] text-ink-tertiary">5 Native + Flatpak + AppImage (x86_64)</p>
+          <div class="font-serif text-[40px] leading-[48px] text-ink-primary tabular-nums mb-1">3</div>
+          <div class="text-[14px] text-ink-primary font-medium mb-2">CI Pipelines</div>
+          <p class="font-mono text-[11px] text-ink-tertiary">Build · Wayland Headless · Release</p>
         </div>
         <a class="bg-raised-card bento-tile p-5 hover:border-primary/60 transition-colors block" href="https://github.com/buguj23/LumaCinema/actions" rel="noopener noreferrer" target="_blank">
           <div class="font-serif text-[40px] leading-[48px] text-status-emerald mb-1">CI</div>
@@ -195,18 +195,18 @@
           <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-2">Native-First Packaging</h2>
         </div>
         <span class="px-3 py-1 rounded-full bg-sunken-chrome border border-outline-variant/40 font-mono text-[11px] text-ink-secondary">
-          Note: aarch64 currently unbuilt / uncertified
+          x86_64 Linux · Vulkan-First · Pure Standard Wayland
         </span>
       </div>
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div class="lg:col-span-7 min-w-0 bg-raised-card bento-tile p-6">
           <div class="flex items-center justify-between gap-3 mb-4">
-            <span class="px-2.5 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 text-primary font-mono text-[11px]">Track 1 · Primary Native</span>
+            <span class="px-2.5 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 text-primary font-mono text-[11px]">Native Channels</span>
             <span class="font-mono text-[11px] text-ink-tertiary">x86_64</span>
           </div>
-          <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">Debian 13 · Ubuntu 24.04 · Fedora 42 · openSUSE · Arch</h3>
+          <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">Arch AUR · NixOS Flake</h3>
           <p class="text-ink-secondary mb-6 leading-relaxed">
-            Native <code class="font-mono text-[12px] text-ink-primary">.deb</code>, <code class="font-mono text-[12px] text-ink-primary">.rpm</code>, and <code class="font-mono text-[12px] text-ink-primary">.pkg.tar.zst</code> packages with bundled managed <code class="font-mono text-[12px] text-ink-primary">CamillaDSP 4.1</code>, unrestricted ALSA Exclusive mode, and D-Bus <code class="font-mono text-[12px] text-ink-primary">ReserveDevice1</code> audio handoff.
+            Native Arch / CachyOS <code class="font-mono text-[12px] text-ink-primary">.pkg.tar.zst</code> (with bundled managed <code class="font-mono text-[12px] text-ink-primary">CamillaDSP 4.1</code>, unrestricted ALSA Exclusive mode, and D-Bus <code class="font-mono text-[12px] text-ink-primary">ReserveDevice1</code>) and declarative NixOS <code class="font-mono text-[12px] text-ink-primary">flake.nix</code> (<code class="font-mono text-[12px] text-ink-primary">packages.x86_64-linux.default</code>).
           </p>
           <div class="bg-sunken-chrome bento-control pl-3.5 pr-2 py-2 border border-outline-variant/60 flex items-center justify-between gap-3 min-w-0">
             <code id="install-cmd" tabindex="0" role="region" aria-label="Local install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto whitespace-nowrap px-1.5 py-2 rounded">git clone https://github.com/buguj23/LumaCinema.git &amp;&amp; cd LumaCinema &amp;&amp; ./scripts/install-local.sh</code>
@@ -218,11 +218,11 @@
         <div class="lg:col-span-5 min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between">
           <div>
             <div class="flex items-center justify-between gap-3 mb-4">
-              <span class="px-2.5 py-1 rounded-full bg-surface-container-high border border-outline-variant/40 text-ink-secondary font-mono text-[11px]">Track 2 · Secondary Portable</span>
+              <span class="px-2.5 py-1 rounded-full bg-surface-container-high border border-outline-variant/40 text-ink-secondary font-mono text-[11px]">Universal Deliverable</span>
             </div>
-            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">Flatpak KDE 6.12 + AppImage</h3>
+            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">Flatpak KDE 6.12</h3>
             <p class="text-ink-secondary mb-6 leading-relaxed">
-              Sandboxed Flatpak (<code class="font-mono text-[12px] text-ink-primary">codecs-extra</code> + Landlock + Secret Portal) and Portable AppImage with Ubuntu media provenance, verified <code class="font-mono text-[12px] text-ink-primary">LD_LIBRARY_PATH</code> <code class="font-mono text-[12px]">libmpv</code> override, matching source archives, and Qt 6.7.3 / ICU 73.2 notices.
+              Canonical <code class="font-mono text-[12px] text-ink-primary">io.github.buguj23.LumaCinema</code> sandboxed deliverable (<code class="font-mono text-[12px] text-ink-primary">LumaCinema-x86_64.flatpak</code>) with <code class="font-mono text-[12px] text-ink-primary">codecs-extra</code>, Vulkan/Wayland/PipeWire, Landlock, and <code class="font-mono text-[12px] text-ink-primary">org.freedesktop.portal.Secret</code>.
             </p>
           </div>
           <div class="pt-4 border-t border-white/10 flex items-center justify-between">
