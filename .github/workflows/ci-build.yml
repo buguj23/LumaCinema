@@ -309,11 +309,10 @@ jobs:
           test -n "$manifest"
           docker run --rm \
             -v "${PWD}:/src:ro" \
-            -w /src \
+            -w /tmp \
             ghcr.io/flathub/flatpak-builder-lint:latest \
-            flatpak-builder-lint \
-              --exceptions --user-exceptions packaging/flatpak/flathub-lint-exceptions.json \
-              manifest "$manifest"
+            --exceptions --user-exceptions /src/packaging/flatpak/flathub-lint-exceptions.json \
+            manifest "/src/$manifest"
       - name: Cache built luma-camilladsp binary (x86_64)
         id: cdsp-cache
         uses: actions/cache@v4

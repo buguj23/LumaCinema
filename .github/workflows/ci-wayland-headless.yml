@@ -88,7 +88,7 @@ jobs:
           max-size: 1G
       - name: Configure & build luma-cinema
         run: |
-          cmake --preset ci-headless -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON
+          cmake --preset ci-headless -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON -DBUILD_TESTING=OFF
           cmake --build --preset ci-headless --target luma-cinema -j"$(nproc)"
       - name: Preserve native helper SONAME chain for compositor jobs
         run: |
