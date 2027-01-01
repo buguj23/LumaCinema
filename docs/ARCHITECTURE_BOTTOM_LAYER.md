@@ -131,23 +131,13 @@ luma-cinema --self-test [--media <path>] --dump-pipeline-json <path|-> \
 
 ---
 
-## 7. GitHub Cloud Verification & Cross-Distro Packaging Matrix
+## 7. GitHub Cloud Verification & x86_64 Packaging Matrix
 
-Because local developer hardware is a single rolling distro (CachyOS/Arch, 15 GiB RAM, no Docker/Podman, no `sway`/`labwc`/`weston`/`flatpak-builder`/`appimagetool`), heavy matrix builds, headless compositor testing, sanitizers, and packaging are offloaded to 5 modular GitHub Actions workflows:
+Because local developer hardware is a single rolling distro (CachyOS/Arch, 15 GiB RAM, no Docker/Podman, no `labwc`/`weston`/`flatpak-builder`), build, headless Wayland compositor testing, and x86_64 release packaging are offloaded to 3 strictly x86_64 (`ubuntu-24.04`) GitHub Actions workflows with deadlock-free path-filtering gates:
 
-1. **`ci-fast.yml`**: Parallel `rust-hub` (`libsqlite3-dev`, `liburing-dev`, fmt/clippy/test/release), `cpp-build-test` (Qt `6.7.3` & `6.12.1`, `ccache`, `ctest`, `qmllint`), `cpp-nvof-asan` (`ENABLE_NVOF_PLUGIN=ON` + `ENABLE_SANITIZERS=ON`), `lint-static` (`test_color_math.py`, `py_compile`, `shellcheck`, `desktop-file-validate`, `appstreamcli --pedantic --no-net`), and `e2e-ubuntu-lts`.
-2. **`ci-headless-matrix.yml`**: Executes `tests/headless_matrix.py` across `xvfb-x11`, `sway` (`ubuntu-24.04`), and `labwc` / `weston` / `kwin6` / `mutter` (`fedora:42` / GHCR image) with Mesa `lavapipe`/`llvmpipe`, headless PipeWire `support.null-audio-sink`, and `dbus-run-session` mocks (`tests/dbus_mocks.py`), asserting `--self-test --dump-pipeline-json` `schemaVersion: 1` invariants against synthetic H.264/HEVC-10bit-HDR/AV1/FLAC-192kHz streams (`tests/fixtures.py`) and publishing a scorecard to `$GITHUB_STEP_SUMMARY`.
-3. **`ci-distro-matrix.yml`**: Clean container builds, unit tests, `cmake --install`, and SONAME/mpv-flag audits across `debian:trixie`, `fedora:42`, and `archlinux:latest`.
-4. **`ci-packaging.yml` (ADR-002 Priority Order)**:
-   - **Track 1 (PRIMARY — Native Distro Packages)**:
-     * **Debian 13 (`trixie`) & Ubuntu 24.04 (`noble`) `.deb`**: `packaging/debian/` + `lintian` + install smoke test, with optional bundled `/usr/lib/lumacinema/luma-camilladsp` (or `/usr/libexec/lumacinema/luma-camilladsp`).
-     * **Fedora 42+ & openSUSE Tumbleweed `.rpm`**: portable `packaging/fedora/lumacinema.spec` + `rpmbuild` + `rpmlint`.
-     * **Arch / CachyOS `.pkg.tar.zst`**: `packaging/arch/PKGBUILD` + `makepkg` + `namcap` in `archlinux:latest`.
-     * **Bundled `camilladsp` companion build job**: cached Rust build of pinned `camilladsp` (`--features pipewire-backend` + ALSA) packaged into native releases without slowing fast PR CI.
-   - **Track 2 (SECONDARY — Optional Sandbox / Portable)**:
-     * **Flatpak**: `packaging/flatpak/io.github.buguj23.LumaCinema.yml` + `flatpak-builder-lint` + in-sandbox `--self-test` verifying Landlock `/app` + `$XDG_RUNTIME_DIR/doc` + Portal Secret fallback.
-     * **Portable AppImage**: `ubuntu-24.04` (glibc 2.39) + Qt `6.7.3` + `bundled-sqlite`, cross-distro smoke-tested inside `debian:trixie` & `fedora:42` containers.
-5. **`ci-images.yml`**: Weekly GHCR base image refresh (`ghcr.io/buguj23/lumacinema-ci:fedora42`) to keep PR matrix runs fast.
+1. **`ci-build.yml` (`CI Build (x86_64)`)**: Classifies changed paths in `changes` (`code`, `packaging`, `docs_site`) without workflow-level `pull_request` `paths`/`paths-ignore`. Runs `rust-hub` (`cargo fmt`, `clippy -D warnings`, `cargo test`, `bundled-sqlite`, `generate-rust-notices.py --check`, MSRV verification, release build), `native-rolling-x86_64` (Qt 6.12 `CMakePresets.json`, LGPL helper ABI check, CTest, `qmllint -M`, static/parity checks), and `flatpak-aur-nix-x86_64` (`flatpak-builder-lint`, Arch `PKGBUILD` `.pkg.tar.zst` + `check-namcap.sh` + `verify-package-compliance.py`, and `nix flake check` when `flake.nix` is present). Reports the required branch-protection check **`CI Build Gate`**, which runs fast `tests/test_site_docs_parity.py` on docs/site-only PRs.
+2. **`ci-wayland-headless.yml` (`CI Wayland Headless (x86_64)`)**: Classifies Wayland/player/test changes in `changes` without workflow-level `pull_request.paths`. Builds `luma-cinema` once (`build-wayland-x86_64`) and executes `tests/headless_matrix.py` (`--renderers auto,lavapipe`) across exactly three Wayland compositors — `weston-headless` (`weston`), `wlroots-headless` (`labwc`), and `kwin-color-management` (`kwin6`) — with Mesa `lavapipe`/`llvmpipe`, headless PipeWire `support.null-audio-sink`, and `dbus-run-session` mocks (`tests/dbus_mocks.py`), asserting `--self-test --dump-pipeline-json` `schemaVersion: 1` invariants against synthetic H.264/HEVC-10bit-HDR/AV1/FLAC-192kHz streams (`tests/fixtures.py`) and publishing a scorecard to `$GITHUB_STEP_SUMMARY`. Reports the required branch-protection check **`CI Wayland Headless Gate`**.
+3. **`ci-release.yml` (`CI Release (x86_64)`)**: Triggers strictly on `push.tags: ['v*']` and `workflow_dispatch`. Verifies tag parity against `CMakeLists.txt` and `tests/test_site_docs_parity.py`, builds and tests the x86_64 Flatpak bundle (`LumaCinema-x86_64.flatpak` + `flatpak-build-revisions.txt`), builds and verifies the x86_64 Arch AUR package (`.pkg.tar.zst` with `check-namcap.sh`, `verify-package-compliance.py`, and CamillaDSP route verification), verifies `nix build .#packages.x86_64-linux.default` when `flake.nix` exists, generates `SHA256SUMS`, attests provenance via `actions/attest-build-provenance@v2`, and publishes artifacts to GitHub Releases.
 
 ---
 
