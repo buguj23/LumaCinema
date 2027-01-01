@@ -142,7 +142,23 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+#[cfg(target_env = "gnu")]
+fn configure_glibc_allocator() {
+    // Match player/src/main.cpp baseline: cap glibc malloc arenas before spawning Tokio
+    // worker threads and return >=256 KiB allocations directly to the OS via mmap.
+    // SAFETY: glibc's mallopt is safe to invoke at startup prior to spawning worker threads.
+    unsafe {
+        let _ = libc::mallopt(libc::M_ARENA_MAX, 4);
+        let _ = libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn configure_glibc_allocator() {}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    configure_glibc_allocator();
+
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 4))
         .unwrap_or(4);

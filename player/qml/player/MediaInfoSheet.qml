@@ -2,11 +2,9 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 
-GlassIsland {
+BentoDrawerFrame {
     id: sheet
-    width: 384
-    height: Math.min(540, Math.min(parent ? Math.max(220, parent.height - 178) : 540, infoCol.implicitHeight + 36))
-    radius: 16
+    height: Math.min(540, Math.min(maxDrawerHeight, infoCol.implicitHeight + 36))
 
     onVisibleChanged: {
         if (visible) {

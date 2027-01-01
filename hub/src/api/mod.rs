@@ -231,7 +231,7 @@ fn configured_idle_timeout() -> Duration {
 }
 
 #[cfg(target_env = "gnu")]
-fn trim_glibc_heap() {
+pub(crate) fn trim_glibc_heap() {
     // SAFETY: glibc's malloc_trim(0) is thread-safe and returns freed top-level arena pages to the OS.
     unsafe {
         unsafe extern "C" {
@@ -242,7 +242,24 @@ fn trim_glibc_heap() {
 }
 
 #[cfg(not(target_env = "gnu"))]
-fn trim_glibc_heap() {}
+pub(crate) fn trim_glibc_heap() {}
+
+#[cfg(test)]
+static IDLE_RECLAIM_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+fn idle_reclaim_count() -> usize {
+    IDLE_RECLAIM_COUNT.load(Ordering::Acquire)
+}
+
+/// Reclaims idle SQLite page caches across uncontended connections and trims freed glibc heap pages.
+pub(crate) fn reclaim_idle_memory(db: &LibraryDb) -> usize {
+    let shrunk = db.shrink_memory();
+    trim_glibc_heap();
+    #[cfg(test)]
+    IDLE_RECLAIM_COUNT.fetch_add(1, Ordering::Release);
+    shrunk
+}
 
 #[derive(Clone)]
 pub struct McpRuntimeInfo {
@@ -404,7 +421,6 @@ pub async fn run_unix_rpc_server(
     let idle_timeout = configured_idle_timeout();
     let conn_cap_sem = Arc::new(Semaphore::new(max_conns));
     let active_conns = Arc::new(AtomicUsize::new(0));
-    let peak_conns = Arc::new(AtomicUsize::new(0));
     let rpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC_TASKS));
     let health_sem = Arc::new(Semaphore::new(MAX_HEALTH_RPC_TASKS));
     let slow_dialogue_sem = Arc::new(Semaphore::new(MAX_SLOW_DIALOGUE_TASKS));
@@ -423,17 +439,16 @@ pub async fn run_unix_rpc_server(
             drop(stream);
             continue;
         };
-        let cur = active_conns.fetch_add(1, Ordering::Relaxed) + 1;
-        peak_conns.fetch_max(cur, Ordering::Relaxed);
+        active_conns.fetch_add(1, Ordering::Relaxed);
 
         let db_clone = db.clone();
+        let db_reclaim = db.clone();
         let td_clone = thumb_dir.clone();
         let mcp_clone = mcp_info.clone();
         let sem_clone = rpc_sem.clone();
         let health_clone = health_sem.clone();
         let slow_clone = slow_dialogue_sem.clone();
         let active_clone = active_conns.clone();
-        let peak_clone = peak_conns.clone();
         tokio::spawn(async move {
             let _ = handle_client(
                 stream,
@@ -448,17 +463,14 @@ pub async fn run_unix_rpc_server(
             .await;
             drop(conn_permit);
             let rem = active_clone
-                .fetch_sub(1, Ordering::Relaxed)
+                .fetch_sub(1, Ordering::AcqRel)
                 .saturating_sub(1);
-            let prev_peak = peak_clone.load(Ordering::Relaxed);
-            // Once a burst of connections drains back down, return freed glibc arena pages to OS (P2-06)
-            if prev_peak >= 32
-                && rem <= prev_peak / 4
-                && peak_clone
-                    .compare_exchange(prev_peak, rem, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                trim_glibc_heap();
+            // Reclaim idle SQLite page caches and glibc heap pages once all clients drain.
+            if rem == 0 {
+                let _ = tokio::task::spawn_blocking(move || {
+                    reclaim_idle_memory(&db_reclaim);
+                })
+                .await;
             }
         });
     }
@@ -1056,6 +1068,7 @@ async fn dispatch_rpc_value(
             match tokio::task::spawn_blocking(move || {
                 let report = scanner::scan_directory(&db_c, &PathBuf::from(&folder), &td);
                 let total = db_c.item_count();
+                reclaim_idle_memory(&db_c);
                 (report, total)
             })
             .await
@@ -1657,7 +1670,9 @@ async fn dispatch_rpc_value(
             // Extract TRUE full-duration 96-slice Movie Barcode + HD cinema still frame in PARALLEL!
             let p_ref = std::path::Path::new(&path);
             let still_fut = async {
-                if !provided_still.is_empty() && Path::new(&provided_still).is_file() {
+                if !provided_still.is_empty()
+                    && scanner::is_regular_file_async(Path::new(&provided_still)).await
+                {
                     // Persist a permanent copy inside thumb_dir so forge cache cleanup never deletes a forged ticket's still
                     let dst = thumb_dir.join(format!(
                         "ticket_forged_{}.jpg",
@@ -1688,7 +1703,9 @@ async fn dispatch_rpc_value(
                 tokio::join!(scanner::extract_real_movie_barcode_async(p_ref), still_fut);
 
             // Precompute ticket accent color in-process (<1 ms, zero ffmpeg subprocess!) so Qt UI never decodes JPEG on GUI thread!
-            let ticket_accent = if !still_path.is_empty() && Path::new(&still_path).is_file() {
+            let ticket_accent = if !still_path.is_empty()
+                && scanner::is_regular_file_async(Path::new(&still_path)).await
+            {
                 scanner::extract_still_accent_hex(Path::new(&still_path))
                     .await
                     .unwrap_or_else(|| {
@@ -1710,7 +1727,7 @@ async fn dispatch_rpc_value(
                 let sd_c = scrap_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || std::fs::create_dir_all(&sd_c)).await;
                 for (idx, (ts, src_img, sub_txt)) in extra_scrapbook.into_iter().enumerate() {
-                    if !Path::new(&src_img).is_file() {
+                    if !scanner::is_regular_file_async(Path::new(&src_img)).await {
                         continue;
                     }
                     let dst = scrap_dir.join(format!(
@@ -1795,18 +1812,18 @@ async fn dispatch_rpc_value(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let still_ts = params.get("stillTimestampSec").and_then(Value::as_f64);
-            let computed_accent = match still_path
+            let computed_accent = if let Some(sp) = still_path
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                && scanner::is_regular_file_async(Path::new(sp)).await
             {
-                Some(sp) if Path::new(sp).is_file() => {
-                    scanner::extract_still_accent_hex(Path::new(sp)).await
-                }
-                _ => params
+                scanner::extract_still_accent_hex(Path::new(sp)).await
+            } else {
+                params
                     .get("accentColor")
                     .and_then(Value::as_str)
-                    .map(str::to_string),
+                    .map(str::to_string)
             };
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || {
@@ -1884,7 +1901,7 @@ async fn dispatch_rpc_value(
                     for t in &mut tickets {
                         if t.accent_color.is_empty()
                             && !t.still_path.is_empty()
-                            && Path::new(&t.still_path).is_file()
+                            && scanner::is_regular_file_async(Path::new(&t.still_path)).await
                             && let Some(hex) =
                                 scanner::extract_still_accent_hex(Path::new(&t.still_path)).await
                         {
@@ -1935,7 +1952,7 @@ async fn dispatch_rpc_value(
                 .unwrap_or(true);
             if !media_path.is_empty() {
                 let p = Path::new(&media_path);
-                let (cues, failed) = if !p.is_file() {
+                let (cues, failed) = if !scanner::is_regular_file_async(p).await {
                     (0, 1usize)
                 } else {
                     (
@@ -1998,7 +2015,7 @@ async fn dispatch_rpc_value(
                         }
                         total_scanned += 1;
                         let p = PathBuf::from(&it.path);
-                        if !p.is_file() {
+                        if !scanner::is_regular_file_async(&p).await {
                             failed_count += 1;
                             continue;
                         }
@@ -2485,6 +2502,13 @@ async fn dispatch_rpc_value(
                 match crate::media_io::stream_proxy::shared_stream_proxy().await {
                     Ok(proxy) => {
                         let released = proxy.unregister(&token).await;
+                        if released {
+                            let db_reclaim = db.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                reclaim_idle_memory(&db_reclaim);
+                            })
+                            .await;
+                        }
                         json!({ "ok": true, "released": released })
                     }
                     Err(e) => json!({ "ok": false, "released": false, "error": e }),
@@ -6230,6 +6254,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn dialogue_index_rejects_directory_and_missing_file_on_two_thread_runtime() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "luma_dialogue_index_async_{}_{nanos}",
+            std::process::id()
+        ));
+        let subdir = base.join("media_dir");
+        let missing = base.join("missing.mkv");
+        let valid_film = base.join("ValidFilm.mkv");
+        let valid_srt = base.join("ValidFilm.en.srt");
+        let thumb_dir = base.join("thumbs");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(&valid_film, b"dummy").unwrap();
+        std::fs::write(
+            &valid_srt,
+            "1\n00:00:01,000 --> 00:00:03,000\nHello from async dialogue index.\n",
+        )
+        .unwrap();
+
+        let db_path = base.join("library.db");
+        let db = LibraryDb::open(&db_path).unwrap();
+        let mcp = test_mcp_info();
+
+        // Insert a directory, a missing file, and a valid regular file into the DB for bulk indexing
+        let make_item = |p: &Path, title: &str| crate::db::MediaItem {
+            path: p.to_string_lossy().to_string(),
+            title: title.to_string(),
+            container: "mkv".to_string(),
+            size_bytes: 128,
+            folder_root: base.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        db.batch_sync_folder(
+            &base.to_string_lossy(),
+            &[
+                make_item(&subdir, "Directory Row"),
+                make_item(&missing, "Missing Row"),
+                make_item(&valid_film, "Valid Film"),
+            ],
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Single-file mode must reject directories (unlike try_exists!) and missing files
+            let dir_resp = dispatch_rpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "dialogue.index",
+                    "params": { "mediaPath": subdir.to_string_lossy(), "allowEmbedded": false }
+                })
+                .to_string(),
+                &db,
+                &thumb_dir,
+                &mcp,
+            )
+            .await;
+            assert_eq!(dir_resp["result"]["ok"], true);
+            assert_eq!(dir_resp["result"]["failed"], 1);
+            assert_eq!(dir_resp["result"]["indexed"], 0);
+            assert_eq!(dir_resp["result"]["indexedCues"], 0);
+
+            let missing_resp = dispatch_rpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "dialogue.index",
+                    "params": { "mediaPath": missing.to_string_lossy(), "allowEmbedded": false }
+                })
+                .to_string(),
+                &db,
+                &thumb_dir,
+                &mcp,
+            )
+            .await;
+            assert_eq!(missing_resp["result"]["ok"], true);
+            assert_eq!(missing_resp["result"]["failed"], 1);
+            assert_eq!(missing_resp["result"]["indexed"], 0);
+
+            // Bulk mode must count directory + missing as failed (2) and index the valid file (1)
+            let bulk_resp = dispatch_rpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "dialogue.index",
+                    "params": { "allowEmbedded": false }
+                })
+                .to_string(),
+                &db,
+                &thumb_dir,
+                &mcp,
+            )
+            .await;
+            assert_eq!(bulk_resp["result"]["ok"], true);
+            assert_eq!(bulk_resp["result"]["totalScanned"], 3);
+            assert_eq!(bulk_resp["result"]["failed"], 2);
+            assert_eq!(bulk_resp["result"]["indexed"], 1);
+            assert_eq!(bulk_resp["result"]["indexedCues"], 1);
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn rpc_include_total_false_omits_total_for_library_and_history() {
         let base = std::env::temp_dir().join(format!(
@@ -6410,6 +6548,92 @@ mod tests {
         assert_eq!(ok_resp["result"]["depthLimitedDirs"], 0);
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn idle_reclamation_runs_after_single_client_drain_and_library_scan() {
+        let base = std::env::temp_dir().join(format!(
+            "luma_idle_reclaim_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let media_dir = base.join("media");
+        let thumb_dir = base.join("thumbs");
+        let sock_dir = base.join("run");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        let db = LibraryDb::open(&base.join("library.db")).unwrap();
+        let mcp = McpRuntimeInfo {
+            endpoint: String::new(),
+            token_path: String::new(),
+            token: String::new(),
+            read_only: Arc::new(AtomicBool::new(false)),
+        };
+
+        // 1. Completed library.scan triggers post-work reclamation
+        let before_scan = idle_reclaim_count();
+        let scan_resp = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "library.scan",
+                "params": { "path": media_dir.to_string_lossy() }
+            })
+            .to_string(),
+            &db,
+            &thumb_dir,
+            &mcp,
+        )
+        .await;
+        assert_eq!(scan_resp["result"]["ok"], true);
+        assert!(
+            idle_reclaim_count() > before_scan,
+            "completed library.scan must trigger idle memory reclamation"
+        );
+
+        // 2. Single-client Unix RPC connection drain triggers idle reclamation without a 32-conn burst
+        let sock_path = sock_dir.join("hub.sock");
+        let srv = tokio::spawn(run_unix_rpc_server(
+            sock_path.clone(),
+            db.clone(),
+            thumb_dir.clone(),
+            mcp.clone(),
+        ));
+        let mut client = None;
+        for _ in 0..50 {
+            if let Ok(stream) = UnixStream::connect(&sock_path).await {
+                client = Some(stream);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut stream = client.expect("connect to test Unix RPC server");
+        let before_drain = idle_reclaim_count();
+        stream
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"hub.ping\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).await.unwrap();
+        assert!(resp_line.contains("\"status\":\"ok\""), "got: {resp_line}");
+        // Drop the single client connection and wait for drain reclamation
+        drop(reader);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while idle_reclaim_count() <= before_drain {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("single-client drain must trigger idle memory reclamation");
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

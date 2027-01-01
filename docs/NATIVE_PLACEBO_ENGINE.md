@@ -148,6 +148,10 @@ and the Vulkan HIL probe requires BT.2020/PQ labels on the confirmed frame.
 
 Run the Vulkan HIL probe with a readable local HDR10 file using
 `scripts/luma-hil-check.sh --check-native-hdr --native-hdr-media '/path/to/clip.mkv'`.
+Select explicit assertion modes with `--native-hdr-mode <modes>`
+(`software-fallback`, `vaapi-dmabuf`, `output-color-space`, `physical-hdr-scanout`;
+defaults to `software-fallback,output-color-space` while recording all four checks
+distinctly and keeping unverified physical HDR scanout honest).
 Omit `--native-hdr-media` to use the synthetic HDR10 fixture. The evidence
 JSON and scorecard record the input kind, and the regular HIL matrix runs with
 its synthetic fixtures in both cases.

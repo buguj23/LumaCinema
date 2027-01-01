@@ -23,7 +23,7 @@ const MAX_REGISTERED_STREAMS: usize = 64;
 const MAX_CONCURRENT_PROXY_CONNS: usize = 64;
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const MAX_KEEPALIVE_REQUESTS: usize = 512;
-const DEFAULT_STREAM_TTL: Duration = Duration::from_secs(6 * 3600);
+const DEFAULT_STREAM_TTL: Duration = Duration::from_secs(30 * 60);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -103,12 +103,19 @@ pub struct ProxyAggregateStats {
     pub pending_fetches: usize,
 }
 
+type EvictionHook = Arc<dyn Fn() + Send + Sync>;
+
+fn default_eviction_hook() -> EvictionHook {
+    Arc::new(crate::api::trim_glibc_heap)
+}
+
 pub struct MediaStreamProxy {
     port: u16,
     streams: Arc<RwLock<HashMap<String, StreamEntry>>>,
     detached_accountings: Arc<StdMutex<Vec<Arc<ChunkAccounting>>>>,
     ttl: Duration,
     memory_budget: CacheMemoryBudget,
+    on_evict: EvictionHook,
     accept_handle: tokio::task::AbortHandle,
     expiry_handle: tokio::task::AbortHandle,
     expiry_changed: Arc<Notify>,
@@ -278,6 +285,14 @@ impl MediaStreamProxy {
         ttl: Duration,
         memory_budget: CacheMemoryBudget,
     ) -> std::io::Result<Arc<Self>> {
+        Self::start_with_budget_and_hook(ttl, memory_budget, default_eviction_hook()).await
+    }
+
+    async fn start_with_budget_and_hook(
+        ttl: Duration,
+        memory_budget: CacheMemoryBudget,
+        on_evict: EvictionHook,
+    ) -> std::io::Result<Arc<Self>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let streams: Arc<RwLock<HashMap<String, StreamEntry>>> =
@@ -291,6 +306,7 @@ impl MediaStreamProxy {
             Arc::clone(&detached_accountings),
             ttl,
             Arc::clone(&expiry_changed),
+            Arc::clone(&on_evict),
         ));
 
         let streams_bg = Arc::clone(&streams);
@@ -333,6 +349,7 @@ impl MediaStreamProxy {
             detached_accountings,
             ttl,
             memory_budget,
+            on_evict,
             accept_handle: handle.abort_handle(),
             expiry_handle: expiry_handle.abort_handle(),
             expiry_changed,
@@ -429,8 +446,13 @@ impl MediaStreamProxy {
                 );
             }
         }
+        let evicted_any = !evicted.is_empty();
         for old in evicted {
             old.cancel_all_prefetches().await;
+        }
+        if evicted_any {
+            let hook = Arc::clone(&self.on_evict);
+            let _ = tokio::task::spawn_blocking(move || hook()).await;
         }
         if !accepted {
             return Err(format!(
@@ -570,6 +592,7 @@ async fn reap_expired_streams(
     detached_accountings: Arc<StdMutex<Vec<Arc<ChunkAccounting>>>>,
     ttl: Duration,
     expiry_changed: Arc<Notify>,
+    on_evict: EvictionHook,
 ) {
     loop {
         let changed = expiry_changed.notified();
@@ -595,10 +618,15 @@ async fn reap_expired_streams(
                 true
             });
         }
+        let reaped_any = !expired.is_empty();
         for cache in expired {
             cache.cancel_all_prefetches().await;
         }
         let _ = summarize_detached_accountings(&detached_accountings);
+        if reaped_any {
+            let hook = Arc::clone(&on_evict);
+            let _ = tokio::task::spawn_blocking(move || hook()).await;
+        }
         match next_expiry {
             Some(expiry) => {
                 tokio::select! {
@@ -1563,6 +1591,54 @@ mod tests {
             .await
             .unwrap();
         assert!(proxy.unregister(&replacement.token).await);
+        up_srv.abort();
+    }
+
+    #[test]
+    fn default_stream_ttl_is_thirty_minutes() {
+        assert_eq!(DEFAULT_STREAM_TTL, Duration::from_secs(30 * 60));
+    }
+
+    #[tokio::test]
+    async fn reap_expired_streams_triggers_eviction_trim_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let payload = vec![77u8; 8192];
+        let (up_port, _, up_srv) =
+            spawn_authenticated_upstream_server(payload, "Basic YTpz", "audio/flac").await;
+        let source = Arc::new(HttpByteSource::new(
+            format!("http://127.0.0.1:{up_port}/idle.flac"),
+            &["Authorization: Basic YTpz".into()],
+            true,
+        ));
+
+        let evict_calls = Arc::new(AtomicUsize::new(0));
+        let evict_calls_cb = Arc::clone(&evict_calls);
+        let proxy = MediaStreamProxy::start_with_budget_and_hook(
+            Duration::from_millis(60),
+            CacheMemoryBudget::fixed(64 * 1024),
+            Arc::new(move || {
+                evict_calls_cb.fetch_add(1, Ordering::AcqRel);
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(evict_calls.load(Ordering::Acquire), 0);
+        let _reg = proxy
+            .register_source(source, None, Some("idle.flac"))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while evict_calls.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reap_expired_streams must invoke eviction trim hook when idle streams expire");
+
+        assert_eq!(proxy.active_stream_count().await, 0);
         up_srv.abort();
     }
 }
