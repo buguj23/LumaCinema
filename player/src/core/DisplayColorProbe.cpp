@@ -4,6 +4,8 @@
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
 #include <QDBusVariant>
 #include <QDir>
 #include <QFile>
@@ -12,8 +14,11 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaObject>
 #include <QPointF>
 #include <QScreen>
+#include <QThreadPool>
+#include <QTimer>
 #include <QWindow>
 #include <QtEndian>
 
@@ -155,16 +160,19 @@ ChromaticityTriangle triangleForNamedPrimaries(const QString &primariesName) {
     return {};
 }
 
-QVariant dbusGetProp(QDBusConnection &bus,
-                     const QString &service,
-                     const QString &path,
-                     const QString &iface,
-                     const QString &prop,
-                     int timeoutMs) {
+QDBusPendingCall asyncDbusGetProp(QDBusConnection &bus,
+                                  const QString &service,
+                                  const QString &path,
+                                  const QString &iface,
+                                  const QString &prop,
+                                  int timeoutMs) {
     QDBusMessage call = QDBusMessage::createMethodCall(
         service, path, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
     call << iface << prop;
-    const QDBusMessage reply = bus.call(call, QDBus::Block, timeoutMs);
+    return bus.asyncCall(call, timeoutMs);
+}
+
+QVariant unwrapDbusPropReply(const QDBusMessage &reply) {
     if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) return {};
     const QVariant v = reply.arguments().first();
     if (v.canConvert<QDBusVariant>()) return v.value<QDBusVariant>().variant();
@@ -196,8 +204,75 @@ QStringList extractObjectPathList(const QVariant &v) {
 
 } // namespace
 
+struct DisplayColorProbe::ColordQueryContext {
+    uint64_t gen = 0;
+    QString connector;
+    DisplayColorReport baseReport;
+    bool hasWaylandCm = false;
+    ChromaticityTriangle wlCmTri;
+    ParsedIccProfile adapterIcc;
+    int timeoutMs = 120;
+    QList<QPointer<QDBusPendingCallWatcher>> watchers;
+    QPointer<QTimer> stageTimer;
+    QStringList devPaths;
+    QStringList devIds;
+    QList<QStringList> devProfilePaths;
+    QStringList devFilenames;
+    int pendingCount = 0;
+
+    void clearWatchersAndTimer(QObject *receiver) {
+        if (stageTimer) {
+            stageTimer->stop();
+            stageTimer->disconnect(receiver);
+            stageTimer->deleteLater();
+            stageTimer = nullptr;
+        }
+        for (const auto &w : watchers) {
+            if (w) {
+                w->disconnect(receiver);
+                w->deleteLater();
+            }
+        }
+        watchers.clear();
+        pendingCount = 0;
+    }
+};
+
 DisplayColorProbe::DisplayColorProbe(QObject *parent) : QObject(parent) {
     refresh();
+}
+
+DisplayColorProbe::~DisplayColorProbe() {
+    ++m_refreshGen;
+    m_refreshInFlight = false;
+    cancelPendingColordQuery();
+}
+
+QDBusConnection DisplayColorProbe::dbusConnection() const {
+    return m_testBus.has_value() ? *m_testBus : QDBusConnection::systemBus();
+}
+
+void DisplayColorProbe::setDbusConnectionForTest(const QDBusConnection &connection) {
+    m_testBus = connection;
+}
+
+void DisplayColorProbe::clearDbusConnectionForTest() {
+    m_testBus.reset();
+}
+
+void DisplayColorProbe::setFileProbeOverrideForTest(FileProbeOverrideFn fn) {
+    m_fileProbeOverride = std::move(fn);
+}
+
+void DisplayColorProbe::setColordTimeoutMsForTest(int ms) {
+    m_colordTimeoutMs = std::clamp(ms, 20, 5000);
+}
+
+void DisplayColorProbe::cancelPendingColordQuery() {
+    if (m_colordQuery) {
+        m_colordQuery->clearWatchersAndTimer(this);
+        m_colordQuery.reset();
+    }
 }
 
 ParsedIccProfile DisplayColorProbe::parseIccFile(const QString &filePath) {
@@ -387,11 +462,182 @@ DisplayColorProbe::SessionColorGate DisplayColorProbe::evaluateSessionColorGate(
     return gate;
 }
 
-QString DisplayColorProbe::readColordIccViaDbus(const QString &connectorName, int timeoutMs) {
-    // Zero-fork direct D-Bus query to freedesktop colord (replaces blocking 700ms `colormgr` QProcess!)
-    QDBusConnection sysBus = QDBusConnection::systemBus();
-    if (!sysBus.isConnected()) return {};
+void DisplayColorProbe::startAsyncColordQuery(uint64_t gen,
+                                              const QString &connector,
+                                              const DisplayColorReport &baseReport,
+                                              bool hasWaylandCm,
+                                              const ChromaticityTriangle &wlCmTri,
+                                              const ParsedIccProfile &adapterIcc) {
+    cancelPendingColordQuery();
 
+    QDBusConnection sysBus = dbusConnection();
+    if (!sysBus.isConnected()) {
+        dispatchWorkerFileProbe(gen, connector, false, {}, baseReport, hasWaylandCm, wlCmTri, adapterIcc);
+        return;
+    }
+
+    auto ctx = std::make_unique<ColordQueryContext>();
+    ctx->gen = gen;
+    ctx->connector = connector;
+    ctx->baseReport = baseReport;
+    ctx->hasWaylandCm = hasWaylandCm;
+    ctx->wlCmTri = wlCmTri;
+    ctx->adapterIcc = adapterIcc;
+    ctx->timeoutMs = m_colordTimeoutMs;
+    m_colordQuery = std::move(ctx);
+
+    auto finishColord = [this, gen](const QStringList &candidates) {
+        if (!m_colordQuery || m_colordQuery->gen != gen || gen != m_refreshGen) {
+            return;
+        }
+        auto doneCtx = std::move(m_colordQuery);
+        doneCtx->clearWatchersAndTimer(this);
+        dispatchWorkerFileProbe(gen,
+                                doneCtx->connector,
+                                false,
+                                candidates,
+                                doneCtx->baseReport,
+                                doneCtx->hasWaylandCm,
+                                doneCtx->wlCmTri,
+                                doneCtx->adapterIcc);
+    };
+
+    auto armStageTimer = [this](int timeoutMs, std::function<void()> onTimeout) {
+        if (!m_colordQuery) return;
+        if (m_colordQuery->stageTimer) {
+            m_colordQuery->stageTimer->stop();
+            m_colordQuery->stageTimer->disconnect(this);
+            m_colordQuery->stageTimer->deleteLater();
+        }
+        auto *timer = new QTimer(this);
+        timer->setSingleShot(true);
+        timer->setInterval(timeoutMs);
+        m_colordQuery->stageTimer = timer;
+        connect(timer, &QTimer::timeout, this, [onTimeout = std::move(onTimeout)]() {
+            onTimeout();
+        });
+        timer->start();
+    };
+
+    auto startFilenameStage = [this, gen, finishColord, armStageTimer]() {
+        if (!m_colordQuery || m_colordQuery->gen != gen || gen != m_refreshGen) return;
+        auto *q = m_colordQuery.get();
+        q->clearWatchersAndTimer(this);
+
+        QList<int> activeIndices;
+        for (int i = 0; i < q->devPaths.size(); ++i) {
+            if (!q->devProfilePaths[i].isEmpty()) {
+                activeIndices.append(i);
+            }
+        }
+        if (activeIndices.isEmpty()) {
+            finishColord({});
+            return;
+        }
+
+        q->devFilenames = QStringList(q->devPaths.size());
+        q->pendingCount = activeIndices.size();
+
+        auto collectAndFinish = [this, gen, finishColord]() {
+            if (!m_colordQuery || m_colordQuery->gen != gen || gen != m_refreshGen) return;
+            const auto *qCur = m_colordQuery.get();
+            QStringList candidates;
+            for (int i = 0; i < qCur->devPaths.size(); ++i) {
+                const QString &fn = qCur->devFilenames[i];
+                if (fn.isEmpty()) continue;
+                if (!qCur->connector.isEmpty()
+                    && qCur->devIds[i].contains(qCur->connector, Qt::CaseInsensitive)) {
+                    candidates.append(fn);
+                }
+            }
+            if (qCur->devPaths.size() == 1 && !qCur->devFilenames[0].isEmpty()
+                && !candidates.contains(qCur->devFilenames[0])) {
+                candidates.append(qCur->devFilenames[0]);
+            }
+            finishColord(candidates);
+        };
+
+        armStageTimer(q->timeoutMs, collectAndFinish);
+
+        QDBusConnection bus = dbusConnection();
+        const QString svc = QStringLiteral("org.freedesktop.ColorManager");
+        for (int idx : activeIndices) {
+            auto *w = new QDBusPendingCallWatcher(
+                asyncDbusGetProp(bus, svc, q->devProfilePaths[idx].first(),
+                                 QStringLiteral("org.freedesktop.ColorManager.Profile"),
+                                 QStringLiteral("Filename"), q->timeoutMs),
+                this);
+            q->watchers.append(w);
+            connect(w, &QDBusPendingCallWatcher::finished, this, [this, gen, idx, collectAndFinish](QDBusPendingCallWatcher *watcher) {
+                if (watcher) watcher->deleteLater();
+                if (!m_colordQuery || m_colordQuery->gen != gen || gen != m_refreshGen) return;
+                if (watcher && idx < m_colordQuery->devFilenames.size()) {
+                    m_colordQuery->devFilenames[idx] = unwrapDbusPropReply(watcher->reply()).toString();
+                }
+                if (--m_colordQuery->pendingCount <= 0) {
+                    collectAndFinish();
+                }
+            });
+        }
+    };
+
+    auto startDevicePropsStage = [this, gen, finishColord, armStageTimer, startFilenameStage]() {
+        if (!m_colordQuery || m_colordQuery->gen != gen || gen != m_refreshGen) return;
+        auto *q = m_colordQuery.get();
+        q->clearWatchersAndTimer(this);
+
+        const int n = q->devPaths.size();
+        if (n == 0) {
+            finishColord({});
+            return;
+        }
+        q->devIds = QStringList(n);
+        q->devProfilePaths = QList<QStringList>(n);
+        q->pendingCount = n * 2;
+
+        armStageTimer(q->timeoutMs, startFilenameStage);
+
+        QDBusConnection bus = dbusConnection();
+        const QString svc = QStringLiteral("org.freedesktop.ColorManager");
+        // Pipeline DeviceId and Profiles property lookups across all display devices in parallel
+        for (int i = 0; i < n; ++i) {
+            auto *idWatcher = new QDBusPendingCallWatcher(
+                asyncDbusGetProp(bus, svc, q->devPaths[i],
+                                 QStringLiteral("org.freedesktop.ColorManager.Device"),
+                                 QStringLiteral("DeviceId"), q->timeoutMs),
+                this);
+            q->watchers.append(idWatcher);
+            connect(idWatcher, &QDBusPendingCallWatcher::finished, this, [this, gen, i, startFilenameStage](QDBusPendingCallWatcher *watcher) {
+                if (watcher) watcher->deleteLater();
+                if (!m_colordQuery || m_colordQuery->gen != gen || gen != m_refreshGen) return;
+                if (watcher && i < m_colordQuery->devIds.size()) {
+                    m_colordQuery->devIds[i] = unwrapDbusPropReply(watcher->reply()).toString();
+                }
+                if (--m_colordQuery->pendingCount <= 0) {
+                    startFilenameStage();
+                }
+            });
+
+            auto *profWatcher = new QDBusPendingCallWatcher(
+                asyncDbusGetProp(bus, svc, q->devPaths[i],
+                                 QStringLiteral("org.freedesktop.ColorManager.Device"),
+                                 QStringLiteral("Profiles"), q->timeoutMs),
+                this);
+            q->watchers.append(profWatcher);
+            connect(profWatcher, &QDBusPendingCallWatcher::finished, this, [this, gen, i, startFilenameStage](QDBusPendingCallWatcher *watcher) {
+                if (watcher) watcher->deleteLater();
+                if (!m_colordQuery || m_colordQuery->gen != gen || gen != m_refreshGen) return;
+                if (watcher && i < m_colordQuery->devProfilePaths.size()) {
+                    m_colordQuery->devProfilePaths[i] = extractObjectPathList(unwrapDbusPropReply(watcher->reply()));
+                }
+                if (--m_colordQuery->pendingCount <= 0) {
+                    startFilenameStage();
+                }
+            });
+        }
+    };
+
+    // Stage 1: Async NameHasOwner("org.freedesktop.ColorManager")
     const QString svc = QStringLiteral("org.freedesktop.ColorManager");
     QDBusMessage hasOwner = QDBusMessage::createMethodCall(
         QStringLiteral("org.freedesktop.DBus"),
@@ -399,43 +645,48 @@ QString DisplayColorProbe::readColordIccViaDbus(const QString &connectorName, in
         QStringLiteral("org.freedesktop.DBus"),
         QStringLiteral("NameHasOwner"));
     hasOwner << svc;
-    const QDBusMessage ownerRep = sysBus.call(hasOwner, QDBus::Block, timeoutMs);
-    if (ownerRep.type() != QDBusMessage::ReplyMessage || ownerRep.arguments().isEmpty()
-        || !ownerRep.arguments().first().toBool()) {
-        return {};
-    }
 
-    QDBusMessage getDevs = QDBusMessage::createMethodCall(
-        svc, QStringLiteral("/org/freedesktop/ColorManager"), svc, QStringLiteral("GetDevicesByKind"));
-    getDevs << QStringLiteral("display");
-    const QDBusMessage devsRep = sysBus.call(getDevs, QDBus::Block, timeoutMs);
-    if (devsRep.type() != QDBusMessage::ReplyMessage || devsRep.arguments().isEmpty()) {
-        return {};
-    }
+    armStageTimer(m_colordQuery->timeoutMs, [finishColord]() { finishColord({}); });
 
-    const QStringList devPaths = extractObjectPathList(devsRep.arguments().first());
-    QString fallbackIcc;
-    for (const QString &devPath : devPaths) {
-        const QString devId = dbusGetProp(sysBus, svc, devPath,
-                                          QStringLiteral("org.freedesktop.ColorManager.Device"),
-                                          QStringLiteral("DeviceId"), timeoutMs).toString();
-        const QStringList profPaths = extractObjectPathList(
-            dbusGetProp(sysBus, svc, devPath,
-                        QStringLiteral("org.freedesktop.ColorManager.Device"),
-                        QStringLiteral("Profiles"), timeoutMs));
-        if (profPaths.isEmpty()) continue;
+    auto *ownerWatcher = new QDBusPendingCallWatcher(sysBus.asyncCall(hasOwner, m_colordQuery->timeoutMs), this);
+    m_colordQuery->watchers.append(ownerWatcher);
+    connect(ownerWatcher, &QDBusPendingCallWatcher::finished, this,
+            [this, gen, svc, finishColord, armStageTimer, startDevicePropsStage](QDBusPendingCallWatcher *watcher) {
+                if (watcher) watcher->deleteLater();
+                if (!m_colordQuery || m_colordQuery->gen != gen || gen != m_refreshGen) return;
+                const QDBusMessage rep = watcher ? watcher->reply() : QDBusMessage();
+                const bool owned = (rep.type() == QDBusMessage::ReplyMessage
+                                    && !rep.arguments().isEmpty()
+                                    && rep.arguments().first().toBool());
+                if (!owned) {
+                    finishColord({});
+                    return;
+                }
 
-        const QString filename = dbusGetProp(sysBus, svc, profPaths.first(),
-                                             QStringLiteral("org.freedesktop.ColorManager.Profile"),
-                                             QStringLiteral("Filename"), timeoutMs).toString();
-        if (filename.isEmpty() || !QFileInfo(filename).isFile()) continue;
+                // Stage 2: Async GetDevicesByKind("display")
+                m_colordQuery->clearWatchersAndTimer(this);
+                armStageTimer(m_colordQuery->timeoutMs, [finishColord]() { finishColord({}); });
 
-        if (fallbackIcc.isEmpty()) fallbackIcc = filename;
-        if (!connectorName.isEmpty() && devId.contains(connectorName, Qt::CaseInsensitive)) {
-            return filename;
-        }
-    }
-    return (devPaths.size() == 1) ? fallbackIcc : QString();
+                QDBusConnection bus = dbusConnection();
+                QDBusMessage getDevs = QDBusMessage::createMethodCall(
+                    svc, QStringLiteral("/org/freedesktop/ColorManager"), svc, QStringLiteral("GetDevicesByKind"));
+                getDevs << QStringLiteral("display");
+
+                auto *devsWatcher = new QDBusPendingCallWatcher(bus.asyncCall(getDevs, m_colordQuery->timeoutMs), this);
+                m_colordQuery->watchers.append(devsWatcher);
+                connect(devsWatcher, &QDBusPendingCallWatcher::finished, this,
+                        [this, gen, finishColord, startDevicePropsStage](QDBusPendingCallWatcher *dw) {
+                            if (dw) dw->deleteLater();
+                            if (!m_colordQuery || m_colordQuery->gen != gen || gen != m_refreshGen) return;
+                            const QDBusMessage devsRep = dw ? dw->reply() : QDBusMessage();
+                            if (devsRep.type() != QDBusMessage::ReplyMessage || devsRep.arguments().isEmpty()) {
+                                finishColord({});
+                                return;
+                            }
+                            m_colordQuery->devPaths = extractObjectPathList(devsRep.arguments().first());
+                            startDevicePropsStage();
+                        });
+            });
 }
 
 void DisplayColorProbe::readLegacyKwinOutputConfig(const QString &connectorName,
@@ -518,7 +769,142 @@ ColorDisplayInput DisplayColorProbe::toColorDisplayInput() const {
     return in;
 }
 
+void DisplayColorProbe::finalizeReport(DisplayColorReport rep,
+                                       bool hasWaylandCm,
+                                       const ChromaticityTriangle &wlCmTri,
+                                       const ParsedIccProfile &icc,
+                                       const ChromaticityTriangle &edidTri) {
+    if (hasWaylandCm && wlCmTri.valid) {
+        rep.primaries = wlCmTri;
+        rep.sourceKind = QStringLiteral("wayland_cm_v1");
+    } else if (icc.valid) {
+        rep.primaries = icc.primaries;
+        rep.sourceKind = QStringLiteral("icc");
+    } else if (edidTri.valid) {
+        rep.primaries = edidTri;
+        rep.sourceKind = QStringLiteral("edid");
+    } else {
+        rep.primaries = kRec709;
+        rep.sourceKind = QStringLiteral("fallback");
+    }
+
+    rep.detectedGamut = classifyGamut(rep.primaries,
+                                      &rep.srgbCoveragePct,
+                                      &rep.p3CoveragePct,
+                                      &rep.adobeCoveragePct,
+                                      &rep.bt2020CoveragePct);
+    rep.detectedGamutLabel = gamutDisplayLabel(rep.detectedGamut);
+
+    m_report = std::move(rep);
+    emit profileChanged();
+}
+
+void DisplayColorProbe::dispatchWorkerFileProbe(uint64_t gen,
+                                                const QString &connector,
+                                                bool useKwinConfig,
+                                                const QStringList &colordCandidates,
+                                                const DisplayColorReport &baseReport,
+                                                bool hasWaylandCm,
+                                                const ChromaticityTriangle &wlCmTri,
+                                                const ParsedIccProfile &adapterIcc) {
+    if (gen != m_refreshGen) {
+        return;
+    }
+
+    QPointer<DisplayColorProbe> self(this);
+    const bool adapterIccValid = adapterIcc.valid;
+    const FileProbeOverrideFn overrideFn = m_fileProbeOverride;
+
+    QThreadPool::globalInstance()->start(
+        [self, gen, connector, useKwinConfig, colordCandidates, baseReport,
+         hasWaylandCm, wlCmTri, adapterIcc, adapterIccValid, overrideFn]() {
+            FileProbeResult res;
+            if (overrideFn) {
+                res = overrideFn(connector, useKwinConfig, colordCandidates);
+            } else {
+                QString activeIccPath;
+                if (useKwinConfig) {
+                    readLegacyKwinOutputConfig(connector,
+                                               &res.kwinIccPath,
+                                               &res.kwinColorSource,
+                                               &res.kwinHdr,
+                                               &res.kwinWcg);
+                    res.kwinIccExists = !res.kwinIccPath.isEmpty() && QFileInfo::exists(res.kwinIccPath);
+                    if (res.kwinIccExists) {
+                        activeIccPath = res.kwinIccPath;
+                    }
+                } else if (!adapterIccValid) {
+                    for (const QString &cand : colordCandidates) {
+                        if (!cand.isEmpty() && QFileInfo(cand).isFile()) {
+                            activeIccPath = cand;
+                            break;
+                        }
+                    }
+                }
+
+                if (!adapterIccValid && !activeIccPath.isEmpty() && QFileInfo::exists(activeIccPath)) {
+                    res.iccPath = activeIccPath;
+                    res.icc = parseIccFile(activeIccPath);
+                }
+
+                if (!adapterIccValid && !res.icc.valid) {
+                    res.edid = readDrmEdidForConnector(connector);
+                }
+            }
+
+            if (!self) {
+                return;
+            }
+            QMetaObject::invokeMethod(
+                self.data(),
+                [self, gen, baseReport, hasWaylandCm, wlCmTri, adapterIcc, useKwinConfig, res = std::move(res)]() {
+                    if (self) {
+                        self->applyWorkerProbeResult(gen, baseReport, hasWaylandCm, wlCmTri, adapterIcc, useKwinConfig, res);
+                    }
+                },
+                Qt::QueuedConnection);
+        });
+}
+
+void DisplayColorProbe::applyWorkerProbeResult(uint64_t gen,
+                                               const DisplayColorReport &baseReport,
+                                               bool hasWaylandCm,
+                                               const ChromaticityTriangle &wlCmTri,
+                                               const ParsedIccProfile &adapterIcc,
+                                               bool useKwinConfig,
+                                               const FileProbeResult &workerRes) {
+    if (gen != m_refreshGen) {
+        return;
+    }
+    m_refreshInFlight = false;
+
+    DisplayColorReport rep = baseReport;
+    ParsedIccProfile icc = adapterIcc;
+
+    if (!hasWaylandCm && useKwinConfig) {
+        rep.hdrEnabled = workerRes.kwinHdr;
+        rep.wcgEnabled = workerRes.kwinWcg;
+        const bool kwinUsesIcc = (workerRes.kwinColorSource.compare(QStringLiteral("ICC"), Qt::CaseInsensitive) == 0)
+                                 && workerRes.kwinIccExists;
+        rep.compositorManagesColor = kwinUsesIcc || workerRes.kwinHdr || workerRes.kwinWcg;
+    }
+
+    if (!icc.valid && !workerRes.iccPath.isEmpty()) {
+        icc = workerRes.icc;
+        rep.iccPath = workerRes.iccPath;
+        rep.iccDescription = !icc.description.isEmpty()
+                                 ? icc.description
+                                 : QFileInfo(workerRes.iccPath).completeBaseName();
+    }
+
+    finalizeReport(std::move(rep), hasWaylandCm, wlCmTri, icc, workerRes.edid);
+}
+
 void DisplayColorProbe::refresh() {
+    const uint64_t gen = ++m_refreshGen;
+    cancelPendingColordQuery();
+    m_refreshInFlight = false;
+
     DisplayColorReport rep;
     const bool hasGuiApp = (qobject_cast<QGuiApplication *>(QCoreApplication::instance()) != nullptr);
     const QString platform = hasGuiApp ? QGuiApplication::platformName() : QString();
@@ -535,7 +921,7 @@ void DisplayColorProbe::refresh() {
     ChromaticityTriangle wlCmTri;
     bool hasWaylandCm = false;
 
-    // 1. Primary truth: Attached IDisplayAdapter (Wayland wp_color_management_output_v1 OR X11 _ICC_PROFILE)
+    // 1. Primary truth (fast, in-memory): Attached IDisplayAdapter (Wayland wp_color_management_output_v1 OR X11 _ICC_PROFILE)
     if (m_displayAdapter) {
         const DisplayOutputMetrics m = m_displayAdapter->outputMetrics();
         if (!m.connectorName.isEmpty() && m_activeConnector.isEmpty()) {
@@ -574,60 +960,34 @@ void DisplayColorProbe::refresh() {
         }
     }
 
-    // 2. If Wayland wp_color_management_output_v1 was NOT available, check zero-fork D-Bus colord
-    //    and (on legacy KDE Plasma <6.3 Wayland only) kwinoutputconfig.json.
-    QString activeIccPath;
-    if (!hasWaylandCm) {
-        if (gate.useKwinConfig) {
-            QString kwinIcc;
-            QString kwinSource;
-            bool kwinHdr = false;
-            bool kwinWcg = false;
-            readLegacyKwinOutputConfig(connector, &kwinIcc, &kwinSource, &kwinHdr, &kwinWcg);
-            rep.hdrEnabled = kwinHdr;
-            rep.wcgEnabled = kwinWcg;
-            const bool kwinUsesIcc = (kwinSource.compare(QStringLiteral("ICC"), Qt::CaseInsensitive) == 0)
-                                     && !kwinIcc.isEmpty() && QFileInfo::exists(kwinIcc);
-            rep.compositorManagesColor = kwinUsesIcc || kwinHdr || kwinWcg;
-            if (!kwinIcc.isEmpty() && QFileInfo::exists(kwinIcc)) {
-                activeIccPath = kwinIcc;
-            }
-        } else if (!icc.valid) {
-            activeIccPath = readColordIccViaDbus(connector, 120);
-        }
+    // If Wayland wp_color_management_output_v1 or X11 _ICC_PROFILE already resolved primaries,
+    // finalize immediately on the GUI thread without touching D-Bus or filesystem I/O.
+    if ((hasWaylandCm && wlCmTri.valid) || icc.valid) {
+        finalizeReport(std::move(rep), hasWaylandCm, wlCmTri, icc, {});
+        return;
     }
 
-    if (!icc.valid && !activeIccPath.isEmpty() && QFileInfo::exists(activeIccPath)) {
-        icc = parseIccFile(activeIccPath);
-        rep.iccPath = activeIccPath;
-        rep.iccDescription = !icc.description.isEmpty() ? icc.description : QFileInfo(activeIccPath).completeBaseName();
-    }
+    // Publish immediate metadata (e.g. connectorName) so synchronous readers see current screen immediately
+    // while async colord D-Bus / QThreadPool file reads resolve primaries in the background.
+    DisplayColorReport provisional = rep;
+    provisional.primaries = kRec709;
+    provisional.sourceKind = QStringLiteral("fallback");
+    provisional.detectedGamut = classifyGamut(provisional.primaries,
+                                              &provisional.srgbCoveragePct,
+                                              &provisional.p3CoveragePct,
+                                              &provisional.adobeCoveragePct,
+                                              &provisional.bt2020CoveragePct);
+    provisional.detectedGamutLabel = gamutDisplayLabel(provisional.detectedGamut);
+    m_report = std::move(provisional);
 
-    const ChromaticityTriangle edidTri = readDrmEdidForConnector(connector);
-
-    if (hasWaylandCm && wlCmTri.valid) {
-        rep.primaries = wlCmTri;
-        rep.sourceKind = QStringLiteral("wayland_cm_v1");
-    } else if (icc.valid) {
-        rep.primaries = icc.primaries;
-        rep.sourceKind = QStringLiteral("icc");
-    } else if (edidTri.valid) {
-        rep.primaries = edidTri;
-        rep.sourceKind = QStringLiteral("edid");
+    m_refreshInFlight = true;
+    if (!hasWaylandCm && gate.useKwinConfig) {
+        dispatchWorkerFileProbe(gen, connector, true, {}, rep, hasWaylandCm, wlCmTri, icc);
+    } else if (!hasWaylandCm) {
+        startAsyncColordQuery(gen, connector, rep, hasWaylandCm, wlCmTri, icc);
     } else {
-        rep.primaries = kRec709;
-        rep.sourceKind = QStringLiteral("fallback");
+        dispatchWorkerFileProbe(gen, connector, false, {}, rep, hasWaylandCm, wlCmTri, icc);
     }
-
-    rep.detectedGamut = classifyGamut(rep.primaries,
-                                      &rep.srgbCoveragePct,
-                                      &rep.p3CoveragePct,
-                                      &rep.adobeCoveragePct,
-                                      &rep.bt2020CoveragePct);
-    rep.detectedGamutLabel = gamutDisplayLabel(rep.detectedGamut);
-
-    m_report = rep;
-    emit profileChanged();
 }
 
 QString DisplayColorProbe::summaryTag() const {

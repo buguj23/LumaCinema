@@ -4,10 +4,16 @@
 #include "display/IDisplayAdapter.hpp"
 #include "video/ColorPipelineController.hpp"
 
+#include <QDBusConnection>
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QStringList>
 #include <QVariantMap>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
 
 class QScreen;
 class QWindow;
@@ -80,6 +86,7 @@ class DisplayColorProbe : public QObject {
 public:
     LUMA_QML_SINGLETON_INSTANCE(DisplayColorProbe)
     explicit DisplayColorProbe(QObject *parent);
+    ~DisplayColorProbe() override;
 
     // Pure testable static parsers & gamut geometry math
     static ParsedIccProfile parseIccFile(const QString &filePath);
@@ -130,21 +137,79 @@ public:
     QVariantMap telemetry() const;
     const DisplayColorReport &report() const { return m_report; }
 
+    struct FileProbeResult {
+        QString kwinIccPath;
+        QString kwinColorSource;
+        bool kwinHdr = false;
+        bool kwinWcg = false;
+        bool kwinIccExists = false;
+        QString iccPath;
+        ParsedIccProfile icc;
+        ChromaticityTriangle edid;
+    };
+    using FileProbeOverrideFn = std::function<FileProbeResult(const QString &connector,
+                                                              bool useKwinConfig,
+                                                              const QStringList &colordCandidates)>;
+
+    // Deterministic test hooks for async D-Bus, worker I/O, and stale-generation filtering
+    void setDbusConnectionForTest(const QDBusConnection &connection);
+    void clearDbusConnectionForTest();
+    void setFileProbeOverrideForTest(FileProbeOverrideFn fn);
+    void setColordTimeoutMsForTest(int ms);
+    uint64_t refreshGenerationForTest() const { return m_refreshGen; }
+    bool isRefreshInFlightForTest() const { return m_refreshInFlight; }
+
 signals:
     void profileChanged();
 
 private:
+    struct ColordQueryContext;
+
     static ChromaticityTriangle readDrmEdidForConnector(const QString &connectorName);
-    static QString readColordIccViaDbus(const QString &connectorName, int timeoutMs = 120);
     static void readLegacyKwinOutputConfig(const QString &connectorName,
                                            QString *iccPathOut,
                                            QString *colorProfileSourceOut,
                                            bool *hdrOut,
                                            bool *wcgOut);
 
+    QDBusConnection dbusConnection() const;
+    void cancelPendingColordQuery();
+    void startAsyncColordQuery(uint64_t gen,
+                               const QString &connector,
+                               const DisplayColorReport &baseReport,
+                               bool hasWaylandCm,
+                               const ChromaticityTriangle &wlCmTri,
+                               const ParsedIccProfile &adapterIcc);
+    void dispatchWorkerFileProbe(uint64_t gen,
+                                 const QString &connector,
+                                 bool useKwinConfig,
+                                 const QStringList &colordCandidates,
+                                 const DisplayColorReport &baseReport,
+                                 bool hasWaylandCm,
+                                 const ChromaticityTriangle &wlCmTri,
+                                 const ParsedIccProfile &adapterIcc);
+    void applyWorkerProbeResult(uint64_t gen,
+                                const DisplayColorReport &baseReport,
+                                bool hasWaylandCm,
+                                const ChromaticityTriangle &wlCmTri,
+                                const ParsedIccProfile &adapterIcc,
+                                bool useKwinConfig,
+                                const FileProbeResult &workerRes);
+    void finalizeReport(DisplayColorReport rep,
+                        bool hasWaylandCm,
+                        const ChromaticityTriangle &wlCmTri,
+                        const ParsedIccProfile &icc,
+                        const ChromaticityTriangle &edidTri);
+
     QPointer<IDisplayAdapter> m_displayAdapter;
     DisplayColorReport m_report;
     QString m_activeConnector;
+    uint64_t m_refreshGen = 0;
+    bool m_refreshInFlight = false;
+    int m_colordTimeoutMs = 120;
+    std::unique_ptr<ColordQueryContext> m_colordQuery;
+    std::optional<QDBusConnection> m_testBus;
+    FileProbeOverrideFn m_fileProbeOverride;
 };
 
 } // namespace luma

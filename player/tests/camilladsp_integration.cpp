@@ -11,7 +11,7 @@
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     luma::CamillaDspManager manager;
-    if (!manager.probeBinary()) {
+    if (!manager.applyBinaryProbeResult(luma::CamillaDspManager::probeBinarySnapshot())) {
         QTextStream(stderr) << manager.status().lastError << Qt::endl;
         return 2;
     }

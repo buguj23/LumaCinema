@@ -127,6 +127,8 @@ public:
     void setEnabled(bool enabled);
     bool isEnabled() const { return m_enabled; }
     bool isAvailable() const { return m_status.available; }
+    bool isBinaryProbeInFlight() const { return m_probeProc != nullptr; }
+    bool hasStoppingProcesses() const { return !m_stoppingProcs.isEmpty(); }
     QString binaryPath() const { return m_status.binaryPath; }
     QString configPath() const { return m_status.configPath; }
     QString captureNodeName() const { return m_status.captureNodeName; }
@@ -182,14 +184,25 @@ public:
     void applyRouteStateForTest(const CamillaRouteState &route);
     void notifyRouteTopologyChangedForTest(const CamillaRouteState &route);
     void connectWsToPortForTest(quint16 port);
+    void attachRunningProcessForTest(QProcess *proc, const QString &configPath = QString());
     void attachStoppingProcessForTest(QProcess *proc, const QString &configPath = QString());
 
 signals:
     void statusChanged(const luma::CamillaDspStatus &status);
     void latencyChanged(double latencyMs);
     void processError(const QString &error);
+    void binaryProbeFinished(bool available);
+    void stoppingProcessesDrained();
 
 private:
+    static QString computeBinaryIdentity(const QString &binPath);
+    static CamillaBinaryProbeResult parseHelpOutput(const QString &binPath,
+                                                    const QString &identity,
+                                                    const QByteArray &stdoutData);
+    void cancelInFlightProbe();
+    void finishAsyncProbe(uint64_t gen, const CamillaBinaryProbeResult &result);
+    void onProbeTimeout(uint64_t gen);
+    void scheduleStoppingProcessCleanup(QProcess *proc, const QString &configPath, bool sendTerminate);
     static quint16 pickEphemeralLoopbackPort();
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
     void cleanupConfigFile();
@@ -229,6 +242,14 @@ private:
     };
 
     QProcess *m_proc = nullptr;
+    QProcess *m_probeProc = nullptr;
+    QTimer *m_probeTimeoutTimer = nullptr;
+    QString m_inFlightProbeIdentity;
+    QString m_inFlightProbeBinary;
+    uint64_t m_probeGen = 0;
+    bool m_pendingApplyAfterProbe = false;
+    DspConfigSnapshot m_pendingProbeDsp;
+    CamillaBackendConfig m_pendingProbeBackend;
     QList<StoppingProcess> m_stoppingProcs;
     QTcpSocket *m_ws = nullptr;
     bool m_wsHandshakeDone = false;

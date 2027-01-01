@@ -12,6 +12,7 @@
 #include <QList>
 #include <QObject>
 #include <QString>
+#include <QTimer>
 #include <cstdint>
 #include <optional>
 
@@ -99,6 +100,11 @@ private:
     std::optional<AudioDeviceDescriptor> findMatchingAlsaDevice(const AudioDeviceDescriptor &pwSink) const;
     std::optional<AudioDeviceDescriptor> findPreferredAlsaHdmiDevice() const;
     QString buildSpdifOption(AudioSessionMode mode, const StreamAudioSpec &stream) const;
+    void applyAlsaFallbackToPipeWire(AudioRoutePlan &plan, const QString &error) const;
+    void clearFailedAlsaReservation();
+    void startPendingAlsaReservation(uint64_t gen);
+    void onCamillaStoppingDrained();
+    void onAlsaAcquisitionFinished(int cardIndex, bool acquired, const QString &error);
 
     AudioCapabilitySnapshot m_caps;
     AlsaDeviceReserver m_reserver;
@@ -113,6 +119,14 @@ private:
     QString m_selectedDeviceUri = QStringLiteral("auto");
     AudioSessionMode m_requestedMode = AudioSessionMode::StandardPcm;
     AudioRoutePlan m_lastPlan;
+
+    uint64_t m_routeActivationGen = 0;
+    bool m_waitingForCamillaDrain = false;
+    bool m_waitingForAlsaAcquire = false;
+    AudioRoutePlan m_pendingAlsaPlan;
+    QTimer m_camillaDrainFallbackTimer;
+    int m_failedAlsaCardIndex = -1;
+    QString m_failedAlsaError;
 };
 
 } // namespace luma

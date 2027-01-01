@@ -202,6 +202,13 @@ CamillaDspManager::CamillaDspManager(QObject *parent)
     m_liveReloadTimer->setInterval(static_cast<int>(kPreampDebounceMs));
     connect(m_liveReloadTimer, &QTimer::timeout, this, &CamillaDspManager::flushPendingLiveReload);
 
+    m_probeTimeoutTimer = new QTimer(this);
+    m_probeTimeoutTimer->setSingleShot(true);
+    m_probeTimeoutTimer->setInterval(800);
+    connect(m_probeTimeoutTimer, &QTimer::timeout, this, [this]() {
+        onProbeTimeout(m_probeGen);
+    });
+
     m_nodePrefix = QStringLiteral("luma-camilla-%1-%2").arg(QCoreApplication::applicationPid())
         .arg(QUuid::createUuid().toString(QUuid::Id128));
     m_routeTimer = new QTimer(this);
@@ -291,13 +298,32 @@ QString CamillaDspManager::discoverBinaryPath(const QString &appDirOverride) {
     return {};
 }
 
+QString CamillaDspManager::computeBinaryIdentity(const QString &binPath) {
+    const QFileInfo info(binPath);
+    return binPath + QString::number(info.size()) + QString::number(info.lastModified().toMSecsSinceEpoch());
+}
+
+CamillaBinaryProbeResult CamillaDspManager::parseHelpOutput(const QString &binPath,
+                                                            const QString &identity,
+                                                            const QByteArray &stdoutData) {
+    CamillaBinaryProbeResult result;
+    result.identity = identity;
+    result.binaryPath = binPath;
+    const QString help = QString::fromUtf8(stdoutData);
+    result.versionString = help.section(QLatin1Char('\n'), 0, 0).trimmed();
+    result.available = help.contains(QRegularExpression(QStringLiteral("^Capture: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
+        && help.contains(QRegularExpression(QStringLiteral("^Playback: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
+        && help.contains(QRegularExpression(QStringLiteral("^Built with features: [^\r\n]*\\bwebsocket\\b"), QRegularExpression::MultilineOption));
+    result.lastError = result.available ? QString() : QStringLiteral("CamillaDSP requires PipeWire capture/playback and websocket support");
+    return result;
+}
+
 CamillaBinaryProbeResult CamillaDspManager::probeBinarySnapshot(const QString &appDirOverride,
                                                                 const QString &previousIdentity,
                                                                 bool *unchangedOut) {
     CamillaBinaryProbeResult result;
     const QString bin = discoverBinaryPath(appDirOverride);
-    const QFileInfo info(bin);
-    result.identity = bin + QString::number(info.size()) + QString::number(info.lastModified().toMSecsSinceEpoch());
+    result.identity = computeBinaryIdentity(bin);
     if (!previousIdentity.isEmpty() && result.identity == previousIdentity) {
         if (unchangedOut) *unchangedOut = true;
         return result;
@@ -310,12 +336,7 @@ CamillaBinaryProbeResult CamillaDspManager::probeBinarySnapshot(const QString &a
         QProcess process;
         process.start(bin, {QStringLiteral("--help")});
         if (process.waitForFinished(800) && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0) {
-            const QString help = QString::fromUtf8(process.readAllStandardOutput());
-            result.versionString = help.section(QLatin1Char('\n'), 0, 0).trimmed();
-            result.available = help.contains(QRegularExpression(QStringLiteral("^Capture: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
-                && help.contains(QRegularExpression(QStringLiteral("^Playback: [^\r\n]*\\bPipeWire\\b"), QRegularExpression::MultilineOption))
-                && help.contains(QRegularExpression(QStringLiteral("^Built with features: [^\r\n]*\\bwebsocket\\b"), QRegularExpression::MultilineOption));
-            result.lastError = result.available ? QString() : QStringLiteral("CamillaDSP requires PipeWire capture/playback and websocket support");
+            result = parseHelpOutput(bin, result.identity, process.readAllStandardOutput());
         } else {
             process.kill();
             process.waitForFinished(250);
@@ -338,13 +359,147 @@ bool CamillaDspManager::applyBinaryProbeResult(const CamillaBinaryProbeResult &r
     return m_status.available;
 }
 
+void CamillaDspManager::cancelInFlightProbe() {
+    ++m_probeGen;
+    if (m_probeTimeoutTimer) {
+        m_probeTimeoutTimer->stop();
+    }
+    m_inFlightProbeIdentity.clear();
+    m_inFlightProbeBinary.clear();
+    if (m_probeProc) {
+        QProcess *proc = m_probeProc;
+        m_probeProc = nullptr;
+        proc->disconnect(this);
+        if (proc->state() == QProcess::NotRunning) {
+            proc->deleteLater();
+        } else {
+            proc->kill();
+            scheduleStoppingProcessCleanup(proc, QString(), false);
+        }
+    }
+}
+
+void CamillaDspManager::finishAsyncProbe(uint64_t gen, const CamillaBinaryProbeResult &result) {
+    if (gen != m_probeGen) {
+        return;
+    }
+    if (m_probeTimeoutTimer) {
+        m_probeTimeoutTimer->stop();
+    }
+    m_inFlightProbeIdentity.clear();
+    m_inFlightProbeBinary.clear();
+    applyBinaryProbeResult(result);
+    emit binaryProbeFinished(m_status.available);
+
+    if (m_pendingApplyAfterProbe) {
+        const DspConfigSnapshot pendingDsp = m_pendingProbeDsp;
+        const CamillaBackendConfig pendingBackend = m_pendingProbeBackend;
+        m_pendingApplyAfterProbe = false;
+        if (m_status.available && m_enabled && !m_status.suspendedForBypass && !pendingDsp.bypass) {
+            applyAndStart(pendingDsp, pendingBackend);
+        }
+    }
+}
+
+void CamillaDspManager::onProbeTimeout(uint64_t gen) {
+    if (gen != m_probeGen || !m_probeProc) {
+        return;
+    }
+    const QString bin = m_inFlightProbeBinary;
+    const QString identity = m_inFlightProbeIdentity;
+    QProcess *proc = m_probeProc;
+    m_probeProc = nullptr;
+    proc->disconnect(this);
+    if (proc->state() == QProcess::NotRunning) {
+        proc->deleteLater();
+    } else {
+        proc->kill();
+        scheduleStoppingProcessCleanup(proc, QString(), false);
+    }
+
+    CamillaBinaryProbeResult result;
+    result.identity = identity;
+    result.binaryPath = bin;
+    result.available = false;
+    result.lastError = QStringLiteral("CamillaDSP capability probe failed or timed out");
+    finishAsyncProbe(gen, result);
+}
+
 bool CamillaDspManager::probeBinary(const QString &appDirOverride) {
-    bool unchanged = false;
-    const CamillaBinaryProbeResult result = probeBinarySnapshot(appDirOverride, m_probeIdentity, &unchanged);
-    if (unchanged) {
+    const QString bin = discoverBinaryPath(appDirOverride);
+    const QString identity = computeBinaryIdentity(bin);
+    if (!m_probeIdentity.isEmpty() && identity == m_probeIdentity) {
         return m_status.available;
     }
-    return applyBinaryProbeResult(result);
+    if (m_probeProc && identity == m_inFlightProbeIdentity) {
+        return m_status.available;
+    }
+
+    cancelInFlightProbe();
+
+    if (bin.isEmpty()) {
+        CamillaBinaryProbeResult result;
+        result.identity = identity;
+        result.available = false;
+        result.lastError = QStringLiteral("CamillaDSP binary not found; using in-graph DSP");
+        applyBinaryProbeResult(result);
+        emit binaryProbeFinished(false);
+        return false;
+    }
+
+    const uint64_t gen = m_probeGen;
+    m_inFlightProbeIdentity = identity;
+    m_inFlightProbeBinary = bin;
+
+    auto *proc = new QProcess(this);
+    proc->setProcessChannelMode(QProcess::SeparateChannels);
+    m_probeProc = proc;
+
+    connect(proc, &QProcess::finished, this, [this, gen, proc, bin, identity](int exitCode, QProcess::ExitStatus exitStatus) {
+        if (m_probeProc == proc) {
+            m_probeProc = nullptr;
+        }
+        const QByteArray out = proc->readAllStandardOutput();
+        proc->deleteLater();
+        if (gen != m_probeGen) {
+            return;
+        }
+        CamillaBinaryProbeResult result;
+        if (exitStatus == QProcess::NormalExit && exitCode == 0) {
+            result = parseHelpOutput(bin, identity, out);
+        } else {
+            result.identity = identity;
+            result.binaryPath = bin;
+            result.available = false;
+            result.lastError = QStringLiteral("CamillaDSP capability probe failed or timed out");
+        }
+        finishAsyncProbe(gen, result);
+    });
+
+    connect(proc, &QProcess::errorOccurred, this, [this, gen, proc, bin, identity](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart) {
+            return;
+        }
+        if (m_probeProc == proc) {
+            m_probeProc = nullptr;
+        }
+        proc->deleteLater();
+        if (gen != m_probeGen) {
+            return;
+        }
+        CamillaBinaryProbeResult result;
+        result.identity = identity;
+        result.binaryPath = bin;
+        result.available = false;
+        result.lastError = QStringLiteral("CamillaDSP capability probe failed or timed out");
+        finishAsyncProbe(gen, result);
+    });
+
+    if (m_probeTimeoutTimer) {
+        m_probeTimeoutTimer->start(800);
+    }
+    proc->start(bin, {QStringLiteral("--help")});
+    return false;
 }
 
 void CamillaDspManager::setEnabled(bool enabled) {
@@ -352,6 +507,7 @@ void CamillaDspManager::setEnabled(bool enabled) {
     m_enabled = enabled;
     m_failedYaml.clear();
     if (!m_enabled) {
+        m_pendingApplyAfterProbe = false;
         stop(false);
     } else if (!m_status.suspendedForBypass && m_hasLastConfig) {
         applyAndStart(m_lastDsp, m_lastBackend);
@@ -1003,11 +1159,17 @@ bool CamillaDspManager::applyAndStart(const DspConfigSnapshot &dsp, const Camill
     m_hasLastConfig = true;
 
     if (!m_enabled || m_status.suspendedForBypass || dsp.bypass) {
+        m_pendingApplyAfterProbe = false;
         stop(false);
         return false;
     }
 
     if (!m_status.available && !probeBinary()) {
+        if (isBinaryProbeInFlight()) {
+            m_pendingApplyAfterProbe = true;
+            m_pendingProbeDsp = dsp;
+            m_pendingProbeBackend = backend;
+        }
         emitStatus();
         return false;
     }
@@ -1286,8 +1448,10 @@ void CamillaDspManager::setBypassSuspended(bool suspended) {
     if (m_status.suspendedForBypass == suspended) return;
     m_status.suspendedForBypass = suspended;
     if (suspended) {
-        // Synchronously tear down CamillaDSP sidecar so ALSA hardware / PipeWire graph is completely free!
-        stop(true);
+        // Non-blocking teardown so the Qt GUI thread never stalls; AudioOutputArbiter
+        // coordinates exclusive ALSA acquisition once stoppingProcessesDrained() fires.
+        m_pendingApplyAfterProbe = false;
+        stop(false);
         m_status.stateString = QStringLiteral("bypassed");
         emit latencyChanged(0.0);
         emitStatus();
@@ -1442,8 +1606,21 @@ void CamillaDspManager::stop(bool waitSynchronously) {
     resetWebSocket();
 
     if (waitSynchronously) {
+        ++m_probeGen;
+        if (m_probeTimeoutTimer) {
+            m_probeTimeoutTimer->stop();
+        }
+        m_inFlightProbeIdentity.clear();
+        m_inFlightProbeBinary.clear();
+        m_pendingApplyAfterProbe = false;
+
         QList<QProcess *> toReap;
         QStringList configsToRemove;
+        if (m_probeProc) {
+            m_probeProc->disconnect(this);
+            toReap.append(m_probeProc);
+            m_probeProc = nullptr;
+        }
         if (m_proc) {
             m_proc->disconnect(this);
             toReap.append(m_proc);
@@ -1517,23 +1694,14 @@ void CamillaDspManager::stop(bool waitSynchronously) {
         const QString oldCfg = m_status.configPath;
         m_status.configPath.clear();
 
-        // Track detached stopping process so stop(true) / ~CamillaDspManager() reaps it
-        // cleanly with zero orphan processes or leaked 0600 YAML files!
-        m_stoppingProcs.append(StoppingProcess{QPointer<QProcess>(proc), oldCfg});
-        proc->terminate();
-        connect(proc, &QProcess::finished, this, [this, proc, oldCfg]() {
+        if (proc->state() == QProcess::NotRunning) {
             if (!oldCfg.isEmpty()) QFile::remove(oldCfg);
-            m_stoppingProcs.erase(
-                std::remove_if(m_stoppingProcs.begin(), m_stoppingProcs.end(),
-                               [proc](const StoppingProcess &sp) { return sp.proc == proc || sp.proc.isNull(); }),
-                m_stoppingProcs.end());
             proc->deleteLater();
-        });
-        QTimer::singleShot(900, proc, [proc]() {
-            if (proc->state() != QProcess::NotRunning) {
-                proc->kill();
-            }
-        });
+        } else {
+            // Track detached stopping process so stop(true) / ~CamillaDspManager() reaps it
+            // cleanly with zero orphan processes or leaked 0600 YAML files!
+            scheduleStoppingProcessCleanup(proc, oldCfg, true);
+        }
     } else {
         cleanupConfigFile();
     }
@@ -1855,6 +2023,38 @@ void CamillaDspManager::handleWsTextMessage(const QByteArray &msg) {
 
 void CamillaDspManager::emitStatus() {
     emit statusChanged(m_status);
+}
+
+void CamillaDspManager::scheduleStoppingProcessCleanup(QProcess *proc, const QString &configPath, bool sendTerminate) {
+    if (!proc) return;
+    m_stoppingProcs.append(StoppingProcess{QPointer<QProcess>(proc), configPath});
+    connect(proc, &QProcess::finished, this, [this, proc, configPath]() {
+        if (!configPath.isEmpty()) QFile::remove(configPath);
+        m_stoppingProcs.erase(
+            std::remove_if(m_stoppingProcs.begin(), m_stoppingProcs.end(),
+                           [proc](const StoppingProcess &sp) { return sp.proc == proc || sp.proc.isNull(); }),
+            m_stoppingProcs.end());
+        proc->deleteLater();
+        if (m_stoppingProcs.isEmpty()) {
+            emit stoppingProcessesDrained();
+        }
+    });
+    if (sendTerminate) {
+        proc->terminate();
+        QTimer::singleShot(900, proc, [proc]() {
+            if (proc->state() != QProcess::NotRunning) {
+                proc->kill();
+            }
+        });
+    }
+}
+
+void CamillaDspManager::attachRunningProcessForTest(QProcess *proc, const QString &configPath) {
+    if (!proc) return;
+    m_proc = proc;
+    m_status.configPath = configPath;
+    m_status.running = (proc->state() != QProcess::NotRunning);
+    m_status.sidecarPid = proc->processId();
 }
 
 void CamillaDspManager::attachStoppingProcessForTest(QProcess *proc, const QString &configPath) {

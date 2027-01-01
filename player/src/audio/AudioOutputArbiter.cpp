@@ -20,6 +20,15 @@ AudioOutputArbiter::AudioOutputArbiter(QObject *parent)
             this, [this](int cardIndex, int32_t /*prio*/) {
                 emit alsaDevicePreempted(cardIndex);
             });
+    connect(&m_reserver, &AlsaDeviceReserver::acquisitionFinished,
+            this, &AudioOutputArbiter::onAlsaAcquisitionFinished);
+    connect(&m_camilla, &CamillaDspManager::stoppingProcessesDrained,
+            this, &AudioOutputArbiter::onCamillaStoppingDrained);
+
+    m_camillaDrainFallbackTimer.setSingleShot(true);
+    m_camillaDrainFallbackTimer.setInterval(950);
+    connect(&m_camillaDrainFallbackTimer, &QTimer::timeout,
+            this, &AudioOutputArbiter::onCamillaStoppingDrained);
 }
 
 AudioOutputArbiter::~AudioOutputArbiter() {
@@ -29,6 +38,7 @@ AudioOutputArbiter::~AudioOutputArbiter() {
 void AudioOutputArbiter::setSandboxed(bool sandboxed, const QString &sandboxName) {
     m_sandboxed = sandboxed;
     m_sandboxName = sandboxName;
+    clearFailedAlsaReservation();
     m_reserver.setSandboxed(sandboxed);
 }
 
@@ -38,6 +48,7 @@ void AudioOutputArbiter::setMpvClientApiVersion(uint32_t packedVersion) {
 
 void AudioOutputArbiter::setCapabilities(const AudioCapabilitySnapshot &snapshot) {
     m_caps = snapshot;
+    clearFailedAlsaReservation();
     if (m_mpvApiVersion == 0 && snapshot.mpvClientApiVersion > 0) {
         m_mpvApiVersion = snapshot.mpvClientApiVersion;
     }
@@ -69,11 +80,15 @@ void AudioOutputArbiter::setSelectedDeviceUri(const QString &uriOrLegacyName) {
     const QString norm = normalizeDeviceUri(uriOrLegacyName);
     if (m_selectedDeviceUri != norm) {
         m_selectedDeviceUri = norm;
+        clearFailedAlsaReservation();
     }
 }
 
 void AudioOutputArbiter::setRequestedSessionMode(AudioSessionMode mode) {
-    m_requestedMode = mode;
+    if (m_requestedMode != mode) {
+        m_requestedMode = mode;
+        clearFailedAlsaReservation();
+    }
 }
 
 std::optional<AudioDeviceDescriptor> AudioOutputArbiter::findDeviceByUri(const QString &uri) const {
@@ -290,7 +305,101 @@ AudioRoutePlan AudioOutputArbiter::planRoute(const StreamAudioSpec &stream) cons
     return plan;
 }
 
+void AudioOutputArbiter::applyAlsaFallbackToPipeWire(AudioRoutePlan &plan, const QString &error) const {
+    if (!m_caps.pipewireAvailable) {
+        return;
+    }
+    plan.backend = AudioBackendKind::PipeWire;
+    plan.mpvAo = QStringLiteral("pipewire,pulse");
+    plan.mpvAudioDevice = QStringLiteral("auto");
+    plan.deviceUri = QStringLiteral("auto");
+    plan.mpvAudioExclusive = false;
+    plan.requiresAlsaReservation = false;
+    plan.fallbackUsed = true;
+    plan.diagnosticReason = QStringLiteral("ALSA ReserveDevice1 failed (%1); fell back to PipeWire")
+                                .arg(error.isEmpty() ? m_reserver.lastError() : error);
+}
+
+void AudioOutputArbiter::clearFailedAlsaReservation() {
+    m_failedAlsaCardIndex = -1;
+    m_failedAlsaError.clear();
+}
+
+void AudioOutputArbiter::startPendingAlsaReservation(uint64_t gen) {
+    if (gen != m_routeActivationGen) {
+        return;
+    }
+    AudioRoutePlan plan = m_pendingAlsaPlan;
+    const bool initiated = m_reserver.acquire(plan.alsaCardIndex, plan.alsaReserveDeviceName);
+    if (!initiated) {
+        const QString err = m_reserver.lastError();
+        m_failedAlsaCardIndex = plan.alsaCardIndex;
+        m_failedAlsaError = err;
+        applyAlsaFallbackToPipeWire(plan, err);
+        m_lastPlan = plan;
+        emit routeChanged(plan);
+        return;
+    }
+    if (m_reserver.state() == ReserveDeviceState::Acquired) {
+        clearFailedAlsaReservation();
+        m_lastPlan = plan;
+        emit routeChanged(plan);
+        return;
+    }
+    // Async acquisition in flight; onAlsaAcquisitionFinished will settle m_lastPlan and emit routeChanged.
+    m_waitingForAlsaAcquire = true;
+    m_lastPlan = plan;
+}
+
+void AudioOutputArbiter::onCamillaStoppingDrained() {
+    if (!m_waitingForCamillaDrain) {
+        return;
+    }
+    m_waitingForCamillaDrain = false;
+    m_camillaDrainFallbackTimer.stop();
+    startPendingAlsaReservation(m_routeActivationGen);
+}
+
+void AudioOutputArbiter::onAlsaAcquisitionFinished(int cardIndex, bool acquired, const QString &error) {
+    if (m_waitingForAlsaAcquire) {
+        if (m_pendingAlsaPlan.alsaCardIndex != cardIndex && cardIndex >= 0) {
+            return;
+        }
+        m_waitingForAlsaAcquire = false;
+        AudioRoutePlan settled = m_pendingAlsaPlan;
+        if (!acquired) {
+            m_failedAlsaCardIndex = settled.alsaCardIndex;
+            m_failedAlsaError = error.isEmpty() ? m_reserver.lastError() : error;
+            applyAlsaFallbackToPipeWire(settled, m_failedAlsaError);
+        } else {
+            clearFailedAlsaReservation();
+        }
+        m_lastPlan = settled;
+        emit routeChanged(settled);
+        return;
+    }
+
+    // Also handle async re-acquisition initiated by notifyPlaybackState(true) from ReleasedOnPause
+    if (m_lastPlan.requiresAlsaReservation && m_lastPlan.alsaCardIndex == cardIndex) {
+        AudioRoutePlan settled = m_lastPlan;
+        if (!acquired) {
+            m_failedAlsaCardIndex = settled.alsaCardIndex;
+            m_failedAlsaError = error.isEmpty() ? m_reserver.lastError() : error;
+            applyAlsaFallbackToPipeWire(settled, m_failedAlsaError);
+        } else {
+            clearFailedAlsaReservation();
+        }
+        m_lastPlan = settled;
+        emit routeChanged(settled);
+    }
+}
+
 AudioRoutePlan AudioOutputArbiter::activateRoute(const StreamAudioSpec &stream) {
+    const uint64_t gen = ++m_routeActivationGen;
+    m_waitingForCamillaDrain = false;
+    m_waitingForAlsaAcquire = false;
+    m_camillaDrainFallbackTimer.stop();
+
     AudioRoutePlan plan = planRoute(stream);
 
     // Suppress PipeWire monitor stream whenever bypassing DSP or using ALSA exclusive
@@ -330,40 +439,72 @@ AudioRoutePlan AudioOutputArbiter::activateRoute(const StreamAudioSpec &stream) 
     }
 
     if (plan.requiresAlsaReservation && plan.alsaCardIndex >= 0) {
-        if (!m_reserver.acquire(plan.alsaCardIndex, plan.alsaReserveDeviceName)) {
-            // Clean automatic fallback to PipeWire native if WirePlumber or a DAW declined release!
-            if (m_caps.pipewireAvailable) {
-                plan.backend = AudioBackendKind::PipeWire;
-                plan.mpvAo = QStringLiteral("pipewire,pulse");
-                plan.mpvAudioDevice = QStringLiteral("auto");
-                plan.deviceUri = QStringLiteral("auto");
-                plan.mpvAudioExclusive = false;
-                plan.requiresAlsaReservation = false;
-                plan.fallbackUsed = true;
-                plan.diagnosticReason = QStringLiteral("ALSA ReserveDevice1 failed (%1); fell back to PipeWire")
-                                            .arg(m_reserver.lastError());
-            }
+        // Avoid re-triggering D-Bus reservation loop when re-evaluating immediately after a fallback
+        if (m_failedAlsaCardIndex == plan.alsaCardIndex && m_caps.pipewireAvailable) {
+            applyAlsaFallbackToPipeWire(plan, m_failedAlsaError);
+            m_lastPlan = plan;
+            emit routeChanged(plan);
+            return plan;
         }
+
+        m_pendingAlsaPlan = plan;
+        if (m_camilla.hasStoppingProcesses()) {
+            // Defer ALSA ReserveDevice1 until CamillaDSP child processes exit or the 900 ms kill timer finishes
+            m_waitingForCamillaDrain = true;
+            m_camillaDrainFallbackTimer.start(950);
+            m_lastPlan = plan;
+            return plan;
+        }
+
+        const bool initiated = m_reserver.acquire(plan.alsaCardIndex, plan.alsaReserveDeviceName);
+        if (!initiated) {
+            // Clean automatic fallback to PipeWire native if sandboxed or D-Bus session bus unavailable!
+            const QString err = m_reserver.lastError();
+            m_failedAlsaCardIndex = plan.alsaCardIndex;
+            m_failedAlsaError = err;
+            applyAlsaFallbackToPipeWire(plan, err);
+            m_lastPlan = plan;
+            emit routeChanged(plan);
+            return plan;
+        }
+        if (m_reserver.state() == ReserveDeviceState::Acquiring) {
+            // Wait for async acquisitionFinished() to settle routeChanged & PipeWireController::audioConfigChanged
+            m_waitingForAlsaAcquire = true;
+            m_lastPlan = plan;
+            return plan;
+        }
+        clearFailedAlsaReservation();
     } else if (m_reserver.state() == ReserveDeviceState::Acquired
+               || m_reserver.state() == ReserveDeviceState::Acquiring
                || m_reserver.state() == ReserveDeviceState::PausedGrace
                || m_reserver.state() == ReserveDeviceState::ReleasedOnPause) {
         m_reserver.releaseNow();
     }
 
-    m_lastPlan = plan;
-    emit routeChanged(plan);
+    if (gen == m_routeActivationGen) {
+        m_lastPlan = plan;
+        emit routeChanged(plan);
+    }
     return plan;
 }
 
 void AudioOutputArbiter::notifyPlaybackState(bool playing) {
     m_meterTap.setPlaybackActive(playing);
     m_camilla.setPlaybackActive(playing);
+    if (playing) {
+        clearFailedAlsaReservation();
+    }
     if (m_lastPlan.requiresAlsaReservation) {
         m_reserver.notifyPlaybackState(playing);
     }
 }
 
 void AudioOutputArbiter::releaseExclusiveResources() {
+    ++m_routeActivationGen;
+    m_waitingForCamillaDrain = false;
+    m_waitingForAlsaAcquire = false;
+    m_camillaDrainFallbackTimer.stop();
+    clearFailedAlsaReservation();
     m_meterTap.setPlaybackActive(false);
     m_camilla.setPlaybackActive(false);
     m_camilla.stop(true);

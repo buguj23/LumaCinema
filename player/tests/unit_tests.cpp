@@ -19,10 +19,17 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusObjectPath>
+#include <QDBusPendingCall>
+#include <QDBusVariant>
+#include <QDBusVirtualObject>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -30,11 +37,14 @@
 #include <QImage>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -4752,6 +4762,727 @@ void testHubClientProgressSignalDecoupling() {
     expect(progressPatchedCount == 0, "clearHistory does not emit redundant progressPatched()");
 }
 
+struct PrivateDbusDaemon {
+    QProcess proc;
+    QString address;
+
+    bool start() {
+        const QString bin = QStandardPaths::findExecutable(QStringLiteral("dbus-daemon"));
+        if (bin.isEmpty()) return false;
+        proc.start(bin, {QStringLiteral("--session"), QStringLiteral("--nofork"), QStringLiteral("--print-address")});
+        if (!proc.waitForStarted(2000)) return false;
+        QElapsedTimer wait;
+        wait.start();
+        while (wait.elapsed() < 2000) {
+            if (proc.waitForReadyRead(100)) {
+                address = QString::fromUtf8(proc.readLine()).trimmed();
+                if (!address.isEmpty()) return true;
+            }
+        }
+        return false;
+    }
+
+    ~PrivateDbusDaemon() {
+        if (proc.state() != QProcess::NotRunning) {
+            proc.terminate();
+            if (!proc.waitForFinished(500)) {
+                proc.kill();
+                proc.waitForFinished(500);
+            }
+        }
+    }
+};
+
+class MockReservePeer final : public QDBusVirtualObject {
+public:
+    enum class Mode { Accept, Decline, Stall };
+    Mode mode = Mode::Accept;
+    QString serviceName;
+    int releaseCalls = 0;
+
+    QString introspect(const QString &) const override {
+        return QStringLiteral(
+            "<node>"
+            "  <interface name=\"org.freedesktop.ReserveDevice1\">"
+            "    <method name=\"RequestRelease\">"
+            "      <arg name=\"priority\" type=\"i\" direction=\"in\"/>"
+            "      <arg name=\"result\" type=\"b\" direction=\"out\"/>"
+            "    </method>"
+            "  </interface>"
+            "</node>");
+    }
+
+    bool handleMessage(const QDBusMessage &message, const QDBusConnection &connection) override {
+        if (message.member() != QLatin1String("RequestRelease")) {
+            return false;
+        }
+        ++releaseCalls;
+        if (mode == Mode::Stall) {
+            message.setDelayedReply(true);
+            return true;
+        }
+        if (mode == Mode::Decline) {
+            connection.send(message.createReply(false));
+            return true;
+        }
+        if (!serviceName.isEmpty()) {
+            QDBusConnection mutableConn = connection;
+            mutableConn.unregisterService(serviceName);
+        }
+        connection.send(message.createReply(true));
+        return true;
+    }
+};
+
+class MockColordService final : public QDBusVirtualObject {
+public:
+    struct DisplayEntry {
+        QString devPath;
+        QString devId;
+        QString profilePath;
+        QString filename;
+    };
+    QList<DisplayEntry> entries;
+    int getDevicesCalls = 0;
+    int propGetCalls = 0;
+
+    QString introspect(const QString &) const override {
+        return QStringLiteral("<node/>");
+    }
+
+    bool handleMessage(const QDBusMessage &message, const QDBusConnection &connection) override {
+        if (message.member() == QLatin1String("GetDevicesByKind")) {
+            ++getDevicesCalls;
+            QList<QDBusObjectPath> paths;
+            for (const auto &e : entries) {
+                paths.append(QDBusObjectPath(e.devPath));
+            }
+            connection.send(message.createReply(QVariant::fromValue(paths)));
+            return true;
+        }
+        if (message.interface() == QLatin1String("org.freedesktop.DBus.Properties")
+            && message.member() == QLatin1String("Get")
+            && message.arguments().size() >= 2) {
+            ++propGetCalls;
+            const QString iface = message.arguments().at(0).toString();
+            const QString prop = message.arguments().at(1).toString();
+            for (const auto &e : entries) {
+                if (iface == QLatin1String("org.freedesktop.ColorManager.Device")
+                    && message.path() == e.devPath) {
+                    if (prop == QLatin1String("DeviceId")) {
+                        connection.send(message.createReply(QVariant::fromValue(QDBusVariant(e.devId))));
+                        return true;
+                    }
+                    if (prop == QLatin1String("Profiles")) {
+                        QList<QDBusObjectPath> profs{QDBusObjectPath(e.profilePath)};
+                        connection.send(message.createReply(QVariant::fromValue(QDBusVariant(QVariant::fromValue(profs)))));
+                        return true;
+                    }
+                }
+                if (iface == QLatin1String("org.freedesktop.ColorManager.Profile")
+                    && message.path() == e.profilePath
+                    && prop == QLatin1String("Filename")) {
+                    connection.send(message.createReply(QVariant::fromValue(QDBusVariant(e.filename))));
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+};
+
+void testAsyncAlsaReservationAndRouteCoordination() {
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 2500) -> bool {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+        return pred();
+    };
+
+    PrivateDbusDaemon daemon;
+    expect(daemon.start(), "Private dbus-daemon started for async ALSA reservation tests");
+    if (daemon.address.isEmpty()) return;
+
+    const QString peerConnName = QStringLiteral("luma-test-alsa-peer");
+    const QString clientConnName = QStringLiteral("luma-test-alsa-client");
+    QDBusConnection peerBus = QDBusConnection::connectToBus(daemon.address, peerConnName);
+    QDBusConnection clientBus = QDBusConnection::connectToBus(daemon.address, clientConnName);
+    expect(peerBus.isConnected() && clientBus.isConnected(),
+           "Private D-Bus peer and client connections established");
+
+    const QString svc0 = AlsaDeviceReserver::serviceNameForCard(0);
+    const QString path0 = AlsaDeviceReserver::objectPathForCard(0);
+
+    // 1. Async acquisition success against yielding peer + pause/resume async re-acquisition
+    {
+        MockReservePeer peer;
+        peer.mode = MockReservePeer::Mode::Accept;
+        peer.serviceName = svc0;
+        expect(peerBus.registerVirtualObject(path0, &peer),
+               "MockReservePeer registered virtual object for Audio0");
+        expect(peerBus.registerService(svc0),
+               "MockReservePeer claimed Audio0 before handoff");
+
+        AlsaDeviceReserver reserver;
+        reserver.setDbusConnectionForTest(clientBus);
+        reserver.setPauseReleaseGraceMs(250);
+
+        int finishedCount = 0;
+        bool lastAcquired = false;
+        QObject::connect(&reserver, &AlsaDeviceReserver::acquisitionFinished, &reserver,
+                         [&](int /*card*/, bool acquired, const QString &) {
+                             ++finishedCount;
+                             lastAcquired = acquired;
+                         });
+
+        QElapsedTimer callTime;
+        callTime.start();
+        const bool started = reserver.acquire(0, QStringLiteral("hw:0"), 800);
+        const qint64 callMs = callTime.elapsed();
+        expect(started && callMs < 50 && reserver.state() == ReserveDeviceState::Acquiring,
+               "AlsaDeviceReserver::acquire() returns immediately without blocking GUI thread");
+
+        expect(waitUntil([&]() { return finishedCount == 1; }),
+               "Async AlsaDeviceReserver::acquire() completes via QDBusPendingCallWatcher");
+        expect(lastAcquired && reserver.state() == ReserveDeviceState::Acquired && peer.releaseCalls == 1,
+               "Async AlsaDeviceReserver negotiates RequestRelease and reaches Acquired state");
+
+        // Pause -> grace timeout -> ReleasedOnPause -> notifyPlaybackState(true) async re-acquisition
+        int pauseReleasedCount = 0;
+        QObject::connect(&reserver, &AlsaDeviceReserver::releaseForPauseRequested, &reserver,
+                         [&](int card) { if (card == 0) ++pauseReleasedCount; });
+        reserver.notifyPlaybackState(false);
+        expect(reserver.state() == ReserveDeviceState::PausedGrace,
+               "AlsaDeviceReserver enters PausedGrace when playback pauses");
+        expect(waitUntil([&]() { return reserver.state() == ReserveDeviceState::ReleasedOnPause; }, 1000),
+               "AlsaDeviceReserver transitions to ReleasedOnPause after pause grace timer");
+        expect(pauseReleasedCount == 1,
+               "AlsaDeviceReserver emits releaseForPauseRequested before releasing D-Bus name");
+
+        QElapsedTimer resumeCall;
+        resumeCall.start();
+        reserver.notifyPlaybackState(true);
+        const qint64 resumeMs = resumeCall.elapsed();
+        expect(resumeMs < 50 && reserver.state() == ReserveDeviceState::Acquiring,
+               "AlsaDeviceReserver::notifyPlaybackState(true) initiates non-blocking async re-acquisition");
+        expect(waitUntil([&]() { return finishedCount == 2 && reserver.state() == ReserveDeviceState::Acquired; }),
+               "AlsaDeviceReserver completes async re-acquisition on playback resume");
+
+        // Incoming RequestRelease from higher-priority client still works on GUI thread
+        int preemptedCount = 0;
+        QObject::connect(&reserver, &AlsaDeviceReserver::releasedExternally, &reserver,
+                         [&](int card, int32_t) { if (card == 0) ++preemptedCount; });
+        QDBusMessage preemptReq = QDBusMessage::createMethodCall(
+            svc0, path0, QStringLiteral("org.freedesktop.ReserveDevice1"), QStringLiteral("RequestRelease"));
+        preemptReq << static_cast<int>(AlsaDeviceReserver::kDefaultPriority + 100);
+        peerBus.asyncCall(preemptReq, 500);
+        expect(waitUntil([&]() { return preemptedCount == 1 && reserver.state() == ReserveDeviceState::Inactive; }),
+               "ReserveDevice1Adaptor on GUI thread handles incoming higher-priority RequestRelease safely");
+
+        peerBus.unregisterObject(path0);
+        peerBus.unregisterService(svc0);
+    }
+
+    // Helper capability snapshot with PipeWire + ALSA card 0
+    AudioCapabilitySnapshot caps;
+    caps.pipewireAvailable = true;
+    caps.alsaAvailable = true;
+    AudioDeviceDescriptor alsaDev;
+    alsaDev.uri = QStringLiteral("alsa/hw:0,0");
+    alsaDev.backend = AudioBackendKind::AlsaExclusive;
+    alsaDev.nodeName = QStringLiteral("hw:0,0");
+    alsaDev.alsaCardIndex = 0;
+    alsaDev.supportsExclusive = true;
+    caps.alsaDevices.append(alsaDev);
+
+    StreamAudioSpec pcmStream;
+    pcmStream.codec = QStringLiteral("flac");
+    pcmStream.sampleRateHz = 96000;
+    pcmStream.bitDepth = 24;
+    pcmStream.channels = 2;
+
+    // 2. Denial fallback to PipeWire + PipeWireController::audioConfigChanged settlement
+    {
+        MockReservePeer peer;
+        peer.mode = MockReservePeer::Mode::Decline;
+        peer.serviceName = svc0;
+        expect(peerBus.registerVirtualObject(path0, &peer) && peerBus.registerService(svc0),
+               "Declining MockReservePeer registered on private D-Bus");
+
+        PipeWireController pw(nullptr);
+        // Let the one-shot initial background capability probe finish before injecting
+        // synthetic capabilities so it cannot race and overwrite caps.pipewireAvailable.
+        bool initialProbed = false;
+        QObject::connect(&pw, &PipeWireController::capabilitiesProbed, &pw,
+                         [&]() { initialProbed = true; });
+        pw.ensureAudioSubsystemInitialized();
+        expect(waitUntil([&]() { return initialProbed; }, 3000),
+               "PipeWireController initial async probe completed before synthetic capability injection");
+        pw.outputArbiter()->reserver()->setDbusConnectionForTest(clientBus);
+        pw.outputArbiter()->setCapabilities(caps);
+        pw.setSelectedSink(QStringLiteral("alsa/hw:0,0"));
+        pw.setSessionMode(QStringLiteral("bit-perfect-pcm"));
+        pw.setCurrentStreamSpec(pcmStream);
+
+        int routeSignals = 0;
+        int configSignals = 0;
+        AudioRoutePlan settledPlan;
+        QObject::connect(pw.outputArbiter(), &AudioOutputArbiter::routeChanged, &pw,
+                         [&](const AudioRoutePlan &p) {
+                             ++routeSignals;
+                             settledPlan = p;
+                         });
+        QObject::connect(&pw, &PipeWireController::audioConfigChanged, &pw,
+                         [&]() { ++configSignals; });
+
+        QElapsedTimer actTime;
+        actTime.start();
+        pw.activateCurrentRoute();
+        expect(actTime.elapsed() < 50 && routeSignals == 0,
+               "AudioOutputArbiter::activateRoute() defers routeChanged until async ALSA reservation settles");
+
+        expect(waitUntil([&]() { return routeSignals == 1 && configSignals == 1; }),
+               "Async ALSA denial settles routeChanged and PipeWireController::audioConfigChanged");
+        expect(settledPlan.backend == AudioBackendKind::PipeWire
+                   && settledPlan.fallbackUsed
+                   && !settledPlan.requiresAlsaReservation,
+               "Async ALSA denial falls back cleanly to PipeWire native");
+
+        peerBus.unregisterObject(path0);
+        peerBus.unregisterService(svc0);
+    }
+
+    // 3. Slow/stalled D-Bus peer times out asynchronously while keeping GUI timer ticks responsive
+    {
+        MockReservePeer peer;
+        peer.mode = MockReservePeer::Mode::Stall;
+        peer.serviceName = svc0;
+        expect(peerBus.registerVirtualObject(path0, &peer) && peerBus.registerService(svc0),
+               "Stalling MockReservePeer registered on private D-Bus");
+
+        AlsaDeviceReserver reserver;
+        reserver.setDbusConnectionForTest(clientBus);
+        int finishedCount = 0;
+        bool lastAcquired = true;
+        QObject::connect(&reserver, &AlsaDeviceReserver::acquisitionFinished, &reserver,
+                         [&](int, bool acq, const QString &) {
+                             ++finishedCount;
+                             lastAcquired = acq;
+                         });
+
+        int ticks = 0;
+        qint64 maxTickGapMs = 0;
+        QElapsedTimer tickTimer;
+        tickTimer.start();
+        QTimer guiTicker;
+        guiTicker.setInterval(8);
+        QObject::connect(&guiTicker, &QTimer::timeout, &guiTicker, [&]() {
+            maxTickGapMs = std::max(maxTickGapMs, tickTimer.restart());
+            ++ticks;
+        });
+        guiTicker.start();
+
+        QElapsedTimer callTime;
+        callTime.start();
+        reserver.acquire(0, QStringLiteral("hw:0"), 200);
+        const qint64 callBlockMs = callTime.elapsed();
+        expect(callBlockMs < 20,
+               "Stalled D-Bus peer does not block AlsaDeviceReserver::acquire() on GUI thread (<20 ms)");
+        expect(waitUntil([&]() { return finishedCount == 1; }, 1200),
+               "Stalled D-Bus peer times out asynchronously via bounded timer");
+        guiTicker.stop();
+        expect(!lastAcquired && reserver.state() == ReserveDeviceState::Error && ticks >= 5 && maxTickGapMs < 80,
+               "Slow D-Bus peer timeout keeps GUI timer ticking smoothly without freezing");
+
+        peerBus.unregisterObject(path0);
+        peerBus.unregisterService(svc0);
+    }
+
+    // 4. CamillaDSP non-blocking teardown coordinated before exclusive ALSA acquisition
+    {
+        QTemporaryDir tmpDir;
+        const QString cfgPath = tmpDir.filePath(QStringLiteral("camilla-handoff.yml"));
+        QFile cfg(cfgPath);
+        expect(cfg.open(QIODevice::WriteOnly | QIODevice::Truncate), "Created temp YAML for Camilla handoff test");
+        cfg.write("devices:\n  samplerate: 48000\n");
+        cfg.close();
+
+        AudioOutputArbiter arbiter;
+        arbiter.reserver()->setDbusConnectionForTest(clientBus);
+        arbiter.setCapabilities(caps);
+        arbiter.setSelectedDeviceUri(QStringLiteral("alsa/hw:0,0"));
+        arbiter.setRequestedSessionMode(AudioSessionMode::BitPerfectPcm);
+
+        auto *child = new QProcess(arbiter.camillaDsp());
+        child->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("sleep 30")});
+        expect(child->waitForStarted(2000), "Spawned mock CamillaDSP child for bypass handoff test");
+        arbiter.camillaDsp()->attachRunningProcessForTest(child, cfgPath);
+
+        int routeSignals = 0;
+        AudioRoutePlan settled;
+        QObject::connect(&arbiter, &AudioOutputArbiter::routeChanged, &arbiter,
+                         [&](const AudioRoutePlan &p) {
+                             ++routeSignals;
+                             settled = p;
+                         });
+
+        QElapsedTimer actTime;
+        actTime.start();
+        arbiter.activateRoute(pcmStream);
+        expect(actTime.elapsed() < 50
+                   && arbiter.camillaDsp()->hasStoppingProcesses()
+                   && arbiter.reserver()->state() == ReserveDeviceState::Inactive,
+               "AudioOutputArbiter defers ALSA acquisition until non-blocking CamillaDSP teardown drains");
+
+        expect(waitUntil([&]() { return routeSignals == 1 && arbiter.reserver()->state() == ReserveDeviceState::Acquired; }, 2500),
+               "AudioOutputArbiter acquires ALSA cleanly after CamillaDSP child exits");
+        expect(!arbiter.camillaDsp()->hasStoppingProcesses()
+                   && !QFileInfo::exists(cfgPath)
+                   && settled.backend == AudioBackendKind::AlsaExclusive,
+               "CamillaDSP bypass handoff leaves zero orphaned processes and removes runtime 0600 YAML");
+    }
+
+    QDBusConnection::disconnectFromBus(clientConnName);
+    QDBusConnection::disconnectFromBus(peerConnName);
+}
+
+void testAsyncCamillaBinaryProbeAndNonBlockingBypass() {
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 2500) -> bool {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+        return pred();
+    };
+
+    const QByteArray prevBin = qgetenv("LUMA_CAMILLADSP_BIN");
+    const bool hadBin = qEnvironmentVariableIsSet("LUMA_CAMILLADSP_BIN");
+    struct EnvRestore {
+        QByteArray prev;
+        bool had;
+        ~EnvRestore() {
+            if (had) qputenv("LUMA_CAMILLADSP_BIN", prev);
+            else qunsetenv("LUMA_CAMILLADSP_BIN");
+        }
+    } restore{prevBin, hadBin};
+
+    QTemporaryDir tmpDir;
+    expect(tmpDir.isValid(), "Created temp dir for async CamillaDSP probe tests");
+
+    // 1. Async probeBinary() deduplication by binary identity + pending applyAndStart() trigger
+    {
+        const QString countFile = tmpDir.filePath(QStringLiteral("probe-count.txt"));
+        const QString mockBin = tmpDir.filePath(QStringLiteral("mock-camilladsp-ok"));
+        QFile f(mockBin);
+        expect(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "Created mock camilladsp script");
+        f.write(QStringLiteral(
+            "#!/bin/sh\n"
+            "echo x >> '%1'\n"
+            "sleep 0.08\n"
+            "if [ \"$1\" = --help ]; then\n"
+            "  printf 'CamillaDSP v4.1.0\\nBuilt with features: websocket\\nCapture: Alsa, PipeWire\\nPlayback: Alsa, PipeWire\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n").arg(countFile).toUtf8());
+        f.close();
+        f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("LUMA_CAMILLADSP_BIN", mockBin.toUtf8());
+
+        CamillaDspManager mgr;
+        mgr.setEnabled(true);
+        int probeDoneCount = 0;
+        bool probeOk = false;
+        QObject::connect(&mgr, &CamillaDspManager::binaryProbeFinished, &mgr, [&](bool avail) {
+            ++probeDoneCount;
+            probeOk = avail;
+        });
+
+        DspConfigSnapshot dsp;
+        dsp.preampDb = -2.0;
+        CamillaBackendConfig backend;
+        backend.sampleRateHz = 48000;
+
+        QElapsedTimer callTimer;
+        callTimer.start();
+        mgr.probeBinary();
+        mgr.probeBinary(); // Duplicate call for same binary identity must coalesce
+        mgr.applyAndStart(dsp, backend); // Queues pending apply while probe is in flight
+        const qint64 callMs = callTimer.elapsed();
+
+        expect(callMs < 50 && mgr.isBinaryProbeInFlight(),
+               "CamillaDspManager::probeBinary() and applyAndStart() return immediately without blocking GUI thread");
+        expect(waitUntil([&]() { return probeDoneCount == 1; }, 2000),
+               "Async CamillaDspManager::probeBinary() completes and emits binaryProbeFinished");
+        expect(probeOk && mgr.isAvailable() && !mgr.isBinaryProbeInFlight(),
+               "Async CamillaDspManager::probeBinary() reports PipeWire+websocket binary available");
+
+        QFile cf(countFile);
+        int invocations = 0;
+        if (cf.open(QIODevice::ReadOnly)) {
+            invocations = QString::fromUtf8(cf.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts).size();
+        }
+        expect(invocations == 1,
+               "CamillaDspManager::probeBinary() deduplicates concurrent in-flight probes by binary identity");
+        mgr.stop(true);
+    }
+
+    // 2. Async probeBinary() 800 ms bounded timeout with responsive GUI ticker and zero orphans
+    {
+        const QString hangBin = tmpDir.filePath(QStringLiteral("mock-camilladsp-hang"));
+        QFile f(hangBin);
+        expect(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "Created hanging mock camilladsp script");
+        f.write("#!/bin/sh\nsleep 15\n");
+        f.close();
+        f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("LUMA_CAMILLADSP_BIN", hangBin.toUtf8());
+
+        CamillaDspManager mgr;
+        int probeDoneCount = 0;
+        bool probeOk = true;
+        QObject::connect(&mgr, &CamillaDspManager::binaryProbeFinished, &mgr, [&](bool avail) {
+            ++probeDoneCount;
+            probeOk = avail;
+        });
+
+        int ticks = 0;
+        QTimer guiTicker;
+        guiTicker.setInterval(15);
+        QObject::connect(&guiTicker, &QTimer::timeout, &guiTicker, [&]() { ++ticks; });
+        guiTicker.start();
+
+        QElapsedTimer callTimer;
+        callTimer.start();
+        mgr.probeBinary();
+        expect(callTimer.elapsed() < 50 && mgr.isBinaryProbeInFlight(),
+               "Hanging binary probe returns immediately on GUI thread");
+        expect(waitUntil([&]() { return probeDoneCount == 1; }, 2000),
+               "Hanging binary probe times out asynchronously via 800 ms timer");
+        guiTicker.stop();
+        expect(!probeOk && !mgr.isAvailable() && ticks >= 10
+                   && mgr.status().lastError.contains(QStringLiteral("timed out")),
+               "Hanging binary probe fails cleanly after 800 ms while keeping GUI event loop responsive");
+        mgr.stop(true);
+    }
+
+    // 3. Non-blocking setBypassSuspended(true) returns immediately and reaps SIGTERM-ignoring child via 900 ms kill timer
+    {
+        const QString cfgPath = tmpDir.filePath(QStringLiteral("camilla-bypass.yml"));
+        QFile cfg(cfgPath);
+        expect(cfg.open(QIODevice::WriteOnly | QIODevice::Truncate), "Created temp YAML for bypass test");
+        cfg.write("devices:\n  samplerate: 48000\n");
+        cfg.close();
+
+        CamillaDspManager mgr;
+        auto *stubborn = new QProcess(&mgr);
+        stubborn->start(QStringLiteral("/bin/sh"),
+                        {QStringLiteral("-c"), QStringLiteral("trap '' TERM; echo READY; sleep 30")});
+        expect(stubborn->waitForStarted(2000) && stubborn->waitForReadyRead(2000),
+               "Spawned SIGTERM-ignoring child for non-blocking setBypassSuspended(true) test");
+        mgr.attachRunningProcessForTest(stubborn, cfgPath);
+
+        int drainedCount = 0;
+        QObject::connect(&mgr, &CamillaDspManager::stoppingProcessesDrained, &mgr,
+                         [&]() { ++drainedCount; });
+
+        QElapsedTimer callTimer;
+        callTimer.start();
+        mgr.setBypassSuspended(true);
+        const qint64 callMs = callTimer.elapsed();
+        expect(callMs < 50 && mgr.hasStoppingProcesses(),
+               "CamillaDspManager::setBypassSuspended(true) uses non-blocking stop(false) (<50 ms)");
+        expect(waitUntil([&]() { return drainedCount == 1 && !mgr.hasStoppingProcesses(); }, 2500),
+               "CamillaDspManager kills stubborn child via 900 ms timer and emits stoppingProcessesDrained");
+        expect(!QFileInfo::exists(cfgPath),
+               "CamillaDspManager removes 0600 runtime YAML file once detached child exits");
+    }
+}
+
+void testAsyncDisplayColorProbeAndStaleGeneration() {
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 2500) -> bool {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+        return pred();
+    };
+
+    // 1. Background QThreadPool file I/O + stale-generation filtering under rapid screen switches
+    {
+        DisplayColorProbe probe(nullptr);
+        // Disconnect from system bus so this subtest focuses deterministically on worker I/O + generation gating
+        probe.setDbusConnectionForTest(QDBusConnection(QStringLiteral("luma-disconnected-test-bus")));
+
+        const QThread *uiThread = QThread::currentThread();
+        struct StaleGenState {
+            std::atomic<bool> workerRanOffUiThread{false};
+            std::atomic<bool> firstEntered{false};
+            std::atomic<bool> releaseFirst{false};
+            std::atomic<bool> firstDone{false};
+        };
+        auto st = std::make_shared<StaleGenState>();
+
+        probe.setFileProbeOverrideForTest([uiThread, st](const QString &connector,
+                                                         bool /*useKwin*/,
+                                                         const QStringList & /*candidates*/) -> DisplayColorProbe::FileProbeResult {
+            st->workerRanOffUiThread.store(QThread::currentThread() != uiThread, std::memory_order_relaxed);
+            DisplayColorProbe::FileProbeResult res;
+            if (connector == QLatin1String("DP-1")) {
+                st->firstEntered.store(true, std::memory_order_release);
+                QElapsedTimer w;
+                w.start();
+                while (!st->releaseFirst.load(std::memory_order_acquire) && w.elapsed() < 2000) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                // Rec.709 primaries (stale!)
+                res.edid = ChromaticityTriangle{0.6400, 0.3300, 0.3000, 0.6000, 0.1500, 0.0600, 0.3127, 0.3290, true};
+                st->firstDone.store(true, std::memory_order_release);
+            } else if (connector == QLatin1String("HDMI-A-1")) {
+                // Display P3 primaries (latest!)
+                res.edid = ChromaticityTriangle{0.6800, 0.3200, 0.2650, 0.6900, 0.1500, 0.0600, 0.3127, 0.3290, true};
+            }
+            return res;
+        });
+
+        QElapsedTimer refreshCall;
+        refreshCall.start();
+        probe.refreshForScreenName(QStringLiteral("DP-1"));
+        expect(refreshCall.elapsed() < 50 && probe.isRefreshInFlightForTest(),
+               "DisplayColorProbe::refresh() returns immediately while worker I/O runs on QThreadPool");
+        expect(waitUntil([&]() { return st->firstEntered.load(std::memory_order_acquire); }),
+               "First DisplayColorProbe generation entered background worker");
+
+        // Rapid monitor switch to HDMI-A-1 supersedes DP-1
+        const uint64_t genBeforeSecond = probe.refreshGenerationForTest();
+        probe.refreshForScreenName(QStringLiteral("HDMI-A-1"));
+        expect(probe.refreshGenerationForTest() == genBeforeSecond + 1,
+               "DisplayColorProbe increments monotonic generation counter on each refresh()");
+
+        expect(waitUntil([&]() {
+            return !probe.isRefreshInFlightForTest()
+                && probe.connectorName() == QLatin1String("HDMI-A-1")
+                && probe.detectedGamut() == QLatin1String("display-p3");
+        }), "Newer DisplayColorProbe generation settles Display P3 profile for HDMI-A-1");
+
+        // Now release the stale DP-1 worker and ensure its completion is ignored!
+        st->releaseFirst.store(true, std::memory_order_release);
+        expect(waitUntil([&]() { return st->firstDone.load(std::memory_order_acquire); }, 2500),
+               "Stale DP-1 background worker exited cleanly");
+        QElapsedTimer settle;
+        settle.start();
+        while (settle.elapsed() < 80) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        expect(st->workerRanOffUiThread.load(std::memory_order_relaxed)
+                   && probe.connectorName() == QLatin1String("HDMI-A-1")
+                   && probe.detectedGamut() == QLatin1String("display-p3")
+                   && probe.sourceKind() == QLatin1String("edid"),
+               "DisplayColorProbe runs file I/O off GUI thread and discards stale-generation worker completions");
+    }
+
+    // 2. Pipelined async colord D-Bus query across multiple mock displays
+    {
+        PrivateDbusDaemon daemon;
+        expect(daemon.start(), "Private dbus-daemon started for async DisplayColorProbe colord test");
+        if (!daemon.address.isEmpty()) {
+            const QString srvName = QStringLiteral("luma-test-colord-srv");
+            const QString cliName = QStringLiteral("luma-test-colord-cli");
+            QDBusConnection srvBus = QDBusConnection::connectToBus(daemon.address, srvName);
+            QDBusConnection cliBus = QDBusConnection::connectToBus(daemon.address, cliName);
+
+            MockColordService colord;
+            colord.entries = {
+                {QStringLiteral("/org/freedesktop/ColorManager/devices/disp0"),
+                 QStringLiteral("xrandr-eDP-1"),
+                 QStringLiteral("/org/freedesktop/ColorManager/profiles/p0"),
+                 QStringLiteral("/tmp/mock-edp1.icc")},
+                {QStringLiteral("/org/freedesktop/ColorManager/devices/disp1"),
+                 QStringLiteral("xrandr-DP-2"),
+                 QStringLiteral("/org/freedesktop/ColorManager/profiles/p1"),
+                 QStringLiteral("/tmp/mock-dp2.icc")},
+            };
+            expect(srvBus.registerVirtualObject(QStringLiteral("/org/freedesktop/ColorManager"), &colord,
+                                                QDBusConnection::SubPath)
+                       && srvBus.registerService(QStringLiteral("org.freedesktop.ColorManager")),
+                   "Mock colord D-Bus service registered on private daemon");
+
+            DisplayColorProbe probe(nullptr);
+            probe.setDbusConnectionForTest(cliBus);
+            probe.setColordTimeoutMsForTest(250);
+
+            QStringList observedCandidates;
+            probe.setFileProbeOverrideForTest([&](const QString & /*connector*/,
+                                                  bool /*useKwin*/,
+                                                  const QStringList &candidates) -> DisplayColorProbe::FileProbeResult {
+                observedCandidates = candidates;
+                DisplayColorProbe::FileProbeResult res;
+                if (!candidates.isEmpty()) {
+                    res.iccPath = candidates.first();
+                    res.icc.valid = true;
+                    res.icc.description = QStringLiteral("Mock DP-2 P3 ICC");
+                    res.icc.primaries = ChromaticityTriangle{0.6800, 0.3200, 0.2650, 0.6900, 0.1500, 0.0600, 0.3127, 0.3290, true};
+                }
+                return res;
+            });
+
+            QElapsedTimer callTime;
+            callTime.start();
+            probe.refreshForScreenName(QStringLiteral("DP-2"));
+            expect(callTime.elapsed() < 50 && probe.isRefreshInFlightForTest(),
+                   "DisplayColorProbe async colord query returns immediately on GUI thread");
+            expect(waitUntil([&]() { return !probe.isRefreshInFlightForTest(); }, 2000),
+                   "DisplayColorProbe pipelined async colord D-Bus query completes");
+            expect(colord.getDevicesCalls == 1
+                       && colord.propGetCalls >= 6
+                       && observedCandidates.contains(QStringLiteral("/tmp/mock-dp2.icc"))
+                       && probe.sourceKind() == QLatin1String("icc")
+                       && probe.detectedGamut() == QLatin1String("display-p3"),
+                   "DisplayColorProbe pipelines colord DeviceId/Profiles/Filename lookups and selects matching display ICC");
+
+            QDBusConnection::disconnectFromBus(cliName);
+            QDBusConnection::disconnectFromBus(srvName);
+        }
+    }
+
+    // 3. Destroying DisplayColorProbe while worker is in flight is UAF-free
+    {
+        struct DestroyState {
+            std::atomic<bool> entered{false};
+            std::atomic<bool> release{false};
+            std::atomic<bool> done{false};
+        };
+        auto st = std::make_shared<DestroyState>();
+        {
+            DisplayColorProbe transient(nullptr);
+            transient.setDbusConnectionForTest(QDBusConnection(QStringLiteral("luma-disconnected-test-bus-2")));
+            transient.setFileProbeOverrideForTest([st](const QString &, bool, const QStringList &) {
+                st->entered.store(true, std::memory_order_release);
+                QElapsedTimer w;
+                w.start();
+                while (!st->release.load(std::memory_order_acquire) && w.elapsed() < 500) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                st->done.store(true, std::memory_order_release);
+                return DisplayColorProbe::FileProbeResult{};
+            });
+            transient.refreshForScreenName(QStringLiteral("eDP-1"));
+            waitUntil([&]() { return st->entered.load(std::memory_order_acquire); }, 500);
+        }
+        st->release.store(true, std::memory_order_release);
+        expect(waitUntil([&]() { return st->done.load(std::memory_order_acquire); }, 2000),
+               "In-flight DisplayColorProbe worker exited cleanly after probe destruction");
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        expect(true, "DisplayColorProbe destructor cleanly discards in-flight worker completion without UAF");
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -4794,5 +5525,8 @@ int main(int argc, char *argv[]) {
     testDirectHdrDeferredProbeNegativeCacheAndAsyncLaunch();
     testBoundedSynchronousTeardown();
     testHubClientProgressSignalDecoupling();
+    testAsyncAlsaReservationAndRouteCoordination();
+    testAsyncCamillaBinaryProbeAndNonBlockingBypass();
+    testAsyncDisplayColorProbeAndStaleGeneration();
     return g_failures == 0 ? 0 : 1;
 }

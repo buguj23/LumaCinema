@@ -27,6 +27,7 @@
 #include <QFileInfo>
 #include <QFile>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -508,7 +509,15 @@ void testAudioArbiterDspCamillaSyncAndInhibit() {
         binary.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
         qputenv("LUMA_CAMILLADSP_BIN", path.toUtf8());
         CamillaDspManager manager;
-        expect(manager.probeBinary() == (index == 0), "Camilla capability probe requires both PipeWire backends and websocket");
+        manager.probeBinary();
+        QElapsedTimer probeWait;
+        probeWait.start();
+        while (manager.isBinaryProbeInFlight() && probeWait.elapsed() < 2000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+            QThread::msleep(5);
+        }
+        expect(!manager.isBinaryProbeInFlight() && manager.isAvailable() == (index == 0),
+               "Camilla capability probe requires both PipeWire backends and websocket");
         expect(!manager.isActive(), "Executable discovery never implies a routed active DSP");
     }
     if (hadBinary) qputenv("LUMA_CAMILLADSP_BIN", previousBinary);

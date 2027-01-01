@@ -228,6 +228,7 @@ private:
     bool m_spectrumActive = false;
     bool m_audioSubsystemInitialized = false;
     bool m_initialProbeCompleted = false;
+    bool m_activatingRoute = false;
 
     std::shared_ptr<ProbeWorkerState> m_probeState;
     std::shared_ptr<SafeEmitter<PipeWireController>> m_emitter;

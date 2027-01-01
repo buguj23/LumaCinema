@@ -255,6 +255,12 @@ PipeWireController::PipeWireController(QObject *parent)
         syncDeviceListsFromArbiter();
         emit stateChanged();
     });
+    connect(&m_arbiter, &AudioOutputArbiter::routeChanged, this, [this](const AudioRoutePlan &) {
+        emit stateChanged();
+        if (!m_activatingRoute) {
+            emit audioConfigChanged();
+        }
+    });
 
     m_reconnectTimer = new QTimer(this);
     m_reconnectTimer->setSingleShot(true);
@@ -636,7 +642,10 @@ AudioRoutePlan PipeWireController::planCurrentRoute() const {
 AudioRoutePlan PipeWireController::activateCurrentRoute() {
     ensureAudioSubsystemInitialized();
     publishDspSnapshot();
+    const bool prevActivating = m_activatingRoute;
+    m_activatingRoute = true;
     const AudioRoutePlan plan = m_arbiter.activateRoute(m_streamSpec);
+    m_activatingRoute = prevActivating;
     emit stateChanged();
     return plan;
 }

@@ -3,10 +3,15 @@
 #include "audio/AudioTypes.hpp"
 
 #include <QDBusConnection>
+#include <QElapsedTimer>
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QTimer>
 #include <cstdint>
+#include <optional>
+
+class QDBusPendingCallWatcher;
 
 namespace luma {
 
@@ -45,8 +50,11 @@ public:
     static QString serviceNameForCard(int cardIndex);
     static QString objectPathForCard(int cardIndex);
 
-    // Synchronously (bounded timeout) requests release from any current holder and claims
+    // Asynchronously (bounded timeout) requests release from any current holder and claims
     // `org.freedesktop.ReserveDevice1.Audio<cardIndex>`. Safe to call repeatedly for the same card.
+    // Returns false only on immediate precondition failure (sandboxed, invalid card, no D-Bus);
+    // otherwise returns true (either already Acquired or transitioning to Acquiring with completion
+    // signaled via `acquisitionFinished`).
     bool acquire(int cardIndex, const QString &deviceName = QString(), int timeoutMs = 1200);
 
     // Releases any held reservation immediately and unregisters the D-Bus service & object.
@@ -55,23 +63,37 @@ public:
     // Drives the pause auto-release state machine:
     // - playing == false while Acquired -> PausedGrace -> after graceMs emits releaseForPauseRequested() & releases.
     // - playing == true while PausedGrace -> cancels timer and stays Acquired.
-    // - playing == true while ReleasedOnPause -> re-acquires the previously reserved card.
+    // - playing == true while ReleasedOnPause -> asynchronously re-acquires the previously reserved card.
     void notifyPlaybackState(bool playing);
 
     // Called by the D-Bus adaptor when another client calls RequestRelease(theirPriority).
     bool handleIncomingReleaseRequest(int32_t requesterPriority);
 
+    // Optional test hooks for exercising real D-Bus protocol flows against a private dbus-daemon.
+    void setDbusConnectionForTest(const QDBusConnection &connection);
+    void clearDbusConnectionForTest();
+
 signals:
     void stateChanged(luma::ReserveDeviceState state);
+    void acquisitionFinished(int cardIndex, bool acquired, const QString &error);
     // Emitted right before D-Bus release on pause timeout so the audio engine drops the ALSA PCM handle first!
     void releaseForPauseRequested(int cardIndex);
     // Emitted if a higher-priority app (e.g. JACK/DAW) preempted the card.
     void releasedExternally(int cardIndex, int32_t requesterPriority);
 
 private:
+    QDBusConnection dbusConnection() const;
     void setState(ReserveDeviceState next);
+    void cancelPendingAcquisition();
+    int remainingTimeoutMs() const;
+    void onNameHasOwnerFinished(uint64_t gen, QDBusPendingCallWatcher *watcher);
+    void onRequestReleaseFinished(uint64_t gen, QDBusPendingCallWatcher *watcher);
+    void beginClaimServiceName(uint64_t gen);
+    void onRequestNameFinished(uint64_t gen, QDBusPendingCallWatcher *watcher);
+    void onAcquireTimeout();
+    void finishAcquisitionFailure(uint64_t gen, const QString &error, ReserveDeviceState failureState);
     void onPauseGraceTimeout();
-    void unregisterDbusObjects();
+    void unregisterDbusObjects(bool synchronous = false);
 
     bool m_sandboxed = false;
     int32_t m_priority = kDefaultPriority;
@@ -83,7 +105,17 @@ private:
     QString m_registeredObjectPath;
     QString m_lastError;
     QTimer m_pauseGraceTimer;
+    QTimer m_acquireTimeoutTimer;
+    QElapsedTimer m_acquireElapsed;
+    uint64_t m_requestGen = 0;
+    int m_pendingCardIndex = -1;
+    QString m_pendingDeviceName;
+    QString m_pendingServiceName;
+    QString m_pendingObjectPath;
+    int m_acquireTimeoutMs = 1200;
+    QPointer<QDBusPendingCallWatcher> m_pendingWatcher;
     QObject *m_adaptorHost = nullptr;
+    std::optional<QDBusConnection> m_testBus;
 };
 
 } // namespace luma
