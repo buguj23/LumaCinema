@@ -1788,9 +1788,14 @@ impl LibraryDb {
             return Ok((0, 0));
         }
 
+        let claimed_backing: HashSet<&str> = items
+            .iter()
+            .filter(|i| !i.backing_path.is_empty())
+            .map(|i| i.backing_path.as_str())
+            .collect();
         let mut stale_items: Vec<(i64, String, String)> = Vec::new();
         for (id, path, updated_at) in unseen_candidates {
-            if !path_exists(Path::new(&path)) {
+            if claimed_backing.contains(path.as_str()) || !path_exists(Path::new(&path)) {
                 stale_items.push((id, path, updated_at));
             }
         }
@@ -2551,8 +2556,14 @@ impl LibraryDb {
 
     pub fn delete_media(&self, path: &str) -> rusqlite::Result<()> {
         let clean = redact_url_credentials(path);
+        if clean.is_empty() {
+            return Ok(());
+        }
         let conn = self.lock_conn();
-        conn.execute("DELETE FROM media_items WHERE path = ?1", params![&clean])?;
+        conn.execute(
+            "DELETE FROM media_items WHERE path = ?1 OR backing_path = ?1",
+            params![&clean],
+        )?;
         self.refresh_cached_item_count_with(&conn);
         Ok(())
     }

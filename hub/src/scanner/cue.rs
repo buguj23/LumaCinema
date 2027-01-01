@@ -1,4 +1,11 @@
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+
+/// Maximum CUE sheet file size accepted by `parse_cue_file` (1 MiB).
+pub const MAX_CUE_FILE_BYTES: u64 = 1024 * 1024;
+/// Maximum number of audio tracks accepted from a single CUE sheet.
+pub const MAX_CUE_TRACKS: usize = 256;
 
 /// Parsed CUE sheet metadata and audio tracks.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -168,12 +175,15 @@ pub fn parse_cue_str(content: &str) -> CueSheet {
     let mut current_file: Option<String> = None;
     let mut current_track: Option<PendingTrack> = None;
     let mut pending_tracks: Vec<PendingTrack> = Vec::new();
+    let mut seen_track_numbers: HashSet<u32> = HashSet::new();
 
-    let flush_track = |cur: &mut Option<PendingTrack>, out: &mut Vec<PendingTrack>| {
+    let mut flush_track = |cur: &mut Option<PendingTrack>, out: &mut Vec<PendingTrack>| {
         if let Some(t) = cur.take()
+            && out.len() < MAX_CUE_TRACKS
             && t.is_audio
             && t.index01.is_some()
             && !t.file.is_empty()
+            && seen_track_numbers.insert(t.number)
         {
             out.push(t);
         }
@@ -213,8 +223,22 @@ pub fn parse_cue_str(content: &str) -> CueSheet {
         }
 
         if cmd.eq_ignore_ascii_case("FILE") {
-            flush_track(&mut current_track, &mut pending_tracks);
-            current_file = parse_file_directive(rest);
+            let next_file = parse_file_directive(rest);
+            // In EAC noncompliant multi-FILE CUE sheets, `TRACK NN AUDIO` + `INDEX 00`
+            // can appear before the track's `FILE "..." WAVE` + `INDEX 01 00:00:00`.
+            // Preserve the pending track if it has not yet seen `INDEX 01`.
+            if current_track
+                .as_ref()
+                .is_some_and(|tr| tr.index01.is_none())
+            {
+                current_file = next_file;
+                if let Some(ref mut tr) = current_track {
+                    tr.file = current_file.clone().unwrap_or_default();
+                }
+            } else {
+                flush_track(&mut current_track, &mut pending_tracks);
+                current_file = next_file;
+            }
             continue;
         }
 
@@ -277,6 +301,7 @@ pub fn parse_cue_str(content: &str) -> CueSheet {
                 };
                 if let Ok(idx_num) = idx_str.parse::<u32>()
                     && idx_num == 1
+                    && tr.index01.is_none()
                     && let Some(sec) = parse_cue_timestamp(ts_str)
                 {
                     tr.index01 = Some(sec);
@@ -379,7 +404,21 @@ pub fn resolve_backing_file(cue_dir: &Path, raw_file: &str) -> Option<PathBuf> {
 /// Reads and parses a `.cue` file on disk, returning the parsed sheet and only the tracks
 /// whose backing audio files safely resolve inside the `.cue` file's parent directory.
 pub fn parse_cue_file(cue_path: &Path) -> std::io::Result<(CueSheet, Vec<ResolvedCueTrack>)> {
-    let bytes = std::fs::read(cue_path)?;
+    let file = std::fs::File::open(cue_path)?;
+    if file.metadata()?.len() > MAX_CUE_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("CUE file exceeds maximum size of {MAX_CUE_FILE_BYTES} bytes"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CUE_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CUE_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("CUE file exceeds maximum size of {MAX_CUE_FILE_BYTES} bytes"),
+        ));
+    }
     let sheet = parse_cue_bytes(&bytes);
     let Some(cue_dir) = cue_path.parent() else {
         return Ok((sheet, Vec::new()));
@@ -590,5 +629,64 @@ FILE "disc2.flac" WAVE
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cue_enforces_file_size_and_track_count_caps() {
+        let base = make_temp_dir("caps");
+        let oversized = base.join("oversized.cue");
+        let payload = vec![b'A'; (MAX_CUE_FILE_BYTES as usize) + 64];
+        std::fs::write(&oversized, payload).unwrap();
+        let err = parse_cue_file(&oversized).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Generate more than MAX_CUE_TRACKS valid audio tracks and verify the cap holds.
+        let mut big_cue = String::from("TITLE \"Huge\"\nFILE \"album.flac\" WAVE\n");
+        for i in 1..=(MAX_CUE_TRACKS + 32) {
+            let total_sec = i * 5;
+            let mm = total_sec / 60;
+            let ss = total_sec % 60;
+            big_cue.push_str(&format!(
+                "  TRACK {i:03} AUDIO\n    TITLE \"T{i}\"\n    INDEX 01 {mm:02}:{ss:02}:00\n"
+            ));
+        }
+        let sheet = parse_cue_str(&big_cue);
+        assert_eq!(sheet.tracks.len(), MAX_CUE_TRACKS);
+        assert_eq!(sheet.tracks.first().unwrap().number, 1);
+        assert_eq!(sheet.tracks.last().unwrap().number, MAX_CUE_TRACKS as u32);
+    }
+
+    #[test]
+    fn cue_handles_eac_multi_file_pregap_and_duplicate_guards() {
+        // EAC noncompliant multi-FILE pattern: TRACK 02 + INDEX 00 before FILE "02.flac" + INDEX 01
+        // Plus duplicate INDEX 01 on track 01 and duplicate TRACK 02 number.
+        let cue = r#"
+TITLE "EAC Multi-File"
+FILE "01.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "Opening"
+    INDEX 01 00:00:00
+    INDEX 01 00:45:00
+  TRACK 02 AUDIO
+    TITLE "Second Track"
+    INDEX 00 03:58:00
+FILE "02.flac" WAVE
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Duplicate Track 02 Ignored"
+    INDEX 01 01:00:00
+"#;
+        let sheet = parse_cue_str(cue);
+        assert_eq!(sheet.tracks.len(), 2);
+        assert_eq!(sheet.tracks[0].number, 1);
+        assert_eq!(sheet.tracks[0].file, "01.flac");
+        assert_eq!(sheet.tracks[0].start_sec, 0.0);
+        assert_eq!(sheet.tracks[0].end_sec, None);
+
+        assert_eq!(sheet.tracks[1].number, 2);
+        assert_eq!(sheet.tracks[1].title, "Second Track");
+        assert_eq!(sheet.tracks[1].file, "02.flac");
+        assert_eq!(sheet.tracks[1].start_sec, 0.0);
     }
 }

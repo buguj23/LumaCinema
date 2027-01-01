@@ -60,7 +60,7 @@ if [[ ${RECORD_QT_SDK_SOURCE} -eq 1 && -z "${BUNDLE_QT_DIR}" ]]; then
 fi
 
 if [[ -z "$VERSION" ]]; then
-    VERSION="$(sed -n 's/^project(LumaCinema VERSION \([0-9][0-9.]*\).*/\1/p' "${ROOT_DIR}/CMakeLists.txt" | head -n 1)"
+    VERSION="$(awk '!found && /^project\(LumaCinema VERSION [0-9][0-9.]*/ { sub(/^project\(LumaCinema VERSION /, ""); sub(/[^0-9.].*/, ""); print; found=1 }' "${ROOT_DIR}/CMakeLists.txt")"
     VERSION="${VERSION:-0.7.0}"
 fi
 

@@ -49,6 +49,13 @@ class PipeWireController : public QObject {
     Q_PROPERTY(double camillaDspLatencyMs READ camillaDspLatencyMs NOTIFY stateChanged)
     Q_PROPERTY(QString camillaDspVersion READ camillaDspVersion NOTIFY stateChanged)
     Q_PROPERTY(QString camillaDspError READ camillaDspError NOTIFY stateChanged)
+    Q_PROPERTY(bool camillaCrossoverEnabled READ camillaCrossoverEnabled WRITE setCamillaCrossoverEnabled NOTIFY stateChanged)
+    Q_PROPERTY(QString camillaCrossoverFamily READ camillaCrossoverFamily WRITE setCamillaCrossoverFamily NOTIFY stateChanged)
+    Q_PROPERTY(int camillaCrossoverOrder READ camillaCrossoverOrder WRITE setCamillaCrossoverOrder NOTIFY stateChanged)
+    Q_PROPERTY(double camillaCrossoverFreqHz READ camillaCrossoverFreqHz WRITE setCamillaCrossoverFreqHz NOTIFY stateChanged)
+    Q_PROPERTY(bool camillaDitherEnabled READ camillaDitherEnabled WRITE setCamillaDitherEnabled NOTIFY stateChanged)
+    Q_PROPERTY(QString camillaDitherType READ camillaDitherType WRITE setCamillaDitherType NOTIFY stateChanged)
+    Q_PROPERTY(int camillaDitherBits READ camillaDitherBits WRITE setCamillaDitherBits NOTIFY stateChanged)
 
     // Live PipeWire monitor telemetry (delegated to AudioMeterTap; 0% overhead when idle/hidden/bypassed)
     Q_PROPERTY(bool spectrumEnabled READ spectrumEnabled WRITE setSpectrumEnabled NOTIFY spectrumEnabledChanged)
@@ -90,6 +97,13 @@ public:
     double camillaDspLatencyMs() const { return m_arbiter.camillaDsp()->reportedLatencyMs(); }
     QString camillaDspVersion() const { return m_arbiter.camillaDsp()->status().versionString; }
     QString camillaDspError() const { return m_arbiter.camillaDsp()->status().lastError; }
+    bool camillaCrossoverEnabled() const { return m_crossoverEnabled; }
+    QString camillaCrossoverFamily() const { return m_crossoverFamily; }
+    int camillaCrossoverOrder() const { return m_crossoverOrder; }
+    double camillaCrossoverFreqHz() const { return m_crossoverFreqHz; }
+    bool camillaDitherEnabled() const { return m_ditherEnabled; }
+    QString camillaDitherType() const { return m_ditherType; }
+    int camillaDitherBits() const { return m_ditherBits; }
 
     bool spectrumEnabled() const { return m_arbiter.meterTap()->enabled(); }
     bool spectrumActive() const { return m_spectrumActive; }
@@ -107,6 +121,13 @@ public:
     void setLoudnormEnabled(bool enabled);
     void setSoxrEnabled(bool enabled);
     void setCamillaDspEnabled(bool enabled);
+    void setCamillaCrossoverEnabled(bool enabled);
+    void setCamillaCrossoverFamily(const QString &family);
+    void setCamillaCrossoverOrder(int order);
+    void setCamillaCrossoverFreqHz(double freqHz);
+    void setCamillaDitherEnabled(bool enabled);
+    void setCamillaDitherType(const QString &type);
+    void setCamillaDitherBits(int bits);
     void setSelectedSink(const QString &sinkName);
     Q_INVOKABLE void setPlaybackActive(bool active);
     Q_INVOKABLE void setSpectrumEnabled(bool enabled);
@@ -190,11 +211,18 @@ private:
     QString m_selectedSink = QStringLiteral("auto");
     QString m_sofaPath;
 
-    // Custom audiophile DSP overlays (AutoEQ PEQ + REW FIR)
+    // Custom audiophile DSP overlays (AutoEQ PEQ + REW FIR + CamillaDSP crossover/dither)
     bool m_peqEnabled = false;
     QVector<PeqBand> m_peqBands;
     double m_peqPreampDb = 0.0;
     FirConvolutionSpec m_firSpec;
+    bool m_crossoverEnabled = false;
+    QString m_crossoverFamily = QStringLiteral("linkwitz-riley");
+    int m_crossoverOrder = 4;
+    double m_crossoverFreqHz = 80.0;
+    bool m_ditherEnabled = false;
+    QString m_ditherType = QStringLiteral("lipshitz");
+    int m_ditherBits = 24;
 
     bool m_playbackActive = false;
     bool m_spectrumActive = false;
