@@ -1361,9 +1361,11 @@ void testHubClientLibraryPagingAndDetails() {
                             items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/movies/p4.mkv")},
                                                      {QStringLiteral("title"), QStringLiteral("Page Two B")}});
                             result = QJsonObject{{QStringLiteral("items"), items},
-                                                 {QStringLiteral("total"), 4},
                                                  {QStringLiteral("hasMore"), false},
                                                  {QStringLiteral("nextCursor"), QJsonValue::Null}};
+                            if (params.value(QStringLiteral("includeTotal")).toBool(true)) {
+                                result[QStringLiteral("total")] = 4;
+                            }
                         }
                     } else if (method == QStringLiteral("library.details")) {
                         detailRequestPath = params.value(QStringLiteral("path")).toString();
@@ -1417,6 +1419,7 @@ void testHubClientLibraryPagingAndDetails() {
     expect(listRequests.size() == 1 && listRequests.first().value(QStringLiteral("summary")).toBool() &&
                listRequests.first().value(QStringLiteral("limit")).toInt() == 300 &&
                listRequests.first().value(QStringLiteral("sort")).toString() == QStringLiteral("recent") &&
+               listRequests.first().value(QStringLiteral("includeTotal")).toBool() &&
                !listRequests.first().contains(QStringLiteral("cursor")),
            "HubClient requests a lightweight summary cursor page with server sort parameters");
     expect(client.libraryModel()->rowCount() == 2 && modelResets == 1,
@@ -1426,8 +1429,9 @@ void testHubClientLibraryPagingAndDetails() {
     expect(waitUntil([&]() { return client.libraryLoadedCount() == 4 && !client.libraryHasMore(); }, 2000),
            "HubClient loadMoreLibrary appends the next cursor page");
     expect(listRequests.size() == 2 &&
+               !listRequests.at(1).value(QStringLiteral("includeTotal")).toBool(true) &&
                listRequests.at(1).value(QStringLiteral("cursor")).toObject().value(QStringLiteral("id")).toInt() == 2,
-           "HubClient sends the opaque nextCursor back for the following page");
+           "HubClient sends the opaque nextCursor back for the following page with includeTotal=false");
     expect(client.libraryModel()->rowCount() == 4 && modelResets == 1,
            "HubClient appends additional pages without resetting MediaLibraryModel");
     expect(client.libraryTotal() == 4 && client.libraryLoadedCount() == 4,

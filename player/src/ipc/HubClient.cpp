@@ -1028,6 +1028,7 @@ void HubClient::fetchHistoryPage(uint64_t seq, bool append) {
     if (!m_lastHistStatus.isEmpty() && m_lastHistStatus != QStringLiteral("all")) {
         params[QStringLiteral("status")] = m_lastHistStatus;
     }
+    params[QStringLiteral("includeTotal")] = !append;
     if (append) params[QStringLiteral("cursor")] = m_historyNextCursor;
 
     m_historyLoading = true;
@@ -1041,9 +1042,11 @@ void HubClient::fetchHistoryPage(uint64_t seq, bool append) {
             return;
         }
         const QVariantList page = res.value(QStringLiteral("items")).toList();
-        const int fallbackTotal = append ? static_cast<int>(m_historyItems.size() + page.size())
-                                         : static_cast<int>(page.size());
-        m_historyTotal = res.value(QStringLiteral("total"), fallbackTotal).toInt();
+        if (res.contains(QStringLiteral("total"))) {
+            m_historyTotal = res.value(QStringLiteral("total")).toInt();
+        } else if (!append) {
+            m_historyTotal = static_cast<int>(page.size());
+        }
         const QVariantMap nextCur = res.value(QStringLiteral("nextCursor")).toMap();
         m_historyHasMore = res.value(QStringLiteral("hasMore"), false).toBool() && !nextCur.isEmpty() && !page.isEmpty();
         m_historyNextCursor = nextCur;

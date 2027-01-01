@@ -47,6 +47,7 @@ void HubClient::fetchLibraryPage(uint64_t seq, bool append) {
     params[QStringLiteral("summary")] = true;
     params[QStringLiteral("sort")] = rawSort;
     params[QStringLiteral("asc")] = (m_libraryModel && m_libraryModel->sortAsc());
+    params[QStringLiteral("includeTotal")] = !append;
     if (append) params[QStringLiteral("cursor")] = m_libraryNextCursor;
 
     m_libraryLoading = true;
@@ -61,10 +62,13 @@ void HubClient::fetchLibraryPage(uint64_t seq, bool append) {
                          return;
                      }
                      const QVariantList page = res.value(QStringLiteral("items")).toList();
-                     const int total = res.value(QStringLiteral("total"), static_cast<int>(m_libraryItems.size() + page.size())).toInt();
+                     if (res.contains(QStringLiteral("total"))) {
+                         m_libraryTotal = res.value(QStringLiteral("total")).toInt();
+                     } else if (!append) {
+                         m_libraryTotal = static_cast<int>(page.size());
+                     }
                      const bool hasMore = res.value(QStringLiteral("hasMore"), false).toBool();
                      const QVariantMap nextCursor = res.value(QStringLiteral("nextCursor")).toMap();
-                     m_libraryTotal = total;
                      m_libraryHasMore = hasMore && !nextCursor.isEmpty() && !page.isEmpty();
                      m_libraryNextCursor = nextCursor;
 
