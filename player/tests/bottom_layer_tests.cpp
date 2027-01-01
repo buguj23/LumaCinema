@@ -15,6 +15,7 @@
 #include "gpu/GpuDeviceIdentity.hpp"
 #include "platform/CapabilityProbe.hpp"
 #include "platform/IdleInhibitCoordinator.hpp"
+#include "platform/PortalAdapter.hpp"
 #include "sync/AvSyncArbiter.hpp"
 #include "sync/CacheBudgetPolicy.hpp"
 #include "video/ColorPipelineController.hpp"
@@ -26,6 +27,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QFile>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QJsonArray>
@@ -831,23 +833,158 @@ void testAudioArbiterDspCamillaSyncAndInhibit() {
     expect(audioCache.audioRamPreloadEnabled && audioCache.audioRamPreloadCapMB >= 64,
            "CacheBudgetPolicy enables bounded full-track RAM preload for 64 MiB Hi-Res FLAC");
 
-    // 6. IdleInhibitCoordinator: single-owner noDoubleInhibit invariant
-    IdleInhibitCoordinator inhibit;
-    bool wlState = false;
-    IdleEnvironmentFlags flags;
-    flags.isWayland = true;
-    inhibit.configure(flags, [&](bool active) {
-        wlState = active;
-        return true;
-    });
-    inhibit.setInhibitRequested(true, QStringLiteral("Unit test"));
-    expect(wlState && inhibit.isActive() && inhibit.activeBackendCount() == 1
-               && inhibit.noDoubleInhibitInvariant()
-               && inhibit.activeBackend().contains(QStringLiteral("wayland"), Qt::CaseInsensitive),
-           "IdleInhibitCoordinator activates Wayland single-owner inhibitor with noDoubleInhibit=true");
-    inhibit.setInhibitRequested(false);
-    expect(!wlState && !inhibit.isActive() && inhibit.activeBackendCount() == 0,
-           "IdleInhibitCoordinator cleanly releases inhibitor on pause/stop");
+    // 6. IdleInhibitCoordinator: single-owner noDoubleInhibit invariant, desktop-agnostic Wayland/portal tiers, X11-only fallback
+    {
+        struct ScopedEnvVar {
+            QByteArray name;
+            bool hadOriginal = false;
+            QByteArray original;
+            explicit ScopedEnvVar(const char *varName) : name(varName) {
+                hadOriginal = qEnvironmentVariableIsSet(varName);
+                if (hadOriginal) {
+                    original = qgetenv(varName);
+                }
+            }
+            ~ScopedEnvVar() {
+                if (hadOriginal) {
+                    qputenv(name.constData(), original);
+                } else {
+                    qunsetenv(name.constData());
+                }
+            }
+        };
+
+        ScopedEnvVar savedDesktop("XDG_CURRENT_DESKTOP");
+        const QStringList desktops = {
+            QStringLiteral("KDE"),
+            QStringLiteral("GNOME"),
+            QStringLiteral("XFCE"),
+            QStringLiteral("Hyprland"),
+            QStringLiteral("niri"),
+            QString(),
+        };
+
+        for (const QString &de : desktops) {
+            if (de.isEmpty()) {
+                qunsetenv("XDG_CURRENT_DESKTOP");
+            } else {
+                qputenv("XDG_CURRENT_DESKTOP", de.toUtf8());
+            }
+
+            // Tier 1: Wayland zwp_idle_inhibit_manager_v1 behaves identically regardless of XDG_CURRENT_DESKTOP
+            IdleInhibitCoordinator wlInhibit;
+            bool wlState = false;
+            IdleEnvironmentFlags wlFlags;
+            wlFlags.isWayland = true;
+            wlInhibit.configure(wlFlags, [&](bool active) {
+                wlState = active;
+                return true;
+            });
+            wlInhibit.setInhibitRequested(true, QStringLiteral("Unit test"));
+            expect(wlState && wlInhibit.isActive() && wlInhibit.activeBackendCount() == 1
+                       && wlInhibit.noDoubleInhibitInvariant()
+                       && wlInhibit.activeBackend() == QLatin1String("wayland:zwp_idle_inhibit_v1"),
+                   "IdleInhibitCoordinator activates Wayland single-owner inhibitor identically across desktops");
+            wlInhibit.setInhibitRequested(false);
+            expect(!wlState && !wlInhibit.isActive() && wlInhibit.activeBackendCount() == 0,
+                   "IdleInhibitCoordinator cleanly releases Wayland inhibitor on pause/stop");
+
+            // Tier 2: Portal org.freedesktop.portal.Inhibit behaves identically regardless of XDG_CURRENT_DESKTOP
+            PortalAdapter portal;
+            IdleInhibitCoordinator portalInhibit;
+            IdleEnvironmentFlags portalFlags;
+            portalFlags.isWayland = true;
+            portalFlags.hasPortalInhibit = true;
+            portalInhibit.configure(portalFlags, [](bool) { return false; }, &portal);
+            portalInhibit.setInhibitRequested(true, QStringLiteral("Unit test"));
+            emit portal.inhibitStateChanged(true);
+            expect(portalInhibit.isActive() && portalInhibit.activeBackendCount() == 1
+                       && portalInhibit.noDoubleInhibitInvariant()
+                       && portalInhibit.activeBackend() == QLatin1String("portal:org.freedesktop.portal.Inhibit"),
+                   "IdleInhibitCoordinator activates Portal single-owner inhibitor identically across desktops");
+            portalInhibit.setInhibitRequested(false);
+            expect(!portalInhibit.isActive() && portalInhibit.activeBackendCount() == 0,
+                   "IdleInhibitCoordinator cleanly releases Portal inhibitor on pause/stop");
+        }
+
+        // ADR-001 mutual exclusion: Wayland active ignores late Portal activation
+        {
+            PortalAdapter portal;
+            IdleInhibitCoordinator inhibit;
+            IdleEnvironmentFlags flags;
+            flags.isWayland = true;
+            flags.hasPortalInhibit = true;
+            inhibit.configure(flags, [](bool) { return true; }, &portal);
+            inhibit.setInhibitRequested(true, QStringLiteral("Mutual exclusion test"));
+            emit portal.inhibitStateChanged(true);
+            expect(inhibit.activeBackendCount() == 1 && inhibit.noDoubleInhibitInvariant()
+                       && inhibit.activeBackend() == QLatin1String("wayland:zwp_idle_inhibit_v1"),
+                   "IdleInhibitCoordinator preserves ADR-001 noDoubleInhibit when portal activates while Wayland is active");
+            inhibit.setInhibitRequested(false);
+        }
+
+        // Tier 3: X11 xdg-screensaver fallback runs ONLY when isX11 is true and session is unsandboxed
+        {
+            QTemporaryDir fakeBinDir;
+            const QString stubPath = fakeBinDir.filePath(QStringLiteral("xdg-screensaver"));
+            const QString trueBin = QStandardPaths::findExecutable(QStringLiteral("true"));
+            if (!trueBin.isEmpty()) {
+                expect(QFile::link(trueBin, stubPath),
+                       "Create temporary executable xdg-screensaver symlink for X11 fallback test");
+            } else {
+                QFile stub(stubPath);
+                expect(stub.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                           && stub.write("#!/bin/sh\nexit 0\n") > 0,
+                       "Create temporary executable xdg-screensaver stub for X11 fallback test");
+                stub.close();
+                expect(stub.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner),
+                       "Mark temporary xdg-screensaver stub executable");
+            }
+
+            ScopedEnvVar savedPath("PATH");
+            const QByteArray newPath = fakeBinDir.path().toUtf8() + ":" + qgetenv("PATH");
+            qputenv("PATH", newPath);
+
+            // Wayland session with no Wayland callback and no portal must NOT run X11 fallback or legacy D-Bus
+            IdleInhibitCoordinator wlNoFallback;
+            IdleEnvironmentFlags wlOnlyFlags;
+            wlOnlyFlags.isWayland = true;
+            wlOnlyFlags.isX11 = false;
+            wlOnlyFlags.hasSessionDbus = true;
+            wlNoFallback.configure(wlOnlyFlags);
+            wlNoFallback.setInhibitRequested(true, QStringLiteral("Wayland no fallback"));
+            expect(!wlNoFallback.isActive() && wlNoFallback.activeBackendCount() == 0
+                       && wlNoFallback.activeBackend() == QLatin1String("unavailable"),
+                   "IdleInhibitCoordinator never invokes X11 xdg-screensaver fallback when isX11 is false");
+
+            // Sandboxed X11 session must NOT run xdg-screensaver
+            IdleInhibitCoordinator x11Sandboxed;
+            IdleEnvironmentFlags sandboxFlags;
+            sandboxFlags.isX11 = true;
+            sandboxFlags.isSandboxed = true;
+            x11Sandboxed.configure(sandboxFlags);
+            x11Sandboxed.setInhibitRequested(true, QStringLiteral("Sandboxed X11"));
+            expect(!x11Sandboxed.isActive() && x11Sandboxed.activeBackendCount() == 0
+                       && x11Sandboxed.activeBackend() == QLatin1String("unavailable"),
+                   "IdleInhibitCoordinator never invokes X11 xdg-screensaver fallback when sandboxed");
+
+            // Unsandboxed X11 session activates x11:xdg-screensaver fallback and releases cleanly
+            IdleInhibitCoordinator x11Fallback;
+            IdleEnvironmentFlags x11Flags;
+            x11Flags.isX11 = true;
+            x11Flags.isSandboxed = false;
+            x11Flags.isFlatpak = false;
+            x11Fallback.configure(x11Flags);
+            x11Fallback.setInhibitRequested(true, QStringLiteral("Unsandboxed X11"));
+            expect(x11Fallback.isActive() && x11Fallback.activeBackendCount() == 1
+                       && x11Fallback.noDoubleInhibitInvariant()
+                       && x11Fallback.activeBackend() == QLatin1String("x11:xdg-screensaver"),
+                   "IdleInhibitCoordinator activates x11:xdg-screensaver fallback only on unsandboxed X11");
+            x11Fallback.setInhibitRequested(false);
+            expect(!x11Fallback.isActive() && x11Fallback.activeBackendCount() == 0,
+                   "IdleInhibitCoordinator cleanly stops X11 xdg-screensaver fallback on release");
+        }
+    }
 }
 
 void testShaderExtensionManifests() {

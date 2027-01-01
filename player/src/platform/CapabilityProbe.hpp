@@ -104,6 +104,7 @@ struct WaylandCapabilities {
     QMap<QString, uint32_t> globals;
     QStringList activeProtocols;
     bool hasColorManagement = false;
+    bool hasColorRepresentation = false;
     bool hasPresentationTime = false;
     bool hasLinuxDmabuf = false;
     bool hasFifo = false;
@@ -116,7 +117,6 @@ struct WaylandCapabilities {
     bool hasTearingControl = false;
     bool hasSubcompositor = false;
     bool hasBackgroundEffect = false;
-    bool hasKwinBlur = false;
     uint64_t dmabufMainDevice = 0;
     QVector<WaylandDmabufFormat> dmabufFormats;
     WaylandColorOutputInfo primaryColorOutput;

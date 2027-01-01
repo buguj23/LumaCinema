@@ -56,7 +56,6 @@ RUN set -eux; \
         libdrm-devel \
         wayland-devel \
         wayland-protocols-devel \
-        plasma-wayland-protocols-devel \
         libX11-devel \
         libXrandr-devel \
         liburing-devel \
