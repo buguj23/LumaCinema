@@ -27,7 +27,6 @@ ARCH_PKGBUILD = REPO_ROOT / "packaging/arch/PKGBUILD"
 FLAKE_NIX = REPO_ROOT / "flake.nix"
 METAINFO_XML_CANDIDATES = (
     REPO_ROOT / "packaging/io.github.buguj23.LumaCinema.metainfo.xml",
-    REPO_ROOT / "packaging/io.lumacinema.LumaCinema.metainfo.xml",
 )
 SITE_README = REPO_ROOT / "site/README.md"
 README_MD = REPO_ROOT / "README.md"

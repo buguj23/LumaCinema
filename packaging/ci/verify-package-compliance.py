@@ -14,7 +14,7 @@ DEFAULT_EXPECTED_LICENSE = (
     "AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND LicenseRef-Unicode-3.0"
 )
 HELPER_LIB_NAME = "libluma-placebo-libav.so.1"
-METAINFO_REL_PATH = Path("usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml")
+METAINFO_REL_PATH = Path("usr/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml")
 RUST_NOTICES_HEADER = "LumaCinema Third-Party Rust Crate License Notices (luma-hub)"
 DEFAULT_RUST_NOTICES_PATHS = (
     Path("usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt"),
@@ -412,7 +412,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--metainfo",
         default=None,
-        help="Optional explicit path to io.lumacinema.LumaCinema.metainfo.xml",
+        help="Optional explicit path to io.github.buguj23.LumaCinema.metainfo.xml",
     )
     parser.add_argument(
         "--rust-notices",

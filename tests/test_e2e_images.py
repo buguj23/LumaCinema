@@ -32,7 +32,7 @@ class CalibrationImageTests(unittest.TestCase):
                 payload = response.read()
                 self.assertEqual(response.headers["Content-Type"], "image/svg+xml")
                 self.assertEqual(int(response.headers["Content-Length"]), len(payload))
-                self.assertEqual(payload, (E2E.ROOT / "packaging/io.lumacinema.LumaCinema.svg").read_bytes())
+                self.assertEqual(payload, (E2E.ROOT / "packaging/io.github.buguj23.LumaCinema.svg").read_bytes())
         finally:
             server.shutdown()
             server.server_close()

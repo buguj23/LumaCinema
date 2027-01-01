@@ -195,7 +195,7 @@ def start_mock_remote_server() -> tuple[http.server.ThreadingHTTPServer, int]:
 
         def do_GET(self):
             if self.path == "/channel.svg":
-                body = (ROOT / "packaging/io.lumacinema.LumaCinema.svg").read_bytes()
+                body = (ROOT / "packaging/io.github.buguj23.LumaCinema.svg").read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "image/svg+xml")
                 self.send_header("Content-Length", str(len(body)))
