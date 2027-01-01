@@ -186,7 +186,7 @@ jobs:
             qt6-qtbase-gui qt6-qtdeclarative qt6-qtmultimedia qt6-qtshadertools qt6-qtwayland \
             mpv-libs pipewire pipewire-utils alsa-lib vulkan-loader \
             mesa-dri-drivers mesa-vulkan-drivers \
-            labwc \
+            labwc xorg-x11-server-Xwayland \
             fontconfig dejavu-sans-fonts dejavu-sans-mono-fonts
       - name: Download luma-cinema artifact
         uses: actions/download-artifact@v4
