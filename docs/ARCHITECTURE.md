@@ -1,10 +1,23 @@
-# LumaCinema Architecture Specification (v0.7.0)
+# LumaCinema Architecture Specification (`main` / `v0.7.0`)
 
-This historical overview is superseded for the refactor branch by
-[ADR-001/002 and Sections 9–10](ARCHITECTURE_BOTTOM_LAYER.md),
-[experimental native engine boundaries](NATIVE_PLACEBO_ENGINE.md),
+This specification aligns `main` (`v0.7.0`) with
+[ADR-001/002 and Sections 9–11 (including the 2027-01-01 Route A Amendment)](ARCHITECTURE_BOTTOM_LAYER.md),
+the [frozen `NativeVideoEngine` historical record](NATIVE_PLACEBO_ENGINE.md),
 [per-package licensing & compliance](LICENSING_AND_COMPLIANCE.md),
 and the [archived handoff record](archive/HANDOFF_2026-12-30.md).
+
+## Route A Playback Architecture Matrix (Shipped Baseline vs. Planned Target)
+
+Under the **2027-01-01 Route A ADR Amendment** ([`ARCHITECTURE_BOTTOM_LAYER.md` Section 11](ARCHITECTURE_BOTTOM_LAYER.md#11-route-a-architecture-amendment--stock-vulkan-mpv-wayland-subsurface--nativevideoengine-freeze-2027-01-01)), LumaCinema standardizes on a three-tier playback matrix and formally freezes `NativeVideoEngine`:
+
+- **Tier 0 — Target Primary Single-Window Wayland Path *(Planned Route A Milestone — not yet shipped in `main`)***:
+  `WaylandSubsurfaceMpvHost` hosting unmodified stock Vulkan `mpv 0.42+ --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan` inside a `wl_subsurface` beneath the transparent Qt Quick matte Bento UI. No upstream `mpv` fork, zero `XDG_CURRENT_DESKTOP` branching, and zero double-binding of WSI/color objects on Qt's `wl_surface`.
+- **Tier 1 — Isolated Fallback Path *(Shipped `main` Baseline & Fallback)***:
+  X11 `--wid` and embedded OpenGL fallback (`libmpv` via `VideoViewportItem` + `VulkanRingInterop` / OpenGL interop, plus external `DirectHdrLauncher` `gpu-next` pop-out) for non-Wayland or constrained environments.
+- **Frozen — `NativeVideoEngine` *(Default-OFF · No New Feature Investment)***:
+  `NativeVideoEngine` (`FFmpeg` + `libplacebo`, isolated `libluma-placebo-libav.so.1`) is frozen under Route A. Its historical Rec.709 / BT.1886 / 100 nits SDR CPU-decode verification evidence is preserved in [`NATIVE_PLACEBO_ENGINE.md`](NATIVE_PLACEBO_ENGINE.md); it is not an active HDR-01 flagship.
+
+**Shipped `main` (`v0.7.0`) vs. Planned Route A Milestones**: Currently shipped `main` uses `MpvPlayerController` (embedded `libmpv` OpenGL interop via `VideoViewportItem` + `VulkanRingInterop` with GL/software fallback) plus one-click external `DirectHdrLauncher` (`gpu-next`), alongside the frozen default-off `NativeVideoEngine`. Single-window `WaylandSubsurfaceMpvHost` hosting of stock Vulkan `mpv 0.42+` is the planned Route A target milestone and is not yet shipped in `main`.
 
 ## Design Principles
 
@@ -18,7 +31,7 @@ and the [archived handoff record](archive/HANDOFF_2026-12-30.md).
    - **Formula-Verified 4-Gamut Oklab & Transfer Functions**: Both the embedded RHI post-shader (`luma_post.frag.qsb`) and Direct HDR GLSL hook (`luma_direct_pipeline.glsl`) implement BT.1886 / sRGB, ST.2084 PQ, and ARIB STD-B67 HLG transfer math alongside 4-gamut (Rec.709, Display P3, BT.2020, Adobe RGB) Oklab matrices verified by `tests/test_color_math.py` (`< 1e-8` roundtrip error), linear-light AMD CAS, TPDF dithering, and visual reference overlays (False Color, Luma Waveform, Highlight Zebra).
    - **Display Color Management & `libmpv` + `libplacebo`**: `DisplayColorProbe` detects KWin ICC profiles and DRM EDID primaries automatically; mpv runs with adaptive `spline` tone mapping, `--target-colorspace-hint-mode=source-dynamic`, `--target-contrast=auto`, `--hdr-peak-percentile=99.995`, `--sub-hdr-peak=sdr` / `--image-subs-hdr-peak=sdr`, and Dolby Vision / HDR10+ property queries.
    - **Neural GLSL & Optical Flow**: Bundled `ArtCNN_C4F32`, `CuNNy 4x32 DS` (Vulkan `VkPhysicalDeviceShaderIntegerDotProductFeatures` DP4a probing), `FSRCNNX`, `CfL_Prediction`, `SSimDownscaler`, **16-bit MVTools** (`luma_mvtools_interp.vpy`), **Practical-RIFE 4.26/4.25** (`luma_rife_interp.vpy`: 3-tier TRT → vs-mlrt ORT CUDA FP16 → librife NCNN-Vulkan with runtime-aligned `probeRifeAvailable()`, stderr selection/bypass diagnostics, scene-cut protection, explicit H.273 metadata propagation for `<= 1080p` SDR, default bypass on PQ/HLG HDR unless `LUMA_RIFE_ALLOW_HDR=1`, and mandatory bypass on Dolby Vision IPTPQc2 / HDR10+ dynamic RPU), and **`VK_NV_optical_flow` hardware OFA** (`src/nvof/NvOpticalFlow.*` + VapourSynth plugin `nvof.Interpolate` in `libluma_nvof.so` + `shaders/luma_nvof_interp.vpy`), with corrected output frame duration metadata for true 60 fps timing and UI selection alongside OFF / MVTools / RIFE.
-   - **Embedded Scene-Graph Presenter & Experimental Native Engine**: `VideoViewportItem` implements `IVideoSurfaceHost`, using direct scene-graph nodes and `VulkanRingInterop` with GL/software fallback. Both `MpvPlayerController` (default) and `NativeVideoEngine` (opt-in experimental FFmpeg/`libplacebo`/PipeWire engine, Rec.709 SDR output, CPU decode) implement `IVideoEngine`. GPU buffer sharing is not proof of decoder zero-copy or physical scanout; Luma-owned Wayland subsurface and physical HDR scanout remain future milestones (see [`NATIVE_PLACEBO_ENGINE.md`](NATIVE_PLACEBO_ENGINE.md)).
+   - **Shipped Scene-Graph Presenter, Planned Wayland Subsurface & Frozen Native Engine**: Currently shipped `main` presents embedded `libmpv` through `VideoViewportItem` (`IVideoSurfaceHost`) using direct scene-graph nodes and `VulkanRingInterop` with GL/software fallback (Tier 1 fallback path), alongside one-click external `DirectHdrLauncher` (`gpu-next`). Under Route A, the planned Tier 0 primary single-window Wayland path is `WaylandSubsurfaceMpvHost` hosting unmodified stock Vulkan `mpv 0.42+ --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan` inside a `wl_subsurface` beneath the transparent matte Bento UI (not yet shipped in `main`). `NativeVideoEngine` (`FFmpeg` + `libplacebo`, Rec.709 / BT.1886 / 100 nits SDR via CPU decode) is **frozen** (default-off, no new feature investment; see [`NATIVE_PLACEBO_ENGINE.md`](NATIVE_PLACEBO_ENGINE.md)). GPU buffer sharing is not proof of decoder zero-copy or physical HDR scanout.
    - **Build-Time svgtoqml Icons**: `player/tools/gen_vector_icons.py` precompiles 68 SVGs from `player/icons/` into themeable `QtQuick.Shapes` curve components (`VectorIcon.qml`) during the build; no SVG rasterizer runs in-process.
 
 3. **Persistent Multiplexed IPC, PipeWire Hot-Plug & Hardened Rust Hub (`luma-hub v0.7.0`)**:

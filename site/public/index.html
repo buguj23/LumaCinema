@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LumaCinema — Linux-First HDR Cinema Player &amp; Film Archive</title>
-  <meta name="description" content="Open-source Linux-first darkroom HDR cinema player and personal film archive built with C++23, Qt 6 Quick, libmpv, experimental native FFmpeg/libplacebo, PipeWire, CamillaDSP, and Rust luma-hub." />
+  <meta name="description" content="Open-source Linux-first darkroom HDR cinema player and personal film archive built with C++23, Qt 6 Quick, Route A Wayland subsurface Vulkan mpv direction, PipeWire, CamillaDSP, and Rust luma-hub." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Noto+Serif:wght@500;600&display=swap" rel="stylesheet" />
@@ -99,57 +99,88 @@
       </div>
     </section>
 
-    <!-- Dual-Engine Playback Band -->
+    <!-- Route A Three-Tier Playback Matrix -->
     <section class="max-w-7xl mx-auto px-6 mt-24" id="architecture">
-      <div class="mb-10">
-        <span class="font-mono text-[11px] text-primary uppercase tracking-widest">Playback Architecture</span>
-        <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-2">Dual-Engine Precision Pipeline</h2>
+      <div class="flex flex-wrap items-end justify-between gap-4 mb-10">
+        <div>
+          <span class="font-mono text-[11px] text-primary uppercase tracking-widest">Playback Architecture · Route A</span>
+          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-2">Route A Three-Tier Playback Matrix</h2>
+        </div>
+        <span class="px-3 py-1 rounded-full bg-sunken-chrome border border-outline-variant/40 font-mono text-[11px] text-ink-secondary">
+          Shipped main Baseline vs. Planned Wayland Subsurface Target
+        </span>
       </div>
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div class="bg-raised-card bento-tile p-6 flex flex-col justify-between">
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between">
           <div>
-            <div class="flex items-center justify-between gap-3 mb-4">
-              <span class="px-2.5 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 text-primary font-mono text-[11px]">Default Engine</span>
-              <span class="font-mono text-[11px] text-status-emerald">Recommended</span>
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <span class="px-2.5 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 text-primary font-mono text-[11px]">Tier 0 · Route A Target</span>
+              <span class="font-mono text-[11px] text-hdr-gold">Planned Milestone</span>
             </div>
-            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">libmpv + Direct HDR (gpu-next)</h3>
+            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">WaylandSubsurfaceMpvHost</h3>
+            <p class="text-ink-secondary mb-4 leading-relaxed">
+              Target primary single-window Wayland path hosting unmodified stock Vulkan <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">mpv 0.42+ --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan</code> inside a <code class="font-mono text-[12px] text-ink-primary">wl_subsurface</code> beneath the transparent Qt Quick matte Bento UI.
+            </p>
+            <div class="px-3 py-2 rounded-lg bg-sunken-chrome border border-hdr-gold/30 mb-6">
+              <span class="font-mono text-[11px] text-hdr-gold">Planned Route A milestone — not yet shipped in main</span>
+            </div>
+          </div>
+          <div class="pt-4 border-t border-white/10 grid grid-cols-2 gap-4">
+            <div class="min-w-0">
+              <span class="font-mono text-[11px] text-ink-tertiary block">Surface Contract</span>
+              <span class="text-[13px] text-ink-primary">Pure Wayland wl_subsurface</span>
+            </div>
+            <div class="min-w-0">
+              <span class="font-mono text-[11px] text-ink-tertiary block">Upstream Policy</span>
+              <span class="text-[13px] text-ink-primary">Unmodified stock mpv</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between">
+          <div>
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <span class="px-2.5 py-1 rounded-full bg-status-emerald/10 border border-status-emerald/30 text-status-emerald font-mono text-[11px]">Tier 1 · Shipped Baseline</span>
+              <span class="font-mono text-[11px] text-status-emerald">Active in main</span>
+            </div>
+            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">libmpv + X11 / OpenGL Fallback</h3>
             <p class="text-ink-secondary mb-6 leading-relaxed">
-              Default playback path combining embedded scene-graph interop (<code class="font-mono text-[12px] text-ink-primary">VulkanRingInterop</code>, zero UI FBO copies) with external <code class="font-mono text-[12px] text-ink-primary">gpu-next</code> HDR10/HLG/Dolby Vision, neural GLSL shaders (<code class="font-mono text-[12px]">ArtCNN</code>, <code class="font-mono text-[12px]">CuNNy</code>, <code class="font-mono text-[12px]">FSRCNNX</code>, <code class="font-mono text-[12px]">SSimDownscaler</code>), and optical-flow interpolation (<code class="font-mono text-[12px]">VK_NV_optical_flow</code>, RIFE, MVTools).
+              Currently shipped <code class="font-mono text-[12px] text-ink-primary">main</code> playback path (<code class="font-mono text-[12px] text-ink-primary">VulkanRingInterop</code> embedded OpenGL interop + external <code class="font-mono text-[12px] text-ink-primary">gpu-next</code> Direct HDR) and isolated X11 <code class="font-mono text-[12px] text-ink-primary">--wid</code> / OpenGL fallback for non-Wayland or constrained environments, with neural GLSL shaders and optical-flow interpolation.
             </p>
           </div>
           <div class="pt-4 border-t border-white/10 grid grid-cols-2 gap-4">
-            <div>
+            <div class="min-w-0">
               <span class="font-mono text-[11px] text-ink-tertiary block">Color Pipeline</span>
               <span class="text-[13px] text-ink-primary">Oklab + Spline / BT.2390</span>
             </div>
-            <div>
+            <div class="min-w-0">
               <span class="font-mono text-[11px] text-ink-tertiary block">Sync &amp; Control</span>
               <span class="text-[13px] text-ink-primary">Event-driven IPC + AvSyncArbiter</span>
             </div>
           </div>
         </div>
 
-        <div class="bg-raised-card bento-tile p-6 flex flex-col justify-between">
+        <div class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between">
           <div>
-            <div class="flex items-center justify-between gap-3 mb-4">
-              <span class="px-2.5 py-1 rounded-full bg-surface-container-high border border-outline-variant/40 text-ink-secondary font-mono text-[11px]">Experimental Opt-in · Default OFF</span>
-              <span class="font-mono text-[11px] text-ink-tertiary">LGPL-2.1 Isolated</span>
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <span class="px-2.5 py-1 rounded-full bg-surface-container-high border border-outline-variant/40 text-ink-secondary font-mono text-[11px]">Frozen · Default OFF</span>
+              <span class="font-mono text-[11px] text-ink-tertiary">No New Investment</span>
             </div>
-            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">Native FFmpeg + libplacebo</h3>
+            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">NativeVideoEngine (Frozen)</h3>
             <p class="text-ink-secondary mb-4 leading-relaxed">
-              Explicitly enabled via <code class="font-mono text-[12px] text-ink-primary">--native-video-engine</code> or Settings toggle. Uses a versioned shared helper <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">libluma-placebo-libav.so.1</code> (exporting only 2 symbols), bounded frame/PCM queues, live PQ/HLG tone &amp; gamut mapping tests, and Dolby Vision frame-level fallback to <code class="font-mono text-[12px]">mpv</code>.
+              <code class="font-mono text-[12px] text-ink-primary">FFmpeg</code> + <code class="font-mono text-[12px] text-ink-primary">libplacebo</code> engine formally frozen under Route A (no new feature investment; not an active HDR-01 flagship). Retains isolated <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">libluma-placebo-libav.so.1</code> (LGPL-2.1, 2 exported symbols) and entry-scoped <code class="font-mono text-[12px]">mpv</code> fallback.
             </p>
-            <div class="px-3 py-2 rounded-lg bg-sunken-chrome border border-hdr-gold/30 mb-6">
-              <span class="font-mono text-[11px] text-hdr-gold">Current output: Rec.709 / BT.1886 / 100 nits SDR via CPU decode (physical HDR scanout not yet certified)</span>
+            <div class="px-3 py-2 rounded-lg bg-sunken-chrome border border-outline-variant/60 mb-6">
+              <span class="font-mono text-[11px] text-ink-secondary">Historical baseline output: Rec.709 / BT.1886 / 100 nits SDR via CPU decode (physical HDR scanout not certified)</span>
             </div>
           </div>
           <div class="pt-4 border-t border-white/10 grid grid-cols-2 gap-4">
-            <div>
+            <div class="min-w-0">
               <span class="font-mono text-[11px] text-ink-tertiary block">ABI Boundary</span>
               <span class="text-[13px] text-ink-primary">Dynamic shared object (SOVERSION 1)</span>
             </div>
-            <div>
-              <span class="font-mono text-[11px] text-ink-tertiary block">Hardware HIL</span>
+            <div class="min-w-0">
+              <span class="font-mono text-[11px] text-ink-tertiary block">Archived HIL</span>
               <span class="text-[13px] text-ink-primary">RTX 4060 Vulkan SDR-mapped (51 frames)</span>
             </div>
           </div>
