@@ -25,6 +25,10 @@ CMAKE_PRESETS = REPO_ROOT / "CMakePresets.json"
 HUB_CARGO_TOML = REPO_ROOT / "hub/Cargo.toml"
 ARCH_PKGBUILD = REPO_ROOT / "packaging/arch/PKGBUILD"
 FLAKE_NIX = REPO_ROOT / "flake.nix"
+FLATPAK_MANIFEST_CANDIDATES = (
+    REPO_ROOT / "packaging/flatpak/io.github.buguj23.LumaCinema.yml",
+    REPO_ROOT / "packaging/flatpak/io.lumacinema.LumaCinema.yml",
+)
 METAINFO_XML_CANDIDATES = (
     REPO_ROOT / "packaging/io.github.buguj23.LumaCinema.metainfo.xml",
 )
@@ -107,6 +111,16 @@ def extract_rust_msrv(cargo_toml_text: str) -> str:
     if not match:
         raise AssertionError("Could not find rust-version in hub/Cargo.toml")
     return match.group(1)
+
+
+def resolve_flatpak_manifest() -> Path:
+    for candidate in FLATPAK_MANIFEST_CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    raise AssertionError(
+        "Could not locate Flatpak manifest in packaging/flatpak/ "
+        f"(checked {', '.join(str(p.relative_to(REPO_ROOT)) for p in FLATPAK_MANIFEST_CANDIDATES)})"
+    )
 
 
 DROPPED_PACKAGING_PATHS = (
@@ -348,8 +362,16 @@ class TestSiteDocsParity(unittest.TestCase):
         self.assertNotIn("pull_request:", release_text)
         self.assertNotIn("schedule:", release_text)
 
+        flatpak_manifest = resolve_flatpak_manifest()
+        self.assertTrue(
+            flatpak_manifest.read_text(encoding="utf-8").strip(),
+            f"{flatpak_manifest.relative_to(REPO_ROOT)} must not be empty",
+        )
+
         if FLAKE_NIX.is_file():
-            self.assertTrue(FLAKE_NIX.read_text(encoding="utf-8").strip(), "flake.nix must not be empty")
+            flake_text = FLAKE_NIX.read_text(encoding="utf-8")
+            self.assertTrue(flake_text.strip(), "flake.nix must not be empty")
+            self.assertIn("x86_64-linux", flake_text, "flake.nix must target x86_64-linux")
 
     def test_expected_site_pages_exist(self) -> None:
         for page in EXPECTED_LOCAL_PAGES:
@@ -378,6 +400,17 @@ class TestSiteDocsParity(unittest.TestCase):
                 fnmatch.fnmatchcase(expected_artifact, pattern),
                 f"{aria_label!r} pattern {pattern!r} does not match CI output {expected_artifact!r}",
             )
+
+        # NixOS flake channel parity
+        nix_label = "NixOS flake run command"
+        self.assertIn(nix_label, by_label, f"Missing install command block {nix_label!r} in downloads.html")
+        nix_btn_cmd, nix_code_text = by_label[nix_label]
+        self.assertEqual(nix_btn_cmd, nix_code_text)
+        self.assertIn(
+            self.ci_outputs["nixos"],
+            nix_code_text,
+            f"{nix_label!r} must reference {self.ci_outputs['nixos']!r}",
+        )
 
         # Explicitly reject dropped DEB/RPM/AppImage and un-arched Flatpak filenames.
         downloads_text, _ = self.site_pages["downloads.html"]
@@ -470,13 +503,51 @@ class TestSiteDocsParity(unittest.TestCase):
                     f"site/public/{page_name}: footer missing local link to {expected_page!r}",
                 )
 
-    def test_compliance_and_x86_64_guardrails_intact(self) -> None:
+    def test_compliance_badges_paths_and_x86_64_guardrails(self) -> None:
+        # 1. Preserve NOT MIT-only disclaimer and x86_64 labels across site pages, README.md, and LICENSING_AND_COMPLIANCE.md
         for page_name in ("index.html", "downloads.html"):
             text, _ = self.site_pages[page_name]
             self.assertIn("x86_64", text, f"site/public/{page_name} missing x86_64 target label")
         for page_name, (text, _) in self.site_pages.items():
             self.assertIn("NOT MIT-only", text, f"site/public/{page_name} missing NOT MIT-only disclaimer")
             self.assertNotIn("29/29", text, f"site/public/{page_name} contains stale hardcoded 29/29 CI count")
+            self.assertNotIn("aarch64", text.lower(), f"site/public/{page_name} must not advertise aarch64")
+
+        readme_text = README_MD.read_text(encoding="utf-8")
+        licensing_text = LICENSING_MD.read_text(encoding="utf-8")
+        self.assertIn("NOT MIT-only", readme_text, "README.md missing NOT MIT-only disclaimer")
+        self.assertIn("NOT MIT-only", licensing_text, "docs/LICENSING_AND_COMPLIANCE.md missing NOT MIT-only disclaimer")
+        self.assertNotIn("aarch64", readme_text.lower(), "README.md must not advertise aarch64")
+        self.assertNotIn("aarch64", licensing_text.lower(), "docs/LICENSING_AND_COMPLIANCE.md must not advertise aarch64")
+
+        # 2. Reject leaked /home/ paths in README.md
+        self.assertNotIn("/home/", readme_text, "README.md must not contain local /home/ paths")
+
+        # 3. Verify all 3 CI badge links in README.md match actual .github/workflows/*.yml filenames
+        actual_workflows = sorted(p.name for p in WORKFLOWS_DIR.glob("*.yml"))
+        badge_workflows = sorted(
+            set(
+                re.findall(
+                    r"https://github\.com/buguj23/LumaCinema/actions/workflows/([A-Za-z0-9_.-]+\.yml)/badge\.svg",
+                    readme_text,
+                )
+            )
+        )
+        self.assertEqual(
+            badge_workflows,
+            actual_workflows,
+            f"README.md CI badge workflows {badge_workflows} != .github/workflows {actual_workflows}",
+        )
+
+        # 4. Zero live backdrop-filter: blur regressions in site/public/
+        for asset_path in sorted(SITE_DIR.rglob("*")):
+            if asset_path.is_file() and asset_path.suffix.lower() in (".html", ".css"):
+                content = asset_path.read_text(encoding="utf-8")
+                self.assertNotRegex(
+                    content,
+                    r"backdrop-filter\s*:\s*[^;]*blur\(",
+                    f"{asset_path.relative_to(REPO_ROOT)} must not use live backdrop-filter: blur()",
+                )
 
     def test_no_reintroduced_dropped_packaging_or_arm64_references(self) -> None:
         for rel_path in DROPPED_PACKAGING_PATHS:

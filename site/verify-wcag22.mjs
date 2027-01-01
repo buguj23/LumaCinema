@@ -29,9 +29,9 @@ const PAGES = [
   },
   {
     file: "downloads.html",
-    expectedScrollRegions: 10,
-    expectedCopyButtons: 10,
-    expectedIconCopyButtons: 10,
+    expectedScrollRegions: 6,
+    expectedCopyButtons: 6,
+    expectedIconCopyButtons: 6,
     expectedMobileLinks: 4,
     activeNav: { label: "Downloads", desktopHref: "downloads.html", mobileHref: "downloads.html", footerHref: "downloads.html" },
     anchors: ["main-content"],
@@ -851,7 +851,7 @@ async function run() {
 
         // Click each filter (including re-clicking active filter) and verify aria-pressed, row count, and #inventory-status
         const filterSequence = [
-          { index: 1, filter: "mit", expectedRows: 4, label: "MIT / ISC / ICU" },
+          { index: 1, filter: "mit", expectedRows: 4, label: "MIT / ISC / Crates" },
           { index: 2, filter: "lgpl", expectedRows: 6, label: "LGPL-2.1 / 3.0" },
           { index: 3, filter: "gpl", expectedRows: 3, label: "GPL / MPL" },
           { index: 3, filter: "gpl", expectedRows: 3, label: "GPL / MPL" },
@@ -936,16 +936,16 @@ async function run() {
       );
       if (entry.file === "index.html" || entry.file === "downloads.html") {
         assert(
-          /aarch64/i.test(bodyText) && /unbuilt/i.test(bodyText),
+          /x86_64/i.test(bodyText) && !/aarch64/i.test(bodyText),
           failures,
-          `[${entry.file}] Missing aarch64 unbuilt/uncertified disclosure`
+          `[${entry.file}] Expected x86_64-only scope without legacy aarch64 references`
         );
       }
     }
 
-    assert(totalScrollRegions === 14, failures, `Expected 14 total overflow-x-auto containers across 4 pages, got ${totalScrollRegions}`);
-    assert(totalCopyButtons === 14, failures, `Expected 14 total copy buttons across 4 pages, got ${totalCopyButtons}`);
-    assert(totalIconCopyButtons === 12, failures, `Expected 12 total icon-only copy buttons across 4 pages, got ${totalIconCopyButtons}`);
+    assert(totalScrollRegions === 10, failures, `Expected 10 total overflow-x-auto containers across 4 pages, got ${totalScrollRegions}`);
+    assert(totalCopyButtons === 10, failures, `Expected 10 total copy buttons across 4 pages, got ${totalCopyButtons}`);
+    assert(totalIconCopyButtons === 8, failures, `Expected 8 total icon-only copy buttons across 4 pages, got ${totalIconCopyButtons}`);
   } finally {
     await browser.close();
     server.close();

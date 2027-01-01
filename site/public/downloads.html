@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Linux Distribution Packages — LumaCinema</title>
-  <meta name="description" content="Download and build matrix for LumaCinema (x86_64 Linux): Track 1 native Arch/CachyOS packages and Track 2 sandboxed Flatpak builds." />
+  <meta name="description" content="Download and build matrix for LumaCinema (x86_64): Arch AUR (.pkg.tar.zst), NixOS Flake (flake.nix), and Flatpak (org.kde.Platform//6.12)." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Noto+Serif:wght@500;600&display=swap" rel="stylesheet" />
@@ -61,21 +61,21 @@
       <div class="flex flex-wrap items-center gap-3">
         <span class="font-mono text-[11px] text-primary px-2.5 py-1 rounded-full bg-sunken-chrome border border-outline-variant/40">CI PACKAGE MATRIX · v0.7.0</span>
         <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-status-emerald px-2.5 py-1 rounded-full bg-status-emerald/10 border border-status-emerald/30">
-          <span class="material-symbols-outlined text-[14px]" aria-hidden="true">memory</span>
-          <span>x86_64 Linux only</span>
+          <span class="material-symbols-outlined text-[14px]" aria-hidden="true">verified</span>
+          <span>x86_64 Linux · Vulkan-First · Pure Wayland</span>
         </span>
       </div>
       <h1 class="font-serif text-[40px] leading-[1.2] font-semibold text-ink-primary tracking-tight">Linux Distribution Packages</h1>
       <p class="text-[16px] text-ink-secondary leading-relaxed">
-        <span class="text-ink-primary font-medium">Track 1</span> native Arch Linux packages provide unrestricted ALSA Exclusive output, D-Bus <code class="font-mono text-[12px] text-primary bg-sunken-chrome px-1.5 py-0.5 rounded">ReserveDevice1</code> hardware handoff, and bundled managed CamillaDSP 4.1. <span class="text-ink-primary font-medium">Track 2</span> sandboxed Flatpak builds target cross-distro compatibility with portal-mediated isolation. Artifacts are built for <code class="font-mono text-[12px] text-primary bg-sunken-chrome px-1.5 py-0.5 rounded">x86_64</code> by GitHub Actions CI prior to cutting a public release tag.
+        LumaCinema distributes across three <span class="text-ink-primary font-medium">x86_64</span> Linux channels: <span class="text-ink-primary font-medium">Arch AUR</span> (<code class="font-mono text-[12px] text-primary bg-sunken-chrome px-1.5 py-0.5 rounded">.pkg.tar.zst</code> with unrestricted ALSA Exclusive, <code class="font-mono text-[12px] text-primary bg-sunken-chrome px-1.5 py-0.5 rounded">ReserveDevice1</code>, and bundled managed CamillaDSP 4.1), <span class="text-ink-primary font-medium">NixOS Flake</span> (<code class="font-mono text-[12px] text-primary bg-sunken-chrome px-1.5 py-0.5 rounded">flake.nix</code>), and <span class="text-ink-primary font-medium">Flatpak</span> (<code class="font-mono text-[12px] text-primary bg-sunken-chrome px-1.5 py-0.5 rounded">io.github.buguj23.LumaCinema</code> on <code class="font-mono text-[12px] text-primary bg-sunken-chrome px-1.5 py-0.5 rounded">org.kde.Platform//6.12</code>).
       </p>
     </section>
 
     <section class="space-y-6">
       <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-3 border-b hairline-divider">
         <div class="min-w-0">
-          <span class="font-mono text-[11px] text-primary">TRACK 01 // UNRESTRICTED HARDWARE ACCESS</span>
-          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-1">Native Distro Package</h2>
+          <span class="font-mono text-[11px] text-primary">CONVERGED CHANNELS // X86_64 ONLY</span>
+          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-1">Supported Distribution Channels</h2>
         </div>
         <div class="flex items-center gap-2 text-ink-tertiary font-mono text-[11px] tabular-nums">
           <span class="material-symbols-outlined text-[16px] text-status-emerald" aria-hidden="true">verified</span>
@@ -83,17 +83,17 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-6">
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <article class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between space-y-5">
           <div class="space-y-3 min-w-0">
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="min-w-0">
-                <h3 class="font-serif text-[20px] text-ink-primary">Arch / CachyOS</h3>
+                <h3 class="font-serif text-[20px] text-ink-primary">Arch / CachyOS (AUR)</h3>
                 <p class="text-[13px] text-ink-tertiary mt-0.5">Native .pkg.tar.zst · x86_64 · namcap checked</p>
               </div>
               <span class="font-mono text-[11px] text-primary bg-primary/10 border border-primary/30 px-2 py-0.5 rounded-full shrink-0">.pkg.tar.zst</span>
             </div>
-            <p class="text-[13px] text-ink-secondary">Built for Arch Linux and CachyOS with zstd compression, full ALSA Exclusive / D-Bus ReserveDevice1 support, and bundled CamillaDSP 4.1. Note: <code class="font-mono text-[11px]">PKGBUILD</code> tarball checksums will be pinned when cutting a tagged release.</p>
+            <p class="text-[13px] text-ink-secondary">Built for Arch Linux and CachyOS with zstd compression, full ALSA Exclusive / D-Bus <code class="font-mono text-[11px]">ReserveDevice1</code> support, and bundled managed CamillaDSP 4.1.</p>
           </div>
           <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
             <pre tabindex="0" role="region" aria-label="Arch and CachyOS install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>sudo pacman -U ./lumacinema-*-x86_64.pkg.tar.zst</code></pre>
@@ -102,28 +102,36 @@
             </button>
           </div>
         </article>
-      </div>
-    </section>
 
-    <section class="space-y-6">
-      <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-3 border-b hairline-divider">
-        <div class="min-w-0">
-          <span class="font-mono text-[11px] text-primary">TRACK 02 // SANDBOXED UNIVERSAL</span>
-          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-1">Sandboxed Universal Package</h2>
-        </div>
-        <span class="font-mono text-[11px] text-ink-tertiary">PORTAL-MEDIATED ISOLATION</span>
-      </div>
-      <div class="grid grid-cols-1 gap-6">
         <article class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between space-y-5">
-          <div class="space-y-4 min-w-0">
-            <div class="flex flex-wrap items-start justify-between gap-3">
+          <div class="space-y-3 min-w-0">
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <div class="min-w-0">
+                <h3 class="font-serif text-[20px] text-ink-primary">NixOS Flake</h3>
+                <p class="text-[13px] text-ink-tertiary mt-0.5">Declarative flake.nix · x86_64-linux</p>
+              </div>
+              <span class="font-mono text-[11px] text-spec-blue bg-spec-blue/10 border border-spec-blue/30 px-2 py-0.5 rounded-full shrink-0">flake.nix</span>
+            </div>
+            <p class="text-[13px] text-ink-secondary">Reproducible NixOS package building <code class="font-mono text-[11px]">luma-hub</code> and <code class="font-mono text-[11px]">luma-cinema</code> with Qt 6, Vulkan, Wayland, PipeWire, and systemd user unit wiring.</p>
+          </div>
+          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+            <pre tabindex="0" role="region" aria-label="NixOS flake run command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>nix run github:buguj23/LumaCinema#packages.x86_64-linux.default</code></pre>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="nix run github:buguj23/LumaCinema#packages.x86_64-linux.default" data-copy-label="NixOS flake run command" aria-label="Copy NixOS flake run command" title="Copy NixOS flake run command" type="button">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
+            </button>
+          </div>
+        </article>
+
+        <article class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between space-y-5">
+          <div class="space-y-3 min-w-0">
+            <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="min-w-0">
                 <h3 class="font-serif text-[20px] text-ink-primary">Flatpak</h3>
-                <p class="text-[13px] text-ink-tertiary mt-0.5">org.kde.Platform//6.12 + codecs-extra · x86_64</p>
+                <p class="text-[13px] text-ink-tertiary mt-0.5">org.kde.Platform//6.12 + codecs-extra</p>
               </div>
               <span class="font-mono text-[11px] text-dolby-violet bg-dolby-violet/10 border border-dolby-violet/30 px-2.5 py-0.5 rounded-full shrink-0">SANDBOXED</span>
             </div>
-            <p class="text-[13px] text-ink-secondary leading-relaxed">Sandboxed via Landlock (<code class="font-mono text-[11px]">/app</code> + document portal) and <code class="font-mono text-[11px] [overflow-wrap:anywhere]">org.freedesktop.portal.Secret</code>. Uses PipeWire audio; ALSA Exclusive device reservation is unavailable inside the sandbox.</p>
+            <p class="text-[13px] text-ink-secondary leading-relaxed">Universal <code class="font-mono text-[11px]">io.github.buguj23.LumaCinema</code> deliverable sandboxed via Landlock (<code class="font-mono text-[11px]">/app</code> + document portal) and <code class="font-mono text-[11px] [overflow-wrap:anywhere]">org.freedesktop.portal.Secret</code> with PipeWire audio.</p>
           </div>
           <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
             <pre tabindex="0" role="region" aria-label="Flatpak install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>flatpak install --user ./LumaCinema-x86_64.flatpak</code></pre>
@@ -185,7 +193,7 @@
         <div class="bg-sunken-chrome rounded-lg p-4 border border-outline-variant/40 flex items-start gap-3 min-w-0">
           <span class="material-symbols-outlined text-[18px] text-primary shrink-0 mt-0.5" aria-hidden="true">info</span>
           <p class="min-w-0 text-[13px] text-ink-secondary leading-relaxed [overflow-wrap:anywhere]">
-            <span class="text-ink-primary font-medium">Source Build Requirements:</span> Requires <code class="font-mono text-[11px] text-ink-primary">x86_64</code> Linux, Qt &ge; 6.7 (with Qt Quick, Multimedia, and ShaderTools), and Rust &ge; 1.88. Pass <code class="font-mono text-[11px] [overflow-wrap:anywhere]">-DENABLE_NATIVE_PLACEBO_ENGINE=OFF</code> to build without FFmpeg/libplacebo/libass dev packages.
+            <span class="text-ink-primary font-medium">Toolchain Note:</span> Building from source requires Qt &ge; 6.7 (Qt 6.12 recommended), CMake &ge; 3.25, Ninja, and Rust &ge; 1.88. On NixOS, run <code class="font-mono text-[11px] text-primary">nix develop</code> for a complete toolchain shell. Pass <code class="font-mono text-[11px] [overflow-wrap:anywhere]">-DENABLE_NATIVE_PLACEBO_ENGINE=OFF</code> to build without FFmpeg/libplacebo/libass dev packages.
           </p>
         </div>
       </div>
@@ -200,7 +208,7 @@
           <span class="font-mono text-[11px] text-ink-tertiary">&copy; 2026 LumaCinema Contributors.</span>
         </div>
         <p class="text-[13px] text-ink-tertiary leading-relaxed">
-          First-party source code is licensed under <span class="text-ink-secondary">MIT</span>. Combined binary distributions are NOT MIT-only and preserve upstream <span class="text-ink-secondary">LGPL-2.1, LGPL-3.0, MPL-2.0, ISC, and GPL-2.0+/GPL-3.0+</span> obligations.
+          First-party source code is licensed under <span class="text-ink-secondary">MIT</span>. Combined binary distributions are NOT MIT-only and preserve upstream <span class="text-ink-secondary">LGPL-2.1, LGPL-3.0, MPL-2.0, ISC, Unicode/ICU, and GPL-2.0+/GPL-3.0+</span> obligations.
         </p>
       </div>
       <div class="flex flex-col sm:flex-row flex-wrap items-start sm:items-center gap-4 sm:gap-6 text-[13px]">
