@@ -725,6 +725,12 @@ def main() -> int:
         # and toggling back OFF stores "0" (proving later CLI override in native_proxy_fallback).
         base_status = unix_rpc(str(verify_sock), "player_command", {"action": "status"})["result"]
         assert base_status["nativeVideoEngineEnabled"] is False, base_status
+        base_native_diag = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]["video"]["nativeEngine"]
+        native_compiled = bool(base_native_diag["compiled"])
+        if not native_compiled:
+            assert base_native_diag["compiled"] is False, base_native_diag
+            assert base_native_diag["selected"] is False and base_native_diag["active"] is False, base_native_diag
+            assert "frozen" in base_native_diag.get("reason", "").lower(), base_native_diag
         toggle_ui = unix_rpc(str(verify_sock), "dump_ui_state", {})["result"]
         assert "nativeEngineToggle" in toggle_ui and toggle_ui["nativeEngineToggle"]["visible"], toggle_ui
         assert toggle_ui["nativeEngineToggle"]["checked"] is False, toggle_ui["nativeEngineToggle"]
@@ -738,6 +744,8 @@ def main() -> int:
             st_on = unix_rpc(str(verify_sock), "player_command", {"action": "status"})["result"]
             hub_val = unix_rpc(str(hub_sock), "settings.get", {"keys": ["nativeVideoEngine"]})["result"].get("settings", {}).get("nativeVideoEngine")
             if st_on["nativeVideoEngineEnabled"] is True and hub_val == "1":
+                if not native_compiled:
+                    assert st_on["nativeVideoEngineSelected"] is False, st_on
                 toggled_on = True
                 break
             time.sleep(0.1)
@@ -759,6 +767,7 @@ def main() -> int:
             time.sleep(0.1)
         assert toggled_off, "Second click on nativeEngineToggle did not restore mpv default and persist nativeVideoEngine=0 to Hub"
         evidence["measurements"]["nativeSettingsToggle"] = {
+            "compiled": native_compiled,
             "defaultOff": True,
             "toggledOnPersisted": toggled_on,
             "toggledOffPersisted": toggled_off,
@@ -926,11 +935,17 @@ def main() -> int:
         )
         print("      Real authenticated Range playback: cold external, embedded return, seek, external switch and release passed")
 
-        from native_proxy_fallback import verify_native_proxy_fallback
-        evidence["measurements"]["nativeProxyFallback"] = verify_native_proxy_fallback(
-            unix_rpc, hub_sock, PLAYER_BIN, env, fixtures["ab"],
-        )
-        print("      Native presentation and mpv fallback retained the same authenticated Hub proxy lease")
+        from native_proxy_fallback import verify_frozen_native_mpv_fallback, verify_native_proxy_fallback
+        if native_compiled:
+            evidence["measurements"]["nativeProxyFallback"] = verify_native_proxy_fallback(
+                unix_rpc, hub_sock, PLAYER_BIN, env, fixtures["ab"],
+            )
+            print("      Native presentation and mpv fallback retained the same authenticated Hub proxy lease")
+        else:
+            evidence["measurements"]["nativeProxyFallback"] = verify_frozen_native_mpv_fallback(
+                unix_rpc, hub_sock, PLAYER_BIN, env, fixtures["ab"],
+            )
+            print("      Frozen native-OFF build verified clean stock mpv fallback over authenticated Hub proxy")
 
         print("[8/9] Checking ZERO QML runtime errors/warnings (TypeError / ReferenceError / ShaderEffect / Row anchors / Window) on stderr ...")
         evidence["pipeline"] = unix_rpc(str(verify_sock), "pipeline_json", {})["result"]

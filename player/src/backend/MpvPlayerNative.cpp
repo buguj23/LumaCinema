@@ -65,8 +65,10 @@ bool MpvPlayerController::nativeVideoEngineActive() const {
     return nativePlaybackSelected() && m_native->bridge->renderReady();
 }
 QString MpvPlayerController::nativeVideoEngineReason() const {
+    if (!LUMA_HAS_NATIVE_PLACEBO) {
+        return QStringLiteral("Experimental native FFmpeg/libplacebo engine is frozen and not compiled in default builds; playback uses stock mpv");
+    }
     if (!nativeVideoEngineEnabled()) return QStringLiteral("Experimental native engine is disabled");
-    if (!LUMA_HAS_NATIVE_PLACEBO) return QStringLiteral("Native FFmpeg/libplacebo dependencies were not available at build time");
     if (!m_native->fallbackReason.isEmpty()) return m_native->fallbackReason;
     return m_native->bridge->surfaceCapability().reason;
 }
@@ -184,7 +186,7 @@ void MpvPlayerController::setNativeVideoEngineEnabled(bool enabled) {
 }
 
 QString MpvPlayerController::nativeCompatibilityReason(const PlaybackSession::Request &request) const {
-    if (!LUMA_HAS_NATIVE_PLACEBO) return QStringLiteral("Native FFmpeg/libplacebo engine was not compiled");
+    if (!LUMA_HAS_NATIVE_PLACEBO) return QStringLiteral("Experimental native FFmpeg/libplacebo engine is frozen and not compiled in this build; using mpv");
     if (request.audioOnly || request.liveStream) return QStringLiteral("Native experiment supports finite video media; using mpv for audio-only/live input");
     const QUrl url(request.target);
     if (!url.scheme().isEmpty() && url.scheme() != QLatin1String("file") && !request.confinedProxy)
