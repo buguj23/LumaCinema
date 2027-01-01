@@ -348,8 +348,31 @@ if(LUMA_SANITIZER_FLAGS)
     target_link_options(luma-core PUBLIC ${LUMA_SANITIZER_FLAGS})
 endif()
 
+set(LUMA_VIDEO_VIEWPORT_SRCS
+    src/display/VideoPostMaterial.hpp
+    src/display/VideoPostMaterial.cpp
+    src/display/VideoStageNode.hpp
+    src/display/VideoStageNode.cpp
+    src/display/VideoViewportItem.hpp
+    src/display/VideoViewportItem.cpp
+)
+
+set(LUMA_MPV_CONTROLLER_SRCS
+    src/backend/MpvPlayerController.hpp
+    src/backend/MpvPlayerController.cpp
+    src/backend/MpvPlayerPlayback.cpp
+    src/backend/MpvPlayerTracks.cpp
+    src/backend/MpvPlayerShaders.cpp
+    src/backend/MpvPlayerAudio.cpp
+    src/backend/MpvPlayerEvents.cpp
+    src/backend/MpvPlayerNative.hpp
+    src/backend/MpvPlayerNative.cpp
+)
+
 qt_add_executable(luma-cinema
     src/main.cpp
+    src/app/StartupBootstrap.hpp
+    src/app/StartupBootstrap.cpp
     src/core/AppFonts.hpp
     src/core/DesktopBridge.hpp
     src/core/DesktopBridge.cpp
@@ -367,14 +390,10 @@ qt_add_executable(luma-cinema
     src/gpu/VulkanTelemetry.cpp
     src/gpu/VulkanRingInterop.hpp
     src/gpu/VulkanRingInterop.cpp
-    src/display/VideoViewportItem.hpp
-    src/display/VideoViewportItem.cpp
+    ${LUMA_VIDEO_VIEWPORT_SRCS}
     src/backend/DirectHdrLauncher.hpp
     src/backend/DirectHdrLauncher.cpp
-    src/backend/MpvPlayerController.hpp
-    src/backend/MpvPlayerController.cpp
-    src/backend/MpvPlayerNative.hpp
-    src/backend/MpvPlayerNative.cpp
+    ${LUMA_MPV_CONTROLLER_SRCS}
     src/ui/RhineArchiveItem.hpp
     src/ui/RhineArchiveItem.cpp
     src/audio/PipeWireController.hpp
@@ -641,8 +660,7 @@ if(BUILD_TESTING)
     if(LUMA_HAS_NATIVE_PLACEBO)
         add_executable(luma_native_surface_integration
             tests/native_surface_integration.cpp
-            src/display/VideoViewportItem.hpp
-            src/display/VideoViewportItem.cpp
+            ${LUMA_VIDEO_VIEWPORT_SRCS}
             src/gpu/VulkanRingInterop.hpp
             src/gpu/VulkanRingInterop.cpp)
         target_link_libraries(luma_native_surface_integration PRIVATE
@@ -680,8 +698,7 @@ if(BUILD_TESTING)
 
     add_executable(luma_video_surface_integration
         tests/video_surface_integration.cpp
-        src/display/VideoViewportItem.hpp
-        src/display/VideoViewportItem.cpp
+        ${LUMA_VIDEO_VIEWPORT_SRCS}
         src/gpu/VulkanRingInterop.hpp
         src/gpu/VulkanRingInterop.cpp
     )
@@ -737,14 +754,10 @@ if(BUILD_TESTING)
         src/gpu/VulkanTelemetry.cpp
         src/gpu/VulkanRingInterop.hpp
         src/gpu/VulkanRingInterop.cpp
-        src/display/VideoViewportItem.hpp
-        src/display/VideoViewportItem.cpp
+        ${LUMA_VIDEO_VIEWPORT_SRCS}
         src/backend/DirectHdrLauncher.hpp
         src/backend/DirectHdrLauncher.cpp
-        src/backend/MpvPlayerController.hpp
-        src/backend/MpvPlayerController.cpp
-        src/backend/MpvPlayerNative.hpp
-        src/backend/MpvPlayerNative.cpp
+        ${LUMA_MPV_CONTROLLER_SRCS}
         src/audio/PipeWireController.hpp
         src/audio/PipeWireController.cpp
     )
@@ -790,8 +803,7 @@ if(BUILD_TESTING)
 
     add_executable(luma_vulkan_ring_tests
         tests/vulkan_ring_tests.cpp
-        src/display/VideoViewportItem.hpp
-        src/display/VideoViewportItem.cpp
+        ${LUMA_VIDEO_VIEWPORT_SRCS}
         src/gpu/VulkanRingInterop.hpp
         src/gpu/VulkanRingInterop.cpp
     )
