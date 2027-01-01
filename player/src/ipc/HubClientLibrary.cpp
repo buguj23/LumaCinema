@@ -1,5 +1,7 @@
 #include "ipc/HubClient.hpp"
 
+#include <algorithm>
+
 namespace luma {
 
 namespace {
@@ -231,5 +233,70 @@ void HubClient::refreshFolders() {
         }
     });
 }
+
+
+void HubClient::rebuildLibraryPathIndex() {
+    m_libraryPathIndex.clear();
+    m_libraryPathIndex.reserve(m_libraryItems.size());
+    for (int i = 0; i < m_libraryItems.size(); ++i) {
+        const QString p = m_libraryItems[i].toMap().value(QStringLiteral("path")).toString();
+        if (!p.isEmpty() && !m_libraryPathIndex.contains(p)) {
+            m_libraryPathIndex.insert(p, i);
+        }
+    }
+}
+
+bool HubClient::patchLibraryProgressInPlace(const QString &path,
+                                            double resumeSec,
+                                            double durationSec,
+                                            bool clearAll,
+                                            bool completed,
+                                            bool emitSignal) {
+    auto applyOne = [&](int i) {
+        QVariantMap item = m_libraryItems[i].toMap();
+        const double dur = clearAll ? item.value(QStringLiteral("durationSec")).toDouble() : durationSec;
+        const bool finished = (!clearAll && completed);
+        const bool nearEof = (!clearAll && dur > 1.0 && resumeSec >= dur * 0.99 && (dur - resumeSec) <= 1.0);
+        const double storedPos = (clearAll || finished || nearEof)
+                                     ? 0.0
+                                     : std::max(0.0, resumeSec);
+        item[QStringLiteral("resumeSec")] = storedPos;
+        if (!clearAll && dur > 1.0) {
+            item[QStringLiteral("durationSec")] = dur;
+        }
+        item[QStringLiteral("progress")] = (dur > 1.0) ? std::clamp(storedPos / dur, 0.0, 1.0) : 0.0;
+        if (finished) {
+            item[QStringLiteral("isWatched")] = true;
+        }
+        m_libraryItems[i] = item;
+    };
+
+    bool mutated = false;
+    if (clearAll) {
+        for (int i = 0; i < m_libraryItems.size(); ++i) {
+            applyOne(i);
+            mutated = true;
+        }
+    } else {
+        const auto idxIt = m_libraryPathIndex.constFind(path);
+        if (idxIt != m_libraryPathIndex.constEnd()) {
+            const int i = idxIt.value();
+            if (i >= 0 && i < m_libraryItems.size()) {
+                applyOne(i);
+                mutated = true;
+            }
+        }
+    }
+    if (mutated) {
+        m_libraryModel->patchProgress(path, resumeSec, durationSec, clearAll, completed);
+        if (clearAll) {
+            emit libraryChanged();
+        } else if (emitSignal) {
+            emit progressPatched(path, resumeSec, durationSec, completed);
+        }
+    }
+    return mutated && !clearAll;
+}
+
 
 } // namespace luma
