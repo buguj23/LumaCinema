@@ -12,6 +12,7 @@ BentoDrawerFrame {
         if (visible) {
             Vulkan.ensureInitialized()
             PipeWire.ensureAudioSubsystemInitialized()
+            Player.ensureVapourSynthProbed()
         }
     }
 
