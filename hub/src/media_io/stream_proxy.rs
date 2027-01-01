@@ -1442,11 +1442,7 @@ mod tests {
         drop(first);
         tokio::time::sleep(ttl * 3).await;
         assert_eq!(
-            second
-                .read_chunk_slice(0, payload.len())
-                .await
-                .unwrap()
-                .as_ref(),
+            &*second.read_chunk_slice(0, payload.len()).await.unwrap(),
             payload.as_slice()
         );
         let retained_cache = Arc::clone(&second.cache);
