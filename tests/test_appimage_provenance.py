@@ -292,5 +292,36 @@ class AppImageProvenanceTests(unittest.TestCase):
                 archive.verify_source(src_dir, "foo", "1.0-1")
 
 
+    def test_package_notices_strips_trailing_sentence_period(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            doc_dir = base / "doc" / "libsample0"
+            common_dir = base / "common-licenses"
+            evidence = base / "evidence"
+            doc_dir.mkdir(parents=True)
+            common_dir.mkdir(parents=True)
+            (doc_dir / "copyright").write_text(
+                "See /usr/share/common-licenses/Apache-2.0.\n"
+                "Also /usr/share/common-licenses/LGPL-2.1.. \n",
+                encoding="utf-8",
+            )
+            (common_dir / "Apache-2.0").write_text("Apache License 2.0\n", encoding="utf-8")
+            (common_dir / "LGPL-2.1").write_text("LGPL 2.1\n", encoding="utf-8")
+
+            orig_path = PROVENANCE.Path
+            def mapped_path(val):
+                s = str(val)
+                if s == "/usr/share/doc":
+                    return base / "doc"
+                if s == "/usr/share":
+                    return base
+                return orig_path(val)
+
+            with mock.patch.object(PROVENANCE, "Path", side_effect=mapped_path):
+                notices = PROVENANCE.package_notices("libsample0:amd64", evidence)
+            self.assertIn("common-licenses/Apache-2.0", notices)
+            self.assertIn("common-licenses/LGPL-2.1", notices)
+
+
 if __name__ == "__main__":
     unittest.main()
