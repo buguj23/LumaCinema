@@ -613,6 +613,7 @@ install(FILES
         "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/libass-ISC.txt"
         "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/FFmpeg-LGPL-2.1-n6.1.1.txt"
         "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/mpv-Copyright-0.42.0.txt"
+        "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/RUST_CRATES.txt"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/lumacinema/third-party")
 
 # C++ Unit Tests (CTest)
