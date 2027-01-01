@@ -123,14 +123,8 @@ jobs:
       - name: Resolve Flatpak manifest path and app ID
         id: flatpak-meta
         run: |
-          manifest=""
-          for candidate in packaging/flatpak/io.github.buguj23.LumaCinema.yml packaging/flatpak/io.lumacinema.LumaCinema.yml; do
-            if [ -f "$candidate" ]; then
-              manifest="$candidate"
-              break
-            fi
-          done
-          test -n "$manifest"
+          manifest="packaging/flatpak/io.github.buguj23.LumaCinema.yml"
+          test -f "$manifest"
           app_id="$(basename "$manifest" .yml)"
           echo "manifest=${manifest}" >> "$GITHUB_OUTPUT"
           echo "app_id=${app_id}" >> "$GITHUB_OUTPUT"
@@ -236,19 +230,12 @@ jobs:
             ./packaging/arch/check-namcap.sh /tmp/arch-build/PKGBUILD dist-arch/lumacinema-[0-9]*.pkg.tar.zst
           pacman -U --noconfirm dist-arch/lumacinema-[0-9]*.pkg.tar.zst
           QT_QPA_PLATFORM=offscreen luma-cinema --version
-          metainfo_arg=()
-          for candidate in /usr/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml /usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml; do
-            if [ -f "$candidate" ]; then
-              metainfo_arg=(--metainfo "$candidate")
-              break
-            fi
-          done
           python3 packaging/ci/verify-package-compliance.py / \
             --camilladsp-bin /usr/lib/lumacinema/luma-camilladsp \
             --camilladsp-notice-dir /usr/share/licenses/lumacinema/camilladsp \
             --camilladsp-version "${CAMILLADSP_REPORTED_VERSION}" \
             --camilladsp-commit "${CAMILLADSP_COMMIT}" \
-            "${metainfo_arg[@]}"
+            --metainfo /usr/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml
           dbus-run-session -- python3 tests/test_camilladsp_route.py \
             --driver /tmp/arch-build/src/build/player/luma_camilladsp_integration \
             --camilladsp /usr/lib/lumacinema/luma-camilladsp
