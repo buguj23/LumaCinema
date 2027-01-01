@@ -3,6 +3,7 @@
 #include "audio/TicketAudioPlayer.hpp"
 #include "audio/dsp/CamillaDspManager.hpp"
 #include "backend/DirectHdrLauncher.hpp"
+#include "backend/MpvAsyncHelpers.hpp"
 #include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
@@ -45,6 +46,7 @@
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QThreadPool>
 #include <QTimer>
 #include <atomic>
 #include <chrono>
@@ -5633,6 +5635,190 @@ void testAsyncDisplayColorProbeAndStaleGeneration() {
     }
 }
 
+void testAsyncMpvPropertyHelpersAndWorkerCancellation() {
+    // 1. Verify non-overlapping reply_userdata ranges across observed, screenshot, async property, and native layers
+    expect(MpvReplyRanges::kObservedMax < MpvReplyRanges::kScreenshotMin
+               && MpvReplyRanges::kScreenshotMax < MpvReplyRanges::kAsyncPropertyMin
+               && MpvReplyRanges::kAsyncPropertyMax < MpvReplyRanges::kNativeReplyBase,
+           "MpvReplyRanges partitions reply_userdata without overlap across all layers");
+
+    // 2. osd-dimensions parsing from observed MPV_FORMAT_NODE map
+    {
+        QVariantMap validMap;
+        validMap.insert(QStringLiteral("w"), 1920);
+        validMap.insert(QStringLiteral("h"), 1080);
+        validMap.insert(QStringLiteral("ml"), 192);
+        validMap.insert(QStringLiteral("mr"), 192);
+        validMap.insert(QStringLiteral("mt"), 0);
+        validMap.insert(QStringLiteral("mb"), 0);
+        const auto parsed = MpvAsyncHelpers::parseOsdDimensionsMap(validMap);
+        expect(parsed.has_value()
+                   && std::abs(parsed->x() - 0.1) < 1e-6
+                   && std::abs(parsed->y() - 0.0) < 1e-6
+                   && std::abs(parsed->width() - 0.8) < 1e-6
+                   && std::abs(parsed->height() - 1.0) < 1e-6,
+               "parseOsdDimensionsMap extracts normalized [0..1] video rect from osd-dimensions map");
+
+        QVariantMap negMargins;
+        negMargins.insert(QStringLiteral("w"), 1280);
+        negMargins.insert(QStringLiteral("h"), 720);
+        negMargins.insert(QStringLiteral("ml"), -15);
+        negMargins.insert(QStringLiteral("mt"), -4);
+        const auto clamped = MpvAsyncHelpers::parseOsdDimensionsMap(negMargins);
+        expect(clamped.has_value() && clamped->x() == 0.0 && clamped->y() == 0.0,
+               "parseOsdDimensionsMap clamps negative margins to 0.0");
+
+        QVariantMap invalidMap;
+        invalidMap.insert(QStringLiteral("w"), 0);
+        invalidMap.insert(QStringLiteral("h"), 1080);
+        expect(!MpvAsyncHelpers::parseOsdDimensionsMap(invalidMap).has_value(),
+               "parseOsdDimensionsMap rejects zero/negative viewport dimensions");
+    }
+
+    // 3. Observed sub-text formatting
+    expect(MpvAsyncHelpers::formatSubtitleText(QStringLiteral("  Hello\nWorld  ")) == QStringLiteral("Hello / World"),
+           "formatSubtitleText normalizes multiline subtitle text to single-line slash-separated string");
+    expect(MpvAsyncHelpers::formatSubtitleText(QStringLiteral("   ")).isEmpty(),
+           "formatSubtitleText normalizes whitespace-only subtitle text to empty");
+
+    // 4. Async property-set error fallbacks (sub-hdr-peak & audio-swresample-o)
+    expect(MpvAsyncHelpers::subHdrPeakFallback(QStringLiteral("auto"), -4) == QStringLiteral("1000"),
+           "subHdrPeakFallback returns '1000' when 'auto' fails asynchronously");
+    expect(MpvAsyncHelpers::subHdrPeakFallback(QStringLiteral("auto"), 0).isEmpty(),
+           "subHdrPeakFallback returns empty when 'auto' succeeds");
+    expect(MpvAsyncHelpers::subHdrPeakFallback(QStringLiteral("sdr"), -4).isEmpty(),
+           "subHdrPeakFallback does not trigger fallback for non-'auto' values");
+    expect(MpvAsyncHelpers::shouldRevertAudioSwresample(QStringLiteral("cheby=1"), -4),
+           "shouldRevertAudioSwresample returns true when non-empty audio-swresample-o fails");
+    expect(!MpvAsyncHelpers::shouldRevertAudioSwresample(QStringLiteral("cheby=1"), 0),
+           "shouldRevertAudioSwresample returns false on success");
+    expect(!MpvAsyncHelpers::shouldRevertAudioSwresample(QString(), -4),
+           "shouldRevertAudioSwresample returns false for empty value");
+
+    // 5. Generation and batch sequence cancellation guards
+    expect(MpvAsyncHelpers::isGenerationCurrent(4, 4),
+           "isGenerationCurrent accepts matching generation");
+    expect(!MpvAsyncHelpers::isGenerationCurrent(3, 4),
+           "isGenerationCurrent rejects stale generation");
+    expect(MpvAsyncHelpers::isBatchCurrent(4, 4, 12, 12),
+           "isBatchCurrent accepts matching generation and batch sequence");
+    expect(!MpvAsyncHelpers::isBatchCurrent(4, 4, 11, 12),
+           "isBatchCurrent rejects superseded batch sequence in same generation");
+
+    // 6. Sidecar artwork discovery priority and remote URL exclusion
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Created temp dir for sidecar artwork discovery test");
+        const QString mediaPath = tmp.filePath(QStringLiteral("AlbumTrack.flac"));
+        {
+            QFile f(mediaPath);
+            if (f.open(QIODevice::WriteOnly)) f.write("stub");
+        }
+        expect(MediaHelpers::discoverSidecarArtwork(mediaPath).isEmpty(),
+               "discoverSidecarArtwork returns empty when no artwork files exist");
+        expect(MediaHelpers::discoverSidecarArtwork(QStringLiteral("https://example.com/movie.mkv")).isEmpty(),
+               "discoverSidecarArtwork ignores remote URLs without filesystem access");
+
+        const QString folderJpg = tmp.filePath(QStringLiteral("folder.jpg"));
+        {
+            QFile f(folderJpg);
+            if (f.open(QIODevice::WriteOnly)) f.write("jpg");
+        }
+        expect(MediaHelpers::discoverSidecarArtwork(mediaPath) == QUrl::fromLocalFile(folderJpg).toString(),
+               "discoverSidecarArtwork finds folder.jpg fallback");
+
+        const QString coverJpg = tmp.filePath(QStringLiteral("cover.jpg"));
+        {
+            QFile f(coverJpg);
+            if (f.open(QIODevice::WriteOnly)) f.write("jpg");
+        }
+        expect(MediaHelpers::discoverSidecarArtwork(mediaPath) == QUrl::fromLocalFile(coverJpg).toString(),
+               "discoverSidecarArtwork prefers cover.jpg over folder.jpg");
+
+        const QString posterJpg = tmp.filePath(QStringLiteral("poster.jpg"));
+        {
+            QFile f(posterJpg);
+            if (f.open(QIODevice::WriteOnly)) f.write("poster");
+        }
+        expect(MediaHelpers::discoverSidecarArtwork(mediaPath) == QUrl::fromLocalFile(posterJpg).toString(),
+               "discoverSidecarArtwork prefers poster.jpg over cover.jpg");
+    }
+
+    // 7. Worker-thread discovery + SafeEmitter + generation-token cancellation (out-of-order completion)
+    {
+        struct WorkerState {
+            std::atomic<uint64_t> currentGen{1};
+            std::atomic<bool> gen1Entered{false};
+            std::atomic<bool> releaseGen1{false};
+            std::atomic<bool> gen1Done{false};
+            std::atomic<bool> gen2Done{false};
+            QString appliedResult;
+            int applyCount = 0;
+        };
+        auto st = std::make_shared<WorkerState>();
+        QObject owner;
+        auto emitter = std::make_shared<SafeEmitter<QObject>>(&owner);
+
+        // Generation 1 starts first, blocks in worker thread
+        const uint64_t g1 = st->currentGen.load(std::memory_order_acquire);
+        QThreadPool::globalInstance()->start([st, emitter, g1]() {
+            st->gen1Entered.store(true, std::memory_order_release);
+            QElapsedTimer t;
+            t.start();
+            while (!st->releaseGen1.load(std::memory_order_acquire) && t.elapsed() < 2000) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            emitter->post([st, g1](QObject *) {
+                if (MpvAsyncHelpers::isGenerationCurrent(g1, st->currentGen.load(std::memory_order_acquire))) {
+                    st->appliedResult = QStringLiteral("stale-gen1");
+                    ++st->applyCount;
+                }
+                st->gen1Done.store(true, std::memory_order_release);
+            });
+        });
+
+        QElapsedTimer waitStart;
+        waitStart.start();
+        while (!st->gen1Entered.load(std::memory_order_acquire) && waitStart.elapsed() < 2000) {
+            QThread::msleep(5);
+        }
+
+        // Generation 2 supersedes generation 1 and completes first
+        st->currentGen.store(2, std::memory_order_release);
+        const uint64_t g2 = 2;
+        QThreadPool::globalInstance()->start([st, emitter, g2]() {
+            emitter->post([st, g2](QObject *) {
+                if (MpvAsyncHelpers::isGenerationCurrent(g2, st->currentGen.load(std::memory_order_acquire))) {
+                    st->appliedResult = QStringLiteral("fresh-gen2");
+                    ++st->applyCount;
+                }
+                st->gen2Done.store(true, std::memory_order_release);
+            });
+        });
+
+        waitStart.restart();
+        while (!st->gen2Done.load(std::memory_order_acquire) && waitStart.elapsed() < 2000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+
+        // Release generation 1 so its stale callback arrives AFTER generation 2
+        st->releaseGen1.store(true, std::memory_order_release);
+        waitStart.restart();
+        while (!st->gen1Done.load(std::memory_order_acquire) && waitStart.elapsed() < 2000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+
+        expect(st->gen1Done.load(std::memory_order_acquire) && st->gen2Done.load(std::memory_order_acquire),
+               "Both out-of-order worker tasks completed cleanly");
+        expect(st->appliedResult == QStringLiteral("fresh-gen2") && st->applyCount == 1,
+               "Generation token drops stale out-of-order worker completion without overwriting newer session");
+        emitter->invalidate();
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -5680,5 +5866,6 @@ int main(int argc, char *argv[]) {
     testAsyncAlsaReservationAndRouteCoordination();
     testAsyncCamillaBinaryProbeAndNonBlockingBypass();
     testAsyncDisplayColorProbeAndStaleGeneration();
+    testAsyncMpvPropertyHelpersAndWorkerCancellation();
     return g_failures == 0 ? 0 : 1;
 }

@@ -8,6 +8,7 @@
 #include <QString>
 #include <QStringDecoder>
 #include <QStringList>
+#include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
 #include <algorithm>
@@ -265,6 +266,21 @@ public:
                 if (!parsed.isEmpty()) {
                     return parsed;
                 }
+            }
+        }
+        return {};
+    }
+
+    static QString discoverSidecarArtwork(const QString &mediaPath) {
+        if (mediaPath.isEmpty() || mediaPath.contains(QStringLiteral("://"))) {
+            return {};
+        }
+        const QDir dir = QFileInfo(mediaPath).dir();
+        for (const QString &cand : {QStringLiteral("poster.jpg"), QStringLiteral("poster.png"),
+                                    QStringLiteral("cover.jpg"), QStringLiteral("cover.png"),
+                                    QStringLiteral("folder.jpg"), QStringLiteral("backdrop.jpg")}) {
+            if (dir.exists(cand)) {
+                return QUrl::fromLocalFile(dir.filePath(cand)).toString();
             }
         }
         return {};

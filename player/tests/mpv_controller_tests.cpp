@@ -11,6 +11,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QGuiApplication>
+#include <QProcess>
 #include <QTemporaryDir>
 #include <QThread>
 
@@ -134,29 +135,30 @@ void testRuntimeAoAndAlsaReleaseSignals() {
     ctrl.ensureInitialized();
     expect(ctrl.rawHandle() != nullptr, "MpvPlayerController initializes embedded libmpv");
 
-    // 1. Runtime ao switching to ALSA exclusive
+    // 1. Runtime ao switching to ALSA exclusive (async libmpv property writes)
     ctrl.selectAudioDevice(QStringLiteral("alsa/hw:1,0"));
-    expect(mpvString(ctrl.rawHandle(), "ao") == QStringLiteral("alsa"),
+    expect(waitForCondition([&]() { return mpvString(ctrl.rawHandle(), "ao") == QStringLiteral("alsa"); }, 2000),
            "applyPipeWireAudioConfig updates embedded libmpv ao to 'alsa' at runtime");
-    expect(mpvString(ctrl.rawHandle(), "audio-device") == QStringLiteral("alsa/hw:1,0"),
+    expect(waitForCondition([&]() { return mpvString(ctrl.rawHandle(), "audio-device") == QStringLiteral("alsa/hw:1,0"); }, 2000),
            "applyPipeWireAudioConfig applies planned ALSA audio-device");
 
     // 2. alsaDevicePauseReleased detaches libmpv ALSA handle and setPaused(false) re-attaches it
     emit pipewire.outputArbiter()->alsaDevicePauseReleased(1);
-    expect(mpvString(ctrl.rawHandle(), "ao") == QStringLiteral("null"),
+    expect(waitForCondition([&]() { return mpvString(ctrl.rawHandle(), "ao") == QStringLiteral("null"); }, 2000),
            "alsaDevicePauseReleased detaches libmpv by setting ao=null");
-    expect(mpvString(ctrl.rawHandle(), "audio-device") == QStringLiteral("null"),
+    expect(waitForCondition([&]() { return mpvString(ctrl.rawHandle(), "audio-device") == QStringLiteral("null"); }, 2000),
            "alsaDevicePauseReleased detaches libmpv by setting audio-device=null");
 
     // While paused and detached, an unrelated audio config signal must not prematurely re-open ALSA
     emit pipewire.audioConfigChanged();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     expect(mpvString(ctrl.rawHandle(), "ao") == QStringLiteral("null"),
            "audioConfigChanged while paused+detached preserves ao=null until resume");
 
     ctrl.setPaused(false);
-    expect(mpvString(ctrl.rawHandle(), "ao") == QStringLiteral("alsa"),
+    expect(waitForCondition([&]() { return mpvString(ctrl.rawHandle(), "ao") == QStringLiteral("alsa"); }, 2000),
            "setPaused(false) re-applies planned ao='alsa' after pause release");
-    expect(mpvString(ctrl.rawHandle(), "audio-device") == QStringLiteral("alsa/hw:1,0"),
+    expect(waitForCondition([&]() { return mpvString(ctrl.rawHandle(), "audio-device") == QStringLiteral("alsa/hw:1,0"); }, 2000),
            "setPaused(false) re-applies planned audio-device after pause release");
 
     // 3. alsaDevicePreempted pauses playback, drops ALSA handle, and surfaces an OSD message
@@ -165,9 +167,9 @@ void testRuntimeAoAndAlsaReleaseSignals() {
 
     emit pipewire.outputArbiter()->alsaDevicePreempted(1);
     expect(ctrl.paused(), "alsaDevicePreempted pauses playback immediately");
-    expect(mpvString(ctrl.rawHandle(), "ao") == QStringLiteral("null"),
+    expect(waitForCondition([&]() { return mpvString(ctrl.rawHandle(), "ao") == QStringLiteral("null"); }, 2000),
            "alsaDevicePreempted drops ALSA handle (ao=null)");
-    expect(mpvString(ctrl.rawHandle(), "audio-device") == QStringLiteral("null"),
+    expect(waitForCondition([&]() { return mpvString(ctrl.rawHandle(), "audio-device") == QStringLiteral("null"); }, 2000),
            "alsaDevicePreempted drops ALSA handle (audio-device=null)");
     expect(!ctrl.osdText().trimmed().isEmpty(),
            "alsaDevicePreempted notifies user with a concise OSD message");
@@ -178,9 +180,9 @@ void testRuntimeAoAndAlsaReleaseSignals() {
     ctrl.setPaused(false);
     expect(pipewire.reserveDeviceState() == QStringLiteral("blocked-sandbox"),
            "Sandbox gating preserves blocked-sandbox state in AudioOutputArbiter");
-    expect(mpvString(ctrl.rawHandle(), "ao") == QStringLiteral("pipewire,pulse"),
+    expect(waitForCondition([&]() { return mpvString(ctrl.rawHandle(), "ao") == QStringLiteral("pipewire,pulse"); }, 2000),
            "Sandboxed ALSA selection falls back runtime ao to PipeWire");
-    expect(mpvString(ctrl.rawHandle(), "audio-device") == QStringLiteral("auto"),
+    expect(waitForCondition([&]() { return mpvString(ctrl.rawHandle(), "audio-device") == QStringLiteral("auto"); }, 2000),
            "Sandboxed ALSA selection falls back audio-device to auto");
 }
 
@@ -742,6 +744,125 @@ void testDeferredVapourSynthProbeAndNvofCache() {
            "Repeated ensureVapourSynthProbed() calls do not re-trigger completed probe");
 }
 
+void testAsyncPropertyReadsWritesAndWorkerOffload() {
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "Created temporary directory for async property & worker I/O tests");
+
+    const QString mediaA = tmp.filePath(QStringLiteral("alpha.wav"));
+    const QString mediaB = tmp.filePath(QStringLiteral("beta.wav"));
+    expect(writeSilentWav(mediaA, 4000), "Generated alpha.wav fixture");
+    expect(writeSilentWav(mediaB, 4000), "Generated beta.wav fixture");
+
+    // Sidecar subtitle, synced lyrics, and cover artwork for beta.wav
+    const QString betaSub = tmp.filePath(QStringLiteral("beta.srt"));
+    {
+        QFile f(betaSub);
+        expect(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "Created beta.srt fixture");
+        f.write("1\n00:00:00,000 --> 00:00:03,000\nAsync Subtitle Line\n");
+    }
+    const QString betaLrc = tmp.filePath(QStringLiteral("beta.lrc"));
+    {
+        QFile f(betaLrc);
+        expect(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "Created beta.lrc fixture");
+        f.write("[00:00.10]First async lyric line\n[00:01.50]Second async lyric line\n");
+    }
+    const QString betaArt = tmp.filePath(QStringLiteral("cover.jpg"));
+    {
+        QFile f(betaArt);
+        expect(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "Created cover.jpg sidecar artwork fixture");
+        f.write("fake-jpeg-bytes");
+    }
+
+    PipeWireController pipewire(nullptr);
+    AudioCapabilitySnapshot nullCaps;
+    nullCaps.pipewireAvailable = false;
+    nullCaps.alsaAvailable = false;
+    pipewire.outputArbiter()->setCapabilities(nullCaps);
+
+    MpvPlayerController ctrl(nullptr, &pipewire, nullptr);
+    ctrl.ensureInitialized();
+
+    // 1. Rapid session switch (alpha -> beta) verifies generation cancellation and background worker offload of synced lyrics
+    ctrl.loadMedia(mediaA, 0.0, QStringLiteral("Alpha"));
+    ctrl.loadMedia(mediaB, 0.0, QStringLiteral("Beta"));
+    ctrl.setPaused(true);
+
+    const bool settledOnBeta = waitForCondition([&]() {
+        return ctrl.currentPath() == mediaB
+               && ctrl.hasLyrics()
+               && ctrl.lyricsLines().size() == 2;
+    }, 6000);
+    expect(settledOnBeta,
+           "Background worker offloads synced lyrics discovery for current audio session without stale overwrite");
+
+    // 1b. Video fixture verifies background worker offload of external subtitle discovery and sidecar artwork
+    const QString videoPath = tmp.filePath(QStringLiteral("gamma.mkv"));
+    const QString gammaSub = tmp.filePath(QStringLiteral("gamma.srt"));
+    {
+        QFile f(gammaSub);
+        expect(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "Created gamma.srt fixture");
+        f.write("1\n00:00:00,000 --> 00:00:02,000\nAsync Video Subtitle\n");
+    }
+    QProcess ffmpeg;
+    ffmpeg.start(QStringLiteral("ffmpeg"),
+                 {QStringLiteral("-y"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+                  QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), QStringLiteral("color=c=black:s=64x64:d=2"),
+                  QStringLiteral("-c:v"), QStringLiteral("mpeg4"), videoPath});
+    if (ffmpeg.waitForFinished(5000) && ffmpeg.exitCode() == 0 && QFile::exists(videoPath)) {
+        ctrl.setNativeVideoEngineEnabled(false);
+        mpv_set_property_string(ctrl.rawHandle(), "vo", "null");
+        ctrl.setRenderContextReady(true);
+        ctrl.loadMedia(videoPath, 0.0, QStringLiteral("Gamma"));
+        ctrl.setPaused(true);
+        const bool settledOnGamma = waitForCondition([&]() {
+            return ctrl.currentPath() == videoPath
+                   && ctrl.mediaInfo().value(QStringLiteral("artUrl")).toString().endsWith(QStringLiteral("cover.jpg"))
+                   && !ctrl.subtitleTracks().isEmpty();
+        }, 6000);
+        expect(settledOnGamma,
+               "Background worker offloads external subtitle discovery and sidecar artwork for video session");
+    }
+
+    // 2. Async live stats overlay activation & GUI-thread latency benchmark (< 1 ms per call)
+    QElapsedTimer statsTimer;
+    statsTimer.start();
+    ctrl.setStatsOverlayActive(true);
+    const double statsCallMs = static_cast<double>(statsTimer.nsecsElapsed()) / 1e6;
+    std::cout << "[BENCH] setStatsOverlayActive(true) GUI-thread latency: " << statsCallMs << " ms\n";
+    expect(statsCallMs < 5.0, "setStatsOverlayActive(true) returns without blocking GUI thread");
+
+    // 3. Rapid picture & playback slider drags (25 async property writes) latency benchmark
+    QElapsedTimer dragTimer;
+    dragTimer.start();
+    for (int i = 0; i < 25; ++i) {
+        ctrl.setBrightness((i % 10) - 5);
+        ctrl.setContrast((i % 8) - 4);
+        ctrl.setSaturation((i % 6) - 3);
+        ctrl.setHue((i % 4) - 2);
+        ctrl.setGammaAdjust((i % 5) - 2);
+    }
+    const double totalDragMs = static_cast<double>(dragTimer.nsecsElapsed()) / 1e6;
+    const double avgCallMs = totalDragMs / 125.0;
+    std::cout << "[BENCH] 125 picture-control async property writes: total=" << totalDragMs
+              << " ms, avg=" << avgCallMs << " ms/call\n";
+    expect(avgCallMs < 1.0, "Rapid picture slider drags average < 1 ms per GUI-thread call");
+
+    // Verify the final slider values propagated asynchronously into libmpv
+    expect(waitForCondition([&]() { return mpvInt(ctrl.rawHandle(), "brightness") == -1; }, 2000),
+           "Final async brightness value propagated cleanly to libmpv");
+    expect(waitForCondition([&]() { return mpvInt(ctrl.rawHandle(), "contrast") == -4; }, 2000),
+           "Final async contrast value propagated cleanly to libmpv");
+
+    // 4. dumpFrameTimings() and collectDiagnosticsReport() succeed using cached async/observed state
+    ctrl.dumpFrameTimings();
+    const auto report = ctrl.collectDiagnosticsReport();
+    expect(!PipelineDiagnostics::serialize(report).isEmpty(),
+           "collectDiagnosticsReport succeeds with cached observed/async state");
+
+    ctrl.setStatsOverlayActive(false);
+    ctrl.stop();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -755,6 +876,7 @@ int main(int argc, char **argv) {
     testNativeSdrIccAndDebandContract();
     testMidQueueShuffleEofTraversal();
     testDeferredVapourSynthProbeAndNvofCache();
+    testAsyncPropertyReadsWritesAndWorkerOffload();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";
