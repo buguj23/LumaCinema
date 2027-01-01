@@ -1,6 +1,7 @@
 #include "video/native/NativeMediaDecoder.hpp"
 #include "video/native/NativePlaybackClock.hpp"
 #include "video/native/NativeVideoBridge.hpp"
+#include "video/native/NativeVulkanContext.hpp"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -171,10 +172,36 @@ void testRejectedInputs(const QString &directory) {
 }
 
 void testAllocationBudget(const QString &directory) {
+    expect(luma::NativeMediaDecoder::maxFrameBytes == 128 * 1024 * 1024,
+        "NativeMediaDecoder::maxFrameBytes is raised to 128 MiB for 8K 10-bit software fallback");
+
+    // 1. 8K (7680x4320) 10-bit 4:2:0 software frame (~95 MiB) must be admitted
+    const QString frame8k10bit = directory + QStringLiteral("/8k_10bit.mkv");
+    expect(makeFixture(frame8k10bit, {QStringLiteral("-vf"), QStringLiteral("scale=7680:4320:flags=neighbor"),
+        QStringLiteral("-frames:v"), QStringLiteral("1"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p10le"),
+        QStringLiteral("-an")}), "Real 8K 10-bit software fixture encodes");
+    {
+        std::atomic<bool> cancelled{false};
+        luma::NativeMediaDecoder decoder(cancelled);
+        luma::MediaOpenRequest request;
+        request.targetUri = frame8k10bit;
+        expect(decoder.open(request), "8K 10-bit fixture opens natively");
+        luma::NativeVideoFrame video;
+        luma::NativeAudioChunk audio;
+        const auto res = decoder.next(video, audio);
+        expect(res == luma::NativeMediaDecoder::Result::Video
+            && video.frame && !video.hardwareSurface
+            && video.frame->width == 7680 && video.frame->height == 4320
+            && video.bytes > 64 * 1024 * 1024
+            && video.bytes <= luma::NativeMediaDecoder::maxFrameBytes,
+            "8K 10-bit software fallback frame (~95 MiB) is admitted under 128 MiB budget");
+    }
+
+    // 2. Oversized allocation (> 128 MiB, e.g. 8192x4608 bgr0 = 144 MiB) must still be rejected
     const QString oversized = directory + QStringLiteral("/oversized.mkv");
-    expect(makeFixture(oversized, {QStringLiteral("-vf"), QStringLiteral("scale=8192:3072:flags=neighbor"),
+    expect(makeFixture(oversized, {QStringLiteral("-vf"), QStringLiteral("scale=8192:4608:flags=neighbor"),
         QStringLiteral("-frames:v"), QStringLiteral("1"), QStringLiteral("-pix_fmt"), QStringLiteral("bgr0"),
-        QStringLiteral("-an")}), "Real oversized RGB fixture encodes");
+        QStringLiteral("-an")}), "Real oversized (>128 MiB) RGB fixture encodes");
     std::atomic<bool> cancelled{false};
     luma::NativeMediaDecoder decoder(cancelled);
     luma::MediaOpenRequest request;
@@ -183,7 +210,125 @@ void testAllocationBudget(const QString &directory) {
     luma::NativeVideoFrame video;
     luma::NativeAudioChunk audio;
     expect(decoder.next(video, audio) == luma::NativeMediaDecoder::Result::Error
-        && decoder.error().contains(QStringLiteral("frame allocation exceeds")), "Decoder get_buffer2 rejects oversized allocation before default frame storage");
+        && decoder.error().contains(QStringLiteral("frame allocation exceeds"))
+        && decoder.error().contains(QStringLiteral("128 MiB")),
+        "Decoder get_buffer2 rejects >128 MiB allocation before default frame storage");
+}
+
+void testVulkanFeatureChainAndCodecGating() {
+    // 1. Bridge-owned VkPhysicalDeviceFeatures2 pNext chain stability (no dangling pointers)
+    luma::NativeVulkanFeatureChain owned;
+    {
+        VkPhysicalDeviceFeatures2 src{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        src.features.samplerAnisotropy = VK_TRUE;
+        VkPhysicalDeviceVulkan11Features src11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        src11.samplerYcbcrConversion = VK_TRUE;
+        VkPhysicalDeviceVulkan12Features src12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        src12.timelineSemaphore = VK_TRUE;
+        src12.vulkanMemoryModel = VK_TRUE;
+        src12.hostQueryReset = VK_TRUE;
+        VkPhysicalDeviceVulkan13Features src13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        src13.synchronization2 = VK_TRUE;
+        src13.shaderIntegerDotProduct = VK_TRUE;
+        src.pNext = &src11;
+        src11.pNext = &src12;
+        src12.pNext = &src13;
+#ifdef VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME
+        VkPhysicalDeviceVideoMaintenance1FeaturesKHR srcMaint1{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR};
+        srcMaint1.videoMaintenance1 = VK_TRUE;
+        src13.pNext = &srcMaint1;
+#endif
+        owned.copyFrom(&src);
+        // Poison stack-local source structs before scope exit to prove zero aliasing
+        src11.samplerYcbcrConversion = VK_FALSE;
+        src12.timelineSemaphore = VK_FALSE;
+        src13.shaderIntegerDotProduct = VK_FALSE;
+    }
+    const auto *baseBegin = reinterpret_cast<const uint8_t *>(&owned);
+    const auto *baseEnd = baseBegin + sizeof(owned);
+    bool saw11 = false, saw12 = false, saw13 = false, sawMaint1 = false;
+    bool allPointersOwned = true;
+    for (const auto *node = static_cast<const VkBaseInStructure *>(owned.features2.pNext);
+         node != nullptr;
+         node = node->pNext) {
+        const auto *addr = reinterpret_cast<const uint8_t *>(node);
+        if (addr < baseBegin || addr >= baseEnd) allPointersOwned = false;
+        if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
+            const auto *f = reinterpret_cast<const VkPhysicalDeviceVulkan11Features *>(node);
+            saw11 = (f->samplerYcbcrConversion == VK_TRUE);
+        } else if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            const auto *f = reinterpret_cast<const VkPhysicalDeviceVulkan12Features *>(node);
+            saw12 = (f->timelineSemaphore == VK_TRUE && f->vulkanMemoryModel == VK_TRUE && f->hostQueryReset == VK_TRUE);
+        } else if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            const auto *f = reinterpret_cast<const VkPhysicalDeviceVulkan13Features *>(node);
+            saw13 = (f->synchronization2 == VK_TRUE && f->shaderIntegerDotProduct == VK_TRUE);
+        }
+#ifdef VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME
+        else if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR) {
+            const auto *f = reinterpret_cast<const VkPhysicalDeviceVideoMaintenance1FeaturesKHR *>(node);
+            sawMaint1 = (f->videoMaintenance1 == VK_TRUE);
+        }
+#endif
+    }
+    expect(allPointersOwned && owned.features2.features.samplerAnisotropy == VK_TRUE,
+        "Bridge-owned VkPhysicalDeviceFeatures2 pNext chain contains only self-owned pointers");
+    expect(saw11 && saw12 && saw13,
+        "Persistent feature chain preserves Vulkan 1.1, 1.2 (timelineSemaphore/vulkanMemoryModel/hostQueryReset), and 1.3 features");
+#ifdef VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME
+    expect(sawMaint1, "Persistent feature chain preserves VK_KHR_video_maintenance1 when supported");
+#else
+    (void)sawMaint1;
+#endif
+    expect(luma::NativeVulkanContext::isLogicalDp4aEnabled(&owned.features2),
+        "Logical dp4a detection succeeds when logical VkDevice enables shaderIntegerDotProduct");
+
+    // 2. Omission of unsupported feature structs on Vulkan 1.2-only drivers
+    {
+        VkPhysicalDeviceFeatures2 vk12OnlySrc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        VkPhysicalDeviceVulkan12Features vk12Only{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        vk12Only.timelineSemaphore = VK_TRUE;
+        vk12OnlySrc.pNext = &vk12Only;
+        luma::NativeVulkanFeatureChain vk12Chain;
+        vk12Chain.copyFrom(&vk12OnlySrc);
+        expect(vk12Chain.hasVk12 && !vk12Chain.hasVk13 && !vk12Chain.hasVideoMaint1,
+            "Unsupported Vulkan 1.3 and video_maintenance1 structs are cleanly omitted on 1.2-only drivers");
+        expect(!luma::NativeVulkanContext::isLogicalDp4aEnabled(&vk12Chain.features2)
+            && !luma::NativeVulkanContext::isLogicalDp4aEnabled(nullptr),
+            "Logical dp4a detection returns false when logical VkDevice does not enable shaderIntegerDotProduct");
+    }
+
+    // 3. Aligned decode queue count (1) and per-codec video_caps/extension gating
+#ifdef VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME
+    expect(luma::NativeVulkanContext::clampQueueFamilyCount(VK_QUEUE_VIDEO_DECODE_BIT_KHR, 4, 4) == 1
+        && luma::NativeVulkanContext::clampQueueFamilyCount(VK_QUEUE_VIDEO_DECODE_BIT_KHR, 2, 1) == 1
+        && luma::NativeVulkanContext::clampQueueFamilyCount(VK_QUEUE_VIDEO_DECODE_BIT_KHR, 0, 1) == 0,
+        "Video decode queue family count is clamped to 1 to match pl_vulkan_params::queue_count = 1");
+#endif
+    expect(luma::NativeVulkanContext::clampQueueFamilyCount(VK_QUEUE_GRAPHICS_BIT, 4, 1) == 1
+        && luma::NativeVulkanContext::clampQueueFamilyCount(VK_QUEUE_GRAPHICS_BIT, 4, 2) == 2,
+        "Non-decode queue family counts respect requested and physical bounds");
+    expect(luma::NativeVulkanContext::videoDecodeOpForExtension("VK_KHR_video_decode_h264") == luma::NativeMediaDecoder::vulkanVideoDecodeOpForCodec(AV_CODEC_ID_H264)
+        && luma::NativeVulkanContext::videoDecodeOpForExtension("VK_KHR_video_decode_h265") == luma::NativeMediaDecoder::vulkanVideoDecodeOpForCodec(AV_CODEC_ID_HEVC)
+        && luma::NativeVulkanContext::videoDecodeOpForExtension("VK_KHR_video_decode_av1") == luma::NativeMediaDecoder::vulkanVideoDecodeOpForCodec(AV_CODEC_ID_AV1)
+        && luma::NativeVulkanContext::videoDecodeOpForExtension("VK_KHR_video_decode_vp9") == luma::NativeMediaDecoder::vulkanVideoDecodeOpForCodec(AV_CODEC_ID_VP9)
+        && luma::NativeMediaDecoder::vulkanVideoDecodeOpForCodec(AV_CODEC_ID_FFV1) == 0,
+        "Per-codec Vulkan Video extensions align with FFmpeg codec IDs and gate unsupported codecs");
+
+    // 4. Zero-byte CPU budget leases for hardware surfaces
+    {
+        luma::NativeFrameBudget budget;
+        expect(budget.snapshot().byteLimit == 384 * 1024 * 1024,
+            "NativeFrameBudget defaultByteLimit is raised to 384 MiB");
+        auto hwLease = budget.reserve(0);
+        expect(hwLease != nullptr && budget.snapshot().bytes == 0 && budget.snapshot().frames == 1,
+            "Hardware surface lease reserves 0 CPU bytes and 1 frame slot");
+        expect(hwLease->shrinkTo(0) && budget.snapshot().bytes == 0,
+            "Zero-byte hardware lease shrinks cleanly to 0 CPU bytes");
+        hwLease.reset();
+        expect(budget.snapshot().bytes == 0 && budget.snapshot().frames == 0,
+            "Zero-byte hardware lease retires cleanly");
+    }
 }
 void testSubtitles(const QString &directory) {
     QFile subtitle(directory + QStringLiteral("/caption.srt"));
@@ -577,6 +722,7 @@ int main(int argc, char **argv) {
     if (QFile::exists(resampled)) testDecoder(resampled);
     testSubtitles(directory.path());
     testAllocationBudget(directory.path());
+    testVulkanFeatureChainAndCodecGating();
     testVaapiPolicyAndFallback(directory.path());
     if (QFile::exists(fixture)) testDolbyVisionAndHdr10Plus(directory.path(), fixture);
     testClockAndBridge();

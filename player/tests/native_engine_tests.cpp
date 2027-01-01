@@ -1,3 +1,4 @@
+#include "video/native/NativePlaceboRenderer.hpp"
 #include "video/native/NativeVideoEngine.hpp"
 
 #include <QCoreApplication>
@@ -5,9 +6,11 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QScopeGuard>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -368,6 +371,131 @@ void failuresAndEarlySeek(const QString &path) {
     expect(errors == 4 && engine.error().contains(QStringLiteral("not implemented")), "Unsupported vdpau backend explicitly triggers diagnosed fallback");
     engine.stop();
 }
+
+void frameBudgetAndPlaceboCache(const QString &videoPath) {
+    // 1. 384 MiB default byte budget accommodates 8K 10-bit software queues + 0-byte hardware leases
+    {
+        luma::NativeFrameBudget budget;
+        expect(budget.snapshot().byteLimit == 384 * 1024 * 1024,
+            "NativeFrameBudget::defaultByteLimit is 384 MiB");
+        constexpr size_t k8k10BitFrameBytes = 99532800; // 7680x4320 yuv420p10le (~95 MiB)
+        constexpr size_t kPendingSoftwareReservation = luma::NativeMediaDecoder::maxFrameBytes + 16 * 1024 * 1024;
+        auto f1 = budget.reserve(kPendingSoftwareReservation);
+        expect(f1 && f1->shrinkTo(k8k10BitFrameBytes), "First 8K 10-bit software frame reserves and shrinks cleanly");
+        auto f2 = budget.reserve(kPendingSoftwareReservation);
+        expect(f2 && f2->shrinkTo(k8k10BitFrameBytes), "Second 8K 10-bit software frame reserves and shrinks cleanly");
+        auto f3Pending = budget.reserve(kPendingSoftwareReservation);
+        expect(f3Pending != nullptr, "Third in-flight 8K software reservation does not stall 384 MiB budget");
+        f3Pending.reset();
+        f2.reset();
+        f1.reset();
+        expect(budget.snapshot().bytes == 0 && budget.snapshot().frames == 0, "8K software leases retire cleanly");
+
+        std::vector<std::shared_ptr<luma::NativeFrameBudget::Lease>> hwLeases;
+        for (size_t i = 0; i < luma::NativeFrameBudget::defaultFrameLimit; ++i) {
+            auto lease = budget.reserve(0);
+            expect(lease != nullptr, "Zero-byte hardware lease succeeds up to defaultFrameLimit");
+            hwLeases.push_back(std::move(lease));
+        }
+        expect(budget.snapshot().bytes == 0 && budget.snapshot().frames == luma::NativeFrameBudget::defaultFrameLimit,
+            "Hardware leases occupy frame slots with 0 CPU budget bytes");
+        expect(!budget.reserve(0), "Zero-byte hardware leases still enforce defaultFrameLimit");
+        hwLeases.clear();
+        expect(budget.snapshot().bytes == 0 && budget.snapshot().frames == 0, "Zero-byte hardware leases retire cleanly");
+    }
+
+    // 2. Persistent pl_cache save, reload, corrupt fallback, and unwritable fallback
+    QTemporaryDir cacheRoot;
+    expect(cacheRoot.isValid(), "Isolated XDG_CACHE_HOME temporary directory created for pl_cache tests");
+    const bool hadXdgCache = qEnvironmentVariableIsSet("XDG_CACHE_HOME");
+    const QByteArray prevXdgCache = qgetenv("XDG_CACHE_HOME");
+    const auto restoreXdg = qScopeGuard([&] {
+        if (hadXdgCache) qputenv("XDG_CACHE_HOME", prevXdgCache);
+        else qunsetenv("XDG_CACHE_HOME");
+    });
+
+    std::atomic<bool> cancelled{false};
+    luma::NativeMediaDecoder decoder(cancelled);
+    expect(decoder.open(requestFor(videoPath)), "pl_cache test decodes real video fixture");
+    auto frame = std::make_shared<luma::NativeVideoFrame>();
+    luma::NativeAudioChunk audio;
+    expect(decoder.next(*frame, audio) == luma::NativeMediaDecoder::Result::Video && frame->frame,
+        "pl_cache test produces real AVFrame");
+    frame->generation = 1;
+    luma::NativeRenderSnapshot snapshot;
+    snapshot.active = true;
+    snapshot.generation = 1;
+    snapshot.frame = frame;
+
+    const QString goodCacheRoot = cacheRoot.filePath(QStringLiteral("xdg"));
+    qputenv("XDG_CACHE_HOME", goodCacheRoot.toUtf8());
+    const QString expectedCacheFile = luma::NativePlaceboRenderer::resolveCachePath();
+    expect(expectedCacheFile == QDir(goodCacheRoot).filePath(QStringLiteral("luma-cinema/pl_cache")),
+        "NativePlaceboRenderer::resolveCachePath honors XDG_CACHE_HOME");
+
+    bool vulkanAvailable = false;
+    {
+        luma::NativePlaceboRenderer renderer;
+        vulkanAvailable = renderer.initializeOffscreenVulkan(true);
+        expect(vulkanAvailable, "Offscreen Vulkan renderer initializes for persistent pl_cache test");
+        if (vulkanAvailable) {
+            QImage out;
+            expect(renderer.renderToImage(snapshot, QSize(96, 64), out) && !out.isNull(),
+                "Cold renderer renders frame and populates pl_cache");
+            expect(renderer.diagnostics().value(QStringLiteral("plCacheObjects")).toInt() > 0,
+                "Cold render populates libplacebo shader cache objects");
+        }
+    }
+    if (vulkanAvailable) {
+        expect(QFile::exists(expectedCacheFile) && QFileInfo(expectedCacheFile).size() > 0,
+            "Renderer teardown atomically saves non-empty pl_cache to disk");
+
+        // Reload saved cache in a fresh renderer instance
+        {
+            luma::NativePlaceboRenderer warmRenderer;
+            expect(warmRenderer.initializeOffscreenVulkan(true), "Warm renderer initializes with persisted pl_cache");
+            expect(warmRenderer.diagnostics().value(QStringLiteral("plCacheLoadedObjects")).toInt() > 0,
+                "Warm renderer reloads persisted pl_cache objects from disk");
+            QImage out;
+            expect(warmRenderer.renderToImage(snapshot, QSize(96, 64), out) && !out.isNull(),
+                "Warm renderer renders cleanly using reloaded pl_cache");
+        }
+
+        // Corrupt cache file must warn and recover cleanly
+        {
+            QFile corrupt(expectedCacheFile);
+            expect(corrupt.open(QIODevice::WriteOnly | QIODevice::Truncate), "Corrupt pl_cache fixture writable");
+            corrupt.write("CORRUPT_PL_CACHE_HEADER_BYTES");
+            corrupt.close();
+
+            luma::NativePlaceboRenderer corruptRenderer;
+            expect(corruptRenderer.initializeOffscreenVulkan(true),
+                "Renderer recovers cleanly from corrupt pl_cache file");
+            expect(corruptRenderer.diagnostics().value(QStringLiteral("plCacheLoadedObjects")).toInt() == 0,
+                "Corrupt pl_cache yields 0 loaded objects after reset");
+            QImage out;
+            expect(corruptRenderer.renderToImage(snapshot, QSize(96, 64), out) && !out.isNull(),
+                "Renderer continues rendering cleanly after ignoring corrupt pl_cache");
+        }
+
+        // Unwritable cache directory (regular file blocking directory creation) must warn and render cleanly
+        {
+            const QString blockingFile = cacheRoot.filePath(QStringLiteral("unwritable-cache-root"));
+            QFile blocker(blockingFile);
+            expect(blocker.open(QIODevice::WriteOnly), "Blocker file created for unwritable pl_cache test");
+            blocker.write("block");
+            blocker.close();
+            qputenv("XDG_CACHE_HOME", blockingFile.toUtf8());
+
+            luma::NativePlaceboRenderer unwritableRenderer;
+            expect(unwritableRenderer.initializeOffscreenVulkan(true),
+                "Renderer initializes cleanly when pl_cache path is unwritable");
+            QImage out;
+            expect(unwritableRenderer.renderToImage(snapshot, QSize(96, 64), out) && !out.isNull(),
+                "Renderer renders and tears down cleanly when pl_cache cannot be saved");
+        }
+    }
+}
 }
 
 int main(int argc, char **argv) {
@@ -400,6 +528,7 @@ int main(int argc, char **argv) {
         clonedConsumerOwnership(video);
         audioAndTracks(media, delayed);
         failuresAndEarlySeek(video);
+        frameBudgetAndPlaceboCache(video);
     }
     std::cout << checks - failures << '/' << checks << " native engine checks passed\n";
     return failures == 0 ? 0 : 1;

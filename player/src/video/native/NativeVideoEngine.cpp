@@ -166,13 +166,16 @@ bool NativeVideoEngine::openMedia(const MediaOpenRequest &request) {
         }
         notify();
         for (;;) {
+            const bool hwDecodeActive = publishedVideoDecoder.value(QStringLiteral("vulkanActive")).toBool()
+                || publishedVideoDecoder.value(QStringLiteral("vaapiActive")).toBool();
+            const size_t pendingReservation = hwDecodeActive ? 0 : frameReservation;
             std::optional<Work::Control> control;
             {
                 std::unique_lock lock(work->mutex);
                 work->changed.wait(lock, [&] {
                     return work->stopping || work->control || (!work->ended && work->error.isEmpty()
                         && (!work->paused || work->preview) && work->video.size() < videoQueueLimit
-                        && work->audioBytes <= audioQueueLimit - audioChunkLimit && m_budget.canReserve(frameReservation));
+                        && work->audioBytes <= audioQueueLimit - audioChunkLimit && m_budget.canReserve(pendingReservation));
                 });
                 if (work->stopping) return;
                 if (work->control) {
@@ -207,7 +210,7 @@ bool NativeVideoEngine::openMedia(const MediaOpenRequest &request) {
                 notify();
                 continue;
             }
-            auto lease = m_budget.reserve(frameReservation);
+            auto lease = m_budget.reserve(pendingReservation);
             if (!lease) continue;
             NativeVideoFrame video;
             NativeAudioChunk audio;
@@ -222,7 +225,13 @@ bool NativeVideoEngine::openMedia(const MediaOpenRequest &request) {
                     publishError(QStringLiteral("Native video timestamp/duration exceeds scheduling limits")); return;
                 }
                 if (video.pts + video.duration <= discardBefore) continue;
-                if (!lease->shrinkTo(video.bytes)) { publishError(QStringLiteral("Native decoded ownership exceeds reservation")); return; }
+                if (video.bytes > pendingReservation) {
+                    lease.reset();
+                    lease = m_budget.reserve(video.bytes);
+                    if (!lease) { publishError(QStringLiteral("Native decoded ownership exceeds reservation")); return; }
+                } else if (!lease->shrinkTo(video.bytes)) {
+                    publishError(QStringLiteral("Native decoded ownership exceeds reservation")); return;
+                }
                 if (!video.attachLease(std::move(lease))) {
                     publishError(QStringLiteral("Native AVFrame lifetime lease allocation/opaque metadata requires mpv")); return;
                 }

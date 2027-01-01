@@ -1,8 +1,12 @@
 #include "NativePlaceboRenderer.hpp"
 
+#include <QDebug>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
+#include <QSaveFile>
 #include <QScopeGuard>
 #include <algorithm>
 #include <array>
@@ -12,6 +16,7 @@
 
 extern "C" {
 #include <libavutil/pixdesc.h>
+#include <libplacebo/cache.h>
 #include <libplacebo/filters.h>
 #include <libplacebo/opengl.h>
 #include <libplacebo/shaders/custom.h>
@@ -56,6 +61,38 @@ struct NativePlaceboRenderer::State {
         std::lock_guard lock(errorMutex);
         lastError.clear();
     }
+    void saveAndDestroyCache() {
+        if (gpu && cache) {
+            pl_gpu_set_cache(gpu, nullptr);
+        }
+        if (!cache) return;
+        const size_t totalBytes = pl_cache_save(cache, nullptr, 0);
+        const int objectCount = pl_cache_objects(cache);
+        if (totalBytes > 0 && objectCount > 0 && !cachePath.isEmpty()) {
+            const QString parentDir = QFileInfo(cachePath).absolutePath();
+            if (!QDir().mkpath(parentDir)) {
+                qWarning().noquote() << "[LumaCinema NativePlacebo] Unable to create pl_cache directory:" << parentDir;
+            } else {
+                std::vector<uint8_t> buffer(totalBytes);
+                const size_t written = pl_cache_save(cache, buffer.data(), buffer.size());
+                QSaveFile saveFile(cachePath);
+                if (!saveFile.open(QIODevice::WriteOnly)) {
+                    qWarning().noquote() << "[LumaCinema NativePlacebo] Unable to open pl_cache for atomic write:"
+                                         << cachePath << saveFile.errorString();
+                } else {
+                    const qint64 n = saveFile.write(reinterpret_cast<const char *>(buffer.data()),
+                                                    static_cast<qint64>(std::min(written, buffer.size())));
+                    if (n != static_cast<qint64>(std::min(written, buffer.size())) || !saveFile.commit()) {
+                        qWarning().noquote() << "[LumaCinema NativePlacebo] Failed to commit pl_cache:"
+                                             << cachePath << saveFile.errorString();
+                        saveFile.cancelWriting();
+                    }
+                }
+            }
+        }
+        pl_cache_destroy(&cache);
+        cacheLoadedObjects = 0;
+    }
     void clearGraphics() {
         if (gpu) {
             if (mapped) pl_unmap_avframe(gpu, &source);
@@ -70,11 +107,13 @@ struct NativePlaceboRenderer::State {
             pl_tex_destroy(gpu, &glTarget);
             pl_tex_destroy(gpu, &downloadTarget);
         }
+        saveAndDestroyCache();
         pl_icc_close(&targetIcc);
         pl_lut_free(&customLut);
         if (gl) pl_opengl_destroy(&gl);
         if (ownedVulkan) pl_vulkan_destroy(&ownedVulkan);
         sharedVulkan.reset();
+        offscreenDp4aSupported = false;
         gpu = nullptr;
         source = {};
         renderParameters = {};
@@ -91,8 +130,47 @@ struct NativePlaceboRenderer::State {
     }
     bool setupRenderer() {
         if (!gpu) return fail(QStringLiteral("Native libplacebo GPU unavailable"));
+        constexpr size_t kMaxCacheObjectBytes = 16 * 1024 * 1024;
+        constexpr size_t kMaxCacheTotalBytes = 64 * 1024 * 1024;
+        pl_cache_params cacheParams = pl_cache_default_params;
+        cacheParams.log = log;
+        cacheParams.max_object_size = kMaxCacheObjectBytes;
+        cacheParams.max_total_size = kMaxCacheTotalBytes;
+        cache = pl_cache_create(&cacheParams);
+        cachePath = NativePlaceboRenderer::resolveCachePath();
+        cacheLoadedObjects = 0;
+        if (cache) {
+            if (QFile::exists(cachePath)) {
+                QFile file(cachePath);
+                if (!file.open(QIODevice::ReadOnly)) {
+                    qWarning().noquote() << "[LumaCinema NativePlacebo] Unable to read pl_cache:"
+                                         << cachePath << file.errorString();
+                } else {
+                    const QByteArray bytes = file.read(static_cast<qint64>(kMaxCacheTotalBytes + 1));
+                    if (bytes.isEmpty() || static_cast<size_t>(bytes.size()) > kMaxCacheTotalBytes) {
+                        qWarning().noquote() << "[LumaCinema NativePlacebo] Ignoring empty/oversized pl_cache:" << cachePath;
+                    } else {
+                        const int loaded = pl_cache_load(
+                            cache,
+                            reinterpret_cast<const uint8_t *>(bytes.constData()),
+                            static_cast<size_t>(bytes.size()));
+                        if (loaded < 0) {
+                            qWarning().noquote() << "[LumaCinema NativePlacebo] Ignoring corrupt pl_cache:" << cachePath;
+                            pl_cache_reset(cache);
+                        } else {
+                            cacheLoadedObjects = loaded;
+                        }
+                    }
+                }
+            }
+            pl_gpu_set_cache(gpu, cache);
+        }
         renderer = pl_renderer_create(log, gpu);
-        return renderer || fail(QStringLiteral("Native libplacebo renderer creation failed: %1").arg(error()));
+        if (!renderer) {
+            saveAndDestroyCache();
+            return fail(QStringLiteral("Native libplacebo renderer creation failed: %1").arg(error()));
+        }
+        return true;
     }
     bool applySettings(const NativeRenderSettings &settings) {
         constexpr qsizetype kMaxColorAssetBytes = 8 * 1024 * 1024;
@@ -395,10 +473,15 @@ struct NativePlaceboRenderer::State {
 
     pl_log log = nullptr;
     pl_gpu gpu = nullptr;
+    pl_cache cache = nullptr;
     pl_opengl gl = nullptr;
     pl_vulkan ownedVulkan = nullptr;
     std::shared_ptr<NativeVulkanContext> sharedVulkan;
+    NativeVulkanFeatureChain offscreenFeatureChain;
     pl_renderer renderer = nullptr;
+    QString cachePath;
+    int cacheLoadedObjects = 0;
+    bool offscreenDp4aSupported = false;
     pl_icc_object targetIcc = nullptr;
     pl_custom_lut *customLut = nullptr;
     std::array<pl_tex, 4> sourceTextures{};
@@ -438,6 +521,20 @@ struct NativePlaceboRenderer::State {
 NativePlaceboRenderer::NativePlaceboRenderer() : m_state(std::make_unique<State>()) {}
 NativePlaceboRenderer::~NativePlaceboRenderer() = default;
 
+QString NativePlaceboRenderer::resolveCachePath() {
+    const QString xdgCache = qEnvironmentVariable("XDG_CACHE_HOME").trimmed();
+    QString baseDir;
+    if (!xdgCache.isEmpty()) {
+        baseDir = xdgCache;
+    } else {
+        const QString home = qEnvironmentVariable("HOME").trimmed();
+        baseDir = !home.isEmpty()
+            ? QDir(home).filePath(QStringLiteral(".cache"))
+            : QDir::homePath() + QStringLiteral("/.cache");
+    }
+    return QDir(baseDir).filePath(QStringLiteral("luma-cinema/pl_cache"));
+}
+
 bool NativePlaceboRenderer::initializeOpenGl() {
     auto &state = *m_state;
     if (state.renderer) return state.gl != nullptr;
@@ -465,20 +562,38 @@ bool NativePlaceboRenderer::initializeVulkan(std::shared_ptr<NativeVulkanContext
 bool NativePlaceboRenderer::initializeOffscreenVulkan(bool allowSoftware) {
     auto &state = *m_state;
     if (state.renderer) return state.ownedVulkan != nullptr;
-    static const std::array<const char *, 4> kDmaBufExtensions = {
+    static const char *const kOffscreenExtensions[] = {
         VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
         VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
         VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
+#ifdef VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME
+        VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME,
+#endif
     };
+    state.offscreenFeatureChain = NativeVulkanFeatureChain{};
+    state.offscreenFeatureChain.hasVk13 = true;
+    state.offscreenFeatureChain.vk13.synchronization2 = VK_TRUE;
+    state.offscreenFeatureChain.vk13.shaderIntegerDotProduct = VK_TRUE;
+    state.offscreenFeatureChain.relink();
+
     pl_vulkan_params parameters = pl_vulkan_default_params;
     parameters.allow_software = allowSoftware;
     parameters.async_compute = false;
     parameters.async_transfer = false;
     parameters.queue_count = 1;
-    parameters.opt_extensions = kDmaBufExtensions.data();
-    parameters.num_opt_extensions = static_cast<int>(kDmaBufExtensions.size());
+    parameters.opt_extensions = kOffscreenExtensions;
+    parameters.num_opt_extensions = static_cast<int>(std::size(kOffscreenExtensions));
+    parameters.features = &state.offscreenFeatureChain.features2;
     state.ownedVulkan = pl_vulkan_create(state.log, &parameters);
+    if (!state.ownedVulkan) {
+        // Fall back cleanly on Vulkan 1.2-only drivers that reject the 1.3 feature struct.
+        state.clearError();
+        parameters.features = nullptr;
+        state.ownedVulkan = pl_vulkan_create(state.log, &parameters);
+    }
+    state.offscreenDp4aSupported = state.ownedVulkan
+        && NativeVulkanContext::isLogicalDp4aEnabled(state.ownedVulkan->features);
     state.gpu = state.ownedVulkan ? state.ownedVulkan->gpu : nullptr;
     return state.setupRenderer();
 }
@@ -561,6 +676,11 @@ QVariantMap NativePlaceboRenderer::diagnostics() const {
         {QStringLiteral("mapDovi"), state.mappedDovi},
         {QStringLiteral("shaderHookCount"), static_cast<int>(state.hooks.size())},
         {QStringLiteral("dmaBufImportSupported"), state.gpu != nullptr && (state.gpu->import_caps.tex & PL_HANDLE_DMA_BUF) != 0},
+        {QStringLiteral("dp4aSupported"), state.sharedVulkan ? state.sharedVulkan->dp4aSupported() : state.offscreenDp4aSupported},
+        {QStringLiteral("plCacheObjects"), state.cache ? pl_cache_objects(state.cache) : 0},
+        {QStringLiteral("plCacheLoadedObjects"), state.cacheLoadedObjects},
+        {QStringLiteral("plCacheBytes"), static_cast<qulonglong>(state.cache ? pl_cache_size(state.cache) : 0)},
+        {QStringLiteral("plCachePath"), state.cachePath},
         {QStringLiteral("zeroCopyImport"), state.lastFrameZeroCopyImport},
         {QStringLiteral("lastFramePixelFormat"), state.lastFramePixelFormat},
         {QStringLiteral("lastError"), state.error()},

@@ -35,7 +35,24 @@ struct SharedVulkanDeviceBridge {
     std::shared_ptr<NativeVulkanContext> context;
     QByteArrayList instExtStorage;
     std::vector<const char *> instExtPtrs;
+    NativeVulkanFeatureChain featureChain;
 };
+
+bool hasMatchingVideoDecodeQueue(const QVector<NativeVulkanQueueFamilyInfo> &families, uint32_t requiredOp) {
+    if (requiredOp == 0) return false;
+#ifdef VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME
+    for (const auto &fam : families) {
+        if ((fam.flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0
+            && fam.count > 0
+            && (fam.videoCodecOps & requiredOp) != 0) {
+            return true;
+        }
+    }
+#else
+    (void)families;
+#endif
+    return false;
+}
 
 void freeSharedVulkanDevice(AVHWDeviceContext *ctx) {
     delete static_cast<SharedVulkanDeviceBridge *>(ctx->user_opaque);
@@ -57,16 +74,19 @@ void unlockSharedVulkanQueue(AVHWDeviceContext *ctx, uint32_t queueFamily, uint3
 template <typename VkCtx>
 void populateVulkanDeviceQueues(VkCtx &vkctx, const NativeVulkanContext &context, pl_vulkan vk) {
     const auto families = context.queueFamilies();
+    const uint32_t supportedVideoOps = context.supportedVideoDecodeOps();
     if constexpr (requires { vkctx.qf; vkctx.nb_qf; }) {
         vkctx.nb_qf = 0;
         for (const auto &fam : families) {
             if (vkctx.nb_qf >= 64) break;
+            const uint32_t alignedCount = NativeVulkanContext::clampQueueFamilyCount(fam.flags, fam.count, fam.count);
+            if (alignedCount == 0) continue;
             auto &dst = vkctx.qf[vkctx.nb_qf++];
             dst.idx = static_cast<int>(fam.index);
-            dst.num = static_cast<int>(fam.count);
+            dst.num = static_cast<int>(alignedCount);
             dst.flags = static_cast<VkQueueFlagBits>(fam.flags);
 #ifdef VK_KHR_VIDEO_QUEUE_EXTENSION_NAME
-            dst.video_caps = static_cast<VkVideoCodecOperationFlagBitsKHR>(fam.videoCodecOps);
+            dst.video_caps = static_cast<VkVideoCodecOperationFlagBitsKHR>(fam.videoCodecOps & supportedVideoOps);
 #endif
         }
     } else if constexpr (requires { vkctx.queue_family_index; vkctx.queue_family_decode_index; }) {
@@ -86,9 +106,12 @@ void populateVulkanDeviceQueues(VkCtx &vkctx, const NativeVulkanContext &context
         vkctx.nb_decode_queues = 0;
 #ifdef VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME
         for (const auto &fam : families) {
-            if ((fam.flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0 && fam.count > 0) {
+            if ((fam.flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0
+                && fam.count > 0
+                && (fam.videoCodecOps & supportedVideoOps) != 0) {
                 vkctx.queue_family_decode_index = static_cast<int>(fam.index);
-                vkctx.nb_decode_queues = static_cast<int>(fam.count);
+                vkctx.nb_decode_queues = static_cast<int>(
+                    NativeVulkanContext::clampQueueFamilyCount(fam.flags, fam.count, 1));
                 break;
             }
         }
@@ -127,11 +150,8 @@ AVBufferRef *createSharedFfmpegVulkanDevice(const std::shared_ptr<NativeVulkanCo
     vkctx->inst = vk->instance;
     vkctx->phys_dev = vk->phys_device;
     vkctx->act_dev = vk->device;
-    if (vk->features) {
-        vkctx->device_features = *vk->features;
-    } else {
-        vkctx->device_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    }
+    bridge->featureChain.copyFrom(vk->features, &context->enabledFeatures());
+    vkctx->device_features = bridge->featureChain.features2;
     vkctx->enabled_inst_extensions = bridge->instExtPtrs.empty() ? nullptr : bridge->instExtPtrs.data();
     vkctx->nb_enabled_inst_extensions = static_cast<int>(bridge->instExtPtrs.size());
     vkctx->enabled_dev_extensions = vk->extensions;
@@ -246,7 +266,8 @@ struct NativeMediaDecoder::State {
     static AVPixelFormat selectVideoFormat(AVCodecContext *context, const AVPixelFormat *pixFmts) {
         auto *state = static_cast<State *>(context->opaque);
         if (!pixFmts) return AV_PIX_FMT_NONE;
-        const bool allowVulkan = state && state->vulkanRequested && context->hw_device_ctx != nullptr;
+        const bool allowVulkan = state && state->vulkanRequested && state->vulkanCodecCapable
+            && context->hw_device_ctx != nullptr;
         if (allowVulkan) {
             for (const AVPixelFormat *fmt = pixFmts; *fmt != AV_PIX_FMT_NONE; ++fmt) {
                 if (*fmt == AV_PIX_FMT_VULKAN) {
@@ -339,10 +360,21 @@ struct NativeMediaDecoder::State {
                 context->opaque = this;
                 context->get_buffer2 = allocateVideoBuffer;
                 vulkanRequested = false;
+                vulkanCodecCapable = false;
                 vulkanNegotiated = false;
                 vaapiRequested = false;
                 vaapiNegotiated = false;
                 if (backend == HwBackend::Vulkan) {
+                    const uint32_t requiredOp = NativeMediaDecoder::vulkanVideoDecodeOpForCodec(parameters->codec_id);
+                    const bool codecSupported = hwdec.vulkanContext
+                        && hwdec.vulkanContext->supportsVideoDecodeOp(requiredOp)
+                        && hasMatchingVideoDecodeQueue(hwdec.vulkanContext->queueFamilies(), requiredOp);
+                    if (!codecSupported) {
+                        hwdecFallbackReason = QStringLiteral("Vulkan Video decode queue/extensions do not support codec '%1'; falling back")
+                            .arg(QString::fromLatin1(decoder->name));
+                        avcodec_free_context(&context);
+                        return nullptr;
+                    }
                     QString vkErr;
                     AVBufferRef *hwDevice = createSharedFfmpegVulkanDevice(hwdec.vulkanContext, &vkErr);
                     if (!hwDevice) {
@@ -354,6 +386,7 @@ struct NativeMediaDecoder::State {
                     context->hw_device_ctx = hwDevice;
                     context->get_format = selectVideoFormat;
                     vulkanRequested = true;
+                    vulkanCodecCapable = true;
                 } else if (backend == HwBackend::Vaapi) {
                     AVBufferRef *hwDevice = nullptr;
                     const QByteArray devicePath = hwdec.vaapiDevice.toUtf8();
@@ -387,7 +420,11 @@ struct NativeMediaDecoder::State {
             vaapiNegotiated = false;
             vaapiActive = false;
             if (hwdec.policy == HwdecPolicy::Auto || hwdec.policy == HwdecPolicy::Vulkan) {
-                const bool vkSupported = hwdec.vulkanContext && hwdec.vulkanContext->vulkanVideoDecodeSupported();
+                const uint32_t requiredOp = NativeMediaDecoder::vulkanVideoDecodeOpForCodec(parameters->codec_id);
+                const bool vkSupported = hwdec.vulkanContext
+                    && hwdec.vulkanContext->vulkanVideoDecodeSupported()
+                    && hwdec.vulkanContext->supportsVideoDecodeOp(requiredOp)
+                    && hasMatchingVideoDecodeQueue(hwdec.vulkanContext->queueFamilies(), requiredOp);
                 if (vkSupported && decoderAdvertisesHwConfig(decoder, AV_HWDEVICE_TYPE_VULKAN, AV_PIX_FMT_VULKAN)) {
                     auto *context = tryOpen(HwBackend::Vulkan);
                     if (context) return context;
@@ -667,6 +704,7 @@ struct NativeMediaDecoder::State {
     HwdecOptions hwdecOptions;
     QString hwdecFallbackReason;
     bool vulkanRequested = false;
+    bool vulkanCodecCapable = false;
     bool vulkanNegotiated = false;
     bool vulkanActive = false;
     bool vaapiRequested = false;
@@ -702,6 +740,16 @@ QString NativeMediaDecoder::hwdecPolicyName(HwdecPolicy policy) {
     case HwdecPolicy::Vaapi: return QStringLiteral("vaapi");
     }
     return QStringLiteral("no");
+}
+
+uint32_t NativeMediaDecoder::vulkanVideoDecodeOpForCodec(int avCodecId) {
+    switch (static_cast<AVCodecID>(avCodecId)) {
+    case AV_CODEC_ID_H264: return NativeVulkanContext::kVideoDecodeOpH264;
+    case AV_CODEC_ID_HEVC: return NativeVulkanContext::kVideoDecodeOpH265;
+    case AV_CODEC_ID_AV1:  return NativeVulkanContext::kVideoDecodeOpAv1;
+    case AV_CODEC_ID_VP9:  return NativeVulkanContext::kVideoDecodeOpVp9;
+    default:               return 0;
+    }
 }
 
 int NativeMediaDecoder::selectPixelFormat(const int *formats, bool vaapiEnabled, bool vulkanEnabled) {
@@ -937,7 +985,7 @@ NativeMediaDecoder::Result NativeMediaDecoder::next(NativeVideoFrame &video, Nat
                 state.receiving = nullptr;
             } else if (result < 0) {
                 state.fail(state.allocationRejected.load(std::memory_order_acquire)
-                    ? QStringLiteral("Native decoder frame allocation exceeds the 64 MiB/extent budget")
+                    ? QStringLiteral("Native decoder frame allocation exceeds the 128 MiB/extent budget")
                     : QStringLiteral("Native frame decode: %1").arg(avError(result)));
                 return Result::Error;
             } else if (state.receiving == state.videoCodec) {
@@ -1053,7 +1101,7 @@ NativeMediaDecoder::Result NativeMediaDecoder::next(NativeVideoFrame &video, Nat
             av_packet_unref(state.packet);
             if (sent < 0) {
                 state.fail(state.allocationRejected.load(std::memory_order_acquire)
-                    ? QStringLiteral("Native decoder frame allocation exceeds the 64 MiB/extent budget")
+                    ? QStringLiteral("Native decoder frame allocation exceeds the 128 MiB/extent budget")
                     : QStringLiteral("Native packet decode: %1").arg(avError(sent)));
                 return Result::Error;
             }

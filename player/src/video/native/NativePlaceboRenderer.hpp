@@ -20,6 +20,8 @@ public:
     NativePlaceboRenderer(const NativePlaceboRenderer &) = delete;
     NativePlaceboRenderer &operator=(const NativePlaceboRenderer &) = delete;
 
+    static QString resolveCachePath();
+
     bool initializeOpenGl();
     bool initializeVulkan(std::shared_ptr<NativeVulkanContext> context);
     bool initializeOffscreenVulkan(bool allowSoftware);

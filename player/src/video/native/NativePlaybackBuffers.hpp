@@ -24,7 +24,7 @@ class NativeFrameBudget {
         State(size_t bytes, size_t frames) : byteLimit(bytes), frameLimit(frames) {}
     };
 public:
-    static constexpr size_t defaultByteLimit = 192 * 1024 * 1024;
+    static constexpr size_t defaultByteLimit = 384 * 1024 * 1024;
     static constexpr size_t defaultFrameLimit = 10;
     struct Snapshot {
         size_t bytes = 0;

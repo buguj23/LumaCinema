@@ -69,7 +69,7 @@ public:
         QString vaapiDevice;
         std::shared_ptr<NativeVulkanContext> vulkanContext;
     };
-    static constexpr size_t maxFrameBytes = 64 * 1024 * 1024;
+    static constexpr size_t maxFrameBytes = 128 * 1024 * 1024;
     static constexpr int audioSampleRate = 48000;
     static constexpr int audioChannels = 2;
     static constexpr int audioBytesPerFrame = 4;
@@ -80,6 +80,7 @@ public:
     NativeMediaDecoder &operator=(const NativeMediaDecoder &) = delete;
 
     static QString hwdecPolicyName(HwdecPolicy policy);
+    static uint32_t vulkanVideoDecodeOpForCodec(int avCodecId);
     static int selectPixelFormat(const int *formats, bool vaapiEnabled, bool vulkanEnabled = false);
     static bool admitDolbyVisionConfig(const void *data, size_t size, int *profileOut = nullptr, QString *reasonOut = nullptr);
     static bool inspectFrameHdrSideData(const AVFrame *frame, bool doviSingleLayerAdmitted, QString &hdrFormat, QString *rejectReason = nullptr);
