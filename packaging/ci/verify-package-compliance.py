@@ -15,7 +15,7 @@ DEFAULT_EXPECTED_LICENSE = (
 )
 HELPER_LIB_NAME = "libluma-placebo-libav.so.1"
 METAINFO_REL_PATH = Path("usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml")
-RUST_NOTICES_HEADER = "LumaCinema Third-Party Rust Crate License Notices (luma-hub)"
+RUST_NOTICES_HEADER = "LumaCinema Third-Party Rust Crate License Notices"
 DEFAULT_RUST_NOTICES_PATHS = (
     Path("usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt"),
     Path("usr/share/licenses/lumacinema/RUST_CRATES.txt"),
