@@ -367,7 +367,7 @@ fn is_bitdepth_badge(s: &str) -> bool {
 }
 
 const READ_POOL_SIZE: usize = 4;
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 pub const SUBTITLE_BATCH_TX_SIZE: usize = 50;
 
 #[derive(Debug, Clone)]
@@ -969,6 +969,15 @@ impl LibraryDb {
                 }
             }
 
+            if cur_ver < 11 {
+                tx.execute_batch(
+                    r#"
+                    DROP INDEX IF EXISTS idx_media_list_order;
+                    DROP INDEX IF EXISTS idx_media_last_played;
+                    "#,
+                )?;
+            }
+
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -979,13 +988,18 @@ impl LibraryDb {
         conn.execute_batch(
             r#"
             CREATE INDEX IF NOT EXISTS idx_media_folder_root ON media_items(folder_root);
-            CREATE INDEX IF NOT EXISTS idx_media_last_played ON media_items(last_played_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_last_played ON media_items(last_played_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_media_favorite ON media_items(is_favorite);
             CREATE INDEX IF NOT EXISTS idx_media_updated ON media_items(updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_media_spec_flags ON media_items(spec_flags);
             CREATE INDEX IF NOT EXISTS idx_media_uhd_hdr ON media_items(is_uhd_hdr);
             CREATE INDEX IF NOT EXISTS idx_media_oklab_hue ON media_items(is_extra ASC, oklab_hue ASC, id ASC);
-            CREATE INDEX IF NOT EXISTS idx_media_list_order ON media_items(is_extra ASC, updated_at DESC, size_bytes DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_list_order ON media_items(is_extra ASC, updated_at DESC, size_bytes DESC, id ASC);
+            CREATE INDEX IF NOT EXISTS idx_media_title_order ON media_items(is_extra ASC, title COLLATE NOCASE ASC, id ASC);
+            CREATE INDEX IF NOT EXISTS idx_media_year_order ON media_items(is_extra ASC, COALESCE(year, 0) DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_rating_order ON media_items(is_extra ASC, rating DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_size_order ON media_items(is_extra ASC, size_bytes DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_duration_order ON media_items(is_extra ASC, duration_sec DESC, id DESC);
             "#,
         )?;
 
@@ -2691,6 +2705,7 @@ impl LibraryDb {
             sort: MediaSort::Recent,
             ascending: false,
             cursor: None,
+            include_total: false,
         })?;
         Ok(items)
     }
@@ -5564,6 +5579,7 @@ mod tests {
                         sort,
                         ascending,
                         cursor: None,
+                        include_total: true,
                     })
                     .unwrap();
                 assert_eq!(full.0.len(), 23, "full page row count for {sort:?}");
@@ -5588,6 +5604,7 @@ mod tests {
                             sort,
                             ascending,
                             cursor: cursor.as_ref(),
+                            include_total: true,
                         })
                         .unwrap();
                     assert_eq!(total, 23);
@@ -6233,6 +6250,7 @@ mod tests {
                 sort: MediaSort::Recent,
                 ascending: false,
                 cursor: None,
+                include_total: true,
             })
             .unwrap();
         assert_eq!(
@@ -6250,6 +6268,7 @@ mod tests {
                 sort: MediaSort::Recent,
                 ascending: false,
                 cursor: None,
+                include_total: true,
             })
             .unwrap();
         assert_eq!(
@@ -6297,6 +6316,7 @@ mod tests {
                     sort: MediaSort::Title,
                     ascending: true,
                     cursor: cursor.as_ref(),
+                    include_total: true,
                 })
                 .unwrap();
             expected_total = total;
@@ -6780,6 +6800,379 @@ mod tests {
                 .contains_key(kept_path)
         );
 
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn cursor_pagination_spectrum_boundaries_and_include_total() {
+        let path =
+            std::env::temp_dir().join(format!("luma-cursor-bounds-{}.db", std::process::id()));
+        cleanup_db(&path);
+        let db = LibraryDb::open(&path).unwrap();
+
+        let colors = [
+            "#e63946", "#f4a261", "#2a9d8f", "#457b9d", "#9b5de5", "#d9d9d9", "",
+        ];
+        // 6 non-extras + 4 extras = 10 items with deliberate ties on year, rating, size, duration, updated_at, hue
+        {
+            let conn = db.lock_conn();
+            for i in 0..10usize {
+                let is_extra = i64::from(i >= 6);
+                let title = if i % 3 == 0 {
+                    "Shared Title".to_string()
+                } else {
+                    format!("Film {:02}", 9 - i)
+                };
+                let year: Option<i32> = match i % 4 {
+                    0 => None,
+                    1 => Some(2020),
+                    2 => Some(2020),
+                    _ => Some(2024),
+                };
+                let ac = colors[i % colors.len()];
+                let hue = oklab_spectrum_key(ac);
+                let updated_at = format!("2026-03-0{} 12:00:00", 1 + (i % 3));
+                let last_played_at = format!("2026-03-0{} 18:00:00", 1 + (i % 3));
+                conn.execute(
+                    r#"INSERT INTO media_items (
+                        path, title, year, container, badges_json, size_bytes, duration_sec,
+                        is_extra, rating, accent_color, oklab_hue, updated_at, last_played_at
+                    ) VALUES (?1, ?2, ?3, 'mkv', '[]', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"#,
+                    params![
+                        format!("/bounds/item_{i:02}.mkv"),
+                        title,
+                        year,
+                        1000 + (i as i64 % 3) * 500,
+                        3600.0 + (i % 3) as f64 * 600.0,
+                        is_extra,
+                        7.0 + (i % 3) as f64 * 0.5,
+                        ac,
+                        hue,
+                        updated_at,
+                        last_played_at
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let all_sorts = [
+            MediaSort::Recent,
+            MediaSort::Title,
+            MediaSort::Year,
+            MediaSort::Rating,
+            MediaSort::Size,
+            MediaSort::Duration,
+            MediaSort::Spectrum,
+        ];
+
+        for sort in all_sorts {
+            for ascending in [false, true] {
+                let (full_items, full_total, full_has_more, _) = db
+                    .list_media_page_cursor(MediaPageRequest {
+                        query: None,
+                        filter: None,
+                        folder: None,
+                        limit: 50,
+                        offset: 0,
+                        sort,
+                        ascending,
+                        cursor: None,
+                        include_total: true,
+                    })
+                    .unwrap();
+                assert_eq!(full_total, 10);
+                assert!(!full_has_more);
+                let full_ids: Vec<i64> = full_items.iter().map(|m| m.id).collect();
+
+                // Verify is_extra = 0 strictly precedes is_extra = 1
+                assert!(full_items[..6].iter().all(|m| !m.is_extra));
+                assert!(full_items[6..].iter().all(|m| m.is_extra));
+
+                // Test page_size = 3 (exact is_extra = 0 -> 1 boundary at page 2->3)
+                // and page_size = 4 (straddling is_extra = 0 -> 1 boundary within page 2)
+                for page_size in [3usize, 4usize] {
+                    let mut collected = Vec::new();
+                    let mut cursor: Option<MediaCursor> = None;
+                    let mut page_idx = 0usize;
+                    loop {
+                        let include_total = page_idx == 0;
+                        let (page, total, has_more, next_cursor) = db
+                            .list_media_page_cursor(MediaPageRequest {
+                                query: None,
+                                filter: None,
+                                folder: None,
+                                limit: page_size,
+                                offset: 0,
+                                sort,
+                                ascending,
+                                cursor: cursor.as_ref(),
+                                include_total,
+                            })
+                            .unwrap();
+                        if include_total {
+                            assert_eq!(total, 10);
+                        } else {
+                            assert_eq!(total, 0, "include_total=false skips count");
+                        }
+                        collected.extend(page.into_iter().map(|m| m.id));
+                        if !has_more {
+                            assert!(next_cursor.is_none());
+                            break;
+                        }
+                        cursor = Some(next_cursor.expect("has_more implies next_cursor"));
+                        page_idx += 1;
+                    }
+                    assert_eq!(
+                        collected, full_ids,
+                        "cursor walk parity failed for {sort:?} asc={ascending} page_size={page_size}"
+                    );
+                }
+
+                // Offset pagination parity when cursor is None and offset > 0
+                let (off_page, off_total, off_more, _) = db
+                    .list_media_page_cursor(MediaPageRequest {
+                        query: None,
+                        filter: None,
+                        folder: None,
+                        limit: 4,
+                        offset: 4,
+                        sort,
+                        ascending,
+                        cursor: None,
+                        include_total: true,
+                    })
+                    .unwrap();
+                assert_eq!(off_total, 10);
+                assert!(off_more);
+                let off_ids: Vec<i64> = off_page.iter().map(|m| m.id).collect();
+                assert_eq!(
+                    off_ids,
+                    full_ids[4..8],
+                    "offset pagination parity failed for {sort:?} asc={ascending}"
+                );
+            }
+        }
+
+        // Extras filter cursor walk
+        let (extras_page, extras_total, extras_more, _) = db
+            .list_media_page_cursor(MediaPageRequest {
+                query: None,
+                filter: Some("extras"),
+                folder: None,
+                limit: 10,
+                offset: 0,
+                sort: MediaSort::Spectrum,
+                ascending: true,
+                cursor: None,
+                include_total: true,
+            })
+            .unwrap();
+        assert_eq!(extras_total, 4);
+        assert!(!extras_more);
+        assert_eq!(extras_page.len(), 4);
+        assert!(extras_page.iter().all(|m| m.is_extra));
+
+        // History cursor walk with include_total = false on append pages
+        let (h_full, h_total, _, _) = db
+            .list_history_page_cursor(HistoryPageRequest {
+                query: None,
+                status: None,
+                limit: 50,
+                offset: 0,
+                cursor: None,
+                include_total: true,
+            })
+            .unwrap();
+        assert_eq!(h_total, 10);
+        let h_full_ids: Vec<i64> = h_full.iter().map(|m| m.id).collect();
+        let mut h_collected = Vec::new();
+        let mut h_cur: Option<HistoryCursor> = None;
+        let mut h_page_idx = 0usize;
+        loop {
+            let include_total = h_page_idx == 0;
+            let (page, total, has_more, next_cur) = db
+                .list_history_page_cursor(HistoryPageRequest {
+                    query: None,
+                    status: None,
+                    limit: 3,
+                    offset: 0,
+                    cursor: h_cur.as_ref(),
+                    include_total,
+                })
+                .unwrap();
+            assert_eq!(total, if include_total { 10 } else { 0 });
+            h_collected.extend(page.into_iter().map(|m| m.id));
+            if !has_more {
+                assert!(next_cur.is_none());
+                break;
+            }
+            h_cur = Some(next_cur.expect("history has_more implies next_cursor"));
+            h_page_idx += 1;
+        }
+        assert_eq!(h_collected, h_full_ids);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn cursor_pagination_explain_query_plan_uses_indexes() {
+        let path = std::env::temp_dir().join(format!("luma-cursor-eqp-{}.db", std::process::id()));
+        cleanup_db(&path);
+        let db = LibraryDb::open(&path).unwrap();
+
+        let sample_cursor = MediaCursor {
+            id: 42,
+            is_extra: false,
+            updated_at: "2026-03-01 12:00:00".to_string(),
+            sort_text: "Interstellar".to_string(),
+            sort_num: 2014.0,
+            sort_size: 8_000_000_000,
+        };
+        let all_sorts = [
+            MediaSort::Recent,
+            MediaSort::Title,
+            MediaSort::Year,
+            MediaSort::Rating,
+            MediaSort::Size,
+            MediaSort::Duration,
+            MediaSort::Spectrum,
+        ];
+
+        for sort in all_sorts {
+            for ascending in [false, true] {
+                for partition_is_extra in [false, true] {
+                    for cursor in [None, Some(&sample_cursor)] {
+                        let plan = db
+                            .explain_media_cursor_plan(sort, ascending, partition_is_extra, cursor)
+                            .unwrap()
+                            .join(" | ");
+                        assert!(
+                            plan.contains("SEARCH m USING INDEX"),
+                            "Expected SEARCH m USING INDEX for {sort:?} asc={ascending} extra={partition_is_extra} cursor={}: {plan}",
+                            cursor.is_some()
+                        );
+                        assert!(
+                            !plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+                            "Unexpected TEMP B-TREE FOR ORDER BY for {sort:?} asc={ascending} extra={partition_is_extra} cursor={}: {plan}",
+                            cursor.is_some()
+                        );
+                    }
+                }
+            }
+        }
+
+        let sample_hcur = HistoryCursor {
+            last_played_at: "2026-03-01 18:00:00".to_string(),
+            id: 42,
+        };
+        for hcur in [None, Some(&sample_hcur)] {
+            let plan = db.explain_history_cursor_plan(hcur).unwrap().join(" | ");
+            assert!(
+                plan.contains("SEARCH m USING INDEX idx_media_last_played"),
+                "Expected SEARCH m USING INDEX idx_media_last_played for history cursor={}: {plan}",
+                hcur.is_some()
+            );
+            assert!(
+                !plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+                "Unexpected TEMP B-TREE FOR ORDER BY for history cursor={}: {plan}",
+                hcur.is_some()
+            );
+        }
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn migration_v10_to_v11_recreates_and_creates_composite_sort_indexes() {
+        let path = std::env::temp_dir().join(format!("luma-mig-v10-v11-{}.db", std::process::id()));
+        cleanup_db(&path);
+
+        // Build a v10 database with the old indexes (without trailing id) and subtitle_index_state
+        {
+            let db_init = LibraryDb::open(&path).unwrap();
+            let conn = db_init.lock_conn();
+            conn.execute_batch(
+                r#"
+                INSERT INTO subtitle_index_state (media_path, fingerprint, updated_at)
+                VALUES ('/vault/keep.mkv', 'v1|fp', '2026-03-01 00:00:00');
+                DROP INDEX IF EXISTS idx_media_list_order;
+                DROP INDEX IF EXISTS idx_media_last_played;
+                DROP INDEX IF EXISTS idx_media_title_order;
+                DROP INDEX IF EXISTS idx_media_year_order;
+                DROP INDEX IF EXISTS idx_media_rating_order;
+                DROP INDEX IF EXISTS idx_media_size_order;
+                DROP INDEX IF EXISTS idx_media_duration_order;
+                CREATE INDEX idx_media_list_order ON media_items(is_extra ASC, updated_at DESC, size_bytes DESC);
+                CREATE INDEX idx_media_last_played ON media_items(last_played_at DESC);
+                PRAGMA user_version = 10;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = LibraryDb::open(&path).unwrap();
+        let conn = db.lock_reader();
+        let ver: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        // subtitle_index_state row must be preserved
+        let fp: String = conn
+            .query_row(
+                "SELECT fingerprint FROM subtitle_index_state WHERE media_path = '/vault/keep.mkv'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fp, "v1|fp");
+
+        // Verify all composite sort indexes exist with expected definitions
+        for (name, expected_fragment) in [
+            (
+                "idx_media_list_order",
+                "(is_extra ASC, updated_at DESC, size_bytes DESC, id ASC)",
+            ),
+            ("idx_media_last_played", "(last_played_at DESC, id DESC)"),
+            (
+                "idx_media_title_order",
+                "(is_extra ASC, title COLLATE NOCASE ASC, id ASC)",
+            ),
+            (
+                "idx_media_year_order",
+                "(is_extra ASC, COALESCE(year, 0) DESC, id DESC)",
+            ),
+            (
+                "idx_media_rating_order",
+                "(is_extra ASC, rating DESC, id DESC)",
+            ),
+            (
+                "idx_media_size_order",
+                "(is_extra ASC, size_bytes DESC, id DESC)",
+            ),
+            (
+                "idx_media_duration_order",
+                "(is_extra ASC, duration_sec DESC, id DESC)",
+            ),
+        ] {
+            let sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|e| panic!("missing index {name}: {e}"));
+            assert!(
+                sql.contains(expected_fragment),
+                "index {name} has unexpected DDL: {sql}"
+            );
+        }
+
+        drop(conn);
         drop(db);
         cleanup_db(&path);
     }

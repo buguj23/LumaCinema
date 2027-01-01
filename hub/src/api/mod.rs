@@ -899,6 +899,10 @@ async fn dispatch_rpc_value(
                 .and_then(Value::as_str)
                 .unwrap_or("recent");
             let ascending = params.get("asc").and_then(Value::as_bool).unwrap_or(false);
+            let include_total = params
+                .get("includeTotal")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let cursor_result: Result<Option<MediaCursor>, String> = match params.get("cursor") {
                 None | Some(Value::Null) => Ok(None),
                 Some(value) => serde_json::from_value::<MediaCursor>(value.clone())
@@ -920,6 +924,7 @@ async fn dispatch_rpc_value(
                         sort,
                         ascending,
                         cursor: cursor.as_ref(),
+                        include_total,
                     };
                     let page: rusqlite::Result<(Value, i64, bool, Option<MediaCursor>)> = if summary
                     {
@@ -991,10 +996,9 @@ async fn dispatch_rpc_value(
                         let next_cursor_value = next_cursor
                             .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
                             .unwrap_or(Value::Null);
-                        json!({
+                        let mut resp = json!({
                             "ok": true,
                             "items": items_value,
-                            "total": total,
                             "hasMore": has_more,
                             "nextCursor": next_cursor_value,
                             "limit": eff_limit,
@@ -1002,7 +1006,11 @@ async fn dispatch_rpc_value(
                             "sort": sort_raw,
                             "ascending": ascending,
                             "summary": summary
-                        })
+                        });
+                        if include_total {
+                            resp["total"] = json!(total);
+                        }
+                        resp
                     }
                     Ok(Err(e)) => {
                         json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false })
@@ -1135,6 +1143,10 @@ async fn dispatch_rpc_value(
                 .get("summary")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let include_total = params
+                .get("includeTotal")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let cursor_result: Result<Option<HistoryCursor>, String> = match params.get("cursor") {
                 None | Some(Value::Null) => Ok(None),
                 Some(value) => serde_json::from_value::<HistoryCursor>(value.clone())
@@ -1154,6 +1166,7 @@ async fn dispatch_rpc_value(
                         limit,
                         offset: eff_offset,
                         cursor: cursor.as_ref(),
+                        include_total,
                     };
                     if summary {
                         db_c.list_history_summary_page_cursor(req).map(
@@ -1185,14 +1198,17 @@ async fn dispatch_rpc_value(
                         let next_cursor_val = next_cursor
                             .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
                             .unwrap_or(Value::Null);
-                        json!({
+                        let mut resp = json!({
                             "ok": true,
                             "items": items_val,
-                            "total": total,
                             "hasMore": has_more,
                             "nextCursor": next_cursor_val,
                             "summary": summary
-                        })
+                        });
+                        if include_total {
+                            resp["total"] = json!(total);
+                        }
+                        resp
                     }
                     Ok(Err(e)) => {
                         json!({ "ok": false, "error": e.to_string(), "items": [], "total": 0, "hasMore": false })
@@ -4380,6 +4396,7 @@ mod tests {
                 sort: MediaSort::Title,
                 ascending: true,
                 cursor: None,
+                include_total: true,
             })
             .unwrap();
         let expected_first_titles: Vec<String> =
@@ -6207,6 +6224,117 @@ mod tests {
 
         jf_srv.abort();
         hang_srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rpc_include_total_false_omits_total_for_library_and_history() {
+        let base = std::env::temp_dir().join(format!(
+            "luma-rpc-include-total-{}-{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let db_path = base.join("library.db");
+        let thumb_dir = base.join("thumbs");
+        let _ = std::fs::create_dir_all(&thumb_dir);
+        let db = LibraryDb::open(&db_path).unwrap();
+        let mcp = McpRuntimeInfo {
+            endpoint: String::new(),
+            token_path: String::new(),
+            token: String::new(),
+            read_only: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+
+        let items: Vec<crate::db::MediaItem> = (0..5)
+            .map(|i| crate::db::MediaItem {
+                path: format!("/vault/inc_{i}.mkv"),
+                title: format!("Film {i}"),
+                container: "mkv".to_string(),
+                size_bytes: 1000 + i as i64 * 100,
+                folder_root: "/vault".to_string(),
+                ..Default::default()
+            })
+            .collect();
+        db.batch_sync_folder("/vault", &items).unwrap();
+        for item in &items {
+            db.save_progress(&item.path, &item.title, 120.0, 3600.0, 0, false)
+                .unwrap();
+        }
+
+        // library.list page 1 (default includeTotal=true) includes "total"
+        let lib_p1 = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":1,"method":"library.list","params":{"limit":2,"summary":true}}).to_string(),
+            &db,
+            &thumb_dir,
+            &mcp,
+        )
+        .await;
+        assert_eq!(lib_p1["result"]["ok"], true);
+        assert_eq!(lib_p1["result"]["total"], 5);
+        assert_eq!(lib_p1["result"]["hasMore"], true);
+        let lib_cursor = lib_p1["result"]["nextCursor"].clone();
+        assert!(lib_cursor.is_object());
+
+        // library.list page 2 (includeTotal=false) omits "total"
+        let lib_p2 = dispatch_rpc(
+            &json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"library.list",
+                "params":{"limit":2,"summary":true,"cursor":lib_cursor,"includeTotal":false}
+            })
+            .to_string(),
+            &db,
+            &thumb_dir,
+            &mcp,
+        )
+        .await;
+        assert_eq!(lib_p2["result"]["ok"], true);
+        assert!(
+            lib_p2["result"].get("total").is_none(),
+            "library.list must omit total when includeTotal=false"
+        );
+        assert_eq!(lib_p2["result"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(lib_p2["result"]["hasMore"], true);
+
+        // history.list page 1 (default includeTotal=true) includes "total"
+        let hist_p1 = dispatch_rpc(
+            &json!({"jsonrpc":"2.0","id":3,"method":"history.list","params":{"limit":2,"summary":true}}).to_string(),
+            &db,
+            &thumb_dir,
+            &mcp,
+        )
+        .await;
+        assert_eq!(hist_p1["result"]["ok"], true);
+        assert_eq!(hist_p1["result"]["total"], 5);
+        assert_eq!(hist_p1["result"]["hasMore"], true);
+        let hist_cursor = hist_p1["result"]["nextCursor"].clone();
+        assert!(hist_cursor.is_object());
+
+        // history.list page 2 (includeTotal=false) omits "total"
+        let hist_p2 = dispatch_rpc(
+            &json!({
+                "jsonrpc":"2.0",
+                "id":4,
+                "method":"history.list",
+                "params":{"limit":2,"summary":true,"cursor":hist_cursor,"includeTotal":false}
+            })
+            .to_string(),
+            &db,
+            &thumb_dir,
+            &mcp,
+        )
+        .await;
+        assert_eq!(hist_p2["result"]["ok"], true);
+        assert!(
+            hist_p2["result"].get("total").is_none(),
+            "history.list must omit total when includeTotal=false"
+        );
+        assert_eq!(hist_p2["result"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(hist_p2["result"]["hasMore"], true);
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
