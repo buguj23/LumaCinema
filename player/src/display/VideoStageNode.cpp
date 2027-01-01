@@ -602,7 +602,7 @@ private:
             }
         }
 #if LUMA_HAS_NATIVE_PLACEBO
-        if (m_nativeVulkanRing) {
+        if (m_nativeVulkanRing && m_nativeVulkanRing->ready()) {
             const auto result = m_nativeVulkanRing->frameEnded();
             if (!result.ok || result.retryAction == RetryScheduleAction::FallbackRequired) {
                 if (const auto native = m_bridge->nativeBridge())

@@ -442,25 +442,44 @@ NativeMediaDecoder::HwdecOptions NativeVideoEngine::effectiveHwdecOptions(QStrin
     }
     const auto vulkan = m_bridge->snapshot().vulkan;
     if (!vulkan || !vulkan->ready()) {
-        if (fallbackReason) *fallbackReason = QStringLiteral("Native Vulkan context unavailable for VA-API DMA-BUF import; using software decode");
+        if (fallbackReason) *fallbackReason = QStringLiteral("Native Vulkan context unavailable for hardware video decode; using software decode");
         return options;
     }
     if (!vulkan->hardwareDevice()) {
-        if (fallbackReason) *fallbackReason = QStringLiteral("Software Vulkan device does not support VA-API DMA-BUF import; using software decode");
+        if (fallbackReason) *fallbackReason = QStringLiteral("Software Vulkan device does not support hardware video decode; using software decode");
         return options;
     }
-    if (!vulkan->dmaBufImportSupported() || !vulkan->drmFormatModifierSupported()) {
-        if (fallbackReason) *fallbackReason = QStringLiteral("Vulkan device lacks DMA-BUF or DRM format-modifier import extensions; using software decode");
+    const bool vkVideoOk = vulkan->vulkanVideoDecodeSupported();
+    const bool vaapiOk = vulkan->dmaBufImportSupported() && vulkan->drmFormatModifierSupported();
+    if (m_hwdecOption == QLatin1String("vulkan")) {
+        if (!vkVideoOk) {
+            if (fallbackReason) *fallbackReason = QStringLiteral("Vulkan Video decode extensions/queues unavailable on this GPU; using software decode");
+            return options;
+        }
+        options.policy = NativeMediaDecoder::HwdecPolicy::Vulkan;
+        options.vulkanContext = vulkan;
         return options;
     }
-    options.policy = (m_hwdecOption == QLatin1String("vaapi"))
-        ? NativeMediaDecoder::HwdecPolicy::Vaapi
-        : NativeMediaDecoder::HwdecPolicy::Auto;
+    if (m_hwdecOption == QLatin1String("vaapi")) {
+        if (!vaapiOk) {
+            if (fallbackReason) *fallbackReason = QStringLiteral("Vulkan device lacks DMA-BUF or DRM format-modifier import extensions; using software decode");
+            return options;
+        }
+        options.policy = NativeMediaDecoder::HwdecPolicy::Vaapi;
+        return options;
+    }
+    if (!vkVideoOk && !vaapiOk) {
+        if (fallbackReason) *fallbackReason = QStringLiteral("Vulkan device lacks both Vulkan Video and DMA-BUF import support; using software decode");
+        return options;
+    }
+    options.policy = NativeMediaDecoder::HwdecPolicy::Auto;
+    if (vkVideoOk) options.vulkanContext = vulkan;
     return options;
 }
 
 void NativeVideoEngine::applyHwdecOption(const QString &option) {
-    if (option != QLatin1String("no") && option != QLatin1String("auto") && option != QLatin1String("vaapi")) {
+    if (option != QLatin1String("no") && option != QLatin1String("auto")
+        && option != QLatin1String("vulkan") && option != QLatin1String("vaapi")) {
         fail(QStringLiteral("Native hardware decoding backend '%1' is not implemented; use mpv").arg(option.left(64)));
         return;
     }
@@ -719,18 +738,22 @@ QVariantMap NativeVideoEngine::diagnostics() const {
     result.insert(QStringLiteral("position"), position());
     result.insert(QStringLiteral("clockSource"), m_audio && !m_audioClockFinished ? QStringLiteral("estimated_pipewire_audible") : QStringLiteral("monotonic"));
     const bool zeroCopy = m_bridge->zeroCopyImportActive();
+    const bool vulkanDecoded = m_info.videoDecoder.value(QStringLiteral("vulkanActive")).toBool();
     const bool vaapiDecoded = m_info.videoDecoder.value(QStringLiteral("vaapiActive")).toBool();
+    const bool vulkanZeroCopy = vulkanDecoded && zeroCopy;
     const bool vaapiZeroCopy = vaapiDecoded && zeroCopy;
-    const QString activeMode = vaapiZeroCopy ? QStringLiteral("vaapi_dmabuf") : QStringLiteral("software");
+    const bool hwZeroCopy = vulkanZeroCopy || vaapiZeroCopy;
+    const QString activeMode = vulkanZeroCopy ? QStringLiteral("vulkan_video")
+        : (vaapiZeroCopy ? QStringLiteral("vaapi_dmabuf") : QStringLiteral("software"));
     result.insert(QStringLiteral("hwdecOption"), m_hwdecOption);
-    result.insert(QStringLiteral("cpuDecode"), !vaapiZeroCopy);
-    result.insert(QStringLiteral("zeroCopy"), vaapiZeroCopy);
+    result.insert(QStringLiteral("cpuDecode"), !hwZeroCopy);
+    result.insert(QStringLiteral("zeroCopy"), hwZeroCopy);
     if (!m_info.videoDecoder.isEmpty()) {
         QVariantMap videoDecoder = m_info.videoDecoder;
         videoDecoder.insert(QStringLiteral("mode"), activeMode);
-        videoDecoder.insert(QStringLiteral("zeroCopy"), vaapiZeroCopy);
+        videoDecoder.insert(QStringLiteral("zeroCopy"), hwZeroCopy);
         videoDecoder.insert(QStringLiteral("requestedOption"), m_hwdecOption);
-        if (!vaapiZeroCopy && videoDecoder.value(QStringLiteral("fallbackReason")).toString().isEmpty()
+        if (!hwZeroCopy && videoDecoder.value(QStringLiteral("fallbackReason")).toString().isEmpty()
             && !m_hwdecFallbackReason.isEmpty()) {
             videoDecoder.insert(QStringLiteral("fallbackReason"), m_hwdecFallbackReason);
         }

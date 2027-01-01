@@ -350,10 +350,22 @@ void failuresAndEarlySeek(const QString &path) {
         && engine.hwdecOption() == QLatin1String("vaapi"),
         "applyHwdecOption(\"vaapi\") is accepted and falls back cleanly when Vulkan DMA-BUF is unavailable");
     engine.applyHwdecOption(QStringLiteral("vulkan"));
-    expect(errors == 3 && engine.error().contains(QStringLiteral("not implemented")), "Unsupported hardware decode explicitly requests fallback rather than a stub");
-    expect(engine.openMedia(requestFor(path)) && waitUntil([&] { return engine.bridge()->renderReady(); }), "Engine recovers after unsupported hwdec fallback");
+    expect(waitUntil([&] { return engine.bridge()->renderReady(); }) && errors == 2 && engine.hasMedia()
+        && engine.hwdecOption() == QLatin1String("vulkan"),
+        "applyHwdecOption(\"vulkan\") is accepted and falls back cleanly when Vulkan Video queues are unavailable");
+    {
+        const auto diag = engine.diagnostics();
+        const auto vd = diag.value(QStringLiteral("videoDecoder")).toMap();
+        expect(diag.value(QStringLiteral("cpuDecode")).toBool() && !diag.value(QStringLiteral("zeroCopy")).toBool()
+            && vd.value(QStringLiteral("mode")).toString() == QStringLiteral("software")
+            && vd.value(QStringLiteral("requestedOption")).toString() == QStringLiteral("vulkan"),
+            "Headless vulkan hwdec never claims zero-copy and reports software fallback");
+    }
     engine.applyHwdecOption(QStringLiteral("nvdec"));
-    expect(errors == 4 && engine.error().contains(QStringLiteral("not implemented")), "Unimplemented nvdec backend explicitly triggers diagnosed fallback");
+    expect(errors == 3 && engine.error().contains(QStringLiteral("not implemented")), "Unimplemented nvdec backend explicitly triggers diagnosed fallback");
+    expect(engine.openMedia(requestFor(path)) && waitUntil([&] { return engine.bridge()->renderReady(); }), "Engine recovers after unsupported hwdec fallback");
+    engine.applyHwdecOption(QStringLiteral("vdpau"));
+    expect(errors == 4 && engine.error().contains(QStringLiteral("not implemented")), "Unsupported vdpau backend explicitly triggers diagnosed fallback");
     engine.stop();
 }
 }

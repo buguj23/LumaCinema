@@ -10,6 +10,13 @@ namespace luma {
 
 class NativeVulkanContext;
 
+enum class NativeTargetColorSpace {
+    SdrBt709,
+    SdrDisplayP3,
+    Hdr10Pq,
+    HdrHlg,
+};
+
 struct NativeRenderSettings {
     QString toneMapping = QStringLiteral("spline");
     QString gamutMapping = QStringLiteral("perceptual");
@@ -24,6 +31,9 @@ struct NativeRenderSettings {
     float contrastRecovery = 0.0f;
     bool peakDetection = true;
     bool mapDovi = true;
+    NativeTargetColorSpace targetColorSpace = NativeTargetColorSpace::SdrBt709;
+    float targetMaxLuma = 100.0f;
+    bool hdrScanoutActive = false;
     uint64_t revision = 0;
 };
 

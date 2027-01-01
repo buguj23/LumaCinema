@@ -204,7 +204,7 @@ struct NativePlaceboRenderer::State {
         const bool canPeakDetect = gpu && gpu->glsl.compute && gpu->glsl.max_shmem_size > 0 && gpu->limits.max_ssbo_size > 0;
         renderParameters = pl_render_default_params;
         renderParameters.upscaler = &pl_filter_ewa_lanczos;
-        renderParameters.downscaler = &pl_filter_ewa_lanczos;
+        renderParameters.downscaler = &pl_filter_hermite;
         renderParameters.disable_linear_scaling = !settings.linearDownscaling;
         renderParameters.deband_params = settings.deband ? &debandParams : nullptr;
         renderParameters.dither_params = candidateDitherEnabled ? &ditherParams : nullptr;
@@ -233,25 +233,48 @@ struct NativePlaceboRenderer::State {
         source = {};
         if (generation != snapshot.generation) pl_renderer_flush_cache(renderer);
         const AVFrame *avFrame = snapshot.frame->frame.get();
-        const bool isHardwareImport = avFrame->format == AV_PIX_FMT_VAAPI || avFrame->format == AV_PIX_FMT_DRM_PRIME;
-        if (isHardwareImport && !(gpu->import_caps.tex & PL_HANDLE_DMA_BUF)) {
+        const bool isDmaBufImport = avFrame->format == AV_PIX_FMT_VAAPI || avFrame->format == AV_PIX_FMT_DRM_PRIME;
+        const bool isVulkanZeroCopy = avFrame->format == AV_PIX_FMT_VULKAN;
+        if (isDmaBufImport && !(gpu->import_caps.tex & PL_HANDLE_DMA_BUF)) {
             lastFrameZeroCopyImport = false;
             return fail(QStringLiteral("Native libplacebo GPU lacks DMA-BUF texture import capability"));
         }
+        if (isVulkanZeroCopy && !pl_vulkan_get(gpu)) {
+            lastFrameZeroCopyImport = false;
+            return fail(QStringLiteral("Native libplacebo GPU is not backed by Vulkan for AV_PIX_FMT_VULKAN wrap"));
+        }
         pl_avframe_params parameters{};
         parameters.frame = avFrame;
-        parameters.tex = isHardwareImport ? nullptr : sourceTextures.data();
+        parameters.tex = (isDmaBufImport || isVulkanZeroCopy) ? nullptr : sourceTextures.data();
         parameters.map_dovi = snapshot.settings.mapDovi;
         if (!pl_map_avframe_ex(gpu, &source, &parameters)) {
             lastFrameZeroCopyImport = false;
-            return fail(isHardwareImport
-                ? QStringLiteral("Native libplacebo VA-API DMA-BUF zero-copy import failed")
-                : QStringLiteral("Native libplacebo AVFrame upload/format mapping failed"));
+            return fail(isVulkanZeroCopy
+                ? QStringLiteral("Native libplacebo Vulkan Video zero-copy wrap failed")
+                : (isDmaBufImport
+                    ? QStringLiteral("Native libplacebo VA-API DMA-BUF zero-copy import failed")
+                    : QStringLiteral("Native libplacebo AVFrame upload/format mapping failed")));
         }
         mapped = true;
         mappedDovi = snapshot.settings.mapDovi;
         bool zeroCopy = false;
-        if (isHardwareImport) {
+        if (isVulkanZeroCopy) {
+            zeroCopy = source.num_planes > 0;
+            for (int plane = 0; plane < source.num_planes; ++plane) {
+                const pl_tex tex = source.planes[plane].texture;
+                if (!tex || tex == sourceTextures[static_cast<size_t>(plane)]) {
+                    zeroCopy = false;
+                    break;
+                }
+            }
+            if (!zeroCopy) {
+                pl_unmap_avframe(gpu, &source);
+                mapped = false;
+                source = {};
+                lastFrameZeroCopyImport = false;
+                return fail(QStringLiteral("Native libplacebo Vulkan Video frame did not wrap zero-copy VkImage planes"));
+            }
+        } else if (isDmaBufImport) {
             zeroCopy = source.num_planes > 0;
             for (int plane = 0; plane < source.num_planes; ++plane) {
                 const pl_tex tex = source.planes[plane].texture;
@@ -332,9 +355,34 @@ struct NativePlaceboRenderer::State {
             target.repr.bits.color_depth = appliedDitherDepth;
         }
         target.color = pl_color_space_bt709;
-        target.color.hdr.max_luma = 100.0f;
+        target.color.hdr.max_luma = (std::isfinite(snapshot.settings.targetMaxLuma) && snapshot.settings.targetMaxLuma > 0.0f)
+            ? snapshot.settings.targetMaxLuma : 100.0f;
+        switch (snapshot.settings.targetColorSpace) {
+        case NativeTargetColorSpace::SdrBt709:
+            appliedOutputColorSpace = QStringLiteral("bt709_bt1886_100nits");
+            appliedHdrScanout = false;
+            break;
+        case NativeTargetColorSpace::SdrDisplayP3:
+            target.color.primaries = PL_COLOR_PRIM_DISPLAY_P3;
+            target.color.transfer = PL_COLOR_TRC_BT_1886;
+            appliedOutputColorSpace = QStringLiteral("display_p3_bt1886");
+            appliedHdrScanout = false;
+            break;
+        case NativeTargetColorSpace::Hdr10Pq:
+            target.color = pl_color_space_hdr10;
+            if (snapshot.settings.targetMaxLuma > 100.0f) target.color.hdr.max_luma = snapshot.settings.targetMaxLuma;
+            appliedOutputColorSpace = QStringLiteral("bt2020_pq_hdr10");
+            appliedHdrScanout = snapshot.settings.hdrScanoutActive;
+            break;
+        case NativeTargetColorSpace::HdrHlg:
+            target.color = pl_color_space_bt2020_hlg;
+            if (snapshot.settings.targetMaxLuma > 100.0f) target.color.hdr.max_luma = snapshot.settings.targetMaxLuma;
+            appliedOutputColorSpace = QStringLiteral("bt2020_hlg");
+            appliedHdrScanout = snapshot.settings.hdrScanoutActive;
+            break;
+        }
         target.crop = {0, 0, static_cast<float>(texture->params.w), static_cast<float>(texture->params.h)};
-        target.icc = targetIcc;
+        target.icc = appliedHdrScanout ? nullptr : targetIcc;
         if (!pl_render_image(renderer, &source, &target, &renderParameters))
             return fail(QStringLiteral("Native libplacebo render failed: %1").arg(error()));
         const auto errors = pl_renderer_get_errors(renderer);
@@ -382,6 +430,8 @@ struct NativePlaceboRenderer::State {
     bool mappedDovi = false;
     bool settingsApplied = false;
     bool lastFrameZeroCopyImport = false;
+    bool appliedHdrScanout = false;
+    QString appliedOutputColorSpace = QStringLiteral("bt709_bt1886_100nits");
     QString lastFramePixelFormat;
 };
 
@@ -499,8 +549,8 @@ QVariantMap NativePlaceboRenderer::diagnostics() const {
     return {
         {QStringLiteral("backend"), isVulkan() ? QStringLiteral("libplacebo_vulkan") : QStringLiteral("libplacebo_opengl")},
         {QStringLiteral("ready"), ready()}, {QStringLiteral("renderedFrames"), static_cast<qulonglong>(state.renderedFrames)},
-        {QStringLiteral("outputColorSpace"), QStringLiteral("bt709_bt1886_100nits")},
-        {QStringLiteral("hdrScanout"), false}, {QStringLiteral("iccApplied"), state.targetIcc != nullptr},
+        {QStringLiteral("outputColorSpace"), state.appliedOutputColorSpace},
+        {QStringLiteral("hdrScanout"), state.appliedHdrScanout}, {QStringLiteral("iccApplied"), state.targetIcc != nullptr},
         {QStringLiteral("lutApplied"), state.customLut != nullptr},
         {QStringLiteral("deband"), state.renderParameters.deband_params != nullptr},
         {QStringLiteral("ditherActive"), state.renderParameters.dither_params != nullptr},
