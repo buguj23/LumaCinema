@@ -141,35 +141,27 @@ Item {
     }
 
     // Hero-mode top-down fading scrim for WCAG AA legibility over full-bleed poster
+    // (Strictly matte gradient — zero ShaderEffectSource, MultiEffect, or full-width hairline bar)
     Rectangle {
         anchors.fill: parent
         opacity: bar.overDarkHero ? 1.0 : 0.0
         visible: opacity > 0.01
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
         gradient: Gradient {
-            GradientStop { position: 0.0; color: "#d607080a" }
-            GradientStop { position: 0.62; color: "#8c07080a" }
+            GradientStop { position: 0.0; color: "#a807080a" }
+            GradientStop { position: 0.65; color: "#5807080a" }
             GradientStop { position: 1.0; color: "#0007080a" }
         }
     }
 
-    // Matte floating tonal header surface when scrolled past hero or on secondary routes
-    Rectangle {
-        anchors.fill: parent
-        opacity: bar.overDarkHero ? 0.0 : 1.0
-        visible: opacity > 0.01
-        Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutQuint } }
-        color: bar.customBackdropEnabled
-               ? bar.customBackdropColor
-               : (Theme.darkMode
-                  ? (Theme.blurDisabled ? Theme.theaterGlassSolid : "#f5090a0c")
-                  : "#f7f4f2ed")
-        Rectangle {
-            anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-            height: 1
-            color: Theme.borderSubtle
-        }
-    }
+    readonly property color capsuleSurface: bar.overDarkHero
+                                            ? (Theme.blurDisabled ? Theme.theaterGlassSolid : "#d80c0e13")
+                                            : (bar.customBackdropEnabled
+                                               ? bar.customBackdropColor
+                                               : Theme.surfaceContainer)
+    readonly property color capsuleBorder: bar.overDarkHero
+                                           ? "#2effffff"
+                                           : Theme.borderSubtle
 
     // Drag & double-click maximize area on empty bar space (frameless mode only)
     MouseArea {
@@ -183,13 +175,26 @@ Item {
         }
     }
 
-    // Left Cluster: Minimalist Optical Aperture Brand + 4 Primary Routes
-    Row {
-        id: leftNavCluster
+    // Left Floating Navigation Capsule: Optical Aperture Brand + 4 Primary Routes
+    Rectangle {
+        id: leftNavCapsule
+        objectName: "topBarLeftCapsule"
         anchors.left: parent.left
-        anchors.leftMargin: 20
+        anchors.leftMargin: 14
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 20
+        height: 38
+        width: leftNavCluster.implicitWidth + 20
+        radius: Theme.radiusCapsule
+        color: bar.capsuleSurface
+        border.width: 1
+        border.color: bar.capsuleBorder
+        Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+        Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+
+        Row {
+            id: leftNavCluster
+            anchors.centerIn: parent
+            spacing: bar.width >= 1060 ? 14 : 10
 
         // Flat optical brand mark (zero glow, zero gradient)
         Item {
@@ -251,19 +256,19 @@ Item {
                 readonly property real targetWidth: navTabRail.activeTabItem ? Math.max(16, navTabRail.activeTabItem.width) : baseWidth
                 visible: navTabRail.activeTabItem !== null
                 x: 0
-                y: 0
+                y: 2
                 width: baseWidth
-                height: 32
-                radius: 7
-                color: bar.overDarkHero ? "#22ffffff" : Theme.uiAccentSoft
+                height: 28
+                radius: Theme.radiusCapsule
+                color: bar.overDarkHero ? "#24ffffff" : Theme.uiAccentSoft
                 border.width: 1
-                border.color: bar.overDarkHero ? "#1effffff" : Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.28)
+                border.color: bar.overDarkHero ? "#22ffffff" : Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.28)
                 Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
 
                 transform: [
                     Scale {
                         origin.x: 0
-                        origin.y: 16
+                        origin.y: 14
                         xScale: Math.max(0.25, navGlidePill.targetWidth / navGlidePill.baseWidth)
                         Behavior on xScale {
                             enabled: !Theme.reducedMotion
@@ -278,30 +283,12 @@ Item {
                         }
                     }
                 ]
-
-                // Top 1px specular catch-light
-                Rectangle {
-                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                    anchors.leftMargin: 8; anchors.rightMargin: 8; anchors.topMargin: 1
-                    height: 1; radius: 0.5
-                    color: bar.overDarkHero ? "#2effffff" : "#18ffffff"
-                }
-
-                // Continuous optical bottom hairline indicator
-                Rectangle {
-                    anchors.bottom: parent.bottom
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    width: Math.max(16, parent.width - 18)
-                    height: 1.5
-                    radius: 1
-                    color: Theme.uiAccent
-                }
             }
 
             Row {
                 id: navTabRow
                 anchors.fill: parent
-                spacing: 4
+                spacing: 2
 
                 Repeater {
                     id: navRepeater
@@ -316,7 +303,7 @@ Item {
                         id: navTab
                         required property var modelData
                         readonly property bool sel: bar.currentRoute === modelData.id
-                        width: tabLbl.implicitWidth + 20
+                        width: tabLbl.implicitWidth + 18
                         height: 32
                         activeFocusOnTab: true
                         Accessible.role: Accessible.PageTab
@@ -326,16 +313,18 @@ Item {
 
                         Rectangle {
                             anchors.fill: parent
-                            radius: 7
+                            anchors.topMargin: 2
+                            anchors.bottomMargin: 2
+                            radius: Theme.radiusCapsule
                             color: (!navTab.sel && tabMa.containsMouse)
-                                   ? (bar.overDarkHero ? "#12ffffff" : Theme.bgControl) : "transparent"
+                                   ? (bar.overDarkHero ? "#14ffffff" : Theme.bgControl) : "transparent"
                             border.width: navTab.activeFocus ? 1.5 : (navTab.modelData.id === "tickets" && bar.ticketTabPulse > 0.02 ? 1.5 : 0)
                             border.color: (navTab.modelData.id === "tickets" && bar.ticketTabPulse > 0.02)
                                           ? Qt.rgba(0.95, 0.82, 0.52, bar.ticketTabPulse)
                                           : Theme.uiAccent
                             scale: (tabMa.pressed && !Theme.reducedMotion)
                                    ? 0.96
-                                   : ((navTab.modelData.id === "tickets" && bar.ticketTabPulse > 0.02) ? (1.0 + bar.ticketTabPulse * 0.08) : 1.0)
+                                   : ((navTab.modelData.id === "tickets" && bar.ticketTabPulse > 0.02) ? (1.0 + bar.ticketTabPulse * 0.06) : 1.0)
                             Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
                             Behavior on color { ColorAnimation { duration: Theme.durFast } }
                         }
@@ -362,33 +351,47 @@ Item {
                 }
             }
         }
+        }
     }
 
-    // Right Cluster: Search + Quick Routes + Actions + Theme + Settings + Window Controls
-    Row {
-        id: rightCluster
+    // Right Floating Utility Capsule: Search + Quick Actions + Theme + Settings + Window Controls
+    Rectangle {
+        id: rightUtilityCapsule
+        objectName: "topBarRightCapsule"
         anchors.right: parent.right
-        anchors.rightMargin: 12
+        anchors.rightMargin: 14
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 4
+        height: 38
+        width: rightCluster.implicitWidth + 14
+        radius: Theme.radiusCapsule
+        color: bar.capsuleSurface
+        border.width: 1
+        border.color: bar.capsuleBorder
         z: 55
+        Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+        Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
 
-        // Quiet Search Input Capsule + 0ms SearchDropdown
-        Item {
-            id: searchAnchor
-            width: bar.width >= 1140 ? 204 : 136
-            height: 30
-            anchors.verticalCenter: parent.verticalCenter
+        Row {
+            id: rightCluster
+            anchors.centerIn: parent
+            spacing: 2
 
-            Rectangle {
-                anchors.fill: parent
-                radius: 8
-                color: bar.overDarkHero ? "#24090a0c" : Theme.bgRaised
-                border.width: 1
-                border.color: searchInput.activeFocus
-                              ? (bar.overDarkHero ? "#88ffffff" : Theme.accent)
-                              : (bar.overDarkHero ? "#2effffff" : Theme.borderSubtle)
-                Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+            // Quiet Search Input Capsule + 0ms SearchDropdown
+            Item {
+                id: searchAnchor
+                width: bar.width >= 1140 ? 196 : 124
+                height: 28
+                anchors.verticalCenter: parent.verticalCenter
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: Theme.radiusCapsule
+                    color: bar.overDarkHero ? "#24ffffff" : Theme.bgRaised
+                    border.width: 1
+                    border.color: searchInput.activeFocus
+                                  ? (bar.overDarkHero ? "#88ffffff" : Theme.accent)
+                                  : (bar.overDarkHero ? "#24ffffff" : Theme.borderSubtle)
+                    Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
 
                 Row {
                     anchors.fill: parent
@@ -603,5 +606,6 @@ Item {
             }
         }
         IconButton { visible: !bar.nativeWindowFrame; iconName: "close"; compact: true; onDarkSurface: bar.lightInk; tooltip: "关闭窗口"; tooltipBelow: true; onClicked: if (bar.targetWindow) bar.targetWindow.close() }
+        }
     }
 }

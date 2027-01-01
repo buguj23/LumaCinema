@@ -359,14 +359,17 @@ QtObject {
     readonly property alias onBadgeWarn:  badgeOn.fgWarn
 
     // Crisp editorial & expressive Bento corner geometry tokens
-    readonly property int radiusCanvas:    0
-    readonly property int radiusCard:      8
-    readonly property int radiusNav:       8
-    readonly property int radiusControl:   8
-    readonly property int radiusControlLg: 14
-    readonly property int radiusTile:      22
-    readonly property int radiusSheet:     24
-    readonly property int radiusPill:      999
+    readonly property int radiusCanvas:     0
+    readonly property int radiusCard:       8
+    readonly property int radiusNav:        8
+    readonly property int radiusControl:    8
+    readonly property int radiusControlLg:  14
+    readonly property int radiusTile:       22
+    readonly property int radiusBentoTile:  22
+    readonly property int radiusBentoSheet: 22
+    readonly property int radiusSheet:      24
+    readonly property int radiusPill:       999
+    readonly property int radiusCapsule:    999
 
     // Legacy motion duration tokens (100% backward compatible, resolve to 0 under reducedMotion)
     readonly property int durPress:   reducedMotion ? 0 : 115

@@ -1353,107 +1353,71 @@ Item {
             anchors.bottomMargin: playerRoot.bottomSafeMargin
         }
 
-        // Single-Layer Darkroom Drawers — Zero-Ghosting Choreography!
-        // When swapping directly from Drawer A -> Drawer B, the outgoing drawer snaps closed (0ms) so two drawers NEVER overlap or ghost!
-        HdrEnhanceDrawer {
-            id: hdrDrawer
+        // Unified Bottom-Right Bento Drawer Host — Single Anchor & Zero-Ghosting Choreography
+        // All five player drawers (including MediaInfoSheet) share one bottom-right host, 372px width,
+        // 22px Bento radius, and BentoDrawerFrame GPU-composited transitions.
+        Item {
+            id: drawerHost
+            objectName: "playerDrawerHost"
             z: 30
-            readonly property bool drawerOpen: playerRoot.activeDrawer === "hdr"
-            readonly property bool swappingAway: !drawerOpen && playerRoot.activeDrawer !== ""
             anchors.right: parent.right
-            anchors.bottom: parent.bottom
             anchors.rightMargin: 18
-            anchors.bottomMargin: playerRoot.bottomSafeMargin
-            opacity: drawerOpen ? 1.0 : 0.0
-            visible: !swappingAway && opacity > 0.01
-            enabled: drawerOpen
-            transform: Translate {
-                x: hdrDrawer.drawerOpen ? 0 : 14
-                Behavior on x { enabled: !Theme.reducedMotion && !hdrDrawer.swappingAway; NumberAnimation { duration: hdrDrawer.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
-            }
-            Behavior on opacity { enabled: !Theme.reducedMotion && !hdrDrawer.swappingAway; NumberAnimation { duration: hdrDrawer.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
-        }
-
-        TrackDrawer {
-            id: trackDrawer
-            z: 30
-            readonly property bool drawerOpen: playerRoot.activeDrawer === "subtitle" || playerRoot.activeDrawer === "audio"
-            readonly property bool swappingAway: !drawerOpen && playerRoot.activeDrawer !== ""
-            anchors.right: parent.right
-            anchors.bottom: parent.bottom
-            anchors.rightMargin: 18
-            anchors.bottomMargin: playerRoot.bottomSafeMargin
-            activeTab: playerRoot.activeDrawer === "audio" ? "audio" : "subtitle"
-            opacity: drawerOpen ? 1.0 : 0.0
-            visible: !swappingAway && opacity > 0.01
-            enabled: drawerOpen
-            transform: Translate {
-                x: trackDrawer.drawerOpen ? 0 : 14
-                Behavior on x { enabled: !Theme.reducedMotion && !trackDrawer.swappingAway; NumberAnimation { duration: trackDrawer.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
-            }
-            Behavior on opacity { enabled: !Theme.reducedMotion && !trackDrawer.swappingAway; NumberAnimation { duration: trackDrawer.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
-            onTabSelected: function(tab) { playerRoot.activeDrawer = tab }
-            onLoadExternalSubtitleRequested: subDialog.open()
-        }
-
-        MediaInfoSheet {
-            id: mediaInfoSheet
-            z: 30
-            readonly property bool drawerOpen: playerRoot.activeDrawer === "info"
-            readonly property bool swappingAway: !drawerOpen && playerRoot.activeDrawer !== ""
-            anchors.right: parent.right
             anchors.top: parent.top
-            anchors.rightMargin: 18
             anchors.topMargin: playerRoot.topSafeMargin + 4
-            opacity: drawerOpen ? 1.0 : 0.0
-            visible: !swappingAway && opacity > 0.01
-            enabled: drawerOpen
-            transform: Translate {
-                x: mediaInfoSheet.drawerOpen ? 0 : 14
-                Behavior on x { enabled: !Theme.reducedMotion && !mediaInfoSheet.swappingAway; NumberAnimation { duration: mediaInfoSheet.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
-            }
-            Behavior on opacity { enabled: !Theme.reducedMotion && !mediaInfoSheet.swappingAway; NumberAnimation { duration: mediaInfoSheet.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
-        }
-
-        ChannelsCard {
-            id: channelsCard
-            z: 30
-            readonly property bool drawerOpen: playerRoot.activeDrawer === "channels"
-            readonly property bool swappingAway: !drawerOpen && playerRoot.activeDrawer !== ""
-            anchors.right: parent.right
             anchors.bottom: parent.bottom
-            anchors.rightMargin: 18
             anchors.bottomMargin: playerRoot.bottomSafeMargin
-            opacity: drawerOpen ? 1.0 : 0.0
-            visible: !swappingAway && opacity > 0.01
-            enabled: drawerOpen
-            transform: Translate {
-                x: channelsCard.drawerOpen ? 0 : 14
-                Behavior on x { enabled: !Theme.reducedMotion && !channelsCard.swappingAway; NumberAnimation { duration: channelsCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
-            }
-            Behavior on opacity { enabled: !Theme.reducedMotion && !channelsCard.swappingAway; NumberAnimation { duration: channelsCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
-            onChannelPicked: function(url, name, userAgent, referrer) {
-                Player.loadLiveChannel(url, name, userAgent || "", referrer || "")
-            }
-        }
+            width: 372
 
-        QueueCard {
-            id: queueCard
-            z: 30
-            readonly property bool drawerOpen: playerRoot.activeDrawer === "queue"
-            readonly property bool swappingAway: !drawerOpen && playerRoot.activeDrawer !== ""
-            anchors.right: parent.right
-            anchors.bottom: parent.bottom
-            anchors.rightMargin: 18
-            anchors.bottomMargin: playerRoot.bottomSafeMargin
-            opacity: drawerOpen ? 1.0 : 0.0
-            visible: !swappingAway && opacity > 0.01
-            enabled: drawerOpen
-            transform: Translate {
-                x: queueCard.drawerOpen ? 0 : 14
-                Behavior on x { enabled: !Theme.reducedMotion && !queueCard.swappingAway; NumberAnimation { duration: queueCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
+            HdrEnhanceDrawer {
+                id: hdrDrawer
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                maxDrawerHeight: drawerHost.height
+                open: playerRoot.activeDrawer === "hdr"
+                swappingAway: !open && playerRoot.activeDrawer !== ""
             }
-            Behavior on opacity { enabled: !Theme.reducedMotion && !queueCard.swappingAway; NumberAnimation { duration: queueCard.drawerOpen ? Theme.durBase : Theme.durFast; easing.type: Easing.OutQuint } }
+
+            TrackDrawer {
+                id: trackDrawer
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                maxDrawerHeight: drawerHost.height
+                activeTab: playerRoot.activeDrawer === "audio" ? "audio" : "subtitle"
+                open: playerRoot.activeDrawer === "subtitle" || playerRoot.activeDrawer === "audio"
+                swappingAway: !open && playerRoot.activeDrawer !== ""
+                onTabSelected: function(tab) { playerRoot.activeDrawer = tab }
+                onLoadExternalSubtitleRequested: subDialog.open()
+            }
+
+            MediaInfoSheet {
+                id: mediaInfoSheet
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                maxDrawerHeight: drawerHost.height
+                open: playerRoot.activeDrawer === "info"
+                swappingAway: !open && playerRoot.activeDrawer !== ""
+            }
+
+            ChannelsCard {
+                id: channelsCard
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                maxDrawerHeight: drawerHost.height
+                open: playerRoot.activeDrawer === "channels"
+                swappingAway: !open && playerRoot.activeDrawer !== ""
+                onChannelPicked: function(url, name, userAgent, referrer) {
+                    Player.loadLiveChannel(url, name, userAgent || "", referrer || "")
+                }
+            }
+
+            QueueCard {
+                id: queueCard
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                maxDrawerHeight: drawerHost.height
+                open: playerRoot.activeDrawer === "queue"
+                swappingAway: !open && playerRoot.activeDrawer !== ""
+            }
         }
     }
 
