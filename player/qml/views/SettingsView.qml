@@ -151,18 +151,23 @@ Item {
                         return ids.indexOf(settingsView.activeSection)
                     }
 
-                    // Critically damped 180ms OutQuint active category pill (zero bounce/jitter)
+                    // Critically damped OutQuint active category pill (GPU-composited Translate, zero bounce/jitter)
                     Rectangle {
+                        id: activeCatPill
                         visible: parent.activeCatIdx >= 0
                         x: 0
-                        y: Math.max(0, parent.activeCatIdx) * 40
+                        y: 0
                         width: parent.width
                         height: 36
                         radius: 10
                         color: Theme.darkMode ? "#1c202a" : Theme.bgRaised
                         border.width: 1
                         border.color: Theme.darkMode ? "#38ffffff" : Theme.borderSubtle
-                        Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutQuint } }
+                        readonly property real targetY: Math.max(0, parent.activeCatIdx) * 40
+                        transform: Translate {
+                            y: activeCatPill.targetY
+                            Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedback; easing.type: Theme.easeOutEmphasized } }
+                        }
 
                         Rectangle {
                             anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
@@ -326,8 +331,7 @@ Item {
                                 readonly property bool expanded: Theme.homeShell === "legacy"
                                 height: expanded ? (homeStyleInner.height + 1) : 0
                                 opacity: expanded ? 1.0 : 0.0
-                                Behavior on height { enabled: !Theme.reducedMotion; NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
-                                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+                                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedback; easing.type: Theme.easeOut } }
                                 Rectangle {
                                     anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                                     anchors.leftMargin: 16; anchors.rightMargin: 16
@@ -336,6 +340,10 @@ Item {
                                 Item {
                                     id: homeStyleInner
                                     y: 1
+                                    transform: Translate {
+                                        y: homeStyleCollapse.expanded ? 0 : -8
+                                        Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedback; easing.type: Theme.easeOutEmphasized } }
+                                    }
 Item {
                                                                 width: parent.width; height: Math.max(64, homeRowCol.implicitHeight + 26)
                                                                 Row {
@@ -1790,10 +1798,17 @@ Item {
                                 height: 6; radius: 3; color: Theme.bgSunken
                                 border.width: 1; border.color: Theme.cardRim
                                 Rectangle {
-                                    width: parent.width * Math.min(1.0, Vulkan.vramTotalMB > 0 ? (Vulkan.vramUsedMB / Vulkan.vramTotalMB) : 0)
+                                    id: vramBarFill
+                                    width: parent.width
                                     height: parent.height; radius: 3
+                                    visible: Vulkan.vramUsedMB > 0
                                     color: (Vulkan.vramTotalMB > 0 && Vulkan.vramUsedMB / Vulkan.vramTotalMB > 0.85) ? Theme.badgeWarn : Theme.uiAccent
-                                    Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase } }
+                                    readonly property real fillRatio: Math.max(0.01, Math.min(1.0, Vulkan.vramTotalMB > 0 ? (Vulkan.vramUsedMB / Vulkan.vramTotalMB) : 0.01))
+                                    transform: Scale {
+                                        origin.x: 0
+                                        xScale: vramBarFill.fillRatio
+                                        Behavior on xScale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Theme.easeOut } }
+                                    }
                                 }
                             }
                             Row {

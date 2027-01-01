@@ -41,25 +41,24 @@ Rectangle {
     border.width: 1
     border.color: onDarkSurface ? "#1affffff" : Theme.borderSubtle
 
-    // Soft contact shadow beneath the active capsule (gives physical separation from track)
+    // Soft contact shadow beneath the active capsule (shares GPU Translate with activePill)
     Rectangle {
         visible: seg.currentIndex >= 0
-        x: activePill.x
+        x: 4
         y: activePill.y + 2
         width: activePill.width
         height: activePill.height
         radius: Theme.radiusPill
         color: seg.onDarkSurface ? "#40000000" : "#1f141210"
         border.width: 0
-        Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 210; easing.type: Easing.OutQuint } }
-        Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 210; easing.type: Easing.OutQuint } }
+        transform: Translate { x: activePillTx.x }
     }
 
-    // Smoothly gliding active capsule indicator
+    // Smoothly gliding active capsule indicator (GPU-composited Translate.x)
     Rectangle {
         id: activePill
         visible: seg.currentIndex >= 0
-        x: 4 + seg.currentIndex * seg.itemWidth
+        x: 4
         y: 4
         width: Math.max(0, seg.itemWidth)
         height: Math.max(0, seg.height - 8)
@@ -68,13 +67,13 @@ Rectangle {
         border.width: 1
         border.color: seg.onDarkSurface ? "#4ac5a16b" : Theme.borderSubtle
 
-        Behavior on x {
-            enabled: !Theme.reducedMotion
-            NumberAnimation { duration: 210; easing.type: Easing.OutQuint }
-        }
-        Behavior on width {
-            enabled: !Theme.reducedMotion
-            NumberAnimation { duration: 210; easing.type: Easing.OutQuint }
+        transform: Translate {
+            id: activePillTx
+            x: Math.max(0, seg.currentIndex) * seg.itemWidth
+            Behavior on x {
+                enabled: !Theme.reducedMotion
+                SpringAnimation { spring: Theme.springStiffness; damping: Theme.springDamping; epsilon: Theme.springEpsilon }
+            }
         }
 
         // Subtle 1px top specular catch-light

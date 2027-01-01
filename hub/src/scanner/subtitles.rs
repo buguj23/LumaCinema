@@ -1,13 +1,22 @@
 use crate::db::{LibraryDb, SubtitleCue};
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::process::Command as TokioCommand;
 
-const MAX_SUBTITLE_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_CUES_PER_MEDIA: usize = 5000;
+pub(crate) const MAX_SUBTITLE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_CUES_PER_MEDIA: usize = 5000;
 const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt"];
+
+/// Pre-filtered subtitle entry built once per parent directory from `dir_cache`.
+#[derive(Debug, Clone)]
+pub struct IndexedSubtitleEntry {
+    pub path: PathBuf,
+    pub stem_lower: String,
+    pub ext_lower: String,
+}
 
 fn has_ass_drawing_tag(raw: &str) -> bool {
     let bytes = raw.as_bytes();
@@ -396,14 +405,18 @@ pub fn parse_subtitle_file(path: &Path) -> Vec<SubtitleCue> {
     // Support UTF-8 and UTF-16LE/BE (common for Windows-exported .srt/.ass files)
     let content = if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         String::from_utf16_lossy(&u16s)
     } else if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
             .collect();
         String::from_utf16_lossy(&u16s)
     } else {
@@ -414,6 +427,147 @@ pub fn parse_subtitle_file(path: &Path) -> Vec<SubtitleCue> {
         parse_ass(&content)
     } else {
         parse_srt_or_vtt(&content)
+    }
+}
+
+fn match_and_score_subtitle(
+    media_stem_lower: &str,
+    sub_stem_lower: &str,
+    sub_ext_lower: &str,
+) -> Option<i32> {
+    let is_match = sub_stem_lower
+        .strip_prefix(media_stem_lower)
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with('.')
+                || rest.starts_with('_')
+                || rest.starts_with('-')
+        });
+    if !is_match {
+        return None;
+    }
+    // Rank Chinese / bilingual tracks ahead of generic tracks
+    let mut score = 0i32;
+    if sub_stem_lower.contains("zh")
+        || sub_stem_lower.contains("chs")
+        || sub_stem_lower.contains("cht")
+        || sub_stem_lower.contains("sc")
+        || sub_stem_lower.contains("tc")
+        || sub_stem_lower.contains("cn")
+    {
+        score += 10;
+    }
+    if sub_ext_lower == "ass" || sub_ext_lower == "srt" {
+        score += 2;
+    }
+    Some(score)
+}
+
+/// Builds a per-parent subtitle index from `dir_cache`, filtering filenames to `SUB_EXTS`
+/// once per parent directory with precomputed lowercase stems and extensions.
+pub fn build_subtitle_index(
+    dir_cache: &HashMap<PathBuf, HashSet<String>>,
+) -> HashMap<PathBuf, Vec<IndexedSubtitleEntry>> {
+    let mut index = HashMap::with_capacity(dir_cache.len());
+    for (parent, entries) in dir_cache {
+        let mut subs = Vec::new();
+        for name in entries {
+            let p = Path::new(name);
+            let ext_lower = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !SUB_EXTS.contains(&ext_lower.as_str()) {
+                continue;
+            }
+            let stem_lower = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            subs.push(IndexedSubtitleEntry {
+                path: parent.join(name),
+                stem_lower,
+                ext_lower,
+            });
+        }
+        if !subs.is_empty() {
+            index.insert(parent.clone(), subs);
+        }
+    }
+    index
+}
+
+/// Discovers matching sidecar subtitle files alongside a media file using a prebuilt
+/// per-parent subtitle index (zero `read_dir` or `stat()` syscalls).
+pub fn discover_sidecar_subtitles_from_index(
+    media_path: &Path,
+    subtitle_index: &HashMap<PathBuf, Vec<IndexedSubtitleEntry>>,
+) -> Vec<PathBuf> {
+    let Some(parent) = media_path.parent() else {
+        return Vec::new();
+    };
+    let Some(entries) = subtitle_index.get(parent) else {
+        return Vec::new();
+    };
+    let Some(stem) = media_path.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let stem_lower = stem.to_ascii_lowercase();
+    let mut matches: Vec<(i32, PathBuf)> = Vec::new();
+    for entry in entries {
+        if let Some(score) =
+            match_and_score_subtitle(&stem_lower, &entry.stem_lower, &entry.ext_lower)
+        {
+            matches.push((score, entry.path.clone()));
+        }
+    }
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    matches.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Computes a deterministic fingerprint for up to the top-2 valid regular sidecar files
+/// from their filename, byte length, and modification timestamp (`std::fs::metadata`).
+/// Returns `None` when no valid sidecar files exist.
+pub fn compute_sidecar_fingerprint(sidecars: &[PathBuf]) -> Option<(String, Vec<PathBuf>)> {
+    let mut selected: Vec<PathBuf> = Vec::with_capacity(2);
+    let mut fp = String::new();
+    for sub in sidecars {
+        if selected.len() >= 2 {
+            break;
+        }
+        let Ok(meta) = std::fs::metadata(sub) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let fname = sub.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let len = meta.len();
+        let (mtime_sec, mtime_nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        if fp.is_empty() {
+            fp.push_str("v1");
+        }
+        fp.push('|');
+        fp.push_str(fname);
+        fp.push(':');
+        fp.push_str(&len.to_string());
+        fp.push(':');
+        fp.push_str(&mtime_sec.to_string());
+        fp.push('.');
+        fp.push_str(&mtime_nanos.to_string());
+        selected.push(sub.clone());
+    }
+    if selected.is_empty() {
+        None
+    } else {
+        Some((fp, selected))
     }
 }
 
@@ -448,25 +602,7 @@ pub fn discover_sidecar_subtitles(media_path: &Path) -> Vec<PathBuf> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if s_stem == stem_lower
-            || s_stem.starts_with(&format!("{stem_lower}."))
-            || s_stem.starts_with(&format!("{stem_lower}_"))
-            || s_stem.starts_with(&format!("{stem_lower}-"))
-        {
-            // Rank Chinese / bilingual tracks ahead of generic tracks
-            let mut score = 0i32;
-            if s_stem.contains("zh")
-                || s_stem.contains("chs")
-                || s_stem.contains("cht")
-                || s_stem.contains("sc")
-                || s_stem.contains("tc")
-                || s_stem.contains("cn")
-            {
-                score += 10;
-            }
-            if ext == "ass" || ext == "srt" {
-                score += 2;
-            }
+        if let Some(score) = match_and_score_subtitle(&stem_lower, &s_stem, &ext) {
             matches.push((score, p));
         }
     }
@@ -618,7 +754,7 @@ pub fn extract_palette_5_from_rgb(rgb: &[u8]) -> Vec<String> {
     let mut sa = [0.0f64; CELLS];
     let mut sb = [0.0f64; CELLS];
 
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         let (l, a, b) = super::rgb_u8_to_oklab(px[0], px[1], px[2]);
         let chroma = (a * a + b * b).sqrt();
         let l_band = if l < 0.36 {
@@ -804,5 +940,64 @@ mod tests {
                 d
             );
         }
+    }
+
+    #[test]
+    fn cached_subtitle_discovery_matches_filesystem_discovery_exact_order() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "luma_sub_index_parity_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let media_path = dir.join("In.The.Mood.mkv");
+        let files = [
+            "In.The.Mood.mkv",
+            "In.The.Mood.srt",
+            "In.The.Mood.en.vtt",
+            "In.The.Mood.zh.ass",
+            "In.The.Mood_chs.srt",
+            "In.The.Mood-cht.ssa",
+            "In.The.Mood.sc.vtt",
+            "In.The.Mood.tc.ass",
+            "In.The.Mood-cn.srt",
+            "In.The.Mood.fr.ssa",
+            "In.The.Mood.jp.ass",
+            "In.The.Mood2.zh.srt", // must NOT match (no separator after stem)
+            "In.The.Mood.nfo",     // non-subtitle extension
+            "poster.jpg",          // artwork
+            "Other.Movie.zh.srt",  // unrelated media
+        ];
+        let mut cached_names = HashSet::new();
+        for name in files {
+            std::fs::write(dir.join(name), b"dummy").unwrap();
+            cached_names.insert(name.to_string());
+        }
+
+        let mut dir_cache = HashMap::new();
+        dir_cache.insert(dir.clone(), cached_names);
+        let subtitle_index = build_subtitle_index(&dir_cache);
+
+        let direct = discover_sidecar_subtitles(&media_path);
+        let cached = discover_sidecar_subtitles_from_index(&media_path, &subtitle_index);
+        assert_eq!(cached, direct);
+        assert_eq!(cached.len(), 10);
+        // Bilingual .ass/.srt (+12) must rank ahead of bilingual .ssa/.vtt (+10),
+        // which must rank ahead of generic .ass/.srt (+2), then generic .ssa/.vtt (0),
+        // with lexicographical path tie-breaking within each score tier.
+        assert_eq!(
+            cached[0].file_name().unwrap().to_string_lossy(),
+            "In.The.Mood-cn.srt"
+        );
+        assert_eq!(
+            cached[1].file_name().unwrap().to_string_lossy(),
+            "In.The.Mood.tc.ass"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -54,10 +54,13 @@ Item {
     Item {
         id: ticketCarrier
         anchors.fill: parent
-        x: tearRoot.active ? ((cardHover.hovered || tearRoot.dragging || tearRoot.torn) ? 0 : 78) : 340
-        Behavior on x {
-            enabled: !Theme.reducedMotion
-            NumberAnimation { duration: 380; easing.type: Easing.OutQuint }
+        readonly property real targetOffsetX: tearRoot.active ? ((cardHover.hovered || tearRoot.dragging || tearRoot.torn) ? 0 : 78) : 340
+        transform: Translate {
+            x: ticketCarrier.targetOffsetX
+            Behavior on x {
+                enabled: !Theme.reducedMotion
+                NumberAnimation { duration: Theme.durDrawerEnter; easing.type: Theme.easeOutEmphasized }
+            }
         }
 
         HoverHandler { id: cardHover }
@@ -191,8 +194,8 @@ Item {
         Rectangle {
             id: tearStub
             z: 9
-            x: 218 + (tearRoot.torn ? 56 : tearRoot.tearProgress * 32)
-            y: tearRoot.torn ? 36 : tearRoot.tearProgress * 10
+            x: 218
+            y: 0
             width: 88
             height: parent.height
             radius: 10
@@ -202,10 +205,16 @@ Item {
             opacity: tearRoot.torn ? 0.0 : 1.0
             rotation: tearRoot.torn ? 18 : tearRoot.tearProgress * 9.5
 
-            Behavior on x { enabled: !tearRoot.dragging && !Theme.reducedMotion; NumberAnimation { duration: tearRoot.torn ? 420 : 280; easing.type: tearRoot.torn ? Easing.InBack : Easing.OutBack } }
-            Behavior on y { enabled: !tearRoot.dragging && !Theme.reducedMotion; NumberAnimation { duration: tearRoot.torn ? 420 : 280; easing.type: Easing.OutCubic } }
-            Behavior on rotation { enabled: !tearRoot.dragging && !Theme.reducedMotion; NumberAnimation { duration: 360; easing.type: Easing.OutCubic } }
-            Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 380 } }
+            readonly property real detachOffsetX: tearRoot.torn ? 56 : tearRoot.tearProgress * 32
+            readonly property real detachOffsetY: tearRoot.torn ? 36 : tearRoot.tearProgress * 10
+            transform: Translate {
+                x: tearStub.detachOffsetX
+                y: tearStub.detachOffsetY
+                Behavior on x { enabled: !tearRoot.dragging && !Theme.reducedMotion; NumberAnimation { duration: tearRoot.torn ? Theme.durRoute : Theme.durDrawerExit; easing.type: Theme.easeOutEmphasized } }
+                Behavior on y { enabled: !tearRoot.dragging && !Theme.reducedMotion; NumberAnimation { duration: tearRoot.torn ? Theme.durRoute : Theme.durDrawerExit; easing.type: Theme.easeOut } }
+            }
+            Behavior on rotation { enabled: !tearRoot.dragging && !Theme.reducedMotion; NumberAnimation { duration: Theme.durDrawerEnter; easing.type: Theme.easeOut } }
+            Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durDrawerEnter; easing.type: Theme.easeOut } }
 
             // Semi-circular perforation cutouts along the left tear seam
             Rectangle { x: -5; y: -5; width: 10; height: 10; radius: 5; color: "#08090c" }

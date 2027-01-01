@@ -68,10 +68,18 @@ signals:
     void sortChanged();
 
 private:
+    struct DisplayLocation {
+        int row = -1;
+        int episodeIndex = -1;
+    };
+
     bool usesClientSort() const;
     bool preservesAppendOrder() const;
     void rebuildDisplayItems();
     void rebuildSeriesIndex();
+    void rebuildRawPathIndex();
+    void rebuildDisplayPathIndex();
+    void indexDisplayRow(int row);
     static QVariantList buildGrouped(const QVariantList &raw,
                                      bool groupSeries,
                                      QHash<QString, QList<std::pair<int, int>>> *groupIndexOut = nullptr);
@@ -79,6 +87,8 @@ private:
 
     QVariantList m_rawItems;
     QVariantList m_displayItems;
+    QHash<QString, int> m_rawPathIndex;
+    QHash<QString, DisplayLocation> m_displayPathIndex;
     QHash<QString, QList<std::pair<int, int>>> m_seriesGroupRows;
     bool m_groupSeries = true;
     bool m_serverOrdered = false;

@@ -390,7 +390,17 @@ fn is_bitdepth_badge(s: &str) -> bool {
 }
 
 const READ_POOL_SIZE: usize = 4;
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
+pub const SUBTITLE_BATCH_TX_SIZE: usize = 50;
+
+#[derive(Debug, Clone)]
+pub struct SubtitleBatchUpdate {
+    pub media_path: String,
+    /// `Some(fp)` replaces cues and upserts `subtitle_index_state`;
+    /// `None` deletes both `subtitle_cues` and `subtitle_index_state` rows.
+    pub fingerprint: Option<String>,
+    pub cues: Vec<SubtitleCue>,
+}
 
 /// Deterministic perceptual Oklab Hue sorting key matching `MediaLibraryModel::oklabSpectrumKey`:
 /// - Valid chromatic `#RRGGBB`: hue in `[0.0, 360.0)` (red -> amber -> green -> cyan -> blue -> violet)
@@ -488,6 +498,8 @@ pub struct LibraryDb {
     /// Session-only RAM credentials used when Secret Service / `secret-tool` is unavailable (LNX-07).
     /// Prevents silently persisting plaintext passwords into SQLite!
     memory_secrets: Arc<Mutex<HashMap<String, String>>>,
+    #[cfg(test)]
+    subtitle_write_tx_count: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -610,6 +622,16 @@ impl LibraryDb {
     pub fn with_secret_store(mut self, store: Arc<dyn SecretStore>) -> Self {
         self.secret_store = store;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subtitle_write_tx_count(&self) -> usize {
+        self.subtitle_write_tx_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_subtitle_write_tx_count(&self) {
+        self.subtitle_write_tx_count.store(0, Ordering::Relaxed);
     }
 
     fn classify_secret_storage(stored: &str) -> String {
@@ -815,6 +837,12 @@ impl LibraryDb {
                 text TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_sub_cues_path ON subtitle_cues(media_path);
+
+            CREATE TABLE IF NOT EXISTS subtitle_index_state (
+                media_path TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS scrapbook_frames (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1221,6 +1249,8 @@ impl LibraryDb {
             has_trigram_fts,
             secret_store: default_store(),
             memory_secrets: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            subtitle_write_tx_count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1496,7 +1526,7 @@ impl LibraryDb {
             }
         }
 
-        let mut stale_ids: Vec<i64> = Vec::new();
+        let mut stale_items: Vec<(i64, String)> = Vec::new();
         if allow_prune_ghosts {
             // Prune deleted / moved ghost files under this folder_root AND any previously scanned
             // subdirectories using index-backed binary range `path >= "{norm}/" AND path < "{norm}0"`.
@@ -1531,16 +1561,22 @@ impl LibraryDb {
             if allow_prune {
                 for (id, path) in candidates {
                     if !seen.contains(&path) && !Path::new(&path).exists() {
-                        stale_ids.push(id);
+                        stale_items.push((id, path));
                     }
                 }
             }
         }
-        let pruned = stale_ids.len();
-        if !stale_ids.is_empty() {
-            let mut del = tx.prepare_cached("DELETE FROM media_items WHERE id = ?1")?;
-            for id in stale_ids {
-                del.execute(params![id])?;
+        let pruned = stale_items.len();
+        if !stale_items.is_empty() {
+            let mut del_media = tx.prepare_cached("DELETE FROM media_items WHERE id = ?1")?;
+            let mut del_cues =
+                tx.prepare_cached("DELETE FROM subtitle_cues WHERE media_path = ?1")?;
+            let mut del_state =
+                tx.prepare_cached("DELETE FROM subtitle_index_state WHERE media_path = ?1")?;
+            for (id, path) in stale_items {
+                del_media.execute(params![id])?;
+                del_cues.execute(params![&path])?;
+                del_state.execute(params![&path])?;
             }
         }
 
@@ -3165,6 +3201,37 @@ impl LibraryDb {
     // =========================================================================
     // DIALOGUE JUMP (SQLite FTS5 Subtitle Indexing & Sub-second Quote Search)
     // =========================================================================
+    pub fn get_subtitle_fingerprints(
+        &self,
+        media_paths: &[String],
+    ) -> rusqlite::Result<HashMap<String, String>> {
+        let mut out = HashMap::new();
+        if media_paths.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.lock_reader();
+        // Chunked IN (...) keeps <=500-item batches to a single SQLite read query while staying
+        // safely below SQLITE_MAX_VARIABLE_NUMBER (999) on very large libraries.
+        for chunk in media_paths.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT media_path, fingerprint FROM subtitle_index_state WHERE media_path IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().map(|s| s.as_str())),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?;
+            for row in rows {
+                let (path, fp) = row?;
+                out.insert(path, fp);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn replace_subtitle_cues(
         &self,
         media_path: &str,
@@ -3196,7 +3263,68 @@ impl LibraryDb {
             }
         }
         tx.commit()?;
+        #[cfg(test)]
+        self.subtitle_write_tx_count.fetch_add(1, Ordering::Relaxed);
         Ok(inserted)
+    }
+
+    pub fn replace_subtitle_cues_batch(
+        &self,
+        updates: &[SubtitleBatchUpdate],
+    ) -> rusqlite::Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let mut total_inserted = 0usize;
+
+        for chunk in updates.chunks(SUBTITLE_BATCH_TX_SIZE) {
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction()?;
+            {
+                let mut del_cues =
+                    tx.prepare_cached("DELETE FROM subtitle_cues WHERE media_path = ?1")?;
+                let mut ins_cue = tx.prepare_cached(
+                    "INSERT INTO subtitle_cues (media_path, start_sec, end_sec, text) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut upsert_state = tx.prepare_cached(
+                    "INSERT INTO subtitle_index_state (media_path, fingerprint, updated_at) \
+                     VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(media_path) DO UPDATE SET \
+                         fingerprint = excluded.fingerprint, \
+                         updated_at = excluded.updated_at",
+                )?;
+                let mut del_state =
+                    tx.prepare_cached("DELETE FROM subtitle_index_state WHERE media_path = ?1")?;
+
+                for update in chunk {
+                    del_cues.execute(params![&update.media_path])?;
+                    if let Some(ref fp) = update.fingerprint {
+                        for cue in &update.cues {
+                            let clean = cue.text.trim();
+                            if clean.is_empty() {
+                                continue;
+                            }
+                            ins_cue.execute(params![
+                                &update.media_path,
+                                cue.start_sec.max(0.0),
+                                cue.end_sec.max(cue.start_sec),
+                                clean
+                            ])?;
+                            total_inserted += 1;
+                        }
+                        upsert_state.execute(params![&update.media_path, fp, &now])?;
+                    } else {
+                        del_state.execute(params![&update.media_path])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            #[cfg(test)]
+            self.subtitle_write_tx_count.fetch_add(1, Ordering::Relaxed);
+        }
+
+        Ok(total_inserted)
     }
 
     pub fn search_dialogue(&self, query: &str, limit: usize) -> rusqlite::Result<Vec<DialogueHit>> {
@@ -6772,6 +6900,113 @@ mod tests {
         assert_eq!(hydrated_ids, wanted);
         assert_eq!(hydrated[0].genres, vec!["Drama", "Sci-Fi"]);
         assert_eq!(hydrated[0].actors, vec!["Actor A", "Actor B"]);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn subtitle_index_state_migration_batch_tx_bounds_and_orphan_prune() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "luma_sub_state_migration_{}_{nanos}.db",
+            std::process::id()
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE media_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    year INTEGER,
+                    season_episode TEXT,
+                    container TEXT NOT NULL,
+                    badges_json TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    resume_sec REAL NOT NULL DEFAULT 0.0,
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    updated_at TEXT NOT NULL
+                );
+                PRAGMA user_version = 9;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = LibraryDb::open(&path).unwrap();
+        let ver: i64 = db
+            .lock_reader()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        // 55 updates should take 2 bounded write transactions (50 + 5).
+        let mut updates = Vec::with_capacity(SUBTITLE_BATCH_TX_SIZE + 5);
+        let mut paths = Vec::with_capacity(SUBTITLE_BATCH_TX_SIZE + 5);
+        for i in 0..(SUBTITLE_BATCH_TX_SIZE + 5) {
+            let mp = format!("/vault/sub_test_{i:03}.mkv");
+            paths.push(mp.clone());
+            updates.push(SubtitleBatchUpdate {
+                media_path: mp,
+                fingerprint: Some(format!("v1|sub_{i:03}.srt:123:1000.0")),
+                cues: vec![SubtitleCue {
+                    start_sec: 1.0,
+                    end_sec: 3.0,
+                    text: format!("Batch dialogue number {i:03}"),
+                }],
+            });
+        }
+        db.reset_subtitle_write_tx_count();
+        let inserted = db.replace_subtitle_cues_batch(&updates).unwrap();
+        assert_eq!(inserted, SUBTITLE_BATCH_TX_SIZE + 5);
+        assert_eq!(db.subtitle_write_tx_count(), 2);
+
+        let fps = db.get_subtitle_fingerprints(&paths).unwrap();
+        assert_eq!(fps.len(), SUBTITLE_BATCH_TX_SIZE + 5);
+        assert_eq!(
+            fps.get("/vault/sub_test_000.mkv").map(String::as_str),
+            Some("v1|sub_000.srt:123:1000.0")
+        );
+
+        // Empty batch must perform 0 write transactions.
+        db.reset_subtitle_write_tx_count();
+        assert_eq!(db.replace_subtitle_cues_batch(&[]).unwrap(), 0);
+        assert_eq!(db.subtitle_write_tx_count(), 0);
+
+        // Prune a ghost media item and confirm both subtitle_cues and subtitle_index_state are removed.
+        let ghost_path = "/vault/sub_test_000.mkv";
+        let kept_path = "/vault/sub_test_001.mkv";
+        let mk_item = |p: &str| MediaItem {
+            path: p.to_string(),
+            title: "Test".to_string(),
+            container: "mkv".to_string(),
+            size_bytes: 100,
+            folder_root: "/vault".to_string(),
+            ..Default::default()
+        };
+        db.batch_sync_folder("/vault", &[mk_item(ghost_path), mk_item(kept_path)])
+            .unwrap();
+        let (_indexed, pruned) = db
+            .batch_sync_folder("/vault", &[mk_item(kept_path)])
+            .unwrap();
+        assert_eq!(pruned, 1);
+        assert!(db.list_subtitle_cues(ghost_path, 10).unwrap().is_empty());
+        assert!(
+            !db.get_subtitle_fingerprints(&[ghost_path.to_string()])
+                .unwrap()
+                .contains_key(ghost_path)
+        );
+        assert_eq!(db.list_subtitle_cues(kept_path, 10).unwrap().len(), 1);
+        assert!(
+            db.get_subtitle_fingerprints(&[kept_path.to_string()])
+                .unwrap()
+                .contains_key(kept_path)
+        );
 
         drop(db);
         cleanup_db(&path);

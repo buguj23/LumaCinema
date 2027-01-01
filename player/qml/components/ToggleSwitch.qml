@@ -49,9 +49,15 @@ Item {
             height: 18
             radius: 9
             y: 2
-            x: sw.checked ? (parent.width - width - 2) : 2
+            x: 2
             color: sw.checked ? Theme.uiAccentFg : "#ffffff"
-            Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durBase; easing.type: Easing.OutCubic } }
+            transform: Translate {
+                x: sw.checked ? Math.max(0, sw.width - 22) : 0
+                Behavior on x {
+                    enabled: !Theme.reducedMotion
+                    SpringAnimation { spring: Theme.springStiffness; damping: Theme.springDamping; epsilon: Theme.springEpsilon }
+                }
+            }
         }
     }
 
