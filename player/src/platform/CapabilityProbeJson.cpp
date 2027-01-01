@@ -161,7 +161,6 @@ QJsonObject CodecProfileEntry::toJson() const {
         {QStringLiteral("exactFormatMask"), static_cast<qint64>(exactFormatMask)},
         {QStringLiteral("extent"), extent.toJson()},
     };
-    if (stateless) obj.insert(QStringLiteral("stateless"), true);
     if (!deviceNode.isEmpty()) obj.insert(QStringLiteral("deviceNode"), deviceNode);
     return obj;
 }
@@ -416,10 +415,6 @@ QJsonObject GpuCapabilities::toJson() const {
     for (const auto &p : nvdecProfiles) {
         nvdecArr.append(p.toJson());
     }
-    QJsonArray v4l2Arr;
-    for (const auto &p : v4l2Profiles) {
-        v4l2Arr.append(p.toJson());
-    }
     return QJsonObject{
         {QStringLiteral("rhiBackend"), rhiBackend},
         {QStringLiteral("rhiFallbackReason"), rhiFallbackReason},
@@ -438,8 +433,6 @@ QJsonObject GpuCapabilities::toJson() const {
         {QStringLiteral("vaapiProfileDetails"), vaDetailArr},
         {QStringLiteral("nvdecAvailable"), nvdecAvailable},
         {QStringLiteral("nvdecProfiles"), nvdecArr},
-        {QStringLiteral("v4l2DecodeAvailable"), v4l2DecodeAvailable},
-        {QStringLiteral("v4l2Profiles"), v4l2Arr},
         {QStringLiteral("dmabufZeroCopy"), dmabufZeroCopy},
         {QStringLiteral("dp4aSupported"), dp4aSupported},
         {QStringLiteral("isSoftwareRasterizer"), isSoftwareRasterizer},

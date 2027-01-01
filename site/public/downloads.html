@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Linux Distribution Packages — LumaCinema</title>
-  <meta name="description" content="Download and build matrix for LumaCinema: Track 1 native packages (Debian 13, Ubuntu 24.04, Fedora 42, openSUSE Tumbleweed, Arch/CachyOS) and Track 2 Flatpak/AppImage builds." />
+  <meta name="description" content="Download and build matrix for LumaCinema (x86_64 Linux): Track 1 native Arch/CachyOS packages and Track 2 sandboxed Flatpak builds." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Noto+Serif:wght@500;600&display=swap" rel="stylesheet" />
@@ -60,14 +60,14 @@
     <section class="space-y-4 max-w-4xl">
       <div class="flex flex-wrap items-center gap-3">
         <span class="font-mono text-[11px] text-primary px-2.5 py-1 rounded-full bg-sunken-chrome border border-outline-variant/40">CI PACKAGE MATRIX · v0.7.0</span>
-        <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-hdr-gold px-2.5 py-1 rounded-full bg-hdr-gold/10 border border-hdr-gold/30">
-          <span class="material-symbols-outlined text-[14px]" aria-hidden="true">warning</span>
-          <span>aarch64: unbuilt / uncertified</span>
+        <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-status-emerald px-2.5 py-1 rounded-full bg-status-emerald/10 border border-status-emerald/30">
+          <span class="material-symbols-outlined text-[14px]" aria-hidden="true">memory</span>
+          <span>x86_64 Linux only</span>
         </span>
       </div>
       <h1 class="font-serif text-[40px] leading-[1.2] font-semibold text-ink-primary tracking-tight">Linux Distribution Packages</h1>
       <p class="text-[16px] text-ink-secondary leading-relaxed">
-        <span class="text-ink-primary font-medium">Track 1</span> native packages provide unrestricted ALSA Exclusive output, D-Bus <code class="font-mono text-[12px] text-primary bg-sunken-chrome px-1.5 py-0.5 rounded">ReserveDevice1</code> hardware handoff, and bundled managed CamillaDSP 4.1. <span class="text-ink-primary font-medium">Track 2</span> portable builds target cross-distro compatibility with portal-mediated isolation. Artifacts are currently built by GitHub Actions CI prior to cutting a public release tag.
+        <span class="text-ink-primary font-medium">Track 1</span> native Arch Linux packages provide unrestricted ALSA Exclusive output, D-Bus <code class="font-mono text-[12px] text-primary bg-sunken-chrome px-1.5 py-0.5 rounded">ReserveDevice1</code> hardware handoff, and bundled managed CamillaDSP 4.1. <span class="text-ink-primary font-medium">Track 2</span> sandboxed Flatpak builds target cross-distro compatibility with portal-mediated isolation. Artifacts are built for <code class="font-mono text-[12px] text-primary bg-sunken-chrome px-1.5 py-0.5 rounded">x86_64</code> by GitHub Actions CI prior to cutting a public release tag.
       </p>
     </section>
 
@@ -75,7 +75,7 @@
       <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-3 border-b hairline-divider">
         <div class="min-w-0">
           <span class="font-mono text-[11px] text-primary">TRACK 01 // UNRESTRICTED HARDWARE ACCESS</span>
-          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-1">Native Distro Packages</h2>
+          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-1">Native Distro Package</h2>
         </div>
         <div class="flex items-center gap-2 text-ink-tertiary font-mono text-[11px] tabular-nums">
           <span class="material-symbols-outlined text-[16px] text-status-emerald" aria-hidden="true">verified</span>
@@ -83,84 +83,8 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+      <div class="grid grid-cols-1 gap-6">
         <article class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between space-y-5">
-          <div class="space-y-3 min-w-0">
-            <div class="flex flex-wrap items-start justify-between gap-2">
-              <div class="min-w-0">
-                <h3 class="font-serif text-[20px] text-ink-primary">Debian 13 (trixie)</h3>
-                <p class="text-[13px] text-ink-tertiary mt-0.5">Native .deb · System Qt 6.8+</p>
-              </div>
-              <span class="font-mono text-[11px] text-spec-blue bg-spec-blue/10 border border-spec-blue/30 px-2 py-0.5 rounded-full shrink-0">.deb</span>
-            </div>
-            <p class="text-[13px] text-ink-secondary">Direct ALSA Exclusive, D-Bus ReserveDevice1, and bundled CamillaDSP 4.1 with mandatory license notices.</p>
-          </div>
-          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
-            <pre tabindex="0" role="region" aria-label="Debian 13 install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>sudo apt install ./lumacinema_*_amd64.deb</code></pre>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="sudo apt install ./lumacinema_*_amd64.deb" data-copy-label="Debian 13 install command" aria-label="Copy Debian 13 install command" title="Copy Debian 13 install command" type="button">
-              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
-            </button>
-          </div>
-        </article>
-
-        <article class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between space-y-5">
-          <div class="space-y-3 min-w-0">
-            <div class="flex flex-wrap items-start justify-between gap-2">
-              <div class="min-w-0">
-                <h3 class="font-serif text-[20px] text-ink-primary">Ubuntu 24.04 (noble)</h3>
-                <p class="text-[13px] text-ink-tertiary mt-0.5">Native .deb · LTS Baseline</p>
-              </div>
-              <span class="font-mono text-[11px] text-spec-blue bg-spec-blue/10 border border-spec-blue/30 px-2 py-0.5 rounded-full shrink-0">.deb</span>
-            </div>
-            <p class="text-[13px] text-ink-secondary">Bundles private <span class="text-primary font-medium">Qt 6.7.3 + ICU 73.2</span> under <code class="font-mono text-[11px] [overflow-wrap:anywhere]">/usr/lib/lumacinema/qt6/lib</code> to isolate from Noble's system Qt 6.4.2.</p>
-          </div>
-          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
-            <pre tabindex="0" role="region" aria-label="Ubuntu 24.04 install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>sudo apt install ./lumacinema_*ubuntu2404*_amd64.deb</code></pre>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="sudo apt install ./lumacinema_*ubuntu2404*_amd64.deb" data-copy-label="Ubuntu 24.04 install command" aria-label="Copy Ubuntu 24.04 install command" title="Copy Ubuntu 24.04 install command" type="button">
-              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
-            </button>
-          </div>
-        </article>
-
-        <article class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between space-y-5">
-          <div class="space-y-3 min-w-0">
-            <div class="flex flex-wrap items-start justify-between gap-2">
-              <div class="min-w-0">
-                <h3 class="font-serif text-[20px] text-ink-primary">Fedora 42</h3>
-                <p class="text-[13px] text-ink-tertiary mt-0.5">Native .rpm · PipeWire + ALSA</p>
-              </div>
-              <span class="font-mono text-[11px] text-audio-emerald bg-audio-emerald/10 border border-audio-emerald/30 px-2 py-0.5 rounded-full shrink-0">.rpm</span>
-            </div>
-            <p class="text-[13px] text-ink-secondary">Dynamic RPM linkage against Fedora 42 Qt 6, <code class="font-mono text-[11px]">ffmpeg-free</code>, and Mesa Vulkan/VA-API. <code class="font-mono text-[11px]">rpmlint</code> enforced.</p>
-          </div>
-          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
-            <pre tabindex="0" role="region" aria-label="Fedora 42 install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>sudo dnf install ./lumacinema-*-fedora42.x86_64.rpm</code></pre>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="sudo dnf install ./lumacinema-*-fedora42.x86_64.rpm" data-copy-label="Fedora 42 install command" aria-label="Copy Fedora 42 install command" title="Copy Fedora 42 install command" type="button">
-              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
-            </button>
-          </div>
-        </article>
-
-        <article class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between space-y-5">
-          <div class="space-y-3 min-w-0">
-            <div class="flex flex-wrap items-start justify-between gap-2">
-              <div class="min-w-0">
-                <h3 class="font-serif text-[20px] text-ink-primary">openSUSE Tumbleweed</h3>
-                <p class="text-[13px] text-ink-tertiary mt-0.5">Native .rpm · Rolling</p>
-              </div>
-              <span class="font-mono text-[11px] text-audio-emerald bg-audio-emerald/10 border border-audio-emerald/30 px-2 py-0.5 rounded-full shrink-0">.rpm</span>
-            </div>
-            <p class="text-[13px] text-ink-secondary">Packaged for Tumbleweed rolling snapshots with dynamic system Qt 6 / media libs and bundled CamillaDSP 4.1.</p>
-          </div>
-          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
-            <pre tabindex="0" role="region" aria-label="openSUSE Tumbleweed install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>sudo zypper install ./lumacinema-*.x86_64.rpm</code></pre>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="sudo zypper install ./lumacinema-*.x86_64.rpm" data-copy-label="openSUSE Tumbleweed install command" aria-label="Copy openSUSE Tumbleweed install command" title="Copy openSUSE Tumbleweed install command" type="button">
-              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
-            </button>
-          </div>
-        </article>
-
-        <article class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between space-y-5 md:col-span-2">
           <div class="space-y-3 min-w-0">
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="min-w-0">
@@ -184,18 +108,18 @@
     <section class="space-y-6">
       <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-3 border-b hairline-divider">
         <div class="min-w-0">
-          <span class="font-mono text-[11px] text-primary">TRACK 02 // PORTABLE &amp; SANDBOXED</span>
-          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-1">Portable / Sandboxed Packages</h2>
+          <span class="font-mono text-[11px] text-primary">TRACK 02 // SANDBOXED UNIVERSAL</span>
+          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-1">Sandboxed Universal Package</h2>
         </div>
         <span class="font-mono text-[11px] text-ink-tertiary">PORTAL-MEDIATED ISOLATION</span>
       </div>
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <div class="grid grid-cols-1 gap-6">
         <article class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between space-y-5">
           <div class="space-y-4 min-w-0">
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div class="min-w-0">
                 <h3 class="font-serif text-[20px] text-ink-primary">Flatpak</h3>
-                <p class="text-[13px] text-ink-tertiary mt-0.5">org.kde.Platform//6.12 + codecs-extra</p>
+                <p class="text-[13px] text-ink-tertiary mt-0.5">org.kde.Platform//6.12 + codecs-extra · x86_64</p>
               </div>
               <span class="font-mono text-[11px] text-dolby-violet bg-dolby-violet/10 border border-dolby-violet/30 px-2.5 py-0.5 rounded-full shrink-0">SANDBOXED</span>
             </div>
@@ -204,25 +128,6 @@
           <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
             <pre tabindex="0" role="region" aria-label="Flatpak install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>flatpak install --user ./LumaCinema-x86_64.flatpak</code></pre>
             <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="flatpak install --user ./LumaCinema-x86_64.flatpak" data-copy-label="Flatpak install command" aria-label="Copy Flatpak install command" title="Copy Flatpak install command" type="button">
-              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
-            </button>
-          </div>
-        </article>
-
-        <article class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between space-y-5">
-          <div class="space-y-4 min-w-0">
-            <div class="flex flex-wrap items-start justify-between gap-3">
-              <div class="min-w-0">
-                <h3 class="font-serif text-[20px] text-ink-primary">Portable AppImage</h3>
-                <p class="text-[13px] text-ink-tertiary mt-0.5">x86_64 · Ubuntu 24.04 glibc 2.39 baseline</p>
-              </div>
-              <span class="font-mono text-[11px] text-primary bg-primary/10 border border-primary/30 px-2.5 py-0.5 rounded-full shrink-0">PORTABLE</span>
-            </div>
-            <p class="text-[13px] text-ink-secondary leading-relaxed">Bundles Qt 6.7.3 + ICU 73.2 and Ubuntu media libraries while excluding host GPU/Vulkan/Wayland/PipeWire/ALSA ABI. Includes <code class="font-mono text-[11px]">appimage-media/</code> provenance, SHA-256-verified Ubuntu source archive pairing, and verified <code class="font-mono text-[11px]">LD_LIBRARY_PATH</code> <code class="font-mono text-[11px]">libmpv</code> override.</p>
-          </div>
-          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
-            <pre tabindex="0" role="region" aria-label="Portable AppImage launch command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>chmod +x LumaCinema-x86_64.AppImage &amp;&amp; ./LumaCinema-x86_64.AppImage</code></pre>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="chmod +x LumaCinema-x86_64.AppImage && ./LumaCinema-x86_64.AppImage" data-copy-label="Portable AppImage launch command" aria-label="Copy Portable AppImage launch command" title="Copy Portable AppImage launch command" type="button">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
             </button>
           </div>
@@ -280,7 +185,7 @@
         <div class="bg-sunken-chrome rounded-lg p-4 border border-outline-variant/40 flex items-start gap-3 min-w-0">
           <span class="material-symbols-outlined text-[18px] text-primary shrink-0 mt-0.5" aria-hidden="true">info</span>
           <p class="min-w-0 text-[13px] text-ink-secondary leading-relaxed [overflow-wrap:anywhere]">
-            <span class="text-ink-primary font-medium">Ubuntu 24.04 (noble) Qt 6.7.3 Note:</span> System repositories ship Qt 6.4.2 (below the Qt &ge; 6.7 floor). Install Qt 6.7.3 via <code class="font-mono text-[11px] text-primary">aqtinstall</code> (<code class="font-mono text-[11px] text-ink-primary [overflow-wrap:anywhere]">aqt install-qt linux desktop 6.7.3 linux_gcc_64 -O "$HOME/Qt" --modules qtmultimedia qtshadertools</code>) and pass <code class="font-mono text-[11px] text-ink-primary [overflow-wrap:anywhere]">CMAKE_PREFIX_PATH="$HOME/Qt/6.7.3/gcc_64"</code>. Pass <code class="font-mono text-[11px] [overflow-wrap:anywhere]">-DENABLE_NATIVE_PLACEBO_ENGINE=OFF</code> to build without FFmpeg/libplacebo/libass dev packages.
+            <span class="text-ink-primary font-medium">Source Build Requirements:</span> Requires <code class="font-mono text-[11px] text-ink-primary">x86_64</code> Linux, Qt &ge; 6.7 (with Qt Quick, Multimedia, and ShaderTools), and Rust &ge; 1.88. Pass <code class="font-mono text-[11px] [overflow-wrap:anywhere]">-DENABLE_NATIVE_PLACEBO_ENGINE=OFF</code> to build without FFmpeg/libplacebo/libass dev packages.
           </p>
         </div>
       </div>
@@ -295,7 +200,7 @@
           <span class="font-mono text-[11px] text-ink-tertiary">&copy; 2026 LumaCinema Contributors.</span>
         </div>
         <p class="text-[13px] text-ink-tertiary leading-relaxed">
-          First-party source code is licensed under <span class="text-ink-secondary">MIT</span>. Combined binary distributions are NOT MIT-only and preserve upstream <span class="text-ink-secondary">LGPL-2.1, LGPL-3.0, MPL-2.0, ISC, Unicode/ICU, and GPL-2.0+/GPL-3.0+</span> obligations.
+          First-party source code is licensed under <span class="text-ink-secondary">MIT</span>. Combined binary distributions are NOT MIT-only and preserve upstream <span class="text-ink-secondary">LGPL-2.1, LGPL-3.0, MPL-2.0, ISC, and GPL-2.0+/GPL-3.0+</span> obligations.
         </p>
       </div>
       <div class="flex flex-col sm:flex-row flex-wrap items-start sm:items-center gap-4 sm:gap-6 text-[13px]">

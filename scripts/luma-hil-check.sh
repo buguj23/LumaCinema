@@ -900,9 +900,6 @@ def extract_hw_diagnostics(case_id: str, data: dict[str, Any]) -> dict[str, Any]
         "nvdecAvailable",
         "nvdecProfiles",
         "nvdecCaps",
-        "v4l2DecodeAvailable",
-        "v4l2Profiles",
-        "v4l2Caps",
         "decodeCaps",
     ):
         if extra_key in gpu:
@@ -1335,10 +1332,6 @@ if hw_cases:
             cap_summary += f" nvdec:{len(caps_obj['nvdecProfiles'] or [])}"
         elif "nvdecAvailable" in caps_obj:
             cap_summary += f" nvdec:{fmt(caps_obj['nvdecAvailable'])}"
-        if "v4l2Profiles" in caps_obj:
-            cap_summary += f" v4l2:{len(caps_obj['v4l2Profiles'] or [])}"
-        elif "v4l2DecodeAvailable" in caps_obj:
-            cap_summary += f" v4l2:{fmt(caps_obj['v4l2DecodeAvailable'])}"
         md_lines.append(
             f"| `{c['case']}` | `{fmt(g.get('vulkanDevice'))}` / `{fmt(g.get('renderPath'))}` | "
             f"`{fmt(r.get('interopSyncMode'))}` | {fmt(r.get('fboCopiesPerFrame'))} | "
