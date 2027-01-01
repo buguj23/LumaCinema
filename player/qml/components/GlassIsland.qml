@@ -15,45 +15,59 @@ Item {
     property color borderColor: Theme.theaterGlassBorder
     // Deprecated no-op kept for API compatibility; live backdrop blur is permanently disabled.
     property Item backdropItem: null
+    property bool motionActive: true
+    property real enterOffsetX: 0
+    property real enterOffsetY: 6
     default property alias contentData: contentLayer.data
 
     readonly property bool hasLiveBackdrop: false
     readonly property color surfaceColor: Theme.blurDisabled ? root.solidColor : root.tintColor
     readonly property color effectiveBorderColor: Theme.blurDisabled ? "#3effffff" : root.borderColor
 
-    // Soft outer contact shadow halo (physical elevation without blur shader)
-    Rectangle {
+    BentoMotion {
+        id: motionShell
         anchors.fill: parent
-        anchors.leftMargin: -1
-        anchors.rightMargin: -1
-        anchors.topMargin: 2
-        anchors.bottomMargin: -4
-        radius: root.radius + 2
-        color: "#52000000"
-    }
+        active: root.motionActive && root.visible
+        enterScale: Theme.bentoEnterScale
+        enterOffsetX: root.enterOffsetX
+        enterOffsetY: root.enterOffsetY
+        enterDuration: Theme.durDrawerEnter
+        exitDuration: Theme.durDrawerExit
 
-    Rectangle {
-        id: surfaceRect
-        objectName: "glassIslandSurface"
-        anchors.fill: parent
-        radius: root.radius
-        color: root.surfaceColor
-        border.width: 1
-        border.color: root.effectiveBorderColor
-        clip: true
-    }
+        // Soft outer contact shadow halo (physical elevation without blur shader)
+        Rectangle {
+            anchors.fill: parent
+            anchors.leftMargin: -1
+            anchors.rightMargin: -1
+            anchors.topMargin: 2
+            anchors.bottomMargin: -4
+            radius: root.radius + 2
+            color: "#52000000"
+        }
 
-    // Absorb pointer & wheel events inside the open panel ONLY while open (interrupt-ui safe!)
-    MouseArea {
-        anchors.fill: parent
-        enabled: root.visible && root.opacity > 0.12
-        acceptedButtons: Qt.LeftButton | Qt.RightButton
-        onClicked: function(m) { m.accepted = true }
-        onWheel: function(w) { w.accepted = true }
-    }
+        Rectangle {
+            id: surfaceRect
+            objectName: "glassIslandSurface"
+            anchors.fill: parent
+            radius: root.radius
+            color: root.surfaceColor
+            border.width: 1
+            border.color: root.effectiveBorderColor
+            clip: true
+        }
 
-    Item {
-        id: contentLayer
-        anchors.fill: parent
+        // Absorb pointer & wheel events inside the open panel ONLY while open (interrupt-ui safe!)
+        MouseArea {
+            anchors.fill: parent
+            enabled: root.visible && root.opacity > 0.12
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onClicked: function(m) { m.accepted = true }
+            onWheel: function(w) { w.accepted = true }
+        }
+
+        Item {
+            id: contentLayer
+            anchors.fill: parent
+        }
     }
 }

@@ -51,7 +51,8 @@ Item {
         return null
     }
 
-    visible: allowed && (skipAction !== null || showingUndo)
+    readonly property bool activePill: allowed && (skipAction !== null || showingUndo)
+    visible: skipMotion.visible
 
     Timer {
         id: undoTimer
@@ -60,53 +61,75 @@ Item {
         onTriggered: { skipRoot.showingUndo = false; skipRoot.undoPos = -1 }
     }
 
-    Rectangle {
-        id: pill
-        height: 36
-        width: row.implicitWidth + 24
-        radius: 18
-        color: "#ea14161c"
-        border.width: 1
-        border.color: "#55ffffff"
+    BentoMotion {
+        id: skipMotion
+        width: pill.width
+        height: pill.height
+        active: skipRoot.activePill
+        manageVisible: true
+        hovered: skipMa.containsMouse
+        pressed: skipMa.pressed
+        enterScale: Theme.bentoEnterScale
+        hoverScale: Theme.bentoHoverScale
+        pressScale: Theme.bentoPressScale
+        enterOffsetY: 8
+        hoverOffsetY: -1
+        enterDuration: Theme.durFeedbackSlow
+        exitDuration: Theme.durFeedbackFast
 
-        Row {
-            id: row
-            anchors.centerIn: parent
-            spacing: 8
+        Rectangle {
+            id: pill
+            height: 36
+            width: row.implicitWidth + 24
+            radius: 18
+            color: skipMa.containsMouse ? "#f21c1f28" : "#ea14161c"
+            border.width: 1
+            border.color: skipMa.containsMouse ? "#88ffffff" : "#55ffffff"
+            Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+            Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
 
-            VectorIcon {
-                name: skipRoot.showingUndo ? "back" : "next"
-                size: 13
-                color: "#ffffff"
-                anchors.verticalCenter: parent.verticalCenter
-            }
-            Text {
-                text: skipRoot.showingUndo ? "已跳过 · 点此撤销" : (skipRoot.skipAction ? skipRoot.skipAction.label : "")
-                color: "#ffffff"
-                font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.DemiBold
-                anchors.verticalCenter: parent.verticalCenter
-            }
-        }
+            Row {
+                id: row
+                anchors.centerIn: parent
+                spacing: 8
 
-        MouseArea {
-            anchors.fill: parent
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-                if (skipRoot.showingUndo && skipRoot.undoPos >= 0) {
-                    Player.seekAbsolute(skipRoot.undoPos)
-                    skipRoot.showingUndo = false
-                    skipRoot.undoPos = -1
-                    return
+                VectorIcon {
+                    name: skipRoot.showingUndo ? "back" : "next"
+                    size: 13
+                    color: "#ffffff"
+                    anchors.verticalCenter: parent.verticalCenter
                 }
-                var act = skipRoot.skipAction
-                if (!act) return
-                if (act.nextEp) {
-                    Player.playNextInQueue()
-                } else if (act.targetSec > 0) {
-                    skipRoot.undoPos = Player.position
-                    Player.seekAbsolute(act.targetSec)
-                    skipRoot.showingUndo = true
-                    undoTimer.restart()
+                Text {
+                    text: skipRoot.showingUndo ? "已跳过 · 点此撤销" : (skipRoot.skipAction ? skipRoot.skipAction.label : "")
+                    color: "#ffffff"
+                    font.family: Theme.fontSans; font.pixelSize: 12; font.weight: Font.DemiBold
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+
+            MouseArea {
+                id: skipMa
+                anchors.fill: parent
+                hoverEnabled: true
+                enabled: skipRoot.activePill
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                    if (skipRoot.showingUndo && skipRoot.undoPos >= 0) {
+                        Player.seekAbsolute(skipRoot.undoPos)
+                        skipRoot.showingUndo = false
+                        skipRoot.undoPos = -1
+                        return
+                    }
+                    var act = skipRoot.skipAction
+                    if (!act) return
+                    if (act.nextEp) {
+                        Player.playNextInQueue()
+                    } else if (act.targetSec > 0) {
+                        skipRoot.undoPos = Player.position
+                        Player.seekAbsolute(act.targetSec)
+                        skipRoot.showingUndo = true
+                        undoTimer.restart()
+                    }
                 }
             }
         }

@@ -95,6 +95,7 @@ bool MediaLibraryModel::preservesAppendOrder() const {
 
 void MediaLibraryModel::setRawItems(const QVariantList &rawItems) {
     m_rawItems = rawItems;
+    rebuildRawPathIndex();
     rebuildDisplayItems();
 }
 
@@ -208,14 +209,24 @@ void syncSeriesRepresentative(QVariantMap &entry, const QVariantList &eps) {
 void finalizeSeriesEntry(QVariantMap &entry) {
     QVariantList eps = entry.value(QStringLiteral("episodes")).toList();
     if (eps.size() > 1) {
-        std::sort(eps.begin(), eps.end(), [](const QVariant &a, const QVariant &b) {
-            const QString sa = a.toMap().value(QStringLiteral("seasonEpisode")).toString();
-            const QString sb = b.toMap().value(QStringLiteral("seasonEpisode")).toString();
-            const auto ka = parseSeasonEpisodeKey(sa);
-            const auto kb = parseSeasonEpisodeKey(sb);
-            if (ka != kb) return ka < kb;
-            return sa < sb;
+        struct EpisodeSortKey {
+            QVariant item;
+            QString se;
+            std::pair<int, int> key;
+        };
+        QList<EpisodeSortKey> keyed;
+        keyed.reserve(eps.size());
+        for (QVariant &ep : eps) {
+            const QString se = ep.toMap().value(QStringLiteral("seasonEpisode")).toString();
+            keyed.push_back(EpisodeSortKey{std::move(ep), se, parseSeasonEpisodeKey(se)});
+        }
+        std::sort(keyed.begin(), keyed.end(), [](const EpisodeSortKey &a, const EpisodeSortKey &b) {
+            if (a.key != b.key) return a.key < b.key;
+            return a.se < b.se;
         });
+        for (qsizetype i = 0; i < keyed.size(); ++i) {
+            eps[i] = std::move(keyed[i].item);
+        }
     }
     syncSeriesRepresentative(entry, eps);
 }
@@ -230,15 +241,27 @@ void MediaLibraryModel::appendRawItems(const QVariantList &rawItems) {
     // Never emits modelReset or removeRows; series episodes merging into an earlier card
     // update that row in-place via targeted dataChanged().
     if (preservesAppendOrder()) {
+        const int oldRawCount = static_cast<int>(m_rawItems.size());
         const int oldCount = static_cast<int>(m_displayItems.size());
-        m_rawItems.reserve(m_rawItems.size() + rawItems.size());
+        m_rawItems.reserve(oldRawCount + rawItems.size());
         m_rawItems.append(rawItems);
+        m_rawPathIndex.reserve(m_rawItems.size());
+        for (int i = 0; i < rawItems.size(); ++i) {
+            const QString p = rawItems[i].toMap().value(QStringLiteral("path")).toString();
+            if (!p.isEmpty() && !m_rawPathIndex.contains(p)) {
+                m_rawPathIndex.insert(p, oldRawCount + i);
+            }
+        }
 
         if (!m_groupSeries) {
             const int addCount = static_cast<int>(rawItems.size());
             beginInsertRows(QModelIndex(), oldCount, oldCount + addCount - 1);
             m_displayItems.reserve(oldCount + addCount);
             m_displayItems.append(rawItems);
+            m_displayPathIndex.reserve(m_displayItems.size());
+            for (int i = 0; i < addCount; ++i) {
+                indexDisplayRow(oldCount + i);
+            }
             endInsertRows();
             emit countChanged();
             return;
@@ -308,6 +331,7 @@ void MediaLibraryModel::appendRawItems(const QVariantList &rawItems) {
                 QVariantMap entry = m_displayItems[row].toMap();
                 finalizeSeriesEntry(entry);
                 m_displayItems[row] = entry;
+                indexDisplayRow(row);
                 const QModelIndex idx = index(row);
                 emit dataChanged(idx, idx, {ItemDataRole, PathRole, IsFavoriteRole, IsWatchedRole, ProgressRole});
             }
@@ -326,6 +350,9 @@ void MediaLibraryModel::appendRawItems(const QVariantList &rawItems) {
             for (QVariant &item : newDisplayItems) {
                 m_displayItems.append(std::move(item));
             }
+            for (int localIdx = 0; localIdx < addCount; ++localIdx) {
+                indexDisplayRow(oldCount + localIdx);
+            }
             endInsertRows();
             emit countChanged();
         }
@@ -333,7 +360,15 @@ void MediaLibraryModel::appendRawItems(const QVariantList &rawItems) {
     }
 
     // Client-side sort fallback (e.g. Oklab spectrum sort or standalone local sort).
+    const int oldRawCount = static_cast<int>(m_rawItems.size());
     m_rawItems.append(rawItems);
+    m_rawPathIndex.reserve(m_rawItems.size());
+    for (int i = 0; i < rawItems.size(); ++i) {
+        const QString p = rawItems[i].toMap().value(QStringLiteral("path")).toString();
+        if (!p.isEmpty() && !m_rawPathIndex.contains(p)) {
+            m_rawPathIndex.insert(p, oldRawCount + i);
+        }
+    }
     QVariantList nextDisplay = buildGrouped(m_rawItems, m_groupSeries);
     sortDisplayItems(nextDisplay, m_sortBy, m_sortAsc);
 
@@ -365,6 +400,7 @@ void MediaLibraryModel::appendRawItems(const QVariantList &rawItems) {
         m_displayItems = std::move(nextDisplay);
         if (m_groupSeries) rebuildSeriesIndex();
         else m_seriesGroupRows.clear();
+        rebuildDisplayPathIndex();
         endResetModel();
         emit countChanged();
         return;
@@ -383,6 +419,7 @@ void MediaLibraryModel::appendRawItems(const QVariantList &rawItems) {
     }
     if (m_groupSeries) rebuildSeriesIndex();
     else m_seriesGroupRows.clear();
+    rebuildDisplayPathIndex();
     emit countChanged();
 }
 
@@ -466,6 +503,34 @@ void MediaLibraryModel::sortDisplayItems(QVariantList &items, const QString &sor
         return;
     }
 
+    if (sortBy == QStringLiteral("spectrum")) {
+        struct SpectrumSortKey {
+            QVariant item;
+            double key = 1000.0;
+            QString title;
+        };
+        QList<SpectrumSortKey> keyed;
+        keyed.reserve(items.size());
+        for (QVariant &v : items) {
+            const QVariantMap m = v.toMap();
+            keyed.push_back(SpectrumSortKey{
+                std::move(v),
+                oklabSpectrumKey(m),
+                m.value(QStringLiteral("title")).toString(),
+            });
+        }
+        std::stable_sort(keyed.begin(), keyed.end(), [sortAsc](const SpectrumSortKey &a, const SpectrumSortKey &b) {
+            if (std::abs(a.key - b.key) > 1e-4) {
+                return sortAsc ? (a.key < b.key) : (a.key > b.key);
+            }
+            return QString::compare(a.title, b.title, Qt::CaseInsensitive) < 0;
+        });
+        for (qsizetype i = 0; i < keyed.size(); ++i) {
+            items[i] = std::move(keyed[i].item);
+        }
+        return;
+    }
+
     std::stable_sort(items.begin(), items.end(), [&](const QVariant &va, const QVariant &vb) {
         const QVariantMap a = va.toMap();
         const QVariantMap b = vb.toMap();
@@ -491,15 +556,49 @@ void MediaLibraryModel::sortDisplayItems(QVariantList &items, const QString &sor
             const double da = a.value(QStringLiteral("durationSec")).toDouble();
             const double db = b.value(QStringLiteral("durationSec")).toDouble();
             if (da != db) return sortAsc ? (da < db) : (da > db);
-        } else if (sortBy == QStringLiteral("spectrum")) {
-            const double ha = oklabSpectrumKey(a);
-            const double hb = oklabSpectrumKey(b);
-            if (std::abs(ha - hb) > 1e-4) return sortAsc ? (ha < hb) : (ha > hb);
         }
         return QString::compare(a.value(QStringLiteral("title")).toString(),
                                 b.value(QStringLiteral("title")).toString(),
                                 Qt::CaseInsensitive) < 0;
     });
+}
+
+void MediaLibraryModel::rebuildRawPathIndex() {
+    m_rawPathIndex.clear();
+    m_rawPathIndex.reserve(m_rawItems.size());
+    for (int i = 0; i < m_rawItems.size(); ++i) {
+        const QString p = m_rawItems[i].toMap().value(QStringLiteral("path")).toString();
+        if (!p.isEmpty() && !m_rawPathIndex.contains(p)) {
+            m_rawPathIndex.insert(p, i);
+        }
+    }
+}
+
+void MediaLibraryModel::indexDisplayRow(int row) {
+    if (row < 0 || row >= m_displayItems.size()) return;
+    const QVariantMap item = m_displayItems[row].toMap();
+    if (item.contains(QStringLiteral("episodes"))) {
+        const QVariantList eps = item.value(QStringLiteral("episodes")).toList();
+        for (int j = 0; j < eps.size(); ++j) {
+            const QString epPath = eps[j].toMap().value(QStringLiteral("path")).toString();
+            if (!epPath.isEmpty()) {
+                m_displayPathIndex.insert(epPath, DisplayLocation{row, j});
+            }
+        }
+        return;
+    }
+    const QString p = item.value(QStringLiteral("path")).toString();
+    if (!p.isEmpty()) {
+        m_displayPathIndex.insert(p, DisplayLocation{row, -1});
+    }
+}
+
+void MediaLibraryModel::rebuildDisplayPathIndex() {
+    m_displayPathIndex.clear();
+    m_displayPathIndex.reserve(m_rawItems.size());
+    for (int row = 0; row < m_displayItems.size(); ++row) {
+        indexDisplayRow(row);
+    }
 }
 
 void MediaLibraryModel::rebuildSeriesIndex() {
@@ -525,6 +624,7 @@ void MediaLibraryModel::rebuildDisplayItems() {
             rebuildSeriesIndex();
         }
     }
+    rebuildDisplayPathIndex();
     endResetModel();
     emit countChanged();
 }
@@ -532,40 +632,60 @@ void MediaLibraryModel::rebuildDisplayItems() {
 void MediaLibraryModel::patchFavorite(const QSet<QString> &paths, bool favorite, bool removeWhenFalse) {
     if (paths.isEmpty()) return;
 
-    // Keep raw items synchronized
-    for (int i = m_rawItems.size() - 1; i >= 0; --i) {
-        QVariantMap item = m_rawItems[i].toMap();
-        if (paths.contains(item.value(QStringLiteral("path")).toString())) {
-            if (!favorite && removeWhenFalse) {
+    if (!favorite && removeWhenFalse) {
+        for (int i = m_rawItems.size() - 1; i >= 0; --i) {
+            const QVariantMap item = m_rawItems[i].toMap();
+            if (paths.contains(item.value(QStringLiteral("path")).toString())) {
                 m_rawItems.removeAt(i);
-            } else {
-                item[QStringLiteral("isFavorite")] = favorite;
-                m_rawItems[i] = item;
             }
         }
-    }
-
-    if (!favorite && removeWhenFalse) {
+        rebuildRawPathIndex();
         rebuildDisplayItems();
         return;
     }
 
-    // Incremental in-place dataChanged() without tearing down GridView delegates!
-    for (int row = 0; row < m_displayItems.size(); ++row) {
+    // Keep raw items synchronized in O(K) via m_rawPathIndex
+    for (const QString &p : paths) {
+        const auto rawIt = m_rawPathIndex.constFind(p);
+        if (rawIt == m_rawPathIndex.constEnd()) continue;
+        const int idx = rawIt.value();
+        if (idx < 0 || idx >= m_rawItems.size()) continue;
+        QVariantMap item = m_rawItems[idx].toMap();
+        item[QStringLiteral("isFavorite")] = favorite;
+        m_rawItems[idx] = item;
+    }
+
+    // Incremental in-place dataChanged() in O(K) without tearing down GridView delegates!
+    QList<std::pair<int, int>> matched;
+    matched.reserve(paths.size());
+    for (const QString &p : paths) {
+        const auto dispIt = m_displayPathIndex.constFind(p);
+        if (dispIt == m_displayPathIndex.constEnd()) continue;
+        const DisplayLocation loc = dispIt.value();
+        if (loc.row >= 0 && loc.row < m_displayItems.size()) {
+            matched.append({loc.row, loc.episodeIndex});
+        }
+    }
+    if (matched.isEmpty()) return;
+
+    std::sort(matched.begin(), matched.end());
+    qsizetype cursor = 0;
+    while (cursor < matched.size()) {
+        const int row = matched[cursor].first;
+        qsizetype end = cursor + 1;
+        while (end < matched.size() && matched[end].first == row) ++end;
+
         QVariantMap item = m_displayItems[row].toMap();
         bool touched = false;
-        if (paths.contains(item.value(QStringLiteral("path")).toString())) {
-            item[QStringLiteral("isFavorite")] = favorite;
-            touched = true;
-        }
         if (item.contains(QStringLiteral("episodes"))) {
             QVariantList eps = item.value(QStringLiteral("episodes")).toList();
             bool epTouched = false;
-            for (int j = 0; j < eps.size(); ++j) {
-                QVariantMap ep = eps[j].toMap();
-                if (paths.contains(ep.value(QStringLiteral("path")).toString())) {
+            for (qsizetype k = cursor; k < end; ++k) {
+                const int epIdx = matched[k].second;
+                if (epIdx >= 0 && epIdx < eps.size()) {
+                    QVariantMap ep = eps[epIdx].toMap();
                     ep[QStringLiteral("isFavorite")] = favorite;
-                    eps[j] = ep;
+                    eps[epIdx] = ep;
                     epTouched = true;
                 }
             }
@@ -573,50 +693,74 @@ void MediaLibraryModel::patchFavorite(const QSet<QString> &paths, bool favorite,
                 syncSeriesRepresentative(item, eps);
                 touched = true;
             }
+        } else {
+            item[QStringLiteral("isFavorite")] = favorite;
+            touched = true;
         }
         if (touched) {
             m_displayItems[row] = item;
             const QModelIndex idx = index(row);
             emit dataChanged(idx, idx, {ItemDataRole, IsFavoriteRole});
         }
+        cursor = end;
     }
 }
 
 void MediaLibraryModel::patchWatched(const QSet<QString> &paths, bool watched, bool removeWhenTrue) {
     if (paths.isEmpty()) return;
 
-    for (int i = m_rawItems.size() - 1; i >= 0; --i) {
-        QVariantMap item = m_rawItems[i].toMap();
-        if (paths.contains(item.value(QStringLiteral("path")).toString())) {
-            if (watched && removeWhenTrue) {
+    if (watched && removeWhenTrue) {
+        for (int i = m_rawItems.size() - 1; i >= 0; --i) {
+            const QVariantMap item = m_rawItems[i].toMap();
+            if (paths.contains(item.value(QStringLiteral("path")).toString())) {
                 m_rawItems.removeAt(i);
-            } else {
-                item[QStringLiteral("isWatched")] = watched;
-                m_rawItems[i] = item;
             }
         }
-    }
-
-    if (watched && removeWhenTrue) {
+        rebuildRawPathIndex();
         rebuildDisplayItems();
         return;
     }
 
-    for (int row = 0; row < m_displayItems.size(); ++row) {
+    for (const QString &p : paths) {
+        const auto rawIt = m_rawPathIndex.constFind(p);
+        if (rawIt == m_rawPathIndex.constEnd()) continue;
+        const int idx = rawIt.value();
+        if (idx < 0 || idx >= m_rawItems.size()) continue;
+        QVariantMap item = m_rawItems[idx].toMap();
+        item[QStringLiteral("isWatched")] = watched;
+        m_rawItems[idx] = item;
+    }
+
+    QList<std::pair<int, int>> matched;
+    matched.reserve(paths.size());
+    for (const QString &p : paths) {
+        const auto dispIt = m_displayPathIndex.constFind(p);
+        if (dispIt == m_displayPathIndex.constEnd()) continue;
+        const DisplayLocation loc = dispIt.value();
+        if (loc.row >= 0 && loc.row < m_displayItems.size()) {
+            matched.append({loc.row, loc.episodeIndex});
+        }
+    }
+    if (matched.isEmpty()) return;
+
+    std::sort(matched.begin(), matched.end());
+    qsizetype cursor = 0;
+    while (cursor < matched.size()) {
+        const int row = matched[cursor].first;
+        qsizetype end = cursor + 1;
+        while (end < matched.size() && matched[end].first == row) ++end;
+
         QVariantMap item = m_displayItems[row].toMap();
         bool touched = false;
-        if (paths.contains(item.value(QStringLiteral("path")).toString())) {
-            item[QStringLiteral("isWatched")] = watched;
-            touched = true;
-        }
         if (item.contains(QStringLiteral("episodes"))) {
             QVariantList eps = item.value(QStringLiteral("episodes")).toList();
             bool epTouched = false;
-            for (int j = 0; j < eps.size(); ++j) {
-                QVariantMap ep = eps[j].toMap();
-                if (paths.contains(ep.value(QStringLiteral("path")).toString())) {
+            for (qsizetype k = cursor; k < end; ++k) {
+                const int epIdx = matched[k].second;
+                if (epIdx >= 0 && epIdx < eps.size()) {
+                    QVariantMap ep = eps[epIdx].toMap();
                     ep[QStringLiteral("isWatched")] = watched;
-                    eps[j] = ep;
+                    eps[epIdx] = ep;
                     epTouched = true;
                 }
             }
@@ -624,12 +768,16 @@ void MediaLibraryModel::patchWatched(const QSet<QString> &paths, bool watched, b
                 syncSeriesRepresentative(item, eps);
                 touched = true;
             }
+        } else {
+            item[QStringLiteral("isWatched")] = watched;
+            touched = true;
         }
         if (touched) {
             m_displayItems[row] = item;
             const QModelIndex idx = index(row);
             emit dataChanged(idx, idx, {ItemDataRole, IsWatchedRole});
         }
+        cursor = end;
     }
 }
 
@@ -655,11 +803,51 @@ void MediaLibraryModel::patchProgress(const QString &path, double resumeSec, dou
         return true;
     };
 
+    if (!clearAll) {
+        const auto rawIt = m_rawPathIndex.constFind(path);
+        if (rawIt != m_rawPathIndex.constEnd()) {
+            const int idx = rawIt.value();
+            if (idx >= 0 && idx < m_rawItems.size()) {
+                QVariantMap item = m_rawItems[idx].toMap();
+                if (applyOne(item)) {
+                    m_rawItems[idx] = item;
+                }
+            }
+        }
+
+        const auto dispIt = m_displayPathIndex.constFind(path);
+        if (dispIt != m_displayPathIndex.constEnd()) {
+            const DisplayLocation loc = dispIt.value();
+            if (loc.row >= 0 && loc.row < m_displayItems.size()) {
+                QVariantMap item = m_displayItems[loc.row].toMap();
+                bool touched = false;
+                if (loc.episodeIndex >= 0 && item.contains(QStringLiteral("episodes"))) {
+                    QVariantList eps = item.value(QStringLiteral("episodes")).toList();
+                    if (loc.episodeIndex < eps.size()) {
+                        QVariantMap ep = eps[loc.episodeIndex].toMap();
+                        if (applyOne(ep)) {
+                            eps[loc.episodeIndex] = ep;
+                            syncSeriesRepresentative(item, eps);
+                            touched = true;
+                        }
+                    }
+                } else {
+                    touched = applyOne(item);
+                }
+                if (touched) {
+                    m_displayItems[loc.row] = item;
+                    const QModelIndex idx = index(loc.row);
+                    emit dataChanged(idx, idx, {ItemDataRole, ProgressRole, IsWatchedRole});
+                }
+            }
+        }
+        return;
+    }
+
     for (int i = 0; i < m_rawItems.size(); ++i) {
         QVariantMap item = m_rawItems[i].toMap();
         if (applyOne(item)) {
             m_rawItems[i] = item;
-            if (!clearAll) break;
         }
     }
 
@@ -731,31 +919,69 @@ int MediaLibraryModel::patchArtworkBatch(const QVariantList &patches) {
         return changed;
     };
 
-    for (int i = 0; i < m_rawItems.size(); ++i) {
-        QVariantMap item = m_rawItems[i].toMap();
-        const auto it = byPath.constFind(item.value(QStringLiteral("path")).toString());
-        if (it != byPath.constEnd() && applyPatch(item, *it)) {
-            m_rawItems[i] = item;
+    struct MatchedDisplayPatch {
+        int row = -1;
+        int episodeIndex = -1;
+        const QVariantMap *patch = nullptr;
+    };
+    QList<MatchedDisplayPatch> matchedDisplay;
+    matchedDisplay.reserve(byPath.size());
+
+    for (auto it = byPath.constBegin(); it != byPath.constEnd(); ++it) {
+        const QString &p = it.key();
+        const QVariantMap &pm = it.value();
+
+        const auto rawIt = m_rawPathIndex.constFind(p);
+        if (rawIt != m_rawPathIndex.constEnd()) {
+            const int rawIdx = rawIt.value();
+            if (rawIdx >= 0 && rawIdx < m_rawItems.size()) {
+                QVariantMap item = m_rawItems[rawIdx].toMap();
+                if (applyPatch(item, pm)) {
+                    m_rawItems[rawIdx] = item;
+                }
+            }
+        }
+
+        const auto dispIt = m_displayPathIndex.constFind(p);
+        if (dispIt != m_displayPathIndex.constEnd()) {
+            const DisplayLocation loc = dispIt.value();
+            if (loc.row >= 0 && loc.row < m_displayItems.size()) {
+                matchedDisplay.push_back(MatchedDisplayPatch{loc.row, loc.episodeIndex, &pm});
+            }
         }
     }
 
+    if (matchedDisplay.isEmpty()) return 0;
+
+    std::sort(matchedDisplay.begin(), matchedDisplay.end(), [](const MatchedDisplayPatch &a, const MatchedDisplayPatch &b) {
+        if (a.row != b.row) return a.row < b.row;
+        return a.episodeIndex < b.episodeIndex;
+    });
+
     int updatedRows = 0;
-    for (int row = 0; row < m_displayItems.size(); ++row) {
+    qsizetype cursor = 0;
+    while (cursor < matchedDisplay.size()) {
+        const int row = matchedDisplay[cursor].row;
+        qsizetype end = cursor + 1;
+        while (end < matchedDisplay.size() && matchedDisplay[end].row == row) ++end;
+
         QVariantMap item = m_displayItems[row].toMap();
         bool rowChanged = false;
-        const auto it = byPath.constFind(item.value(QStringLiteral("path")).toString());
-        if (it != byPath.constEnd()) {
-            rowChanged = applyPatch(item, *it) || rowChanged;
+        const auto topIt = byPath.constFind(item.value(QStringLiteral("path")).toString());
+        if (topIt != byPath.constEnd()) {
+            rowChanged = applyPatch(item, *topIt) || rowChanged;
         }
         if (item.contains(QStringLiteral("episodes"))) {
             QVariantList eps = item.value(QStringLiteral("episodes")).toList();
             bool epChanged = false;
-            for (int j = 0; j < eps.size(); ++j) {
-                QVariantMap ep = eps[j].toMap();
-                const auto eit = byPath.constFind(ep.value(QStringLiteral("path")).toString());
-                if (eit != byPath.constEnd() && applyPatch(ep, *eit)) {
-                    eps[j] = ep;
-                    epChanged = true;
+            for (qsizetype k = cursor; k < end; ++k) {
+                const int epIdx = matchedDisplay[k].episodeIndex;
+                if (epIdx >= 0 && epIdx < eps.size()) {
+                    QVariantMap ep = eps[epIdx].toMap();
+                    if (applyPatch(ep, *matchedDisplay[k].patch)) {
+                        eps[epIdx] = ep;
+                        epChanged = true;
+                    }
                 }
             }
             if (epChanged) {
@@ -769,6 +995,7 @@ int MediaLibraryModel::patchArtworkBatch(const QVariantList &patches) {
             emit dataChanged(idx, idx, {ItemDataRole});
             ++updatedRows;
         }
+        cursor = end;
     }
     return updatedRows;
 }
