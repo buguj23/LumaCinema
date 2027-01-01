@@ -413,6 +413,7 @@ qt_add_qml_module(luma-cinema
         qml/theme/Theme.qml
         ${LUMA_VECTOR_ICON_QML}
         qml/components/RoundedImage.qml
+        qml/components/BentoMotion.qml
         qml/components/GlassIsland.qml
         qml/components/IconButton.qml
         qml/components/ToggleSwitch.qml

@@ -392,5 +392,94 @@ Item {
             compare(h.toggleCount, 1)
             compare(h.parentSpaceCount, 0)
         }
+
+        Component {
+            id: bentoMotionComp
+            BentoMotion {
+                width: 160
+                height: 90
+                animateOnMount: false
+            }
+        }
+
+        function test_theme_motion_tokens_and_reduced_motion() {
+            const oldReduced = Theme.reducedMotion
+            Theme.reducedMotion = false
+
+            // Legacy motion tokens remain intact
+            compare(Theme.durPress, 115)
+            compare(Theme.durRelease, 75)
+            compare(Theme.durFast, 120)
+            compare(Theme.durBase, 190)
+            compare(Theme.durSlow, 280)
+
+            // Standardized motion token ranges
+            verify(Theme.durFeedbackFast >= 120 && Theme.durFeedbackFast <= 240)
+            verify(Theme.durFeedback >= 120 && Theme.durFeedback <= 240)
+            verify(Theme.durFeedbackSlow >= 120 && Theme.durFeedbackSlow <= 240)
+            verify(Theme.durDrawerExit >= 240 && Theme.durDrawerExit <= 380)
+            verify(Theme.durDrawerEnter >= 240 && Theme.durDrawerEnter <= 380)
+            verify(Theme.durRoute >= 240 && Theme.durRoute <= 380)
+            verify(Theme.durSheet >= 240 && Theme.durSheet <= 380)
+            verify(Theme.durStaggerStep >= 30 && Theme.durStaggerStep <= 60)
+            verify(Theme.durStaggerCap >= Theme.durStaggerStep)
+
+            // Easing and restrained spring bounds (bounce <= 1.08, enterScale in [0.94, 0.97])
+            compare(Theme.easeOut, Easing.OutCubic)
+            compare(Theme.easeOutEmphasized, Easing.OutQuint)
+            verify(Theme.springBounceMax <= 1.08)
+            verify(Theme.springStiffness > 0 && Theme.springDamping > 0)
+            verify(Theme.bentoEnterScale >= 0.94 && Theme.bentoEnterScale <= 0.97)
+            verify(Theme.bentoHoverScale <= Theme.springBounceMax)
+
+            // Stagger helper increases monotonically and respects cap
+            compare(Theme.staggerDelay(0), 0)
+            compare(Theme.staggerDelay(1), Theme.durStaggerStep)
+            compare(Theme.staggerDelay(100), Theme.durStaggerCap)
+
+            // reducedMotion snaps all durations and stagger delays to 0
+            Theme.reducedMotion = true
+            compare(Theme.durFeedbackFast, 0)
+            compare(Theme.durFeedback, 0)
+            compare(Theme.durFeedbackSlow, 0)
+            compare(Theme.durDrawerExit, 0)
+            compare(Theme.durDrawerEnter, 0)
+            compare(Theme.durRoute, 0)
+            compare(Theme.durSheet, 0)
+            compare(Theme.durStaggerStep, 0)
+            compare(Theme.durStaggerCap, 0)
+            compare(Theme.staggerDelay(3), 0)
+
+            Theme.reducedMotion = oldReduced
+        }
+
+        function test_bento_motion_clamps_scale_and_honors_reduced_motion() {
+            const oldReduced = Theme.reducedMotion
+            Theme.reducedMotion = true
+
+            // Never animates from scale(0): enterScale is clamped to [0.94, 0.97]
+            const motion = createTemporaryObject(bentoMotionComp, host, {
+                active: false,
+                enterScale: 0.0,
+                manageVisible: true
+            })
+            verify(motion !== null)
+            verify(motion.safeEnterScale >= 0.94 && motion.safeEnterScale <= 0.97)
+            verify(motion.scale >= 0.94)
+            compare(motion.opacity, 0.0)
+            compare(motion.visible, false)
+
+            // Activating under reducedMotion snaps immediately to resting state
+            motion.active = true
+            compare(motion.opacity, 1.0)
+            compare(motion.scale, 1.0)
+            compare(motion.visible, true)
+
+            // Upper bound clamp check
+            motion.enterScale = 1.5
+            verify(motion.safeEnterScale <= 0.97)
+
+            Theme.reducedMotion = oldReduced
+        }
     }
 }

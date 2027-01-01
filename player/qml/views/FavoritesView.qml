@@ -67,43 +67,52 @@ Item {
                 visible: Hub.favoriteItems.length === 0
                 width: parent.width
                 height: Math.max(380, favView.height - 170)
-                Rectangle {
+                BentoMotion {
                     anchors.centerIn: parent
                     width: Math.min(460, parent.width - favView.symmetricSidePad * 2)
                     height: favEmptyCol.implicitHeight + 56
-                    radius: 16
-                    color: Theme.darkMode ? "#d414171e" : Theme.bgRaised
-                    border.width: 1; border.color: Theme.cardRim
+                    active: Hub.favoriteItems.length === 0
+                    animateOnMount: true
+                    enterOffsetY: 12
+                    enterDuration: Theme.durDrawerEnter
+                    exitDuration: Theme.durDrawerExit
 
-                    Column {
-                        id: favEmptyCol
-                        anchors.centerIn: parent
-                        width: parent.width - 40
-                        spacing: 10
-                        Rectangle {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            width: 56; height: 56; radius: 28
-                            color: Theme.uiAccentSoft
-                            VectorIcon { anchors.centerIn: parent; name: "heart"; size: 26; color: Theme.uiAccent }
-                        }
-                        Item { width: 1; height: 2 }
-                        Text { anchors.horizontalCenter: parent.horizontalCenter; text: "尚未收藏任何影片"; color: Theme.ink1; font.pixelSize: 17; font.weight: Font.DemiBold }
-                        Text {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            width: parent.width
-                            horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.Wrap
-                            text: "在放映厅或网格视图中点击海报上的爱心，\n喜欢的影片会整齐收纳在这里。"
-                            color: Theme.ink3; font.pixelSize: 12; lineHeight: 1.4
-                        }
-                        Item { width: 1; height: 4 }
-                        Item {
-                            width: parent.width; height: 34
-                            Row {
-                                anchors.centerIn: parent; spacing: 10
-                                IconButton {
-                                    iconName: "heart"; label: "去放映厅浏览"; compact: true; accentFilled: true; buttonHeight: 34
-                                    onClicked: favView.browseLibraryRequested()
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 16
+                        color: Theme.darkMode ? "#d414171e" : Theme.bgRaised
+                        border.width: 1; border.color: Theme.cardRim
+
+                        Column {
+                            id: favEmptyCol
+                            anchors.centerIn: parent
+                            width: parent.width - 40
+                            spacing: 10
+                            Rectangle {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                width: 56; height: 56; radius: 28
+                                color: Theme.uiAccentSoft
+                                VectorIcon { anchors.centerIn: parent; name: "heart"; size: 26; color: Theme.uiAccent }
+                            }
+                            Item { width: 1; height: 2 }
+                            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "尚未收藏任何影片"; color: Theme.ink1; font.pixelSize: 17; font.weight: Font.DemiBold }
+                            Text {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                                text: "在放映厅或网格视图中点击海报上的爱心，\n喜欢的影片会整齐收纳在这里。"
+                                color: Theme.ink3; font.pixelSize: 12; lineHeight: 1.4
+                            }
+                            Item { width: 1; height: 4 }
+                            Item {
+                                width: parent.width; height: 34
+                                Row {
+                                    anchors.centerIn: parent; spacing: 10
+                                    IconButton {
+                                        iconName: "heart"; label: "去放映厅浏览"; compact: true; accentFilled: true; buttonHeight: 34
+                                        onClicked: favView.browseLibraryRequested()
+                                    }
                                 }
                             }
                         }
@@ -121,28 +130,35 @@ Item {
             width: favGrid.cellWidth
             height: favGrid.cellHeight
 
-            PosterCard {
+            BentoMotion {
                 x: favView.symmetricSidePad - Math.floor((itemObj94.index % favView.gridCols) * 0)
                 width: favView.cardWidth
                 height: favView.cardHeight
-                itemData: itemObj94.modelData
-                onClicked: function(item) { favView.detailWarmed = true; favView.selectedDetail = item }
-                onPlayClicked: function(item) {
-                    if (item.episodes && item.episodes.length > 1) favView.playQueue(item.episodes, 0)
-                    else favView.playMedia(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
-                }
-                onFavoriteToggled: function(item) {
-                    if (item.episodes && item.episodes.length > 1) {
-                        let paths = []
-                        for (let i = 0; i < item.episodes.length; ++i) {
-                            if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
-                        }
-                        Hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
-                    } else {
-                        Hub.toggleFavorite(item.path, item.sourceId || 0)
+                staggerIndex: Math.min(itemObj94.index, 11)
+                enterOffsetY: 12
+                enterDuration: Theme.durDrawerEnter
+
+                PosterCard {
+                    anchors.fill: parent
+                    itemData: itemObj94.modelData
+                    onClicked: function(item) { favView.detailWarmed = true; favView.selectedDetail = item }
+                    onPlayClicked: function(item) {
+                        if (item.episodes && item.episodes.length > 1) favView.playQueue(item.episodes, 0)
+                        else favView.playMedia(item.path, item.resumeSec || 0, false, item.title || "", item.sourceId || 0)
                     }
+                    onFavoriteToggled: function(item) {
+                        if (item.episodes && item.episodes.length > 1) {
+                            let paths = []
+                            for (let i = 0; i < item.episodes.length; ++i) {
+                                if (item.episodes[i] && item.episodes[i].path) paths.push(item.episodes[i].path)
+                            }
+                            Hub.setFavoriteBatch(paths, !item.isFavorite, item.sourceId || 0)
+                        } else {
+                            Hub.toggleFavorite(item.path, item.sourceId || 0)
+                        }
+                    }
+                    onContextMenuRequested: function(gx, gy, item) { favView.posterContextMenuRequested(gx, gy, item) }
                 }
-                onContextMenuRequested: function(gx, gy, item) { favView.posterContextMenuRequested(gx, gy, item) }
             }
         }
     }

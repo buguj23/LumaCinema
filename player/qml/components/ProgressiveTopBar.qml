@@ -243,21 +243,41 @@ Item {
             readonly property Item activeTabItem: (activeTabIdx >= 0 && activeTabIdx < navRepeater.count)
                                                   ? navRepeater.itemAt(activeTabIdx) : null
 
-            // Spring-gliding translucent pill behind active route
+            // Spring-gliding translucent pill behind active route (GPU-composited Translate + Scale)
             Rectangle {
                 id: navGlidePill
+                readonly property real baseWidth: 64
+                readonly property real targetX: navTabRail.activeTabItem ? navTabRail.activeTabItem.x : 0
+                readonly property real targetWidth: navTabRail.activeTabItem ? Math.max(16, navTabRail.activeTabItem.width) : baseWidth
                 visible: navTabRail.activeTabItem !== null
-                x: navTabRail.activeTabItem ? navTabRail.activeTabItem.x : 0
+                x: 0
                 y: 0
-                width: navTabRail.activeTabItem ? navTabRail.activeTabItem.width : 0
+                width: baseWidth
                 height: 32
                 radius: 7
                 color: bar.overDarkHero ? "#22ffffff" : Theme.uiAccentSoft
                 border.width: 1
                 border.color: bar.overDarkHero ? "#1effffff" : Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.28)
-                Behavior on x { enabled: !Theme.reducedMotion; SpringAnimation { spring: 4.8; damping: 0.36; epsilon: 0.25 } }
-                Behavior on width { enabled: !Theme.reducedMotion; SpringAnimation { spring: 4.8; damping: 0.36; epsilon: 0.25 } }
-                Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+
+                transform: [
+                    Scale {
+                        origin.x: 0
+                        origin.y: 16
+                        xScale: Math.max(0.25, navGlidePill.targetWidth / navGlidePill.baseWidth)
+                        Behavior on xScale {
+                            enabled: !Theme.reducedMotion
+                            SpringAnimation { spring: Theme.springStiffness; damping: Theme.springDamping; epsilon: 0.002 }
+                        }
+                    },
+                    Translate {
+                        x: navGlidePill.targetX
+                        Behavior on x {
+                            enabled: !Theme.reducedMotion
+                            SpringAnimation { spring: Theme.springStiffness; damping: Theme.springDamping; epsilon: Theme.springEpsilon }
+                        }
+                    }
+                ]
 
                 // Top 1px specular catch-light
                 Rectangle {

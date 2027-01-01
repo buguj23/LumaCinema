@@ -457,7 +457,7 @@ Item {
                         color: "#f40b0c10"
                         border.width: 1.5
                         border.color: bar.filmColorDna.length > 0 ? Qt.lighter(bar.dnaColorAt(bar.hoverRatio), 1.25) : "#44ffffff"
-                        Behavior on border.color { ColorAnimation { duration: 120 } }
+                        Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
 
                         // Subtle accent top glow matching hovered film Color DNA
                         Rectangle {
@@ -495,7 +495,7 @@ Item {
                         }
                     }
 
-                    // Chromatic Timeline Rail: quiet 3px hairline when idle, expands smoothly into film Color DNA spectrum on hover/scrub!
+                    // Chromatic Timeline Rail: quiet 3px hairline when idle, expands smoothly via GPU Scale.yScale!
                     Item {
                         id: timelineRail
                         anchors.verticalCenter: parent.verticalCenter
@@ -504,8 +504,13 @@ Item {
                         readonly property real progressRatio: bar.scrubbing
                                 ? bar.scrubRatio
                                 : (Player.duration > 0 ? Math.min(1.0, Math.max(0.0, Player.position / Player.duration)) : 0)
-                        height: expanded ? (bar.filmColorDna.length > 0 ? 11 : 6) : 3
-                        Behavior on height { enabled: !Theme.reducedMotion; NumberAnimation { duration: 170; easing.type: Easing.OutQuint } }
+                        height: bar.filmColorDna.length > 0 ? 11 : 6
+                        transform: Scale {
+                            origin.x: timelineRail.width * 0.5
+                            origin.y: timelineRail.height * 0.5
+                            yScale: timelineRail.expanded ? 1.0 : (3.0 / Math.max(3.0, timelineRail.height))
+                            Behavior on yScale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedback; easing.type: Theme.easeOutEmphasized } }
+                        }
 
                         Rectangle {
                             anchors.fill: parent
@@ -800,15 +805,17 @@ Item {
                                         color: Player.volume > 100 ? "#60a5fa" : "#f5f4f0"
                                     }
                                 }
-                                // Tactile circular thumb knob (grows cleanly on hover/drag)
+                                // Tactile circular thumb knob (grows cleanly on hover/drag via GPU scale)
                                 Rectangle {
-                                    width: (volMa.containsMouse || volMa.pressed) ? 11 : 7
-                                    height: width; radius: width * 0.5
+                                    width: 11
+                                    height: 11; radius: 5.5
                                     x: Math.max(0, Math.min(parent.width - width, parent.width * volTrackWrap.volRatio - width * 0.5))
                                     anchors.verticalCenter: parent.verticalCenter
                                     color: Player.volume > 100 ? "#93c5fd" : "#ffffff"
                                     opacity: (volMa.containsMouse || volMa.pressed) ? 1.0 : 0.82
-                                    Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                                    scale: (volMa.containsMouse || volMa.pressed) ? 1.0 : (7.0 / 11.0)
+                                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast; easing.type: Theme.easeOut } }
+                                    Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
                                 }
                                 MouseArea {
                                     id: volMa

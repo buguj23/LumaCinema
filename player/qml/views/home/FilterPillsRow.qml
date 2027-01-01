@@ -53,7 +53,7 @@ Item {
             color: Theme.darkMode ? "#1fffffff" : "#d9ffffff"
         }
 
-        // Soft capsule shadow
+        // Soft capsule shadow (shares GPU transforms with active pill)
         Rectangle {
             visible: root.activeItem !== null
             x: pill.x
@@ -62,24 +62,41 @@ Item {
             height: pill.height
             radius: pill.radius
             color: "#38000000"
-            Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
-            Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
+            transform: [
+                Scale { origin.x: 0; origin.y: pill.height * 0.5; xScale: pillScale.xScale },
+                Translate { x: pillTx.x }
+            ]
         }
 
-        // Smooth gliding active capsule
+        // Smooth gliding active capsule (GPU-composited Translate + Scale)
         Rectangle {
             id: pill
-            x: root.activeItem ? (4 + root.activeItem.x) : 4
+            readonly property real baseWidth: 72
+            readonly property real targetX: root.activeItem ? root.activeItem.x : 0
+            readonly property real targetWidth: root.activeItem ? Math.max(24, root.activeItem.width) : baseWidth
+            x: 4
             y: 4
-            width: root.activeItem ? root.activeItem.width : 0
+            width: baseWidth
             height: track.height - 8
             radius: height / 2
             color: root.accent
             border.width: 0
             visible: root.activeItem !== null
 
-            Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
-            Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
+            transform: [
+                Scale {
+                    id: pillScale
+                    origin.x: 0
+                    origin.y: pill.height * 0.5
+                    xScale: Math.max(0.25, pill.targetWidth / pill.baseWidth)
+                    Behavior on xScale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                },
+                Translate {
+                    id: pillTx
+                    x: pill.targetX
+                    Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                }
+            ]
         }
 
         Row {
