@@ -70,6 +70,9 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
       m_pipewire(pipewire),
       m_displayColor(displayColor),
       m_directLauncher(new DirectHdrLauncher(this)),
+      m_ipcAdapter(std::make_unique<MpvIpcBackendAdapter>(m_directLauncher)),
+      m_openGlFallback(std::make_unique<MpvOpenGlFallbackAdapter>(nullptr)),
+      m_x11ChildWindow(new X11VideoChildWindow(this)),
       m_emitter(std::make_shared<SafeEmitter<MpvPlayerController>>(this)),
       m_timingBuf(std::make_shared<FrameTimingBuffer>()) {
     initializeNativePlayback();
@@ -157,7 +160,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     m_bitrateTimer = new QTimer(this);
     m_bitrateTimer->setInterval(1000);
     connect(m_bitrateTimer, &QTimer::timeout, this, [this]() {
-        if (!m_mpv || !hasMedia() || m_paused || m_directHdrActive) return;
+        if (!activeTransport() || !hasMedia() || paused()) return;
         requestLiveStatsSnapshotAsync(/*seedInitialHistory=*/false);
     });
 
@@ -169,11 +172,65 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             m_session.setPhase(PlaybackSession::Phase::Loading);
         }
         m_hwdecReason = m_directLauncher->lastHwdecReason();
+        syncViewportHoleState();
         syncTimers();
         emit backendChanged();
         emit colorManagementChanged();
         emit playbackStateChanged();
         emit mediaInfoChanged();
+    });
+    connect(m_directLauncher, &DirectHdrLauncher::fileLoaded, this, [this]() {
+        if (!m_directHdrActive) return;
+        m_lastError.clear();
+        m_eofReached = false;
+        m_eofReported = false;
+        emit errorOccurred(QString());
+        applyPipeWireAudioConfig();
+        autoDiscoverExternalSubtitles();
+        applySubtitleStyle();
+        syncTimers();
+        emit mediaStateChanged();
+    });
+    connect(m_directLauncher, &DirectHdrLauncher::seekStarted, this, [this]() {
+        if (!m_directHdrActive) return;
+        if (!m_seekPending) {
+            m_seekPending = true;
+            emit seekPendingChanged();
+        }
+        if (m_seekPendingGuardTimer) m_seekPendingGuardTimer->start();
+    });
+    connect(m_directLauncher, &DirectHdrLauncher::playbackRestarted, this, [this]() {
+        if (!m_directHdrActive) return;
+        if (m_seekPending) {
+            m_seekPending = false;
+            if (m_seekPendingGuardTimer) m_seekPendingGuardTimer->stop();
+            emit seekPendingChanged();
+        }
+    });
+    connect(m_directLauncher, &DirectHdrLauncher::endFile, this, [this](const QString &reason, const QString &fileError) {
+        if (!m_directHdrActive) return;
+        if (m_seekPending) {
+            m_seekPending = false;
+            if (m_seekPendingGuardTimer) m_seekPendingGuardTimer->stop();
+            emit seekPendingChanged();
+        }
+        if (reason == QLatin1String("eof") && hasMedia()) {
+            m_eofReached = true;
+            m_session.setPhase(PlaybackSession::Phase::Ended);
+            syncTimers();
+            emit playbackStateChanged();
+            if (!m_eofReported) {
+                m_eofReported = true;
+                emit playbackFinished(m_currentPath, m_duration, m_duration, m_currentSourceId);
+            }
+            handleEndOfFileQueuePolicy();
+        } else if (reason == QLatin1String("error") && hasMedia()) {
+            const QString errReason = fileError.isEmpty() ? QStringLiteral("unknown") : fileError;
+            m_session.setPhase(PlaybackSession::Phase::Error);
+            m_lastError = QStringLiteral("播放失败：%1（%2）").arg(errReason, UrlSanitizer::redact(m_currentPath));
+            emit errorOccurred(m_lastError);
+            showOsd(QStringLiteral("播放失败：%1").arg(errReason));
+        }
     });
     connect(m_directLauncher, &DirectHdrLauncher::pausedChanged, this, [this](bool p) {
         m_paused = p;
@@ -382,6 +439,83 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
                 }
             }
         }
+        if (t.contains(QStringLiteral("trackList"))) {
+            m_rawTrackList = t.value(QStringLiteral("trackList")).toList();
+            rebuildTracksFromCache();
+        }
+        if (t.contains(QStringLiteral("chapterList"))) {
+            m_chapters = t.value(QStringLiteral("chapterList")).toList();
+            if (m_chapterIndex >= 0 && m_chapterIndex < m_chapters.size()) {
+                m_chapterTitle = m_chapters[m_chapterIndex].toMap().value(QStringLiteral("title")).toString();
+            } else {
+                m_chapterTitle.clear();
+            }
+            emit tracksChanged();
+        }
+        if (t.contains(QStringLiteral("aid"))) {
+            const int aid = std::max(0, t.value(QStringLiteral("aid")).toInt());
+            if (m_activeAudioTrack != aid) {
+                m_activeAudioTrack = aid;
+                emit tracksChanged();
+            }
+        }
+        if (t.contains(QStringLiteral("sid"))) {
+            const int sid = std::max(0, t.value(QStringLiteral("sid")).toInt());
+            if (m_activeSubtitleTrack != sid) {
+                m_activeSubtitleTrack = sid;
+                emit tracksChanged();
+            }
+        }
+        if (t.contains(QStringLiteral("secondarySid"))) {
+            const int secSid = std::max(0, t.value(QStringLiteral("secondarySid")).toInt());
+            if (m_secondarySubtitleTrack != secSid) {
+                m_secondarySubtitleTrack = secSid;
+                emit tracksChanged();
+            }
+        }
+        if (t.contains(QStringLiteral("chapter"))) {
+            const int ch = t.value(QStringLiteral("chapter"), -1).toInt();
+            if (m_chapterIndex != ch) {
+                m_chapterIndex = ch;
+                if (m_chapterIndex >= 0 && m_chapterIndex < m_chapters.size()) {
+                    m_chapterTitle = m_chapters[m_chapterIndex].toMap().value(QStringLiteral("title")).toString();
+                } else {
+                    m_chapterTitle.clear();
+                }
+                emit tracksChanged();
+            }
+        }
+        if (t.contains(QStringLiteral("subDelay"))) {
+            const double sd = t.value(QStringLiteral("subDelay")).toDouble();
+            if (!qFuzzyCompare(m_subDelay + 100.0, sd + 100.0)) {
+                m_subDelay = sd;
+                emit timingOffsetChanged();
+            }
+        }
+        if (t.contains(QStringLiteral("audioDelay"))) {
+            const double ad = t.value(QStringLiteral("audioDelay")).toDouble();
+            if (!qFuzzyCompare(m_audioDelay + 100.0, ad + 100.0)) {
+                m_audioDelay = ad;
+                emit timingOffsetChanged();
+            }
+        }
+        if (t.contains(QStringLiteral("subText"))) {
+            m_currentSubtitleText = MpvAsyncHelpers::formatSubtitleText(
+                t.value(QStringLiteral("subText")).toString());
+        }
+        if (t.contains(QStringLiteral("mediaTitle")) && !m_session.request().explicitTitle) {
+            const QString mt = t.value(QStringLiteral("mediaTitle")).toString().trimmed();
+            if (!mt.isEmpty() && !mt.contains(QStringLiteral("://")) && m_mediaTitle != mt) {
+                m_mediaTitle = mt;
+                emit mediaStateChanged();
+            }
+        }
+        if (t.contains(QStringLiteral("estimatedVfFps"))) {
+            m_cachedEstimatedVfFps = t.value(QStringLiteral("estimatedVfFps")).toDouble();
+        }
+        if (t.contains(QStringLiteral("droppedFrames"))) {
+            m_cachedFrameDropCount = t.value(QStringLiteral("droppedFrames")).toLongLong();
+        }
         if (shaderOptsDirty) {
             m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
         }
@@ -446,12 +580,16 @@ MpvPlayerController::~MpvPlayerController() {
         m_activeProxyToken.clear();
     }
     if (m_mpv) {
+        if (m_openGlFallback) m_openGlFallback->attachHandle(nullptr);
         m_pendingGetReplies.clear();
         m_pendingSetReplies.clear();
         m_mpvInitialized = false;
         mpv_set_wakeup_callback(m_mpv, nullptr, nullptr);
         mpv_terminate_destroy(m_mpv);
         m_mpv = nullptr;
+    }
+    if (m_x11ChildWindow) {
+        m_x11ChildWindow->destroy();
     }
 }
 
@@ -526,10 +664,8 @@ void MpvPlayerController::applyHwdecOption(const QString &hwdecOption) {
 #endif
         return;
     }
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hwdec"), normalizedOption});
-    } else if (m_mpv) {
-        mpvSetStringAsync("hwdec", normalizedOption);
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyString(QStringLiteral("hwdec"), normalizedOption);
     }
 }
 
@@ -553,12 +689,9 @@ void MpvPlayerController::applyShaderChain(const QStringList &shaderPaths, bool 
         return;
     }
 #endif
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("linear-downscaling"), linearDownscaling});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("glsl-shaders"), chain});
-    } else if (m_mpv) {
-        mpvSetStringAsync("linear-downscaling", linearDownscaling ? "yes" : "no");
-        mpvSetStringAsync("glsl-shaders", chain);
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyBool(QStringLiteral("linear-downscaling"), linearDownscaling);
+        tx->setPropertyString(QStringLiteral("glsl-shaders"), chain);
     }
 }
 
@@ -578,13 +711,14 @@ void MpvPlayerController::setStatsOverlayActive(bool active) {
     if (m_statsOverlayActive == active) return;
     m_statsOverlayActive = active;
     syncTimers();
-    if (active && m_mpv && hasMedia() && !m_directHdrActive) {
+    if (active && activeTransport() && hasMedia()) {
         requestLiveStatsSnapshotAsync(/*seedInitialHistory=*/true);
     }
 }
 
 void MpvPlayerController::syncTimers() {
     const bool activeEmbedded = hasMedia() && !m_paused && !m_directHdrActive;
+    const bool activeStatsTransport = hasMedia() && !paused() && activeTransport() != nullptr;
     if (m_pipewire) {
         m_pipewire->setPlaybackActive(hasMedia() && !paused());
     }
@@ -593,7 +727,7 @@ void MpvPlayerController::syncTimers() {
     } else {
         if (m_progressTimer->isActive()) m_progressTimer->stop();
     }
-    if (activeEmbedded && m_statsOverlayActive && !nativePlaybackSelected() && !nativeTransitionPending()) {
+    if (activeStatsTransport && m_statsOverlayActive && !nativePlaybackSelected() && !nativeTransitionPending()) {
         if (!m_bitrateTimer->isActive()) m_bitrateTimer->start();
     } else {
         if (m_bitrateTimer->isActive()) m_bitrateTimer->stop();
@@ -625,7 +759,8 @@ void MpvPlayerController::initMpv() {
     mpv_set_option_string(m_mpv, "load-scripts", "no");
     mpv_set_option_string(m_mpv, "terminal", "no");
     mpv_set_option_string(m_mpv, "msg-level", "all=warn");
-    mpv_set_option_string(m_mpv, "vo", "libmpv");
+    const bool softwareGl = m_vulkan && m_vulkan->isSoftwareRasterizer();
+    MpvOpenGlFallbackAdapter::configureFallbackOptions(m_mpv, softwareGl);
     mpv_set_option_string(m_mpv, "ao", "pipewire,pulse,alsa");
     m_appliedMpvAo = QStringLiteral("pipewire,pulse,alsa");
     m_alsaDetachedForPause = false;
@@ -674,6 +809,10 @@ void MpvPlayerController::initMpv() {
         return;
     }
     m_mpvInitialized = true;
+    if (m_openGlFallback) {
+        m_openGlFallback->setSoftwareRenderer(m_vulkan && m_vulkan->isSoftwareRasterizer());
+        m_openGlFallback->attachHandle(m_mpv);
+    }
 
     // Always subscribe to "error" messages so LNX-04 (SoXR) & LNX-15 (af failure) self-healing triggers
     // even when verbose LUMA_MPV_LOG=1 is off!
@@ -887,8 +1026,53 @@ void MpvPlayerController::attachViewport(QObject *viewportObj) {
         if (ready) owner->continueNativeTransition();
     });
     m_viewportItem->attachNativeBridge(m_native->bridge);
+    connect(m_viewportItem, &VideoViewportItem::videoHoleGeometryChanged, this,
+            [this](const QRectF &windowRect, qreal dpr, bool visible) {
+                if (m_x11ChildWindow && m_x11ChildWindow->isValid()) {
+                    const bool showX11 = visible && m_directHdrActive
+                                         && m_directLauncher->activeEmbedMode() == DirectEmbedMode::X11Wid;
+                    m_x11ChildWindow->syncGeometry(windowRect, dpr, showX11);
+                }
+            });
+    syncViewportHoleState();
     if (m_viewportItem->renderReady()) {
         setRenderContextReady(true);
+    }
+}
+
+DirectEmbedMode MpvPlayerController::resolveDirectEmbedMode() const {
+    const QByteArray overrideMode = qgetenv("LUMA_DIRECT_EMBED_MODE").trimmed().toLower();
+    if (overrideMode == "external") {
+        return DirectEmbedMode::ExternalWindow;
+    }
+    if (overrideMode == "wayland-subsurface") {
+        return DirectEmbedMode::WaylandSubsurface;
+    }
+    if (overrideMode == "x11-wid" && X11VideoChildWindow::isSupportedOnCurrentPlatform()) {
+        return DirectEmbedMode::X11Wid;
+    }
+    if (X11VideoChildWindow::isSupportedOnCurrentPlatform()
+        && m_viewportItem && m_viewportItem->window()
+        && qEnvironmentVariableIntValue("LUMA_X11_WID_EMBED") == 1) {
+        return DirectEmbedMode::X11Wid;
+    }
+    return DirectEmbedMode::ExternalWindow;
+}
+
+void MpvPlayerController::syncViewportHoleState() {
+    const bool hole = videoHoleActive();
+    if (m_viewportItem) {
+        m_viewportItem->setVideoHoleMode(hole);
+    }
+    if (m_x11ChildWindow && m_x11ChildWindow->isValid()) {
+        if (!hole || !m_directLauncher || m_directLauncher->activeEmbedMode() != DirectEmbedMode::X11Wid) {
+            m_x11ChildWindow->syncGeometry(QRectF(), 1.0, false);
+        } else if (m_viewportItem) {
+            m_x11ChildWindow->syncGeometry(
+                m_viewportItem->currentWindowGeometry(),
+                m_viewportItem->currentDevicePixelRatio(),
+                m_viewportItem->isVisible());
+        }
     }
 }
 

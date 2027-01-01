@@ -3,7 +3,13 @@
 #include "audio/TicketAudioPlayer.hpp"
 #include "audio/dsp/CamillaDspManager.hpp"
 #include "backend/DirectHdrLauncher.hpp"
+#include "backend/IMpvTransport.hpp"
 #include "backend/MpvAsyncHelpers.hpp"
+#include "backend/MpvIpcBackendAdapter.hpp"
+#include "backend/MpvIpcProtocol.hpp"
+#include "backend/MpvIpcTransport.hpp"
+#include "backend/MpvOpenGlFallbackAdapter.hpp"
+#include "display/X11VideoChildWindow.hpp"
 #include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
@@ -5814,6 +5820,201 @@ void testAsyncMpvPropertyHelpersAndWorkerCancellation() {
     }
 }
 
+void testUnifiedMpvIpcTransportAndAdapters() {
+    // 1. 36-property MpvIpcProtocol observation contract
+    expect(MpvIpcProtocol::kPropertyCount == 36,
+           "MpvIpcProtocol::kPropertyCount equals 36");
+    const QList<QByteArray> batch = MpvIpcProtocol::observationBatch().trimmed().split('\n');
+    expect(batch.size() == 36, "MpvIpcProtocol::observationBatch() produces 36 commands");
+    expect(MpvIpcProtocol::propertyName(26) == QStringLiteral("track-list"),
+           "MpvIpcProtocol ID 26 is track-list");
+    expect(MpvIpcProtocol::propertyName(34) == QStringLiteral("sub-text"),
+           "MpvIpcProtocol ID 34 is sub-text");
+    expect(MpvIpcProtocol::propertyName(36) == QStringLiteral("estimated-vf-fps"),
+           "MpvIpcProtocol ID 36 is estimated-vf-fps");
+
+    // 2. MpvIpcTransport deterministic event & property-change parsing
+    {
+        MpvIpcTransport transport;
+        QString lastPropName;
+        QJsonValue lastPropData;
+        int fileLoadedCount = 0;
+        QString endReason;
+        QString endErr;
+        int seekCount = 0;
+        int restartCount = 0;
+
+        QObject::connect(&transport, &MpvIpcTransport::propertyChanged, &transport,
+                         [&](int, const QString &name, const QJsonValue &data) {
+                             lastPropName = name;
+                             lastPropData = data;
+                         });
+        QObject::connect(&transport, &MpvIpcTransport::fileLoaded, &transport,
+                         [&]() { ++fileLoadedCount; });
+        QObject::connect(&transport, &MpvIpcTransport::endFile, &transport,
+                         [&](const QString &reason, const QString &err) {
+                             endReason = reason;
+                             endErr = err;
+                         });
+        QObject::connect(&transport, &MpvIpcTransport::seekStarted, &transport,
+                         [&]() { ++seekCount; });
+        QObject::connect(&transport, &MpvIpcTransport::playbackRestarted, &transport,
+                         [&]() { ++restartCount; });
+
+        transport.processIncomingLine(R"({"event":"property-change","id":34,"name":"sub-text","data":"Hello Cinema"})");
+        expect(lastPropName == QStringLiteral("sub-text") && lastPropData.toString() == QStringLiteral("Hello Cinema"),
+               "MpvIpcTransport dispatches sub-text property-change");
+        transport.processIncomingLine(R"({"event":"file-loaded"})");
+        transport.processIncomingLine(R"({"event":"seek"})");
+        transport.processIncomingLine(R"({"event":"playback-restart"})");
+        transport.processIncomingLine(R"({"event":"end-file","reason":"eof","file_error":"success"})");
+        expect(fileLoadedCount == 1 && seekCount == 1 && restartCount == 1
+                   && endReason == QStringLiteral("eof"),
+               "MpvIpcTransport dispatches file-loaded, seek, playback-restart, and end-file events");
+    }
+
+    // 3. MpvIpcTransport request_id reply correlation over a real local socket
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport socket test");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-test.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC server listens cleanly");
+
+        QList<int> seenRequestIds;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            while (QLocalSocket *client = server.nextPendingConnection()) {
+                QObject::connect(client, &QLocalSocket::readyRead, client, [&, client]() {
+                    while (client->canReadLine()) {
+                        const QByteArray line = client->readLine().trimmed();
+                        const QJsonObject obj = QJsonDocument::fromJson(line).object();
+                        const int reqId = obj.value(QStringLiteral("request_id")).toInt(0);
+                        const QJsonArray cmd = obj.value(QStringLiteral("command")).toArray();
+                        if (reqId > 0 && !cmd.isEmpty() && cmd.first().toString() == QStringLiteral("get_property")) {
+                            seenRequestIds.append(reqId);
+                            const QString prop = cmd.size() > 1 ? cmd.at(1).toString() : QString();
+                            QJsonObject reply;
+                            reply[QStringLiteral("request_id")] = reqId;
+                            reply[QStringLiteral("error")] = QStringLiteral("success");
+                            reply[QStringLiteral("data")] = (prop == QStringLiteral("video-bitrate")) ? 12500000.0 : 23.976;
+                            QByteArray out = QJsonDocument(reply).toJson(QJsonDocument::Compact);
+                            out.append('\n');
+                            client->write(out);
+                            client->flush();
+                        }
+                    }
+                });
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        QElapsedTimer wait;
+        wait.start();
+        while (!transport.isConnected() && wait.elapsed() < 2000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+        expect(transport.isConnected(), "MpvIpcTransport connects to mock IPC socket");
+
+        double gotBitrate = 0.0;
+        double gotFps = 0.0;
+        int replies = 0;
+        transport.getPropertyAsync(QStringLiteral("video-bitrate"), [&](const QJsonValue &data, const QString &err) {
+            if (err == QLatin1String("success")) gotBitrate = data.toDouble();
+            ++replies;
+        });
+        transport.getPropertyAsync(QStringLiteral("estimated-vf-fps"), [&](const QJsonValue &data, const QString &err) {
+            if (err == QLatin1String("success")) gotFps = data.toDouble();
+            ++replies;
+        });
+
+        wait.restart();
+        while (replies < 2 && wait.elapsed() < 2000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+        expect(replies == 2 && qFuzzyCompare(gotBitrate, 12500000.0) && qFuzzyCompare(gotFps, 23.976),
+               "MpvIpcTransport correlates request_id replies accurately");
+        expect(transport.pendingRequestCount() == 0,
+               "MpvIpcTransport clears pending request map after replies");
+        expect(seenRequestIds.size() == 2 && seenRequestIds[1] > seenRequestIds[0],
+               "MpvIpcTransport assigns monotonically increasing request_id values");
+        transport.disconnectSocket();
+    }
+
+    // 4. DirectHdrLauncher embedMode launch arguments (X11Wid, WaylandSubsurface, ExternalWindow)
+    {
+        DirectHdrLauncher::MpvVersion mpvVer{0, 42};
+        DirectHdrLaunchParams p;
+        p.mediaPath = QStringLiteral("/tmp/sample.mkv");
+        p.embedMode = DirectEmbedMode::X11Wid;
+        p.embedWid = 0x123456;
+        p.preferredAudioLangs = QStringLiteral("jpn,eng");
+        p.preferredSubLangs = QStringLiteral("chi,zho");
+        p.subAutoMode = QStringLiteral("fuzzy");
+        p.demuxerMaxBytes = 256LL * 1024LL * 1024LL;
+        p.demuxerMaxBackBytes = 64LL * 1024LL * 1024LL;
+
+        const QStringList x11Args = DirectHdrLauncher::buildLaunchArgs(
+            p, mpvVer, false, QStringLiteral("auto-safe"), QStringLiteral("/tmp/test.sock"));
+        expect(x11Args.contains(QStringLiteral("--gpu-context=x11vk")),
+               "DirectHdrLauncher X11Wid emits --gpu-context=x11vk");
+        expect(x11Args.contains(QStringLiteral("--wid=1193046")),
+               "DirectHdrLauncher X11Wid emits --wid=<decimal XID>");
+        expect(x11Args.contains(QStringLiteral("--osc=no")) && x11Args.contains(QStringLiteral("--osd-bar=no"))
+                   && x11Args.contains(QStringLiteral("--force-window=no")),
+               "DirectHdrLauncher X11Wid suppresses external mpv chrome");
+        expect(x11Args.contains(QStringLiteral("--alang=jpn,eng"))
+                   && x11Args.contains(QStringLiteral("--slang=chi,zho"))
+                   && x11Args.contains(QStringLiteral("--sub-auto=fuzzy")),
+               "DirectHdrLauncher forwards preferred audio/sub languages and sub-auto");
+        expect(x11Args.contains(QStringLiteral("--demuxer-max-bytes=268435456"))
+                   && x11Args.contains(QStringLiteral("--demuxer-max-back-bytes=67108864")),
+               "DirectHdrLauncher forwards demuxer cache budgets");
+
+        p.embedMode = DirectEmbedMode::WaylandSubsurface;
+        p.embedWid = 0;
+        const QStringList wlArgs = DirectHdrLauncher::buildLaunchArgs(
+            p, mpvVer, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/test.sock"));
+        expect(wlArgs.contains(QStringLiteral("--gpu-context=waylandvk"))
+                   && wlArgs.contains(QStringLiteral("--osc=no"))
+                   && !std::any_of(wlArgs.cbegin(), wlArgs.cend(), [](const QString &a) { return a.startsWith(QStringLiteral("--wid=")); }),
+               "DirectHdrLauncher WaylandSubsurface uses waylandvk without --wid and suppresses mpv chrome");
+
+        p.embedMode = DirectEmbedMode::ExternalWindow;
+        const QStringList extArgs = DirectHdrLauncher::buildLaunchArgs(
+            p, mpvVer, true, QStringLiteral("auto-safe"), QStringLiteral("/tmp/test.sock"));
+        expect(!extArgs.contains(QStringLiteral("--osc=no"))
+                   && !std::any_of(extArgs.cbegin(), extArgs.cend(), [](const QString &a) { return a.startsWith(QStringLiteral("--wid=")); }),
+               "DirectHdrLauncher ExternalWindow preserves standalone window behavior");
+    }
+
+    // 5. IMpvTransport adapters & X11VideoChildWindow pixel geometry math
+    {
+        DirectHdrLauncher launcher;
+        MpvIpcBackendAdapter ipcAdapter(&launcher);
+        expect(ipcAdapter.isIpcTransport() && !ipcAdapter.isAvailable() && !ipcAdapter.backendLabel().isEmpty(),
+               "MpvIpcBackendAdapter reports IPC transport contract cleanly");
+
+        MpvOpenGlFallbackAdapter glAdapter(nullptr);
+        expect(!glAdapter.isIpcTransport() && !glAdapter.isAvailable()
+                   && glAdapter.backendLabel().contains(QStringLiteral("OpenGL")),
+               "MpvOpenGlFallbackAdapter reports isolated OpenGL fallback contract cleanly");
+        glAdapter.setSoftwareRenderer(true);
+        expect(glAdapter.backendLabel().contains(QStringLiteral("Software")),
+               "MpvOpenGlFallbackAdapter distinguishes software OpenGL fallback");
+
+        const QRect scaled = X11VideoChildWindow::computePixelRect(QRectF(10.5, 20.25, 640.0, 360.0), 1.5);
+        expect(scaled == QRect(16, 30, 960, 540),
+               "X11VideoChildWindow::computePixelRect scales logical coordinates by DPR");
+        const QRect tiny = X11VideoChildWindow::computePixelRect(QRectF(0.0, 0.0, 0.0, 0.0), 1.0);
+        expect(tiny.width() >= 1 && tiny.height() >= 1,
+               "X11VideoChildWindow::computePixelRect clamps degenerate size to >= 1x1");
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -5862,5 +6063,6 @@ int main(int argc, char *argv[]) {
     testAsyncCamillaBinaryProbeAndNonBlockingBypass();
     testAsyncDisplayColorProbeAndStaleGeneration();
     testAsyncMpvPropertyHelpersAndWorkerCancellation();
+    testUnifiedMpvIpcTransportAndAdapters();
     return g_failures == 0 ? 0 : 1;
 }

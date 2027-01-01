@@ -69,20 +69,12 @@ void MpvPlayerController::selectAudioTrack(int trackId) {
     }
     if (trackId == m_activeAudioTrack) return;
     if (deferNativeUnsupported(QStringLiteral("audio track"), [this, trackId] { selectAudioTrack(trackId); })) return;
-    if (m_directHdrActive) {
-        if (trackId <= 0) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("aid"), QStringLiteral("no")});
-        else m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("aid"), trackId});
-        m_activeAudioTrack = std::max(0, trackId);
-        emit tracksChanged();
-        showOsd(trackId <= 0 ? QStringLiteral("已关闭音轨") : QStringLiteral("音轨 #%1").arg(trackId));
-        return;
-    }
-    if (!m_mpv) return;
+    IMpvTransport *tx = activeTransport();
+    if (!tx) return;
     m_activeAudioTrack = std::max(0, trackId);
-    const QByteArray idStr = trackId <= 0 ? QByteArray("no") : QByteArray::number(trackId);
-    mpvSetStringAsync("aid", idStr);
-    if (trackId <= 0) {
-        m_activeAudioTrack = 0;
+    if (trackId <= 0) tx->setPropertyString(QStringLiteral("aid"), QStringLiteral("no"));
+    else tx->setPropertyInt64(QStringLiteral("aid"), trackId);
+    if (trackId <= 0 || tx->isIpcTransport()) {
         emit tracksChanged();
     }
     showOsd(trackId <= 0 ? QStringLiteral("已关闭音轨") : QStringLiteral("音轨 #%1").arg(trackId));
@@ -114,20 +106,12 @@ void MpvPlayerController::selectSubtitleTrack(int trackId) {
     }
     if (trackId == m_activeSubtitleTrack) return;
     if (deferNativeUnsupported(QStringLiteral("subtitle track"), [this, trackId] { selectSubtitleTrack(trackId); })) return;
-    if (m_directHdrActive) {
-        if (trackId <= 0) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sid"), QStringLiteral("no")});
-        else m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sid"), trackId});
-        m_activeSubtitleTrack = std::max(0, trackId);
-        emit tracksChanged();
-        showOsd(trackId <= 0 ? QStringLiteral("字幕已关闭") : QStringLiteral("字幕 #%1").arg(trackId));
-        return;
-    }
-    if (!m_mpv) return;
+    IMpvTransport *tx = activeTransport();
+    if (!tx) return;
     m_activeSubtitleTrack = std::max(0, trackId);
-    const QByteArray idStr = trackId <= 0 ? QByteArray("no") : QByteArray::number(trackId);
-    mpvSetStringAsync("sid", idStr);
-    if (trackId <= 0) {
-        m_activeSubtitleTrack = 0;
+    if (trackId <= 0) tx->setPropertyString(QStringLiteral("sid"), QStringLiteral("no"));
+    else tx->setPropertyInt64(QStringLiteral("sid"), trackId);
+    if (trackId <= 0 || tx->isIpcTransport()) {
         emit tracksChanged();
     }
     showOsd(trackId <= 0 ? QStringLiteral("字幕已关闭") : QStringLiteral("字幕 #%1").arg(trackId));
@@ -135,19 +119,12 @@ void MpvPlayerController::selectSubtitleTrack(int trackId) {
 
 void MpvPlayerController::selectSecondarySubtitleTrack(int trackId) {
     if (deferNativeUnsupported(QStringLiteral("secondary subtitles"), [this, trackId] { selectSecondarySubtitleTrack(trackId); })) return;
-    if (m_directHdrActive) {
-        if (trackId <= 0) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("secondary-sid"), QStringLiteral("no")});
-        else m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("secondary-sid"), trackId});
-        m_secondarySubtitleTrack = std::max(0, trackId);
-        emit tracksChanged();
-        showOsd(trackId <= 0 ? QStringLiteral("双字幕已关闭") : QStringLiteral("第二字幕 #%1").arg(trackId));
-        return;
-    }
-    if (!m_mpv) return;
-    const QByteArray idStr = trackId <= 0 ? QByteArray("no") : QByteArray::number(trackId);
-    mpvSetStringAsync("secondary-sid", idStr);
-    if (trackId <= 0) {
-        m_secondarySubtitleTrack = 0;
+    IMpvTransport *tx = activeTransport();
+    if (!tx) return;
+    if (trackId <= 0) tx->setPropertyString(QStringLiteral("secondary-sid"), QStringLiteral("no"));
+    else tx->setPropertyInt64(QStringLiteral("secondary-sid"), trackId);
+    m_secondarySubtitleTrack = std::max(0, trackId);
+    if (trackId <= 0 || tx->isIpcTransport()) {
         emit tracksChanged();
     }
     showOsd(trackId <= 0 ? QStringLiteral("双字幕已关闭") : QStringLiteral("第二字幕 #%1").arg(trackId));
@@ -160,18 +137,8 @@ void MpvPlayerController::addExternalSubtitle(const QString &path, bool asSecond
     if (target.startsWith(QStringLiteral("file://"))) {
         target = QUrl(target).toLocalFile();
     }
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{
-            QStringLiteral("sub-add"),
-            target,
-            asSecondary ? QStringLiteral("auto") : QStringLiteral("select"),
-        });
-        showOsd(asSecondary
-                    ? QStringLiteral("已加载第二字幕：%1").arg(QFileInfo(target).fileName())
-                    : QStringLiteral("已加载外挂字幕：%1").arg(QFileInfo(target).fileName()));
-        return;
-    }
-    if (!m_mpv) return;
+    IMpvTransport *tx = activeTransport();
+    if (!tx) return;
     QSet<int> prevIds;
     if (asSecondary) {
         for (const QVariant &v : m_subtitleTracks) {
@@ -179,10 +146,8 @@ void MpvPlayerController::addExternalSubtitle(const QString &path, bool asSecond
             if (id > 0) prevIds.insert(id);
         }
     }
-    const QByteArray utf8 = target.toUtf8();
-    const char *flags = asSecondary ? "auto" : "select";
-    const char *cmd[] = {"sub-add", utf8.constData(), flags, nullptr};
-    mpv_command_async(m_mpv, 0, cmd);
+    const QString flag = asSecondary ? QStringLiteral("auto") : QStringLiteral("select");
+    tx->command(QStringList{QStringLiteral("sub-add"), target, flag});
     QTimer::singleShot(250, this, [this, target, asSecondary, prevIds]() {
         refreshTracksAndChapters();
         if (!asSecondary) return;
@@ -215,10 +180,8 @@ void MpvPlayerController::setSubDelay(double sec) {
     if (qFuzzyCompare(m_subDelay + 100.0, clamped + 100.0)) return;
     if (deferNativeUnsupported(QStringLiteral("subtitle timing offset"), [this, clamped] { setSubDelay(clamped); })) return;
     m_subDelay = clamped;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-delay"), m_subDelay});
-    } else if (m_mpv) {
-        mpv_set_property_async(m_mpv, 0, "sub-delay", MPV_FORMAT_DOUBLE, &m_subDelay);
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyDouble(QStringLiteral("sub-delay"), m_subDelay);
     }
     emit timingOffsetChanged();
     showOsd(QStringLiteral("字幕延迟 %1s").arg(m_subDelay, 0, 'f', 1));
@@ -231,10 +194,8 @@ void MpvPlayerController::setAudioDelay(double sec) {
     if (qFuzzyCompare(m_audioDelay + 100.0, clamped + 100.0)) return;
     if (deferNativeUnsupported(QStringLiteral("audio timing offset"), [this, clamped] { setAudioDelay(clamped); })) return;
     m_audioDelay = clamped;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-delay"), m_audioDelay});
-    } else if (m_mpv) {
-        mpv_set_property_async(m_mpv, 0, "audio-delay", MPV_FORMAT_DOUBLE, &m_audioDelay);
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyDouble(QStringLiteral("audio-delay"), m_audioDelay);
     }
     emit timingOffsetChanged();
     showOsd(QStringLiteral("音频延迟 %1ms").arg(static_cast<int>(std::round(m_audioDelay * 1000.0))));
@@ -247,10 +208,8 @@ void MpvPlayerController::setSubScale(double scale) {
     if (qFuzzyCompare(m_subScale, clamped)) return;
     if (deferNativeUnsupported(QStringLiteral("subtitle scale"), [this, clamped] { setSubScale(clamped); })) return;
     m_subScale = clamped;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-scale"), m_subScale});
-    } else if (m_mpv) {
-        mpv_set_property_async(m_mpv, 0, "sub-scale", MPV_FORMAT_DOUBLE, &m_subScale);
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyDouble(QStringLiteral("sub-scale"), m_subScale);
     }
     emit timingOffsetChanged();
     showOsd(QStringLiteral("字幕缩放 %1%").arg(static_cast<int>(std::round(m_subScale * 100.0))));
@@ -261,11 +220,8 @@ void MpvPlayerController::setSubPos(int pos) {
     if (m_subPos == clamped) return;
     if (deferNativeUnsupported(QStringLiteral("subtitle position"), [this, clamped] { setSubPos(clamped); })) return;
     m_subPos = clamped;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-pos"), m_subPos});
-    } else if (m_mpv) {
-        int64_t v = m_subPos;
-        mpv_set_property_async(m_mpv, 0, "sub-pos", MPV_FORMAT_INT64, &v);
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyInt64(QStringLiteral("sub-pos"), m_subPos);
     }
     emit timingOffsetChanged();
 }
@@ -333,32 +289,13 @@ void MpvPlayerController::setAspectMode(const QString &mode) {
     if (m_aspectMode == mode) return;
     if (deferNativeUnsupported(QStringLiteral("aspect mode"), [this, mode] { setAspectMode(mode); })) return;
     m_aspectMode = mode;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("keepaspect"), mode != QStringLiteral("stretch")});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-unscaled"), mode == QStringLiteral("1:1")});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("panscan"), mode == QStringLiteral("fill") ? 1.0 : 0.0});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-aspect-override"),
-            (mode == QStringLiteral("auto") || mode == QStringLiteral("fill") || mode == QStringLiteral("stretch") || mode == QStringLiteral("1:1"))
-                ? QStringLiteral("-1") : mode});
-    } else if (m_mpv) {
-        mpvSetStringAsync("keepaspect", "yes");
-        mpvSetStringAsync("video-unscaled", "no");
-        if (mode == QStringLiteral("auto")) {
-            mpvSetStringAsync("video-aspect-override", "-1");
-            mpvSetStringAsync("panscan", "0");
-        } else if (mode == QStringLiteral("fill")) {
-            mpvSetStringAsync("video-aspect-override", "-1");
-            mpvSetStringAsync("panscan", "1");
-        } else if (mode == QStringLiteral("stretch")) {
-            mpvSetStringAsync("keepaspect", "no");
-            mpvSetStringAsync("panscan", "0");
-        } else if (mode == QStringLiteral("1:1")) {
-            mpvSetStringAsync("video-unscaled", "yes");
-            mpvSetStringAsync("panscan", "0");
-        } else {
-            mpvSetStringAsync("panscan", "0");
-            mpvSetStringAsync("video-aspect-override", mode);
-        }
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyBool(QStringLiteral("keepaspect"), mode != QStringLiteral("stretch"));
+        tx->setPropertyBool(QStringLiteral("video-unscaled"), mode == QStringLiteral("1:1"));
+        tx->setPropertyDouble(QStringLiteral("panscan"), mode == QStringLiteral("fill") ? 1.0 : 0.0);
+        const bool special = (mode == QStringLiteral("auto") || mode == QStringLiteral("fill")
+                              || mode == QStringLiteral("stretch") || mode == QStringLiteral("1:1"));
+        tx->setPropertyString(QStringLiteral("video-aspect-override"), special ? QStringLiteral("-1") : mode);
     }
     emit pictureChanged();
     showOsd(QStringLiteral("画面比例：%1").arg(mode));
@@ -369,10 +306,8 @@ void MpvPlayerController::setVideoZoom(double zoom) {
     if (qFuzzyCompare(m_videoZoom + 2.0, clamped + 2.0)) return;
     if (deferNativeUnsupported(QStringLiteral("video zoom"), [this, clamped] { setVideoZoom(clamped); })) return;
     m_videoZoom = clamped;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-zoom"), m_videoZoom});
-    } else if (m_mpv) {
-        mpv_set_property_async(m_mpv, 0, "video-zoom", MPV_FORMAT_DOUBLE, &m_videoZoom);
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyDouble(QStringLiteral("video-zoom"), m_videoZoom);
     }
     emit pictureChanged();
     showOsd(QStringLiteral("画面缩放 %1%").arg(static_cast<int>(std::round(std::pow(2.0, m_videoZoom) * 100.0))));
@@ -383,10 +318,8 @@ void MpvPlayerController::setVideoRotate(int deg) {
     if (m_videoRotate == norm) return;
     if (deferNativeUnsupported(QStringLiteral("video rotation"), [this, norm] { setVideoRotate(norm); })) return;
     m_videoRotate = norm;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-rotate"), m_videoRotate});
-    } else if (m_mpv) {
-        mpvSetStringAsync("video-rotate", QByteArray::number(m_videoRotate));
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyInt64(QStringLiteral("video-rotate"), m_videoRotate);
     }
     emit pictureChanged();
     showOsd(QStringLiteral("画面旋转 %1°").arg(m_videoRotate));
@@ -414,10 +347,8 @@ void MpvPlayerController::setDeinterlace(bool enabled) {
     if (m_deinterlace == enabled) return;
     if (enabled && deferNativeUnsupported(QStringLiteral("deinterlacing"), [this, enabled] { setDeinterlace(enabled); })) return;
     m_deinterlace = enabled;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("deinterlace"), enabled ? QStringLiteral("yes") : QStringLiteral("no")});
-    } else if (m_mpv) {
-        mpvSetStringAsync("deinterlace", enabled ? "yes" : "no");
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyString(QStringLiteral("deinterlace"), enabled ? QStringLiteral("yes") : QStringLiteral("no"));
     }
     emit pictureChanged();
     showOsd(enabled ? QStringLiteral("硬件去交错已开启") : QStringLiteral("硬件去交错已关闭"));
@@ -428,8 +359,7 @@ void MpvPlayerController::setBrightness(int v) {
     if (m_brightness == c) return;
     if (deferNativeUnsupported(QStringLiteral("brightness adjustment"), [this, c] { setBrightness(c); })) return;
     m_brightness = c;
-    if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("brightness"), c});
-    else if (m_mpv) mpvSetStringAsync("brightness", QByteArray::number(c));
+    if (auto *tx = activeTransport()) tx->setPropertyInt64(QStringLiteral("brightness"), c);
     emit pictureChanged();
 }
 
@@ -438,8 +368,7 @@ void MpvPlayerController::setContrast(int v) {
     if (m_contrast == c) return;
     if (deferNativeUnsupported(QStringLiteral("contrast adjustment"), [this, c] { setContrast(c); })) return;
     m_contrast = c;
-    if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("contrast"), c});
-    else if (m_mpv) mpvSetStringAsync("contrast", QByteArray::number(c));
+    if (auto *tx = activeTransport()) tx->setPropertyInt64(QStringLiteral("contrast"), c);
     emit pictureChanged();
 }
 
@@ -448,8 +377,7 @@ void MpvPlayerController::setSaturation(int v) {
     if (m_saturation == c) return;
     if (deferNativeUnsupported(QStringLiteral("saturation adjustment"), [this, c] { setSaturation(c); })) return;
     m_saturation = c;
-    if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("saturation"), c});
-    else if (m_mpv) mpvSetStringAsync("saturation", QByteArray::number(c));
+    if (auto *tx = activeTransport()) tx->setPropertyInt64(QStringLiteral("saturation"), c);
     emit pictureChanged();
 }
 
@@ -458,8 +386,7 @@ void MpvPlayerController::setHue(int v) {
     if (m_hue == c) return;
     if (deferNativeUnsupported(QStringLiteral("hue adjustment"), [this, c] { setHue(c); })) return;
     m_hue = c;
-    if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hue"), c});
-    else if (m_mpv) mpvSetStringAsync("hue", QByteArray::number(c));
+    if (auto *tx = activeTransport()) tx->setPropertyInt64(QStringLiteral("hue"), c);
     emit pictureChanged();
 }
 
@@ -468,8 +395,7 @@ void MpvPlayerController::setGammaAdjust(int v) {
     if (m_gammaAdjust == c) return;
     if (deferNativeUnsupported(QStringLiteral("gamma adjustment"), [this, c] { setGammaAdjust(c); })) return;
     m_gammaAdjust = c;
-    if (m_directHdrActive) m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("gamma"), c});
-    else if (m_mpv) mpvSetStringAsync("gamma", QByteArray::number(c));
+    if (auto *tx = activeTransport()) tx->setPropertyInt64(QStringLiteral("gamma"), c);
     emit pictureChanged();
 }
 
@@ -484,22 +410,16 @@ void MpvPlayerController::resetPictureAdjustments() {
 
 void MpvPlayerController::frameStepForward() {
     if (!hasMedia() || m_isLiveStream) return;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("frame-step")});
-    } else if (m_mpv) {
-        const char *cmd[] = {"frame-step", nullptr};
-        mpv_command_async(m_mpv, 0, cmd);
+    if (auto *tx = activeTransport()) {
+        tx->command(QStringList{QStringLiteral("frame-step")});
     }
     showOsd(QStringLiteral("逐帧前进 +1 帧"));
 }
 
 void MpvPlayerController::frameStepBackward() {
     if (!hasMedia() || m_isLiveStream) return;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("frame-back-step")});
-    } else if (m_mpv) {
-        const char *cmd[] = {"frame-back-step", nullptr};
-        mpv_command_async(m_mpv, 0, cmd);
+    if (auto *tx = activeTransport()) {
+        tx->command(QStringList{QStringLiteral("frame-back-step")});
     }
     showOsd(QStringLiteral("逐帧后退 -1 帧"));
 }
@@ -509,12 +429,9 @@ void MpvPlayerController::setSubCodepage(const QString &cp) {
     if (m_subCodepage == clean) return;
     if (deferNativeUnsupported(QStringLiteral("subtitle codepage"), [this, clean] { setSubCodepage(clean); })) return;
     m_subCodepage = clean;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-codepage"), m_subCodepage});
-    } else if (m_mpv) {
-        mpvSetStringAsync("sub-codepage", m_subCodepage);
-        const char *reloadCmd[] = {"sub-reload", nullptr};
-        mpv_command_async(m_mpv, 0, reloadCmd);
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyString(QStringLiteral("sub-codepage"), m_subCodepage);
+        tx->command(QStringList{QStringLiteral("sub-reload")});
     }
     emit timingOffsetChanged();
     showOsd(QStringLiteral("字幕编码：%1").arg(m_subCodepage));
@@ -525,7 +442,7 @@ void MpvPlayerController::setPreferredAudioLang(const QString &langs) {
     if (m_preferredAudioLang == clean) return;
     if (deferNativeUnsupported(QStringLiteral("preferred audio language"), [this, clean] { setPreferredAudioLang(clean); })) return;
     m_preferredAudioLang = clean;
-    if (m_mpv) mpvSetStringAsync("alang", m_preferredAudioLang);
+    if (auto *tx = activeTransport()) tx->setPropertyString(QStringLiteral("alang"), m_preferredAudioLang);
     emit audioStateChanged();
 }
 
@@ -534,7 +451,7 @@ void MpvPlayerController::setPreferredSubLang(const QString &langs) {
     if (m_preferredSubLang == clean) return;
     if (deferNativeUnsupported(QStringLiteral("preferred subtitle language"), [this, clean] { setPreferredSubLang(clean); })) return;
     m_preferredSubLang = clean;
-    if (m_mpv) mpvSetStringAsync("slang", m_preferredSubLang);
+    if (auto *tx = activeTransport()) tx->setPropertyString(QStringLiteral("slang"), m_preferredSubLang);
     emit timingOffsetChanged();
 }
 
@@ -542,8 +459,10 @@ void MpvPlayerController::setLocalCacheMB(int mb) {
     const int c = std::clamp(mb, 16, 512);
     if (m_localCacheMB == c) return;
     m_localCacheMB = c;
-    if (m_mpv && !m_session.request().target.contains(QStringLiteral("://"))) {
-        mpvSetStringAsync("demuxer-max-bytes", QStringLiteral("%1MiB").arg(c));
+    if (auto *tx = activeTransport()) {
+        if (!m_session.request().target.contains(QStringLiteral("://"))) {
+            tx->setPropertyString(QStringLiteral("demuxer-max-bytes"), QStringLiteral("%1MiB").arg(c));
+        }
     }
     emit playbackStateChanged();
 }
@@ -552,23 +471,20 @@ void MpvPlayerController::setRemoteCacheMB(int mb) {
     const int c = std::clamp(mb, 32, 1024);
     if (m_remoteCacheMB == c) return;
     m_remoteCacheMB = c;
-    if (m_mpv && m_session.request().target.contains(QStringLiteral("://"))) {
-        mpvSetStringAsync("demuxer-max-bytes", QStringLiteral("%1MiB").arg(c));
+    if (auto *tx = activeTransport()) {
+        if (m_session.request().target.contains(QStringLiteral("://"))) {
+            tx->setPropertyString(QStringLiteral("demuxer-max-bytes"), QStringLiteral("%1MiB").arg(c));
+        }
     }
     emit playbackStateChanged();
 }
 
 void MpvPlayerController::prevChapter() {
     if (nativePlaybackSelected()) { selectChapter(std::max(0, m_chapterIndex - 1)); return; }
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("add"), QStringLiteral("chapter"), -1});
-        showOsd(QStringLiteral("上一章节"));
-        return;
-    }
-    if (!m_mpv) return;
-    if (m_chapters.size() > 1) {
-        const char *cmd[] = {"add", "chapter", "-1", nullptr};
-        mpv_command_async(m_mpv, 0, cmd);
+    IMpvTransport *tx = activeTransport();
+    if (!tx) return;
+    if (m_chapters.size() > 1 || tx->isIpcTransport()) {
+        tx->commandJson(QJsonArray{QStringLiteral("add"), QStringLiteral("chapter"), -1});
         showOsd(QStringLiteral("上一章节"));
     } else if (!playPrevInQueue()) {
         seekRelative(-30.0);
@@ -577,15 +493,10 @@ void MpvPlayerController::prevChapter() {
 
 void MpvPlayerController::nextChapter() {
     if (nativePlaybackSelected()) { selectChapter(std::min(static_cast<int>(m_chapters.size()) - 1, m_chapterIndex + 1)); return; }
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("add"), QStringLiteral("chapter"), 1});
-        showOsd(QStringLiteral("下一章节"));
-        return;
-    }
-    if (!m_mpv) return;
-    if (m_chapters.size() > 1) {
-        const char *cmd[] = {"add", "chapter", "1", nullptr};
-        mpv_command_async(m_mpv, 0, cmd);
+    IMpvTransport *tx = activeTransport();
+    if (!tx) return;
+    if (m_chapters.size() > 1 || tx->isIpcTransport()) {
+        tx->commandJson(QJsonArray{QStringLiteral("add"), QStringLiteral("chapter"), 1});
         showOsd(QStringLiteral("下一章节"));
     } else if (!playNextInQueue()) {
         seekRelative(30.0);
@@ -600,19 +511,13 @@ void MpvPlayerController::selectChapter(int index) {
         }
         return;
     }
-    if (m_directHdrActive) {
-        if (index >= 0) {
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("chapter"), index});
-        }
-        return;
-    }
-    if (!m_mpv || index < 0 || index >= m_chapters.size()) return;
-    int64_t idx = index;
-    mpv_set_property_async(m_mpv, 0, "chapter", MPV_FORMAT_INT64, &idx);
+    IMpvTransport *tx = activeTransport();
+    if (!tx || index < 0 || (!tx->isIpcTransport() && index >= m_chapters.size())) return;
+    tx->setPropertyInt64(QStringLiteral("chapter"), index);
 }
 
 QString MpvPlayerController::currentSubtitleText() const {
-    if (!m_mpv || m_directHdrActive) return QString();
+    if (!activeTransport()) return QString();
     return m_currentSubtitleText;
 }
 
@@ -631,49 +536,30 @@ void MpvPlayerController::applySubtitleStyle() {
     const QString hdrPeak = (m_hdrSubtitleDim && isHdr) ? QStringLiteral("sdr") : QStringLiteral("auto");
     const QString imgPeak = (m_hdrSubtitleDim && isHdr) ? QStringLiteral("sdr") : QStringLiteral("video");
 
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-color"), m_subColor});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-border-size"), m_subBorderSize});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-border-style"), borderStyle});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-back-color"), backColor});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-hdr-peak"), hdrPeak});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("image-subs-hdr-peak"), imgPeak});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-ass-override"), m_subAssPreserve ? QStringLiteral("no") : QStringLiteral("force")});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("secondary-sub-pos"), secPos});
-        if (!m_subFont.trimmed().isEmpty()) {
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("sub-font"), m_subFont.trimmed()});
-        }
+    IMpvTransport *tx = activeTransport();
+    if (!tx) return;
+    tx->setPropertyString(QStringLiteral("sub-color"), m_subColor);
+    tx->setPropertyDouble(QStringLiteral("sub-border-size"), m_subBorderSize);
+    tx->setPropertyString(QStringLiteral("sub-border-style"), borderStyle);
+    tx->setPropertyString(QStringLiteral("sub-back-color"), backColor);
+    tx->setPropertyString(QStringLiteral("image-subs-hdr-peak"), imgPeak);
+    tx->setPropertyString(QStringLiteral("sub-gray"), QStringLiteral("no"));
+    tx->setPropertyString(QStringLiteral("sub-ass-override"), m_subAssPreserve ? QStringLiteral("no") : QStringLiteral("force"));
+    tx->setPropertyString(QStringLiteral("sub-ass-style-overrides"), QString());
+    tx->setPropertyInt64(QStringLiteral("secondary-sub-pos"), secPos);
+    if (!m_subFont.trimmed().isEmpty()) {
+        tx->setPropertyString(QStringLiteral("sub-font"), m_subFont.trimmed());
     }
-    if (!m_mpv) return;
-    // Modern mpv v0.42 linear HDR luminance capping (sub-hdr-peak=sdr / image-subs-hdr-peak=sdr):
-    // dims HDR subtitle peak cleanly in linear space while 100% preserving colored ASS/SSA & PGS styles!
-    mpvSetStringAsync("sub-color", m_subColor);
-    mpvSetStringAsync("sub-border-size", QByteArray::number(m_subBorderSize, 'f', 1));
-    mpvSetStringAsync("sub-border-style", borderStyle);
-    if (hdrPeak == QStringLiteral("auto")) {
+    if (!tx->isIpcTransport() && hdrPeak == QStringLiteral("auto")) {
         mpvSetStringAsync("sub-hdr-peak", hdrPeak, [this, hdrPeak](int err) {
             const QString fallback = MpvAsyncHelpers::subHdrPeakFallback(hdrPeak, err);
             if (!fallback.isEmpty() && m_mpv) {
-                // LNX-03: mpv 0.41 libmpv lacks `auto` for sub-hdr-peak; fall back to 1000 nits
                 mpvSetStringAsync("sub-hdr-peak", fallback);
             }
         });
     } else {
-        mpvSetStringAsync("sub-hdr-peak", hdrPeak);
+        tx->setPropertyString(QStringLiteral("sub-hdr-peak"), hdrPeak);
     }
-    mpvSetStringAsync("image-subs-hdr-peak", imgPeak);
-
-    if (!m_subFont.trimmed().isEmpty()) {
-        mpvSetStringAsync("sub-font", m_subFont.trimmed());
-    }
-
-    mpvSetStringAsync("sub-back-color", backColor);
-    mpvSetStringAsync("sub-gray", "no");
-    mpvSetStringAsync("sub-ass-override", m_subAssPreserve ? "no" : "force");
-    mpvSetStringAsync("sub-ass-style-overrides", "");
-
-    int64_t secPos64 = secPos;
-    mpv_set_property_async(m_mpv, 0, "secondary-sub-pos", MPV_FORMAT_INT64, &secPos64);
 }
 
 int MpvPlayerController::scoreSubtitleLanguage(const QString &filename) {
@@ -685,7 +571,7 @@ QStringList MpvPlayerController::discoverExternalSubtitles(const QString &mediaP
 }
 
 void MpvPlayerController::autoDiscoverExternalSubtitles() {
-    if (!m_mpv || m_isAudioOnly || m_isLiveStream || m_currentPath.isEmpty()) return;
+    if (!activeTransport() || m_isAudioOnly || m_isLiveStream || m_currentPath.isEmpty()) return;
     if (m_currentPath.contains(QStringLiteral("://"))) return;
 
     const uint64_t gen = m_session.generation();
@@ -726,7 +612,8 @@ void MpvPlayerController::autoDiscoverExternalSubtitles() {
         if (toAdd.isEmpty()) return;
 
         emitter->post([gen, toAdd](MpvPlayerController *self) {
-            if (!self->m_mpv || !MpvAsyncHelpers::isGenerationCurrent(gen, self->m_session.generation())
+            IMpvTransport *tx = self->activeTransport();
+            if (!tx || !MpvAsyncHelpers::isGenerationCurrent(gen, self->m_session.generation())
                 || self->m_isAudioOnly || self->m_isLiveStream) {
                 return;
             }
@@ -735,10 +622,10 @@ void MpvPlayerController::autoDiscoverExternalSubtitles() {
             for (const QString &subPath : toAdd) {
                 if (self->m_autoDiscoveredSubPaths.contains(subPath)) continue;
                 self->m_autoDiscoveredSubPaths.insert(subPath);
-                const QByteArray utf8 = subPath.toUtf8();
-                const char *flag = (addedCount == 0 && shouldSelectFirst) ? "select" : "auto";
-                const char *cmd[] = {"sub-add", utf8.constData(), flag, nullptr};
-                mpv_command_async(self->m_mpv, 0, cmd);
+                const QString flag = (addedCount == 0 && shouldSelectFirst)
+                                         ? QStringLiteral("select")
+                                         : QStringLiteral("auto");
+                tx->command(QStringList{QStringLiteral("sub-add"), subPath, flag});
                 ++addedCount;
             }
         });
@@ -749,12 +636,9 @@ void MpvPlayerController::resetAbLoopSilent() {
     const bool hadLoop = (m_abLoopA >= 0.0 || m_abLoopB >= 0.0);
     m_abLoopA = -1.0;
     m_abLoopB = -1.0;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("ab-loop-a"), QStringLiteral("no")});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("ab-loop-b"), QStringLiteral("no")});
-    } else if (m_mpv) {
-        mpvSetStringAsync("ab-loop-a", "no");
-        mpvSetStringAsync("ab-loop-b", "no");
+    if (auto *tx = activeTransport()) {
+        tx->setPropertyString(QStringLiteral("ab-loop-a"), QStringLiteral("no"));
+        tx->setPropertyString(QStringLiteral("ab-loop-b"), QStringLiteral("no"));
     }
     if (hadLoop) {
         emit abLoopChanged();
@@ -763,7 +647,8 @@ void MpvPlayerController::resetAbLoopSilent() {
 
 void MpvPlayerController::cycleAbLoop() {
     if (deferNativeUnsupported(QStringLiteral("A-B loop"), [this] { cycleAbLoop(); })) return;
-    if ((!m_mpv && !m_directHdrActive) || !hasMedia() || m_isLiveStream) return;
+    IMpvTransport *tx = activeTransport();
+    if (!tx || !hasMedia() || m_isLiveStream) return;
     auto fmtTime = [](double sec) -> QString {
         const int s = std::max(0, static_cast<int>(std::floor(sec)));
         return QStringLiteral("%1:%2")
@@ -774,14 +659,9 @@ void MpvPlayerController::cycleAbLoop() {
     if (m_abLoopA < 0.0) {
         m_abLoopA = std::max(0.0, m_position);
         m_abLoopB = -1.0;
-        double mpvLoopA = activeClipStartSec() + m_abLoopA;
-        if (m_directHdrActive) {
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("ab-loop-a"), mpvLoopA});
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("ab-loop-b"), QStringLiteral("no")});
-        } else {
-            mpv_set_property_async(m_mpv, 0, "ab-loop-a", MPV_FORMAT_DOUBLE, &mpvLoopA);
-            mpvSetStringAsync("ab-loop-b", "no");
-        }
+        const double mpvLoopA = activeClipStartSec() + m_abLoopA;
+        tx->setPropertyDouble(QStringLiteral("ab-loop-a"), mpvLoopA);
+        tx->setPropertyString(QStringLiteral("ab-loop-b"), QStringLiteral("no"));
         emit abLoopChanged();
         showOsd(QStringLiteral("A-B 循环 · 已设起点 A (%1)").arg(fmtTime(m_abLoopA)));
     } else if (m_abLoopB < 0.0) {
@@ -790,12 +670,8 @@ void MpvPlayerController::cycleAbLoop() {
             return;
         }
         m_abLoopB = m_position;
-        double mpvLoopB = activeClipStartSec() + m_abLoopB;
-        if (m_directHdrActive) {
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("ab-loop-b"), mpvLoopB});
-        } else {
-            mpv_set_property_async(m_mpv, 0, "ab-loop-b", MPV_FORMAT_DOUBLE, &mpvLoopB);
-        }
+        const double mpvLoopB = activeClipStartSec() + m_abLoopB;
+        tx->setPropertyDouble(QStringLiteral("ab-loop-b"), mpvLoopB);
         emit abLoopChanged();
         showOsd(QStringLiteral("A-B 循环已开启 (%1 → %2)").arg(fmtTime(m_abLoopA), fmtTime(m_abLoopB)));
     } else {

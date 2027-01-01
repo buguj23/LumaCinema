@@ -84,7 +84,9 @@ QVariant mpvNodeToVariant(const mpv_node &node) {
 } // namespace
 
 void MpvPlayerController::requestLiveStatsSnapshotAsync(bool seedInitialHistory) {
-    if (!m_mpv || !m_mpvInitialized || !hasMedia() || m_directHdrActive) return;
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable() || !hasMedia()) return;
+    if (!tx->isIpcTransport() && !m_mpvInitialized) return;
     if (m_statsBatchInFlight) return;
 
     struct LiveStatsBatch {
@@ -115,7 +117,7 @@ void MpvPlayerController::requestLiveStatsSnapshotAsync(bool seedInitialHistory)
             m_statsBatchInFlight = false;
         }
         if (!MpvAsyncHelpers::isGenerationCurrent(batch->generation, m_session.generation())
-            || !hasMedia() || m_directHdrActive) {
+            || !hasMedia()) {
             return;
         }
 
@@ -178,39 +180,51 @@ void MpvPlayerController::requestLiveStatsSnapshotAsync(bool seedInitialHistory)
         emit bitrateChanged();
     };
 
-    mpvGetAsync("video-bitrate", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
+    auto fetchProp = [this, tx](const char *prop, int mpvFmt, std::function<void(int, const QVariant &)> cb) {
+        if (tx->isIpcTransport()) {
+            tx->getPropertyAsync(QString::fromLatin1(prop),
+                [cb = std::move(cb)](const QJsonValue &data, const QString &err) {
+                    const bool ok = (err.isEmpty() || err == QLatin1String("success"));
+                    cb(ok ? 0 : -1, data.toVariant());
+                });
+        } else {
+            mpvGetAsync(prop, mpvFmt, std::move(cb));
+        }
+    };
+
+    fetchProp("video-bitrate", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
         if (err >= 0) batch->videoBitrateBps = v.toDouble();
         finishOne();
     });
-    mpvGetAsync("audio-bitrate", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
+    fetchProp("audio-bitrate", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
         if (err >= 0) batch->audioBitrateBps = v.toDouble();
         finishOne();
     });
-    mpvGetAsync("estimated-vf-fps", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
+    fetchProp("estimated-vf-fps", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
         if (err >= 0) batch->fps = v.toDouble();
         finishOne();
     });
-    mpvGetAsync("avsync", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
+    fetchProp("avsync", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
         if (err >= 0) batch->avsyncSec = v.toDouble();
         finishOne();
     });
-    mpvGetAsync("frame-drop-count", MPV_FORMAT_INT64, [batch, finishOne](int err, const QVariant &v) {
+    fetchProp("frame-drop-count", MPV_FORMAT_INT64, [batch, finishOne](int err, const QVariant &v) {
         if (err >= 0) batch->dropped = v.toLongLong();
         finishOne();
     });
-    mpvGetAsync("vo-drop-frame-count", MPV_FORMAT_INT64, [batch, finishOne](int err, const QVariant &v) {
+    fetchProp("vo-drop-frame-count", MPV_FORMAT_INT64, [batch, finishOne](int err, const QVariant &v) {
         if (err >= 0) batch->voDropped = v.toLongLong();
         finishOne();
     });
-    mpvGetAsync("cache-speed", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
+    fetchProp("cache-speed", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
         if (err >= 0) batch->cacheSpeedBps = v.toDouble();
         finishOne();
     });
-    mpvGetAsync("demuxer-cache-duration", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
+    fetchProp("demuxer-cache-duration", MPV_FORMAT_DOUBLE, [batch, finishOne](int err, const QVariant &v) {
         if (err >= 0) batch->cacheDur = v.toDouble();
         finishOne();
     });
-    mpvGetAsync("file-size", MPV_FORMAT_INT64, [batch, finishOne](int err, const QVariant &v) {
+    fetchProp("file-size", MPV_FORMAT_INT64, [batch, finishOne](int err, const QVariant &v) {
         if (err >= 0) batch->fileSizeBytes = v.toLongLong();
         finishOne();
     });
@@ -710,12 +724,22 @@ void MpvPlayerController::drainMpvEvents() {
 }
 
 void MpvPlayerController::refreshVideoRect() {
-    if (!m_mpv || !m_mpvInitialized) return;
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
     const uint64_t gen = m_session.generation();
-    mpvGetAsync("osd-dimensions", MPV_FORMAT_NODE, [this, gen](int err, const QVariant &val) {
+    auto cb = [this, gen](int err, const QVariant &val) {
         if (err < 0 || !MpvAsyncHelpers::isGenerationCurrent(gen, m_session.generation())) return;
         applyOsdDimensionsMap(val.toMap());
-    });
+    };
+    if (tx->isIpcTransport()) {
+        tx->getPropertyAsync(QStringLiteral("osd-dimensions"),
+            [cb = std::move(cb)](const QJsonValue &data, const QString &err) {
+                const bool ok = (err.isEmpty() || err == QLatin1String("success"));
+                cb(ok ? 0 : -1, data.toVariant());
+            });
+    } else if (m_mpvInitialized) {
+        mpvGetAsync("osd-dimensions", MPV_FORMAT_NODE, std::move(cb));
+    }
 }
 
 void MpvPlayerController::refreshMediaInfo() {
@@ -1250,8 +1274,17 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.nativeEngine = QJsonObject::fromVariantMap(nativeVideoEngineDiagnostics());
     rep.video.sessionPhase = m_session.phaseName();
     rep.video.streamProxyActive = !m_activeProxyToken.isEmpty();
-    rep.video.surfaceHost = m_directHdrActive ? QStringLiteral("external_window")
-                                              : surfaceHostKindToString(hs.hostKind);
+    if (m_directHdrActive) {
+        if (m_directLauncher->activeEmbedMode() == DirectEmbedMode::WaylandSubsurface) {
+            rep.video.surfaceHost = QStringLiteral("wayland_subsurface");
+        } else if (m_directLauncher->activeEmbedMode() == DirectEmbedMode::X11Wid) {
+            rep.video.surfaceHost = QStringLiteral("x11_wid");
+        } else {
+            rep.video.surfaceHost = QStringLiteral("external_window");
+        }
+    } else {
+        rep.video.surfaceHost = surfaceHostKindToString(hs.hostKind);
+    }
     rep.video.requestedTier = static_cast<int>(dp.requestedTier);
     rep.video.activeTier = HwDecRouter::isHardwareBackend(m_hwdecActive)
                                ? static_cast<int>(dp.activeTier)

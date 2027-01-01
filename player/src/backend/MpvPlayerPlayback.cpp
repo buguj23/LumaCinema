@@ -623,18 +623,18 @@ void MpvPlayerController::setPaused(bool pause) {
         emit playbackStateChanged();
         return;
     }
-    if (m_directHdrActive) {
-        m_directLauncher->setPausedAsync(pause);
-        return;
-    }
-    if (!m_mpv) return;
-    if (pause) {
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
+    if (!tx->isIpcTransport()) {
+        if (pause) {
+            flushProgress();
+        } else if (m_alsaDetachedForPause) {
+            reattachAudioAfterPauseRelease();
+        }
+    } else if (pause) {
         flushProgress();
-    } else if (m_alsaDetachedForPause) {
-        reattachAudioAfterPauseRelease();
     }
-    int flag = pause ? 1 : 0;
-    mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &flag);
+    tx->setPropertyBool("pause", pause);
 }
 
 void MpvPlayerController::replayFromStart() {
@@ -780,27 +780,22 @@ void MpvPlayerController::seekAbsolute(double seconds) {
         emit positionChanged();
         return;
     }
-    if (m_directHdrActive) {
-        m_directLauncher->seekAbsoluteAsync(mpvTarget);
-        m_position = clamped;
-        emit positionChanged();
-        return;
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
+    if (!tx->isIpcTransport()) {
+        clearPreQueuedEntries(true);
     }
-    if (!m_mpv) return;
-    clearPreQueuedEntries(true);
     m_seekTarget = clamped;
-    if (!m_seekPending) {
-        m_seekPending = true;
-        emit seekPendingChanged();
-    } else {
-        emit seekPendingChanged();
-    }
+    m_seekPending = true;
+    emit seekPendingChanged();
     if (m_seekPendingGuardTimer) {
         m_seekPendingGuardTimer->start();
     }
-    const QByteArray sec = QByteArray::number(mpvTarget, 'f', 3);
-    const char *cmd[] = {"seek", sec.constData(), "absolute", nullptr};
-    mpv_command_async(m_mpv, 0, cmd);
+    tx->command({QStringLiteral("seek"), QString::number(mpvTarget, 'f', 3), QStringLiteral("absolute")});
+    if (tx->isIpcTransport()) {
+        m_position = clamped;
+        emit positionChanged();
+    }
 }
 
 void MpvPlayerController::seekRelative(double deltaSeconds) {
@@ -813,17 +808,12 @@ void MpvPlayerController::seekRelative(double deltaSeconds) {
         return;
     }
     m_eofReached = false;
-    if (m_directHdrActive) {
-        m_directLauncher->seekRelativeAsync(deltaSeconds);
-        showOsd(deltaSeconds >= 0 ? QStringLiteral("快进 %1 秒").arg(static_cast<int>(std::round(deltaSeconds)))
-                                  : QStringLiteral("后退 %1 秒").arg(static_cast<int>(std::round(-deltaSeconds))));
-        return;
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
+    if (!tx->isIpcTransport()) {
+        clearPreQueuedEntries(true);
     }
-    if (!m_mpv) return;
-    clearPreQueuedEntries(true);
-    const QByteArray sec = QByteArray::number(deltaSeconds, 'f', 3);
-    const char *cmd[] = {"seek", sec.constData(), "relative", nullptr};
-    mpv_command_async(m_mpv, 0, cmd);
+    tx->command({QStringLiteral("seek"), QString::number(deltaSeconds, 'f', 3), QStringLiteral("relative")});
     showOsd(deltaSeconds >= 0 ? QStringLiteral("快进 %1 秒").arg(static_cast<int>(std::round(deltaSeconds)))
                               : QStringLiteral("后退 %1 秒").arg(static_cast<int>(std::round(-deltaSeconds))));
 }
@@ -837,27 +827,17 @@ void MpvPlayerController::seekFraction(double frac) {
 
 void MpvPlayerController::frameStep() {
     if (deferNativeUnsupported(QStringLiteral("frame step"), [this] { frameStep(); })) return;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("frame-step")});
-        showOsd(QStringLiteral("下一帧"));
-        return;
-    }
-    if (!m_mpv) return;
-    const char *cmd[] = {"frame-step", nullptr};
-    mpv_command_async(m_mpv, 0, cmd);
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
+    tx->command({QStringLiteral("frame-step")});
     showOsd(QStringLiteral("下一帧"));
 }
 
 void MpvPlayerController::frameBackStep() {
     if (deferNativeUnsupported(QStringLiteral("reverse frame step"), [this] { frameBackStep(); })) return;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("frame-back-step")});
-        showOsd(QStringLiteral("上一帧"));
-        return;
-    }
-    if (!m_mpv) return;
-    const char *cmd[] = {"frame-back-step", nullptr};
-    mpv_command_async(m_mpv, 0, cmd);
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
+    tx->command({QStringLiteral("frame-back-step")});
     showOsd(QStringLiteral("上一帧"));
 }
 
@@ -872,18 +852,12 @@ void MpvPlayerController::setVolume(double vol) {
         if (nativePlaybackSelected()) { m_native->engine->setVolume(vol); m_native->engine->setMuted(m_muted); }
     } else
 #endif
-    if (m_directHdrActive) {
-        m_directLauncher->setVolumeAsync(vol);
+    if (auto *tx = activeTransport(); tx && tx->isAvailable()) {
         if (m_muted && vol > 0.0) {
             m_muted = false;
-            m_directLauncher->setMutedAsync(false);
+            tx->setPropertyBool("mute", false);
         }
-    } else if (m_mpv) {
-        if (m_muted && vol > 0.0) {
-            int unmute = 0;
-            mpv_set_property_async(m_mpv, 0, "mute", MPV_FORMAT_FLAG, &unmute);
-        }
-        mpv_set_property_async(m_mpv, 0, "volume", MPV_FORMAT_DOUBLE, &vol);
+        tx->setPropertyDouble("volume", vol);
     }
     emit audioStateChanged();
     showOsd(QStringLiteral("音量 %1%").arg(static_cast<int>(std::round(vol))));
@@ -897,11 +871,8 @@ void MpvPlayerController::setMuted(bool mute) {
         if (nativePlaybackSelected()) m_native->engine->setMuted(mute);
     } else
 #endif
-    if (m_directHdrActive) {
-        m_directLauncher->setMutedAsync(mute);
-    } else if (m_mpv) {
-        int flag = mute ? 1 : 0;
-        mpv_set_property_async(m_mpv, 0, "mute", MPV_FORMAT_FLAG, &flag);
+    if (auto *tx = activeTransport(); tx && tx->isAvailable()) {
+        tx->setPropertyBool("mute", mute);
     }
     emit audioStateChanged();
     showOsd(mute ? QStringLiteral("已静音") : QStringLiteral("取消静音"));
@@ -914,10 +885,8 @@ void MpvPlayerController::setReplayGainMode(const QString &mode) {
     if (m_replayGainMode == norm) return;
     if (deferNativeUnsupported(QStringLiteral("ReplayGain"), [this, mode] { setReplayGainMode(mode); })) return;
     m_replayGainMode = norm;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("replaygain"), m_replayGainMode});
-    } else if (m_mpv) {
-        mpvSetStringAsync("replaygain", m_replayGainMode);
+    if (auto *tx = activeTransport(); tx && tx->isAvailable()) {
+        tx->setPropertyString("replaygain", m_replayGainMode);
     }
     emit audioStateChanged();
     if (norm == QStringLiteral("track")) showOsd(QStringLiteral("ReplayGain：单曲响度均衡"));
@@ -931,10 +900,8 @@ void MpvPlayerController::setSpeed(double spd) {
     if (qFuzzyCompare(m_speed, spd)) return;
     if (deferNativeUnsupported(QStringLiteral("playback speed"), [this, spd] { setSpeed(spd); })) return;
     m_speed = spd;
-    if (m_directHdrActive) {
-        m_directLauncher->setSpeedAsync(spd);
-    } else if (m_mpv) {
-        mpv_set_property_async(m_mpv, 0, "speed", MPV_FORMAT_DOUBLE, &spd);
+    if (auto *tx = activeTransport(); tx && tx->isAvailable()) {
+        tx->setPropertyDouble("speed", spd);
     }
     emit playbackStateChanged();
     showOsd(QStringLiteral("倍速 %1×").arg(spd, 0, 'g', 3));
@@ -1107,8 +1074,10 @@ void MpvPlayerController::takeScreenshot(const QString &outputPath) {
         }
     }
 
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("screenshot-to-file"), target, QStringLiteral("subtitles")});
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
+    if (tx->isIpcTransport()) {
+        tx->command({QStringLiteral("screenshot-to-file"), target, QStringLiteral("subtitles")});
         showOsd(QStringLiteral("直出窗口截图已保存：%1").arg(QFileInfo(target).fileName()));
         return;
     }
@@ -1212,30 +1181,46 @@ void MpvPlayerController::launchCinemaDirectHdr() {
         }
     }
     p.shaderPreset = m_shaderPreset;
-    const QString effectiveInterp = DirectHdrLauncher::effectiveInterpolationMode(
-        m_interpolationMode, m_rifeAvailable, m_nvofAvailable, m_mvtoolsAvailable,
-        qEnvironmentVariableIntValue("LUMA_DIRECT_HDR_VS_INTERP") == 1);
+    QString effectiveInterp;
+    resolveInterpolationSpec(/*forIpc=*/true, &effectiveInterp, &p.interpScriptFile, nullptr, &p.nvofPluginPath);
     if (effectiveInterp != m_interpolationMode) {
         qInfo().noquote() << "[LumaCinema DirectHDR] interpolation fallback" << m_interpolationMode
                           << "->" << effectiveInterp
                           << "(VapourSynth interp pre-filters entire GOP on seek; opt in via LUMA_DIRECT_HDR_VS_INTERP=1)";
     }
     p.interpolationMode = effectiveInterp;
-    p.interpScriptFile.clear();
-    p.interpColorUserData.clear();
-    if (effectiveInterp == QStringLiteral("rife") && m_rifeAvailable) {
-        p.interpScriptFile = shaderPath(QStringLiteral("luma_rife_interp.vpy"));
-        p.interpColorUserData = buildH273ColorUserData();
-    } else if (effectiveInterp == QStringLiteral("nvof") && m_nvofAvailable) {
-        p.interpScriptFile = shaderPath(QStringLiteral("luma_nvof_interp.vpy"));
-        p.interpColorUserData = buildH273ColorUserData();
-        p.nvofPluginPath = resolveNvofPluginPath();
-    } else if (effectiveInterp == QStringLiteral("mvtools") && m_mvtoolsAvailable) {
-        p.interpScriptFile = shaderPath(QStringLiteral("luma_mvtools_interp.vpy"));
-        p.interpColorUserData = buildH273ColorUserData();
-    }
+    p.interpColorUserData = p.interpScriptFile.isEmpty() ? QString() : buildH273ColorUserData();
     // Use REAL hardware VkPhysicalDeviceShaderIntegerDotProductFeatures probe (ZERO blind guessing!)
     p.presetShaderFiles = resolvePresetShaderPaths(m_vulkan && m_vulkan->dp4aSupported());
+    p.embedMode = resolveDirectEmbedMode();
+    if (p.embedMode == DirectEmbedMode::X11Wid && m_x11ChildWindow) {
+        QQuickWindow *win = m_viewportItem ? m_viewportItem->window() : nullptr;
+        if (win && m_x11ChildWindow->ensureCreated(win)) {
+            p.embedWid = m_x11ChildWindow->windowId();
+        } else {
+            p.embedMode = DirectEmbedMode::ExternalWindow;
+        }
+    }
+    p.preferredAudioLangs = m_preferredAudioLang;
+    p.preferredSubLangs = m_preferredSubLang;
+    p.subAutoMode = QStringLiteral("fuzzy");
+    {
+        const bool isRemote = p.mediaPath.contains(QStringLiteral("://"));
+        CacheBudgetRequest cacheReq;
+        if (m_isLiveStream) {
+            cacheReq.profile = MediaCacheProfile::LiveStream;
+        } else if (m_isAudioOnly) {
+            cacheReq.profile = isRemote ? MediaCacheProfile::PureAudioRemote : MediaCacheProfile::PureAudioLocal;
+        } else {
+            cacheReq.profile = isRemote ? MediaCacheProfile::RemoteVideo : MediaCacheProfile::LocalVideo;
+        }
+        cacheReq.userLocalVideoMB = m_localCacheMB;
+        cacheReq.userRemoteVideoMB = m_remoteCacheMB;
+        const CacheBudgetDecision cacheDec = CacheBudgetPolicy::compute(cacheReq);
+        m_lastCacheBudgetMB = cacheDec.demuxerMaxBytesMB;
+        p.demuxerMaxBytes = static_cast<qint64>(cacheDec.demuxerMaxBytesMB) * 1024LL * 1024LL;
+        p.demuxerMaxBackBytes = static_cast<qint64>(cacheDec.demuxerMaxBackBytesMB) * 1024LL * 1024LL;
+    }
     p.volume = m_volume;
     p.muted = m_muted;
     p.replayGainMode = m_replayGainMode;

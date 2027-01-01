@@ -21,7 +21,7 @@ Item {
     readonly property bool moreMenuOpen: controlBar.moreMenuOpen
     readonly property bool chromeHovered: windowHover.hovered && (topBarHovered || controlBar.barHovered)
     property var targetWindow: null
-    readonly property bool chromePinned: !Player.hasMedia || Player.paused || Player.isAudioOnly || Player.directHdrActive
+    readonly property bool chromePinned: !Player.hasMedia || Player.paused || Player.isAudioOnly || Player.externalDirectWindowActive
                                        || activeDrawer !== "" || contextMenuOpen || controlBar.moreMenuOpen || chromeHovered
     readonly property bool effectiveChromeVisible: chromePinned || chromeVisible
     readonly property int topSafeMargin: effectiveChromeVisible ? 56 : 16
@@ -83,7 +83,7 @@ Item {
     }
 
     function showSeekHud(deltaSec) {
-        if (!Player.hasMedia || Player.isAudioOnly || Player.directHdrActive) return
+        if (!Player.hasMedia || Player.isAudioOnly || Player.externalDirectWindowActive) return
         var absSec = Math.max(1, Math.round(Math.abs(deltaSec)))
         seekFlashHud.forward = (deltaSec >= 0)
         seekFlashHud.labelText = (deltaSec >= 0 ? "+" : "-") + absSec + " 秒"
@@ -112,7 +112,7 @@ Item {
     readonly property bool nextEpCountdownActive: Player.hasMedia
                                                   && !Player.isAudioOnly
                                                   && !Player.isLiveStream
-                                                  && !Player.directHdrActive
+                                                  && !Player.externalDirectWindowActive
                                                   && Player.hasNextInQueue
                                                   && Player.autoPlayNext
                                                   && Player.duration > 40
@@ -254,7 +254,7 @@ Item {
             var minWatch = (dur > 0) ? Math.min(30.0, dur * 0.5) : 30.0
             var willAutoPlayNext = Player.hasNextInQueue && Player.autoPlayNext
                                    && playerRoot.nextEpDismissedForPath !== path
-            if (!Player.isLiveStream && !Player.isAudioOnly && !Player.directHdrActive &&
+            if (!Player.isLiveStream && !Player.isAudioOnly && !Player.externalDirectWindowActive &&
                 !willAutoPlayNext && !playerRoot.nextEpCountdownActive &&
                 playerRoot.watchedSeconds >= minWatch &&
                 path && path.length > 0 &&
@@ -304,16 +304,17 @@ Item {
         interval: 220
         repeat: false
         onTriggered: {
-            if (Player.hasMedia && !Player.directHdrActive) {
+            if (Player.hasMedia && !Player.externalDirectWindowActive) {
                 Player.togglePause()
             }
         }
     }
 
-    // Pure theater black (100% immune to Light Mode)
+    // Pure theater black (100% immune to Light Mode), punched out transparently when
+    // an in-window Wayland subsurface or X11 child window hosts stock mpv.
     Rectangle {
         anchors.fill: parent
-        color: Theme.theaterBg
+        color: Player.videoHoleActive ? "transparent" : Theme.theaterBg
     }
 
     // =========================================================================
@@ -564,9 +565,10 @@ Item {
         Loader {
             id: videoLoader
             anchors.fill: parent
-            active: Player.engineActive && !Player.directHdrActive
+            active: Player.engineActive && !Player.externalDirectWindowActive
             sourceComponent: VideoViewportItem {
                 id: viewport
+                videoHoleMode: Player.videoHoleActive
                 postEnabled: Player.hasMedia && !Player.directHdrActive && Player.postShaderNeeded
                 abSplitEnabled: Player.abSplitEnabled
                 abSplitPos: Player.abSplitPos
@@ -596,7 +598,7 @@ Item {
             z: 5
             anchors.fill: parent
             hoverEnabled: true
-            cursorShape: (!playerRoot.effectiveChromeVisible && Player.hasMedia && !Player.paused && !Player.isAudioOnly && !Player.directHdrActive)
+            cursorShape: (!playerRoot.effectiveChromeVisible && Player.hasMedia && !Player.paused && !Player.isAudioOnly && !Player.externalDirectWindowActive)
                          ? Qt.BlankCursor : Qt.ArrowCursor
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             onPositionChanged: playerRoot.pokeChrome()
@@ -641,13 +643,13 @@ Item {
             }
         }
 
-        // P0 FIX (#2): Empty / Direct-HDR Notice at z: 18 ABOVE stageMouseArea (z: 5)!
+        // P0 FIX (#2): Empty / External Direct-HDR Notice at z: 18 ABOVE stageMouseArea (z: 5)!
         Item {
             z: 18
             anchors.centerIn: parent
             width: Math.min(460, parent.width - 48)
             height: 214
-            visible: !Player.hasMedia || Player.directHdrActive
+            visible: !Player.hasMedia || Player.externalDirectWindowActive
 
             GlassIsland {
                 anchors.fill: parent
@@ -660,7 +662,7 @@ Item {
 
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: Player.directHdrActive
+                        text: Player.externalDirectWindowActive
                               ? (Desktop.isWayland ? "Cinema Direct HDR 已接管" : "Vulkan 独立直出已接管")
                               : "LumaCinema 影院引擎就绪"
                         color: "#ffffff"
@@ -672,9 +674,9 @@ Item {
                         width: parent.width
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
-                        text: Player.directHdrActive
+                        text: Player.externalDirectWindowActive
                               ? (Desktop.isWayland
-                                 ? "原生 mpv (vo=gpu-next · libplacebo · wp_color_manager_v1) 正在独立窗口零拷贝输出 10-bit HDR 与 Direct Scanout；退出后将自动同步观看进度。"
+                                 ? "原生 mpv (vo=gpu-next · libplacebo · wp_color_manager_v1) 正在独立窗口输出 10-bit HDR；退出后将自动同步观看进度。"
                                  : "原生 mpv (vo=gpu-next · libplacebo · Vulkan) 正在独立窗口以独立渲染管线播放；退出后将自动同步观看进度。")
                               : "拖放本地视频、无损音频或外挂字幕 (.srt/.ass/.sup) 到窗口，或点击下方打开影片；支持 HDR 观感、真实前后 A/B 分屏与实时亮度示波器。"
                         color: "#c5cbd6"
@@ -685,14 +687,14 @@ Item {
                         anchors.horizontalCenter: parent.horizontalCenter
                         spacing: 10
                         IconButton {
-                            visible: !Player.directHdrActive
+                            visible: !Player.externalDirectWindowActive
                             iconName: "plus"
                             label: "打开本地影片"
                             accentFilled: true
                             onClicked: playerRoot.openFileRequested()
                         }
                         IconButton {
-                            visible: Player.directHdrActive
+                            visible: Player.externalDirectWindowActive
                             iconName: "close"
                             label: "返回内嵌窗口"
                             accentFilled: true
@@ -707,7 +709,7 @@ Item {
         Item {
             id: abOverlay
             anchors.fill: parent
-            visible: Player.hasMedia && Player.abSplitEnabled && !Player.directHdrActive
+            visible: Player.hasMedia && Player.abSplitEnabled && !Player.externalDirectWindowActive
             z: 20
 
             readonly property real videoLeftPx: Player.videoRect.x * width
@@ -801,7 +803,7 @@ Item {
         Rectangle {
             id: fcLegendPill
             z: 22
-            visible: Player.hasMedia && Player.hdrAnalysisMode === 1 && !Player.directHdrActive && !Player.isAudioOnly
+            visible: Player.hasMedia && Player.hdrAnalysisMode === 1 && !Player.externalDirectWindowActive && !Player.isAudioOnly
             readonly property real targetTopY: Math.max(
                 Player.osdText.length > 0 ? (playerRoot.topSafeMargin + 44) : playerRoot.topSafeMargin,
                 abLoopPill.visible ? (abLoopPill.y + abLoopPill.height + 8)
@@ -935,7 +937,7 @@ Item {
             id: aspectGuideOverlay
             z: 22
             anchors.fill: parent
-            visible: playerRoot.showStatsOverlay && playerRoot.activeAspectGuide !== "off" && !Player.isAudioOnly && !Player.directHdrActive
+            visible: playerRoot.showStatsOverlay && playerRoot.activeAspectGuide !== "off" && !Player.isAudioOnly && !Player.externalDirectWindowActive
             readonly property real targetAspect: playerRoot.activeAspectGuide === "2.39" ? 2.39
                                                : (playerRoot.activeAspectGuide === "1.85" ? 1.85 : (4.0 / 3.0))
             readonly property real stageAspect: height > 0 ? (width / height) : 1.777
@@ -986,7 +988,7 @@ Item {
                                        && Player.paused
                                        && !Player.isLiveStream
                                        && !Player.isAudioOnly
-                                       && !Player.directHdrActive
+                                       && !Player.externalDirectWindowActive
                                        && Player.duration > 30
                                        && playerRoot.activeDrawer === ""
                                        && !playerRoot.ticketCueVisible
@@ -1037,7 +1039,7 @@ Item {
         // P1-9: Centered Fatal Playback / Stream 404 Error Overlay with Reconnect action (when no video frame is active)
         Item {
             z: 43
-            visible: Player.lastError.length > 0 && !Player.hasVideoFrame && !Player.isAudioOnly && !Player.directHdrActive
+            visible: Player.lastError.length > 0 && !Player.hasVideoFrame && !Player.isAudioOnly && !Player.externalDirectWindowActive
             anchors.centerIn: parent
             width: Math.min(480, parent.width - 48)
             height: fatalErrCol.implicitHeight + 40
@@ -1297,7 +1299,7 @@ Item {
         // End-of-Playback Replay + Forge Ticket Pill
         Row {
             z: 28
-            visible: Player.hasMedia && Player.eofReached && !Player.isLiveStream && !Player.directHdrActive
+            visible: Player.hasMedia && Player.eofReached && !Player.isLiveStream && !Player.externalDirectWindowActive
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom; anchors.bottomMargin: playerRoot.bottomSafeMargin + 8
             spacing: 10
@@ -1429,7 +1431,7 @@ Item {
     // Hoisted Non-fatal Playback Error Banner (z: 52 above topBar so it is NEVER occluded!)
     Rectangle {
         z: 52
-        visible: Player.lastError.length > 0 && (Player.hasVideoFrame || Player.isAudioOnly || Player.directHdrActive)
+        visible: Player.lastError.length > 0 && (Player.hasVideoFrame || Player.isAudioOnly || Player.externalDirectWindowActive)
         anchors.top: parent.top
         anchors.topMargin: playerRoot.topSafeMargin + 6
         anchors.horizontalCenter: parent.horizontalCenter

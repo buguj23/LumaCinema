@@ -258,8 +258,15 @@ add_library(luma-core STATIC
     src/display/HeadlessDisplayAdapter.cpp
     src/display/X11DisplayAdapter.hpp
     src/display/X11DisplayAdapter.cpp
+    src/display/X11VideoChildWindow.hpp
+    src/display/X11VideoChildWindow.cpp
     src/display/WaylandDisplayAdapter.hpp
     src/display/WaylandDisplayAdapter.cpp
+    src/backend/IMpvTransport.hpp
+    src/backend/MpvIpcTransport.hpp
+    src/backend/MpvIpcTransport.cpp
+    src/backend/MpvOpenGlFallbackAdapter.hpp
+    src/backend/MpvOpenGlFallbackAdapter.cpp
     ${LUMA_WL_PROTO_SRCS}
     src/video/IVideoEngine.hpp
     src/video/DecodePolicyEngine.hpp
@@ -380,6 +387,13 @@ set(LUMA_VULKAN_RING_SRCS
     src/gpu/VulkanRingEgl.cpp
 )
 
+set(LUMA_DIRECT_HDR_SRCS
+    src/backend/DirectHdrLauncher.hpp
+    src/backend/DirectHdrLauncher.cpp
+    src/backend/MpvIpcBackendAdapter.hpp
+    src/backend/MpvIpcBackendAdapter.cpp
+)
+
 set(LUMA_MPV_CONTROLLER_SRCS
     src/backend/MpvPlayerController.hpp
     src/backend/MpvPlayerController.cpp
@@ -409,8 +423,7 @@ qt_add_executable(luma-cinema
     src/gpu/VulkanTelemetry.cpp
     ${LUMA_VULKAN_RING_SRCS}
     ${LUMA_VIDEO_VIEWPORT_SRCS}
-    src/backend/DirectHdrLauncher.hpp
-    src/backend/DirectHdrLauncher.cpp
+    ${LUMA_DIRECT_HDR_SRCS}
     ${LUMA_MPV_CONTROLLER_SRCS}
     src/ui/RhineArchiveItem.hpp
     src/ui/RhineArchivePrivate.hpp
@@ -740,8 +753,7 @@ if(BUILD_TESTING)
         src/core/DesktopBridge.cpp
         src/core/DisplayColorProbe.hpp
         src/core/DisplayColorProbe.cpp
-        src/backend/DirectHdrLauncher.hpp
-        src/backend/DirectHdrLauncher.cpp
+        ${LUMA_DIRECT_HDR_SRCS}
         ${LUMA_HUB_CLIENT_SRCS}
         src/gpu/VulkanTelemetry.hpp
         src/gpu/VulkanTelemetry.cpp
@@ -768,8 +780,7 @@ if(BUILD_TESTING)
         src/gpu/VulkanTelemetry.cpp
         ${LUMA_VULKAN_RING_SRCS}
         ${LUMA_VIDEO_VIEWPORT_SRCS}
-        src/backend/DirectHdrLauncher.hpp
-        src/backend/DirectHdrLauncher.cpp
+        ${LUMA_DIRECT_HDR_SRCS}
         ${LUMA_MPV_CONTROLLER_SRCS}
         src/audio/PipeWireController.hpp
         src/audio/PipeWireController.cpp

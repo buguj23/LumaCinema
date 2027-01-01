@@ -120,17 +120,29 @@ class VideoViewportItem : public QQuickItem, public IVideoSurfaceHost {
     Q_PROPERTY(QString interopSyncMode READ interopSyncMode NOTIFY statsChanged)
     Q_PROPERTY(int fboCopiesPerFrame READ fboCopiesPerFrame NOTIFY statsChanged)
     Q_PROPERTY(int offscreenOverlayPasses READ offscreenOverlayPasses WRITE setOffscreenOverlayPasses NOTIFY offscreenOverlayPassesChanged)
+    Q_PROPERTY(bool videoHoleMode READ videoHoleMode WRITE setVideoHoleMode NOTIFY videoHoleModeChanged)
 
 public:
+    using VideoHoleGeometryCallback = std::function<void(const QRectF &windowRect, qreal dpr, bool visible)>;
+
     explicit VideoViewportItem(QQuickItem *parent = nullptr);
     ~VideoViewportItem() override;
 
     // IVideoSurfaceHost
-    SurfaceHostKind hostKind() const override { return SurfaceHostKind::UnifiedSceneGraph; }
-    bool isReady() const override { return m_renderReady; }
+    SurfaceHostKind hostKind() const override { return m_hostKind; }
+    bool isReady() const override { return m_videoHoleMode || m_renderReady; }
     void requestFrameUpdate() override;
     void setPostParams(const VideoPostParams &params) override;
     SurfaceHostStats stats() const override;
+
+    // Transparent video-hole mode (WaylandSubsurface / X11 --wid)
+    bool videoHoleMode() const { return m_videoHoleMode; }
+    void setVideoHoleMode(bool enabled);
+    void setHostKind(SurfaceHostKind kind);
+    void setVideoHoleGeometryCallback(VideoHoleGeometryCallback cb);
+    QRectF currentWindowGeometry() const;
+    qreal currentDevicePixelRatio() const;
+    void syncVideoHoleGeometry();
 
     // Decoupled C++ engine hooks (zero circular dependency on MpvPlayerController)
     void attachMpvHandle(mpv_handle *mpv);
@@ -185,6 +197,8 @@ signals:
     void statsChanged();
     void lowVramWarningChanged(const QString &warning);
     void frameReady();
+    void videoHoleModeChanged();
+    void videoHoleGeometryChanged(const QRectF &windowRect, qreal devicePixelRatio, bool visible);
 
 public slots:
     void onMpvUpdateRequested();
@@ -192,15 +206,22 @@ public slots:
 
 protected:
     QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
+    void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
+    void itemChange(ItemChange change, const ItemChangeData &value) override;
     void releaseResources() override;
 
 private:
     std::shared_ptr<VideoRenderBridge> m_bridge;
     VideoPostParams m_postParams;
+    SurfaceHostKind m_hostKind = SurfaceHostKind::UnifiedSceneGraph;
+    bool m_videoHoleMode = false;
     int m_offscreenOverlayPasses = 0;
     bool m_renderReady = false;
     QMetaObject::Connection m_windowSgErrorConn;
+    QMetaObject::Connection m_windowScreenConn;
+    QMetaObject::Connection m_windowVisConn;
     std::function<void(bool)> m_mpvContextReadyCallback;
+    VideoHoleGeometryCallback m_videoHoleGeometryCallback;
 };
 
 } // namespace luma

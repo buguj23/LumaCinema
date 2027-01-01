@@ -80,10 +80,10 @@ void MpvPlayerController::selectAudioDevice(const QString &deviceName) {
         if (nativePlaybackSelected()) m_native->engine->setAudioTarget(norm.startsWith(QLatin1String("pipewire/")) ? norm.mid(9) : norm);
     } else
 #endif
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-device"), mpvDev});
-    } else if (m_mpv && !m_pipewire) {
-        mpvSetStringAsync("audio-device", mpvDev);
+    if (auto *tx = activeTransport()) {
+        if (tx->isIpcTransport() || !m_pipewire) {
+            tx->setPropertyString(QStringLiteral("audio-device"), mpvDev);
+        }
     }
     m_alsaDetachedForPause = false;
     applyPipeWireAudioConfig();
@@ -109,7 +109,8 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
         m_lastDspCompile = m_pipewire->compileCurrentDsp();
         return;
     }
-    if (!hasMedia() && !m_mpv && !m_directHdrActive) {
+    IMpvTransport *tx = activeTransport();
+    if (!hasMedia() && !tx) {
         m_lastAudioRoute = m_pipewire->planCurrentRoute();
         return;
     }
@@ -124,7 +125,7 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
     syncIn.videoFps = m_mediaInfo.value(QStringLiteral("fps")).toDouble();
     syncIn.displaySyncRequested = (m_interpolationMode == QStringLiteral("oversample"));
     syncIn.vsInterpolationActive = isVsInterpolationActive();
-    syncIn.directScanoutActive = fp.zeroCopyScanout || m_directHdrActive;
+    syncIn.directScanoutActive = fp.zeroCopyScanout || (tx && tx->isIpcTransport());
     syncIn.isAudioOnly = m_isAudioOnly;
 
     const double extDspMs = m_pipewire->camillaDspActive() ? m_pipewire->camillaDspLatencyMs() : 0.0;
@@ -137,54 +138,53 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
     const QString resampStr = m_lastAudioRoute.bypassDsp ? QString() : m_lastDspCompile.mpvResamplerOpts;
     const QString devStr = m_lastAudioRoute.mpvAudioDevice;
 
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-spdif"), spdifStr});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-device"), devStr});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("af"), afStr});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-swresample-o"), resampStr});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-sync"), m_lastSyncDecision.mpvVideoSync});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("audio-delay"), m_lastSyncDecision.effectiveAudioDelaySec()});
-        return;
-    }
-    if (!m_mpv) return;
+    if (!tx) return;
 
-    mpvSetStringAsync("audio-spdif", spdifStr);
-    mpvSetStringAsync("af", afStr);
-    mpvSetStringAsync("audio-exclusive", m_lastAudioRoute.mpvAudioExclusive ? "yes" : "no");
-    mpvSetStringAsync("gapless-audio", m_lastSyncDecision.gaplessActive ? "yes" : "weak");
-    if (!m_alsaDetachedForPause || !m_paused) {
+    tx->setPropertyString(QStringLiteral("audio-spdif"), spdifStr);
+    tx->setPropertyString(QStringLiteral("af"), afStr);
+    tx->setPropertyString(QStringLiteral("audio-exclusive"), m_lastAudioRoute.mpvAudioExclusive ? QStringLiteral("yes") : QStringLiteral("no"));
+    tx->setPropertyString(QStringLiteral("gapless-audio"), m_lastSyncDecision.gaplessActive ? QStringLiteral("yes") : QStringLiteral("weak"));
+    if (!m_alsaDetachedForPause || !paused()) {
         const QString plannedAo = m_lastAudioRoute.mpvAo;
         if (!plannedAo.isEmpty() && plannedAo != m_appliedMpvAo) {
             const QString prevAo = m_appliedMpvAo;
             m_appliedMpvAo = plannedAo;
-            mpvSetStringAsync("ao", plannedAo, [this, plannedAo, prevAo](int err) {
-                if (err < 0 && m_appliedMpvAo == plannedAo) {
-                    m_appliedMpvAo = prevAo;
-                }
-            });
+            if (tx->isIpcTransport()) {
+                tx->setPropertyString(QStringLiteral("ao"), plannedAo);
+            } else {
+                mpvSetStringAsync("ao", plannedAo, [this, plannedAo, prevAo](int err) {
+                    if (err < 0 && m_appliedMpvAo == plannedAo) {
+                        m_appliedMpvAo = prevAo;
+                    }
+                });
+            }
         }
         if (!devStr.isEmpty()) {
-            mpvSetStringAsync("audio-device", devStr);
+            tx->setPropertyString(QStringLiteral("audio-device"), devStr);
         }
     }
 
     // Enforce Atomic Bypass Invariants on Bit-Perfect / Passthrough / DSD
     if (m_lastAudioRoute.lockUnityVolume) {
-        double unity = 100.0;
-        mpv_set_property_async(m_mpv, 0, "volume", MPV_FORMAT_DOUBLE, &unity);
-        mpvSetStringAsync("replaygain", "no");
+        tx->setPropertyDouble(QStringLiteral("volume"), 100.0);
+        tx->setPropertyString(QStringLiteral("replaygain"), QStringLiteral("no"));
     }
     if (m_lastAudioRoute.lockSpeedUnity) {
-        double spd1 = 1.0;
-        mpv_set_property_async(m_mpv, 0, "speed", MPV_FORMAT_DOUBLE, &spd1);
+        tx->setPropertyDouble(QStringLiteral("speed"), 1.0);
     }
-    if (m_lastAudioRoute.forbidDisplayResample) {
-        mpvSetStringAsync("video-sync", m_lastSyncDecision.mpvVideoSync);
-        mpvSetStringAsync("interpolation", "no");
+    if (m_lastAudioRoute.forbidDisplayResample || tx->isIpcTransport()) {
+        tx->setPropertyString(QStringLiteral("video-sync"), m_lastSyncDecision.mpvVideoSync);
+        if (m_lastAudioRoute.forbidDisplayResample) {
+            tx->setPropertyBool(QStringLiteral("interpolation"), false);
+        }
     }
-    if (std::abs(m_lastSyncDecision.effectiveAudioDelaySec() - m_audioDelay) > 0.001) {
-        double effDelay = m_lastSyncDecision.effectiveAudioDelaySec();
-        mpv_set_property_async(m_mpv, 0, "audio-delay", MPV_FORMAT_DOUBLE, &effDelay);
+    if (tx->isIpcTransport() || std::abs(m_lastSyncDecision.effectiveAudioDelaySec() - m_audioDelay) > 0.001) {
+        tx->setPropertyDouble(QStringLiteral("audio-delay"), m_lastSyncDecision.effectiveAudioDelaySec());
+    }
+
+    if (tx->isIpcTransport()) {
+        tx->setPropertyString(QStringLiteral("audio-swresample-o"), resampStr);
+        return;
     }
 
     const QByteArray rs = resampStr.toUtf8();

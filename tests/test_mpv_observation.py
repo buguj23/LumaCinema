@@ -73,7 +73,7 @@ class MpvObservationTest(unittest.TestCase):
         header = (ROOT / "player/src/backend/MpvIpcProtocol.hpp").read_text(encoding="utf-8")
         property_block = header.split("properties[] = {", 1)[1].split("};", 1)[0]
         properties = re.findall(r'"([^"]+)"', property_block)
-        self.assertEqual(len(properties), 25)
+        self.assertEqual(len(properties), 36)
         self.assertEqual(len(set(properties)), len(properties))
         with tempfile.TemporaryDirectory(prefix="luma_mpv_events_") as temporary:
             directory = Path(temporary)

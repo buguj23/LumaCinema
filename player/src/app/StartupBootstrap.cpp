@@ -177,6 +177,7 @@ void configureOpenGlSurfaceFormat() {
         glFmt.setRenderableType(QSurfaceFormat::OpenGL);
         glFmt.setVersion(4, 5);
         glFmt.setProfile(QSurfaceFormat::CompatibilityProfile);
+        glFmt.setAlphaBufferSize(8);
         QSurfaceFormat::setDefaultFormat(glFmt);
     }
 }
@@ -530,6 +531,12 @@ void configureMainWindowGraphics(QQuickWindow *win,
                                  std::shared_ptr<NativeVulkanContext> &nativeVulkanContext,
                                  MpvPlayerController &player,
                                  VulkanTelemetry &vulkan) {
+    // Enable root window alpha so the transparent video-hole cutout cleanly
+    // reveals the underlying Wayland subsurface / X11 child window without an
+    // opaque Qt background clear.
+    if (win) {
+        win->setColor(Qt::transparent);
+    }
     if (rhiPlan.choice == RhiChoice::Vulkan) {
         QQuickGraphicsConfiguration gfxCfg = win->graphicsConfiguration();
         QByteArrayList exts = gfxCfg.deviceExtensions();
