@@ -58,7 +58,8 @@ bool MpvPlayerController::supportsVulkanDirectSurface() const {
     return m_directHdrActive && supportsLibplacebo();
 }
 bool MpvPlayerController::nativeTransitionPending() const {
-    return m_native && (m_native->pendingNative || m_native->pendingMpv || m_native->startingMpv);
+    return m_native && (m_native->pendingNative || m_native->pendingMpv || m_native->startingMpv
+                        || m_native->restoringFallbackTracks);
 }
 bool MpvPlayerController::nativeVideoEngineActive() const {
     return nativePlaybackSelected() && m_native->bridge->renderReady();
@@ -246,6 +247,7 @@ bool MpvPlayerController::tryNativePlayback(const PlaybackSession::Request &requ
     m_native->fallbackRetryUsed = false;
     m_native->fallbackReason.clear();
     m_native->activeFallbackEntry = -1;
+    m_native->restoringFallbackTracks = false;
     m_native->suppressMpv = true;
     m_paused = paused;
     m_native->deadline.start();
@@ -278,6 +280,7 @@ void MpvPlayerController::cancelNativePlayback() {
     m_native->pendingMpv.reset();
     m_native->actions.clear();
     m_native->startingMpv = false;
+    m_native->restoringFallbackTracks = false;
     m_native->startSeen = false;
     m_native->activeFallbackEntry = -1;
     m_native->fallbackReason.clear();
@@ -320,6 +323,7 @@ void MpvPlayerController::requestNativeFallback(const QString &reason) {
     m_native->pendingMpv = request;
     m_native->generation = m_session.generation();
     m_native->activeFallbackEntry = -1;
+    m_native->restoringFallbackTracks = false;
     m_native->suppressMpv = true;
     if (m_native->fallbackReason.isEmpty()) m_native->fallbackReason = reason.left(512);
     m_native->fallbackPosition = request.resumeSec;
@@ -396,6 +400,11 @@ bool MpvPlayerController::filterNativeMpvEvent(const mpv_event &event) {
         }
         return true;
     }
+    if ((event.event_id == MPV_EVENT_GET_PROPERTY_REPLY
+         || event.event_id == MPV_EVENT_SET_PROPERTY_REPLY)
+        && event.reply_userdata < (uint64_t{1} << 62)) {
+        return false;
+    }
     if (!m_native->suppressMpv) return false;
     if (!m_native->startingMpv) {
         if (m_native->activeFallbackEntry <= 0) return true;
@@ -467,43 +476,80 @@ void MpvPlayerController::nativeFallbackFileLoaded() {
     int mute = m_muted ? 1 : 0;
     mpv_set_property_async(m_mpv, 0, "mute", MPV_FORMAT_FLAG, &mute);
     mpv_set_property_async(m_mpv, 0, "volume", MPV_FORMAT_DOUBLE, &m_volume);
-    if (m_native->fallbackAudio != -2) {
-        const int trackId = mpvTrackIdForNativeStream(m_audioTracks, m_native->fallbackAudio);
-        const QByteArray id = trackId > 0 ? QByteArray::number(trackId) : QByteArray("no");
-        mpv_set_property_string(m_mpv, "aid", id.constData());
-    }
-    if (m_native->fallbackSubtitle != -2) {
-        const int trackId = mpvTrackIdForNativeStream(m_subtitleTracks, m_native->fallbackSubtitle);
-        const QByteArray id = trackId > 0 ? QByteArray::number(trackId) : QByteArray("no");
-        mpv_set_property_string(m_mpv, "sid", id.constData());
-    }
-    if (m_native->desiredPaused) {
-        m_native->pauseAfterFallbackSeek = true;
-        const QByteArray start = QByteArray::number(m_native->fallbackPosition, 'f', 6);
-        const char *seek[] = {"seek", start.constData(), "absolute+exact", nullptr};
-        mpv_command_async(m_mpv, 0, seek);
-    }
-    m_seekPending = false;
-    emit seekPendingChanged();
-    auto actions = std::move(m_native->actions);
-    m_native->actions.clear();
     const auto generation = m_session.generation();
-    for (auto &action : actions) {
-        if (generation != m_session.generation()) break;
-        action.execute();
-    }
-    QTimer::singleShot(0, this, [this, generation] {
-        if (!m_native || generation != m_session.generation() || m_native->selected
-            || m_native->pendingMpv || m_native->startingMpv) return;
-        m_native->suppressMpv = false;
-        m_native->startSeen = false;
-        m_native->playlistEntry = -1;
-        m_native->activeFallbackEntry = -1;
+    const int fallbackAudio = m_native->fallbackAudio;
+    const int fallbackSubtitle = m_native->fallbackSubtitle;
+    m_native->fallbackAudio = -2;
+    m_native->fallbackSubtitle = -2;
+
+    auto finishFallback = [this, generation, fallbackAudio, fallbackSubtitle]() {
+        if (!m_mpv || !m_native || generation != m_session.generation() || m_native->selected) return;
+        m_native->restoringFallbackTracks = false;
+        if (fallbackAudio != -2) {
+            const int trackId = mpvTrackIdForNativeStream(m_audioTracks, fallbackAudio);
+            const QByteArray id = trackId > 0 ? QByteArray::number(trackId) : QByteArray("no");
+            m_activeAudioTrack = std::max(0, trackId);
+            mpvSetStringAsync("aid", id);
+        }
+        if (fallbackSubtitle != -2) {
+            const int trackId = mpvTrackIdForNativeStream(m_subtitleTracks, fallbackSubtitle);
+            const QByteArray id = trackId > 0 ? QByteArray::number(trackId) : QByteArray("no");
+            m_activeSubtitleTrack = std::max(0, trackId);
+            mpvSetStringAsync("sid", id);
+        }
+        if (fallbackAudio != -2 || fallbackSubtitle != -2) {
+            emit tracksChanged();
+        }
+        if (m_native->desiredPaused) {
+            m_native->pauseAfterFallbackSeek = true;
+            const QByteArray start = QByteArray::number(m_native->fallbackPosition, 'f', 6);
+            const char *seek[] = {"seek", start.constData(), "absolute+exact", nullptr};
+            mpv_command_async(m_mpv, 0, seek);
+        }
+        m_seekPending = false;
+        emit seekPendingChanged();
+        auto actions = std::move(m_native->actions);
+        m_native->actions.clear();
+        for (auto &action : actions) {
+            if (generation != m_session.generation()) break;
+            action.execute();
+        }
+        QTimer::singleShot(0, this, [this, generation] {
+            if (!m_native || generation != m_session.generation() || m_native->selected
+                || m_native->pendingMpv || m_native->startingMpv
+                || m_native->restoringFallbackTracks) return;
+            m_native->suppressMpv = false;
+            m_native->startSeen = false;
+            m_native->playlistEntry = -1;
+            m_native->activeFallbackEntry = -1;
+            emit nativeVideoEngineChanged();
+            emit backendChanged();
+        });
         emit nativeVideoEngineChanged();
         emit backendChanged();
-    });
-    emit nativeVideoEngineChanged();
-    emit backendChanged();
+    };
+
+    const bool needsTrackList = (fallbackAudio != -2 && m_audioTracks.isEmpty())
+                             || (fallbackSubtitle != -2 && m_subtitleTracks.isEmpty());
+    if (needsTrackList) {
+        m_native->restoringFallbackTracks = true;
+        emit nativeVideoEngineChanged();
+        mpvGetAsync("track-list", MPV_FORMAT_NODE,
+                    [this, generation, finishFallback](int err, const QVariant &val) {
+                        if (!m_mpv || !m_native || generation != m_session.generation()
+                            || m_native->selected) return;
+                        if (err >= 0) {
+                            const QVariantList tracks = val.toList();
+                            if (!tracks.isEmpty()) {
+                                m_rawTrackList = tracks;
+                                rebuildTracksFromCache();
+                            }
+                        }
+                        finishFallback();
+                    });
+    } else {
+        finishFallback();
+    }
 }
 
 void MpvPlayerController::startNativePlayback(PlaybackSession::Request request) {
