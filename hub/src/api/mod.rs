@@ -1,6 +1,6 @@
 use crate::db::{
-    HistoryCursor, HistoryPageRequest, LibraryDb, MAX_LIBRARY_PAGE_LIMIT, MediaCursor,
-    MediaPageRequest, MediaSort, MediaSummary,
+    HistoryCursor, HistoryPageRequest, IptvCursor, IptvListRequest, LibraryDb,
+    MAX_LIBRARY_PAGE_LIMIT, MediaCursor, MediaPageRequest, MediaSort, MediaSummary,
 };
 use crate::scanner;
 use crate::vfs;
@@ -2652,21 +2652,47 @@ async fn dispatch_rpc_value(
             // limit=0 explicitly means count-only (0 rows, exact total), never 10,000 rows!
             let eff_limit = raw_limit.min(MAX_LIBRARY_PAGE_LIMIT);
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let cursor = match (
+                params.get("afterFav").and_then(Value::as_bool),
+                params.get("afterId").and_then(Value::as_i64),
+            ) {
+                (Some(after_fav), Some(after_id)) => Some(IptvCursor {
+                    after_fav,
+                    after_id,
+                }),
+                _ => None,
+            };
+            let include_meta = params
+                .get("includeMeta")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+                && cursor.is_none()
+                && offset == 0;
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || {
-                db_c.list_iptv(group.as_deref(), query.as_deref(), eff_limit, offset)
+                db_c.list_iptv_page(IptvListRequest {
+                    group: group.as_deref(),
+                    query: query.as_deref(),
+                    limit: eff_limit,
+                    offset,
+                    cursor,
+                    include_meta,
+                })
             })
             .await
             {
-                Ok(Ok((channels, groups, total))) => {
-                    let has_more = (offset + channels.len()) < (total.max(0) as usize);
-                    json!({
-                        "ok": true,
-                        "channels": channels,
-                        "groups": groups,
-                        "total": total,
-                        "hasMore": has_more
-                    })
+                Ok(Ok(page)) => {
+                    let mut resp = serde_json::Map::new();
+                    resp.insert("ok".into(), Value::Bool(true));
+                    resp.insert("channels".into(), json!(page.channels));
+                    if let Some(groups) = page.groups {
+                        resp.insert("groups".into(), json!(groups));
+                    }
+                    if let Some(total) = page.total {
+                        resp.insert("total".into(), json!(total));
+                    }
+                    resp.insert("hasMore".into(), Value::Bool(page.has_more));
+                    Value::Object(resp)
                 }
                 Ok(Err(e)) => json!({
                     "ok": false,
@@ -2794,7 +2820,7 @@ async fn dispatch_rpc_value(
             let cid = params.get("id").and_then(Value::as_i64).unwrap_or(0);
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || db_c.toggle_iptv_fav(cid)).await {
-                Ok(Ok(())) => json!({ "ok": true }),
+                Ok(Ok(is_favorite)) => json!({ "ok": true, "isFavorite": is_favorite }),
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
@@ -6413,6 +6439,179 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn api_iptv_keyset_pagination_meta_and_toggle_fav_roundtrip() {
+        let pid = std::process::id();
+        let db_path = std::env::temp_dir().join(format!("luma_api_iptv_keyset_{pid}.db"));
+        let td = std::env::temp_dir().join(format!("luma_api_iptv_keyset_thumbs_{pid}"));
+        let _ = std::fs::remove_file(&db_path);
+        let db = LibraryDb::open(&db_path).unwrap();
+        let mcp = test_mcp_info();
+
+        let m3u = "#EXTM3U x-tvg-url=\"https://epg.example.com/guide.xml\"\n\
+                   #EXTINF:-1 tvg-id=\"ch1\" catchup=\"default\" group-title=\"News\",News 1\n\
+                   http://example.com/1.m3u8\n\
+                   #EXTINF:-1 tvg-id=\"ch2\" catchup=\"shift\" group-title=\"News\",News 2\n\
+                   http://example.com/2.m3u8\n\
+                   #EXTINF:-1 tvg-id=\"ch3\" group-title=\"Sports\",Sports 1\n\
+                   http://example.com/3.m3u8\n\
+                   #EXTINF:-1 tvg-id=\"ch4\" group-title=\"Sports\",Sports 2\n\
+                   http://example.com/4.m3u8\n\
+                   #EXTINF:-1 tvg-id=\"ch5\" group-title=\"Cinema\",Cinema 1\n\
+                   http://example.com/5.m3u8\n";
+        let imp = dispatch_rpc(
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "iptv.import", "params": { "source": m3u } }).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(imp["result"]["imported"], 5);
+
+        // 1. Empty params {} remains backward-compatible and returns groups, total, and full fields
+        let empty_resp = dispatch_rpc(
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "iptv.list", "params": {} }).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(empty_resp["result"]["ok"], true);
+        assert_eq!(empty_resp["result"]["total"], 5);
+        assert_eq!(empty_resp["result"]["hasMore"], false);
+        assert_eq!(
+            empty_resp["result"]["channels"].as_array().unwrap().len(),
+            5
+        );
+        assert!(empty_resp["result"]["groups"].as_array().unwrap().len() >= 4);
+        let ch0 = &empty_resp["result"]["channels"][0];
+        assert_eq!(ch0["tvgId"], "ch1");
+        assert_eq!(ch0["epgUrl"], "https://epg.example.com/guide.xml");
+        assert_eq!(ch0["catchup"], "default");
+
+        // 2. limit=0 count-only call returns 0 channels, exact total, and hasMore=true
+        let count_only = dispatch_rpc(
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "iptv.list", "params": { "limit": 0 } })
+                .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(count_only["result"]["ok"], true);
+        assert_eq!(
+            count_only["result"]["channels"].as_array().unwrap().len(),
+            0
+        );
+        assert_eq!(count_only["result"]["total"], 5);
+        assert_eq!(count_only["result"]["hasMore"], true);
+
+        // 3. iptv.toggle_fav returns new isFavorite boolean state
+        let ch5_id = empty_resp["result"]["channels"][4]["id"].as_i64().unwrap();
+        let fav_on = dispatch_rpc(
+            &json!({ "jsonrpc": "2.0", "id": 4, "method": "iptv.toggle_fav", "params": { "id": ch5_id } }).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(fav_on["result"]["ok"], true);
+        assert_eq!(fav_on["result"]["isFavorite"], true);
+
+        let fav_off = dispatch_rpc(
+            &json!({ "jsonrpc": "2.0", "id": 5, "method": "iptv.toggle_fav", "params": { "id": ch5_id } }).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(fav_off["result"]["ok"], true);
+        assert_eq!(fav_off["result"]["isFavorite"], false);
+
+        // Re-favorite ch5 and ch3 so favorites sit before non-favorites
+        let ch3_id = empty_resp["result"]["channels"][2]["id"].as_i64().unwrap();
+        for cid in [ch5_id, ch3_id] {
+            let r = dispatch_rpc(
+                &json!({ "jsonrpc": "2.0", "id": 6, "method": "iptv.toggle_fav", "params": { "id": cid } }).to_string(),
+                &db,
+                &td,
+                &mcp,
+            )
+            .await;
+            assert_eq!(r["result"]["isFavorite"], true);
+        }
+
+        // 4. Keyset pagination with includeMeta=false on pages > 0 matches full list exactly
+        let mut collected_ids: Vec<i64> = Vec::new();
+        let p0 = dispatch_rpc(
+            &json!({ "jsonrpc": "2.0", "id": 10, "method": "iptv.list", "params": { "limit": 2, "offset": 0, "includeMeta": true } }).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(p0["result"]["total"], 5);
+        assert!(p0["result"]["groups"].is_array());
+        assert_eq!(p0["result"]["hasMore"], true);
+        let p0_chs = p0["result"]["channels"].as_array().unwrap();
+        assert_eq!(p0_chs.len(), 2);
+        for c in p0_chs {
+            collected_ids.push(c["id"].as_i64().unwrap());
+        }
+
+        let mut after_fav = p0_chs.last().unwrap()["isFavorite"].as_bool().unwrap();
+        let mut after_id = p0_chs.last().unwrap()["id"].as_i64().unwrap();
+        assert!(after_fav, "page 0 ends exactly on the last favorite");
+
+        loop {
+            let pn = dispatch_rpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "iptv.list",
+                    "params": { "limit": 2, "afterFav": after_fav, "afterId": after_id, "includeMeta": false }
+                })
+                .to_string(),
+                &db,
+                &td,
+                &mcp,
+            )
+            .await;
+            assert_eq!(pn["result"]["ok"], true);
+            assert!(pn["result"].get("groups").is_none());
+            assert!(pn["result"].get("total").is_none());
+            let chs = pn["result"]["channels"].as_array().unwrap();
+            for c in chs {
+                collected_ids.push(c["id"].as_i64().unwrap());
+            }
+            if !pn["result"]["hasMore"].as_bool().unwrap() {
+                break;
+            }
+            after_fav = chs.last().unwrap()["isFavorite"].as_bool().unwrap();
+            after_id = chs.last().unwrap()["id"].as_i64().unwrap();
+        }
+
+        let full = dispatch_rpc(
+            &json!({ "jsonrpc": "2.0", "id": 12, "method": "iptv.list", "params": { "limit": 50, "offset": 0 } }).to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        let expected_ids: Vec<i64> = full["result"]["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(collected_ids, expected_ids);
+
+        drop(db);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.to_string_lossy()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.to_string_lossy()));
     }
 
     #[tokio::test]
