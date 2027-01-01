@@ -14,7 +14,6 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLocalSocket>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QStandardPaths>
@@ -139,9 +138,19 @@ void recordMpvProbeResult(const QString &found, const QString &diag, DirectHdrLa
 
 DirectHdrLauncher::DirectHdrLauncher(QObject *parent)
     : QObject(parent), m_emitter(std::make_shared<SafeEmitter<DirectHdrLauncher>>(this)) {
-    m_ipcConnectTimer = new QTimer(this);
-    m_ipcConnectTimer->setInterval(120);
-    connect(m_ipcConnectTimer, &QTimer::timeout, this, &DirectHdrLauncher::ensureIpcConnected);
+    m_ipc = new MpvIpcTransport(this);
+    connect(m_ipc, &MpvIpcTransport::connected, this, [this]() {
+        if (!m_ipcConnectedOnce) {
+            m_ipcConnectedOnce = true;
+            emit activeChanged(true);
+            emit pausedChanged(false);
+        }
+    });
+    connect(m_ipc, &MpvIpcTransport::propertyChanged, this, &DirectHdrLauncher::handleIpcPropertyChanged);
+    connect(m_ipc, &MpvIpcTransport::fileLoaded, this, &DirectHdrLauncher::fileLoaded);
+    connect(m_ipc, &MpvIpcTransport::endFile, this, &DirectHdrLauncher::endFile);
+    connect(m_ipc, &MpvIpcTransport::seekStarted, this, &DirectHdrLauncher::seekStarted);
+    connect(m_ipc, &MpvIpcTransport::playbackRestarted, this, &DirectHdrLauncher::playbackRestarted);
 }
 
 DirectHdrLauncher::~DirectHdrLauncher() {
@@ -149,10 +158,36 @@ DirectHdrLauncher::~DirectHdrLauncher() {
     stop(true);
 }
 
+bool DirectHdrLauncher::canUseWaylandSubsurface() const {
+#ifdef Q_OS_UNIX
+    const bool isWayland = !qgetenv("WAYLAND_DISPLAY").isEmpty()
+                           || QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
+    return isWayland && m_waylandAdapter && m_waylandAdapter->isConnected()
+           && m_waylandAdapter->nativeDisplay() && m_waylandAdapter->subcompositor()
+           && m_waylandAdapter->parentSurface();
+#else
+    return false;
+#endif
+}
+
 void DirectHdrLauncher::setWaylandDisplayAdapter(WaylandDisplayAdapter *adapter) {
     m_waylandAdapter = adapter;
     if (m_subsurfaceHost) {
         m_subsurfaceHost->setDisplayAdapter(adapter);
+    }
+}
+
+void DirectHdrLauncher::syncSubsurfaceGeometry(const QRectF &logicalRect, double devicePixelRatio, bool visible) {
+    m_lastViewportRect = logicalRect;
+    m_lastViewportDpr = devicePixelRatio > 0.0 ? devicePixelRatio : 1.0;
+    m_lastViewportVisible = visible;
+    if (!m_subsurfaceHost || !m_subsurfaceHost->isServerRunning()) {
+        return;
+    }
+    if (visible && logicalRect.width() > 0.0 && logicalRect.height() > 0.0) {
+        m_subsurfaceHost->setViewportGeometry(logicalRect, m_lastViewportDpr);
+    } else if (!visible) {
+        m_subsurfaceHost->handleParentWindowHidden();
     }
 }
 
@@ -195,7 +230,7 @@ bool DirectHdrLauncher::writePrivateFile0600(const QString &path, const QByteArr
 #ifdef Q_OS_UNIX
     const QByteArray utf8 = path.toUtf8();
     ::unlink(utf8.constData());
-    const int fd = ::open(utf8.constData(), O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, 0600);
+    const int fd = ::open(utf8.constData(), O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return false;
     qint64 written = 0;
     while (written < data.size()) {
@@ -346,7 +381,9 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     int waylandClientFd = -1;
     bool useWaylandSubsurface = false;
 #ifdef Q_OS_UNIX
-    if (isWayland && m_waylandAdapter && m_waylandAdapter->isConnected()
+    const bool wantsWaylandSubsurface =
+        isWayland && (p.embedMode == DirectEmbedMode::WaylandSubsurface);
+    if (wantsWaylandSubsurface && m_waylandAdapter && m_waylandAdapter->isConnected()
         && m_waylandAdapter->nativeDisplay() && m_waylandAdapter->subcompositor()
         && m_waylandAdapter->parentSurface()) {
         if (!m_subsurfaceHost) {
@@ -363,13 +400,21 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
         if (m_subsurfaceHost->start()) {
             waylandClientFd = m_subsurfaceHost->takeClientSocketFd();
             useWaylandSubsurface = (waylandClientFd >= 0);
+            if (useWaylandSubsurface && m_lastViewportVisible
+                && m_lastViewportRect.width() > 0.0 && m_lastViewportRect.height() > 0.0) {
+                m_subsurfaceHost->setViewportGeometry(m_lastViewportRect, m_lastViewportDpr);
+            }
         }
     }
 #endif
     m_embeddedWaylandSubsurface = useWaylandSubsurface;
+    DirectHdrLaunchParams launchParams = p;
+    if (launchParams.embedMode == DirectEmbedMode::WaylandSubsurface && !useWaylandSubsurface) {
+        launchParams.embedMode = DirectEmbedMode::ExternalWindow;
+    }
 
     const QStringList args = buildLaunchArgs(
-        p, mpvVer, isWayland, effectiveHwdec, m_ipcPath, headerCfgPath, useWaylandSubsurface);
+        launchParams, mpvVer, isWayland, effectiveHwdec, m_ipcPath, headerCfgPath, useWaylandSubsurface);
     if (args.isEmpty()) {
 #ifdef Q_OS_UNIX
         if (waylandClientFd >= 0) {
@@ -385,15 +430,21 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
         return false;
     }
 
+    m_embedMode = launchParams.embedMode;
     m_lastSyncedPos = p.startPosition;
     m_ipcConnectedOnce = false;
     m_paused = false;
+    m_activeVideoOutput.clear();
+    m_estimatedFrameNumber = 0;
+    m_droppedFrames = 0;
     m_proc = new QProcess(this);
     m_proc->setProcessChannelMode(QProcess::SeparateChannels);
 
     connect(m_proc, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
-        m_ipcConnectTimer->stop();
-        resetIpcSocket();
+        m_ipc->disconnectSocket(true);
+        m_activeVideoOutput.clear();
+        m_estimatedFrameNumber = 0;
+        m_droppedFrames = 0;
         if (m_subsurfaceHost) {
             m_subsurfaceHost->teardown();
         }
@@ -445,8 +496,10 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     connect(m_proc, &QProcess::errorOccurred, this, [this, mpvBin](QProcess::ProcessError err) {
         if (err == QProcess::FailedToStart) {
             clearMpvProbeCache();
-            m_ipcConnectTimer->stop();
-            resetIpcSocket();
+            m_ipc->disconnectSocket(true);
+            m_activeVideoOutput.clear();
+            m_estimatedFrameNumber = 0;
+            m_droppedFrames = 0;
             if (m_subsurfaceHost) {
                 m_subsurfaceHost->teardown();
             }
@@ -509,192 +562,150 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     }
 #endif
     m_active = true;
-    m_ipcConnectTimer->start();
+    m_ipc->connectToSocket(m_ipcPath);
     return true;
 }
 
-void DirectHdrLauncher::resetIpcSocket() {
-    m_ipcQueue.clear();
-    m_ipcReadBuf.clear();
-    m_activeVideoOutput.clear();
-    m_estimatedFrameNumber = 0;
-    m_droppedFrames = 0;
-    if (m_ipcSock) {
-        m_ipcSock->disconnect(this);
-        m_ipcSock->abort();
-        m_ipcSock->deleteLater();
-        m_ipcSock = nullptr;
-    }
-}
+void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &propertyName, const QJsonValue &data) {
+    if (!m_active) return;
 
-void DirectHdrLauncher::ensureIpcConnected() {
-    if (!m_active || m_ipcPath.isEmpty()) {
-        m_ipcConnectTimer->stop();
-        return;
-    }
-    if (m_ipcSock && m_ipcSock->state() == QLocalSocket::ConnectedState) {
-        m_ipcConnectTimer->stop();
-        return;
-    }
-    if (!QFileInfo::exists(m_ipcPath)) {
-        return;
-    }
-    if (!m_ipcSock) {
-        m_ipcSock = new QLocalSocket(this);
-        connect(m_ipcSock, &QLocalSocket::connected, this, [this]() {
-            m_ipcConnectTimer->stop();
-            if (!m_ipcConnectedOnce) {
-                m_ipcConnectedOnce = true;
-                emit activeChanged(true);
-                emit pausedChanged(false);
-            }
-            flushIpcQueue();
-            subscribeStateAsync();
-        });
-        connect(m_ipcSock, &QLocalSocket::readyRead, this, &DirectHdrLauncher::onIpcReadyRead);
-        connect(m_ipcSock, &QLocalSocket::disconnected, this, [this]() {
-            m_ipcReadBuf.clear();
-            if (m_active && !m_ipcConnectTimer->isActive()) {
-                m_ipcConnectTimer->start();
-            }
-        });
-    }
-    if (m_ipcSock->state() == QLocalSocket::UnconnectedState) {
-        m_ipcSock->connectToServer(m_ipcPath);
-    }
-}
-
-void DirectHdrLauncher::flushIpcQueue() {
-    if (!m_ipcSock || m_ipcSock->state() != QLocalSocket::ConnectedState) {
-        return;
-    }
-    while (!m_ipcQueue.isEmpty()) {
-        m_ipcSock->write(m_ipcQueue.takeFirst());
-    }
-    m_ipcSock->flush();
-}
-
-void DirectHdrLauncher::onIpcReadyRead() {
-    if (!m_ipcSock || !m_active) return;
-    constexpr qint64 kMaxIpcBuf = 1024 * 1024;
-    m_ipcReadBuf.append(m_ipcSock->readAll());
-    if (m_ipcReadBuf.size() > kMaxIpcBuf) {
-        m_ipcReadBuf.clear();
-        return;
-    }
+    emit propertyChanged(propertyId, propertyName, data);
 
     QVariantMap telemetry;
-    bool gotPos = false;
-    double posVal = -1.0;
-
-    while (true) {
-        const int nl = m_ipcReadBuf.indexOf('\n');
-        if (nl < 0) break;
-        const QByteArray line = m_ipcReadBuf.left(nl).trimmed();
-        m_ipcReadBuf.remove(0, nl + 1);
-        if (line.isEmpty()) continue;
-
-        const QJsonObject obj = QJsonDocument::fromJson(line).object();
-        const int rid = MpvIpcProtocol::propertyId(obj);
-        if (rid == 0) continue;
-        const QJsonValue data = obj.value(QStringLiteral("data"));
-        switch (rid) {
-        case 1:
-            if (data.isDouble()) {
-                posVal = data.toDouble(-1.0);
-                gotPos = (posVal >= 0.0);
-            }
-            break;
-        case 2:
-            if (data.isBool()) {
-                const bool p = data.toBool();
-                if (m_paused != p) {
-                    m_paused = p;
-                    emit pausedChanged(p);
+    switch (propertyId) {
+    case 1:
+        if (data.isDouble()) {
+            const double posVal = data.toDouble(-1.0);
+            if (posVal >= 0.0) {
+                const bool moved = (m_lastSyncedPos < 0.0) || (std::abs(posVal - m_lastSyncedPos) >= 0.05);
+                if (!m_paused || moved) {
+                    m_lastSyncedPos = posVal;
+                    emit positionSynced(posVal, false);
                 }
             }
-            break;
-        case 3:
-            if (data.isDouble()) telemetry[QStringLiteral("duration")] = data.toDouble();
-            break;
-        case 4:
-            if (data.isDouble()) telemetry[QStringLiteral("volume")] = data.toDouble();
-            break;
-        case 5:
-            if (data.isBool()) telemetry[QStringLiteral("muted")] = data.toBool();
-            break;
-        case 6:
-            if (data.isDouble()) telemetry[QStringLiteral("speed")] = data.toDouble();
-            break;
-        case 7:
-            if (data.isBool()) telemetry[QStringLiteral("eofReached")] = data.toBool();
-            break;
-        case 8:
-            if (data.isString()) telemetry[QStringLiteral("outGamma")] = data.toString();
-            break;
-        case 9:
-            if (data.isString()) telemetry[QStringLiteral("outPrimaries")] = data.toString();
-            break;
-        case 10:
-            if (data.isDouble()) telemetry[QStringLiteral("outMaxLuma")] = data.toDouble();
-            break;
-        case 11:
-            if (data.isObject()) telemetry[QStringLiteral("osdDimensions")] = data.toObject().toVariantMap();
-            break;
-        case 12:
-            if (data.isString()) telemetry[QStringLiteral("hwdecCurrent")] = data.toString();
-            break;
-        case 13:
-            if (data.isString()) telemetry[QStringLiteral("videoCodec")] = data.toString();
-            break;
-        case 14:
-            if (data.isDouble()) telemetry[QStringLiteral("width")] = data.toInt();
-            break;
-        case 15:
-            if (data.isDouble()) telemetry[QStringLiteral("height")] = data.toInt();
-            break;
-        case 16:
-            if (data.isString()) telemetry[QStringLiteral("gamma")] = data.toString();
-            break;
-        case 17:
-            if (data.isString()) telemetry[QStringLiteral("primaries")] = data.toString();
-            break;
-        case 18:
-            if (data.isString()) telemetry[QStringLiteral("hwPixelFormat")] = data.toString();
-            break;
-        case 19:
-            if (data.isString()) telemetry[QStringLiteral("pixelFormat")] = data.toString();
-            break;
-        case 20:
-            if (data.isDouble()) telemetry[QStringLiteral("fps")] = data.toDouble();
-            break;
-        case 21:
-            if (data.isDouble()) telemetry[QStringLiteral("videoBitrateKbps")] = data.toDouble() / 1000.0;
-            break;
-        case 22:
-            if (data.isString()) telemetry[QStringLiteral("audioCodec")] = data.toString();
-            break;
-        case 23:
-            m_activeVideoOutput = data.toString();
-            break;
-        case 24:
-            if (data.isDouble()) m_estimatedFrameNumber = static_cast<uint64_t>(std::max<qint64>(0, data.toInteger()));
-            break;
-        case 25:
-            if (data.isDouble()) m_droppedFrames = static_cast<uint64_t>(std::max<qint64>(0, data.toInteger()));
-            break;
-        default:
-            break;
         }
+        break;
+    case 2:
+        if (data.isBool()) {
+            const bool p = data.toBool();
+            if (m_paused != p) {
+                m_paused = p;
+                emit pausedChanged(p);
+            }
+        }
+        break;
+    case 3:
+        if (data.isDouble()) telemetry[QStringLiteral("duration")] = data.toDouble();
+        break;
+    case 4:
+        if (data.isDouble()) telemetry[QStringLiteral("volume")] = data.toDouble();
+        break;
+    case 5:
+        if (data.isBool()) telemetry[QStringLiteral("muted")] = data.toBool();
+        break;
+    case 6:
+        if (data.isDouble()) telemetry[QStringLiteral("speed")] = data.toDouble();
+        break;
+    case 7:
+        if (data.isBool()) telemetry[QStringLiteral("eofReached")] = data.toBool();
+        break;
+    case 8:
+        if (data.isString()) telemetry[QStringLiteral("outGamma")] = data.toString();
+        break;
+    case 9:
+        if (data.isString()) telemetry[QStringLiteral("outPrimaries")] = data.toString();
+        break;
+    case 10:
+        if (data.isDouble()) telemetry[QStringLiteral("outMaxLuma")] = data.toDouble();
+        break;
+    case 11:
+        if (data.isObject()) telemetry[QStringLiteral("osdDimensions")] = data.toObject().toVariantMap();
+        break;
+    case 12:
+        if (data.isString()) telemetry[QStringLiteral("hwdecCurrent")] = data.toString();
+        break;
+    case 13:
+        if (data.isString()) telemetry[QStringLiteral("videoCodec")] = data.toString();
+        break;
+    case 14:
+        if (data.isDouble()) telemetry[QStringLiteral("width")] = data.toInt();
+        break;
+    case 15:
+        if (data.isDouble()) telemetry[QStringLiteral("height")] = data.toInt();
+        break;
+    case 16:
+        if (data.isString()) telemetry[QStringLiteral("gamma")] = data.toString();
+        break;
+    case 17:
+        if (data.isString()) telemetry[QStringLiteral("primaries")] = data.toString();
+        break;
+    case 18:
+        if (data.isString()) telemetry[QStringLiteral("hwPixelFormat")] = data.toString();
+        break;
+    case 19:
+        if (data.isString()) telemetry[QStringLiteral("pixelFormat")] = data.toString();
+        break;
+    case 20:
+        if (data.isDouble()) telemetry[QStringLiteral("fps")] = data.toDouble();
+        break;
+    case 21:
+        if (data.isDouble()) telemetry[QStringLiteral("videoBitrateKbps")] = data.toDouble() / 1000.0;
+        break;
+    case 22:
+        if (data.isString()) telemetry[QStringLiteral("audioCodec")] = data.toString();
+        break;
+    case 23:
+        m_activeVideoOutput = data.toString();
+        telemetry[QStringLiteral("currentVo")] = m_activeVideoOutput;
+        break;
+    case 24:
+        if (data.isDouble()) {
+            m_estimatedFrameNumber = static_cast<uint64_t>(std::max<qint64>(0, data.toInteger()));
+        }
+        break;
+    case 25:
+        if (data.isDouble()) {
+            m_droppedFrames = static_cast<uint64_t>(std::max<qint64>(0, data.toInteger()));
+            telemetry[QStringLiteral("droppedFrames")] = static_cast<qlonglong>(m_droppedFrames);
+        }
+        break;
+    case 26:
+        if (data.isArray()) telemetry[QStringLiteral("trackList")] = data.toArray().toVariantList();
+        break;
+    case 27:
+        if (data.isArray()) telemetry[QStringLiteral("chapterList")] = data.toArray().toVariantList();
+        break;
+    case 28:
+        telemetry[QStringLiteral("aid")] = data.isDouble() ? data.toInt() : 0;
+        break;
+    case 29:
+        telemetry[QStringLiteral("sid")] = data.isDouble() ? data.toInt() : 0;
+        break;
+    case 30:
+        telemetry[QStringLiteral("secondarySid")] = data.isDouble() ? data.toInt() : 0;
+        break;
+    case 31:
+        telemetry[QStringLiteral("chapter")] = data.isDouble() ? data.toInt() : -1;
+        break;
+    case 32:
+        if (data.isDouble()) telemetry[QStringLiteral("subDelay")] = data.toDouble();
+        break;
+    case 33:
+        if (data.isDouble()) telemetry[QStringLiteral("audioDelay")] = data.toDouble();
+        break;
+    case 34:
+        telemetry[QStringLiteral("subText")] = data.isString() ? data.toString() : QString();
+        break;
+    case 35:
+        if (data.isString()) telemetry[QStringLiteral("mediaTitle")] = data.toString();
+        break;
+    case 36:
+        if (data.isDouble()) telemetry[QStringLiteral("estimatedVfFps")] = data.toDouble();
+        break;
+    default:
+        break;
     }
 
-    if (gotPos) {
-        const bool moved = (m_lastSyncedPos < 0.0) || (std::abs(posVal - m_lastSyncedPos) >= 0.05);
-        if (!m_paused || moved) {
-            m_lastSyncedPos = posVal;
-            emit positionSynced(posVal, false);
-        }
-    }
     if (!telemetry.isEmpty()) {
         emit telemetrySynced(telemetry);
     }
@@ -702,7 +713,6 @@ void DirectHdrLauncher::onIpcReadyRead() {
 
 void DirectHdrLauncher::stop(bool waitSynchronously) {
     ++m_launchGen;
-    m_ipcConnectTimer->stop();
     if (m_subsurfaceHost) {
         m_subsurfaceHost->teardown();
     }
@@ -711,23 +721,18 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
         if (waitSynchronously) {
             QElapsedTimer deadline;
             deadline.start();
-            if (m_ipcSock && m_ipcSock->state() == QLocalSocket::ConnectedState) {
-                m_ipcSock->write("{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n");
-                m_ipcSock->flush();
-                if (m_ipcSock->waitForReadyRead(static_cast<int>(kSyncIpcReadBudgetMs))) {
-                    while (m_ipcSock->canReadLine()) {
-                        const QJsonObject obj = QJsonDocument::fromJson(m_ipcSock->readLine()).object();
-                        if (obj.value(QStringLiteral("request_id")).toInt() == 1) {
-                            const double pos = obj.value(QStringLiteral("data")).toDouble(-1.0);
-                            if (pos >= 0.0) m_lastSyncedPos = pos;
-                        }
-                    }
+            if (m_ipc && m_ipc->isConnected()) {
+                QJsonValue posVal;
+                if (m_ipc->queryPropertySync(QStringLiteral("time-pos"), static_cast<int>(kSyncIpcReadBudgetMs), &posVal)
+                    && posVal.isDouble() && posVal.toDouble(-1.0) >= 0.0) {
+                    m_lastSyncedPos = posVal.toDouble();
                 }
-                m_ipcSock->write("{\"command\":[\"quit\"]}\n");
-                m_ipcSock->flush();
-                m_ipcSock->waitForBytesWritten(static_cast<int>(kSyncIpcWriteBudgetMs));
+                m_ipc->sendRawCommandNoReply("{\"command\":[\"quit\"]}\n");
             }
-            resetIpcSocket();
+            m_ipc->disconnectSocket(true);
+            m_activeVideoOutput.clear();
+            m_estimatedFrameNumber = 0;
+            m_droppedFrames = 0;
             m_proc->disconnect(this);
             m_proc->terminate();
             const qint64 remainingTerminateMs = std::max<qint64>(1, kSyncTerminateBudgetMs - deadline.elapsed());
@@ -739,11 +744,13 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
             m_proc = nullptr;
             cleanupTempFiles();
         } else {
-            if (m_ipcSock && m_ipcSock->state() == QLocalSocket::ConnectedState) {
-                m_ipcSock->write("{\"command\":[\"quit\"]}\n");
-                m_ipcSock->flush();
+            if (m_ipc && m_ipc->isConnected()) {
+                m_ipc->sendRawCommandNoReply("{\"command\":[\"quit\"]}\n");
             }
-            resetIpcSocket();
+            m_ipc->disconnectSocket(true);
+            m_activeVideoOutput.clear();
+            m_estimatedFrameNumber = 0;
+            m_droppedFrames = 0;
             QProcess *proc = m_proc;
             m_proc->disconnect(this);
             m_proc = nullptr;
@@ -765,7 +772,10 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
             });
         }
     } else {
-        resetIpcSocket();
+        if (m_ipc) m_ipc->disconnectSocket(true);
+        m_activeVideoOutput.clear();
+        m_estimatedFrameNumber = 0;
+        m_droppedFrames = 0;
         cleanupTempFiles();
     }
 
@@ -780,38 +790,39 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
     }
 }
 
-void DirectHdrLauncher::subscribeStateAsync() {
-    if (!m_active || m_ipcPath.isEmpty()) return;
-    ensureIpcConnected();
-    if (!m_ipcSock || m_ipcSock->state() != QLocalSocket::ConnectedState) return;
-
-    static const QByteArray observations = MpvIpcProtocol::observationBatch();
-    m_ipcSock->write(observations);
-    m_ipcSock->flush();
+uint64_t DirectHdrLauncher::sendCommandAsync(const QJsonArray &command, MpvIpcTransport::ReplyCallback onReply) {
+    if (!m_active || !m_ipc) {
+        if (onReply) onReply(QJsonValue(), QStringLiteral("inactive"));
+        return 0;
+    }
+    return m_ipc->sendCommand(command, std::move(onReply));
 }
 
-void DirectHdrLauncher::sendCommandAsync(const QJsonArray &command) {
-    if (!m_active || m_ipcPath.isEmpty()) return;
-    const QJsonObject cmd{{QStringLiteral("command"), command}};
-    QByteArray line = QJsonDocument(cmd).toJson(QJsonDocument::Compact);
-    line.append('\n');
-
-    // Ordered FIFO command queue over the single persistent IPC socket (eliminates QThreadPool races!)
-    if (m_ipcQueue.size() < 256) {
-        m_ipcQueue.append(std::move(line));
+uint64_t DirectHdrLauncher::getPropertyAsync(const QString &name, MpvIpcTransport::ReplyCallback onReply) {
+    if (!m_active || !m_ipc) {
+        if (onReply) onReply(QJsonValue(), QStringLiteral("inactive"));
+        return 0;
     }
-    ensureIpcConnected();
-    flushIpcQueue();
+    return m_ipc->getPropertyAsync(name, std::move(onReply));
+}
+
+uint64_t DirectHdrLauncher::setPropertyAsync(const QString &name, const QJsonValue &value,
+                                             MpvIpcTransport::ReplyCallback onReply) {
+    if (!m_active || !m_ipc) {
+        if (onReply) onReply(QJsonValue(), QStringLiteral("inactive"));
+        return 0;
+    }
+    return m_ipc->setPropertyAsync(name, value, std::move(onReply));
 }
 
 void DirectHdrLauncher::pushShaderOptsAsync(const QString &shaderOpts) {
-    sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("glsl-shader-opts"), shaderOpts});
+    setPropertyAsync(QStringLiteral("glsl-shader-opts"), shaderOpts);
 }
 
 void DirectHdrLauncher::setPausedAsync(bool pause) {
     m_paused = pause;
     emit pausedChanged(pause);
-    sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("pause"), pause});
+    setPropertyAsync(QStringLiteral("pause"), pause);
 }
 
 void DirectHdrLauncher::seekAbsoluteAsync(double seconds) {
@@ -823,15 +834,15 @@ void DirectHdrLauncher::seekRelativeAsync(double deltaSeconds) {
 }
 
 void DirectHdrLauncher::setVolumeAsync(double vol) {
-    sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("volume"), vol});
+    setPropertyAsync(QStringLiteral("volume"), vol);
 }
 
 void DirectHdrLauncher::setMutedAsync(bool mute) {
-    sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("mute"), mute});
+    setPropertyAsync(QStringLiteral("mute"), mute);
 }
 
 void DirectHdrLauncher::setSpeedAsync(double spd) {
-    sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("speed"), spd});
+    setPropertyAsync(QStringLiteral("speed"), spd);
 }
 
 } // namespace luma

@@ -405,7 +405,9 @@ Rectangle {
             }
             StatRow {
                 k: "渲染 / 显存"
-                v: (Player.directHdrActive ? "Vulkan Direct HDR" : ("libmpv · " + Player.hwdecDisplayLabel))
+                v: (Player.directHdrActive
+                        ? (Player.backendMode + " · " + Player.hwdecDisplayLabel)
+                        : ("libmpv · " + Player.hwdecDisplayLabel))
                    + (Vulkan.vramTotalMB > 0 ? (" · " + Math.round(Vulkan.vramUsedMB) + " MB") : "")
             }
 

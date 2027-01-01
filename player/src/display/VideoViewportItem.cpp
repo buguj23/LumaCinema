@@ -17,11 +17,28 @@ VideoViewportItem::VideoViewportItem(QQuickItem *parent)
         if (isVisible()) {
             update();
         }
+        if (m_videoHoleMode) {
+            syncVideoHoleGeometry();
+        }
+    });
+    connect(this, &QQuickItem::xChanged, this, [this]() {
+        if (m_videoHoleMode) syncVideoHoleGeometry();
+    });
+    connect(this, &QQuickItem::yChanged, this, [this]() {
+        if (m_videoHoleMode) syncVideoHoleGeometry();
     });
     connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *win) {
         if (m_windowSgErrorConn) {
             QObject::disconnect(m_windowSgErrorConn);
             m_windowSgErrorConn = {};
+        }
+        if (m_windowScreenConn) {
+            QObject::disconnect(m_windowScreenConn);
+            m_windowScreenConn = {};
+        }
+        if (m_windowVisConn) {
+            QObject::disconnect(m_windowVisConn);
+            m_windowVisConn = {};
         }
         if (win) {
             m_bridge->sceneGraphFailed.store(false, std::memory_order_release);
@@ -37,6 +54,17 @@ VideoViewportItem::VideoViewportItem(QQuickItem *parent)
                     m_bridge->updateStats(s);
                     emit statsChanged();
                 });
+            m_windowScreenConn = connect(
+                win, &QWindow::screenChanged, this, [this](QScreen *) {
+                    if (m_videoHoleMode) syncVideoHoleGeometry();
+                });
+            m_windowVisConn = connect(
+                win, &QWindow::visibilityChanged, this, [this](QWindow::Visibility) {
+                    if (m_videoHoleMode) syncVideoHoleGeometry();
+                });
+        }
+        if (m_videoHoleMode) {
+            syncVideoHoleGeometry();
         }
     });
 }
@@ -46,9 +74,89 @@ VideoViewportItem::~VideoViewportItem() {
         QObject::disconnect(m_windowSgErrorConn);
         m_windowSgErrorConn = {};
     }
+    if (m_windowScreenConn) {
+        QObject::disconnect(m_windowScreenConn);
+        m_windowScreenConn = {};
+    }
+    if (m_windowVisConn) {
+        QObject::disconnect(m_windowVisConn);
+        m_windowVisConn = {};
+    }
     m_bridge->alive.store(false, std::memory_order_release);
     if (m_bridge->emitter) {
         m_bridge->emitter->invalidate();
+    }
+}
+
+void VideoViewportItem::setVideoHoleMode(bool enabled) {
+    const SurfaceHostKind nextKind = enabled ? SurfaceHostKind::WaylandSubsurface
+                                             : SurfaceHostKind::UnifiedSceneGraph;
+    if (m_videoHoleMode == enabled && m_hostKind == nextKind) return;
+    m_videoHoleMode = enabled;
+    m_hostKind = nextKind;
+    emit videoHoleModeChanged();
+    if (m_videoHoleMode) {
+        syncVideoHoleGeometry();
+    } else {
+        const QRectF rect = currentWindowGeometry();
+        const qreal dpr = currentDevicePixelRatio();
+        emit videoHoleGeometryChanged(rect, dpr, false);
+        if (m_videoHoleGeometryCallback) {
+            m_videoHoleGeometryCallback(rect, dpr, false);
+        }
+    }
+    update();
+}
+
+void VideoViewportItem::setHostKind(SurfaceHostKind kind) {
+    const bool hole = (kind == SurfaceHostKind::WaylandSubsurface);
+    if (m_hostKind == kind && m_videoHoleMode == hole) return;
+    m_hostKind = kind;
+    m_videoHoleMode = hole;
+    emit videoHoleModeChanged();
+    if (m_videoHoleMode) {
+        syncVideoHoleGeometry();
+    } else {
+        const QRectF rect = currentWindowGeometry();
+        const qreal dpr = currentDevicePixelRatio();
+        emit videoHoleGeometryChanged(rect, dpr, false);
+        if (m_videoHoleGeometryCallback) {
+            m_videoHoleGeometryCallback(rect, dpr, false);
+        }
+    }
+    update();
+}
+
+void VideoViewportItem::setVideoHoleGeometryCallback(VideoHoleGeometryCallback cb) {
+    m_videoHoleGeometryCallback = std::move(cb);
+    if (m_videoHoleMode && m_videoHoleGeometryCallback) {
+        syncVideoHoleGeometry();
+    }
+}
+
+QRectF VideoViewportItem::currentWindowGeometry() const {
+    const QPointF topLeft = mapToScene(QPointF(0.0, 0.0));
+    return QRectF(topLeft.x(), topLeft.y(), std::max(0.0, width()), std::max(0.0, height()));
+}
+
+qreal VideoViewportItem::currentDevicePixelRatio() const {
+    if (QQuickWindow *win = window()) {
+        const qreal dpr = win->effectiveDevicePixelRatio();
+        if (dpr > 0.0) return dpr;
+    }
+    return 1.0;
+}
+
+void VideoViewportItem::syncVideoHoleGeometry() {
+    const QRectF rect = currentWindowGeometry();
+    const qreal dpr = currentDevicePixelRatio();
+    const QQuickWindow *win = window();
+    const bool winVisible = !win || win->isVisible();
+    const bool effVisible = m_videoHoleMode && isVisible() && winVisible
+                            && rect.width() > 0.0 && rect.height() > 0.0;
+    emit videoHoleGeometryChanged(rect, dpr, effVisible);
+    if (m_videoHoleGeometryCallback) {
+        m_videoHoleGeometryCallback(rect, dpr, effVisible);
     }
 }
 
@@ -106,7 +214,12 @@ void VideoViewportItem::setPostParams(const VideoPostParams &params) {
 }
 
 SurfaceHostStats VideoViewportItem::stats() const {
-    return m_bridge->stats();
+    SurfaceHostStats s = m_bridge->stats();
+    if (m_videoHoleMode) {
+        s.hostKind = m_hostKind;
+        s.fboCopiesPerFrame = 0;
+    }
+    return s;
 }
 
 QString VideoViewportItem::interopSyncMode() const {
@@ -267,6 +380,10 @@ void VideoViewportItem::onBackoffRetryTriggered() {
 }
 
 QSGNode *VideoViewportItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
+    if (m_videoHoleMode) {
+        delete oldNode;
+        return nullptr;
+    }
     QQuickWindow *win = window();
     if (!win || width() <= 0.0 || height() <= 0.0 || m_bridge->sceneGraphFailed.load(std::memory_order_acquire)) {
         delete oldNode;
@@ -278,6 +395,21 @@ QSGNode *VideoViewportItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDat
 
     return syncVideoStageNode(
         oldNode, m_bridge, win, QSizeF(width(), height()), win->effectiveDevicePixelRatio(), m_postParams);
+}
+
+void VideoViewportItem::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) {
+    QQuickItem::geometryChange(newGeometry, oldGeometry);
+    if (m_videoHoleMode && newGeometry != oldGeometry) {
+        syncVideoHoleGeometry();
+    }
+}
+
+void VideoViewportItem::itemChange(ItemChange change, const ItemChangeData &value) {
+    QQuickItem::itemChange(change, value);
+    if (!m_videoHoleMode) return;
+    if (change == ItemVisibleHasChanged || change == ItemSceneChange || change == ItemDevicePixelRatioHasChanged) {
+        syncVideoHoleGeometry();
+    }
 }
 
 void VideoViewportItem::releaseResources() {

@@ -4,6 +4,9 @@
 
 #include "audio/PipeWireController.hpp"
 #include "backend/DirectHdrLauncher.hpp"
+#include "backend/IMpvTransport.hpp"
+#include "backend/MpvIpcBackendAdapter.hpp"
+#include "backend/MpvOpenGlFallbackAdapter.hpp"
 #include "backend/PlaybackSession.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
@@ -12,6 +15,7 @@
 #include "core/SafeDispatch.hpp"
 #include "core/WaylandNativeBridge.hpp"
 #include "display/VideoViewportItem.hpp"
+#include "display/X11VideoChildWindow.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "sync/AvSyncArbiter.hpp"
 #include "sync/CacheBudgetPolicy.hpp"
@@ -120,6 +124,8 @@ class MpvPlayerController : public QObject, public IVideoEngine {
     Q_PROPERTY(QString mediaTitle READ mediaTitle NOTIFY mediaStateChanged)
     Q_PROPERTY(QString backendMode READ backendMode NOTIFY backendChanged)
     Q_PROPERTY(bool directHdrActive READ directHdrActive NOTIFY backendChanged)
+    Q_PROPERTY(bool videoHoleActive READ videoHoleActive NOTIFY backendChanged)
+    Q_PROPERTY(bool externalDirectWindowActive READ externalDirectWindowActive NOTIFY backendChanged)
     Q_PROPERTY(bool nativeVideoEngineEnabled READ nativeVideoEngineEnabled WRITE setNativeVideoEngineEnabled NOTIFY nativeVideoEngineChanged)
     Q_PROPERTY(bool nativeVideoEngineAvailable READ nativeVideoEngineAvailable NOTIFY nativeVideoEngineChanged)
     Q_PROPERTY(bool nativeVideoEngineActive READ nativeVideoEngineActive NOTIFY nativeVideoEngineChanged)
@@ -277,7 +283,20 @@ public:
     QString mediaTitle() const { return m_mediaTitle; }
     QString backendMode() const {
         if (nativePlaybackSelected()) return engineName();
-        if (m_directHdrActive) return QStringLiteral("cinema-direct-waylandvk");
+        if (m_directHdrActive) {
+            if (m_directLauncher) {
+                switch (m_directLauncher->activeEmbedMode()) {
+                case DirectEmbedMode::WaylandSubsurface:
+                    return QStringLiteral("wayland-subsurface-vulkan-ipc");
+                case DirectEmbedMode::X11Wid:
+                    return QStringLiteral("x11-wid-vulkan-ipc");
+                case DirectEmbedMode::ExternalWindow:
+                default:
+                    break;
+                }
+            }
+            return QStringLiteral("cinema-direct-waylandvk");
+        }
         switch (m_embeddedBackendKind.load(std::memory_order_acquire)) {
         case 1:
             return QStringLiteral("embedded-qquickrhi-vulkan-dmabuf16f");
@@ -295,6 +314,19 @@ public:
     }
     void setEmbeddedBackendKind(int kind) { m_embeddedBackendKind.store(kind, std::memory_order_release); }
     bool directHdrActive() const { return m_directHdrActive; }
+    bool videoHoleActive() const {
+        return m_directHdrActive && m_directLauncher && m_directLauncher->isEmbeddedInWindow();
+    }
+    bool externalDirectWindowActive() const {
+        return m_directHdrActive && m_directLauncher && !m_directLauncher->isEmbeddedInWindow();
+    }
+    IMpvTransport *activeTransport() const {
+        if (m_ipcAdapter && m_ipcAdapter->isAvailable()) return m_ipcAdapter.get();
+        if (m_openGlFallback && m_openGlFallback->isAvailable()) return m_openGlFallback.get();
+        return nullptr;
+    }
+    DirectHdrLauncher *directLauncherForTest() const { return m_directLauncher; }
+    X11VideoChildWindow *x11ChildWindowForTest() const { return m_x11ChildWindow; }
     QString lowVramWarning() const { return m_lowVramWarning; }
     bool hwdecEnabled() const { return m_hwdecEnabled; }
     QString endAction() const { return m_endAction; }
@@ -699,6 +731,14 @@ private:
     void applyShaderPreset();
     void applyCustomShaders();
     void applyInterpolationMode();
+    ResolvedShaderChain resolveUnifiedShaderChain(bool forIpc) const;
+    void resolveInterpolationSpec(bool forIpc,
+                                  QString *effectiveModeOut,
+                                  QString *scriptOut,
+                                  QString *vfSpecOut,
+                                  QString *nvofPluginOut) const;
+    DirectEmbedMode resolveDirectEmbedMode() const;
+    void syncViewportHoleState();
     QString buildH273ColorUserData() const;
     QStringList resolvePresetShaderPaths(bool vulkanDp4aCapable) const;
     static bool probeMvtoolsAvailable();
@@ -787,6 +827,9 @@ private:
     QPointer<WaylandNativeBridge> m_waylandBridge;
     QPointer<VideoViewportItem> m_viewportItem;
     DirectHdrLauncher *m_directLauncher = nullptr;
+    std::unique_ptr<MpvIpcBackendAdapter> m_ipcAdapter;
+    std::unique_ptr<MpvOpenGlFallbackAdapter> m_openGlFallback;
+    X11VideoChildWindow *m_x11ChildWindow = nullptr;
     std::shared_ptr<SafeEmitter<MpvPlayerController>> m_emitter;
     std::shared_ptr<FrameTimingBuffer> m_timingBuf;
     DecodePolicyEngine m_decodePolicy;

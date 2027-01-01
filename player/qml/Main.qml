@@ -12,9 +12,11 @@ Window {
     minimumHeight: 600
     // LNX-19: Start hidden so main.cpp calls setGraphicsConfiguration() strictly BEFORE win->show().
     visible: false
-    // Frameless mode uses a transparent surface + rounded alpha mask so the compositor shows
-    // 12px rounded corners on every desktop (KDE/GNOME/wlroots/X11) with our own floating top bar.
-    color: win.framelessRounded ? "transparent" : Theme.bgWindow
+    // Frameless mode and in-window video-hole embedding use a transparent root surface so
+    // the compositor reveals rounded corners and the underlying video subsurface cleanly.
+    color: (win.framelessRounded || (win.currentRoute === "player" && Player.videoHoleActive))
+           ? "transparent"
+           : Theme.bgWindow
     flags: Qt.Window | (nativeWindowFrame ? 0 : Qt.FramelessWindowHint) | (alwaysOnTop ? Qt.WindowStaysOnTopHint : 0)
     title: Player.hasMedia ? (Player.mediaTitle + " — LumaCinema") : "LumaCinema"
 
@@ -111,7 +113,7 @@ Window {
             Desktop.trimPixmapCache()
         }
         touchWarmRoute(currentRoute)
-        if (currentRoute !== "player" && Player.hasMedia && !Player.paused && !Player.directHdrActive && !Player.isAudioOnly) {
+        if (currentRoute !== "player" && Player.hasMedia && !Player.paused && !Player.externalDirectWindowActive && !Player.isAudioOnly) {
             Player.setPaused(true)
         }
         syncRouteData(currentRoute)

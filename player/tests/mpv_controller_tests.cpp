@@ -1,5 +1,6 @@
 #include "audio/PipeWireController.hpp"
 #include "backend/MpvPlayerController.hpp"
+#include "display/VideoViewportItem.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "video/ShaderChainManager.hpp"
 #include "video/native/NativeVideoBridge.hpp"
@@ -893,6 +894,46 @@ void testHwdecCommaChainWhitelistValidation() {
     ctrl.stop();
 }
 
+void testVideoHoleViewportAndControllerTransportUnification() {
+    std::cout << "\n[TEST] VideoViewportItem video-hole mode & MpvPlayerController transport unification\n";
+    VideoViewportItem viewport;
+    int holeCallbackCount = 0;
+    QRectF lastHoleRect;
+    bool lastHoleVisible = false;
+    viewport.setVideoHoleGeometryCallback([&](const QRectF &rect, qreal, bool vis) {
+        ++holeCallbackCount;
+        lastHoleRect = rect;
+        lastHoleVisible = vis;
+    });
+
+    expect(!viewport.videoHoleMode(), "VideoViewportItem starts with videoHoleMode=false");
+    viewport.setSize(QSizeF(1280.0, 720.0));
+    viewport.setVideoHoleMode(true);
+    expect(viewport.videoHoleMode(), "VideoViewportItem toggles videoHoleMode=true");
+    expect(viewport.stats().hostKind == SurfaceHostKind::WaylandSubsurface,
+           "VideoViewportItem reports WaylandSubsurface hostKind in video-hole mode");
+    expect(holeCallbackCount >= 1 && qFuzzyCompare(lastHoleRect.width(), 1280.0)
+               && qFuzzyCompare(lastHoleRect.height(), 720.0),
+           "VideoViewportItem invokes video-hole geometry callback on mode/size update");
+
+    viewport.setSize(QSizeF(1920.0, 1080.0));
+    expect(qFuzzyCompare(lastHoleRect.width(), 1920.0) && qFuzzyCompare(lastHoleRect.height(), 1080.0),
+           "VideoViewportItem updates video-hole geometry on resize");
+    expect(lastHoleVisible == viewport.isVisible(),
+           "VideoViewportItem reports accurate visibility state to hole callback");
+
+    MpvPlayerController controller(nullptr, nullptr, nullptr);
+    controller.attachViewport(&viewport);
+    expect(!controller.videoHoleActive(), "MpvPlayerController videoHoleActive is false before Direct HDR");
+    expect(!controller.externalDirectWindowActive(),
+           "MpvPlayerController externalDirectWindowActive is false before Direct HDR");
+    expect(!viewport.videoHoleMode(),
+           "MpvPlayerController::attachViewport synchronizes viewport videoHoleMode to active state");
+    expect(controller.currentSubtitleText().isEmpty(),
+           "MpvPlayerController::currentSubtitleText is empty with no loaded media");
+    controller.attachViewport(nullptr);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -908,6 +949,7 @@ int main(int argc, char **argv) {
     testDeferredVapourSynthProbeAndNvofCache();
     testAsyncPropertyReadsWritesAndWorkerOffload();
     testHwdecCommaChainWhitelistValidation();
+    testVideoHoleViewportAndControllerTransportUnification();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";

@@ -184,25 +184,26 @@ void MpvPlayerController::applyCinemaToneCurve() {
         }
         return;
     }
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
     const double knee = (m_toneMode == QStringLiteral("detail")) ? 1.6 : 1.0;
     const double contrast = (m_toneMode == QStringLiteral("detail")) ? 0.3 : 0.0;
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("tone-mapping"), m_toneMapping});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("tone-mapping-knee-offset"), knee});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("hdr-contrast-recovery"), contrast});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("gamut-mapping-mode"), m_gamutMode});
+    if (tx->isIpcTransport()) {
+        tx->setPropertyString("tone-mapping", m_toneMapping);
+        tx->setPropertyDouble("tone-mapping-knee-offset", knee);
+        tx->setPropertyDouble("hdr-contrast-recovery", contrast);
+        tx->setPropertyString("gamut-mapping-mode", m_gamutMode);
+        return;
     }
-    if (!m_mpv) return;
-    // Embedded vo=libmpv (vo_gpu) does not implement libplacebo-only 'spline'/'st2094-40'/'perceptual';
-    // map them cleanly to vo_gpu's closest perceptual equivalents (Direct HDR keeps native libplacebo values).
+    // Isolated Tier 2 OpenGL vo_gpu fallback: map libplacebo-only modes to closest equivalents.
     const QString voGpuTm = (m_toneMapping == QStringLiteral("spline") || m_toneMapping == QStringLiteral("st2094-40"))
                                 ? QStringLiteral("bt.2390")
                                 : m_toneMapping;
     const QString voGpuGm = (m_gamutMode == QStringLiteral("perceptual"))
                                 ? QStringLiteral("desaturate")
                                 : m_gamutMode;
-    mpvSetStringAsync("tone-mapping", voGpuTm);
-    mpvSetStringAsync("gamut-mapping-mode", voGpuGm);
+    tx->setPropertyString("tone-mapping", voGpuTm);
+    tx->setPropertyString("gamut-mapping-mode", voGpuGm);
 }
 
 bool MpvPlayerController::probeMvtoolsAvailable() {
@@ -532,41 +533,106 @@ QStringList MpvPlayerController::resolvePresetShaderPaths(bool vulkanDp4aCapable
     return ShaderChainManager::resolve(sreq).shaderPaths;
 }
 
+ResolvedShaderChain MpvPlayerController::resolveUnifiedShaderChain(bool forIpc) const {
+    ShaderChainRequest sreq;
+    sreq.preset = m_shaderPreset;
+    sreq.customShaderNames = m_activeCustomShaders;
+    sreq.customShadersDir = customShadersDir();
+    sreq.searchDirs = ShaderChainManager::defaultSearchDirs(QCoreApplication::applicationDirPath());
+    sreq.rendererSupportsDp4a = forIpc && m_vulkan && m_vulkan->dp4aSupported();
+    sreq.openGlCompat = !forIpc;
+    sreq.highVramHeadroom = (!m_vulkan || !m_vulkan->initialized() || m_vulkan->heavyAiAllowed());
+    ResolvedShaderChain resolved = ShaderChainManager::resolve(sreq);
+    if (forIpc) {
+        const QString directPost = shaderPath(QStringLiteral("luma_direct_pipeline.glsl"));
+        if (!directPost.isEmpty() && QFileInfo::exists(directPost) && !resolved.shaderPaths.contains(directPost)) {
+            resolved.shaderPaths << directPost;
+        }
+    }
+    return resolved;
+}
+
+void MpvPlayerController::resolveInterpolationSpec(bool forIpc,
+                                                   QString *effectiveModeOut,
+                                                   QString *scriptOut,
+                                                   QString *vfSpecOut,
+                                                   QString *nvofPluginOut) const {
+    QString effMode = m_interpolationMode;
+    if (forIpc) {
+        effMode = DirectHdrLauncher::effectiveInterpolationMode(
+            m_interpolationMode, m_rifeAvailable, m_nvofAvailable, m_mvtoolsAvailable,
+            qEnvironmentVariableIntValue("LUMA_DIRECT_HDR_VS_INTERP") == 1);
+    } else if (effMode == QStringLiteral("rife") && m_rifeAvailable
+               && qEnvironmentVariableIntValue("LUMA_ALLOW_EMBEDDED_RIFE") != 1) {
+        effMode = QStringLiteral("oversample");
+    }
+
+    QString script;
+    int concurrentFrames = 1;
+    QString nvofPlugin;
+    if (effMode == QStringLiteral("rife") && m_rifeAvailable) {
+        script = shaderPath(QStringLiteral("luma_rife_interp.vpy"));
+    } else if (effMode == QStringLiteral("nvof") && m_nvofAvailable) {
+        script = shaderPath(QStringLiteral("luma_nvof_interp.vpy"));
+        nvofPlugin = resolveNvofPluginPath();
+    } else if (effMode == QStringLiteral("mvtools") && m_mvtoolsAvailable) {
+        script = shaderPath(QStringLiteral("luma_mvtools_interp.vpy"));
+        concurrentFrames = 2;
+    }
+
+    QString vfSpec;
+    if (!script.isEmpty() && QFileInfo::exists(script)) {
+        vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=%2:user-data=%3")
+                     .arg(script)
+                     .arg(concurrentFrames)
+                     .arg(buildH273ColorUserData());
+    } else if (effMode == QStringLiteral("rife") || effMode == QStringLiteral("nvof")
+               || effMode == QStringLiteral("mvtools")) {
+        script.clear();
+        effMode = QStringLiteral("off");
+    }
+
+    if (effectiveModeOut) *effectiveModeOut = effMode;
+    if (scriptOut) *scriptOut = script;
+    if (vfSpecOut) *vfSpecOut = vfSpec;
+    if (nvofPluginOut) *nvofPluginOut = nvofPlugin;
+}
+
 void MpvPlayerController::applyShaderPreset() {
     if (nativePlaybackSelected()) { m_native->shaderOverride.reset(); applyNativeRenderSettings(); return; }
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
     const bool debandOn = (m_shaderPreset == QStringLiteral("artcnn")
                            || m_shaderPreset == QStringLiteral("artcnn-lite")
                            || m_shaderPreset == QStringLiteral("cunny")
                            || m_shaderPreset == QStringLiteral("chroma"));
     const bool neuralScale = (debandOn || m_shaderPreset == QStringLiteral("fsrcnnx"));
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("scale"),
-            neuralScale ? QStringLiteral("ewa_lanczos") : QStringLiteral("spline36")});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("deband"), debandOn});
+    if (tx->isIpcTransport()) {
+        tx->setPropertyString("scale", neuralScale ? QStringLiteral("ewa_lanczos") : QStringLiteral("spline36"));
+        tx->setPropertyBool("deband", debandOn);
         applyCustomShaders();
         m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
         return;
     }
-    if (!m_mpv) return;
-    // Hardware GL_LINEAR (bilinear) for chroma/downscaling avoids both mpv 0.37's
-    // uninitialized RGBA LUT padding channels and full-res 8K FBO/EWA saturation.
-    mpvSetStringAsync("dscale", kEmbeddedDownscalingKernel);
-    mpvSetStringAsync("correct-downscaling", "no");
-    mpvSetStringAsync("scale-antiring", "0.6");
-    mpvSetStringAsync("cscale-antiring", "0.6");
-    // Explicit 8-bit fruit dithering in embedded OpenGL libmpv (dither-depth=auto turns dithering off!)
-    mpvSetStringAsync("dither-depth", "8");
-    mpvSetStringAsync("dither", "fruit");
-    mpvSetStringAsync("sharpen", "0");
-
-    mpvSetStringAsync("scale", kEmbeddedScalingKernel);
-    mpvSetStringAsync("cscale", kEmbeddedChromaScalingKernel);
-    mpvSetStringAsync("deband", debandOn ? "yes" : "no");
+    // Isolated Tier 2 OpenGL vo_gpu fallback scaling & dithering constraints.
+    tx->setPropertyString("dscale", QString::fromLatin1(kEmbeddedDownscalingKernel));
+    tx->setPropertyString("correct-downscaling", QStringLiteral("no"));
+    tx->setPropertyString("scale-antiring", QStringLiteral("0.6"));
+    tx->setPropertyString("cscale-antiring", QStringLiteral("0.6"));
+    tx->setPropertyString("dither-depth", QStringLiteral("8"));
+    tx->setPropertyString("dither", QStringLiteral("fruit"));
+    tx->setPropertyString("sharpen", QStringLiteral("0"));
+    tx->setPropertyString("scale", QString::fromLatin1(kEmbeddedScalingKernel));
+    tx->setPropertyString("cscale", QString::fromLatin1(kEmbeddedChromaScalingKernel));
+    tx->setPropertyString("deband", debandOn ? QStringLiteral("yes") : QStringLiteral("no"));
 
     applyCustomShaders();
 }
 
 void MpvPlayerController::applyInterpolationMode() {
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
+
     QStringList baseVf;
     if (m_sourcePrimariesOverride != QStringLiteral("auto")) {
         baseVf << QStringLiteral("format=primaries=%1").arg(m_sourcePrimariesOverride);
@@ -577,129 +643,54 @@ void MpvPlayerController::applyInterpolationMode() {
         return all.join(QLatin1Char(','));
     };
 
-    if (m_directHdrActive) {
-        const QString effInterp = DirectHdrLauncher::effectiveInterpolationMode(
-            m_interpolationMode, m_rifeAvailable, m_nvofAvailable, m_mvtoolsAvailable,
-            qEnvironmentVariableIntValue("LUMA_DIRECT_HDR_VS_INTERP") == 1);
-        if (effInterp == QStringLiteral("oversample")) {
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(QString())});
-            applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-sync"), QStringLiteral("display-resample")});
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("interpolation"), true});
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("tscale"), QStringLiteral("oversample")});
-        } else if (effInterp == QStringLiteral("rife") && m_rifeAvailable) {
-            const QString script = shaderPath(QStringLiteral("luma_rife_interp.vpy"));
-            if (QFileInfo::exists(script)) {
-                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("interpolation"), false});
-                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-sync"), QStringLiteral("audio")});
-                applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
-                const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=1:user-data=%2")
-                                           .arg(script, buildH273ColorUserData());
-                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(vfSpec)});
-            }
-        } else if (effInterp == QStringLiteral("nvof") && m_nvofAvailable) {
-            const QString script = shaderPath(QStringLiteral("luma_nvof_interp.vpy"));
-            if (QFileInfo::exists(script)) {
-                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("interpolation"), false});
-                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-sync"), QStringLiteral("audio")});
-                applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
-                const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=1:user-data=%2")
-                                           .arg(script, buildH273ColorUserData());
-                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(vfSpec)});
-            }
-        } else if (effInterp == QStringLiteral("mvtools") && m_mvtoolsAvailable) {
-            const QString script = shaderPath(QStringLiteral("luma_mvtools_interp.vpy"));
-            if (QFileInfo::exists(script)) {
-                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("interpolation"), false});
-                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-sync"), QStringLiteral("audio")});
-                applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
-                const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=2:user-data=%2")
-                                           .arg(script, buildH273ColorUserData());
-                m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(vfSpec)});
-            }
-        } else {
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("vf"), composeVf(QString())});
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("interpolation"), false});
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("video-sync"), QStringLiteral("audio")});
-            applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
-        }
-        return;
-    }
-    if (!m_mpv) return;
-    if (m_interpolationMode == QStringLiteral("oversample")) {
-        mpvSetStringAsync("vf", composeVf(QString()));
-        applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
-        // Required prerequisites for mpv interpolation in embedded vo=libmpv (which cannot query compositor refresh directly!)
-        // Cap >65Hz panels at 60Hz by default so 240Hz laptops don't burn 3.2x CPU (override via LUMA_OVERSAMPLE_NATIVE_HZ=1).
-        double hz = 60.0;
-        if (auto *scr = QGuiApplication::primaryScreen()) {
-            const qreal r = scr->refreshRate();
-            if (r >= 24.0 && r <= 360.0) {
-                const bool allowNative = qEnvironmentVariableIntValue("LUMA_OVERSAMPLE_NATIVE_HZ") == 1;
-                hz = (!allowNative && r > 65.0) ? 60.0 : r;
-            }
-        }
-        mpvSetStringAsync("video-sync", "display-resample");
-        mpvSetStringAsync("display-fps-override", QByteArray::number(hz, 'f', 2));
-        mpvSetStringAsync("interpolation", "yes");
-        mpvSetStringAsync("tscale", "oversample");
-    } else if (m_interpolationMode == QStringLiteral("rife") && m_rifeAvailable) {
-        // ORT CUDA allocates ~2.4 GB RSS inside the host process and can fault on dynamic teardown inside Qt OpenGL.
-        // Keep embedded playback safe by defaulting RIFE to isolated Direct HDR (opt-in via LUMA_ALLOW_EMBEDDED_RIFE=1).
-        const bool allowEmbeddedRife = qEnvironmentVariableIntValue("LUMA_ALLOW_EMBEDDED_RIFE") == 1;
-        const QString script = shaderPath(QStringLiteral("luma_rife_interp.vpy"));
-        if (allowEmbeddedRife && QFileInfo::exists(script)) {
-            mpvSetStringAsync("interpolation", "no");
-            mpvSetStringAsync("video-sync", "audio");
-            mpvSetStringAsync("display-fps-override", "0");
-            applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
-            const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=1:user-data=%2")
-                                       .arg(script, buildH273ColorUserData());
-            mpvSetStringAsync("vf", composeVf(vfSpec));
-            return;
-        }
+    const bool ipc = tx->isIpcTransport();
+    QString effInterp;
+    QString script;
+    QString vfSpec;
+    QString nvofPlugin;
+    resolveInterpolationSpec(ipc, &effInterp, &script, &vfSpec, &nvofPlugin);
+
+    if (!ipc && m_interpolationMode == QStringLiteral("rife") && m_rifeAvailable
+        && effInterp != QStringLiteral("rife")) {
         qInfo().noquote() << "[LumaCinema RIFE] embedded mode guarded (use Direct HDR for isolated ORT CUDA RIFE, or set LUMA_ALLOW_EMBEDDED_RIFE=1)";
-        mpvSetStringAsync("vf", composeVf(QString()));
-        mpvSetStringAsync("display-fps-override", "60.00");
-        mpvSetStringAsync("video-sync", "display-resample");
-        mpvSetStringAsync("interpolation", "yes");
-        mpvSetStringAsync("tscale", "oversample");
-        applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
         showOsd(QStringLiteral("RIFE 已回退为平滑补帧（当前设备性能不足/独立直出默认关闭）"));
-        return;
-    } else if (m_interpolationMode == QStringLiteral("nvof") && m_nvofAvailable) {
-        const QString script = shaderPath(QStringLiteral("luma_nvof_interp.vpy"));
-        if (QFileInfo::exists(script)) {
-            const QString nvofSo = resolveNvofPluginPath();
-            if (!nvofSo.isEmpty()) {
-                qputenv("LUMA_NVOF_PLUGIN", nvofSo.toUtf8());
+    }
+
+    if (effInterp == QStringLiteral("oversample")) {
+        tx->setPropertyString("vf", composeVf(QString()));
+        applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
+        tx->setPropertyString("video-sync", QStringLiteral("display-resample"));
+        if (!ipc) {
+            double hz = 60.0;
+            if (auto *scr = QGuiApplication::primaryScreen()) {
+                const qreal r = scr->refreshRate();
+                if (r >= 24.0 && r <= 360.0) {
+                    const bool allowNative = qEnvironmentVariableIntValue("LUMA_OVERSAMPLE_NATIVE_HZ") == 1;
+                    hz = (!allowNative && r > 65.0) ? 60.0 : r;
+                }
             }
-            mpvSetStringAsync("interpolation", "no");
-            mpvSetStringAsync("video-sync", "audio");
-            mpvSetStringAsync("display-fps-override", "0");
-            applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
-            const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=1:user-data=%2")
-                                       .arg(script, buildH273ColorUserData());
-            mpvSetStringAsync("vf", composeVf(vfSpec));
-            return;
+            tx->setPropertyString("display-fps-override", QString::number(hz, 'f', 2));
         }
-    } else if (m_interpolationMode == QStringLiteral("mvtools") && m_mvtoolsAvailable) {
-        const QString script = shaderPath(QStringLiteral("luma_mvtools_interp.vpy"));
-        if (QFileInfo::exists(script)) {
-            mpvSetStringAsync("interpolation", "no");
-            mpvSetStringAsync("video-sync", "audio");
-            mpvSetStringAsync("display-fps-override", "0");
-            applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
-            const QString vfSpec = QStringLiteral("vapoursynth=%1:buffered-frames=2:concurrent-frames=2:user-data=%2")
-                                       .arg(script, buildH273ColorUserData());
-            mpvSetStringAsync("vf", composeVf(vfSpec));
-            return;
+        tx->setPropertyBool("interpolation", true);
+        tx->setPropertyString("tscale", QStringLiteral("oversample"));
+    } else if (!vfSpec.isEmpty()) {
+        if (!nvofPlugin.isEmpty()) {
+            qputenv("LUMA_NVOF_PLUGIN", nvofPlugin.toUtf8());
         }
+        tx->setPropertyBool("interpolation", false);
+        tx->setPropertyString("video-sync", QStringLiteral("audio"));
+        if (!ipc) {
+            tx->setPropertyString("display-fps-override", QStringLiteral("0"));
+        }
+        applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
+        tx->setPropertyString("vf", composeVf(vfSpec));
     } else {
-        mpvSetStringAsync("vf", composeVf(QString()));
-        mpvSetStringAsync("interpolation", "no");
-        mpvSetStringAsync("video-sync", "audio");
-        mpvSetStringAsync("display-fps-override", "0");
+        tx->setPropertyString("vf", composeVf(QString()));
+        tx->setPropertyBool("interpolation", false);
+        tx->setPropertyString("video-sync", QStringLiteral("audio"));
+        if (!ipc) {
+            tx->setPropertyString("display-fps-override", QStringLiteral("0"));
+        }
         applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
     }
 }
@@ -824,23 +815,18 @@ void MpvPlayerController::applyColorManagement() {
     const QString &targetPrim = m_lastColorDecision.effectiveTargetPrimaries;
     const QString &targetTrc = m_lastColorDecision.targetTrc;
 
-    if (m_directHdrActive) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("target-colorspace-hint"), csHint});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("icc-profile"), iccProfile});
-        if (iccProfile.isEmpty()) {
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("target-prim"), targetPrim});
-            m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("target-trc"), targetTrc});
-        }
-        m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
-        applyInterpolationMode();
-        return;
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
+    if (tx->isIpcTransport()) {
+        tx->setPropertyString("target-colorspace-hint", csHint);
     }
-
-    if (!m_mpv) return;
-    mpvSetStringAsync("icc-profile", iccProfile);
+    tx->setPropertyString("icc-profile", iccProfile);
     if (iccProfile.isEmpty()) {
-        mpvSetStringAsync("target-prim", targetPrim);
-        mpvSetStringAsync("target-trc", targetTrc);
+        tx->setPropertyString("target-prim", targetPrim);
+        tx->setPropertyString("target-trc", targetTrc);
+    }
+    if (tx->isIpcTransport()) {
+        m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     }
     applyInterpolationMode();
 }
@@ -1075,8 +1061,9 @@ void MpvPlayerController::setSdrToHdrEnabled(bool enabled) {
     if (enabled && deferNativeUnsupported(QStringLiteral("SDR-to-HDR output"), [this, enabled] { setSdrToHdrEnabled(enabled); })) return;
     m_sdrToHdrEnabled = enabled;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
-    if (m_directHdrActive && !m_mediaInfo.value(QStringLiteral("isHdr")).toBool()) {
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("inverse-tone-mapping"), enabled});
+    if (auto *tx = activeTransport(); tx && tx->isAvailable() && tx->isIpcTransport()
+        && !m_mediaInfo.value(QStringLiteral("isHdr")).toBool()) {
+        tx->setPropertyBool("inverse-tone-mapping", enabled);
     }
     emit enhanceChanged();
 }
@@ -1283,39 +1270,14 @@ QStringList MpvPlayerController::resolveActiveCustomShaderPaths() const {
 void MpvPlayerController::applyCustomShaders() {
     if (nativePlaybackSelected()) { m_native->shaderOverride.reset(); applyNativeRenderSettings(); return; }
     if (nativeTransitionPending()) { m_native->shaderOverride.reset(); return; }
-    if (m_directHdrActive) {
-        QStringList combined = resolvePresetShaderPaths(m_vulkan && m_vulkan->dp4aSupported());
-        for (const QString &cp : resolveActiveCustomShaderPaths()) {
-            if (!combined.contains(cp)) combined << cp;
-        }
-        const QString directPost = shaderPath(QStringLiteral("luma_direct_pipeline.glsl"));
-        if (!directPost.isEmpty() && QFileInfo::exists(directPost) && !combined.contains(directPost)) {
-            combined << directPost;
-        }
-        const bool hasSsim = std::any_of(combined.cbegin(), combined.cend(), [](const QString &s) {
-            return s.contains(QStringLiteral("SSimDownscaler"), Qt::CaseInsensitive);
-        });
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("linear-downscaling"), !hasSsim});
-        m_directLauncher->sendCommandAsync(QJsonArray{QStringLiteral("set_property"), QStringLiteral("glsl-shaders"), combined.join(QLatin1Char(':'))});
+    auto *tx = activeTransport();
+    if (!tx || !tx->isAvailable()) return;
+    const ResolvedShaderChain resolved = resolveUnifiedShaderChain(tx->isIpcTransport());
+    tx->setPropertyBool("linear-downscaling", resolved.linearDownscaling);
+    tx->setPropertyString("glsl-shaders", resolved.shaderPaths.join(QLatin1Char(':')));
+    if (tx->isIpcTransport()) {
         m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
-        return;
     }
-    if (!m_mpv) return;
-    // Embedded libmpv always uses MPV_RENDER_API_TYPE_OPENGL (even when Qt Quick's outer shell
-    // uses VulkanRingInterop dma-buf), so Vulkan-only GL_EXT_spirv_intrinsics DP4a shaders and
-    // mid-file optional float16 #extension directives must not be passed verbatim.
-    ShaderChainRequest sreq;
-    sreq.preset = m_shaderPreset;
-    sreq.customShaderNames = m_activeCustomShaders;
-    sreq.customShadersDir = customShadersDir();
-    sreq.searchDirs = ShaderChainManager::defaultSearchDirs(QCoreApplication::applicationDirPath());
-    sreq.rendererSupportsDp4a = false;
-    sreq.openGlCompat = true;
-    sreq.highVramHeadroom = (!m_vulkan || !m_vulkan->initialized() || m_vulkan->heavyAiAllowed());
-    const ResolvedShaderChain resolved = ShaderChainManager::resolve(sreq);
-    mpvSetStringAsync("linear-downscaling", resolved.linearDownscaling ? "yes" : "no");
-    const QByteArray joined = resolved.shaderPaths.join(QLatin1Char(':')).toUtf8();
-    mpvSetStringAsync("glsl-shaders", joined);
 }
 
 

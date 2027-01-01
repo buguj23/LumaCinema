@@ -1,5 +1,6 @@
 #pragma once
 
+#include "backend/MpvIpcTransport.hpp"
 #include "core/SafeDispatch.hpp"
 #include "gpu/VramBudgetPolicy.hpp"
 
@@ -11,6 +12,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
+#include <QRectF>
 #include <QRegularExpression>
 #include <QString>
 #include <QStringList>
@@ -18,22 +20,28 @@
 #include <QVariantMap>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <memory>
-
-class QLocalSocket;
-class QTimer;
 
 namespace luma {
 
 class WaylandDisplayAdapter;
 class WaylandSubsurfaceMpvHost;
 
+enum class DirectEmbedMode {
+    ExternalWindow = 0,
+    WaylandSubsurface = 1,
+    X11Wid = 2,
+};
+
 struct DirectHdrLaunchParams {
     QString mediaPath;
     QString mediaTitle;
     QStringList httpHeaders;
     QString codec;
+    DirectEmbedMode embedMode = DirectEmbedMode::ExternalWindow;
+    quint64 embedWid = 0; // Native X11 child window XID when embedMode == X11Wid
     bool isNvidia = false;
     bool supportsVulkanVideo = false;
     bool hwdecEnabled = true;
@@ -79,6 +87,12 @@ struct DirectHdrLaunchParams {
     int activeAudioTrack = 0;
     int activeSubtitleTrack = 0;
     bool subtitleExplicitlyDisabled = false;
+    QString preferredAudioLangs;
+    QString preferredSubLangs;
+    QString subAutoMode;
+    qint64 demuxerMaxBytes = 0;
+    qint64 demuxerMaxBackBytes = 0;
+    int cacheSecs = 0;
     QString audioDevice;
     QString audioOutDriver;
     bool audioExclusive = false;
@@ -108,9 +122,18 @@ public:
 
     bool isActive() const { return m_active; }
     bool isPaused() const { return m_paused; }
+    DirectEmbedMode activeEmbedMode() const { return m_embedMode; }
+    bool isEmbeddedInWindow() const {
+        return m_embeddedWaylandSubsurface
+               || m_embedMode == DirectEmbedMode::WaylandSubsurface
+               || m_embedMode == DirectEmbedMode::X11Wid;
+    }
     bool isEmbeddedWaylandSubsurface() const { return m_embeddedWaylandSubsurface; }
+    bool canUseWaylandSubsurface() const;
     void setWaylandDisplayAdapter(WaylandDisplayAdapter *adapter);
+    void syncSubsurfaceGeometry(const QRectF &logicalRect, double devicePixelRatio, bool visible);
     WaylandSubsurfaceMpvHost *subsurfaceHost() const { return m_subsurfaceHost.get(); }
+    MpvIpcTransport *ipcTransport() const { return m_ipc; }
     QString activeVideoOutput() const { return m_activeVideoOutput; }
     uint64_t estimatedFrameNumber() const { return m_estimatedFrameNumber; }
     uint64_t droppedFrames() const { return m_droppedFrames; }
@@ -193,24 +216,35 @@ public:
                                      ? QStringLiteral("desaturate")
                                      : reqGamut;
 
+        const bool useWaylandSubsurface = embeddedWaylandSubsurface
+                                          || (p.embedMode == DirectEmbedMode::WaylandSubsurface);
+        const bool useX11Wid = !useWaylandSubsurface
+                               && (p.embedMode == DirectEmbedMode::X11Wid && p.embedWid != 0);
+        const bool embedded = useWaylandSubsurface || useX11Wid;
+        const bool useWaylandContext = useWaylandSubsurface || (!useX11Wid && isWayland);
+
         QStringList args;
         args << QStringLiteral("--no-config")
-             << (embeddedWaylandSubsurface ? QStringLiteral("--osc=no") : QStringLiteral("--osc=yes"))
-             << (embeddedWaylandSubsurface ? QStringLiteral("--osd-bar=no") : QStringLiteral("--osd-bar=yes"))
-             << QStringLiteral("--force-window=yes")
+             << QStringLiteral("--osc=%1").arg(embedded ? QStringLiteral("no") : QStringLiteral("yes"))
+             << QStringLiteral("--osd-bar=%1").arg(embedded ? QStringLiteral("no") : QStringLiteral("yes"))
+             << QStringLiteral("--force-window=%1").arg(useX11Wid ? QStringLiteral("no") : QStringLiteral("yes"))
              << QStringLiteral("--keep-open=yes");
-        if (embeddedWaylandSubsurface) {
+        if (useWaylandSubsurface) {
             args << QStringLiteral("--no-border");
         }
-        if (isWayland && v.atLeast(0, 36)) {
+        if (useX11Wid) {
+            args << QStringLiteral("--wid=%1").arg(p.embedWid);
+        }
+        if (useWaylandContext && v.atLeast(0, 36)) {
             args << QStringLiteral("--wayland-content-type=video");
         }
         args << QStringLiteral("--vo=%1").arg(v.atLeast(0, 35) ? QStringLiteral("gpu-next") : QStringLiteral("gpu"));
-        if (p.softwareRenderer && p.vulkanDevice.isEmpty()) {
+        if (p.softwareRenderer && p.vulkanDevice.isEmpty() && !useX11Wid) {
             args << QStringLiteral("--gpu-api=opengl") << QStringLiteral("--gpu-context=auto");
         } else {
             args << QStringLiteral("--gpu-api=vulkan")
-                 << QStringLiteral("--gpu-context=%1").arg(isWayland ? QStringLiteral("waylandvk") : QStringLiteral("x11vk"));
+                 << QStringLiteral("--gpu-context=%1")
+                        .arg(useWaylandContext ? QStringLiteral("waylandvk") : QStringLiteral("x11vk"));
         }
         if (p.softwareRenderer) {
             args << QStringLiteral("--gpu-sw=yes");
@@ -264,9 +298,12 @@ public:
              << QStringLiteral("--cscale-antiring=0.6")
              << QStringLiteral("--dither-depth=auto")
              << QStringLiteral("--ao=pipewire,pulse,alsa")
-             << QStringLiteral("--sub-auto=fuzzy")
-             << QStringLiteral("--slang=zh,chi,chs,cht,zho,en,eng")
-             << QStringLiteral("--alang=ja,jpn,zh,chi,en,eng")
+             << QStringLiteral("--sub-auto=%1")
+                    .arg(p.subAutoMode.isEmpty() ? QStringLiteral("fuzzy") : p.subAutoMode)
+             << QStringLiteral("--slang=%1")
+                    .arg(p.preferredSubLangs.isEmpty() ? QStringLiteral("zh,chi,chs,cht,zho,en,eng") : p.preferredSubLangs)
+             << QStringLiteral("--alang=%1")
+                    .arg(p.preferredAudioLangs.isEmpty() ? QStringLiteral("ja,jpn,zh,chi,en,eng") : p.preferredAudioLangs)
              << QStringLiteral("--volume=%1").arg(p.volume, 0, 'f', 1)
              << QStringLiteral("--mute=%1").arg(p.muted ? QStringLiteral("yes") : QStringLiteral("no"))
              << QStringLiteral("--speed=%1").arg(p.speed, 0, 'f', 3)
@@ -310,6 +347,15 @@ public:
                 const int secPos = (p.secondarySubPos == QStringLiteral("above")) ? std::max(10, p.subPos - 14) : 4;
                 args << QStringLiteral("--secondary-sub-pos=%1").arg(secPos);
             }
+        }
+        if (p.demuxerMaxBytes > 0) {
+            args << QStringLiteral("--demuxer-max-bytes=%1").arg(p.demuxerMaxBytes);
+        }
+        if (p.demuxerMaxBackBytes > 0) {
+            args << QStringLiteral("--demuxer-max-back-bytes=%1").arg(p.demuxerMaxBackBytes);
+        }
+        if (p.cacheSecs > 0) {
+            args << QStringLiteral("--cache-secs=%1").arg(p.cacheSecs);
         }
         return args;
     }
@@ -536,7 +582,9 @@ public:
     void stop(bool waitSynchronously = false);
     static void clearMpvProbeCache();
     void pushShaderOptsAsync(const QString &shaderOpts);
-    void sendCommandAsync(const QJsonArray &command);
+    uint64_t sendCommandAsync(const QJsonArray &command, MpvIpcTransport::ReplyCallback onReply = {});
+    uint64_t getPropertyAsync(const QString &name, MpvIpcTransport::ReplyCallback onReply);
+    uint64_t setPropertyAsync(const QString &name, const QJsonValue &value, MpvIpcTransport::ReplyCallback onReply = {});
     void setPausedAsync(bool pause);
     void seekAbsoluteAsync(double seconds);
     void seekRelativeAsync(double deltaSeconds);
@@ -556,6 +604,11 @@ signals:
     void pausedChanged(bool paused);
     void positionSynced(double positionSec, bool finalSync);
     void telemetrySynced(const QVariantMap &telemetry);
+    void propertyChanged(int propertyId, const QString &propertyName, const QJsonValue &data);
+    void fileLoaded();
+    void endFile(const QString &reason, const QString &fileError);
+    void seekStarted();
+    void playbackRestarted();
     void processError(const QString &message);
     void lowVramWarning(const QString &message);
     void fallbackToEmbeddedRequested(const QString &reason);
@@ -569,18 +622,11 @@ private:
                              QString *errorOut = nullptr);
     static QString sanitizeHeaderValue(const QString &raw);
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
-    void ensureIpcConnected();
-    void resetIpcSocket();
-    void flushIpcQueue();
-    void onIpcReadyRead();
-    void subscribeStateAsync();
+    void handleIpcPropertyChanged(int propertyId, const QString &propertyName, const QJsonValue &data);
     void cleanupTempFiles();
 
     QProcess *m_proc = nullptr;
-    QLocalSocket *m_ipcSock = nullptr;
-    QByteArray m_ipcReadBuf;
-    QList<QByteArray> m_ipcQueue;
-    QTimer *m_ipcConnectTimer = nullptr;
+    MpvIpcTransport *m_ipc = nullptr;
     QString m_ipcPath;
     QString m_headerCfgPath;
     QString m_hwdecReason;
@@ -589,10 +635,14 @@ private:
     uint64_t m_droppedFrames = 0;
     double m_lastSyncedPos = -1.0;
     uint64_t m_launchGen = 0;
+    DirectEmbedMode m_embedMode = DirectEmbedMode::ExternalWindow;
     bool m_active = false;
     bool m_ipcConnectedOnce = false;
     bool m_paused = false;
     bool m_embeddedWaylandSubsurface = false;
+    QRectF m_lastViewportRect;
+    double m_lastViewportDpr = 1.0;
+    bool m_lastViewportVisible = false;
     QPointer<WaylandDisplayAdapter> m_waylandAdapter;
     std::unique_ptr<WaylandSubsurfaceMpvHost> m_subsurfaceHost;
     std::shared_ptr<SafeEmitter<DirectHdrLauncher>> m_emitter;
