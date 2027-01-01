@@ -524,6 +524,24 @@ void MpvPlayerController::nativeFallbackFileLoaded() {
             m_native->activeFallbackEntry = -1;
             emit nativeVideoEngineChanged();
             emit backendChanged();
+            // Reconcile eof-reached asynchronously in case keep-open=yes parked at EOF
+            // while startingMpv filtered property-change notifications.
+            mpvGetAsync("eof-reached", MPV_FORMAT_FLAG,
+                        [this, generation](int err, const QVariant &val) {
+                            if (err < 0 || !val.toBool() || !m_mpv || !m_native
+                                || generation != m_session.generation() || m_native->selected
+                                || !hasMedia() || m_preQueuedTransitionPending || m_eofReached) {
+                                return;
+                            }
+                            m_eofReached = true;
+                            syncTimers();
+                            emit playbackStateChanged();
+                            if (!m_eofReported) {
+                                m_eofReported = true;
+                                emit playbackFinished(m_currentPath, m_duration, m_duration, m_currentSourceId);
+                            }
+                            handleEndOfFileQueuePolicy();
+                        });
         });
         emit nativeVideoEngineChanged();
         emit backendChanged();

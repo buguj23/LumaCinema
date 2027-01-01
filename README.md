@@ -45,9 +45,82 @@ The `main` branch uses capability-driven runtime probing, explicit `IVideoEngine
 - **Cinema Atelier & Public Site**: Ticket stubs, 3D ticket deck, dialogue jump, frame scrapbook, undoable history removal, background Hi-Res audio mini-bar, precompiled `svgtoqml` `VectorIcon.qml` (68 icons), and `qmllint`-clean Qt 6.12 QML. The companion showcase in [`site/`](site/README.md) uses centralized WCAG 2.2 AA darkroom tokens, 44px copy controls, keyboard-scrollable regions, and 320px reflow.
 
 ### 5. Honest Performance & Verification Notes
-- Sub-100ms cold start is **not** claimed. As a single representative local measurement (`7e7c8bf`, Arch Linux, NVIDIA RTX 4060 Laptop GPU, real `library.db` with `shaderPreset='cunny'`), live GUI launch measured `startupMs=372`, `firstFrameMs=1559` (10-bit HEVC 1080p MKV), `renderedFrames=408`, `renderFailures=0`, `qmlErrorCount=0`, `activeTier=0`, `hwdecActive="vulkan-copy"`, and `QPixmapCache` bounded to `65536 KiB` at DPR 2.
+- Sub-100ms cold start is **not** claimed. Full reproducible measurements comparing `LumaCinema v0.7.0` (embedded `libmpv_gl_interop` mode) against unconfigured stock `/usr/bin/mpv v0.42.0` (`--no-config`, both `--hwdec=vulkan` zero-copy and `--hwdec=vulkan-copy`) are reported below.
 - Verification spans four CI workflows (`CI Fast`, `CI Cross-Distro`, `CI Headless`, `CI Packaging`), expanded ASan/UBSan + CamillaDSP PR checks, `scripts/luma-hil-check.sh` (explicitly separating software fallback, VA-API DMA-BUF, SDR output, and physical HDR scanout), and stress/soak/RAPL harnesses.
-- Known non-blocking test items tracked on `main`: `luma_native_controller_fallback` (`short-eof` phase) showed an intermittent slow-runner timing race on CI before passing on rerun; `unit_tests.cpp` `CamillaDspManager::probeBinary()` mock script counts non-`--help` invocations spawned by the queued `applyAndStart()` call on fast local hosts.
+
+## Benchmark Comparison: `LumaCinema 0.7.0` vs Stock `mpv v0.42.0`
+
+**Test environment** (`2027-01-01`, single-run steady-state measurement, **not** synthetic):
+- **Hardware**: Intel Core i9-13950HX · NVIDIA GeForce RTX 4060 Laptop GPU (`driver 620.85.02`) · CachyOS Linux `7.4.0-6-cachyos` · KDE Plasma Wayland (`wayland-1`)
+- **Stock reference**: `/usr/bin/mpv v0.42.0 --no-config --no-audio` (`libplacebo v7.387.0`, `FFmpeg n9.1`), window pixel size matched (`1600×1000` for 4K/8K/interpolation; `2560×1600` for 1080p neural upscaling so `1.333× > 1.3×` actively triggers neural shaders)
+- **System idle baseline** (measured via `intel-rapl:0/energy_uj` + `nvidia-smi`): CPU Package **`4.14 W`** · GPU **`7.98 W`** (`1.1%` util, **`1275 MiB`** VRAM used by desktop session)
+- **Timing column note**: `mpv` `首帧` measures *process launch → first decoded frame*; `LumaCinema` `首帧` measures *`load` RPC → `hasVideoFrame`* (after `冷启动→IPC`). Steady-state window is `5 s` after warmup (`2.0 s` for `mpv`, `3.5–6.0 s` for `LumaCinema`). CPU/GPU watts are **total system package / board draw** (not isolated process power).
+- **Samples**: Real files from `/home/buguj/视频/测试样片/` (`4K HEVC HDR10 100M`, `4K AV1 HDR10 100M`, `4K DV P5`, `8K HEVC HDR10 150M`, `1080p DV P8.1`, `Hybrid HDR10Plus DV`), plus a local `1080p 23.976fps SDR` MKV (`HELLO WORLD`) to exercise active non-DV frame interpolation.
+
+### A. Decode, Shaders & Composite Shader Chains
+
+| 场景 / 样片 | 播放器 / 模式 | 窗口像素 | 冷启动→IPC (ms) | 首帧 (ms) | RSS / PSS (MiB) | CPU% | CPU 包功耗 (W) | GPU 功耗 (W) / 占用 | 显存总占用 (MiB) | 实测 FPS | 丢帧 | 帧耗时 p50/p99 (ms) | 实际解码路径 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 4K HEVC HDR10 100M（基准） | `mpv 0.42.0` (`vulkan` 零拷贝) | 1600×1000 | 840 | 1041 | 601.7 / 437.4 | 15.9% | 4.43 | 19.10 / 20.9% | 2045 | 58.1 | 0 | — | `vulkan` |
+| 4K HEVC HDR10 100M（基准） | `mpv 0.42.0` (`vulkan-copy`) | 1600×1000 | 62 | 1150 | 834.8 / 599.6 | 78.6% | 5.36 | 20.77 / 27.1% | 2142 | 59.9 | 0 | — | `vulkan-copy` |
+| 4K HEVC HDR10 100M（基准） | `LumaCinema 0.7.0`（内嵌） | 1600×1000 | 360 | 250 | 1149.0 / 825.7 | 163.6% | 29.57 | 43.06 / 55.6% | 1887 | 60.0 | 0 | 16.70 / 33.47 | `software`¹ |
+| 4K HEVC HDR10 100M + `SSimDownscaler`（单着色器） | `mpv 0.42.0` (`vulkan-copy`) | 1600×1000 | 61 | 1309 | 860.7 / 625.6 | 75.0% | 5.73 | 23.27 / 29.5% | 2243 | 60.1 | 0 | — | `vulkan-copy` |
+| 4K HEVC HDR10 100M + `SSimDownscaler`（单着色器） | `LumaCinema 0.7.0`（内嵌） | 1600×1000 | 391 | 205 | 1207.7 / 884.6 | 166.2% | 29.76 | 47.02 / 59.6% | 2049 | 59.9 | 0 | 16.71 / 33.49 | `software`¹ |
+| 4K HEVC HDR10 100M + `CfL + SSim`（复合着色器） | `mpv 0.42.0` (`vulkan-copy`) | 1600×1000 | 65 | 1357 | 862.0 / 626.7 | 79.1% | 5.94 | 43.22 / 39.6% | 2406 | 60.1 | 0 | — | `vulkan-copy` |
+| 4K HEVC HDR10 100M + `CfL + SSim`（复合着色器） | `LumaCinema 0.7.0`（内嵌） | 1600×1000 | 402 | 264 | 1211.1 / 884.6 | 164.6% | 29.19 | 53.26 / 67.2% | 2243 | 59.6 | 0 | 16.73 / 34.80 | `software`¹ |
+| 4K AV1 HDR10 100M（基准） | `mpv 0.42.0` (`vulkan` 零拷贝) | 1600×1000 | 63 | 962 | 458.5 / 294.2 | 14.1% | 4.21 | 20.77 / 20.1% | 1950 | 59.2 | 0 | — | `vulkan` |
+| 4K AV1 HDR10 100M（基准） | `mpv 0.42.0` (`vulkan-copy`) | 1600×1000 | 61 | 1233 | 722.1 / 486.4 | 75.7% | 5.62 | 20.21 / 26.7% | 2051 | 59.9 | 0 | — | `vulkan-copy` |
+| 4K AV1 HDR10 100M（基准） | `LumaCinema 0.7.0`（内嵌） | 1600×1000 | 399 | 280 | 1248.9 / 926.1 | 194.4% | 25.95 | 43.01 / 55.3% | 1864 | 59.2 | 0 | 16.92 / 34.00 | `software`¹ |
+| 4K DV Profile 5（基准） | `mpv 0.42.0` (`vulkan-copy`) | 1600×1000 | 61 | 1490 | 858.2 / 622.8 | 77.6% | 5.95 | 18.20 / 29.4% | 2215 | 60.4 | 0 | — | `vulkan-copy` |
+| 4K DV Profile 5（基准） | `LumaCinema 0.7.0`（内嵌） | 1600×1000 | 419 | 268 | 1201.7 / 874.8 | 181.3% | 30.76 | 42.99 / 54.2% | 1868 | 59.8 | 0 | 16.75 / 33.62 | `software`¹ |
+| 8K HEVC HDR10 150M（极端压力） | `mpv 0.42.0` (`vulkan` 零拷贝) | 1600×1000 | 61 | 1011 | 945.6 / 781.4 | 23.8% | 4.67 | 33.34 / 33.3% | 2814 | 59.7 | 0 | — | `vulkan` |
+| 8K HEVC HDR10 150M（极端压力） | `mpv 0.42.0` (`vulkan-copy`) | 1600×1000 | 103 | 1642 | 1798.8 / 1486.0 | 110.3% | 37.18 | 32.42 / 41.0% | 3405 | 42.6 | 164 | — | `vulkan-copy` |
+| 8K HEVC HDR10 150M（极端压力） | `LumaCinema 0.7.0`（内嵌） | 1600×1000 | 422 | 445 | 2305.0 / 1967.0 | 596.5% | 44.58 | 37.12 / 38.4% | 2615 | 7.5 | 258 | 129.28 / 175.01 | `software`¹ |
+| 1080p DV P8.1 放大（基准） | `mpv 0.42.0` (`vulkan-copy`) | 2560×1600 | 1151 | 1457 | 669.0 / 445.2 | 21.2% | 31.15 | 19.78 / 16.8% | 2123 | 59.9 | 13 | — | `vulkan-copy` |
+| 1080p DV P8.1 放大（基准） | `LumaCinema 0.7.0`（内嵌） | 2560×1600 | 409 | 247 | 818.5 / 502.0 | 88.9% | 6.17 | 35.10 / 38.1% | 1821 | 59.9 | 0 | 16.70 / 33.41 | `software`¹ |
+| 1080p DV P8.1 + `ArtCNN-Lite` (`C4F16+SSim`) | `mpv 0.42.0` (`vulkan-copy`) | 2560×1600 | 65 | 2870 | 672.2 / 448.4 | 26.1% | 31.97 | 64.35 / 54.2% | 3080 | 59.5 | 6 | — | `vulkan-copy` |
+| 1080p DV P8.1 + `ArtCNN-Lite` (`C4F16+SSim`²) | `LumaCinema 0.7.0`（内嵌） | 2560×1600 | 444 | 1246 | 901.6 / 578.9 | 96.3% | 8.47 | 82.31 / 100.0% | 2743 | 53.2 | 36 | 20.66 / 21.00 | `software`¹ |
+| 1080p DV P8.1 + `ArtCNN` (`C4F32+CfL+SSim`) | `mpv 0.42.0` (`vulkan-copy`) | 2560×1600 | 14320 | 14332 | 698.6 / 480.9 | 25.8% | 4.65 | 51.03 / 81.6% | 3288 | 57.4 | 241³ | — | `vulkan-copy` |
+| 1080p DV P8.1 + `ArtCNN` (`C4F32+CfL+SSim`²) | `LumaCinema 0.7.0`（内嵌） | 2560×1600 | 373 | 1329 | 913.3 / 593.9 | 96.5% | 8.54 | 55.38 / 96.7% | 3363 | 10.0 | 269 | 100.31 / 109.39 | `software`¹ |
+| 1080p DV P8.1 + `CuNNy` (`4x32+CfL+SSim`) | `mpv 0.42.0` (`vulkan-copy`) | 2560×1600 | 63 | 13329 | 703.9 / 484.4 | 20.9% | 4.53 | 72.78 / 87.3% | 3344 | 54.2 | 223³ | — | `vulkan-copy` |
+| 1080p DV P8.1 + `CuNNy` (`4x32+CfL+SSim`²) | `LumaCinema 0.7.0`（内嵌） | 2560×1600 | 391 | 318 | 891.3 / 568.6 | 83.8% | 8.17 | 56.81 / 100.0% | 3281 | 12.9 | 249 | 75.32 / 158.90 | `software`¹ |
+
+### B. Frame Interpolation (`MVTools` / `NVOF` / `RIFE` & DV/HDR10+ Safe Bypass)
+
+| 场景 / 样片 | 播放器 / 模式 | 冷启动→IPC (ms) | 首帧 (ms) | RSS / PSS (MiB) | CPU% | CPU 包功耗 (W) | GPU 功耗 (W) / 占用 | 显存总占用 (MiB) | 实测输出 FPS | 丢帧 | 说明 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Hybrid HDR10+ / DV P7 (`24fps`) + `MVTools` | `mpv 0.42.0`（无补帧对照） | 62 | 1238 | 1222.3 / 925.2 | 59.9% | 4.73 | 17.15 / 18.6% | 2639 | 24.0 | 0 | 24fps 基准 |
+| Hybrid HDR10+ / DV P7 (`24fps`) + `MVTools` | `LumaCinema 0.7.0`（内嵌） | 403 | 241 | 2185.9 / 1800.3 | 180.0% | 20.05 | 30.26 / 39.1% | 1878 | 24.0 | 0 | `user-data=14/9/16/1` 自动旁路保动态元数据 |
+| 1080p SDR `24fps`（基准） | `mpv 0.42.0` (`vulkan-copy`) | 81 | 1130 | 698.2 / 470.6 | 16.0% | 19.01 | 17.11 / 5.8% | 2013 | 24.0 | 4 | — |
+| 1080p SDR `24fps`（基准） | `LumaCinema 0.7.0`（内嵌） | 380 | 235 | 872.8 / 548.7 | 45.8% | 5.35 | 23.55 / 34.9% | 1696 | 24.3 | 0 | `p50=41.40 / p99=86.27 ms` |
+| 1080p SDR `24fps` + `MVTools` | `mpv 0.42.0` (`vf=vapoursynth`) | 61 | 1176 | 1549.4 / 1328.4 | 121.9% | 11.24 | 17.95 / 13.2% | 1929 | `vfFps=59.9` | 0 | `estimated-frame-number` 记源帧 `24.0` |
+| 1080p SDR `24fps` + `MVTools` | `LumaCinema 0.7.0`（内嵌） | 437 | 339 | 1478.1 / 1153.7 | 143.6% | 17.33 | 26.61 / 37.5% | 1700 | 60.1 | 0 | 真实插帧至 60fps，`p50=16.65 / p99=33.36 ms` |
+| 1080p SDR `24fps` + `NVOF` | `mpv 0.42.0` (`luma_nvof_interp.vpy`) | 63 | 1474 | 1279.2 / 998.1 | 236.4% | 11.87 | 20.36 / 4.9% | 2036 | —⁴ | — | 图初始化中（短预热窗口未出稳态帧） |
+| 1080p SDR `24fps` + `NVOF` | `LumaCinema 0.7.0`（内嵌） | 370 | 512 | 1463.4 / 1106.1 | 217.8% | 13.49 | 20.88 / 35.3% | 1826 | —⁴ | — | 图初始化中（短预热窗口未出稳态帧） |
+| 1080p SDR `24fps` + `RIFE` (`librife`) | `mpv 0.42.0` (`luma_rife_interp.vpy`) | 63 | 1870 | 2170.6 / 1764.0 | 152.9% | 23.22 | 59.26 / 69.8% | 3884 | —⁴ | — | Vulkan NCNN 编译/预热中 |
+| 1080p SDR `24fps` + `RIFE` (`librife`⁵) | `LumaCinema 0.7.0`（内嵌） | 418 | 3573 | 1921.8 / 1547.4 | 66.3% | 10.58 | 51.62 / 61.3% | 2628 | —⁴ | — | 需 `LUMA_ALLOW_EMBEDDED_RIFE=1`（默认仅建议 Direct HDR） |
+
+**诚实结论与说明**：
+- ¹ 在本次自动化基准（`set_shader_preset` / `set_interpolation_mode` 与 `load` 紧接执行）下，`LumaCinema 0.7.0` 内嵌模式落入 `software`（CPU 解码，如 4K CPU 包功耗 `25.95–30.76 W`，8K 仅 `7.5 fps`），而单独调试启动 `4K_HEVC_HDR10` 且未并发切换策略时可命中 `vulkan-copy`。相比之下，原版 `mpv 0.42.0 --hwdec=vulkan` 零拷贝在 `4K/8K HDR10` 仅 **`4.21–4.67 W` CPU** 且 `8K 150M` 稳跑 **`59.7 fps / 0 丢帧`**——这说明 **高码率 4K/8K 与重型着色器场景目前应优先点击「影院直出（Direct HDR）」调用外部 Vulkan `gpu-next` 后端**。
+- ² 内嵌 `libmpv` 使用 OpenGL 互操作，`ShaderChainManager` 会自动将 `ArtCNN` / `CuNNy` 转译为 `glcompat`（无 Vulkan `dp4a`）。因此 `2560×1600` 下 `ArtCNN_C4F32 + CfL + SSim` 与 `CuNNy + CfL + SSim` 在内嵌模式仅 `10.0–12.9 fps`（GPU 100% 满载），而同着色器链在 `mpv 0.42.0` Vulkan (`gpu-next`) 下可达 **`54.2–57.4 fps`**（`Direct HDR` 使用的正是 Vulkan `gpu-next`）。
+- ³ `mpv` 在 `ArtCNN_C4F32` / `CuNNy` 首次加载 Vulkan 着色器编译耗时约 `13–14 s`，期间计入较多的启动/编译期丢帧；编译缓存建立后稳态运行明显更流畅。
+- ⁴ `NVOF` 与 `RIFE` 在本次 `5 s` 稳态短窗口内尚处于 VapourSynth/Vulkan 算子预热阶段（`0` 稳态计数帧），未编造 FPS；`NVOF` 此前已在独立插件验证中测得 30 fps 源 `59.4 fps`。
+- ⁵ 内嵌模式下 `RIFE` 默认受保护拦截（提示改用 Direct HDR 隔离进程），本次通过 `LUMA_ALLOW_EMBEDDED_RIFE=1` 强制放行测量。
+
+## Feature Comparison: `LumaCinema 0.7.0` vs Stock `mpv v0.42.0`
+
+| 维度 | `LumaCinema 0.7.0` | 原版 `mpv v0.42.0` (`--no-config`) |
+|---|---|---|
+| 核心视频后端 | 默认内嵌 `libmpv` OpenGL 互操作（`VulkanRingInterop` 三槽 `RGBA16F`）+ 一键外部 `mpv` Vulkan `gpu-next`（Direct HDR）+ 默认关闭的实验性原生 `FFmpeg`/`libplacebo` 引擎（当前为 Rec.709 SDR CPU 解码） | 单一原生 `gpu-next` Vulkan 后端（支持直接 `--hwdec=vulkan` 零拷贝与 `color-management-v1`） |
+| 冷启动速度与极简内存 | 完整 Qt 6 GUI 约 `360–444 ms`（`RSS ~818–1249 MiB`） | 无 GUI 约 `61–103 ms`（`vulkan` 零拷贝 `RSS ~459–946 MiB`） |
+| HDR / DV / 色彩管理 | Direct HDR 直通外部 `mpv gpu-next`；内建 4 色域 Oklab 数学管线、`DisplayColorProbe`（KWin ICC/`colord`/DRM EDID）、`luma_direct_pipeline.glsl`、伪色/波形/斑马纹；原生引擎支持 deband / 8-bit 抖动 / 3D `.cube` LUT / 自定义 SDR `.icc` | 原生完整 HDR10 / HLG / DV P5/P8 / `tone-mapping` / `icc-profile` 支持（需手动配置参数） |
+| 神经超分与着色器链 | 内置预设与 GUI 一键切换（`ArtCNN` / `ArtCNN-Lite` / `CuNNy` / `FSRCNNX` / `CfL` / `SSimDownscaler`）、OpenGL `glcompat` 自动转译、A/B 分屏对比、低显存自适应降级（`VramBudgetPolicy`） | 仅原生命令行/配置文件挂载 `--glsl-shaders=...`（无内置预设/GUI/自动降级） |
+| 补帧（MVTools / NVOF / RIFE） | 内置 GUI 开关与 VapourSynth 脚本，自带 `VK_NV_optical_flow` 硬件插件 `libluma_nvof.so`、H.273 传递与 **DV/HDR10+ 自动旁路保护** | 无内置补帧或 NVOF 插件（需用户自行编写 `.vpy` 与配置 `--vf=vapoursynth`） |
+| 音频 DSP 与发烧控制 | 集成 PipeWire 路由、受管 **CamillaDSP** 伴随进程（原生包随附）、ReplayGain / 深夜压限 / 人声增强、无缝队列、独立后台 Hi-Res 音频迷你栏 | 基础 PipeWire/ALSA 输出、内置 `lavfi`/ReplayGain/无缝播放（无内建 CamillaDSP 管理或 Hi-Res 音频 UI） |
+| 媒体库 / 私有服 / 字幕生态 | 独立 Rust `luma-hub`（SQLite WAL + 双 FTS5 1–2 字中文召回 + Landlock 沙箱 + MCP `2025-11-25`）、**Jellyfin / Emby / Plex / OpenSubsonic** 原生对接、**在线/远端字幕搜索下载**、Movie Barcode、NFO 刮削、影票/帧剪贴簿/台词跳转 | 无媒体库、无海报墙、无 Jellyfin/Plex/Subsonic 对接、无在线字幕搜索 |
+| GUI / 无障碍 / 诊断 | Matte Bento 暗房/画廊双主题（无实时毛玻璃模糊）、`BentoMotion` 与 `reducedMotion`、全键盘导航、实时管线透视 JSON 与 `--self-test` | 极简 OSC 控制条，无完整媒体管理 GUI 或结构化管线体检 JSON |
+| 脚本与极客扩展性 | 本地 Unix Socket 验证/控制 IPC + MCP 接口 + 自定义 GLSL 着色器目录（**暂不支持 mpv Lua/JS 插件生态**） | 极其成熟的 Lua / JavaScript / JSON IPC 脚本生态 |
+| 分发与合规 | 原生 `.deb`/`.rpm`/`.pkg.tar.zst`（`x86_64`/`aarch64`）+ Flatpak + Portable AppImage（含完整 Ubuntu 媒体源码归档与 `RUST_CRATES.txt`） | 各发行版官方仓库原生包 |
 
 ## Repository Layout
 
