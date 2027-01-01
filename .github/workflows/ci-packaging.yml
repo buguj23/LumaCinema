@@ -913,8 +913,8 @@ jobs:
             install -Dm0644 "/tmp/camilladsp-dist/${notice}" "AppDir/usr/share/doc/lumacinema/camilladsp/${notice}"
           done
           install -Dm0755 packaging/appimage/AppRun AppDir/AppRun
-          cp packaging/io.lumacinema.LumaCinema.desktop AppDir/io.lumacinema.LumaCinema.desktop
-          rsvg-convert -w 256 -h 256 packaging/io.lumacinema.LumaCinema.svg -o /tmp/io.lumacinema.LumaCinema.png
+          cp packaging/io.github.buguj23.LumaCinema.desktop AppDir/io.github.buguj23.LumaCinema.desktop
+          rsvg-convert -w 256 -h 256 packaging/io.github.buguj23.LumaCinema.svg -o /tmp/io.github.buguj23.LumaCinema.png
 
           QT_PREFIX="${QT_ROOT_DIR}"
           mkdir -p AppDir/usr/lib AppDir/usr/plugins AppDir/usr/qml
@@ -946,10 +946,10 @@ jobs:
             --appdir AppDir \
             --executable AppDir/usr/bin/luma-cinema \
             --executable AppDir/usr/bin/luma-hub \
-            --desktop-file AppDir/io.lumacinema.LumaCinema.desktop \
-            --icon-file /tmp/io.lumacinema.LumaCinema.png
-          install -m0644 /tmp/io.lumacinema.LumaCinema.png AppDir/io.lumacinema.LumaCinema.png
-          ln -sfn io.lumacinema.LumaCinema.png AppDir/.DirIcon
+            --desktop-file AppDir/io.github.buguj23.LumaCinema.desktop \
+            --icon-file /tmp/io.github.buguj23.LumaCinema.png
+          install -m0644 /tmp/io.github.buguj23.LumaCinema.png AppDir/io.github.buguj23.LumaCinema.png
+          ln -sfn io.github.buguj23.LumaCinema.png AppDir/.DirIcon
 
           packaging/appimage/bundle-media-libs.sh AppDir/usr/lib
 

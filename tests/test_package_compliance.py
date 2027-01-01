@@ -27,7 +27,7 @@ EXPECTED_LICENSE = (
 )
 VALID_METAINFO = f"""<?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.lumacinema.LumaCinema</id>
+  <id>io.github.buguj23.LumaCinema</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>{EXPECTED_LICENSE}</project_license>
 </component>
@@ -82,7 +82,7 @@ def populate_valid_tree(
     rust_notices_path.parent.mkdir(parents=True, exist_ok=True)
     rust_notices_path.write_text(rust_notices_body, encoding="utf-8")
 
-    metainfo_path = root / "usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml"
+    metainfo_path = root / "usr/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"
     metainfo_path.parent.mkdir(parents=True, exist_ok=True)
     metainfo_path.write_text(metainfo_xml, encoding="utf-8")
 
@@ -326,7 +326,7 @@ class PackageComplianceTests(unittest.TestCase):
             self.assertIn("LICENSE_MPL2.0.txt", bad.stderr)
 
     def test_repo_metainfo_has_expected_license(self) -> None:
-        repo_metainfo = REPO_ROOT / "packaging/io.lumacinema.LumaCinema.metainfo.xml"
+        repo_metainfo = REPO_ROOT / "packaging/io.github.buguj23.LumaCinema.metainfo.xml"
         verified = MODULE.verify_metainfo(REPO_ROOT, explicit_metainfo=repo_metainfo)
         self.assertEqual(verified, repo_metainfo)
 

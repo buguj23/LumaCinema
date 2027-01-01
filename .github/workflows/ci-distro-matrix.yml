@@ -163,7 +163,7 @@ jobs:
         run: |
           test -x /tmp/luma-stage/bin/luma-cinema
           test -f /tmp/luma-stage/share/lumacinema/shaders/luma_direct_pipeline.glsl
-          test -f /tmp/luma-stage/share/applications/io.lumacinema.LumaCinema.desktop
+          test -f /tmp/luma-stage/share/applications/io.github.buguj23.LumaCinema.desktop
           ldd /tmp/luma-stage/bin/luma-cinema | tee /tmp/ldd.txt
           ! grep -q "not found" /tmp/ldd.txt
           echo "=== Distro glibc & mpv baseline (${{ matrix.distro }}) ==="

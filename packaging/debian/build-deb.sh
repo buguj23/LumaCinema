@@ -452,10 +452,10 @@ if [[ -n "${BUNDLE_QT_DIR}" ]]; then
     python3 "${ROOT_DIR}/packaging/ci/qt-sdk-source.py" verify "${PKG_ROOT}" usr/lib/lumacinema/qt6/lib
 fi
 if command -v desktop-file-validate >/dev/null 2>&1; then
-    desktop-file-validate "${PKG_ROOT}/usr/share/applications/io.lumacinema.LumaCinema.desktop"
+    desktop-file-validate "${PKG_ROOT}/usr/share/applications/io.github.buguj23.LumaCinema.desktop"
 fi
 if command -v appstreamcli >/dev/null 2>&1; then
-    appstreamcli validate --pedantic --no-net "${PKG_ROOT}/usr/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml"
+    appstreamcli validate --pedantic --no-net "${PKG_ROOT}/usr/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"
 fi
 
 mkdir -p "${OUT_DIR}"

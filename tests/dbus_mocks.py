@@ -437,6 +437,7 @@ class MockDBusDaemon:
 
 def list_mpris_buses(prefix: str = "org.mpris.MediaPlayer2.LumaCinema") -> list[str]:
     """Return all currently registered MPRIS2 bus names matching `prefix` on the session bus."""
+    prefix_low = prefix.lower()
     if HAS_GIO:
         conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         res = conn.call_sync(
@@ -464,8 +465,8 @@ def list_mpris_buses(prefix: str = "org.mpris.MediaPlayer2.LumaCinema") -> list[
             text=True,
             timeout=5,
         )
-        names = [tok.strip("'\" ,[]()") for tok in proc.stdout.split() if prefix in tok]
-    return sorted(n for n in names if n == prefix or n.startswith(prefix + "."))
+        names = [tok.strip("'\" ,[]()") for tok in proc.stdout.split() if prefix_low in tok.lower()]
+    return sorted(n for n in names if n.lower() == prefix_low or n.lower().startswith(prefix_low + "."))
 
 
 def inspect_mpris_player(bus_name: str) -> dict[str, Any]:

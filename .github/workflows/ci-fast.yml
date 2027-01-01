@@ -432,8 +432,8 @@ jobs:
             packaging/debian/check-qt-override.sh
       - name: Validate Freedesktop desktop & AppStream metainfo
         run: |
-          desktop-file-validate packaging/io.lumacinema.LumaCinema.desktop
-          appstreamcli validate --pedantic --no-net packaging/io.lumacinema.LumaCinema.metainfo.xml
+          desktop-file-validate packaging/io.github.buguj23.LumaCinema.desktop
+          appstreamcli validate --pedantic --no-net packaging/io.github.buguj23.LumaCinema.metainfo.xml
       - name: Validate YAML workflows, Flatpak manifest & packaging lint configs
         run: |
           python3 -c '

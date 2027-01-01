@@ -41,6 +41,12 @@
 #ifdef LUMA_HAS_WL_BG_EFFECT
 #include "wayland-ext-background-effect-v1-client-protocol.h"
 #endif
+#ifdef LUMA_HAS_WL_FRACTIONAL_SCALE
+#include "wayland-fractional-scale-v1-client-protocol.h"
+#endif
+#ifdef LUMA_HAS_WL_VIEWPORTER
+#include "wayland-viewporter-client-protocol.h"
+#endif
 #endif
 
 namespace luma {
@@ -192,6 +198,16 @@ struct WaylandDisplayAdapter::Impl {
     ext_background_effect_surface_v1 *bgEffectSurf = nullptr;
     uint32_t bgEffectName = 0;
     bool bgEffectSupportsBlur = false;
+#endif
+
+#ifdef LUMA_HAS_WL_FRACTIONAL_SCALE
+    wp_fractional_scale_manager_v1 *fractionalScaleMgr = nullptr;
+    uint32_t fractionalScaleMgrName = 0;
+#endif
+
+#ifdef LUMA_HAS_WL_VIEWPORTER
+    wp_viewporter *viewporter = nullptr;
+    uint32_t viewporterName = 0;
 #endif
 
     wl_surface *currentSurface() const {
@@ -775,6 +791,22 @@ struct WaylandDisplayAdapter::Impl {
             ext_background_effect_manager_v1_add_listener(impl->bgEffectMgr, &kBgListener, impl);
         }
 #endif
+#ifdef LUMA_HAS_WL_FRACTIONAL_SCALE
+        else if (std::strcmp(interface, wp_fractional_scale_manager_v1_interface.name) == 0 && !impl->fractionalScaleMgr) {
+            // Bind global manager only; NEVER attach wp_fractional_scale_v1 to Qt's top-level wl_surface.
+            impl->fractionalScaleMgr = static_cast<wp_fractional_scale_manager_v1 *>(
+                wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1));
+            impl->fractionalScaleMgrName = name;
+        }
+#endif
+#ifdef LUMA_HAS_WL_VIEWPORTER
+        else if (std::strcmp(interface, wp_viewporter_interface.name) == 0 && !impl->viewporter) {
+            // Bind global manager only; NEVER attach wp_viewport to Qt's top-level wl_surface.
+            impl->viewporter = static_cast<wp_viewporter *>(
+                wl_registry_bind(reg, name, &wp_viewporter_interface, 1));
+            impl->viewporterName = name;
+        }
+#endif
 
         if (changed && impl->owner->m_connected) {
             impl->owner->recomputeCapabilities(true);
@@ -888,6 +920,28 @@ struct WaylandDisplayAdapter::Impl {
             impl->owner->m_caps.hasBackgroundEffect = false;
         }
 #endif
+        if (removedIface == QLatin1String("wp_fractional_scale_manager_v1")) {
+            impl->owner->m_caps.hasFractionalScale = false;
+        }
+#ifdef LUMA_HAS_WL_FRACTIONAL_SCALE
+        if (impl->fractionalScaleMgr && impl->fractionalScaleMgrName == name) {
+            wp_fractional_scale_manager_v1_destroy(impl->fractionalScaleMgr);
+            impl->fractionalScaleMgr = nullptr;
+            impl->fractionalScaleMgrName = 0;
+            impl->owner->m_caps.hasFractionalScale = false;
+        }
+#endif
+        if (removedIface == QLatin1String("wp_viewporter")) {
+            impl->owner->m_caps.hasViewporter = false;
+        }
+#ifdef LUMA_HAS_WL_VIEWPORTER
+        if (impl->viewporter && impl->viewporterName == name) {
+            wp_viewporter_destroy(impl->viewporter);
+            impl->viewporter = nullptr;
+            impl->viewporterName = 0;
+            impl->owner->m_caps.hasViewporter = false;
+        }
+#endif
         impl->owner->recomputeCapabilities(true);
     }
 
@@ -915,6 +969,12 @@ struct WaylandDisplayAdapter::Impl {
 #endif
 #ifdef LUMA_HAS_WL_BG_EFFECT
         if (bgEffectMgr) ext_background_effect_manager_v1_destroy(bgEffectMgr);
+#endif
+#ifdef LUMA_HAS_WL_FRACTIONAL_SCALE
+        if (fractionalScaleMgr) wp_fractional_scale_manager_v1_destroy(fractionalScaleMgr);
+#endif
+#ifdef LUMA_HAS_WL_VIEWPORTER
+        if (viewporter) wp_viewporter_destroy(viewporter);
 #endif
         if (compositor) wl_compositor_destroy(compositor);
         if (registry) wl_registry_destroy(registry);
@@ -965,6 +1025,22 @@ WaylandDisplayAdapter::WaylandDisplayAdapter(QObject *parent)
 
 WaylandDisplayAdapter::~WaylandDisplayAdapter() = default;
 
+wp_fractional_scale_manager_v1 *WaylandDisplayAdapter::fractionalScaleManager() const {
+#if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WL_FRACTIONAL_SCALE)
+    return m_impl ? m_impl->fractionalScaleMgr : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+wp_viewporter *WaylandDisplayAdapter::viewporter() const {
+#if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WL_VIEWPORTER)
+    return m_impl ? m_impl->viewporter : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
 void WaylandDisplayAdapter::recomputeCapabilities(bool emitSignal) {
     QStringList active;
 #ifdef LUMA_HAS_WAYLAND_NATIVE
@@ -992,6 +1068,12 @@ void WaylandDisplayAdapter::recomputeCapabilities(bool emitSignal) {
         hasBlurProto = true;
         active << QStringLiteral("ext_background_effect_manager_v1");
     }
+#endif
+#ifdef LUMA_HAS_WL_FRACTIONAL_SCALE
+    if (m_impl->fractionalScaleMgr) active << QStringLiteral("wp_fractional_scale_manager_v1");
+#endif
+#ifdef LUMA_HAS_WL_VIEWPORTER
+    if (m_impl->viewporter) active << QStringLiteral("wp_viewporter");
 #endif
     m_nativeBlurAvailable = (m_impl->compositor != nullptr) && hasBlurProto;
     if (!m_nativeBlurAvailable) m_nativeBlurActive = false;

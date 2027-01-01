@@ -152,8 +152,8 @@ done
 %endif
 
 %check
-desktop-file-validate %{buildroot}%{_datadir}/applications/io.lumacinema.LumaCinema.desktop
-appstreamcli validate --pedantic --no-net %{buildroot}%{_datadir}/metainfo/io.lumacinema.LumaCinema.metainfo.xml
+desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.buguj23.LumaCinema.desktop
+appstreamcli validate --pedantic --no-net %{buildroot}%{_datadir}/metainfo/io.github.buguj23.LumaCinema.metainfo.xml
 if [ -n "$(find %{buildroot} ! -type l -perm -0002 -print)" ]; then
     echo "ERROR: World-writable paths found in buildroot" >&2
     find %{buildroot} ! -type l -perm -0002 -ls >&2
@@ -177,9 +177,9 @@ dbus-run-session -- python3 tests/test_camilladsp_route.py \
 %{_libdir}/lumacinema/libluma-placebo-libav.so*
 %dir %{_datadir}/lumacinema
 %{_datadir}/lumacinema/*
-%{_datadir}/applications/io.lumacinema.LumaCinema.desktop
-%{_datadir}/icons/hicolor/scalable/apps/io.lumacinema.LumaCinema.svg
-%{_datadir}/metainfo/io.lumacinema.LumaCinema.metainfo.xml
+%{_datadir}/applications/io.github.buguj23.LumaCinema.desktop
+%{_datadir}/icons/hicolor/scalable/apps/io.github.buguj23.LumaCinema.svg
+%{_datadir}/metainfo/io.github.buguj23.LumaCinema.metainfo.xml
 %{_userunitdir}/luma-hub.service
 %if %{with bundled_camilladsp}
 %dir %{_libexecdir}/lumacinema

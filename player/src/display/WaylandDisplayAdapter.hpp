@@ -5,6 +5,9 @@
 #include <QPointer>
 #include <memory>
 
+struct wp_fractional_scale_manager_v1;
+struct wp_viewporter;
+
 namespace luma {
 
 // Native Wayland Display Adapter built around a single wl_registry listener with full
@@ -40,6 +43,12 @@ public:
     bool nativeBlurActive() const { return m_nativeBlurActive; }
     bool idleInhibitAvailable() const { return m_caps.hasIdleInhibit; }
     bool contentTypeAvailable() const { return m_caps.hasContentType; }
+
+    // Read-only Wayland scaling protocol handles for LumaCinema-owned video subsurfaces ONLY.
+    // NEVER call wp_fractional_scale_manager_v1_get_fractional_scale or wp_viewporter_get_viewport
+    // on Qt's top-level wl_surface (QtWayland owns those surface extensions on Qt 6.10+).
+    wp_fractional_scale_manager_v1 *fractionalScaleManager() const;
+    wp_viewporter *viewporter() const;
 
 private:
     void recomputeCapabilities(bool emitSignal = true);

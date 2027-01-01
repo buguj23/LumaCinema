@@ -11,9 +11,6 @@ sdk: org.kde.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
 command: luma-cinema
-rename-desktop-file: io.lumacinema.LumaCinema.desktop
-rename-appdata-file: io.lumacinema.LumaCinema.metainfo.xml
-rename-icon: io.lumacinema.LumaCinema
 
 finish-args:
   - --share=ipc
