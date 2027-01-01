@@ -4,7 +4,7 @@ This historical overview is superseded for the refactor branch by
 [ADR-001/002 and Sections 9–10](ARCHITECTURE_BOTTOM_LAYER.md),
 [experimental native engine boundaries](NATIVE_PLACEBO_ENGINE.md),
 [per-package licensing & compliance](LICENSING_AND_COMPLIANCE.md),
-and the [live handoff record](HANDOFF_2026-12-30.md).
+and the [archived handoff record](archive/HANDOFF_2026-12-30.md).
 
 ## Design Principles
 

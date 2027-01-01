@@ -2,8 +2,17 @@ name: CI Packaging & Release (Primary Native Packages + Secondary Flatpak/AppIma
 
 on:
   push:
-    branches: [main, 'refactor/**']
+    branches: [main]
     tags: ['v*']
+    paths:
+      - 'packaging/**'
+      - '.github/workflows/ci-packaging.yml'
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - '.github/workflows/ci-packaging.yml'
+  schedule:
+    - cron: '0 5 * * 0'
   workflow_dispatch:
 
 concurrency:
@@ -280,7 +289,7 @@ jobs:
             qt6-multimedia-devel qt6-shadertools-devel \
             qt6-declarative-tools qt6-declarative-imports libQt6Svg6 \
             mpv-devel libplacebo-devel libass-devel \
-            ffmpeg-7-libavcodec-devel ffmpeg-7-libavformat-devel ffmpeg-7-libavutil-devel ffmpeg-7-libswresample-devel \
+            'pkgconfig(libavcodec)' 'pkgconfig(libavformat)' 'pkgconfig(libavutil)' 'pkgconfig(libswresample)' \
             pipewire-devel alsa-devel vulkan-devel \
             Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
@@ -654,7 +663,7 @@ jobs:
             qt6-multimedia-devel qt6-shadertools-devel \
             qt6-declarative-tools qt6-declarative-imports libQt6Svg6 \
             mpv-devel libplacebo-devel libass-devel \
-            ffmpeg-7-libavcodec-devel ffmpeg-7-libavformat-devel ffmpeg-7-libavutil-devel ffmpeg-7-libswresample-devel \
+            'pkgconfig(libavcodec)' 'pkgconfig(libavformat)' 'pkgconfig(libavutil)' 'pkgconfig(libswresample)' \
             pipewire-devel alsa-devel vulkan-devel \
             Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \

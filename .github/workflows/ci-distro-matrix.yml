@@ -1,8 +1,6 @@
 name: CI Cross-Distro Compatibility Matrix
 
 on:
-  push:
-    branches: [main, 'refactor/**']
   pull_request:
     types: [labeled, synchronize, reopened]
   schedule:
@@ -104,11 +102,11 @@ jobs:
             qt6-multimedia-devel qt6-shadertools-devel \
             qt6-declarative-tools qt6-declarative-imports libQt6Svg6 \
             mpv mpv-devel pipewire-devel pipewire pipewire-tools wireplumber dbus-1 alsa-devel libplacebo-devel libass-devel \
-            ffmpeg-7-libavcodec-devel ffmpeg-7-libavformat-devel ffmpeg-7-libavutil-devel ffmpeg-7-libswresample-devel \
+            'pkgconfig(libavcodec)' 'pkgconfig(libavformat)' 'pkgconfig(libavutil)' 'pkgconfig(libswresample)' \
             vulkan-devel Mesa-libGL-devel Mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel libX11-devel libXrandr-devel \
             liburing-devel sqlite3-devel dbus-1-devel \
-            ffmpeg-7 libturbojpeg0 libpng16-16 libwebp7 dejavu-fonts xorg-x11-server-Xvfb libvulkan_lvp Mesa-dri
+            /usr/bin/ffmpeg libturbojpeg0 libpng16-16 libwebp7 dejavu-fonts xorg-x11-server-Xvfb libvulkan_lvp Mesa-dri
 
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@v1.2

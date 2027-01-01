@@ -3,6 +3,10 @@ name: CI Headless Multi-Compositor & Pipeline Matrix
 on:
   push:
     branches: [main, 'refactor/**']
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+      - '**/*.md'
   pull_request:
     paths:
       - 'player/**'

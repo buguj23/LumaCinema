@@ -192,10 +192,10 @@ audio tuning is deferred, not silently claimed complete.
 - Reference designs/licenses are recorded in
   [REFERENCES_BOTTOM_LAYER.md](REFERENCES_BOTTOM_LAYER.md) and
   [LICENSING_AND_COMPLIANCE.md](LICENSING_AND_COMPLIANCE.md); live CI/HIL
-  status is tracked in [HANDOFF_2026-12-30.md](HANDOFF_2026-12-30.md) and
-  [FINAL_PLAN_2026-12-30.md](FINAL_PLAN_2026-12-30.md) (historical framework
+  status is tracked in [archive/HANDOFF_2026-12-30.md](archive/HANDOFF_2026-12-30.md) and
+  [archive/FINAL_PLAN_2026-12-30.md](archive/FINAL_PLAN_2026-12-30.md) (historical framework
   microbenchmarks are archived in
-  [FRAMEWORK_PROGRESS_2026-12-30.md](FRAMEWORK_PROGRESS_2026-12-30.md)).
+  [archive/FRAMEWORK_PROGRESS_2026-12-30.md](archive/FRAMEWORK_PROGRESS_2026-12-30.md)).
 
 ## 10. HDR-01 Integration, Color Controls & Provenance Amendment (2026-12-31)
 
