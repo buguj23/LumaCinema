@@ -6,6 +6,9 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLocalSocket>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -332,13 +335,137 @@ void testPlayerStartupHubAutostart(const QString &playerBin) {
     }
 }
 
+void verifyAdr001GpuAndAudioFields(const QJsonObject &root, const char *label) {
+    const std::string prefix = std::string(label) + ": ";
+    expect(root.value(QStringLiteral("schemaVersion")).toInt() == 1,
+           (prefix + "schemaVersion == 1").c_str());
+
+    const QJsonObject gpu = root.value(QStringLiteral("gpu")).toObject();
+    expect(!gpu.isEmpty()
+               && !gpu.value(QStringLiteral("rhiBackend")).toString().isEmpty()
+               && !gpu.value(QStringLiteral("renderPath")).toString().isEmpty()
+               && !gpu.value(QStringLiteral("vulkanDevice")).toString().isEmpty()
+               && !gpu.value(QStringLiteral("vulkanDeviceType")).toString().isEmpty()
+               && gpu.value(QStringLiteral("vulkanVideoDetails")).isObject(),
+           (prefix + "gpu section has complete ADR-001 fields").c_str());
+
+    const QJsonObject audio = root.value(QStringLiteral("audio")).toObject();
+    expect(!audio.isEmpty()
+               && !audio.value(QStringLiteral("backend")).toString().isEmpty()
+               && !audio.value(QStringLiteral("activeSink")).toString().isEmpty()
+               && !audio.value(QStringLiteral("sessionMode")).toString().isEmpty()
+               && audio.value(QStringLiteral("detectedSinks")).isArray()
+               && audio.value(QStringLiteral("camillaDspAvailable")).isBool()
+               && !audio.value(QStringLiteral("reserveDeviceState")).toString().isEmpty(),
+           (prefix + "audio section has complete ADR-001 fields").c_str());
+
+    const QJsonObject invariants = root.value(QStringLiteral("invariants")).toObject();
+    expect(invariants.value(QStringLiteral("zeroCrash")).toBool(false),
+           (prefix + "invariants.zeroCrash is true").c_str());
+
+    const QJsonObject process = root.value(QStringLiteral("process")).toObject();
+    expect(process.value(QStringLiteral("startupMs")).toInteger(-1) >= 0,
+           (prefix + "process.startupMs >= 0").c_str());
+}
+
+void testSelfTestDeferredProbes(const QString &playerBin) {
+    if (!QFileInfo::exists(playerBin) || !QFileInfo(playerBin).isExecutable()) {
+        return;
+    }
+
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "QTemporaryDir created for self-test deferred-probe checks");
+    if (!tmp.isValid()) {
+        return;
+    }
+
+    const QString runtimeDir = tmp.filePath(QStringLiteral("run"));
+    QDir().mkpath(runtimeDir);
+
+    auto makeEnv = [&]() {
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("XDG_RUNTIME_DIR"), runtimeDir);
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        env.insert(QStringLiteral("LIBGL_ALWAYS_SOFTWARE"), QStringLiteral("1"));
+        env.insert(QStringLiteral("QSG_RHI_BACKEND"), QStringLiteral("opengl"));
+        env.insert(QStringLiteral("LUMA_NO_AUTOSPAWN_HUB"), QStringLiteral("1"));
+        return env;
+    };
+
+    // 1. probe-only self-test dumps complete ADR-001 schemaVersion=1 JSON to stdout ('-').
+    {
+        QProcess proc;
+        proc.setProgram(playerBin);
+        proc.setArguments({
+            QStringLiteral("--self-test"),
+            QStringLiteral("--self-test-profile"), QStringLiteral("probe-only"),
+            QStringLiteral("--self-test-duration-ms"), QStringLiteral("200"),
+            QStringLiteral("--dump-pipeline-json"), QStringLiteral("-"),
+        });
+        proc.setProcessEnvironment(makeEnv());
+        proc.start();
+        const bool finished = proc.waitForFinished(15000);
+        expect(finished && proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0,
+               "probe-only --dump-pipeline-json - exits cleanly with code 0");
+
+        QJsonParseError parseErr{};
+        const QJsonDocument doc = QJsonDocument::fromJson(proc.readAllStandardOutput(), &parseErr);
+        expect(parseErr.error == QJsonParseError::NoError && doc.isObject(),
+               "probe-only --dump-pipeline-json - produces valid JSON object on stdout");
+        if (doc.isObject()) {
+            verifyAdr001GpuAndAudioFields(doc.object(), "probe-only");
+            const QJsonObject process = doc.object().value(QStringLiteral("process")).toObject();
+            expect(process.value(QStringLiteral("qmlErrorCount")).toInt(-1) == 0,
+                   "probe-only: process.qmlErrorCount == 0");
+        }
+    }
+
+    // 2. Non-probe-only media self-test early error path (errorOccurred) still populates
+    //    complete ADR-001 GPU and audio diagnostics via buildFullReport() without eager
+    //    pre-show player.ensureInitialized().
+    {
+        const QString jsonOut = tmp.filePath(QStringLiteral("early_error_report.json"));
+        const QString missingMedia = tmp.filePath(QStringLiteral("nonexistent_selftest_media.mp4"));
+
+        QProcess proc;
+        proc.setProgram(playerBin);
+        proc.setArguments({
+            QStringLiteral("--self-test"),
+            QStringLiteral("--self-test-profile"), QStringLiteral("video"),
+            QStringLiteral("--media"), missingMedia,
+            QStringLiteral("--self-test-duration-ms"), QStringLiteral("500"),
+            QStringLiteral("--dump-pipeline-json"), jsonOut,
+        });
+        proc.setProcessEnvironment(makeEnv());
+        proc.start();
+        const bool finished = proc.waitForFinished(15000);
+        expect(finished && proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 1,
+               "video self-test on missing media exits cleanly with code 1");
+
+        QFile f(jsonOut);
+        const bool opened = f.open(QIODevice::ReadOnly);
+        expect(opened, "video self-test early-error path wrote diagnostics JSON file");
+        if (opened) {
+            QJsonParseError parseErr{};
+            const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &parseErr);
+            expect(parseErr.error == QJsonParseError::NoError && doc.isObject(),
+                   "video self-test early-error diagnostics JSON is valid");
+            if (doc.isObject()) {
+                verifyAdr001GpuAndAudioFields(doc.object(), "media-early-error");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     testSingleFontScanMatchesDirectLookups();
     if (argc > 1) {
-        testPlayerStartupHubAutostart(QString::fromLocal8Bit(argv[1]));
+        const QString playerBin = QString::fromLocal8Bit(argv[1]);
+        testPlayerStartupHubAutostart(playerBin);
+        testSelfTestDeferredProbes(playerBin);
     }
     return g_failures == 0 ? 0 : 1;
 }

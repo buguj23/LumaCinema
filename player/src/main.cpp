@@ -786,11 +786,11 @@ int main(int argc, char *argv[]) {
                 }, Qt::DirectConnection);
             }
 
-            // In --self-test with video/hdr/audio media, mount PlayerView + VideoViewportItem BEFORE
-            // the first show() so slow headless Wayland compositors (kwin_wayland --virtual / mutter)
-            // initialize the render context on frame 1 instead of stalling on the Library view!
+            // In --self-test with video/hdr/audio media, mount PlayerView BEFORE the first show()
+            // so slow headless Wayland compositors (kwin_wayland --virtual / mutter) enter the
+            // player route on frame 1 while deferring libmpv initialization until videoEngine.openMedia()
+            // runs after app.exec() starts.
             if (selfTestMode && selfTestProfile != QLatin1String("probe-only") && !firstMedia.isEmpty()) {
-                player.ensureInitialized();
                 win->setProperty("currentRoute", QStringLiteral("player"));
             }
 
@@ -914,8 +914,6 @@ int main(int argc, char *argv[]) {
     // NON-INTERACTIVE HEADLESS / HIL SELF-TEST MODE (ADR-001 --self-test)
     // =========================================================================
     if (selfTestMode) {
-        vulkan.ensureInitialized();
-        pipewire.ensureAudioSubsystemInitialized();
         if (!selfTestUnmute) {
             player.setMuted(true);
             player.setVolume(0.0);
@@ -960,6 +958,7 @@ int main(int argc, char *argv[]) {
                         QObject::disconnect(*conn);
                         (*finishSelfTestFn)(forcedExitCode);
                     });
+                pipewire.ensureAudioSubsystemInitialized();
                 QTimer::singleShot(1500, &app, [finishSelfTestFn, forcedExitCode, conn]() {
                     QObject::disconnect(*conn);
                     (*finishSelfTestFn)(forcedExitCode);
