@@ -776,7 +776,12 @@ Item {
                                     width: parent.width - 46
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: 3
-                                    Text { text: "实验性 FFmpeg + libplacebo 引擎"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
+                                    Text {
+                                        text: Player.nativeVideoEngineDiagnostics.compiled === false
+                                            ? "实验性 FFmpeg + libplacebo 引擎（已冻结）"
+                                            : "实验性 FFmpeg + libplacebo 引擎"
+                                        color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width
+                                    }
                                     Text { text: Player.nativeVideoEngineReason; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
                                     Text {
                                         readonly property var diagnostics: Player.nativeVideoEngineDiagnostics

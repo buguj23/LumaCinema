@@ -48,6 +48,7 @@ def write_executable_script(path: Path, body: str) -> None:
 def populate_valid_tree(
     root: Path,
     *,
+    include_helper: bool = True,
     helper_rel: str = "usr/lib/lumacinema/libluma-placebo-libav.so.1",
     camilladsp_rel: str = "usr/lib/lumacinema/luma-camilladsp",
     notice_dir_rel: str = "usr/share/licenses/lumacinema/camilladsp",
@@ -58,11 +59,12 @@ def populate_valid_tree(
     source_commit: str = TEST_COMMIT,
     source_version: str = TEST_VERSION,
 ) -> None:
-    helper_target = root / f"{helper_rel}.0.0"
-    helper_target.parent.mkdir(parents=True, exist_ok=True)
-    helper_target.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32)
-    helper_link = root / helper_rel
-    helper_link.symlink_to(helper_target.name)
+    if include_helper:
+        helper_target = root / f"{helper_rel}.0.0"
+        helper_target.parent.mkdir(parents=True, exist_ok=True)
+        helper_target.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32)
+        helper_link = root / helper_rel
+        helper_link.symlink_to(helper_target.name)
 
     write_executable_script(
         root / camilladsp_rel,
@@ -88,14 +90,30 @@ def populate_valid_tree(
 
 
 class PackageComplianceTests(unittest.TestCase):
-    def test_arch_layout_passes(self) -> None:
+    def test_default_frozen_layout_without_helper_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            populate_valid_tree(root)
+            populate_valid_tree(root, include_helper=False)
             result = MODULE.verify_package_tree(
                 root,
                 camilladsp_version=TEST_VERSION,
                 camilladsp_commit=TEST_COMMIT,
+            )
+            self.assertEqual(result["helper_lib"], "absent")
+            self.assertIn(TEST_VERSION, result["camilladsp_version"])
+            self.assertIn("usr/lib/lumacinema/luma-camilladsp", result["camilladsp_bin"])
+            self.assertIn("usr/share/licenses/lumacinema/camilladsp", result["camilladsp_notice_dir"])
+            self.assertTrue(result["rust_notices"].endswith("usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt"))
+
+    def test_arch_layout_with_opt_in_helper_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root, include_helper=True)
+            result = MODULE.verify_package_tree(
+                root,
+                camilladsp_version=TEST_VERSION,
+                camilladsp_commit=TEST_COMMIT,
+                require_native_helper=True,
             )
             self.assertIn(TEST_VERSION, result["camilladsp_version"])
             self.assertTrue(result["helper_lib"].endswith("libluma-placebo-libav.so.1"))
@@ -103,16 +121,16 @@ class PackageComplianceTests(unittest.TestCase):
             self.assertIn("usr/share/licenses/lumacinema/camilladsp", result["camilladsp_notice_dir"])
             self.assertTrue(result["rust_notices"].endswith("usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt"))
 
-    def test_missing_helper_lib_fails(self) -> None:
+    def test_missing_helper_lib_fails_when_required(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            populate_valid_tree(root)
-            (root / "usr/lib/lumacinema/libluma-placebo-libav.so.1").unlink()
+            populate_valid_tree(root, include_helper=False)
             with self.assertRaisesRegex(MODULE.ComplianceError, "Missing native engine helper"):
                 MODULE.verify_package_tree(
                     root,
                     camilladsp_version=TEST_VERSION,
                     camilladsp_commit=TEST_COMMIT,
+                    require_native_helper=True,
                 )
 
     def test_non_elf_helper_lib_fails(self) -> None:
@@ -253,7 +271,7 @@ class PackageComplianceTests(unittest.TestCase):
     def test_cli_uses_env_vars_and_returns_expected_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            populate_valid_tree(root)
+            populate_valid_tree(root, include_helper=False)
             env = os.environ.copy()
             env["CAMILLADSP_COMMIT"] = TEST_COMMIT
             env["CAMILLADSP_REPORTED_VERSION"] = TEST_VERSION
@@ -267,6 +285,28 @@ class PackageComplianceTests(unittest.TestCase):
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("[OK] Package compliance verified", ok.stdout)
+            self.assertIn("helper=absent", ok.stdout)
+
+            strict_missing = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(root), "--require-native-helper"],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertNotEqual(strict_missing.returncode, 0)
+            self.assertIn("Missing native engine helper", strict_missing.stderr)
+
+            populate_valid_tree(root, include_helper=True)
+            strict_ok = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(root), "--require-native-helper"],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(strict_ok.returncode, 0, strict_ok.stderr)
+            self.assertIn("libluma-placebo-libav.so.1", strict_ok.stdout)
 
             (root / "usr/share/licenses/lumacinema/camilladsp/LICENSE_MPL2.0.txt").unlink()
             bad = subprocess.run(

@@ -1,8 +1,23 @@
-# Experimental native FFmpeg/libplacebo engine
+# Experimental native FFmpeg/libplacebo engine (Frozen under Route A)
 
-HDR-01 remains an experimental, default-off second engine. As of the 2026-12-30
+> **Route A Freeze Notice:** `NativeVideoEngine` (HDR-01) is **frozen** and
+> **compiled OFF by default** (`ENABLE_NATIVE_PLACEBO_ENGINE=OFF`) in all default
+> CMake presets, CI workflows, and x86_64 distribution packages. Active playback
+> architecture work is focused on **stock Vulkan `mpv`** (`gpu-next` / Wayland
+> subsurface path). Contributors should target stock Vulkan `mpv` rather than
+> extending this frozen engine.
+>
+> To audit or reproduce legacy native-engine behavior locally, explicitly opt in
+> at configure time with:
+> `cmake -S . -B build -G Ninja -DENABLE_NATIVE_PLACEBO_ENGINE=ON -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON`
+>
+> **Honest boundary & licensing note:** Combined LumaCinema binaries are **NOT MIT-only**.
+> No claims are made for physical HDR scanout, Dolby Vision P7 FEL/RPU, decode-to-display
+> zero-copy, or sub-100ms cold start.
+
+HDR-01 remains a frozen, opt-in legacy second engine. As of the 2026-12-30
 local checkpoint, application selection, capability diagnostics, a persisted QML
-switch, and a production controller fallback test are connected. The evidence
+switch, and a production controller fallback test were connected. The evidence
 below distinguishes local software-GPU coverage from hardware and distribution
 qualification. folia-major remains on hold.
 
@@ -335,12 +350,15 @@ the lease is held. The test checks that counter, one metadata probe, the active
 stream count, progress and release at stop. The silent AAC fixture covers PCM
 consumption and clock progression. Runtime results are tracked in the handoff.
 
-Remaining WIP includes a complete audit of every runtime preference and native
-operation, controller waveform capture and track changes, a build without
-native development packages, sanitizer coverage for
-the changed controller path, long-run soak, and hardware HDR qualification.
-Physical HDR scanout, Dolby Vision RPU/FEL, hardware decode, decode-to-display
-zero-copy and movie-performance claims remain unverified.
+**Frozen / Superseded WIP (Route A):** The previously tracked WIP items below
+are **frozen** and superseded by the stock Vulkan `mpv` architecture—do not
+start new work on them inside `NativeVideoEngine`. Previously deferred items
+included a complete audit of every runtime preference and native operation,
+controller waveform capture and track changes, a build without native
+development packages, sanitizer coverage for the changed controller path,
+long-run soak, and hardware HDR qualification. Physical HDR scanout, Dolby
+Vision RPU/FEL, hardware decode, decode-to-display zero-copy, and
+movie-performance claims remain unverified.
 
 ## Wrap-up hardening and real RTX 4060 hardware evidence (2026-12-30)
 
