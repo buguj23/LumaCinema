@@ -1071,18 +1071,21 @@ async fn dispatch_rpc_value(
                         "ok": complete,
                         "error": error,
                         "incomplete": !complete,
+                        "depthLimited": report.depth_limited,
+                        "depthLimitedDirs": report.depth_limited_dirs,
                         "errors": report.errors,
                         "indexed": report.indexed,
                         "pruned": report.pruned,
                         "pendingThumbs": pending_count,
+                        "pendingThumbsDeferred": report.pending_jobs_deferred,
                         "total": total
                     })
                 }
                 Ok((Err(e), _)) => {
-                    json!({ "ok": false, "error": e.to_string(), "incomplete": true, "indexed": 0, "pruned": 0, "pendingThumbs": 0, "total": 0 })
+                    json!({ "ok": false, "error": e.to_string(), "incomplete": true, "depthLimited": false, "depthLimitedDirs": 0, "indexed": 0, "pruned": 0, "pendingThumbs": 0, "total": 0 })
                 }
                 Err(e) => {
-                    json!({ "ok": false, "error": e.to_string(), "incomplete": true, "indexed": 0, "pruned": 0, "pendingThumbs": 0, "total": 0 })
+                    json!({ "ok": false, "error": e.to_string(), "incomplete": true, "depthLimited": false, "depthLimitedDirs": 0, "indexed": 0, "pruned": 0, "pendingThumbs": 0, "total": 0 })
                 }
             }
         }
@@ -6219,6 +6222,78 @@ mod tests {
 
         jf_srv.abort();
         hang_srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn library_scan_rpc_reports_depth_limited_and_complete_fields() {
+        let base = std::env::temp_dir().join(format!(
+            "luma_api_scan_depth_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let deep_root = base.join("deep_lib");
+        let deep_leaf = deep_root.join("d1/d2/d3/d4/d5/d6/d7/d8/d9");
+        std::fs::create_dir_all(&deep_leaf).unwrap();
+        std::fs::write(deep_root.join("Top.2024.mkv"), b"top_bytes").unwrap();
+        std::fs::write(deep_leaf.join("Deep.2025.mkv"), b"deep_bytes").unwrap();
+
+        let ok_root = base.join("ok_lib");
+        let ok_leaf = ok_root.join("d1/d2/d3/d4/d5/d6/d7");
+        std::fs::create_dir_all(&ok_leaf).unwrap();
+        std::fs::write(ok_leaf.join("AtDepth8.2024.mkv"), b"ok_bytes").unwrap();
+
+        let td = base.join("thumbs");
+        let db = LibraryDb::open(&base.join("test.db")).unwrap();
+        let mcp = test_mcp_info();
+
+        let deep_resp = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "library.scan",
+                "params": { "path": deep_root.to_string_lossy() }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(deep_resp["result"]["ok"], false);
+        assert_eq!(deep_resp["result"]["incomplete"], true);
+        assert_eq!(deep_resp["result"]["depthLimited"], true);
+        assert_eq!(deep_resp["result"]["depthLimitedDirs"], 1);
+        assert!(
+            !deep_resp["result"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
+
+        let ok_resp = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "library.scan",
+                "params": { "path": ok_root.to_string_lossy() }
+            })
+            .to_string(),
+            &db,
+            &td,
+            &mcp,
+        )
+        .await;
+        assert_eq!(ok_resp["result"]["ok"], true);
+        assert_eq!(ok_resp["result"]["incomplete"], false);
+        assert_eq!(ok_resp["result"]["depthLimited"], false);
+        assert_eq!(ok_resp["result"]["depthLimitedDirs"], 0);
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&base);
     }
 
