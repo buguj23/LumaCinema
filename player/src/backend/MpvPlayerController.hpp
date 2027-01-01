@@ -25,6 +25,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QRectF>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
@@ -32,6 +33,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -673,6 +675,23 @@ private:
     void applyNativeRenderSettings();
     std::unique_ptr<NativePlaybackState> m_native;
     void initMpv();
+    uint64_t nextAsyncPropertyReplyId();
+    void mpvSetStringAsync(const char *prop,
+                           const QByteArray &value,
+                           std::function<void(int)> onReply = {});
+    void mpvSetStringAsync(const char *prop,
+                           const char *value,
+                           std::function<void(int)> onReply = {});
+    void mpvSetStringAsync(const char *prop,
+                           const QString &value,
+                           std::function<void(int)> onReply = {});
+    void mpvGetAsync(const char *prop,
+                     int format,
+                     std::function<void(int, const QVariant &)> onReply);
+    void requestLiveStatsSnapshotAsync(bool seedInitialHistory);
+    void probeSidecarArtworkAsync(const QString &mediaPath, uint64_t generation);
+    void applyOsdDimensionsMap(const QVariantMap &d);
+    void rebuildTracksFromCache();
     void syncTimers();
     void applyCinemaToneCurve();
     void applyColorManagement();
@@ -744,6 +763,23 @@ private:
     PlaybackSession m_session;
 
     mpv_handle *m_mpv = nullptr;
+    bool m_mpvInitialized = false;
+    uint64_t m_nextAsyncReplyId = 100000;
+    QHash<uint64_t, std::function<void(int, const QVariant &)>> m_pendingGetReplies;
+    QHash<uint64_t, std::function<void(int)>> m_pendingSetReplies;
+    bool m_statsBatchInFlight = false;
+    uint64_t m_statsBatchGeneration = 0;
+    uint64_t m_mediaInfoBatchSeq = 0;
+    bool m_hdrSplashEmittedForSession = false;
+    bool m_sidecarArtProbedForSession = false;
+    QString m_cachedSidecarArtUrl;
+    QVariantList m_rawTrackList;
+    QString m_currentSubtitleText;
+    QSet<QString> m_autoDiscoveredSubPaths;
+    QString m_embeddedOutGamma;
+    std::atomic<uint64_t> m_estimatedFrameNumber{0};
+    qint64 m_cachedFrameDropCount = 0;
+    double m_cachedEstimatedVfFps = 0.0;
     VulkanTelemetry *m_vulkan = nullptr;
     PipeWireController *m_pipewire = nullptr;
     DisplayColorProbe *m_displayColor = nullptr;

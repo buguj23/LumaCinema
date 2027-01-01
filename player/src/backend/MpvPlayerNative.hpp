@@ -54,6 +54,7 @@ struct NativePlaybackState {
     bool selected = false;
     bool suppressMpv = false;
     bool startingMpv = false;
+    bool restoringFallbackTracks = false;
     bool startSeen = false;
     bool desiredPaused = false;
     bool mpvContextReady = true;
