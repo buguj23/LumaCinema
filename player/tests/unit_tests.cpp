@@ -5013,6 +5013,14 @@ void testAsyncAlsaReservationAndRouteCoordination() {
                "Declining MockReservePeer registered on private D-Bus");
 
         PipeWireController pw(nullptr);
+        // Let the one-shot initial background capability probe finish before injecting
+        // synthetic capabilities so it cannot race and overwrite caps.pipewireAvailable.
+        bool initialProbed = false;
+        QObject::connect(&pw, &PipeWireController::capabilitiesProbed, &pw,
+                         [&]() { initialProbed = true; });
+        pw.ensureAudioSubsystemInitialized();
+        expect(waitUntil([&]() { return initialProbed; }, 3000),
+               "PipeWireController initial async probe completed before synthetic capability injection");
         pw.outputArbiter()->reserver()->setDbusConnectionForTest(clientBus);
         pw.outputArbiter()->setCapabilities(caps);
         pw.setSelectedSink(QStringLiteral("alsa/hw:0,0"));
@@ -5312,24 +5320,29 @@ void testAsyncDisplayColorProbeAndStaleGeneration() {
         probe.setDbusConnectionForTest(QDBusConnection(QStringLiteral("luma-disconnected-test-bus")));
 
         const QThread *uiThread = QThread::currentThread();
-        std::atomic<bool> workerRanOffUiThread{false};
-        std::atomic<bool> firstEntered{false};
-        std::atomic<bool> releaseFirst{false};
+        struct StaleGenState {
+            std::atomic<bool> workerRanOffUiThread{false};
+            std::atomic<bool> firstEntered{false};
+            std::atomic<bool> releaseFirst{false};
+            std::atomic<bool> firstDone{false};
+        };
+        auto st = std::make_shared<StaleGenState>();
 
-        probe.setFileProbeOverrideForTest([&](const QString &connector,
-                                              bool /*useKwin*/,
-                                              const QStringList & /*candidates*/) -> DisplayColorProbe::FileProbeResult {
-            workerRanOffUiThread.store(QThread::currentThread() != uiThread, std::memory_order_relaxed);
+        probe.setFileProbeOverrideForTest([uiThread, st](const QString &connector,
+                                                         bool /*useKwin*/,
+                                                         const QStringList & /*candidates*/) -> DisplayColorProbe::FileProbeResult {
+            st->workerRanOffUiThread.store(QThread::currentThread() != uiThread, std::memory_order_relaxed);
             DisplayColorProbe::FileProbeResult res;
             if (connector == QLatin1String("DP-1")) {
-                firstEntered.store(true, std::memory_order_release);
+                st->firstEntered.store(true, std::memory_order_release);
                 QElapsedTimer w;
                 w.start();
-                while (!releaseFirst.load(std::memory_order_acquire) && w.elapsed() < 2000) {
+                while (!st->releaseFirst.load(std::memory_order_acquire) && w.elapsed() < 2000) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
                 // Rec.709 primaries (stale!)
                 res.edid = ChromaticityTriangle{0.6400, 0.3300, 0.3000, 0.6000, 0.1500, 0.0600, 0.3127, 0.3290, true};
+                st->firstDone.store(true, std::memory_order_release);
             } else if (connector == QLatin1String("HDMI-A-1")) {
                 // Display P3 primaries (latest!)
                 res.edid = ChromaticityTriangle{0.6800, 0.3200, 0.2650, 0.6900, 0.1500, 0.0600, 0.3127, 0.3290, true};
@@ -5342,7 +5355,7 @@ void testAsyncDisplayColorProbeAndStaleGeneration() {
         probe.refreshForScreenName(QStringLiteral("DP-1"));
         expect(refreshCall.elapsed() < 50 && probe.isRefreshInFlightForTest(),
                "DisplayColorProbe::refresh() returns immediately while worker I/O runs on QThreadPool");
-        expect(waitUntil([&]() { return firstEntered.load(std::memory_order_acquire); }),
+        expect(waitUntil([&]() { return st->firstEntered.load(std::memory_order_acquire); }),
                "First DisplayColorProbe generation entered background worker");
 
         // Rapid monitor switch to HDMI-A-1 supersedes DP-1
@@ -5358,14 +5371,16 @@ void testAsyncDisplayColorProbeAndStaleGeneration() {
         }), "Newer DisplayColorProbe generation settles Display P3 profile for HDMI-A-1");
 
         // Now release the stale DP-1 worker and ensure its completion is ignored!
-        releaseFirst.store(true, std::memory_order_release);
+        st->releaseFirst.store(true, std::memory_order_release);
+        expect(waitUntil([&]() { return st->firstDone.load(std::memory_order_acquire); }, 2500),
+               "Stale DP-1 background worker exited cleanly");
         QElapsedTimer settle;
         settle.start();
-        while (settle.elapsed() < 120) {
+        while (settle.elapsed() < 80) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-        expect(workerRanOffUiThread.load(std::memory_order_relaxed)
+        expect(st->workerRanOffUiThread.load(std::memory_order_relaxed)
                    && probe.connectorName() == QLatin1String("HDMI-A-1")
                    && probe.detectedGamut() == QLatin1String("display-p3")
                    && probe.sourceKind() == QLatin1String("edid"),
@@ -5438,24 +5453,31 @@ void testAsyncDisplayColorProbeAndStaleGeneration() {
 
     // 3. Destroying DisplayColorProbe while worker is in flight is UAF-free
     {
-        std::atomic<bool> entered{false};
-        std::atomic<bool> release{false};
+        struct DestroyState {
+            std::atomic<bool> entered{false};
+            std::atomic<bool> release{false};
+            std::atomic<bool> done{false};
+        };
+        auto st = std::make_shared<DestroyState>();
         {
             DisplayColorProbe transient(nullptr);
             transient.setDbusConnectionForTest(QDBusConnection(QStringLiteral("luma-disconnected-test-bus-2")));
-            transient.setFileProbeOverrideForTest([&](const QString &, bool, const QStringList &) {
-                entered.store(true, std::memory_order_release);
+            transient.setFileProbeOverrideForTest([st](const QString &, bool, const QStringList &) {
+                st->entered.store(true, std::memory_order_release);
                 QElapsedTimer w;
                 w.start();
-                while (!release.load(std::memory_order_acquire) && w.elapsed() < 500) {
+                while (!st->release.load(std::memory_order_acquire) && w.elapsed() < 500) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
+                st->done.store(true, std::memory_order_release);
                 return DisplayColorProbe::FileProbeResult{};
             });
             transient.refreshForScreenName(QStringLiteral("eDP-1"));
-            waitUntil([&]() { return entered.load(std::memory_order_acquire); }, 500);
+            waitUntil([&]() { return st->entered.load(std::memory_order_acquire); }, 500);
         }
-        release.store(true, std::memory_order_release);
+        st->release.store(true, std::memory_order_release);
+        expect(waitUntil([&]() { return st->done.load(std::memory_order_acquire); }, 2000),
+               "In-flight DisplayColorProbe worker exited cleanly after probe destruction");
         QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
         expect(true, "DisplayColorProbe destructor cleanly discards in-flight worker completion without UAF");
     }
