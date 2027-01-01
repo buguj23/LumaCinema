@@ -112,11 +112,15 @@ jobs:
         if: matrix.qt != '6.7.3'
         run: |
           QMLLINT="$(command -v qmllint || echo "${Qt6_DIR}/../../../bin/qmllint")"
-          if "$QMLLINT" --help 2>&1 | grep -q -- ' -M'; then
-            "$QMLLINT" -M -I "${{ matrix.build_dir }}/player" LumaCinema
-          else
-            echo "[INFO] qmllint -M not supported in Qt ${{ matrix.qt }}; skipping module check"
+          if [ ! -x "$QMLLINT" ]; then
+            echo "[ERROR] qmllint binary not found or not executable: $QMLLINT" >&2
+            exit 1
           fi
+          if ! "$QMLLINT" --help 2>&1 | grep -q -- ' -M'; then
+            echo "[ERROR] qmllint does not support -M in Qt ${{ matrix.qt }} ($QMLLINT)" >&2
+            exit 1
+          fi
+          "$QMLLINT" -M -I "${{ matrix.build_dir }}/player" LumaCinema
       - name: Preserve native helper SONAME chain for runtime jobs
         run: |
           helper_dir="${{ matrix.build_dir }}/player"
@@ -282,7 +286,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build NVOF and sanitizer test targets
-        run: cmake --build --preset asan-ubsan --target luma_nvof luma_unit_tests luma_verification_transport_tests luma_native_decoder_tests luma_native_buffer_tests luma_native_audio_integration luma_native_engine_tests luma_native_render_tests luma_native_surface_integration -j"$(nproc)"
+        run: cmake --build --preset asan-ubsan --target luma_nvof luma_unit_tests luma_verification_transport_tests luma_bottom_layer_tests luma_decode_probe_tests luma_vulkan_ring_tests luma_frame_pacer_benchmark luma_native_decoder_tests luma_native_buffer_tests luma_native_audio_integration luma_native_engine_tests luma_native_render_tests luma_native_surface_integration -j"$(nproc)"
       - name: Run unit tests under ASan/UBSan
         env:
           ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1'
@@ -293,6 +297,16 @@ jobs:
           ASAN_OPTIONS: 'detect_leaks=1:halt_on_error=1'
           UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
         run: ctest --test-dir build-asan -R '^luma_verification_transport_tests$' --output-on-failure
+      - name: Run frame-pacer benchmark under ASan/UBSan/LSan
+        env:
+          ASAN_OPTIONS: 'detect_leaks=1:halt_on_error=1'
+          UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
+        run: ctest --test-dir build-asan -R '^luma_frame_pacer_benchmark$' --output-on-failure
+      - name: Run bottom-layer, decode-probe and Vulkan ring tests under ASan/UBSan
+        env:
+          ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1'
+          UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
+        run: ctest --test-dir build-asan -R '^(luma_bottom_layer_tests|luma_decode_probe_tests|luma_vulkan_ring_tests)$' --output-on-failure
       - name: Run native decoder, clock and subtitle tests under ASan/UBSan/LSan
         env:
           ASAN_OPTIONS: 'detect_leaks=1:halt_on_error=1'
@@ -557,4 +571,112 @@ jobs:
         with:
           name: e2e-qt-${{ matrix.qt }}
           path: tests/artifacts/e2e/
+          retention-days: 14
+
+  camilladsp-route:
+    name: Managed CamillaDSP Audio Route Verification (PipeWire + D-Bus)
+    runs-on: ubuntu-24.04
+    env:
+      CAMILLADSP_TAG: 'v4.1.0'
+      CAMILLADSP_COMMIT: '0f5d56a9d5d393e81ab065292827629dcc500ba9'
+      CAMILLADSP_REPORTED_VERSION: '4.1.0-alpha.1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt 6.12.1 (cached)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.12.1'
+          cache: true
+          modules: 'qtmultimedia qtshadertools'
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: cpp-ubuntu2404-qt-6.12.1
+          max-size: 1G
+      - name: Cache built luma-camilladsp binary
+        id: cdsp-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/camilladsp-dist
+          key: camilladsp-x86_64-ubuntu2404-${{ env.CAMILLADSP_TAG }}-${{ env.CAMILLADSP_COMMIT }}-pipewire-alsa-v3
+      - name: Setup Rust toolchain (cache miss only)
+        if: steps.cdsp-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install build, PipeWire & D-Bus dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config g++ ccache python3 \
+            libmpv-dev libpipewire-0.3-dev libasound2-dev \
+            libvulkan-dev libgl-dev libegl-dev libdrm-dev \
+            libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
+            libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 \
+            pipewire-bin wireplumber dbus-daemon
+      - name: Compile pinned CamillaDSP if cache miss
+        if: steps.cdsp-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends git libclang-dev clang
+          git clone --depth 1 --branch "${CAMILLADSP_TAG}" \
+            https://github.com/HEnquist/camilladsp.git /tmp/camilladsp-src
+          ACTUAL_COMMIT="$(git -C /tmp/camilladsp-src rev-parse HEAD)"
+          if [[ "${ACTUAL_COMMIT}" != "${CAMILLADSP_COMMIT}" ]]; then
+            echo "[ERROR] CamillaDSP tag ${CAMILLADSP_TAG} resolved to ${ACTUAL_COMMIT}, expected pinned ${CAMILLADSP_COMMIT}" >&2
+            exit 1
+          fi
+          cargo build --manifest-path /tmp/camilladsp-src/Cargo.toml \
+            --release --features pipewire-backend
+          mkdir -p /tmp/camilladsp-dist
+          install -Dm0755 /tmp/camilladsp-src/target/release/camilladsp \
+            /tmp/camilladsp-dist/luma-camilladsp
+          for lic in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt; do
+            test -s "/tmp/camilladsp-src/${lic}"
+            install -m0644 "/tmp/camilladsp-src/${lic}" "/tmp/camilladsp-dist/${lic}"
+          done
+          REPORTED_VER="$(/tmp/camilladsp-dist/luma-camilladsp --version)"
+          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" <<< "${REPORTED_VER}"
+          cat > /tmp/camilladsp-dist/SOURCE.txt <<EOF
+          CamillaDSP Companion Source & License Notice
+          Upstream repository: https://github.com/HEnquist/camilladsp
+          Upstream git tag:    ${CAMILLADSP_TAG}
+          Pinned commit SHA:   ${CAMILLADSP_COMMIT}
+          Source tree URL:     https://github.com/HEnquist/camilladsp/tree/${CAMILLADSP_COMMIT}
+          Reported --version:  ${REPORTED_VER}
+          Version note:        Upstream tag ${CAMILLADSP_TAG} at commit ${CAMILLADSP_COMMIT} reports pre-release version ${CAMILLADSP_REPORTED_VERSION} and is documented honestly as such (not advertised as a certified final 4.1.0 release).
+          Cargo build command: cargo build --release --features pipewire-backend
+          Enabled backends:    PipeWire (capture/playback), ALSA (capture/playback), WebSocket control
+          Licenses:            Upstream MPL-2.0 and feature-scoped GPL-3.0 (see accompanying LICENSE_MPL2.0.txt and LICENSE_GLPv3.txt)
+          EOF
+      - name: Verify cached luma-camilladsp binary
+        run: |
+          chmod +x /tmp/camilladsp-dist/luma-camilladsp
+          test -x /tmp/camilladsp-dist/luma-camilladsp
+          REPORTED_VER="$(/tmp/camilladsp-dist/luma-camilladsp --version)"
+          grep -Fq "${CAMILLADSP_REPORTED_VERSION}" <<< "${REPORTED_VER}"
+          /tmp/camilladsp-dist/luma-camilladsp --help > /tmp/camilladsp-help.txt
+          grep -q 'Capture: .*PipeWire' /tmp/camilladsp-help.txt
+          grep -q 'Playback: .*PipeWire' /tmp/camilladsp-help.txt
+          grep -qi 'websocket' /tmp/camilladsp-help.txt
+      - name: Build luma_camilladsp_integration
+        run: |
+          cmake -S . -B build-camilladsp -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DBUILD_TESTING=OFF \
+            -DENABLE_NVOF_PLUGIN=OFF \
+            -DENABLE_NATIVE_PLACEBO_ENGINE=OFF \
+            -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=OFF \
+            -DLUMA_BUILD_AUDIO_PROBE=ON
+          cmake --build build-camilladsp --target luma_camilladsp_integration -j"$(nproc)"
+      - name: Run CamillaDSP route integration test
+        run: |
+          dbus-run-session -- python3 tests/test_camilladsp_route.py \
+            --driver build-camilladsp/player/luma_camilladsp_integration \
+            --camilladsp /tmp/camilladsp-dist/luma-camilladsp
+      - name: Upload managed audio evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio-camilladsp-pr
+          path: tests/artifacts/camilladsp-route/
           retention-days: 14
