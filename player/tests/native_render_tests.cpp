@@ -4,12 +4,14 @@
 #include <QDir>
 #include <QColorSpace>
 #include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
 #include <QOpenGLFramebufferObject>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <iostream>
 #include <set>
@@ -475,6 +477,86 @@ void exerciseRenderer(luma::NativePlaceboRenderer &renderer, const luma::NativeR
     snapshot.generation = 2;
     expect(!renderer.renderToImage(snapshot, QSize(96, 64), image), "Stale generation never reaches GPU rendering");
 }
+
+void exercisePersistentPlaceboCache(const luma::NativeRenderSnapshot &snapshot) {
+    QTemporaryDir cacheRoot;
+    expect(cacheRoot.isValid(), "Isolated XDG_CACHE_HOME temporary directory created for pl_cache tests");
+    const bool hadXdgCache = qEnvironmentVariableIsSet("XDG_CACHE_HOME");
+    const QByteArray prevXdgCache = qgetenv("XDG_CACHE_HOME");
+    const auto restoreXdg = qScopeGuard([&] {
+        if (hadXdgCache) qputenv("XDG_CACHE_HOME", prevXdgCache);
+        else qunsetenv("XDG_CACHE_HOME");
+    });
+
+    const QString goodCacheRoot = cacheRoot.filePath(QStringLiteral("xdg"));
+    qputenv("XDG_CACHE_HOME", goodCacheRoot.toUtf8());
+    const QString expectedCacheFile = luma::NativePlaceboRenderer::resolveCachePath();
+    expect(expectedCacheFile == QDir(goodCacheRoot).filePath(QStringLiteral("luma-cinema/pl_cache")),
+        "NativePlaceboRenderer::resolveCachePath honors XDG_CACHE_HOME");
+
+    bool vulkanAvailable = false;
+    {
+        luma::NativePlaceboRenderer renderer;
+        vulkanAvailable = renderer.initializeOffscreenVulkan(true);
+        expect(vulkanAvailable, "Offscreen Vulkan renderer initializes for persistent pl_cache test");
+        if (vulkanAvailable) {
+            QImage out;
+            expect(renderer.renderToImage(snapshot, QSize(96, 64), out) && !out.isNull(),
+                "Cold renderer renders frame and populates pl_cache");
+            expect(renderer.diagnostics().value(QStringLiteral("plCacheObjects")).toInt() > 0,
+                "Cold render populates libplacebo shader cache objects");
+        }
+    }
+    if (!vulkanAvailable) return;
+
+    expect(QFile::exists(expectedCacheFile) && QFileInfo(expectedCacheFile).size() > 0,
+        "Renderer teardown atomically saves non-empty pl_cache to disk");
+
+    // Reload saved cache in a fresh renderer instance
+    {
+        luma::NativePlaceboRenderer warmRenderer;
+        expect(warmRenderer.initializeOffscreenVulkan(true), "Warm renderer initializes with persisted pl_cache");
+        expect(warmRenderer.diagnostics().value(QStringLiteral("plCacheLoadedObjects")).toInt() > 0,
+            "Warm renderer reloads persisted pl_cache objects from disk");
+        QImage out;
+        expect(warmRenderer.renderToImage(snapshot, QSize(96, 64), out) && !out.isNull(),
+            "Warm renderer renders cleanly using reloaded pl_cache");
+    }
+
+    // Corrupt cache file must warn and recover cleanly
+    {
+        QFile corrupt(expectedCacheFile);
+        expect(corrupt.open(QIODevice::WriteOnly | QIODevice::Truncate), "Corrupt pl_cache fixture writable");
+        corrupt.write("CORRUPT_PL_CACHE_HEADER_BYTES");
+        corrupt.close();
+
+        luma::NativePlaceboRenderer corruptRenderer;
+        expect(corruptRenderer.initializeOffscreenVulkan(true),
+            "Renderer recovers cleanly from corrupt pl_cache file");
+        expect(corruptRenderer.diagnostics().value(QStringLiteral("plCacheLoadedObjects")).toInt() == 0,
+            "Corrupt pl_cache yields 0 loaded objects after reset");
+        QImage out;
+        expect(corruptRenderer.renderToImage(snapshot, QSize(96, 64), out) && !out.isNull(),
+            "Renderer continues rendering cleanly after ignoring corrupt pl_cache");
+    }
+
+    // Unwritable cache directory (regular file blocking directory creation) must warn and render cleanly
+    {
+        const QString blockingFile = cacheRoot.filePath(QStringLiteral("unwritable-cache-root"));
+        QFile blocker(blockingFile);
+        expect(blocker.open(QIODevice::WriteOnly), "Blocker file created for unwritable pl_cache test");
+        blocker.write("block");
+        blocker.close();
+        qputenv("XDG_CACHE_HOME", blockingFile.toUtf8());
+
+        luma::NativePlaceboRenderer unwritableRenderer;
+        expect(unwritableRenderer.initializeOffscreenVulkan(true),
+            "Renderer initializes cleanly when pl_cache path is unwritable");
+        QImage out;
+        expect(unwritableRenderer.renderToImage(snapshot, QSize(96, 64), out) && !out.isNull(),
+            "Renderer renders and tears down cleanly when pl_cache cannot be saved");
+    }
+}
 }
 
 int main(int argc, char **argv) {
@@ -501,6 +583,7 @@ int main(int argc, char **argv) {
                    "NativePlaceboRenderer::reset clears LUT, ICC, deband, and dither state cleanly");
         } else std::cerr << renderer.error().toStdString() << '\n';
     }
+    exercisePersistentPlaceboCache(snapshot);
     QOpenGLContext context;
     expect(context.create(), "Actual OpenGL context initializes");
     QOffscreenSurface surface;
