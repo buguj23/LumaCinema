@@ -206,27 +206,9 @@ CamillaDspManager::CamillaDspManager(QObject *parent)
         .arg(QUuid::createUuid().toString(QUuid::Id128));
     m_routeTimer = new QTimer(this);
     m_routeTimer->setInterval(100);
-    connect(m_routeTimer, &QTimer::timeout, this, [this] {
-        const auto route = m_route.poll();
-        m_status.routeTargetAvailable = route.targetAvailable;
-        const bool ready = route.ready && m_status.wsConnected && m_proc && m_proc->state() == QProcess::Running;
-        if (!route.error.isEmpty() || (!ready && m_routeElapsed.elapsed() > 5000)) {
-            m_failedYaml = m_runningYaml;
-            const QString error = route.error.isEmpty() ? QStringLiteral("Timed out confirming CamillaDSP PipeWire route") : route.error;
-            stop(false);
-            m_status.lastError = error;
-            m_status.stateString = QStringLiteral("error");
-            emit processError(error);
-            emitStatus();
-            return;
-        }
-        if (m_status.active != ready) {
-            m_status.active = ready;
-            m_status.routeTarget = route.targetName;
-            m_status.stateString = ready ? QStringLiteral("running") : QStringLiteral("connecting");
-            emit latencyChanged(reportedLatencyMs());
-            emitStatus();
-        }
+    connect(m_routeTimer, &QTimer::timeout, this, &CamillaDspManager::pollRoute);
+    m_route.setChangeCallback([this]() {
+        QMetaObject::invokeMethod(this, &CamillaDspManager::onRouteTopologyChanged, Qt::QueuedConnection);
     });
 }
 
@@ -1317,6 +1299,130 @@ void CamillaDspManager::setBypassSuspended(bool suspended) {
     }
 }
 
+void CamillaDspManager::setPlaybackActive(bool active) {
+    if (m_playbackActive == active) {
+        return;
+    }
+    m_playbackActive = active;
+    syncPollTimer(true);
+}
+
+void CamillaDspManager::setTelemetryUiActive(bool active) {
+    if (m_telemetryUiActive == active) {
+        return;
+    }
+    m_telemetryUiActive = active;
+    syncPollTimer(true);
+}
+
+void CamillaDspManager::setPollIntervalForTest(int intervalMs) {
+    if (m_pollTimer) {
+        m_pollTimer->setInterval(std::max(10, intervalMs));
+    }
+}
+
+void CamillaDspManager::armRouteForTest(bool wsConnected) {
+    m_status.running = true;
+    m_status.active = false;
+    m_status.wsConnected = wsConnected;
+    m_status.lastError.clear();
+    m_status.stateString = QStringLiteral("connecting");
+    m_routeElapsed.restart();
+    if (m_routeTimer) {
+        m_routeTimer->start();
+    }
+}
+
+void CamillaDspManager::applyRouteStateForTest(const CamillaRouteState &route) {
+    applyRoutePollResult(route, false);
+}
+
+void CamillaDspManager::notifyRouteTopologyChangedForTest(const CamillaRouteState &route) {
+    if (!m_status.running) {
+        return;
+    }
+    if (m_routeTimer && !m_routeTimer->isActive()) {
+        m_routeElapsed.restart();
+    }
+    applyRoutePollResult(route, false);
+    if (m_status.running && !m_status.active && m_routeTimer && !m_routeTimer->isActive()) {
+        m_routeElapsed.restart();
+        m_routeTimer->start();
+    }
+}
+
+void CamillaDspManager::connectWsToPortForTest(quint16 port) {
+    m_status.running = true;
+    m_status.wsPort = port;
+    startWebSocketConnect();
+}
+
+void CamillaDspManager::pollRoute() {
+    applyRoutePollResult(m_route.poll(), true);
+}
+
+void CamillaDspManager::applyRoutePollResult(const CamillaRouteState &route, bool requireRunningProc) {
+    m_status.routeTargetAvailable = route.targetAvailable;
+    const bool procOk = !requireRunningProc || (m_proc && m_proc->state() == QProcess::Running);
+    const bool ready = route.ready && m_status.wsConnected && procOk;
+    if (!route.error.isEmpty() || (!ready && m_routeElapsed.elapsed() > 5000)) {
+        m_failedYaml = m_runningYaml;
+        const QString error = route.error.isEmpty()
+                                  ? QStringLiteral("Timed out confirming CamillaDSP PipeWire route")
+                                  : route.error;
+        stop(false);
+        m_status.lastError = error;
+        m_status.stateString = QStringLiteral("error");
+        emit processError(error);
+        emitStatus();
+        return;
+    }
+    if (m_status.active != ready) {
+        m_status.active = ready;
+        m_status.routeTarget = route.targetName;
+        m_status.stateString = ready ? QStringLiteral("running") : QStringLiteral("connecting");
+        emit latencyChanged(reportedLatencyMs());
+        emitStatus();
+    }
+    if (ready && m_routeTimer && m_routeTimer->isActive()) {
+        m_routeTimer->stop();
+    }
+}
+
+void CamillaDspManager::onRouteTopologyChanged() {
+    if (!m_status.running) {
+        return;
+    }
+    if (m_routeTimer && !m_routeTimer->isActive()) {
+        m_routeElapsed.restart();
+    }
+    pollRoute();
+    if (m_status.running && !m_status.active && m_routeTimer && !m_routeTimer->isActive()) {
+        m_routeElapsed.restart();
+        m_routeTimer->start();
+    }
+}
+
+bool CamillaDspManager::shouldPollTelemetry() const {
+    return m_status.wsConnected && (m_playbackActive || m_telemetryUiActive);
+}
+
+void CamillaDspManager::syncPollTimer(bool pollImmediatelyOnStart) {
+    if (!m_pollTimer) {
+        return;
+    }
+    if (shouldPollTelemetry()) {
+        if (!m_pollTimer->isActive()) {
+            m_pollTimer->start();
+            if (pollImmediatelyOnStart) {
+                pollTelemetry();
+            }
+        }
+    } else {
+        m_pollTimer->stop();
+    }
+}
+
 void CamillaDspManager::stop(bool waitSynchronously) {
     m_routeTimer->stop();
     m_route.stop();
@@ -1568,8 +1674,12 @@ void CamillaDspManager::onWsReadyRead() {
         m_wsHandshakeDone = true;
         m_status.wsConnected = true;
         m_wsRetryTimer->stop();
-        m_pollTimer->start();
         pollTelemetry();
+        syncPollTimer(false);
+        if (m_status.running && !m_status.active && m_routeTimer && !m_routeTimer->isActive()) {
+            m_routeElapsed.restart();
+            m_routeTimer->start();
+        }
         emitStatus();
     }
 

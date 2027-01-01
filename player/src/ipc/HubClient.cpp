@@ -150,6 +150,29 @@ void HubClient::setPingTimeoutForTest(int timeoutMs) {
     m_pingTimeoutMs = std::max(50, timeoutMs);
 }
 
+bool HubClient::isWatchdogTimerActiveForTest() const {
+    return m_watchdogTimer && m_watchdogTimer->isActive();
+}
+
+void HubClient::setBackgroundIdle(bool idle) {
+    if (m_backgroundIdle == idle) {
+        return;
+    }
+    m_backgroundIdle = idle;
+    if (m_backgroundIdle) {
+        if (m_watchdogTimer) {
+            m_watchdogTimer->stop();
+        }
+    } else if (m_connState == ConnState::Ready) {
+        if (m_watchdogTimer) {
+            m_watchdogTimer->start(m_watchdogIntervalMs);
+        }
+        if (!m_pingInFlight) {
+            sendPing(true);
+        }
+    }
+}
+
 void HubClient::setThumbPollIntervalForTest(int intervalMs) {
     m_thumbPollBaseIntervalMs = std::max(20, intervalMs);
     if (m_thumbPollTimer) {
@@ -349,6 +372,7 @@ void HubClient::onSocketReadyRead() {
         bool promoteReady = false;
     };
     QVector<CompletedRpc> readyCallbacks;
+    bool receivedRpcResponse = false;
 
     qsizetype readPos = 0;
     while (readPos < m_readBuf.size()) {
@@ -409,6 +433,7 @@ void HubClient::onSocketReadyRead() {
                     stale.timer->stop();
                     stale.timer->deleteLater();
                 }
+                receivedRpcResponse = true;
                 ++m_staleDroppedPreParseCount;
                 continue;
             }
@@ -430,6 +455,7 @@ void HubClient::onSocketReadyRead() {
             entry.timer->stop();
             entry.timer->deleteLater();
         }
+        receivedRpcResponse = true;
         if (entry.isStale && entry.isStale()) {
             ++m_staleDroppedPreParseCount;
             continue;
@@ -474,6 +500,15 @@ void HubClient::onSocketReadyRead() {
         }
         if (done.cb) {
             done.cb(done.ok, done.result);
+        }
+    }
+
+    // Active hub traffic proves liveness: reset the watchdog countdown so we avoid redundant hub.ping wakeups.
+    if (receivedRpcResponse && m_connState == ConnState::Ready && m_watchdogTimer) {
+        if (m_backgroundIdle) {
+            m_watchdogTimer->stop();
+        } else {
+            m_watchdogTimer->start(m_watchdogIntervalMs);
         }
     }
 }
@@ -746,8 +781,12 @@ void HubClient::sendPing(bool isWatchdog) {
                                   .arg(res.value(QStringLiteral("version")).toString(),
                                        QString::number(res.value(QStringLiteral("itemCount")).toInt()));
             emit statusChanged();
-            if (m_watchdogTimer && !m_watchdogTimer->isActive()) {
-                m_watchdogTimer->start(m_watchdogIntervalMs);
+            if (m_watchdogTimer) {
+                if (m_backgroundIdle) {
+                    m_watchdogTimer->stop();
+                } else {
+                    m_watchdogTimer->start(m_watchdogIntervalMs);
+                }
             }
             const int pending = res.value(QStringLiteral("pendingThumbs")).toInt();
             if (pending > 0) {

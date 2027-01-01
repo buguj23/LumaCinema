@@ -21,12 +21,13 @@ Rectangle {
     signal closeRequested()
     signal aspectGuidePicked(string guide)
 
-    readonly property bool wantAudioMeter: foreground && visible && viewfinderMode && Player.hasMedia && !Player.paused && PipeWire && PipeWire.spectrumEnabled
+    readonly property bool windowActive: hud.Window.active
+    readonly property bool wantAudioMeter: foreground && visible && windowActive && viewfinderMode && Player.hasMedia && !Player.paused && PipeWire && PipeWire.spectrumEnabled
 
     function syncAudioMeter() {
         if (!PipeWire) return
         if (wantAudioMeter) PipeWire.setSpectrumActive(true)
-        else if (!Player.isAudioOnly || !foreground) PipeWire.setSpectrumActive(false)
+        else if (!Player.isAudioOnly || !foreground || !windowActive) PipeWire.setSpectrumActive(false)
     }
 
     onWantAudioMeterChanged: syncAudioMeter()
@@ -50,7 +51,7 @@ Rectangle {
     // Repaint bitrate sparkline ONLY while visible and when new 1 Hz sample arrives!
     Connections {
         target: Player
-        enabled: hud.visible && !hud.viewfinderMode
+        enabled: hud.visible && hud.windowActive && !hud.viewfinderMode
         function onBitrateChanged() {
             sparkCanvas.requestPaint()
         }
