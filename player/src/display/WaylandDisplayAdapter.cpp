@@ -23,6 +23,9 @@
 #ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
 #include "wayland-color-management-v1-client-protocol.h"
 #endif
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+#include "wayland-color-representation-v1-client-protocol.h"
+#endif
 #ifdef LUMA_HAS_WL_PRESENTATION_TIME
 #include "wayland-presentation-time-client-protocol.h"
 #endif
@@ -37,9 +40,6 @@
 #endif
 #ifdef LUMA_HAS_WL_BG_EFFECT
 #include "wayland-ext-background-effect-v1-client-protocol.h"
-#endif
-#ifdef LUMA_HAS_WL_KWIN_BLUR
-#include "wayland-kwin-blur-client-protocol.h"
 #endif
 #endif
 
@@ -144,6 +144,11 @@ struct WaylandDisplayAdapter::Impl {
     uint32_t colorMgrName = 0;
 #endif
 
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+    wp_color_representation_manager_v1 *colorReprMgr = nullptr;
+    uint32_t colorReprMgrName = 0;
+#endif
+
 #ifdef LUMA_HAS_WL_PRESENTATION_TIME
     struct PendingFeedback {
         Impl *parent = nullptr;
@@ -189,12 +194,6 @@ struct WaylandDisplayAdapter::Impl {
     bool bgEffectSupportsBlur = false;
 #endif
 
-#ifdef LUMA_HAS_WL_KWIN_BLUR
-    org_kde_kwin_blur_manager *kwinBlurMgr = nullptr;
-    org_kde_kwin_blur *kwinBlur = nullptr;
-    uint32_t kwinBlurName = 0;
-#endif
-
     wl_surface *currentSurface() const {
         if (!window) return nullptr;
         auto *pni = QGuiApplication::platformNativeInterface();
@@ -229,12 +228,6 @@ struct WaylandDisplayAdapter::Impl {
         if (bgEffectSurf) {
             ext_background_effect_surface_v1_destroy(bgEffectSurf);
             bgEffectSurf = nullptr;
-        }
-#endif
-#ifdef LUMA_HAS_WL_KWIN_BLUR
-        if (kwinBlur) {
-            org_kde_kwin_blur_release(kwinBlur);
-            kwinBlur = nullptr;
         }
 #endif
         boundSurface = nullptr;
@@ -643,6 +636,7 @@ struct WaylandDisplayAdapter::Impl {
 
         // Read-only global capability inventory (works across ALL distros regardless of XMLs!)
         if (iface == QLatin1String("wp_color_manager_v1")) impl->owner->m_caps.hasColorManagement = true;
+        else if (iface == QLatin1String("wp_color_representation_manager_v1")) impl->owner->m_caps.hasColorRepresentation = true;
         else if (iface == QLatin1String("wp_presentation")) impl->owner->m_caps.hasPresentationTime = true;
         else if (iface == QLatin1String("zwp_linux_dmabuf_v1")) impl->owner->m_caps.hasLinuxDmabuf = true;
         else if (iface == QLatin1String("wp_fifo_manager_v1")) impl->owner->m_caps.hasFifo = true;
@@ -655,7 +649,6 @@ struct WaylandDisplayAdapter::Impl {
         else if (iface == QLatin1String("wp_tearing_control_manager_v1")) impl->owner->m_caps.hasTearingControl = true;
         else if (iface == QLatin1String("wl_subcompositor")) impl->owner->m_caps.hasSubcompositor = true;
         else if (iface == QLatin1String("ext_background_effect_manager_v1")) impl->owner->m_caps.hasBackgroundEffect = true;
-        else if (iface == QLatin1String("org_kde_kwin_blur_manager")) impl->owner->m_caps.hasKwinBlur = true;
 
         bool changed = true;
         if (std::strcmp(interface, wl_compositor_interface.name) == 0 && !impl->compositor) {
@@ -708,6 +701,19 @@ struct WaylandDisplayAdapter::Impl {
             for (auto &out : impl->outputs) {
                 impl->attachColorManagerToOutput(out.get());
             }
+        }
+#endif
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+        else if (std::strcmp(interface, wp_color_representation_manager_v1_interface.name) == 0 && !impl->colorReprMgr) {
+            impl->colorReprMgr = static_cast<wp_color_representation_manager_v1 *>(
+                wl_registry_bind(reg, name, &wp_color_representation_manager_v1_interface, 1));
+            impl->colorReprMgrName = name;
+            static const wp_color_representation_manager_v1_listener kCrListener = {
+                [](void *, wp_color_representation_manager_v1 *, uint32_t) {},
+                [](void *, wp_color_representation_manager_v1 *, uint32_t, uint32_t) {},
+                [](void *, wp_color_representation_manager_v1 *) {},
+            };
+            wp_color_representation_manager_v1_add_listener(impl->colorReprMgr, &kCrListener, impl);
         }
 #endif
 #ifdef LUMA_HAS_WL_PRESENTATION_TIME
@@ -769,13 +775,6 @@ struct WaylandDisplayAdapter::Impl {
             ext_background_effect_manager_v1_add_listener(impl->bgEffectMgr, &kBgListener, impl);
         }
 #endif
-#ifdef LUMA_HAS_WL_KWIN_BLUR
-        else if (std::strcmp(interface, org_kde_kwin_blur_manager_interface.name) == 0 && !impl->kwinBlurMgr) {
-            impl->kwinBlurMgr = static_cast<org_kde_kwin_blur_manager *>(
-                wl_registry_bind(reg, name, &org_kde_kwin_blur_manager_interface, 1));
-            impl->kwinBlurName = name;
-        }
-#endif
 
         if (changed && impl->owner->m_connected) {
             impl->owner->recomputeCapabilities(true);
@@ -812,6 +811,17 @@ struct WaylandDisplayAdapter::Impl {
             impl->colorMgr = nullptr;
             impl->colorMgrName = 0;
             impl->owner->m_caps.hasColorManagement = false;
+        }
+#endif
+        if (removedIface == QLatin1String("wp_color_representation_manager_v1")) {
+            impl->owner->m_caps.hasColorRepresentation = false;
+        }
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+        if (impl->colorReprMgr && impl->colorReprMgrName == name) {
+            wp_color_representation_manager_v1_destroy(impl->colorReprMgr);
+            impl->colorReprMgr = nullptr;
+            impl->colorReprMgrName = 0;
+            impl->owner->m_caps.hasColorRepresentation = false;
         }
 #endif
 #ifdef LUMA_HAS_WL_PRESENTATION_TIME
@@ -878,18 +888,6 @@ struct WaylandDisplayAdapter::Impl {
             impl->owner->m_caps.hasBackgroundEffect = false;
         }
 #endif
-#ifdef LUMA_HAS_WL_KWIN_BLUR
-        if (impl->kwinBlurMgr && impl->kwinBlurName == name) {
-            if (impl->kwinBlur) {
-                org_kde_kwin_blur_release(impl->kwinBlur);
-                impl->kwinBlur = nullptr;
-            }
-            org_kde_kwin_blur_manager_destroy(impl->kwinBlurMgr);
-            impl->kwinBlurMgr = nullptr;
-            impl->kwinBlurName = 0;
-            impl->owner->m_caps.hasKwinBlur = false;
-        }
-#endif
         impl->owner->recomputeCapabilities(true);
     }
 
@@ -898,6 +896,9 @@ struct WaylandDisplayAdapter::Impl {
         outputs.clear();
 #ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
         if (colorMgr) wp_color_manager_v1_destroy(colorMgr);
+#endif
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+        if (colorReprMgr) wp_color_representation_manager_v1_destroy(colorReprMgr);
 #endif
 #ifdef LUMA_HAS_WL_PRESENTATION_TIME
         if (presentation) wp_presentation_destroy(presentation);
@@ -914,9 +915,6 @@ struct WaylandDisplayAdapter::Impl {
 #endif
 #ifdef LUMA_HAS_WL_BG_EFFECT
         if (bgEffectMgr) ext_background_effect_manager_v1_destroy(bgEffectMgr);
-#endif
-#ifdef LUMA_HAS_WL_KWIN_BLUR
-        if (kwinBlurMgr) org_kde_kwin_blur_manager_destroy(kwinBlurMgr);
 #endif
         if (compositor) wl_compositor_destroy(compositor);
         if (registry) wl_registry_destroy(registry);
@@ -973,6 +971,9 @@ void WaylandDisplayAdapter::recomputeCapabilities(bool emitSignal) {
 #ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
     if (m_impl->colorMgr) active << QStringLiteral("wp_color_manager_v1");
 #endif
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+    if (m_impl->colorReprMgr) active << QStringLiteral("wp_color_representation_manager_v1");
+#endif
 #ifdef LUMA_HAS_WL_PRESENTATION_TIME
     if (m_impl->presentation) active << QStringLiteral("wp_presentation");
 #endif
@@ -990,12 +991,6 @@ void WaylandDisplayAdapter::recomputeCapabilities(bool emitSignal) {
     if (m_impl->bgEffectMgr && m_impl->bgEffectSupportsBlur) {
         hasBlurProto = true;
         active << QStringLiteral("ext_background_effect_manager_v1");
-    }
-#endif
-#ifdef LUMA_HAS_WL_KWIN_BLUR
-    if (m_impl->kwinBlurMgr) {
-        hasBlurProto = true;
-        active << QStringLiteral("org_kde_kwin_blur_manager");
     }
 #endif
     m_nativeBlurAvailable = (m_impl->compositor != nullptr) && hasBlurProto;
@@ -1154,24 +1149,6 @@ void WaylandDisplayAdapter::setBlurRegions(const QVariantList &rects) {
         }
         if (m_impl->bgEffectSurf) {
             ext_background_effect_surface_v1_set_blur_region(m_impl->bgEffectSurf, region);
-        }
-        applied = true;
-    }
-#endif
-#ifdef LUMA_HAS_WL_KWIN_BLUR
-    if (!applied && m_impl->kwinBlurMgr) {
-        if (region) {
-            if (!m_impl->kwinBlur) {
-                m_impl->kwinBlur = org_kde_kwin_blur_manager_create(m_impl->kwinBlurMgr, surf);
-            }
-            if (m_impl->kwinBlur) {
-                org_kde_kwin_blur_set_region(m_impl->kwinBlur, region);
-                org_kde_kwin_blur_commit(m_impl->kwinBlur);
-            }
-        } else if (m_impl->kwinBlur) {
-            org_kde_kwin_blur_release(m_impl->kwinBlur);
-            m_impl->kwinBlur = nullptr;
-            org_kde_kwin_blur_manager_unset(m_impl->kwinBlurMgr, surf);
         }
         applied = true;
     }
