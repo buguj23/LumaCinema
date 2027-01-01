@@ -150,6 +150,7 @@ public:
     void setSocketPath(const QString &path);
     void setWatchdogIntervalForTest(int intervalMs);
     void setPingTimeoutForTest(int timeoutMs);
+    bool isWatchdogTimerActiveForTest() const;
     void callRpcRawForTest(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
     int pendingDirtyProgressCount() const { return static_cast<int>(m_dirtyProgress.size()); }
     int staleDroppedPreParseCountForTest() const { return m_staleDroppedPreParseCount; }
@@ -217,6 +218,8 @@ public:
     QString defaultVideosDir() const { return m_defaultVideosDir; }
 
     Q_INVOKABLE void ping();
+    Q_INVOKABLE void setBackgroundIdle(bool idle);
+    bool isBackgroundIdle() const { return m_backgroundIdle; }
     Q_INVOKABLE void flushPending(int maxWaitMs = 800);
     Q_INVOKABLE void refreshAll();
     Q_INVOKABLE void refreshLibrary(const QString &query = QString(),
@@ -474,6 +477,7 @@ private:
     int m_pingTimeoutMs = 3000;
     bool m_hadConnectedOnce = false;
     bool m_pingInFlight = false;
+    bool m_backgroundIdle = false;
     ConnState m_connState = ConnState::Disconnected;
     QString m_defaultVideosDir;
     bool m_connected = false;

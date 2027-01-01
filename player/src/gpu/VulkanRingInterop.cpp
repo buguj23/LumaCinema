@@ -188,7 +188,7 @@ RingSubmitStatus VulkanRingInterop::submitHardwareFrameReadFence(int fenceIdx) {
 }
 
 RingFenceStatus VulkanRingInterop::pollHardwareSlotProducerFence(int slotIdx) {
-    if (slotIdx < 0 || slotIdx >= kSlotCount) {
+    if (slotIdx < 0 || slotIdx >= m_activeSlotCount) {
         return RingFenceStatus::DeviceLost;
     }
     RingSlot &slot = m_slots[static_cast<size_t>(slotIdx)];
@@ -771,7 +771,9 @@ bool VulkanRingInterop::createSlotWithModifier(RingSlot &slot,
                                                uint64_t modifier,
                                                const QSize &size,
                                                QString *modDescOut,
+                                               bool *outOfMemoryOut,
                                                QString *error) {
+    if (outOfMemoryOut) *outOfMemoryOut = false;
     VkImageDrmFormatModifierListCreateInfoEXT modList{};
     modList.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT;
     modList.drmFormatModifierCount = 1;
@@ -804,6 +806,9 @@ bool VulkanRingInterop::createSlotWithModifier(RingSlot &slot,
             const QString msg = QStringLiteral("vkCreateImage returned VK_ERROR_DEVICE_LOST");
             if (error) *error = msg;
             m_lifecycle.latchDeviceLost(msg);
+        } else if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            if (outOfMemoryOut) *outOfMemoryOut = true;
+            if (error) *error = QStringLiteral("vkCreateImage out of memory (%1)").arg(int(r));
         } else if (error) {
             *error = QStringLiteral("vkCreateImage(mod 0x%1) failed: %2").arg(modifier, 0, 16).arg(int(r));
         }
@@ -876,6 +881,9 @@ bool VulkanRingInterop::createSlotWithModifier(RingSlot &slot,
             const QString msg = QStringLiteral("vkAllocateMemory returned VK_ERROR_DEVICE_LOST");
             if (error) *error = msg;
             m_lifecycle.latchDeviceLost(msg);
+        } else if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            if (outOfMemoryOut) *outOfMemoryOut = true;
+            if (error) *error = QStringLiteral("vkAllocateMemory out of memory (%1)").arg(int(r));
         }
         return false;
     }
@@ -889,6 +897,9 @@ bool VulkanRingInterop::createSlotWithModifier(RingSlot &slot,
             const QString msg = QStringLiteral("vkBindImageMemory returned VK_ERROR_DEVICE_LOST");
             if (error) *error = msg;
             m_lifecycle.latchDeviceLost(msg);
+        } else if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            if (outOfMemoryOut) *outOfMemoryOut = true;
+            if (error) *error = QStringLiteral("vkBindImageMemory out of memory (%1)").arg(int(r));
         }
         return false;
     }
@@ -1015,10 +1026,14 @@ bool VulkanRingInterop::tryCreateRingForFormat(SurfaceFormat fmt,
                                                uint32_t drmFourcc,
                                                int glInternalFmt,
                                                int depthBits,
+                                               int targetSlotCount,
                                                const QSize &size,
                                                bool isResize,
+                                               bool *outOfMemoryOut,
                                                QString *error) {
+    if (outOfMemoryOut) *outOfMemoryOut = false;
     if (m_lifecycle.isDeviceLost()) return false;
+    const int clampedSlotCount = std::clamp(targetSlotCount, 1, kSlotCount);
 
     VkFormatProperties2 fmtProps{};
     fmtProps.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
@@ -1086,16 +1101,18 @@ bool VulkanRingInterop::tryCreateRingForFormat(SurfaceFormat fmt,
     for (const auto &c : candidates) {
         if (m_lifecycle.isDeviceLost()) return false;
         bool allOk = createFrameReadFences(error);
+        bool slotOom = false;
         QString modDesc;
-        for (int i = 0; allOk && i < kSlotCount; ++i) {
+        for (int i = 0; allOk && i < clampedSlotCount; ++i) {
             if (!createSlotWithModifier(m_slots[static_cast<size_t>(i)], vkFmt, drmFourcc, c.mod,
-                                        size, &modDesc, error)) {
+                                        size, &modDesc, &slotOom, error)) {
                 allOk = false;
                 break;
             }
         }
         if (allOk) {
             m_size = size;
+            m_activeSlotCount = clampedSlotCount;
             m_surfaceFormat = fmt;
             m_glInternalFormat = glInternalFmt;
             m_colorBitDepth = depthBits;
@@ -1105,14 +1122,15 @@ bool VulkanRingInterop::tryCreateRingForFormat(SurfaceFormat fmt,
             ++m_generation;
 
             if (isResize) {
-                m_lifecycle.resetSlotsForResize();
+                m_lifecycle.resetSlotsForResize(clampedSlotCount);
             } else {
-                m_lifecycle.resetForInitialize();
+                m_lifecycle.resetForInitialize(clampedSlotCount);
             }
 
             bool allExtSem = true;
             bool allSyncFile = true;
-            for (const auto &s : m_slots) {
+            for (int i = 0; i < clampedSlotCount; ++i) {
+                const auto &s = m_slots[static_cast<size_t>(i)];
                 if (s.vkExtSem == VK_NULL_HANDLE || s.glExtSem == 0) allExtSem = false;
                 if (s.vkSyncFileSem == VK_NULL_HANDLE) allSyncFile = false;
             }
@@ -1125,7 +1143,7 @@ bool VulkanRingInterop::tryCreateRingForFormat(SurfaceFormat fmt,
             }
 
             doneCurrent();
-            qInfo().noquote() << "[LumaCinema] VulkanRingInterop ready:" << kSlotCount << "slots"
+            qInfo().noquote() << "[LumaCinema] VulkanRingInterop ready:" << clampedSlotCount << "slots"
                               << size << surfaceFormatName() << m_modifierInfo
                               << "sync=" << interopSyncModeToString(m_syncMode)
                               << "maxFramesInFlight=" << m_lifecycle.maxFramesInFlight()
@@ -1134,6 +1152,10 @@ bool VulkanRingInterop::tryCreateRingForFormat(SurfaceFormat fmt,
         }
         destroyRingResources(/*skipDeviceWaitIdle=*/m_lifecycle.isDeviceLost());
         if (m_lifecycle.isDeviceLost()) return false;
+        if (slotOom) {
+            if (outOfMemoryOut) *outOfMemoryOut = true;
+            return false;
+        }
     }
     return false;
 }
@@ -1145,24 +1167,79 @@ bool VulkanRingInterop::createRingResources(const QSize &requestedSize, bool isR
     }
     const QSize sz(std::max(128, requestedSize.width()), std::max(128, requestedSize.height()));
 
-    // Automatic format fallback chain: RGBA16F -> RGB10A2 -> RGBA8
-    if (tryCreateRingForFormat(SurfaceFormat::RGBA16F, VK_FORMAT_R16G16B16A16_SFLOAT,
-                               DRM_FORMAT_ABGR16161616F, GL_RGBA16F, 16, sz, isResize, error)) {
-        return true;
-    }
-    if (m_lifecycle.isDeviceLost()) return false;
+    const VramHeadroomSnapshot headroom = queryVulkanVramHeadroom(m_physDev);
+    const RingAllocationPlan plan = planVulkanRingAllocation(sz, headroom);
+    m_lowVramDegraded = plan.degraded;
+    m_lowVramWarning = plan.lowVramWarning ? plan.reason : QString();
 
-    if (tryCreateRingForFormat(SurfaceFormat::RGB10A2, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-                               DRM_FORMAT_ABGR2101010, GL_RGB10_A2, 10, sz, isResize, error)) {
-        return true;
+    if (plan.lowVramWarning && !plan.reason.isEmpty()) {
+        qWarning().noquote() << "[LumaCinema] VulkanRingInterop:" << plan.reason;
     }
-    if (m_lifecycle.isDeviceLost()) return false;
+    if (plan.action == RingAllocationAction::FallbackToSoftware) {
+        setErr(error, plan.reason);
+        return false;
+    }
 
-    if (tryCreateRingForFormat(SurfaceFormat::RGBA8, VK_FORMAT_R8G8B8A8_UNORM,
-                               DRM_FORMAT_ABGR8888, GL_RGBA8, 8, sz, isResize, error)) {
-        return true;
+    struct FormatCandidate {
+        SurfaceFormat fmt;
+        VkFormat vkFmt;
+        uint32_t fourcc;
+        int glInternal;
+        int bits;
+    };
+    const std::array<FormatCandidate, 3> allFormats = {{
+        {SurfaceFormat::RGBA16F, VK_FORMAT_R16G16B16A16_SFLOAT, DRM_FORMAT_ABGR16161616F, GL_RGBA16F, 16},
+        {SurfaceFormat::RGB10A2, VK_FORMAT_A2B10G10R10_UNORM_PACK32, DRM_FORMAT_ABGR2101010, GL_RGB10_A2, 10},
+        {SurfaceFormat::RGBA8, VK_FORMAT_R8G8B8A8_UNORM, DRM_FORMAT_ABGR8888, GL_RGBA8, 8},
+    }};
+    size_t startFormatIdx = 0;
+    if (plan.preferredFormat == SurfaceFormat::RGB10A2) {
+        startFormatIdx = 1;
+    } else if (plan.preferredFormat == SurfaceFormat::RGBA8) {
+        startFormatIdx = 2;
     }
-    if (m_lifecycle.isDeviceLost()) return false;
+
+    bool everHitOom = false;
+    for (int targetSlots = std::clamp(plan.slotCount, 1, kSlotCount); targetSlots >= 1; --targetSlots) {
+        bool roundHitOom = false;
+        for (size_t fi = startFormatIdx; fi < allFormats.size(); ++fi) {
+            const auto &f = allFormats[fi];
+            bool formatOom = false;
+            if (tryCreateRingForFormat(f.fmt, f.vkFmt, f.fourcc, f.glInternal, f.bits,
+                                       targetSlots, sz, isResize, &formatOom, error)) {
+                if (targetSlots < kSlotCount || everHitOom || formatOom) {
+                    m_lowVramDegraded = true;
+                    if (m_lowVramWarning.isEmpty()) {
+                        m_lowVramWarning = QStringLiteral("Low VRAM: degraded video ring to %1x %2 for %3x%4")
+                                               .arg(targetSlots)
+                                               .arg(surfaceFormatName())
+                                               .arg(sz.width())
+                                               .arg(sz.height());
+                    }
+                }
+                return true;
+            }
+            if (m_lifecycle.isDeviceLost()) return false;
+            if (formatOom) {
+                roundHitOom = true;
+                everHitOom = true;
+            }
+        }
+        if (!roundHitOom) {
+            break;
+        }
+        // On VRAM OOM, step down to RGBA8 when reducing slot count further (3 -> 2 -> 1).
+        startFormatIdx = 2;
+    }
+
+    if (everHitOom) {
+        m_lowVramDegraded = true;
+        m_lowVramWarning = QStringLiteral("Low VRAM: Vulkan ring allocation failed for %1x%2; falling back cleanly")
+                               .arg(sz.width())
+                               .arg(sz.height());
+        setErr(error, m_lowVramWarning);
+        return false;
+    }
 
     setErr(error, QStringLiteral("No DMA-BUF format/modifier (RGBA16F/RGB10A2/RGBA8) succeeded for Vulkan<->EGL ring"));
     return false;
@@ -1184,7 +1261,7 @@ VulkanRingInterop::AcquireResult VulkanRingInterop::acquireWriteSlot() {
     result.status = m_lifecycle.acquireWriteSlot(&idx, &retryOnFrameEnd);
     result.shouldRetryOnFrameEnd = retryOnFrameEnd;
 
-    if (result.status != AcquireStatus::Acquired || idx < 0 || idx >= kSlotCount) {
+    if (result.status != AcquireStatus::Acquired || idx < 0 || idx >= m_activeSlotCount) {
         return result;
     }
 
@@ -1206,7 +1283,7 @@ void VulkanRingInterop::abortWriteSlot(int slotIndex) {
 }
 
 bool VulkanRingInterop::commitWriteSlot(int slotIndex) {
-    if (m_lifecycle.isDeviceLost() || !m_slotsReady || slotIndex < 0 || slotIndex >= kSlotCount) {
+    if (m_lifecycle.isDeviceLost() || !m_slotsReady || slotIndex < 0 || slotIndex >= m_activeSlotCount) {
         return false;
     }
     RingSlot &slot = m_slots[static_cast<size_t>(slotIndex)];
@@ -1271,7 +1348,7 @@ RingFrameEndResult VulkanRingInterop::onFrameEnded() {
 }
 
 VulkanRingInterop::SlotInfo VulkanRingInterop::slotInfo(int slotIndex) const {
-    if (!m_slotsReady || m_lifecycle.isDeviceLost() || slotIndex < 0 || slotIndex >= kSlotCount) {
+    if (!m_slotsReady || m_lifecycle.isDeviceLost() || slotIndex < 0 || slotIndex >= m_activeSlotCount) {
         return {};
     }
     const RingSlot &slot = m_slots[static_cast<size_t>(slotIndex)];
@@ -1292,7 +1369,7 @@ VulkanRingInterop::SlotInfo VulkanRingInterop::latestReadSlot() const {
 
 bool VulkanRingInterop::submitGpuWaitForSlot(int slotIndex) {
     if (m_lifecycle.isDeviceLost() || !m_slotsReady || !m_queue
-        || slotIndex < 0 || slotIndex >= kSlotCount) {
+        || slotIndex < 0 || slotIndex >= m_activeSlotCount) {
         return false;
     }
     RingSlot &slot = m_slots[static_cast<size_t>(slotIndex)];
@@ -1393,7 +1470,7 @@ bool VulkanRingInterop::submitGpuWaitForSlot(int slotIndex) {
 
 void VulkanRingInterop::recordSamplingBarrier(VkCommandBuffer cmdBuf, int slotIndex) {
     if (!cmdBuf || !m_slotsReady || m_lifecycle.isDeviceLost()
-        || slotIndex < 0 || slotIndex >= kSlotCount) {
+        || slotIndex < 0 || slotIndex >= m_activeSlotCount) {
         return;
     }
     RingSlot &slot = m_slots[static_cast<size_t>(slotIndex)];

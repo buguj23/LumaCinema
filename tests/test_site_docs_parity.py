@@ -430,6 +430,17 @@ class TestSiteDocsParity(unittest.TestCase):
             self.assertIn("unbuilt / uncertified", text, f"site/public/{page_name} missing unbuilt/uncertified notice")
         for page_name, (text, _) in self.site_pages.items():
             self.assertIn("NOT MIT-only", text, f"site/public/{page_name} missing NOT MIT-only disclaimer")
+            self.assertNotIn("29/29", text, f"site/public/{page_name} contains stale hardcoded 29/29 CI count")
+
+    def test_architecture_hil_caption_matches_snippet(self) -> None:
+        arch_text, _ = self.site_pages["architecture.html"]
+        self.assertIn("hil_hardware_evidence.json", arch_text)
+        self.assertIn("scripts/luma-hil-check.sh --check-native-hdr", arch_text)
+        self.assertNotIn(
+            ">luma-cinema --native-video-engine --self-test --dump-pipeline-json<",
+            arch_text,
+            "site/public/architecture.html must not pair --dump-pipeline-json caption with HIL JSON output",
+        )
 
     def test_cmake_minimum_matches_presets_schema_and_docs(self) -> None:
         cmake_min = extract_cmake_minimum_version(CMAKE_LISTS.read_text(encoding="utf-8"))

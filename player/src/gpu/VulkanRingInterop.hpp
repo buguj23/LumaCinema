@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/VramBudgetPolicy.hpp"
 #include "gpu/VulkanRingLifecycle.hpp"
 
 #include "display/IVideoSurfaceHost.hpp"
@@ -48,12 +49,7 @@ public:
 
     using AcquireStatus = RingAcquireStatus;
     using Telemetry = RingTelemetry;
-
-    enum class SurfaceFormat {
-        RGBA16F,
-        RGB10A2,
-        RGBA8,
-    };
+    using SurfaceFormat = RingSurfaceFormat;
 
     struct SlotInfo {
         int index = -1;
@@ -99,6 +95,9 @@ public:
     uint64_t producerWaitTimeoutNs() const { return m_producerWaitTimeoutNs; }
 
     QSize size() const { return m_size; }
+    int activeSlotCount() const { return m_activeSlotCount; }
+    bool lowVramDegraded() const { return m_lowVramDegraded; }
+    const QString &lowVramWarning() const { return m_lowVramWarning; }
     SurfaceFormat surfaceFormat() const { return m_surfaceFormat; }
     QString surfaceFormatName() const;
     int glInternalFormat() const { return m_glInternalFormat; }
@@ -184,8 +183,10 @@ private:
                                 uint32_t drmFourcc,
                                 int glInternalFmt,
                                 int depthBits,
+                                int targetSlotCount,
                                 const QSize &size,
                                 bool isResize,
+                                bool *outOfMemoryOut,
                                 QString *error);
     bool createSlotWithModifier(RingSlot &slot,
                                 VkFormat vkFmt,
@@ -193,6 +194,7 @@ private:
                                 uint64_t modifier,
                                 const QSize &size,
                                 QString *modDescOut,
+                                bool *outOfMemoryOut,
                                 QString *error);
     bool initSlotSyncPrimitives(RingSlot &slot, QString *error);
     bool transitionImageToGeneral(VkImage image, QString *error);
@@ -208,6 +210,9 @@ private:
 
     bool m_initialized = false;
     bool m_slotsReady = false;
+    int m_activeSlotCount = kSlotCount;
+    bool m_lowVramDegraded = false;
+    QString m_lowVramWarning;
     QSize m_size;
     SurfaceFormat m_surfaceFormat = SurfaceFormat::RGBA16F;
     int m_glInternalFormat = 0;

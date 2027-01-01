@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/SafeDispatch.hpp"
+#include "gpu/VramBudgetPolicy.hpp"
 
 #include <QByteArray>
 #include <QFileInfo>
@@ -83,6 +84,7 @@ struct DirectHdrLaunchParams {
     QString shaderFile;
     QStringList customShaderFiles;
     QString shaderOpts;
+    double availableVramMB = -1.0; // < 0 means VRAM headroom unknown (skip degradation)
 };
 
 // Dedicated subprocess & IPC manager for Cinema Direct HDR (mpv --vo=gpu-next):
@@ -320,14 +322,67 @@ public:
         return isValidLaunchTarget(launchTarget) ? launchTarget : QString();
     }
 
+    // Pure/deterministic low-VRAM guard for Cinema Direct HDR:
+    // Sheds heavy neural GLSL shaders, motion interpolation (oversample / VapourSynth),
+    // and deband when available VRAM is below safe headroom to prevent NV_ERR_NO_MEMORY
+    // / Vulkan OOM crashes during external mpv launch.
+    static inline DirectHdrLaunchParams applyLowVramDegradation(const DirectHdrLaunchParams &params,
+                                                                DirectHdrVramDecision *decisionOut = nullptr) {
+        const bool hasNeuralPreset = (params.shaderPreset == QStringLiteral("artcnn")
+                                      || params.shaderPreset == QStringLiteral("artcnn-lite")
+                                      || params.shaderPreset == QStringLiteral("cunny")
+                                      || params.shaderPreset == QStringLiteral("fsrcnnx")
+                                      || params.shaderPreset == QStringLiteral("chroma"));
+        const bool hasHeavyShaders = hasNeuralPreset
+                                     || !params.presetShaderFiles.isEmpty()
+                                     || !params.customShaderFiles.isEmpty();
+        const bool hasInterpolation = !params.interpolationMode.isEmpty()
+                                      && params.interpolationMode != QStringLiteral("off");
+        const bool hasDeband = (params.shaderPreset == QStringLiteral("artcnn")
+                                || params.shaderPreset == QStringLiteral("artcnn-lite")
+                                || params.shaderPreset == QStringLiteral("cunny")
+                                || params.shaderPreset == QStringLiteral("chroma"));
+
+        const DirectHdrVramDecision decision = evaluateDirectHdrVramBudget(
+            params.availableVramMB, hasHeavyShaders, hasInterpolation, hasDeband);
+        if (decisionOut) {
+            *decisionOut = decision;
+        }
+        if (!decision.lowVram) {
+            return params;
+        }
+
+        DirectHdrLaunchParams out = params;
+        if (decision.shedNeuralShaders) {
+            out.presetShaderFiles.clear();
+            out.shaderPreset = QStringLiteral("none");
+        }
+        if (decision.shedCustomShaders) {
+            out.customShaderFiles.clear();
+        }
+        if (decision.shedDirectPostShader) {
+            out.shaderFile.clear();
+        }
+        if (decision.shedInterpolation) {
+            out.interpolationMode = QStringLiteral("off");
+            out.interpScriptFile.clear();
+            out.interpColorUserData.clear();
+        }
+        if (decision.shedDeband) {
+            out.shaderPreset = QStringLiteral("none");
+        }
+        return out;
+    }
+
     // Build full Direct HDR mpv CLI arguments, always placing `--` immediately before
     // the positional media target so mpv never parses leading-dash paths/URIs as options.
-    static QStringList buildLaunchArgs(const DirectHdrLaunchParams &p,
+    static QStringList buildLaunchArgs(const DirectHdrLaunchParams &rawParams,
                                        MpvVersion ver,
                                        bool isWayland,
                                        const QString &effectiveHwdec,
                                        const QString &ipcPath,
                                        const QString &headerCfgPath = QString()) {
+        const DirectHdrLaunchParams p = applyLowVramDegradation(rawParams);
         const QString launchTarget = sanitizeLaunchTarget(p.mediaPath);
         if (launchTarget.isEmpty()) {
             return {};
@@ -479,6 +534,7 @@ signals:
     void positionSynced(double positionSec, bool finalSync);
     void telemetrySynced(const QVariantMap &telemetry);
     void processError(const QString &message);
+    void lowVramWarning(const QString &message);
     void fallbackToEmbeddedRequested(const QString &reason);
 
 private:
