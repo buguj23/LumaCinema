@@ -7,7 +7,9 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QList>
+#include <QMutex>
 #include <QObject>
+#include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QString>
@@ -23,6 +25,9 @@ class QLocalSocket;
 class QTimer;
 
 namespace luma {
+
+class WaylandDisplayAdapter;
+class WaylandSubsurfaceMpvHost;
 
 struct DirectHdrLaunchParams {
     QString mediaPath;
@@ -103,6 +108,9 @@ public:
 
     bool isActive() const { return m_active; }
     bool isPaused() const { return m_paused; }
+    bool isEmbeddedWaylandSubsurface() const { return m_embeddedWaylandSubsurface; }
+    void setWaylandDisplayAdapter(WaylandDisplayAdapter *adapter);
+    WaylandSubsurfaceMpvHost *subsurfaceHost() const { return m_subsurfaceHost.get(); }
     QString activeVideoOutput() const { return m_activeVideoOutput; }
     uint64_t estimatedFrameNumber() const { return m_estimatedFrameNumber; }
     uint64_t droppedFrames() const { return m_droppedFrames; }
@@ -164,7 +172,8 @@ public:
                                                       MpvVersion ver,
                                                       bool isWayland,
                                                       const QString &effectiveHwdec,
-                                                      const QString &ipcPath) {
+                                                      const QString &ipcPath,
+                                                      bool embeddedWaylandSubsurface = false) {
         // Conservative fallback when version could not be parsed: assume mpv 0.37 baseline
         const MpvVersion v = ver.valid() ? ver : MpvVersion{0, 37};
         const bool usesNeuralPreset = (p.shaderPreset == QStringLiteral("artcnn")
@@ -186,10 +195,13 @@ public:
 
         QStringList args;
         args << QStringLiteral("--no-config")
-             << QStringLiteral("--osc=yes")
-             << QStringLiteral("--osd-bar=yes")
+             << (embeddedWaylandSubsurface ? QStringLiteral("--osc=no") : QStringLiteral("--osc=yes"))
+             << (embeddedWaylandSubsurface ? QStringLiteral("--osd-bar=no") : QStringLiteral("--osd-bar=yes"))
              << QStringLiteral("--force-window=yes")
              << QStringLiteral("--keep-open=yes");
+        if (embeddedWaylandSubsurface) {
+            args << QStringLiteral("--no-border");
+        }
         if (isWayland && v.atLeast(0, 36)) {
             args << QStringLiteral("--wayland-content-type=video");
         }
@@ -382,7 +394,8 @@ public:
                                        bool isWayland,
                                        const QString &effectiveHwdec,
                                        const QString &ipcPath,
-                                       const QString &headerCfgPath = QString()) {
+                                       const QString &headerCfgPath = QString(),
+                                       bool embeddedWaylandSubsurface = false) {
         const DirectHdrLaunchParams p = applyLowVramDegradation(rawParams);
         const QString launchTarget = sanitizeLaunchTarget(p.mediaPath);
         if (launchTarget.isEmpty()) {
@@ -395,7 +408,8 @@ public:
                                  && !p.interpScriptFile.isEmpty()
                                  && QFileInfo::exists(p.interpScriptFile);
 
-        QStringList args = buildVersionCompatibleCoreArgs(p, ver, isWayland, effectiveHwdec, ipcPath);
+        QStringList args = buildVersionCompatibleCoreArgs(
+            p, ver, isWayland, effectiveHwdec, ipcPath, embeddedWaylandSubsurface);
 
         if (!p.replayGainMode.isEmpty() && p.replayGainMode != QStringLiteral("no")) {
             args << QStringLiteral("--replaygain=%1").arg(p.replayGainMode);
@@ -578,6 +592,9 @@ private:
     bool m_active = false;
     bool m_ipcConnectedOnce = false;
     bool m_paused = false;
+    bool m_embeddedWaylandSubsurface = false;
+    QPointer<WaylandDisplayAdapter> m_waylandAdapter;
+    std::unique_ptr<WaylandSubsurfaceMpvHost> m_subsurfaceHost;
     std::shared_ptr<SafeEmitter<DirectHdrLauncher>> m_emitter;
 };
 

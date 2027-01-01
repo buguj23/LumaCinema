@@ -4657,6 +4657,25 @@ void testBoundedSynchronousTeardown() {
         }
     }
 
+    // 1b. DirectHdrLauncher::buildLaunchArgs emits embedded Wayland subsurface Vulkan HDR flags
+    {
+        DirectHdrLaunchParams raw;
+        raw.mediaPath = QStringLiteral("/movies/hdr_sample.mkv");
+        raw.mediaTitle = QStringLiteral("HDR Sample");
+        raw.isHdr = true;
+        const QStringList args = DirectHdrLauncher::buildLaunchArgs(
+            raw, DirectHdrLauncher::MpvVersion{0, 42}, true, QStringLiteral("vulkan"),
+            QStringLiteral("/tmp/ipc.sock"), QString(), /*embeddedWaylandSubsurface=*/true);
+        expect(args.contains(QStringLiteral("--vo=gpu-next"))
+                   && args.contains(QStringLiteral("--gpu-api=vulkan"))
+                   && args.contains(QStringLiteral("--gpu-context=waylandvk"))
+                   && args.contains(QStringLiteral("--hwdec=vulkan"))
+                   && args.contains(QStringLiteral("--osc=no"))
+                   && args.contains(QStringLiteral("--osd-bar=no"))
+                   && args.contains(QStringLiteral("--no-border")),
+               "DirectHdrLauncher::buildLaunchArgs emits embedded Wayland subsurface Vulkan HDR flags");
+    }
+
     // 2. CamillaDspManager::stop(true) signals terminate() on all tracked children and waits against one shared deadline
     {
         QTemporaryDir tmpDir;
