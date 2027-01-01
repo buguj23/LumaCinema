@@ -1641,7 +1641,9 @@ async fn dispatch_rpc_value(
             // Extract TRUE full-duration 96-slice Movie Barcode + HD cinema still frame in PARALLEL!
             let p_ref = std::path::Path::new(&path);
             let still_fut = async {
-                if !provided_still.is_empty() && Path::new(&provided_still).is_file() {
+                if !provided_still.is_empty()
+                    && scanner::is_regular_file_async(Path::new(&provided_still)).await
+                {
                     // Persist a permanent copy inside thumb_dir so forge cache cleanup never deletes a forged ticket's still
                     let dst = thumb_dir.join(format!(
                         "ticket_forged_{}.jpg",
@@ -1672,7 +1674,9 @@ async fn dispatch_rpc_value(
                 tokio::join!(scanner::extract_real_movie_barcode_async(p_ref), still_fut);
 
             // Precompute ticket accent color in-process (<1 ms, zero ffmpeg subprocess!) so Qt UI never decodes JPEG on GUI thread!
-            let ticket_accent = if !still_path.is_empty() && Path::new(&still_path).is_file() {
+            let ticket_accent = if !still_path.is_empty()
+                && scanner::is_regular_file_async(Path::new(&still_path)).await
+            {
                 scanner::extract_still_accent_hex(Path::new(&still_path))
                     .await
                     .unwrap_or_else(|| {
@@ -1694,7 +1698,7 @@ async fn dispatch_rpc_value(
                 let sd_c = scrap_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || std::fs::create_dir_all(&sd_c)).await;
                 for (idx, (ts, src_img, sub_txt)) in extra_scrapbook.into_iter().enumerate() {
-                    if !Path::new(&src_img).is_file() {
+                    if !scanner::is_regular_file_async(Path::new(&src_img)).await {
                         continue;
                     }
                     let dst = scrap_dir.join(format!(
@@ -1779,18 +1783,18 @@ async fn dispatch_rpc_value(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let still_ts = params.get("stillTimestampSec").and_then(Value::as_f64);
-            let computed_accent = match still_path
+            let computed_accent = if let Some(sp) = still_path
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                && scanner::is_regular_file_async(Path::new(sp)).await
             {
-                Some(sp) if Path::new(sp).is_file() => {
-                    scanner::extract_still_accent_hex(Path::new(sp)).await
-                }
-                _ => params
+                scanner::extract_still_accent_hex(Path::new(sp)).await
+            } else {
+                params
                     .get("accentColor")
                     .and_then(Value::as_str)
-                    .map(str::to_string),
+                    .map(str::to_string)
             };
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || {
@@ -1868,7 +1872,7 @@ async fn dispatch_rpc_value(
                     for t in &mut tickets {
                         if t.accent_color.is_empty()
                             && !t.still_path.is_empty()
-                            && Path::new(&t.still_path).is_file()
+                            && scanner::is_regular_file_async(Path::new(&t.still_path)).await
                             && let Some(hex) =
                                 scanner::extract_still_accent_hex(Path::new(&t.still_path)).await
                         {
@@ -1919,7 +1923,7 @@ async fn dispatch_rpc_value(
                 .unwrap_or(true);
             if !media_path.is_empty() {
                 let p = Path::new(&media_path);
-                let (cues, failed) = if !p.is_file() {
+                let (cues, failed) = if !scanner::is_regular_file_async(p).await {
                     (0, 1usize)
                 } else {
                     (
@@ -1982,7 +1986,7 @@ async fn dispatch_rpc_value(
                         }
                         total_scanned += 1;
                         let p = PathBuf::from(&it.path);
-                        if !p.is_file() {
+                        if !scanner::is_regular_file_async(&p).await {
                             failed_count += 1;
                             continue;
                         }
@@ -6210,6 +6214,120 @@ mod tests {
 
         jf_srv.abort();
         hang_srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dialogue_index_rejects_directory_and_missing_file_on_two_thread_runtime() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "luma_dialogue_index_async_{}_{nanos}",
+            std::process::id()
+        ));
+        let subdir = base.join("media_dir");
+        let missing = base.join("missing.mkv");
+        let valid_film = base.join("ValidFilm.mkv");
+        let valid_srt = base.join("ValidFilm.en.srt");
+        let thumb_dir = base.join("thumbs");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(&valid_film, b"dummy").unwrap();
+        std::fs::write(
+            &valid_srt,
+            "1\n00:00:01,000 --> 00:00:03,000\nHello from async dialogue index.\n",
+        )
+        .unwrap();
+
+        let db_path = base.join("library.db");
+        let db = LibraryDb::open(&db_path).unwrap();
+        let mcp = test_mcp_info();
+
+        // Insert a directory, a missing file, and a valid regular file into the DB for bulk indexing
+        let make_item = |p: &Path, title: &str| crate::db::MediaItem {
+            path: p.to_string_lossy().to_string(),
+            title: title.to_string(),
+            container: "mkv".to_string(),
+            size_bytes: 128,
+            folder_root: base.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        db.batch_sync_folder(
+            &base.to_string_lossy(),
+            &[
+                make_item(&subdir, "Directory Row"),
+                make_item(&missing, "Missing Row"),
+                make_item(&valid_film, "Valid Film"),
+            ],
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Single-file mode must reject directories (unlike try_exists!) and missing files
+            let dir_resp = dispatch_rpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "dialogue.index",
+                    "params": { "mediaPath": subdir.to_string_lossy(), "allowEmbedded": false }
+                })
+                .to_string(),
+                &db,
+                &thumb_dir,
+                &mcp,
+            )
+            .await;
+            assert_eq!(dir_resp["result"]["ok"], true);
+            assert_eq!(dir_resp["result"]["failed"], 1);
+            assert_eq!(dir_resp["result"]["indexed"], 0);
+            assert_eq!(dir_resp["result"]["indexedCues"], 0);
+
+            let missing_resp = dispatch_rpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "dialogue.index",
+                    "params": { "mediaPath": missing.to_string_lossy(), "allowEmbedded": false }
+                })
+                .to_string(),
+                &db,
+                &thumb_dir,
+                &mcp,
+            )
+            .await;
+            assert_eq!(missing_resp["result"]["ok"], true);
+            assert_eq!(missing_resp["result"]["failed"], 1);
+            assert_eq!(missing_resp["result"]["indexed"], 0);
+
+            // Bulk mode must count directory + missing as failed (2) and index the valid file (1)
+            let bulk_resp = dispatch_rpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "dialogue.index",
+                    "params": { "allowEmbedded": false }
+                })
+                .to_string(),
+                &db,
+                &thumb_dir,
+                &mcp,
+            )
+            .await;
+            assert_eq!(bulk_resp["result"]["ok"], true);
+            assert_eq!(bulk_resp["result"]["totalScanned"], 3);
+            assert_eq!(bulk_resp["result"]["failed"], 2);
+            assert_eq!(bulk_resp["result"]["indexed"], 1);
+            assert_eq!(bulk_resp["result"]["indexedCues"], 1);
+        });
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&base);
     }
 

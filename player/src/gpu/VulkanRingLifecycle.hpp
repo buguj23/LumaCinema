@@ -77,9 +77,10 @@ public:
     void setMaxFramesInFlight(int frames);
     int maxFramesInFlight() const { return m_maxFramesInFlight; }
 
-    void resetForInitialize();
-    void resetSlotsForResize();
+    void resetForInitialize(int activeSlotCount = kSlotCount);
+    void resetSlotsForResize(int activeSlotCount = kSlotCount);
     void markNotReady();
+    int activeSlotCount() const { return m_activeSlotCount; }
 
     bool isReady() const { return m_ready && !m_deviceLost; }
     bool isDeviceLost() const { return m_deviceLost; }
@@ -117,6 +118,7 @@ private:
 
     bool m_ready = false;
     bool m_deviceLost = false;
+    int m_activeSlotCount = kSlotCount;
     int m_maxFramesInFlight = kDefaultMaxFramesInFlight;
     int m_nextCandidateIndex = 0;
     int m_activePresentedSlot = -1;

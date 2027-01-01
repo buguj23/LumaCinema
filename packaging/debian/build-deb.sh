@@ -330,6 +330,14 @@ License: GPL-2+ or LGPL-2.1+ depending on the build
 EOF
     cat <<'EOF'
 
+Files: usr/bin/luma-hub
+Copyright: LumaCinema Contributors and statically linked Rust crate authors
+License: MIT and Apache-2.0 and BSD-3-Clause and CDLA-Permissive-2.0 and ISC and Unicode-3.0
+ Complete per-crate attribution, SPDX license expressions, and verbatim
+ third-party license texts for all statically linked Rust crates in luma-hub
+ are installed at:
+  /usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt
+
 Files: shaders/presets/*
 Copyright: Upstream GLSL shader authors (see /usr/share/licenses/lumacinema/UPSTREAM_LICENSES.md)
 License: MIT and LGPL-3.0-or-later
@@ -416,7 +424,8 @@ for required_license in \
     "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/libplacebo-LGPL-2.1-or-later.txt" \
     "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/libass-ISC.txt" \
     "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/FFmpeg-LGPL-2.1-n6.1.1.txt" \
-    "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/mpv-Copyright-0.42.0.txt"; do
+    "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/mpv-Copyright-0.42.0.txt" \
+    "${PKG_ROOT}/usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt"; do
     if [[ ! -s "${required_license}" ]]; then
         echo "[ERROR] Missing or empty mandatory license/doc file: ${required_license}" >&2
         exit 1

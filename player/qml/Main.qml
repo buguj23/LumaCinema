@@ -26,6 +26,8 @@ Window {
     property bool alwaysOnTop: false
     property bool nativeWindowFrame: false
     property bool isFullscreen: win.visibility === Window.FullScreen
+    readonly property bool backgroundIdle: !win.visible || win.visibility === Window.Minimized || !win.active
+    onBackgroundIdleChanged: Hub.setBackgroundIdle(backgroundIdle)
     readonly property bool framelessRounded: !win.nativeWindowFrame && !win.isFullscreen && win.visibility !== Window.Maximized
     readonly property real windowCornerRadius: win.framelessRounded ? 12 : 0
 

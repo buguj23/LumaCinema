@@ -305,6 +305,20 @@ public:
             return;
         }
 
+        // Guard against presenting or submitting GPU commands into an invalidated swapchain
+        // (e.g. after a failed fullscreen resize / depth-stencil allocation under NV_ERR_NO_MEMORY).
+        if (QRhiSwapChain *sc = win->swapChain()) {
+            if (sc->currentPixelSize().isEmpty() || !sc->renderPassDescriptor()) {
+                qWarning() << "[LumaCinema] VideoViewportItem: swapchain invalidated during resize (low VRAM); skipping frame submission";
+                dropQsgTextures();
+                m_activeReadSlot = -1;
+                m_lastRenderedSize = QSize();
+                m_latchedLowVramWarning = QStringLiteral("显存不足：窗口缩放重建交换链失败，已安全跳过当前帧以防止崩溃");
+                publishStats(pxSize);
+                return;
+            }
+        }
+
         const bool surfaceOk = m_isVulkan ? ensureVulkanRing(pxSize) : ensureGlRing(pxSize);
         if (!surfaceOk) {
             // Software Vulkan (lavapipe / headless CI) or device-lost fallback:
@@ -463,6 +477,13 @@ private:
         SurfaceHostStats stats;
         stats.hostKind = SurfaceHostKind::UnifiedSceneGraph;
         stats.syncMode = m_isVulkan ? InteropSyncMode::SharedVulkanQueue : InteropSyncMode::SharedOpenGlContext;
+        const int activeOverlayPasses = m_bridge
+            ? m_bridge->offscreenOverlayPasses.load(std::memory_order_acquire)
+            : 0;
+        stats.fboCopiesPerFrame = computeSurfaceFboCopiesPerFrame(
+            /*useSwFallback=*/false, /*directSceneGraphNode=*/true, activeOverlayPasses);
+        stats.zeroGlFinishStall = computeSurfaceZeroGlFinishStall(
+            stats.syncMode, /*useSwFallback=*/false, /*usedGlFinishFallback=*/false);
         stats.ringSlotCount = kRingSlots;
         stats.surfacePixelSize = size;
         stats.pixelFormatName = (m_isVulkan || m_glInternalFmt == GL_RGBA16F) ? QStringLiteral("RGBA16F") : QStringLiteral("RGBA8");
@@ -481,11 +502,15 @@ private:
         m_bridge->updateNativeStats(stats, presented, reused);
         const bool notifyNeeded = !m_notifiedInitialStats
             || stats.syncMode != m_lastPublishedSyncMode
+            || stats.fboCopiesPerFrame != m_lastPublishedFboCopies
+            || stats.zeroGlFinishStall != m_lastPublishedZeroGlFinishStall
             || stats.deviceLostCount != m_lastPublishedDeviceLostCount
             || stats.fallbackReason != m_lastPublishedFallbackReason;
         if (notifyNeeded && m_bridge->emitter) {
             m_notifiedInitialStats = true;
             m_lastPublishedSyncMode = stats.syncMode;
+            m_lastPublishedFboCopies = stats.fboCopiesPerFrame;
+            m_lastPublishedZeroGlFinishStall = stats.zeroGlFinishStall;
             m_lastPublishedDeviceLostCount = stats.deviceLostCount;
             m_lastPublishedFallbackReason = stats.fallbackReason;
             m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyStatsUpdated(); });
@@ -687,6 +712,16 @@ private:
         if (m_renderCtx && m_pendingSwapReport.exchange(false, std::memory_order_acq_rel)) {
             mpv_render_context_report_swap(m_renderCtx);
         }
+        if (!m_rhi || m_rhi->isDeviceLost()) {
+            return;
+        }
+        if (m_attachedWindow) {
+            if (QRhiSwapChain *sc = m_attachedWindow->swapChain()) {
+                if (sc->currentPixelSize().isEmpty() || !sc->renderPassDescriptor()) {
+                    return;
+                }
+            }
+        }
 #if LUMA_HAS_NATIVE_PLACEBO
         if (m_nativeVulkanRing) {
             const auto result = m_nativeVulkanRing->frameEnded();
@@ -746,6 +781,9 @@ private:
         m_latchedRetiredFrameSeq = std::max(m_latchedRetiredFrameSeq, t.retiredFrameSeq);
         if (!t.fallbackReason.isEmpty()) {
             m_interopFallbackReason = t.fallbackReason;
+        }
+        if (!m_vkRing->lowVramWarning().isEmpty()) {
+            m_latchedLowVramWarning = m_vkRing->lowVramWarning();
         }
     }
 
@@ -896,32 +934,31 @@ private:
         }
         if (!QOpenGLContext::currentContext()) return false;
 
-        QOpenGLFramebufferObjectFormat fmt;
-        fmt.setAttachment(QOpenGLFramebufferObject::NoAttachment);
-        fmt.setInternalTextureFormat(GL_RGBA16F);
-        m_glInternalFmt = GL_RGBA16F;
-
-        for (int i = 0; i < kRingSlots; ++i) {
-            auto *fbo = new QOpenGLFramebufferObject(size, fmt);
-            if (!fbo->isValid()) {
-                delete fbo;
-                if (i == 0 && m_glInternalFmt == GL_RGBA16F) {
-                    fmt.setInternalTextureFormat(GL_RGBA8);
-                    m_glInternalFmt = GL_RGBA8;
-                    fbo = new QOpenGLFramebufferObject(size, fmt);
-                } else {
-                    fbo = nullptr;
+        auto allocateRing = [&](int internalFmt) -> bool {
+            QOpenGLFramebufferObjectFormat fmt;
+            fmt.setAttachment(QOpenGLFramebufferObject::NoAttachment);
+            fmt.setInternalTextureFormat(internalFmt);
+            for (int i = 0; i < kRingSlots; ++i) {
+                auto *fbo = new QOpenGLFramebufferObject(size, fmt);
+                if (!fbo->isValid()) {
+                    delete fbo;
+                    for (auto &prev : m_glFbos) {
+                        delete prev;
+                        prev = nullptr;
+                    }
+                    return false;
                 }
+                m_glFbos[static_cast<size_t>(i)] = fbo;
             }
-            if (!fbo || !fbo->isValid()) {
-                delete fbo;
-                for (auto &prev : m_glFbos) {
-                    delete prev;
-                    prev = nullptr;
-                }
+            m_glInternalFmt = internalFmt;
+            return true;
+        };
+
+        if (!allocateRing(GL_RGBA16F)) {
+            if (!allocateRing(GL_RGBA8)) {
                 return false;
             }
-            m_glFbos[static_cast<size_t>(i)] = fbo;
+            m_latchedLowVramWarning = QStringLiteral("显存不足：OpenGL 渲染环已自动降级为 RGBA8");
         }
         ++m_ringGeneration;
         m_glNextWrite = 0;
@@ -1154,7 +1191,7 @@ private:
             .h = size.height(),
             .internal_format = glInternalFmt,
         };
-        // Render with flipY = 0 (matching MpvVideoItem.cpp): in libmpv's OpenGL render API,
+        // Render with flipY = 0: in libmpv's OpenGL render API,
         // flipY = 0 matches upright top-down QSG UVs (0.0=top .. 1.0=bottom) on both Vulkan
         // dma-buf (VulkanRingInterop) and OpenGL FBO paths; flipY = 1 upside-downs the video.
         int flipY = 0;
@@ -1268,6 +1305,22 @@ private:
         if (m_slotQsgTextures[idx] && m_slotGen[idx] == m_ringGeneration) {
             return m_slotQsgTextures[idx];
         }
+        // Detach any scene-graph child nodes referencing this slot's texture BEFORE deleting it,
+        // so that an OOM failure in createFrom / createTextureFromRhiTexture never leaves a
+        // dangling QSGTexture* bound during QRhi::endFrame().
+        if (m_slotQsgTextures[idx]) {
+            if (m_imageNode && m_imageNode->texture() == m_slotQsgTextures[idx]) {
+                removeChildNode(m_imageNode);
+                delete m_imageNode;
+                m_imageNode = nullptr;
+            }
+            if (m_postNode && m_postMat && m_postMat->texture == m_slotQsgTextures[idx]) {
+                removeChildNode(m_postNode);
+                delete m_postNode;
+                m_postNode = nullptr;
+                m_postMat = nullptr;
+            }
+        }
         // QSGTexture owns the wrapped QRhiTexture; never double-delete m_slotRhiTextures[idx]!
         delete m_slotQsgTextures[idx];
         m_slotQsgTextures[idx] = nullptr;
@@ -1300,6 +1353,9 @@ private:
         }
 
         QRhiTexture *rhiTex = m_rhi->newTexture(rhiFmt, size, 1, {});
+        if (!rhiTex) {
+            return nullptr;
+        }
         rhiTex->setPixelSize(size);
         if (!rhiTex->createFrom({nativeHandle, nativeLayout})) {
             delete rhiTex;
@@ -1382,8 +1438,13 @@ private:
         s.hostKind = SurfaceHostKind::UnifiedSceneGraph;
         s.syncMode = m_useSwFallback
                          ? InteropSyncMode::None
-                         : ((m_isVulkan && m_vkRing) ? m_vkRing->syncMode() : InteropSyncMode::GlFenceRing);
-        s.fboCopiesPerFrame = 0; // Direct QSGImageNode / fused QSGMaterialShader!
+                         : (m_isVulkan
+                                ? (m_vkRing ? m_vkRing->syncMode() : InteropSyncMode::None)
+                                : InteropSyncMode::GlFenceRing);
+        const bool directSceneGraphNode = !m_useSwFallback && (m_imageNode != nullptr || m_postNode != nullptr || !m_isVulkan || m_vkRing != nullptr);
+        const int activeOverlayPasses = m_bridge->offscreenOverlayPasses.load(std::memory_order_acquire);
+        s.fboCopiesPerFrame = computeSurfaceFboCopiesPerFrame(
+            m_useSwFallback, directSceneGraphNode, activeOverlayPasses);
         s.ringSlotCount = m_useSwFallback
                               ? 1
                               : ((m_isVulkan && m_vkRing) ? m_vkRing->telemetry().ringSlotCount : kRingSlots);
@@ -1396,7 +1457,8 @@ private:
         s.modifierInfo = m_useSwFallback
                              ? QStringLiteral("sw-vulkan-upload")
                              : ((m_isVulkan && m_vkRing) ? m_vkRing->modifierInfo() : QStringLiteral("gl-ring-fbo"));
-        s.zeroGlFinishStall = true;
+        s.zeroGlFinishStall = computeSurfaceZeroGlFinishStall(
+            s.syncMode, m_useSwFallback, /*usedGlFinishFallback=*/false);
         s.presentedFrames = m_presentedFrames;
         s.reusedRenderFrames = m_reusedRenderFrames;
         s.renderFailures = m_renderFailures;
@@ -1411,6 +1473,9 @@ private:
             const QString reason = !t.fallbackReason.isEmpty() ? t.fallbackReason : m_interopFallbackReason;
             s.interopFallbackReason = reason;
             s.fallbackReason = reason;
+            s.lowVramWarning = !m_vkRing->lowVramWarning().isEmpty()
+                                   ? m_vkRing->lowVramWarning()
+                                   : m_latchedLowVramWarning;
         } else {
             s.busyBackpressureCount = m_latchedBusyBackpressureCount;
             s.fenceTimeoutCount = m_latchedFenceTimeoutCount;
@@ -1418,20 +1483,36 @@ private:
             s.retiredFrameSeq = std::max(m_latchedRetiredFrameSeq, m_nonVkRetiredFrameSeq);
             s.interopFallbackReason = m_interopFallbackReason;
             s.fallbackReason = m_interopFallbackReason;
+            s.lowVramWarning = m_latchedLowVramWarning;
         }
 
+        const bool lowVramChanged = (s.lowVramWarning != m_lastPublishedLowVramWarning);
         const bool notifyNeeded = !m_notifiedInitialStats
                                   || (s.syncMode != m_lastPublishedSyncMode)
+                                  || (s.fboCopiesPerFrame != m_lastPublishedFboCopies)
+                                  || (s.zeroGlFinishStall != m_lastPublishedZeroGlFinishStall)
                                   || (s.deviceLostCount != m_lastPublishedDeviceLostCount)
-                                  || (s.fallbackReason != m_lastPublishedFallbackReason);
+                                  || (s.fallbackReason != m_lastPublishedFallbackReason)
+                                  || lowVramChanged;
         m_bridge->updateStats(s);
 
         if (notifyNeeded && m_bridge->emitter) {
             m_notifiedInitialStats = true;
             m_lastPublishedSyncMode = s.syncMode;
+            m_lastPublishedFboCopies = s.fboCopiesPerFrame;
+            m_lastPublishedZeroGlFinishStall = s.zeroGlFinishStall;
             m_lastPublishedDeviceLostCount = s.deviceLostCount;
             m_lastPublishedFallbackReason = s.fallbackReason;
-            m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyStatsUpdated(); });
+            const QString warning = s.lowVramWarning;
+            if (lowVramChanged) {
+                m_lastPublishedLowVramWarning = warning;
+            }
+            m_bridge->emitter->post([lowVramChanged, warning](VideoViewportItem *item) {
+                item->notifyStatsUpdated();
+                if (lowVramChanged && !warning.isEmpty()) {
+                    item->notifyLowVramWarning(warning);
+                }
+            });
         }
     }
 
@@ -1491,8 +1572,12 @@ private:
     int m_lastBackendKind = -1;
     bool m_notifiedInitialStats = false;
     InteropSyncMode m_lastPublishedSyncMode = InteropSyncMode::None;
+    int m_lastPublishedFboCopies = -1;
+    bool m_lastPublishedZeroGlFinishStall = true;
     uint64_t m_lastPublishedDeviceLostCount = 0;
     QString m_lastPublishedFallbackReason;
+    QString m_latchedLowVramWarning;
+    QString m_lastPublishedLowVramWarning;
 
     std::unique_ptr<VulkanRingInterop> m_vkRing;
     bool m_vkFailed = false;
@@ -1722,6 +1807,16 @@ void VideoViewportItem::setVideoRect(const QRectF &r) {
     update();
 }
 
+void VideoViewportItem::setOffscreenOverlayPasses(int count) {
+    const int clamped = std::max(0, count);
+    if (m_offscreenOverlayPasses == clamped) return;
+    m_offscreenOverlayPasses = clamped;
+    const int effectivePasses = m_offscreenOverlayPasses + (isTextureProvider() ? 1 : 0);
+    m_bridge->offscreenOverlayPasses.store(effectivePasses, std::memory_order_release);
+    emit offscreenOverlayPassesChanged();
+    update();
+}
+
 void VideoViewportItem::notifyRenderReady() {
     if (!m_renderReady) {
         m_renderReady = true;
@@ -1735,6 +1830,10 @@ void VideoViewportItem::notifyRenderBackendKind(int kind) {
 
 void VideoViewportItem::notifyStatsUpdated() {
     emit statsChanged();
+}
+
+void VideoViewportItem::notifyLowVramWarning(const QString &warning) {
+    emit lowVramWarningChanged(warning);
 }
 
 void VideoViewportItem::scheduleBackoffRetry(int delayMs) {
@@ -1788,6 +1887,9 @@ QSGNode *VideoViewportItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDat
         delete oldNode;
         return nullptr;
     }
+
+    const int effectivePasses = m_offscreenOverlayPasses + (isTextureProvider() ? 1 : 0);
+    m_bridge->offscreenOverlayPasses.store(effectivePasses, std::memory_order_release);
 
     auto *stageNode = static_cast<VideoStageNode *>(oldNode);
     if (!stageNode) {

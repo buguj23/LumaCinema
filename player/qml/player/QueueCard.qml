@@ -2,14 +2,12 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 
-// Floating Frosted-Glass Playback Queue / Episode Switcher Drawer (Shortcut: P)
-GlassIsland {
+// Floating Matte Bento Playback Queue / Episode Switcher Drawer (Shortcut: P)
+BentoDrawerFrame {
     id: card
-    width: 344
     height: Player.queueTitles.length > 0
-            ? Math.min(460, Math.min(parent ? Math.max(200, parent.height - 178) : 460, 88 + Player.queueTitles.length * 40))
+            ? Math.min(460, Math.min(maxDrawerHeight, 88 + Player.queueTitles.length * 40))
             : 102
-    radius: 16
 
     Column {
         anchors.fill: parent

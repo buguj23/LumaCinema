@@ -151,6 +151,10 @@ public:
     // Suspends (stops) the sidecar atomically during Bit-Perfect / HBR / DSD modes so it never
     // injects noise or holds ALSA hardware locks.
     void setBypassSuspended(bool suspended);
+    void setPlaybackActive(bool active);
+    bool isPlaybackActive() const { return m_playbackActive; }
+    void setTelemetryUiActive(bool active);
+    bool isTelemetryUiActive() const { return m_telemetryUiActive; }
     void stop(bool waitSynchronously = false);
 
     // --- IExternalDspBridge implementation ---
@@ -169,6 +173,15 @@ public:
     static QByteArray buildSetConfigCommand(const QString &yaml);
     static QByteArray buildSetVolumeCommand(double volumeDb);
     void handleWsTextMessage(const QByteArray &msg);
+
+    // Lightweight timer/route/WS test hooks for deterministic unit tests without PipeWire or camilladsp binary
+    bool isRouteTimerActiveForTest() const { return m_routeTimer && m_routeTimer->isActive(); }
+    bool isPollTimerActiveForTest() const { return m_pollTimer && m_pollTimer->isActive(); }
+    void setPollIntervalForTest(int intervalMs);
+    void armRouteForTest(bool wsConnected);
+    void applyRouteStateForTest(const CamillaRouteState &route);
+    void notifyRouteTopologyChangedForTest(const CamillaRouteState &route);
+    void connectWsToPortForTest(quint16 port);
 
 signals:
     void statusChanged(const luma::CamillaDspStatus &status);
@@ -193,10 +206,17 @@ private:
     void sendWebSocketJson(const QByteArray &jsonText);
     void onWsConnected();
     void onWsReadyRead();
+    void pollRoute();
+    void applyRoutePollResult(const CamillaRouteState &route, bool requireRunningProc);
+    void onRouteTopologyChanged();
+    bool shouldPollTelemetry() const;
+    void syncPollTimer(bool pollImmediatelyOnStart = true);
     void pollTelemetry();
     void emitStatus();
 
     bool m_enabled = false;
+    bool m_playbackActive = false;
+    bool m_telemetryUiActive = false;
     CamillaDspStatus m_status;
     DspConfigSnapshot m_lastDsp;
     CamillaBackendConfig m_lastBackend;

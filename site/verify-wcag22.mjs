@@ -18,10 +18,38 @@ const __dirname = path.dirname(__filename);
 const PUBLIC_DIR = path.join(__dirname, "public");
 
 const PAGES = [
-  { file: "index.html", expectedScrollRegions: 1, expectedIconCopyButtons: 0, expectedMobileLinks: 6 },
-  { file: "downloads.html", expectedScrollRegions: 10, expectedIconCopyButtons: 10, expectedMobileLinks: 4 },
-  { file: "architecture.html", expectedScrollRegions: 2, expectedIconCopyButtons: 0, expectedMobileLinks: 4 },
-  { file: "compliance.html", expectedScrollRegions: 1, expectedIconCopyButtons: 2, expectedMobileLinks: 4 },
+  {
+    file: "index.html",
+    expectedScrollRegions: 1,
+    expectedIconCopyButtons: 0,
+    expectedMobileLinks: 6,
+    activeNav: { label: "Overview", desktopHref: "#features", mobileHref: "#features", footerHref: "index.html" },
+    anchors: ["main-content", "features", "architecture", "linux-matrix", "packages"],
+  },
+  {
+    file: "downloads.html",
+    expectedScrollRegions: 10,
+    expectedIconCopyButtons: 10,
+    expectedMobileLinks: 4,
+    activeNav: { label: "Downloads", desktopHref: "downloads.html", mobileHref: "downloads.html", footerHref: "downloads.html" },
+    anchors: ["main-content"],
+  },
+  {
+    file: "architecture.html",
+    expectedScrollRegions: 2,
+    expectedIconCopyButtons: 0,
+    expectedMobileLinks: 4,
+    activeNav: { label: "Architecture", desktopHref: "architecture.html", mobileHref: "architecture.html", footerHref: "architecture.html" },
+    anchors: ["main-content"],
+  },
+  {
+    file: "compliance.html",
+    expectedScrollRegions: 1,
+    expectedIconCopyButtons: 2,
+    expectedMobileLinks: 4,
+    activeNav: { label: "Compliance", desktopHref: "compliance.html", mobileHref: "compliance.html", footerHref: "compliance.html" },
+    anchors: ["main-content", "inventory", "distributions", "abi-isolation"],
+  },
 ];
 
 const VIEWPORTS = [
@@ -231,12 +259,22 @@ async function run() {
             failures,
             `[${entry.file} @ ${vp.name}] Expected ${entry.expectedMobileLinks} mobile nav links, got ${mobileLinkCount}`
           );
-          const mobileCurrentCount = await panel.locator('a[aria-current="page"]').count();
+          const mobileCurrentLinks = panel.locator('a[aria-current="page"]');
+          const mobileCurrentCount = await mobileCurrentLinks.count();
           assert(
             mobileCurrentCount === 1,
             failures,
             `[${entry.file} @ ${vp.name}] Expected 1 aria-current="page" in mobile panel, got ${mobileCurrentCount}`
           );
+          if (mobileCurrentCount === 1) {
+            const mobileCurrentHref = await mobileCurrentLinks.first().getAttribute("href");
+            const mobileCurrentText = (await mobileCurrentLinks.first().textContent())?.trim();
+            assert(
+              mobileCurrentHref === entry.activeNav.mobileHref && mobileCurrentText === entry.activeNav.label,
+              failures,
+              `[${entry.file} @ ${vp.name}] Mobile aria-current="page" mismatch: got "${mobileCurrentText}" (${mobileCurrentHref}), expected "${entry.activeNav.label}" (${entry.activeNav.mobileHref})`
+            );
+          }
           for (let i = 0; i < mobileLinkCount; i += 1) {
             const box = await mobileLinks.nth(i).boundingBox();
             assert(
@@ -278,14 +316,24 @@ async function run() {
         } else {
           // Desktop 1280x800 checks
           assert(await toggle.isHidden(), failures, `[${entry.file} @ ${vp.name}] Mobile toggle should be hidden at 1280px`);
-          const desktopCurrent = await page
-            .locator('header nav[aria-label="Primary Navigation"] .hidden.md\\:flex a[aria-current="page"]')
-            .count();
+          const desktopCurrentLinks = page.locator(
+            'header nav[aria-label="Primary Navigation"] .hidden.md\\:flex a[aria-current="page"]'
+          );
+          const desktopCurrent = await desktopCurrentLinks.count();
           assert(
             desktopCurrent === 1,
             failures,
             `[${entry.file} @ ${vp.name}] Expected 1 desktop nav link with aria-current="page", got ${desktopCurrent}`
           );
+          if (desktopCurrent === 1) {
+            const desktopCurrentHref = await desktopCurrentLinks.first().getAttribute("href");
+            const desktopCurrentText = (await desktopCurrentLinks.first().textContent())?.trim();
+            assert(
+              desktopCurrentHref === entry.activeNav.desktopHref && desktopCurrentText === entry.activeNav.label,
+              failures,
+              `[${entry.file} @ ${vp.name}] Desktop aria-current="page" mismatch: got "${desktopCurrentText}" (${desktopCurrentHref}), expected "${entry.activeNav.label}" (${entry.activeNav.desktopHref})`
+            );
+          }
 
           if (screenshotsDir) {
             await page.screenshot({ path: path.join(screenshotsDir, `${stem}-desktop.png`) });
@@ -302,18 +350,100 @@ async function run() {
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.goto(url, { waitUntil: "networkidle" });
 
-      // 5. Skip link & main landmark
+      // 5. Skip link first-Tab visibility, Enter focus transfer to #main-content & next Tab into main
       const skipLink = page.locator('a.skip-link[href="#main-content"]');
       assert((await skipLink.count()) === 1, failures, `[${entry.file}] Missing skip link to #main-content`);
-      assert((await page.locator("main#main-content").count()) === 1, failures, `[${entry.file}] Missing <main id="main-content">`);
-      await skipLink.focus();
-      const skipVisible = await skipLink.evaluate((el) => {
+      assert(
+        (await page.locator('main#main-content[tabindex="-1"]').count()) === 1,
+        failures,
+        `[${entry.file}] Missing <main id="main-content" tabindex="-1">`
+      );
+      const skipHiddenAtRest = await skipLink.evaluate((el) => {
         const style = getComputedStyle(el);
-        return parseFloat(style.opacity) > 0.9 && el.getBoundingClientRect().top >= 0;
+        return parseFloat(style.opacity) === 0 && style.position === "fixed";
       });
-      assert(skipVisible, failures, `[${entry.file}] Skip link did not become visible on focus`);
+      assert(skipHiddenAtRest, failures, `[${entry.file}] Skip link should be fixed and visually hidden at rest`);
 
-      // 6. Footer Navigation landmark with all 4 internal links
+      await page.keyboard.press("Tab");
+      const firstTabCheck = await page.evaluate(() => {
+        const active = document.activeElement;
+        const header = document.querySelector("header");
+        if (!active || !active.matches('a.skip-link[href="#main-content"]')) {
+          return { ok: false, reason: `first Tab focused ${active?.tagName}#${active?.id}.${active?.className}` };
+        }
+        const skipStyle = getComputedStyle(active);
+        const headerStyle = header ? getComputedStyle(header) : null;
+        const rect = active.getBoundingClientRect();
+        const skipZ = Number.parseInt(skipStyle.zIndex || "0", 10);
+        const headerZ = Number.parseInt(headerStyle?.zIndex || "0", 10);
+        return {
+          ok: parseFloat(skipStyle.opacity) > 0.9 && rect.top >= 0 && rect.bottom > 0 && skipZ > headerZ,
+          reason: `opacity=${skipStyle.opacity}, top=${rect.top}, zIndex=${skipZ} vs header=${headerZ}`,
+        };
+      });
+      assert(firstTabCheck.ok, failures, `[${entry.file}] Skip link first-Tab visibility check failed: ${firstTabCheck.reason}`);
+
+      if (screenshotsDir && entry.file === "index.html") {
+        await page.screenshot({ path: path.join(screenshotsDir, "index-skip-link-focused.png") });
+      }
+
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(100);
+      const afterSkipActiveId = await page.evaluate(() => document.activeElement?.id || "");
+      assert(
+        afterSkipActiveId === "main-content",
+        failures,
+        `[${entry.file}] Activating skip link did not move focus to #main-content (got #${afterSkipActiveId})`
+      );
+
+      await page.keyboard.press("Tab");
+      const nextFocusInMain = await page.evaluate(() => {
+        const main = document.getElementById("main-content");
+        const active = document.activeElement;
+        return Boolean(main && active && active !== main && main.contains(active));
+      });
+      assert(
+        nextFocusInMain,
+        failures,
+        `[${entry.file}] Tab after skip-link activation did not move focus to an interactive element inside #main-content`
+      );
+
+      // 5b. Anchor scroll-offset clears sticky header (y >= headerBottom)
+      for (const anchorId of entry.anchors) {
+        const scrollCheck = await page.evaluate((id) => {
+          const el = document.getElementById(id);
+          const header = document.querySelector("header");
+          if (!el || !header) {
+            return { found: false, scrollMarginTop: 0, headerBottom: 0 };
+          }
+          const scrollMarginTop = parseFloat(getComputedStyle(el).scrollMarginTop || "0");
+          const headerBottom = header.getBoundingClientRect().bottom;
+          // Jump to anchor with instant scroll to verify browser scroll-margin-top clearance deterministically
+          el.scrollIntoView({ behavior: "instant", block: "start" });
+          const targetTop = el.getBoundingClientRect().top;
+          const updatedHeaderBottom = header.getBoundingClientRect().bottom;
+          return {
+            found: true,
+            scrollMarginTop,
+            targetTop,
+            headerBottom: updatedHeaderBottom,
+          };
+        }, anchorId);
+        assert(scrollCheck.found, failures, `[${entry.file}] Missing expected anchor #${anchorId}`);
+        assert(
+          scrollCheck.scrollMarginTop >= scrollCheck.headerBottom,
+          failures,
+          `[${entry.file}] #${anchorId} scroll-margin-top (${scrollCheck.scrollMarginTop}px) < header bottom (${scrollCheck.headerBottom}px)`
+        );
+        assert(
+          scrollCheck.targetTop >= scrollCheck.headerBottom - 1,
+          failures,
+          `[${entry.file}] #${anchorId} overlaps sticky header after jump: top=${scrollCheck.targetTop}px < headerBottom=${scrollCheck.headerBottom}px`
+        );
+      }
+      await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+
+      // 6. Footer Navigation landmark with all 4 internal links & matching aria-current="page"
       const footerNav = page.locator('footer nav[aria-label="Footer Navigation"]');
       assert((await footerNav.count()) === 1, failures, `[${entry.file}] Missing <nav aria-label="Footer Navigation">`);
       for (const href of ["index.html", "downloads.html", "architecture.html", "compliance.html"]) {
@@ -321,6 +451,22 @@ async function run() {
           (await footerNav.locator(`a[href="${href}"]`).count()) >= 1,
           failures,
           `[${entry.file}] Footer Navigation missing link to ${href}`
+        );
+      }
+      const footerCurrentLinks = footerNav.locator('a[aria-current="page"]');
+      const footerCurrentCount = await footerCurrentLinks.count();
+      assert(
+        footerCurrentCount === 1,
+        failures,
+        `[${entry.file}] Expected 1 footer nav link with aria-current="page", got ${footerCurrentCount}`
+      );
+      if (footerCurrentCount === 1) {
+        const footerCurrentHref = await footerCurrentLinks.first().getAttribute("href");
+        const footerCurrentText = (await footerCurrentLinks.first().textContent())?.trim();
+        assert(
+          footerCurrentHref === entry.activeNav.footerHref && footerCurrentText === entry.activeNav.label,
+          failures,
+          `[${entry.file}] Footer aria-current="page" mismatch: got "${footerCurrentText}" (${footerCurrentHref}), expected "${entry.activeNav.label}" (${entry.activeNav.footerHref})`
         );
       }
 
@@ -400,32 +546,108 @@ async function run() {
       if (entry.file === "compliance.html") {
         const filterBtns = page.locator(".filter-btn");
         assert((await filterBtns.count()) === 4, failures, `[compliance.html] Expected 4 filter buttons`);
+
+        // Verify dedicated polite live region #inventory-status inside #inventory
+        const inventoryStatus = page.locator("#inventory #inventory-status");
         assert(
-          (await filterBtns.nth(0).getAttribute("aria-pressed")) === "true",
+          (await inventoryStatus.count()) === 1,
           failures,
-          `[compliance.html] First filter button should start with aria-pressed="true"`
+          `[compliance.html] Missing #inventory-status live region inside #inventory`
         );
-        await filterBtns.nth(2).click();
-        await page.waitForTimeout(100);
+        const statusAttrs = await inventoryStatus.evaluate((el) => ({
+          hasSrOnly: el.classList.contains("sr-only"),
+          role: el.getAttribute("role"),
+          ariaLive: el.getAttribute("aria-live"),
+          ariaAtomic: el.getAttribute("aria-atomic"),
+        }));
         assert(
-          (await filterBtns.nth(2).getAttribute("aria-pressed")) === "true" &&
-            (await filterBtns.nth(0).getAttribute("aria-pressed")) === "false",
+          statusAttrs.hasSrOnly &&
+            statusAttrs.role === "status" &&
+            statusAttrs.ariaLive === "polite" &&
+            statusAttrs.ariaAtomic === "true",
           failures,
-          `[compliance.html] Clicking filter button did not update aria-pressed states`
+          `[compliance.html] #inventory-status missing required live-region attributes: ${JSON.stringify(statusAttrs)}`
         );
-        const filterAnnouncement = await page.locator("#luma-status-announcer").textContent();
-        assert(
-          Boolean(filterAnnouncement && /showing \d+ of 10/i.test(filterAnnouncement)),
-          failures,
-          `[compliance.html] Filter button click did not announce row count (got: "${filterAnnouncement}")`
+
+        // Verify initial aria-pressed states across all 4 filter buttons
+        const initialPressed = await filterBtns.evaluateAll((btns) =>
+          btns.map((b) => ({ filter: b.getAttribute("data-filter"), pressed: b.getAttribute("aria-pressed") }))
         );
         assert(
-          (await page.locator("#inventory table caption").count()) === 1,
+          JSON.stringify(initialPressed) ===
+            JSON.stringify([
+              { filter: "all", pressed: "true" },
+              { filter: "mit", pressed: "false" },
+              { filter: "lgpl", pressed: "false" },
+              { filter: "gpl", pressed: "false" },
+            ]),
           failures,
-          `[compliance.html] Inventory table missing <caption>`
+          `[compliance.html] Unexpected initial filter aria-pressed states: ${JSON.stringify(initialPressed)}`
+        );
+
+        // Click each filter (including re-clicking active filter) and verify aria-pressed, row count, and #inventory-status
+        const filterSequence = [
+          { index: 1, filter: "mit", expectedRows: 4, label: "MIT / ISC / ICU" },
+          { index: 2, filter: "lgpl", expectedRows: 6, label: "LGPL-2.1 / 3.0" },
+          { index: 3, filter: "gpl", expectedRows: 3, label: "GPL / MPL" },
+          { index: 3, filter: "gpl", expectedRows: 3, label: "GPL / MPL" },
+          { index: 0, filter: "all", expectedRows: 10, label: "All (10)" },
+        ];
+        for (const step of filterSequence) {
+          await filterBtns.nth(step.index).click();
+          await page.waitForTimeout(80);
+          const pressedStates = await filterBtns.evaluateAll((btns) =>
+            btns.map((b) => b.getAttribute("aria-pressed"))
+          );
+          const expectedPressed = [0, 1, 2, 3].map((idx) => (idx === step.index ? "true" : "false"));
+          assert(
+            JSON.stringify(pressedStates) === JSON.stringify(expectedPressed),
+            failures,
+            `[compliance.html] After clicking "${step.filter}", expected aria-pressed=${JSON.stringify(expectedPressed)}, got ${JSON.stringify(pressedStates)}`
+          );
+          const visibleRows = await page.locator("#inventory-body tr:not(.hidden)").count();
+          assert(
+            visibleRows === step.expectedRows,
+            failures,
+            `[compliance.html] Filter "${step.filter}" expected ${step.expectedRows} visible rows, got ${visibleRows}`
+          );
+          const statusText = (await inventoryStatus.textContent())?.trim() || "";
+          const expectedStatus = `Showing ${step.expectedRows} of 10 components for ${step.label}.`;
+          assert(
+            statusText === expectedStatus,
+            failures,
+            `[compliance.html] Filter "${step.filter}" #inventory-status mismatch: expected "${expectedStatus}", got "${statusText}"`
+          );
+        }
+
+        assert(
+          (await page.locator("#inventory table caption.sr-only").count()) === 1,
+          failures,
+          `[compliance.html] Inventory table missing <caption class="sr-only">`
         );
         const colHeaders = await page.locator('#inventory table th[scope="col"]').count();
         assert(colHeaders === 4, failures, `[compliance.html] Expected 4 <th scope="col">, got ${colHeaders}`);
+
+        // Verify previously exposed decorative icons in ABI isolation & pre-tag checklist carry aria-hidden="true"
+        const complianceDecorIcons = await page.evaluate(() => {
+          const names = Array.from(document.querySelectorAll('#abi-isolation .material-symbols-outlined'))
+            .filter((el) => el.getAttribute("aria-hidden") === "true")
+            .map((el) => el.textContent?.trim());
+          return names;
+        });
+        for (const requiredIcon of ["verified_user", "hub", "fact_check"]) {
+          assert(
+            complianceDecorIcons.includes(requiredIcon),
+            failures,
+            `[compliance.html] Missing aria-hidden="true" decorative icon "${requiredIcon}" in #abi-isolation`
+          );
+        }
+        const pendingHiddenCount = complianceDecorIcons.filter((n) => n === "pending").length;
+        assert(
+          pendingHiddenCount === 3,
+          failures,
+          `[compliance.html] Expected 3 aria-hidden="true" "pending" icons in #abi-isolation, got ${pendingHiddenCount}`
+        );
       }
 
       if (entry.file === "architecture.html") {
