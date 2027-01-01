@@ -1318,6 +1318,7 @@ impl LibraryDb {
     }
 
     /// 100x faster batched scan commit + safe ghost file pruning (with unmounted-drive anti-wipe guard!)
+    #[cfg(test)]
     pub fn batch_sync_folder(
         &self,
         folder_root: &str,
@@ -1326,49 +1327,18 @@ impl LibraryDb {
         self.batch_sync_folder_with_prune(folder_root, items, true)
     }
 
-    /// Like `batch_sync_folder`, but callers can disable ghost pruning when directory traversal
-    /// was incomplete (permission/IO errors) so unseen-but-existing media is never deleted.
-    pub fn batch_sync_folder_with_prune(
-        &self,
-        folder_root: &str,
+    fn upsert_media_items_tx(
+        tx: &rusqlite::Transaction<'_>,
+        norm_root: &str,
         items: &[MediaItem],
-        allow_prune_ghosts: bool,
-    ) -> rusqlite::Result<(usize, usize)> {
-        self.batch_sync_folder_with_prune_with_exists(folder_root, items, allow_prune_ghosts, |p| {
-            p.exists()
-        })
-    }
-
-    fn batch_sync_folder_with_prune_with_exists<F>(
-        &self,
-        folder_root: &str,
-        items: &[MediaItem],
-        allow_prune_ghosts: bool,
-        mut path_exists: F,
-    ) -> rusqlite::Result<(usize, usize)>
-    where
-        F: FnMut(&Path) -> bool,
-    {
-        let norm_root = folder_root.trim().trim_end_matches('/');
-        if is_forbidden_scan_root(norm_root) {
-            eprintln!("[luma-hub] Refusing to sync forbidden or empty scan root: '{folder_root}'");
-            return Ok((0, 0));
-        }
-
-        // Phase 1 (short writer lock): upsert discovered items and snapshot unseen prune candidates
-        // with their `updated_at` timestamps, then commit and release `lock_conn` BEFORE any disk I/O.
-        let (total_candidates, unseen_candidates) = {
-            let mut conn = self.lock_conn();
-            let tx = conn.transaction()?;
-            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-
-            let mut seen = HashSet::with_capacity(items.len());
-            {
-                let mut existing_stmt = tx.prepare_cached(
-                    "SELECT badges_json, size_bytes, mtime_sec, enrichment_done FROM media_items WHERE path = ?1",
-                )?;
-                let mut stmt = tx.prepare_cached(
-                    r#"
+    ) -> rusqlite::Result<HashSet<String>> {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let mut seen = HashSet::with_capacity(items.len());
+        let mut existing_stmt = tx.prepare_cached(
+            "SELECT badges_json, size_bytes, mtime_sec, enrichment_done FROM media_items WHERE path = ?1",
+        )?;
+        let mut stmt = tx.prepare_cached(
+            r#"
                 INSERT INTO media_items (
                     path, title, year, season_episode, container, badges_json, spec_flags, is_uhd_hdr,
                     size_bytes, mtime_sec, duration_sec, folder_root, poster_path, backdrop_path, is_extra, file_name,
@@ -1418,104 +1388,300 @@ impl LibraryDb {
                     backing_path = excluded.backing_path,
                     updated_at = excluded.updated_at
                 "#,
-                )?;
+        )?;
 
-                for item in items {
-                    let mut merged_badges = item.badges.clone();
-                    let mut file_replaced = false;
-                    if let Ok((existing_json, old_size, old_mtime, enriched)) = existing_stmt
-                        .query_row(params![&item.path], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, i64>(1)?,
-                                r.get::<_, i64>(2)?,
-                                r.get::<_, i64>(3).unwrap_or(0),
-                            ))
-                        })
-                    {
-                        let size_changed =
-                            old_size > 0 && item.size_bytes > 0 && old_size != item.size_bytes;
-                        let mtime_changed =
-                            old_mtime > 0 && item.mtime_sec > 0 && old_mtime != item.mtime_sec;
-                        file_replaced = size_changed || mtime_changed;
-                        // Preserve real probed badges when underlying media file has NOT been replaced in-place;
-                        // if already ffprobe-enriched, let probed category badges override conflicting filename guesses!
-                        if !file_replaced
-                            && let Ok(existing) =
-                                serde_json::from_str::<Vec<String>>(&existing_json)
-                        {
-                            if enriched != 0 {
-                                if existing.iter().any(|b| is_res_badge(b)) {
-                                    merged_badges.retain(|x| !is_res_badge(x));
-                                }
-                                if existing.iter().any(|b| is_video_codec_badge(b)) {
-                                    merged_badges.retain(|x| !is_video_codec_badge(x));
-                                }
-                                if existing.iter().any(|b| is_audio_codec_badge(b)) {
-                                    merged_badges.retain(|x| !is_audio_codec_badge(x));
-                                }
-                                if existing.iter().any(|b| is_bitdepth_badge(b)) {
-                                    merged_badges.retain(|x| !is_bitdepth_badge(x));
-                                }
-                            }
-                            for b in existing {
-                                if !merged_badges.iter().any(|x| x.eq_ignore_ascii_case(&b)) {
-                                    merged_badges.push(b);
-                                }
-                            }
+        for item in items {
+            let mut merged_badges = item.badges.clone();
+            let mut file_replaced = false;
+            if let Ok((existing_json, old_size, old_mtime, enriched)) =
+                existing_stmt.query_row(params![&item.path], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3).unwrap_or(0),
+                    ))
+                })
+            {
+                let size_changed =
+                    old_size > 0 && item.size_bytes > 0 && old_size != item.size_bytes;
+                let mtime_changed =
+                    old_mtime > 0 && item.mtime_sec > 0 && old_mtime != item.mtime_sec;
+                file_replaced = size_changed || mtime_changed;
+                // Preserve real probed badges when underlying media file has NOT been replaced in-place;
+                // if already ffprobe-enriched, let probed category badges override conflicting filename guesses!
+                if !file_replaced
+                    && let Ok(existing) = serde_json::from_str::<Vec<String>>(&existing_json)
+                {
+                    if enriched != 0 {
+                        if existing.iter().any(|b| is_res_badge(b)) {
+                            merged_badges.retain(|x| !is_res_badge(x));
+                        }
+                        if existing.iter().any(|b| is_video_codec_badge(b)) {
+                            merged_badges.retain(|x| !is_video_codec_badge(x));
+                        }
+                        if existing.iter().any(|b| is_audio_codec_badge(b)) {
+                            merged_badges.retain(|x| !is_audio_codec_badge(x));
+                        }
+                        if existing.iter().any(|b| is_bitdepth_badge(b)) {
+                            merged_badges.retain(|x| !is_bitdepth_badge(x));
                         }
                     }
-                    let badges_json =
-                        serde_json::to_string(&merged_badges).unwrap_or_else(|_| "[]".into());
-                    let spec_flags = compute_spec_flags(&merged_badges);
-                    let is_uhd_hdr = compute_is_uhd_hdr(spec_flags);
-                    let genres_json =
-                        serde_json::to_string(&item.genres).unwrap_or_else(|_| "[]".into());
-                    let actors_json =
-                        serde_json::to_string(&item.actors).unwrap_or_else(|_| "[]".into());
-                    let fname = Path::new(&item.path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let oklab_hue = oklab_spectrum_key(&item.accent_color);
-                    stmt.execute(params![
-                        item.path,
-                        item.title,
-                        item.year,
-                        item.season_episode,
-                        item.container,
-                        badges_json,
-                        spec_flags,
-                        is_uhd_hdr,
-                        item.size_bytes,
-                        item.mtime_sec,
-                        norm_root,
-                        item.poster_path,
-                        item.backdrop_path,
-                        if item.is_extra { 1 } else { 0 },
-                        fname,
-                        item.overview,
-                        item.rating,
-                        item.clearlogo_path,
-                        item.accent_color,
-                        genres_json,
-                        item.director,
-                        item.studio,
-                        actors_json,
-                        item.tmdb_id,
-                        item.imdb_id,
-                        now,
-                        if file_replaced { 1 } else { 0 },
-                        oklab_hue,
-                        item.duration_sec,
-                        item.clip_start_sec,
-                        item.clip_end_sec,
-                        item.backing_path
-                    ])?;
-                    seen.insert(item.path.clone());
+                    for b in existing {
+                        if !merged_badges.iter().any(|x| x.eq_ignore_ascii_case(&b)) {
+                            merged_badges.push(b);
+                        }
+                    }
                 }
             }
+            let badges_json = serde_json::to_string(&merged_badges).unwrap_or_else(|_| "[]".into());
+            let spec_flags = compute_spec_flags(&merged_badges);
+            let is_uhd_hdr = compute_is_uhd_hdr(spec_flags);
+            let genres_json = serde_json::to_string(&item.genres).unwrap_or_else(|_| "[]".into());
+            let actors_json = serde_json::to_string(&item.actors).unwrap_or_else(|_| "[]".into());
+            let fname = Path::new(&item.path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let oklab_hue = oklab_spectrum_key(&item.accent_color);
+            stmt.execute(params![
+                item.path,
+                item.title,
+                item.year,
+                item.season_episode,
+                item.container,
+                badges_json,
+                spec_flags,
+                is_uhd_hdr,
+                item.size_bytes,
+                item.mtime_sec,
+                norm_root,
+                item.poster_path,
+                item.backdrop_path,
+                if item.is_extra { 1 } else { 0 },
+                fname,
+                item.overview,
+                item.rating,
+                item.clearlogo_path,
+                item.accent_color,
+                genres_json,
+                item.director,
+                item.studio,
+                actors_json,
+                item.tmdb_id,
+                item.imdb_id,
+                now,
+                if file_replaced { 1 } else { 0 },
+                oklab_hue,
+                item.duration_sec,
+                item.clip_start_sec,
+                item.clip_end_sec,
+                item.backing_path
+            ])?;
+            seen.insert(item.path.clone());
+        }
+        Ok(seen)
+    }
+
+    /// Upsert a bounded chunk of scanned media items without pruning ghost records.
+    pub fn upsert_media_chunk(
+        &self,
+        folder_root: &str,
+        items: &[MediaItem],
+    ) -> rusqlite::Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let norm_root = folder_root.trim().trim_end_matches('/');
+        if is_forbidden_scan_root(norm_root) {
+            eprintln!("[luma-hub] Refusing to sync forbidden or empty scan root: '{folder_root}'");
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        Self::upsert_media_items_tx(&tx, norm_root, items)?;
+        tx.commit()?;
+        self.refresh_cached_item_count_with(&conn);
+        Ok(items.len())
+    }
+
+    /// Remove standalone audio rows (`backing_path = ''`) that were later claimed by a valid CUE sheet.
+    pub fn delete_claimed_backing_media(&self, paths: &[String]) -> rusqlite::Result<usize> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt =
+                tx.prepare_cached("DELETE FROM media_items WHERE path = ?1 AND backing_path = ''")?;
+            for path in paths {
+                deleted += stmt.execute(params![path])?;
+            }
+        }
+        tx.commit()?;
+        if deleted > 0 {
+            self.refresh_cached_item_count_with(&conn);
+        }
+        Ok(deleted)
+    }
+
+    /// Phase 3 (short writer lock): delete only confirmed stale rows whose `updated_at`
+    /// has not advanced since Phase 1, and clean up orphaned subtitle rows for deleted items.
+    fn delete_confirmed_stale_media(
+        &self,
+        stale_items: &[(i64, String, String)],
+    ) -> rusqlite::Result<usize> {
+        if stale_items.is_empty() {
+            return Ok(0);
+        }
+        let mut pruned = 0usize;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut del_media =
+                tx.prepare_cached("DELETE FROM media_items WHERE id = ?1 AND updated_at <= ?2")?;
+            let mut del_cues =
+                tx.prepare_cached("DELETE FROM subtitle_cues WHERE media_path = ?1")?;
+            let mut del_state =
+                tx.prepare_cached("DELETE FROM subtitle_index_state WHERE media_path = ?1")?;
+            for (id, path, snapshot_updated_at) in stale_items {
+                let deleted = del_media.execute(params![id, snapshot_updated_at])?;
+                if deleted > 0 {
+                    pruned += deleted;
+                    del_cues.execute(params![path])?;
+                    del_state.execute(params![path])?;
+                }
+            }
+        }
+        tx.commit()?;
+        if pruned > 0 {
+            self.refresh_cached_item_count_with(&conn);
+        }
+        Ok(pruned)
+    }
+
+    /// Prune deleted ghost records under `folder_root` after a complete chunked scan,
+    /// preserving virtual CUE track paths in `seen_virtual_paths` and enforcing the zero-media anti-wipe guard.
+    pub fn prune_ghost_media_under_folder(
+        &self,
+        folder_root: &str,
+        seen_virtual_paths: &HashSet<String>,
+        discovered_count: usize,
+    ) -> rusqlite::Result<usize> {
+        self.prune_ghost_media_under_folder_with_exists(
+            folder_root,
+            seen_virtual_paths,
+            discovered_count,
+            |p| p.exists(),
+        )
+    }
+
+    fn prune_ghost_media_under_folder_with_exists<F>(
+        &self,
+        folder_root: &str,
+        seen_virtual_paths: &HashSet<String>,
+        discovered_count: usize,
+        mut path_exists: F,
+    ) -> rusqlite::Result<usize>
+    where
+        F: FnMut(&Path) -> bool,
+    {
+        let norm_root = folder_root.trim().trim_end_matches('/');
+        if is_forbidden_scan_root(norm_root) {
+            return Ok(0);
+        }
+
+        // Phase 1 (short writer lock): snapshot candidate `(id, path, updated_at)` rows under
+        // `folder_root`, then release `lock_conn` BEFORE any filesystem existence checks.
+        let (total_candidates, unseen_candidates) = {
+            let conn = self.lock_conn();
+            let (prefix_lo, prefix_hi) = path_prefix_range(norm_root);
+            let mut total_candidates = 0usize;
+            let mut unseen_candidates: Vec<(i64, String, String)> = Vec::new();
+            let mut q = conn.prepare(
+                "SELECT id, path, updated_at FROM media_items WHERE folder_root = ?1 OR (path >= ?2 AND path < ?3)",
+            )?;
+            let rows = q.query_map(params![norm_root, prefix_lo, prefix_hi], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, path, updated_at) = row?;
+                total_candidates += 1;
+                if !seen_virtual_paths.contains(&path) {
+                    unseen_candidates.push((id, path, updated_at));
+                }
+            }
+            (total_candidates, unseen_candidates)
+        };
+
+        // Phase 2 (off-lock): run BE-01 anti-wipe guard and check filesystem existence without holding `lock_conn`.
+        if total_candidates == 0 {
+            return Ok(0);
+        }
+
+        if discovered_count == 0 && total_candidates > 0 {
+            eprintln!(
+                "[luma-hub] Refusing to prune {} items from {} when 0 supported media files were discovered (preserving library and user state)",
+                total_candidates, norm_root
+            );
+            return Ok(0);
+        }
+
+        let mut stale_items: Vec<(i64, String, String)> = Vec::new();
+        for (id, path, updated_at) in unseen_candidates {
+            if !path_exists(Path::new(&path)) {
+                stale_items.push((id, path, updated_at));
+            }
+        }
+
+        // Phase 3 (short writer lock): delete only confirmed stale rows whose `updated_at` has not advanced.
+        self.delete_confirmed_stale_media(&stale_items)
+    }
+
+    /// Like `batch_sync_folder`, but callers can disable ghost pruning when directory traversal
+    /// was incomplete (permission/IO errors) so unseen-but-existing media is never deleted.
+    #[cfg(test)]
+    pub fn batch_sync_folder_with_prune(
+        &self,
+        folder_root: &str,
+        items: &[MediaItem],
+        allow_prune_ghosts: bool,
+    ) -> rusqlite::Result<(usize, usize)> {
+        self.batch_sync_folder_with_prune_with_exists(folder_root, items, allow_prune_ghosts, |p| {
+            p.exists()
+        })
+    }
+
+    #[cfg(test)]
+    fn batch_sync_folder_with_prune_with_exists<F>(
+        &self,
+        folder_root: &str,
+        items: &[MediaItem],
+        allow_prune_ghosts: bool,
+        mut path_exists: F,
+    ) -> rusqlite::Result<(usize, usize)>
+    where
+        F: FnMut(&Path) -> bool,
+    {
+        let norm_root = folder_root.trim().trim_end_matches('/');
+        if is_forbidden_scan_root(norm_root) {
+            eprintln!("[luma-hub] Refusing to sync forbidden or empty scan root: '{folder_root}'");
+            return Ok((0, 0));
+        }
+
+        // Phase 1 (short writer lock): upsert discovered items and snapshot unseen prune candidates
+        // with their `updated_at` timestamps, then commit and release `lock_conn` BEFORE any disk I/O.
+        let (total_candidates, unseen_candidates) = {
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction()?;
+            let seen = Self::upsert_media_items_tx(&tx, norm_root, items)?;
 
             let mut total_candidates = 0usize;
             let mut unseen_candidates: Vec<(i64, String, String)> = Vec::new();
@@ -1570,38 +1736,9 @@ impl LibraryDb {
             }
         }
 
-        if stale_items.is_empty() {
-            return Ok((items.len(), 0));
-        }
-
         // Phase 3 (short writer lock): delete only confirmed stale rows whose `updated_at`
         // has not advanced since Phase 1, and clean up orphaned subtitle rows for deleted items.
-        let mut pruned = 0usize;
-        {
-            let mut conn = self.lock_conn();
-            let tx = conn.transaction()?;
-            {
-                let mut del_media = tx
-                    .prepare_cached("DELETE FROM media_items WHERE id = ?1 AND updated_at <= ?2")?;
-                let mut del_cues =
-                    tx.prepare_cached("DELETE FROM subtitle_cues WHERE media_path = ?1")?;
-                let mut del_state =
-                    tx.prepare_cached("DELETE FROM subtitle_index_state WHERE media_path = ?1")?;
-                for (id, path, snapshot_updated_at) in stale_items {
-                    let deleted = del_media.execute(params![id, &snapshot_updated_at])?;
-                    if deleted > 0 {
-                        pruned += deleted;
-                        del_cues.execute(params![&path])?;
-                        del_state.execute(params![&path])?;
-                    }
-                }
-            }
-            tx.commit()?;
-            if pruned > 0 {
-                self.refresh_cached_item_count_with(&conn);
-            }
-        }
-
+        let pruned = self.delete_confirmed_stale_media(&stale_items)?;
         Ok((items.len(), pruned))
     }
 
@@ -7260,5 +7397,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         drop(db);
         cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn prune_ghost_media_under_folder_releases_writer_lock_and_guards_phase3() {
+        use std::sync::mpsc;
+
+        let (db, path) = temp_db("prune_ghost_off_lock_and_guard");
+        let root = "/vault_prune_off_lock";
+        let kept_path = format!("{root}/kept.mkv");
+        let revived_path = format!("{root}/revived.mkv");
+        let stale_path = format!("{root}/stale.mkv");
+        let mk_item = |p: &str, title: &str| MediaItem {
+            path: p.to_string(),
+            title: title.to_string(),
+            container: "mkv".to_string(),
+            size_bytes: 2048,
+            folder_root: root.to_string(),
+            ..Default::default()
+        };
+
+        db.upsert_media_chunk(
+            root,
+            &[
+                mk_item(&kept_path, "Kept"),
+                mk_item(&revived_path, "Revived"),
+                mk_item(&stale_path, "Stale"),
+            ],
+        )
+        .unwrap();
+
+        {
+            let conn = db.lock_conn();
+            conn.execute(
+                "UPDATE media_items SET updated_at = '2026-01-01 00:00:00' WHERE path IN (?1, ?2)",
+                params![&revived_path, &stale_path],
+            )
+            .unwrap();
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let db_prune = db.clone();
+        let kept_for_cb = kept_path.clone();
+        let revived_for_cb = revived_path.clone();
+        let prune_handle = std::thread::spawn(move || {
+            let mut signaled = false;
+            db_prune
+                .prune_ghost_media_under_folder_with_exists(root, &HashSet::new(), 1, |p| {
+                    if p == Path::new(&kept_for_cb) {
+                        return true;
+                    }
+                    if !signaled {
+                        signaled = true;
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                    }
+                    // Report both revived and stale missing so Phase 3 relies on the updated_at guard.
+                    let _ = &revived_for_cb;
+                    false
+                })
+                .unwrap()
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("prune_ghost_media_under_folder should reach Phase 2 off-lock FS checks");
+
+        // While Phase 2 is blocked, concurrent user writes AND a concurrent upsert on revived_path
+        // MUST complete immediately without stalling behind `lock_conn`.
+        let write_start = std::time::Instant::now();
+        db.save_progress(&kept_path, "Kept", 120.0, 3600.0, 0, false)
+            .unwrap();
+        db.upsert_media_chunk(root, &[mk_item(&revived_path, "Revived Updated")])
+            .unwrap();
+        assert!(
+            write_start.elapsed() < std::time::Duration::from_secs(1),
+            "Concurrent writes stalled while prune_ghost_media_under_folder was in Phase 2"
+        );
+
+        let _ = release_tx.send(());
+        let pruned = prune_handle.join().unwrap();
+        assert_eq!(pruned, 1, "Only the unmodified stale row should be pruned");
+        assert_eq!(db.item_count(), 2);
+
+        let rows = db.list_media(None, None, Some(root), 10, 0).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.path == revived_path && r.title == "Revived Updated")
+        );
+        assert!(!rows.iter().any(|r| r.path == stale_path));
+
+        drop(db);
+        cleanup_db(&path);
     }
 }
