@@ -1193,6 +1193,12 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     // Use REAL hardware VkPhysicalDeviceShaderIntegerDotProductFeatures probe (ZERO blind guessing!)
     p.presetShaderFiles = resolvePresetShaderPaths(m_vulkan && m_vulkan->dp4aSupported());
     p.embedMode = resolveDirectEmbedMode();
+    if (p.embedMode == DirectEmbedMode::WaylandSubsurface && m_viewportItem && m_directLauncher) {
+        m_directLauncher->syncSubsurfaceGeometry(
+            m_viewportItem->currentWindowGeometry(),
+            m_viewportItem->currentDevicePixelRatio(),
+            m_viewportItem->isVisible());
+    }
     if (p.embedMode == DirectEmbedMode::X11Wid && m_x11ChildWindow) {
         QQuickWindow *win = m_viewportItem ? m_viewportItem->window() : nullptr;
         if (win && m_x11ChildWindow->ensureCreated(win)) {

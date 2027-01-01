@@ -158,10 +158,36 @@ DirectHdrLauncher::~DirectHdrLauncher() {
     stop(true);
 }
 
+bool DirectHdrLauncher::canUseWaylandSubsurface() const {
+#ifdef Q_OS_UNIX
+    const bool isWayland = !qgetenv("WAYLAND_DISPLAY").isEmpty()
+                           || QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
+    return isWayland && m_waylandAdapter && m_waylandAdapter->isConnected()
+           && m_waylandAdapter->nativeDisplay() && m_waylandAdapter->subcompositor()
+           && m_waylandAdapter->parentSurface();
+#else
+    return false;
+#endif
+}
+
 void DirectHdrLauncher::setWaylandDisplayAdapter(WaylandDisplayAdapter *adapter) {
     m_waylandAdapter = adapter;
     if (m_subsurfaceHost) {
         m_subsurfaceHost->setDisplayAdapter(adapter);
+    }
+}
+
+void DirectHdrLauncher::syncSubsurfaceGeometry(const QRectF &logicalRect, double devicePixelRatio, bool visible) {
+    m_lastViewportRect = logicalRect;
+    m_lastViewportDpr = devicePixelRatio > 0.0 ? devicePixelRatio : 1.0;
+    m_lastViewportVisible = visible;
+    if (!m_subsurfaceHost || !m_subsurfaceHost->isServerRunning()) {
+        return;
+    }
+    if (visible && logicalRect.width() > 0.0 && logicalRect.height() > 0.0) {
+        m_subsurfaceHost->setViewportGeometry(logicalRect, m_lastViewportDpr);
+    } else if (!visible) {
+        m_subsurfaceHost->handleParentWindowHidden();
     }
 }
 
@@ -374,6 +400,10 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
         if (m_subsurfaceHost->start()) {
             waylandClientFd = m_subsurfaceHost->takeClientSocketFd();
             useWaylandSubsurface = (waylandClientFd >= 0);
+            if (useWaylandSubsurface && m_lastViewportVisible
+                && m_lastViewportRect.width() > 0.0 && m_lastViewportRect.height() > 0.0) {
+                m_subsurfaceHost->setViewportGeometry(m_lastViewportRect, m_lastViewportDpr);
+            }
         }
     }
 #endif

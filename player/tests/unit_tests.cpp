@@ -6010,9 +6010,15 @@ void testUnifiedMpvIpcTransportAndAdapters() {
                "DirectHdrLauncher ExternalWindow preserves standalone window behavior");
     }
 
-    // 5. IMpvTransport adapters & X11VideoChildWindow pixel geometry math
+    // 5. IMpvTransport adapters, Wayland subsurface geometry sync, & X11VideoChildWindow pixel geometry math
     {
         DirectHdrLauncher launcher;
+        expect(!launcher.canUseWaylandSubsurface(),
+               "DirectHdrLauncher::canUseWaylandSubsurface is false without connected Wayland adapter");
+        expect(!launcher.isEmbeddedInWindow(),
+               "DirectHdrLauncher::isEmbeddedInWindow is false before launch");
+        launcher.syncSubsurfaceGeometry(QRectF(0.0, 0.0, 1280.0, 720.0), 1.5, true);
+        launcher.syncSubsurfaceGeometry(QRectF(), 1.5, false);
         MpvIpcBackendAdapter ipcAdapter(&launcher);
         expect(ipcAdapter.isIpcTransport() && !ipcAdapter.isAvailable() && !ipcAdapter.backendLabel().isEmpty(),
                "MpvIpcBackendAdapter reports IPC transport contract cleanly");

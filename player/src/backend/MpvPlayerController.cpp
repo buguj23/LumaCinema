@@ -1031,6 +1031,9 @@ void MpvPlayerController::attachViewport(QObject *viewportObj) {
     m_viewportItem->attachNativeBridge(m_native->bridge);
     connect(m_viewportItem, &VideoViewportItem::videoHoleGeometryChanged, this,
             [this](const QRectF &windowRect, qreal dpr, bool visible) {
+                if (m_directLauncher && m_directLauncher->isEmbeddedWaylandSubsurface()) {
+                    m_directLauncher->syncSubsurfaceGeometry(windowRect, dpr, visible);
+                }
                 if (m_x11ChildWindow && m_x11ChildWindow->isValid()) {
                     const bool showX11 = visible && m_directHdrActive
                                          && m_directLauncher->activeEmbedMode() == DirectEmbedMode::X11Wid;
@@ -1054,6 +1057,9 @@ DirectEmbedMode MpvPlayerController::resolveDirectEmbedMode() const {
     if (overrideMode == "x11-wid" && X11VideoChildWindow::isSupportedOnCurrentPlatform()) {
         return DirectEmbedMode::X11Wid;
     }
+    if (m_directLauncher && m_directLauncher->canUseWaylandSubsurface()) {
+        return DirectEmbedMode::WaylandSubsurface;
+    }
     if (X11VideoChildWindow::isSupportedOnCurrentPlatform()
         && m_viewportItem && m_viewportItem->window()
         && qEnvironmentVariableIntValue("LUMA_X11_WID_EMBED") == 1) {
@@ -1066,6 +1072,13 @@ void MpvPlayerController::syncViewportHoleState() {
     const bool hole = videoHoleActive();
     if (m_viewportItem) {
         m_viewportItem->setVideoHoleMode(hole);
+    }
+    if (m_directLauncher && m_directLauncher->isEmbeddedWaylandSubsurface() && m_viewportItem) {
+        const bool showSubsurface = hole && m_viewportItem->isVisible();
+        m_directLauncher->syncSubsurfaceGeometry(
+            m_viewportItem->currentWindowGeometry(),
+            m_viewportItem->currentDevicePixelRatio(),
+            showSubsurface);
     }
     if (m_x11ChildWindow && m_x11ChildWindow->isValid()) {
         if (!hole || !m_directLauncher || m_directLauncher->activeEmbedMode() != DirectEmbedMode::X11Wid) {

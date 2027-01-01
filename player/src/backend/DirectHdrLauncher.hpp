@@ -12,6 +12,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
+#include <QRectF>
 #include <QRegularExpression>
 #include <QString>
 #include <QStringList>
@@ -123,11 +124,14 @@ public:
     bool isPaused() const { return m_paused; }
     DirectEmbedMode activeEmbedMode() const { return m_embedMode; }
     bool isEmbeddedInWindow() const {
-        return m_embedMode == DirectEmbedMode::WaylandSubsurface
+        return m_embeddedWaylandSubsurface
+               || m_embedMode == DirectEmbedMode::WaylandSubsurface
                || m_embedMode == DirectEmbedMode::X11Wid;
     }
     bool isEmbeddedWaylandSubsurface() const { return m_embeddedWaylandSubsurface; }
+    bool canUseWaylandSubsurface() const;
     void setWaylandDisplayAdapter(WaylandDisplayAdapter *adapter);
+    void syncSubsurfaceGeometry(const QRectF &logicalRect, double devicePixelRatio, bool visible);
     WaylandSubsurfaceMpvHost *subsurfaceHost() const { return m_subsurfaceHost.get(); }
     MpvIpcTransport *ipcTransport() const { return m_ipc; }
     QString activeVideoOutput() const { return m_activeVideoOutput; }
@@ -214,7 +218,8 @@ public:
 
         const bool useWaylandSubsurface = embeddedWaylandSubsurface
                                           || (p.embedMode == DirectEmbedMode::WaylandSubsurface);
-        const bool useX11Wid = (p.embedMode == DirectEmbedMode::X11Wid && p.embedWid != 0);
+        const bool useX11Wid = !useWaylandSubsurface
+                               && (p.embedMode == DirectEmbedMode::X11Wid && p.embedWid != 0);
         const bool embedded = useWaylandSubsurface || useX11Wid;
         const bool useWaylandContext = useWaylandSubsurface || (!useX11Wid && isWayland);
 
@@ -635,6 +640,9 @@ private:
     bool m_ipcConnectedOnce = false;
     bool m_paused = false;
     bool m_embeddedWaylandSubsurface = false;
+    QRectF m_lastViewportRect;
+    double m_lastViewportDpr = 1.0;
+    bool m_lastViewportVisible = false;
     QPointer<WaylandDisplayAdapter> m_waylandAdapter;
     std::unique_ptr<WaylandSubsurfaceMpvHost> m_subsurfaceHost;
     std::shared_ptr<SafeEmitter<DirectHdrLauncher>> m_emitter;
