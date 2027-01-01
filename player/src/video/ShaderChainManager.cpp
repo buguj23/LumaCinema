@@ -141,26 +141,71 @@ ResolvedShaderChain ShaderChainManager::resolve(const ShaderChainRequest &req) {
 }
 
 QString ShaderChainManager::ensureOpenGlCompatibleShader(const QString &sourcePath) {
-    // Embedded libmpv (MPV_RENDER_API_TYPE_OPENGL / vo=gpu) prepends helper #define lines before
-    // each hook body. NVIDIA's strict OpenGL Cg GLSL compiler rejects mid-file optional
-    // `#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable` directives with
-    // error C7621, breaking ArtCNN/CuNNy when scaling above 1.3x. Strip only that optional
-    // extension directive into a cached FP32-fallback copy without altering upstream files.
+    // Embedded libmpv (MPV_RENDER_API_TYPE_OPENGL / vo=gpu) has two OpenGL-specific
+    // incompatibilities with upstream libplacebo-targeted neural shaders (ArtCNN/CuNNy):
+    // 1. libmpv prepends helper #define lines before each hook body, so NVIDIA's strict
+    //    OpenGL Cg GLSL compiler rejects mid-file optional
+    //    `#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable` directives
+    //    with error C7621.
+    // 2. ArtCNN's final Depth-To-Space pass uses `//!HOOK LUMA` (without `//!SAVE`) and
+    //    declares `//!COMPONENTS 4` even though it only writes channel `.x` for LUMA.
+    //    libmpv's vo=gpu `copy_image()` asserts `*offset + count < sizeof(dst)` when a
+    //    1-channel LUMA plane is replaced with 4 components and combined with CHROMA.
+    // Rewrite both into a cached OpenGL-compatible copy without altering upstream files.
     static constexpr const char *kOptFp16Ext =
         "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable";
     QFile src(sourcePath);
     if (!src.open(QIODevice::ReadOnly)) return sourcePath;
     const QByteArray raw = src.readAll();
-    if (!raw.contains(kOptFp16Ext)) return sourcePath;
 
-    const QList<QByteArray> lines = raw.split('\n');
+    QList<QByteArray> lines = raw.split('\n');
+    bool modified = false;
+
+    // Pass 1: normalize //!COMPONENTS >1 -> //!COMPONENTS 1 on final //!HOOK LUMA passes
+    // (passes that hook LUMA and do not declare //!SAVE).
+    int i = 0;
+    while (i < lines.size()) {
+        if (!lines[i].trimmed().startsWith("//!")) {
+            ++i;
+            continue;
+        }
+        const int blockStart = i;
+        bool hooksLuma = false;
+        bool hasSave = false;
+        int componentsLine = -1;
+        while (i < lines.size() && lines[i].trimmed().startsWith("//!")) {
+            const QByteArray trimmed = lines[i].trimmed();
+            if (trimmed == "//!HOOK LUMA") {
+                hooksLuma = true;
+            } else if (trimmed.startsWith("//!SAVE ")) {
+                hasSave = true;
+            } else if (trimmed.startsWith("//!COMPONENTS ")) {
+                componentsLine = i;
+            }
+            ++i;
+        }
+        if (hooksLuma && !hasSave && componentsLine >= blockStart) {
+            const QByteArray compVal = lines[componentsLine].trimmed().mid(14).trimmed();
+            if (compVal != "1") {
+                lines[componentsLine] = QByteArrayLiteral("//!COMPONENTS 1");
+                modified = true;
+            }
+        }
+    }
+
+    // Pass 2: strip mid-file optional float16 #extension directive.
     QByteArray filtered;
     filtered.reserve(raw.size());
-    for (int i = 0; i < lines.size(); ++i) {
-        if (lines[i].trimmed() == kOptFp16Ext) continue;
-        filtered.append(lines[i]);
-        if (i + 1 < lines.size()) filtered.append('\n');
+    for (int idx = 0; idx < lines.size(); ++idx) {
+        if (lines[idx].trimmed() == kOptFp16Ext) {
+            modified = true;
+            continue;
+        }
+        filtered.append(lines[idx]);
+        if (idx + 1 < lines.size()) filtered.append('\n');
     }
+
+    if (!modified) return sourcePath;
 
     QString cacheBase = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
     if (cacheBase.isEmpty()) cacheBase = QDir::tempPath() + QStringLiteral("/lumacinema-cache");
@@ -169,7 +214,10 @@ QString ShaderChainManager::ensureOpenGlCompatibleShader(const QString &sourcePa
     if (!cacheDir.exists() && !cacheDir.mkpath(QStringLiteral("."))) return sourcePath;
 
     const QFileInfo fi(sourcePath);
-    const QByteArray digest = QCryptographicHash::hash(raw, QCryptographicHash::Sha256).toHex().left(16);
+    QCryptographicHash hasher(QCryptographicHash::Sha256);
+    hasher.addData(QByteArrayView("glcompat-v2\n"));
+    hasher.addData(raw);
+    const QByteArray digest = hasher.result().toHex().left(16);
     const QString outPath = cacheDir.filePath(
         QStringLiteral("%1.%2.glcompat.glsl").arg(fi.completeBaseName(), QString::fromLatin1(digest)));
     if (QFileInfo::exists(outPath)) return outPath;

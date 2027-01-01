@@ -903,9 +903,32 @@ int main(int argc, char *argv[]) {
 
         auto finalized = std::make_shared<bool>(false);
         auto deferredForAudio = std::make_shared<bool>(false);
+        auto deferredForFirstFrame = std::make_shared<bool>(false);
         auto finishSelfTestFn = std::make_shared<std::function<void(int)>>();
-        *finishSelfTestFn = [&, finalized, deferredForAudio, finishSelfTestFn](int forcedExitCode) {
+        *finishSelfTestFn = [&, finalized, deferredForAudio, deferredForFirstFrame, finishSelfTestFn](int forcedExitCode) {
             if (*finalized) return;
+            const bool requiresVideoFrame =
+                (selfTestProfile == QLatin1String("video") || selfTestProfile == QLatin1String("hdr"))
+                && !firstMedia.isEmpty();
+            if (forcedExitCode < 0 && requiresVideoFrame && player.lastError().isEmpty()
+                && player.decodedFrameCount() == 0 && !*deferredForFirstFrame) {
+                *deferredForFirstFrame = true;
+                auto resumed = std::make_shared<bool>(false);
+                auto conn = std::make_shared<QMetaObject::Connection>();
+                auto resume = [finishSelfTestFn, forcedExitCode, conn, resumed]() {
+                    if (*resumed) return;
+                    *resumed = true;
+                    QObject::disconnect(*conn);
+                    (*finishSelfTestFn)(forcedExitCode);
+                };
+                *conn = QObject::connect(
+                    &player,
+                    &luma::MpvPlayerController::firstFrameRendered,
+                    &app,
+                    resume);
+                QTimer::singleShot(3000, &app, resume);
+                return;
+            }
             if (forcedExitCode != 3 && !pipewire.audioProbeReady() && !*deferredForAudio) {
                 *deferredForAudio = true;
                 auto conn = std::make_shared<QMetaObject::Connection>();
@@ -980,6 +1003,11 @@ int main(int argc, char *argv[]) {
             pumpTimer->setInterval(120);
             QObject::connect(pumpTimer, &QTimer::timeout, &app, [mainWindow, &player]() {
                 if (mainWindow && player.hasMedia() && !player.isAudioOnly()) {
+                    if (auto *vp = mainWindow->findChild<luma::VideoViewportItem *>()) {
+                        if (vp->isVisible()) {
+                            vp->update();
+                        }
+                    }
                     mainWindow->requestUpdate();
                 }
             });

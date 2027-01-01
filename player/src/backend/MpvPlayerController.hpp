@@ -8,6 +8,7 @@
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/PipelineDiagnostics.hpp"
+#include "core/QueueTraversalPolicy.hpp"
 #include "core/SafeDispatch.hpp"
 #include "core/WaylandNativeBridge.hpp"
 #include "display/VideoViewportItem.hpp"
@@ -370,8 +371,9 @@ public:
     int queueCount() const { return static_cast<int>(m_queuePaths.size()); }
     int queueIndex() const { return m_queueIndex; }
     QStringList queueTitles() const { return m_queueTitles; }
-    bool hasNextInQueue() const { return m_queueIndex >= 0 && m_queueIndex + 1 < m_queuePaths.size(); }
+    bool hasNextInQueue() const { return m_queuePolicy.hasNext(m_queueIndex); }
     QString nextQueueTitle() const;
+    void setQueueShuffleRng(QueueTraversalPolicy::BoundedRng rng);
     QString customShadersDir() const;
     QString selectedShaderExtension() const { return m_selectedShaderExtension; }
     Q_INVOKABLE bool loadShaderExtension(const QString &manifestPath);
@@ -723,6 +725,8 @@ private:
     bool isBoundedClipActive() const;
     void resetSessionMetadata(bool embedded);
     void resetQueueState();
+    bool playQueueIndexInternal(int index, bool fromPolicy, const QString &osdPrefix = QString());
+    void handleEndOfFileQueuePolicy();
     bool consumeQueueLoadMatch(const QString &pathOrUrl,
                                int sourceId,
                                double clipStartSec,
@@ -879,6 +883,7 @@ private:
     QList<double> m_queueClipEnds;
     QStringList m_queueLogicalPaths;
     int m_queueIndex = -1;
+    QueueTraversalPolicy m_queuePolicy;
     bool m_queueLoadPending = false;
     bool m_preservingQueue = false;
     int m_preQueuedQueueIndex = -1;

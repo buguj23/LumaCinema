@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fnmatch
 from html.parser import HTMLParser
+import json
 from pathlib import Path
 import re
 import shlex
@@ -17,8 +18,25 @@ SITE_DIR = REPO_ROOT / "site/public"
 CI_PACKAGING = REPO_ROOT / ".github/workflows/ci-packaging.yml"
 BUILD_DEB_SH = REPO_ROOT / "packaging/debian/build-deb.sh"
 CMAKE_LISTS = REPO_ROOT / "CMakeLists.txt"
+CMAKE_PRESETS = REPO_ROOT / "CMakePresets.json"
+HUB_CARGO_TOML = REPO_ROOT / "hub/Cargo.toml"
+FEDORA_SPEC = REPO_ROOT / "packaging/fedora/lumacinema.spec"
 README_MD = REPO_ROOT / "README.md"
 LICENSING_MD = REPO_ROOT / "docs/LICENSING_AND_COMPLIANCE.md"
+
+# Official CMake Presets schema version -> minimum CMake (major, minor) required.
+CMAKE_PRESET_SCHEMA_MIN_CMAKE: dict[int, tuple[int, int]] = {
+    1: (3, 19),
+    2: (3, 20),
+    3: (3, 21),
+    4: (3, 23),
+    5: (3, 24),
+    6: (3, 25),
+    7: (3, 27),
+    8: (3, 28),
+    9: (3, 30),
+    10: (3, 31),
+}
 
 EXPECTED_LOCAL_PAGES = (
     "index.html",
@@ -54,6 +72,32 @@ def extract_project_version(cmake_text: str) -> str:
     )
     if not match:
         raise AssertionError("Could not find project(LumaCinema VERSION ...) in CMakeLists.txt")
+    return match.group(1)
+
+
+def parse_version_tuple(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def extract_cmake_minimum_version(cmake_text: str) -> str:
+    match = re.search(
+        r"^\s*cmake_minimum_required\(\s*VERSION\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)\b",
+        cmake_text,
+        re.MULTILINE,
+    )
+    if not match:
+        raise AssertionError("Could not find cmake_minimum_required(VERSION ...) in CMakeLists.txt")
+    return match.group(1)
+
+
+def extract_rust_msrv(cargo_toml_text: str) -> str:
+    match = re.search(
+        r'^\s*rust-version\s*=\s*"([0-9]+\.[0-9]+(?:\.[0-9]+)?)"',
+        cargo_toml_text,
+        re.MULTILINE,
+    )
+    if not match:
+        raise AssertionError("Could not find rust-version in hub/Cargo.toml")
     return match.group(1)
 
 
@@ -396,6 +440,91 @@ class TestSiteDocsParity(unittest.TestCase):
             ">luma-cinema --native-video-engine --self-test --dump-pipeline-json<",
             arch_text,
             "site/public/architecture.html must not pair --dump-pipeline-json caption with HIL JSON output",
+        )
+
+    def test_cmake_minimum_matches_presets_schema_and_docs(self) -> None:
+        cmake_min = extract_cmake_minimum_version(CMAKE_LISTS.read_text(encoding="utf-8"))
+        cmake_min_tuple = parse_version_tuple(cmake_min)
+
+        presets = json.loads(CMAKE_PRESETS.read_text(encoding="utf-8"))
+        schema_version = presets.get("version")
+        self.assertIn(
+            schema_version,
+            CMAKE_PRESET_SCHEMA_MIN_CMAKE,
+            f"Unsupported or unknown CMakePresets.json schema version: {schema_version!r}",
+        )
+        schema_min = CMAKE_PRESET_SCHEMA_MIN_CMAKE[schema_version]
+        self.assertGreaterEqual(
+            cmake_min_tuple[:2],
+            schema_min,
+            f"CMakeLists.txt minimum {cmake_min} is below CMakePresets.json schema v{schema_version} "
+            f"minimum {schema_min[0]}.{schema_min[1]}",
+        )
+
+        preset_req = presets.get("cmakeMinimumRequired")
+        self.assertIsInstance(preset_req, dict, "CMakePresets.json missing cmakeMinimumRequired")
+        preset_min_tuple = (preset_req["major"], preset_req["minor"])
+        self.assertEqual(
+            preset_min_tuple,
+            cmake_min_tuple[:2],
+            f"CMakePresets.json cmakeMinimumRequired {preset_min_tuple} != CMakeLists.txt {cmake_min_tuple[:2]}",
+        )
+        self.assertGreaterEqual(
+            preset_min_tuple,
+            schema_min,
+            f"CMakePresets.json cmakeMinimumRequired {preset_min_tuple} is below schema v{schema_version} "
+            f"minimum {schema_min}",
+        )
+
+        readme_text = README_MD.read_text(encoding="utf-8")
+        self.assertIn(
+            f"CMake >= {cmake_min}",
+            readme_text,
+            f"README.md missing declared CMake minimum 'CMake >= {cmake_min}'",
+        )
+
+        spec_text = FEDORA_SPEC.read_text(encoding="utf-8")
+        spec_cmake = re.search(
+            r"^\s*BuildRequires:\s+cmake\s*>=\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*$",
+            spec_text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(spec_cmake, "Missing cmake BuildRequires in packaging/fedora/lumacinema.spec")
+        self.assertEqual(
+            spec_cmake.group(1),
+            cmake_min,
+            f"packaging/fedora/lumacinema.spec cmake >= {spec_cmake.group(1)} != CMakeLists.txt {cmake_min}",
+        )
+
+    def test_rust_msrv_matches_docs_packaging_and_site(self) -> None:
+        rust_msrv = extract_rust_msrv(HUB_CARGO_TOML.read_text(encoding="utf-8"))
+
+        readme_text = README_MD.read_text(encoding="utf-8")
+        self.assertIn(
+            f"Rust >= {rust_msrv}",
+            readme_text,
+            f"README.md missing declared Rust MSRV 'Rust >= {rust_msrv}'",
+        )
+
+        spec_text = FEDORA_SPEC.read_text(encoding="utf-8")
+        for pkg in ("cargo", "rust"):
+            match = re.search(
+                rf"^\s*BuildRequires:\s+{pkg}\s*>=\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*$",
+                spec_text,
+                re.MULTILINE,
+            )
+            self.assertIsNotNone(match, f"Missing {pkg} BuildRequires in packaging/fedora/lumacinema.spec")
+            self.assertEqual(
+                match.group(1),
+                rust_msrv,
+                f"packaging/fedora/lumacinema.spec {pkg} >= {match.group(1)} != hub/Cargo.toml {rust_msrv}",
+            )
+
+        downloads_text, _ = self.site_pages["downloads.html"]
+        self.assertIn(
+            f"RUST &ge; {rust_msrv}",
+            downloads_text,
+            f"site/public/downloads.html missing declared Rust MSRV 'RUST &ge; {rust_msrv}'",
         )
 
 

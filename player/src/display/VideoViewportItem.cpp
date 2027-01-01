@@ -695,6 +695,9 @@ private:
     }
 
     void onWindowFrameEnded() {
+        if (m_renderCtx && m_pendingSwapReport.exchange(false, std::memory_order_acq_rel)) {
+            mpv_render_context_report_swap(m_renderCtx);
+        }
 #if LUMA_HAS_NATIVE_PLACEBO
         if (m_nativeVulkanRing) {
             const auto result = m_nativeVulkanRing->frameEnded();
@@ -1563,6 +1566,11 @@ VideoViewportItem::VideoViewportItem(QQuickItem *parent)
     : QQuickItem(parent), m_bridge(std::make_shared<VideoRenderBridge>()) {
     m_bridge->emitter = std::make_shared<SafeEmitter<VideoViewportItem>>(this);
     setFlag(ItemHasContents, true);
+    connect(this, &QQuickItem::visibleChanged, this, [this]() {
+        if (isVisible()) {
+            update();
+        }
+    });
     connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *win) {
         if (m_windowSgErrorConn) {
             QObject::disconnect(m_windowSgErrorConn);

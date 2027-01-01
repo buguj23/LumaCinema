@@ -450,6 +450,28 @@ void testFramePacerAndShaders() {
     expect(glCompatStripped,
            "ShaderChainManager openGlCompat forces non-DP4a CuNNy and strips optional float16 #extension into cache");
 
+    sreq.preset = QStringLiteral("artcnn");
+    sreq.highVramHeadroom = true;
+    sreq.openGlCompat = true;
+    const ResolvedShaderChain artCompatChain = ShaderChainManager::resolve(sreq);
+    bool artComponentsFixed = !artCompatChain.shaderPaths.isEmpty();
+    if (artComponentsFixed) {
+        QFile f(artCompatChain.shaderPaths.first());
+        if (f.open(QIODevice::ReadOnly)) {
+            const QByteArray content = f.readAll();
+            const int d2sIdx = content.indexOf("//!DESC ArtCNN C4F32 (Depth-To-Space)");
+            artComponentsFixed = d2sIdx > 0
+                && content.left(d2sIdx).contains("//!COMPONENTS 4")
+                && content.mid(d2sIdx).contains("//!COMPONENTS 1")
+                && !content.mid(d2sIdx).contains("//!COMPONENTS 4")
+                && !content.contains("#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable");
+        } else {
+            artComponentsFixed = false;
+        }
+    }
+    expect(artComponentsFixed,
+           "ShaderChainManager openGlCompat rewrites ArtCNN final HOOK LUMA pass from COMPONENTS 4 to COMPONENTS 1");
+
     expect(!ShaderChainManager::isSafeShaderFilename(QStringLiteral("../etc/passwd.glsl"))
                && !ShaderChainManager::isSafeShaderFilename(QStringLiteral("/abs/shader.glsl"))
                && ShaderChainManager::isSafeShaderFilename(QStringLiteral("my_custom_lut.glsl")),

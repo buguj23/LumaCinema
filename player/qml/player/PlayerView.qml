@@ -77,14 +77,13 @@ Item {
         Hub.captureScrapbookFrame(Player.currentPath, Player.mediaTitle, Player.position, subLine, "")
     }
 
-    function triggerSeekFlash(deltaSec) {
+    function showSeekHud(deltaSec) {
         if (!Player.hasMedia || Player.isAudioOnly || Player.directHdrActive) return
         var absSec = Math.max(1, Math.round(Math.abs(deltaSec)))
         seekFlashHud.forward = (deltaSec >= 0)
         seekFlashHud.labelText = (deltaSec >= 0 ? "+" : "-") + absSec + " 秒"
-        if (!Theme.reducedMotion) {
-            seekFlashAnim.restart()
-        }
+        seekFlashHud.visible = true
+        seekHudTimer.restart()
     }
 
     function computeEndingAtLabel(tick) {
@@ -795,15 +794,20 @@ Item {
         // False Color IRE / Exposure Legend Pill — 1:1 aligned with luma_post.frag falseColorLut(y),
         // docked at top-left below OSD/Stats/A-B Loop so it NEVER collides with subtitles or OSD!
         Rectangle {
+            id: fcLegendPill
             z: 22
             visible: Player.hasMedia && Player.hdrAnalysisMode === 1 && !Player.directHdrActive && !Player.isAudioOnly
-            anchors.left: parent.left; anchors.top: parent.top
-            anchors.leftMargin: 16
-            anchors.topMargin: Math.max(
+            readonly property real targetTopY: Math.max(
                 Player.osdText.length > 0 ? (playerRoot.topSafeMargin + 44) : playerRoot.topSafeMargin,
                 abLoopPill.visible ? (abLoopPill.y + abLoopPill.height + 8)
                                    : (statsHud.visible ? (statsHud.y + statsHud.height + 10) : playerRoot.topSafeMargin))
-            Behavior on anchors.topMargin { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+            anchors.left: parent.left; anchors.top: parent.top
+            anchors.leftMargin: 16
+            anchors.topMargin: playerRoot.topSafeMargin
+            transform: Translate {
+                y: Math.max(0, fcLegendPill.targetTopY - playerRoot.topSafeMargin)
+                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedback; easing.type: Theme.easeOut } }
+            }
             height: 28
             width: Math.min(parent.width - 32, fcLegendRow.implicitWidth + 20)
             radius: 14
@@ -871,7 +875,7 @@ Item {
             }
         }
 
-        // Directional Optical Seek Flash (« 10 秒 / 10 秒 ») on keyboard seek
+        // Instantaneous Seek Delta HUD (« 10 秒 / 10 秒 ») on keyboard seek — zero animation delay!
         Item {
             id: seekFlashHud
             z: 41
@@ -881,9 +885,15 @@ Item {
             height: 44
             property bool forward: true
             property string labelText: "+10 秒"
-            opacity: 0.0
-            visible: opacity > 0.01
-            transform: Translate { id: seekFlashTx; x: 0 }
+            opacity: 0.96
+            visible: false
+
+            Timer {
+                id: seekHudTimer
+                interval: 650
+                repeat: false
+                onTriggered: seekFlashHud.visible = false
+            }
 
             Rectangle {
                 anchors.fill: parent
@@ -911,19 +921,6 @@ Item {
                         name: "fwd10"; size: 15; color: "#f5f4f0"
                         anchors.verticalCenter: parent.verticalCenter
                     }
-                }
-            }
-
-            SequentialAnimation {
-                id: seekFlashAnim
-                ParallelAnimation {
-                    NumberAnimation { target: seekFlashHud; property: "opacity"; from: 0.0; to: 0.96; duration: 90; easing.type: Easing.OutCubic }
-                    NumberAnimation { target: seekFlashTx; property: "x"; from: seekFlashHud.forward ? -10 : 10; to: 0; duration: 120; easing.type: Easing.OutQuint }
-                }
-                PauseAnimation { duration: 180 }
-                ParallelAnimation {
-                    NumberAnimation { target: seekFlashHud; property: "opacity"; to: 0.0; duration: 180; easing.type: Easing.OutCubic }
-                    NumberAnimation { target: seekFlashTx; property: "x"; to: seekFlashHud.forward ? 8 : -8; duration: 180; easing.type: Easing.OutCubic }
                 }
             }
         }

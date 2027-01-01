@@ -295,6 +295,8 @@ add_library(luma-core STATIC
     src/core/MediaLibraryModel.cpp
     src/core/PipelineDiagnostics.hpp
     src/core/PipelineDiagnostics.cpp
+    src/core/QueueTraversalPolicy.hpp
+    src/core/QueueTraversalPolicy.cpp
     src/core/SafeDispatch.hpp
     src/core/SingleInstanceGuard.hpp
     src/core/SingleInstanceGuard.cpp
@@ -408,6 +410,7 @@ qt_add_qml_module(luma-cinema
         qml/theme/Theme.qml
         ${LUMA_VECTOR_ICON_QML}
         qml/components/RoundedImage.qml
+        qml/components/BentoMotion.qml
         qml/components/GlassIsland.qml
         qml/components/IconButton.qml
         qml/components/ToggleSwitch.qml
@@ -801,7 +804,16 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME luma_frame_pacer_benchmark COMMAND luma_frame_pacer_benchmark)
 
-    find_package(Qt6 6.7 QUIET COMPONENTS QuickTest)
+    set(LUMA_REQUIRE_QML_TESTS_DEFAULT OFF)
+    if(DEFINED ENV{CI} AND NOT "$ENV{CI}" STREQUAL "" AND NOT "$ENV{CI}" STREQUAL "0" AND NOT "$ENV{CI}" STREQUAL "false")
+        set(LUMA_REQUIRE_QML_TESTS_DEFAULT ON)
+    endif()
+    option(LUMA_REQUIRE_QML_TESTS "Fail configuration when Qt6QuickTest is unavailable during testing" ${LUMA_REQUIRE_QML_TESTS_DEFAULT})
+    if(LUMA_REQUIRE_QML_TESTS)
+        find_package(Qt6 6.7 REQUIRED COMPONENTS QuickTest)
+    else()
+        find_package(Qt6 6.7 QUIET COMPONENTS QuickTest)
+    endif()
     if(Qt6QuickTest_FOUND)
         add_executable(luma_qml_tests tests/qml_test_main.cpp src/core/AppFonts.hpp)
         target_include_directories(luma_qml_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -816,5 +828,9 @@ if(BUILD_TESTING)
                  COMMAND luma_qml_tests -input ${CMAKE_CURRENT_SOURCE_DIR}/tests/qml)
         set_tests_properties(luma_qml_tests PROPERTIES
                              ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    elseif(LUMA_REQUIRE_QML_TESTS)
+        message(FATAL_ERROR "Qt6QuickTest is required when LUMA_REQUIRE_QML_TESTS is enabled")
+    else()
+        message(STATUS "Qt6QuickTest unavailable; skipping luma_qml_tests registration")
     endif()
 endif()

@@ -222,3 +222,13 @@ audio tuning is deferred, not silently claimed complete.
   SHA-256-verified Ubuntu source packages (`packaging/appimage/archive-media-source.py`).
   Ubuntu 24.04 `.deb` and AppImage also embed Qt 6.7.3 + ICU 73.2 source and
   license records (`packaging/ci/qt-sdk-source.py`).
+- **Embedded `libmpv` OpenGL Shader Constraint & 2x Upscale Regression Gate**:
+  Embedded `libmpv` always uses `MPV_RENDER_API_TYPE_OPENGL` (only Direct HDR
+  `gpu-next` and Native `libplacebo` run shaders on Vulkan). `tests/fixtures.py`
+  generates `upscale_orient_320x180.mkv` (with patent-free FFmpeg encoder
+  fallbacks), and `tests/upscale_shader_regression.py` (invoked by
+  `tests/headless_matrix.py` in `ci-headless-matrix.yml` and
+  `scripts/luma-hil-check.sh`) renders it into a `>=640x360` (`>1.3x` WHEN
+  trigger) surface across `artcnn`, `cunny`, `fsrcnnx`, and `chroma`, asserting
+  reference-matched luminance (no `Y=0` / `RGB=[0, 13, 127]` collapse), upright
+  orientation, and zero `error C` / `status=0` shader compile errors.
