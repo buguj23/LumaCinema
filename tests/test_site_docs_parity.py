@@ -24,7 +24,9 @@ CMAKE_LISTS = REPO_ROOT / "CMakeLists.txt"
 CMAKE_PRESETS = REPO_ROOT / "CMakePresets.json"
 HUB_CARGO_TOML = REPO_ROOT / "hub/Cargo.toml"
 ARCH_PKGBUILD = REPO_ROOT / "packaging/arch/PKGBUILD"
+ARCH_SRCINFO = REPO_ROOT / "packaging/arch/.SRCINFO"
 FLAKE_NIX = REPO_ROOT / "flake.nix"
+NIX_PACKAGE = REPO_ROOT / "packaging/nix/package.nix"
 FLATPAK_MANIFEST_CANDIDATES = (
     REPO_ROOT / "packaging/flatpak/io.github.buguj23.LumaCinema.yml",
     REPO_ROOT / "packaging/flatpak/io.lumacinema.LumaCinema.yml",
@@ -556,7 +558,15 @@ class TestSiteDocsParity(unittest.TestCase):
                 f"Dropped packaging/provenance path must not be reintroduced: {rel_path}",
             )
 
-        checked_files = [CI_BUILD, CI_RELEASE, ARCH_PKGBUILD, *sorted(SITE_DIR.glob("*.html"))]
+        checked_files = [
+            CI_BUILD,
+            CI_RELEASE,
+            ARCH_PKGBUILD,
+            ARCH_SRCINFO,
+            FLAKE_NIX,
+            NIX_PACKAGE,
+            *sorted(SITE_DIR.glob("*.html")),
+        ]
         for path in checked_files:
             findings = find_forbidden_distribution_references(path.read_text(encoding="utf-8"))
             self.assertEqual(
@@ -612,6 +622,22 @@ class TestSiteDocsParity(unittest.TestCase):
         )
         self.assertIsNotNone(pkgbuild_match, "Could not parse pkgver in packaging/arch/PKGBUILD")
         self.assertEqual(pkgbuild_match.group(1), self.version, "PKGBUILD pkgver drifted from CMakeLists.txt")
+
+        srcinfo_match = re.search(
+            r"^\tpkgver = ([0-9]+(?:\.[0-9]+)+)\s*$",
+            ARCH_SRCINFO.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(srcinfo_match, "Could not parse pkgver in packaging/arch/.SRCINFO")
+        self.assertEqual(srcinfo_match.group(1), self.version, ".SRCINFO pkgver drifted from CMakeLists.txt")
+
+        nix_match = re.search(
+            r'^\s*version\s*=\s*"([0-9]+(?:\.[0-9]+)+)"\s*;\s*$',
+            NIX_PACKAGE.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(nix_match, "Could not parse version in packaging/nix/package.nix")
+        self.assertEqual(nix_match.group(1), self.version, "packaging/nix/package.nix version drifted from CMakeLists.txt")
 
         metainfo_xml = resolve_metainfo_xml()
         metainfo_match = re.search(

@@ -305,6 +305,91 @@ class PackageComplianceTests(unittest.TestCase):
             rust_notices,
         )
 
+    def test_flatpak_manifest_x86_64_lgpl_and_portal_posture(self) -> None:
+        manifest_path = REPO_ROOT / "packaging/flatpak/io.github.buguj23.LumaCinema.yml"
+        text = manifest_path.read_text(encoding="utf-8")
+        self.assertIn("runtime: org.kde.Platform", text)
+        self.assertIn('runtime-version: "6.12"', text)
+        for forbidden_key in ("rename-desktop-file", "rename-appdata-file", "rename-icon"):
+            self.assertNotIn(forbidden_key, text)
+        for forbidden_grant in ("--filesystem=xdg-videos", "--filesystem=xdg-music"):
+            self.assertNotIn(forbidden_grant, text)
+        for required_arg in (
+            "--socket=wayland",
+            "--device=dri",
+            "--filesystem=xdg-run/pipewire-0:ro",
+            "--share=ipc",
+            "--share=network",
+            "--own-name=org.mpris.MediaPlayer2.lumacinema",
+        ):
+            self.assertIn(required_arg, text)
+        self.assertIn("-Dgpl=false", text)
+        self.assertIn("LICENSE.LGPL", text)
+        self.assertNotIn("LICENSE.GPL", text)
+
+    def test_arch_pkgbuild_srcinfo_and_namcap_parity(self) -> None:
+        pkgbuild_text = (REPO_ROOT / "packaging/arch/PKGBUILD").read_text(encoding="utf-8")
+        srcinfo_text = (REPO_ROOT / "packaging/arch/.SRCINFO").read_text(encoding="utf-8")
+        namcap_text = (REPO_ROOT / "packaging/arch/check-namcap.sh").read_text(encoding="utf-8")
+
+        self.assertIn("arch=('x86_64')", pkgbuild_text)
+        self.assertNotIn("aarch64", pkgbuild_text)
+        self.assertNotIn("plasma-wayland-protocols", pkgbuild_text)
+        self.assertIn("-DENABLE_NVOF_PLUGIN=ON", pkgbuild_text)
+        self.assertIn("ALLOWLIST_REGEXES=()", namcap_text)
+
+        # Verify qt6-shadertools is in makedepends only (not runtime depends).
+        self.assertIn("\tmakedepends = qt6-shadertools\n", srcinfo_text)
+        self.assertNotIn("\tdepends = qt6-shadertools\n", srcinfo_text)
+        self.assertIn("\tarch = x86_64\n", srcinfo_text)
+        self.assertNotIn("aarch64", srcinfo_text)
+        self.assertNotIn("plasma-wayland-protocols", srcinfo_text)
+        self.assertIn("pkgbase = lumacinema\n", srcinfo_text)
+        self.assertIn("\npkgname = lumacinema\n", srcinfo_text)
+
+        # Verify every base license token in PKGBUILD is present in .SRCINFO.
+        for token in (
+            "MIT",
+            "LGPL-2.1-or-later",
+            "LGPL-3.0-or-later",
+            "Apache-2.0",
+            "BSD-3-Clause",
+            "CDLA-Permissive-2.0",
+            "ISC",
+            "Unicode-3.0",
+        ):
+            self.assertIn(f"\tlicense = {token}\n", srcinfo_text)
+
+    def test_nixos_flake_and_package_derivation_structure(self) -> None:
+        flake_text = (REPO_ROOT / "flake.nix").read_text(encoding="utf-8")
+        pkg_text = (REPO_ROOT / "packaging/nix/package.nix").read_text(encoding="utf-8")
+
+        self.assertIn('"x86_64-linux"', flake_text)
+        self.assertNotIn("aarch64", flake_text)
+        self.assertIn("packages.${system}", flake_text)
+        self.assertIn("default = lumacinema;", flake_text)
+        self.assertIn("inherit lumacinema;", flake_text)
+        self.assertIn("devShells.${system}.default", flake_text)
+        self.assertIn("./packaging/nix/package.nix", flake_text)
+
+        self.assertIn("rustPlatform.buildRustPackage", pkg_text)
+        self.assertIn("../../hub/Cargo.lock", pkg_text)
+        self.assertIn("qt6.wrapQtAppsHook", pkg_text)
+        self.assertIn("qt6.qtshadertools", pkg_text)
+        self.assertIn("qt6.qtsvg", pkg_text)
+        self.assertIn("mpv-unwrapped", pkg_text)
+        self.assertIn("wayland-protocols", pkg_text)
+        self.assertIn("libplacebo", pkg_text)
+        self.assertIn("libsecret", pkg_text)
+        self.assertIn("luma-hub.service.in", pkg_text)
+        self.assertIn("@BINDIR@", pkg_text)
+        self.assertIn("lib/systemd/user/luma-hub.service", pkg_text)
+        self.assertIn('platforms = [ "x86_64-linux" ];', pkg_text)
+        self.assertNotIn("aarch64", pkg_text)
+        # Ensure multi-license declaration (never MIT-only).
+        for lic_token in ("mit", "lgpl21Plus", "lgpl3Plus", "asl20", "bsd3", "isc"):
+            self.assertIn(lic_token, pkg_text)
+
 
 if __name__ == "__main__":
     unittest.main()

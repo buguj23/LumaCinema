@@ -354,6 +354,8 @@ jobs:
               cp packaging/arch/PKGBUILD /tmp/arch-build/PKGBUILD
               chown -R builder:builder /tmp/arch-build
               chmod -R a+rX /src
+              su - builder -c "cd /tmp/arch-build && makepkg --printsrcinfo" > /tmp/arch-build/.SRCINFO.generated
+              diff -u /src/packaging/arch/.SRCINFO /tmp/arch-build/.SRCINFO.generated
               su - builder -c "cd /tmp/arch-build && \
                 cargo fetch --locked --manifest-path /src/hub/Cargo.toml && \
                 LUMA_LOCAL_SRC=/src \

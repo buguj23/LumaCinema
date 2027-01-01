@@ -22,8 +22,6 @@ finish-args:
   - --device=dri
   - --own-name=org.mpris.MediaPlayer2.lumacinema
   - --own-name=org.mpris.MediaPlayer2.lumacinema.*
-  - --filesystem=xdg-videos:ro
-  - --filesystem=xdg-music:ro
   - --env=QT_QUICK_CONTROLS_STYLE=Basic
 
 cleanup:
@@ -80,19 +78,19 @@ modules:
   - name: mpv
     license-files:
       - Copyright
-      - LICENSE.GPL
       - LICENSE.LGPL
     buildsystem: meson
     config-opts:
+      - -Dgpl=false
       - -Dlibmpv=true
       - -Dcplayer=true
       - -Dwayland=enabled
-      - -Dx11=enabled
+      - -Dx11=disabled
       - -Dvulkan=enabled
       - -Dvaapi=enabled
       - -Degl=enabled
       - -Degl-wayland=enabled
-      - -Degl-x11=enabled
+      - -Degl-x11=disabled
       - -Dpipewire=enabled
       - -Dalsa=disabled
       - -Dpulse=enabled
