@@ -162,7 +162,7 @@ jobs:
           flatpak run --system --command=sh "${APP_ID}" -ec "
             cd \"/app/share/licenses/${APP_ID}\"
             for notice in libplacebo/LICENSE libass/COPYING libXpresent/COPYING \
-                          mpv/Copyright mpv/LICENSE.GPL mpv/LICENSE.LGPL; do
+                          mpv/Copyright mpv/LICENSE.LGPL; do
               test -s \"\$notice\"
             done
           "

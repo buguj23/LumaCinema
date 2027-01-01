@@ -27,7 +27,6 @@ depends=(
   'qt6-base'
   'qt6-declarative'
   'qt6-multimedia'
-  'qt6-shadertools'
   'qt6-wayland'
   'mpv'
   'libplacebo'
@@ -56,6 +55,7 @@ makedepends=(
   'vulkan-headers'
   'wayland-protocols'
   'python'
+  'qt6-shadertools'
   'qt6-svg'
 )
 optdepends=(
