@@ -3,6 +3,10 @@ name: CI Fast (Build, Unit/QML Tests, Static Checks & E2E)
 on:
   push:
     branches: [main, 'refactor/**', 'feat/**']
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+      - '**/*.md'
   pull_request:
   workflow_dispatch:
 
