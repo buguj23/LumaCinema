@@ -12,10 +12,11 @@ namespace luma {
 //  - Always records ALL advertised Wayland globals + versions (even if build-time XML absent).
 //  - Read-only probing via wp_color_management_output_v1 (NEVER calls get_surface on Qt's
 //    wl_surface, preventing fatal protocol error `already_exists` on Qt 6.10+!).
+//  - Optional wp_color_representation_manager_v1 global binding when protocol XML is present.
 //  - Real hardware VBlank + ZERO_COPY Direct Scanout feedback via wp_presentation.
 //  - Scanout format/modifier tranche feedback via zwp_linux_dmabuf_v1 v4+.
 //  - Native zwp_idle_inhibit_v1 (for IdleInhibitCoordinator), wp_content_type_v1, and
-//    ext_background_effect_v1 / org_kde_kwin_blur_manager.
+//    ext_background_effect_v1.
 class WaylandDisplayAdapter final : public IDisplayAdapter {
     Q_OBJECT
 

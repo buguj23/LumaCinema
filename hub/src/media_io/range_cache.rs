@@ -774,15 +774,15 @@ impl ConcurrentRangeCache {
             if self.closed.load(Ordering::Acquire) {
                 return Err("范围缓存已关闭".into());
             }
-            if inner.entries.contains_key(&chunk_idx) {
-                let tick = inner.access_tick.wrapping_add(1);
-                inner.access_tick = tick;
-                let hit = inner.entries.get_mut(&chunk_idx).unwrap();
-                hit.last_access = tick;
+            let next_tick = inner.access_tick.wrapping_add(1);
+            if let Some(hit) = inner.entries.get_mut(&chunk_idx) {
+                hit.last_access = next_tick;
+                let data = Arc::clone(&hit.data);
+                inner.access_tick = next_tick;
                 if !is_prefetch {
                     self.cache_hits.fetch_add(1, Ordering::Relaxed);
                 }
-                return Ok(PinnedChunk::pin(Arc::clone(&hit.data)));
+                return Ok(PinnedChunk::pin(data));
             }
 
             if let Some(existing) = inner.inflight.get_mut(&chunk_idx) {

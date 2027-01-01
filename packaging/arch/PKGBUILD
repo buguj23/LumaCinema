@@ -55,7 +55,6 @@ makedepends=(
   'cargo'
   'vulkan-headers'
   'wayland-protocols'
-  'plasma-wayland-protocols'
   'python'
   'qt6-svg'
 )

@@ -51,7 +51,7 @@ mod ffi {
         if paths.is_empty() {
             return Some(Vec::new());
         }
-        let empty = CString::new("").unwrap();
+        let empty = CString::default();
         let mut cstrings: Vec<CString> = Vec::with_capacity(paths.len());
         let mut valid: Vec<bool> = Vec::with_capacity(paths.len());
         for p in paths {
