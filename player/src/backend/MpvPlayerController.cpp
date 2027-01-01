@@ -498,9 +498,7 @@ void MpvPlayerController::applyHwdecOption(const QString &hwdecOption) {
     static const QStringList allowed = {QStringLiteral("no"), QStringLiteral("auto"),
         QStringLiteral("auto-safe"), QStringLiteral("auto-copy"), QStringLiteral("auto-copy-safe"),
         QStringLiteral("vulkan"), QStringLiteral("vulkan-copy"), QStringLiteral("vaapi"),
-        QStringLiteral("vaapi-copy"), QStringLiteral("nvdec"), QStringLiteral("nvdec-copy"),
-        QStringLiteral("drm"), QStringLiteral("v4l2request"), QStringLiteral("v4l2request-copy"),
-        QStringLiteral("v4l2m2m"), QStringLiteral("v4l2m2m-copy")};
+        QStringLiteral("vaapi-copy"), QStringLiteral("nvdec"), QStringLiteral("nvdec-copy")};
     const QStringList rawTokens = hwdecOption.split(QLatin1Char(','));
     if (rawTokens.isEmpty() || rawTokens.size() > 8) return;
     QStringList validatedTokens;

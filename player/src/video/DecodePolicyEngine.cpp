@@ -41,7 +41,6 @@ struct BackendAdmission {
     QString code;   // "ok", "unavailable", "unsupported_codec", "unsupported_bit_depth",
                     // "unsupported_chroma", "exceeds_max_extent", "below_min_extent", "exceeds_max_macroblocks"
     QString reason;
-    bool v4l2Stateless = false;
 };
 
 int rejectionPriority(const QString &code) {
@@ -112,15 +111,11 @@ BackendAdmission evaluateProfileListAdmission(const QString &backendTag,
     }
 
     bool anyAdmitted = false;
-    bool anyStateless = false;
     const CodecProfileEntry *bestExtentEntry = formatEntries.first();
     uint64_t bestArea = 0;
     for (const CodecProfileEntry *e : formatEntries) {
         if (e->extent.admitsExtent(width, height)) {
             anyAdmitted = true;
-            if (e->stateless) {
-                anyStateless = true;
-            }
             continue;
         }
         const uint64_t area = static_cast<uint64_t>(e->extent.maxCodedWidth)
@@ -131,7 +126,7 @@ BackendAdmission evaluateProfileListAdmission(const QString &backendTag,
         }
     }
     if (anyAdmitted) {
-        return {true, QStringLiteral("ok"), QString(), anyStateless};
+        return {true, QStringLiteral("ok"), QString()};
     }
 
     const auto &b = bestExtentEntry->extent;
@@ -534,52 +529,6 @@ BackendAdmission evaluateNvdecAdmission(const GpuCapabilities &gpu,
     return {true, QStringLiteral("ok"), QString()};
 }
 
-BackendAdmission evaluateV4l2Admission(const GpuCapabilities &gpu,
-                                       const QString &codec,
-                                       int bitDepth,
-                                       uint32_t chromaBit,
-                                       const QString &chromaLabel,
-                                       int width,
-                                       int height) {
-    if (!gpu.v4l2DecodeAvailable) {
-        return {false, QStringLiteral("unavailable"), QStringLiteral("v4l2: unavailable")};
-    }
-    if (codec.isEmpty()) {
-        const bool hasStateless = std::any_of(
-            gpu.v4l2Profiles.cbegin(), gpu.v4l2Profiles.cend(),
-            [](const CodecProfileEntry &entry) { return entry.stateless; });
-        return {true, QStringLiteral("ok"), QString(), hasStateless};
-    }
-    if (!gpu.v4l2Profiles.isEmpty()) {
-        return evaluateProfileListAdmission(QStringLiteral("v4l2"), gpu.v4l2Profiles,
-                                            codec, bitDepth, chromaBit, chromaLabel, width, height);
-    }
-
-    // Legacy boolean-only mode: admit only baseline 4:2:0 8-bit (or 10-bit HEVC/VP9/AV1)
-    const bool knownCodec = (codec == QLatin1String("h264") || codec == QLatin1String("hevc")
-                             || codec == QLatin1String("av1") || codec == QLatin1String("vp9")
-                             || codec == QLatin1String("vp8") || codec == QLatin1String("mpeg2"));
-    if (!knownCodec) {
-        return {false,
-                QStringLiteral("unsupported_codec"),
-                QStringLiteral("v4l2: codec '%1' not supported").arg(codec.toUpper())};
-    }
-    if (chromaBit != Chroma420) {
-        return {false,
-                QStringLiteral("unsupported_chroma"),
-                QStringLiteral("v4l2: %1 %2 chroma requires verified V4L2 capture format")
-                    .arg(codec.toUpper(), chromaLabel)};
-    }
-    if (bitDepth == 12
-        || (bitDepth == 10 && (codec == QLatin1String("h264") || codec == QLatin1String("vp8")
-                               || codec == QLatin1String("mpeg2")))) {
-        return {false,
-                QStringLiteral("unsupported_bit_depth"),
-                QStringLiteral("v4l2: %1 %2-bit not supported").arg(codec.toUpper()).arg(bitDepth)};
-    }
-    return {true, QStringLiteral("ok"), QString()};
-}
-
 DecodeTier tierOfBackend(const QString &backend, RenderApiTarget api) {
     if (backend == QLatin1String("no") || backend == QLatin1String("software")) {
         return DecodeTier::Tier3Software;
@@ -591,9 +540,7 @@ DecodeTier tierOfBackend(const QString &backend, RenderApiTarget api) {
         if (backend == QLatin1String("vulkan")) return DecodeTier::Tier0ZeroCopySameApi;
         return DecodeTier::Tier1ZeroCopyAlt;
     }
-    if (backend == QLatin1String("vaapi") || backend == QLatin1String("nvdec")
-        || backend == QLatin1String("drm") || backend == QLatin1String("v4l2m2m")
-        || backend == QLatin1String("v4l2request")) {
+    if (backend == QLatin1String("vaapi") || backend == QLatin1String("nvdec")) {
         return DecodeTier::Tier0ZeroCopySameApi;
     }
     return DecodeTier::Tier1ZeroCopyAlt;
@@ -750,8 +697,6 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
                           || (drv == QLatin1String("nvidia_proprietary"));
     const bool isRadv = (drv == QLatin1String("radv"));
     const bool isIntel = (gpu.vendorId == 0x8086u) || (drv == QLatin1String("anv")) || (drv == QLatin1String("hasvk"));
-    const bool isArmSoc = (drv == QLatin1String("turnip") || drv == QLatin1String("panvk")
-                           || drv == QLatin1String("v3dv"));
 
     out.failureScope = streamFailureScope(drv, req.stream);
 
@@ -826,19 +771,17 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
         return out;
     }
 
-    // Evaluate all four hardware decode backends with exact codec × bit-depth × chroma × extent admission
+    // Evaluate all three hardware decode backends with exact codec × bit-depth × chroma × extent admission
     const BackendAdmission vkAdm = evaluateVulkanAdmission(
         gpu.vulkanVideo, codec, bitDepth, chromaBit, chromaLabel, width, height);
     const BackendAdmission vaAdm = evaluateVaapiAdmission(
         gpu, codec, bitDepth, chromaBit, chromaLabel, width, height);
     const BackendAdmission nvdecAdm = evaluateNvdecAdmission(
         gpu, codec, bitDepth, chromaBit, chromaLabel, width, height);
-    const BackendAdmission v4l2Adm = evaluateV4l2Admission(
-        gpu, codec, bitDepth, chromaBit, chromaLabel, width, height);
 
     // Quirk: H.264 10-bit (Hi10P) has no mainstream desktop HW decoder unless explicitly probed
     if (codec == QLatin1String("h264") && bitDepth >= 10
-        && !vaAdm.admitted && !vkAdm.admitted && !nvdecAdm.admitted && !v4l2Adm.admitted) {
+        && !vaAdm.admitted && !vkAdm.admitted && !nvdecAdm.admitted) {
         out.requestedTier = DecodeTier::Tier3Software;
         out.activeTier = DecodeTier::Tier3Software;
         out.mpvHwdecOption = QStringLiteral("no");
@@ -860,7 +803,6 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
     const bool vkCodecOk = vkAdm.admitted;
     const bool vaCodecOk = vaAdm.admitted;
     const bool nvdecCodecOk = nvdecAdm.admitted;
-    const bool v4l2CodecOk = v4l2Adm.admitted;
 
     QStringList rawCandidates;
     QVector<BackendAdmission> evaluatedBackends;
@@ -876,14 +818,6 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
         if (isNvidia) {
             evaluatedBackends = {nvdecAdm, vkAdm};
             if (nvdecCodecOk) pushUnique(QStringLiteral("nvdec-copy"));
-            if (vkCodecOk) pushUnique(QStringLiteral("vulkan-copy"));
-        } else if (isArmSoc) {
-            evaluatedBackends = {v4l2Adm, vkAdm};
-            if (v4l2CodecOk) {
-                pushUnique(v4l2Adm.v4l2Stateless
-                               ? QStringLiteral("v4l2request-copy")
-                               : QStringLiteral("v4l2m2m-copy"));
-            }
             if (vkCodecOk) pushUnique(QStringLiteral("vulkan-copy"));
         } else {
             evaluatedBackends = {vaAdm, vkAdm};
@@ -926,27 +860,6 @@ DecodePlan DecodePolicyEngine::plan(const GpuCapabilities &gpu,
             } else if (vkCodecOk) {
                 pushUnique(QStringLiteral("vulkan-copy"));
                 out.reason = QStringLiteral("Verified Vulkan Video copy-back; NVDEC profile unavailable");
-            }
-        }
-    } else if (isArmSoc) {
-        // ARM SoCs (Qualcomm Turnip / Mali PanVK / RPi5 V3DV): V4L2-stateless / DRM PRIME DMABUF first!
-        evaluatedBackends = {v4l2Adm, vkAdm};
-        if (v4l2CodecOk) {
-            pushUnique(QStringLiteral("drm"));
-            if (v4l2Adm.v4l2Stateless) {
-                pushUnique(QStringLiteral("v4l2request"));
-                pushUnique(QStringLiteral("v4l2request-copy"));
-                out.reason = QStringLiteral("ARM SoC V4L2-stateless / DRM DMABUF zero-copy decode");
-            } else {
-                pushUnique(QStringLiteral("v4l2m2m"));
-                pushUnique(QStringLiteral("v4l2m2m-copy"));
-                out.reason = QStringLiteral("ARM SoC V4L2-M2M / DRM DMABUF zero-copy decode");
-            }
-        }
-        if (vkCodecOk && req.renderApi == RenderApiTarget::VulkanNative) {
-            pushUnique(QStringLiteral("vulkan"));
-            if (out.reason.isEmpty()) {
-                out.reason = QStringLiteral("ARM SoC verified Vulkan Video decode");
             }
         }
     } else if (isIntel && codec == QLatin1String("vvc")) {
@@ -1182,9 +1095,6 @@ QString DecodePolicyEngine::displayLabel(const QString &rawOrNormalized) {
     if (norm.startsWith(QLatin1String("vaapi"))) return QStringLiteral("VAAPI 硬解");
     if (norm.startsWith(QLatin1String("nvdec")) || norm.startsWith(QLatin1String("cuda"))) {
         return QStringLiteral("NVDEC 硬解");
-    }
-    if (norm.startsWith(QLatin1String("drm")) || norm.startsWith(QLatin1String("v4l2"))) {
-        return QStringLiteral("V4L2/DRM 硬解");
     }
     if (norm.startsWith(QLatin1String("vdpau"))) return QStringLiteral("VDPAU 硬解");
     return norm.toUpper() + QStringLiteral(" 硬解");

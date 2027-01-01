@@ -65,7 +65,7 @@
         </div>
         <h1 class="font-serif text-[40px] leading-[1.2] font-semibold text-ink-primary tracking-tight">Licensing &amp; LGPL Compliance Matrix</h1>
         <p class="text-[16px] text-ink-secondary leading-relaxed">
-          Auditable provenance and copyleft boundary specification for LumaCinema. While first-party C++23 and Rust <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">luma-hub</code> source code is MIT-licensed, every distributed binary artifact links or bundles upstream copyleft and permissive media libraries across 7 packaging targets.
+          Auditable provenance and copyleft boundary specification for LumaCinema. While first-party C++23 and Rust <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">luma-hub</code> source code is MIT-licensed, every distributed binary artifact links or bundles upstream copyleft and permissive media libraries across 2 x86_64 distribution channels (Arch Linux and Flatpak).
         </p>
       </div>
       <div class="rounded-xl bg-hdr-gold/10 border border-hdr-gold/30 p-5 darkroom-shadow flex flex-col sm:flex-row items-start gap-4">
@@ -75,7 +75,7 @@
         <div class="space-y-1.5">
           <h2 class="font-semibold text-hdr-gold">Combined binary packages are NEVER MIT-only.</h2>
           <p class="text-[13px] text-ink-secondary leading-relaxed">
-            First-party LumaCinema source code is MIT-licensed. Compiled distributions inherit upstream obligations from <span class="text-ink-primary font-medium">LGPL-2.1</span>, <span class="text-ink-primary font-medium">LGPL-3.0</span>, <span class="text-ink-primary font-medium">MPL-2.0</span>, <span class="text-ink-primary font-medium">ISC</span>, <span class="text-ink-primary font-medium">Unicode/ICU</span>, and <span class="text-ink-primary font-medium">GPL-2.0+/GPL-3.0+</span> components. Each package preserves replaceable shared-object boundaries and license notices.
+            First-party LumaCinema source code is MIT-licensed. Compiled distributions inherit upstream obligations from <span class="text-ink-primary font-medium">LGPL-2.1</span>, <span class="text-ink-primary font-medium">LGPL-3.0</span>, <span class="text-ink-primary font-medium">MPL-2.0</span>, <span class="text-ink-primary font-medium">ISC</span>, and <span class="text-ink-primary font-medium">GPL-2.0+/GPL-3.0+</span> components. Each package preserves replaceable shared-object boundaries and license notices.
           </p>
         </div>
       </div>
@@ -88,8 +88,8 @@
           <p class="text-[13px] text-ink-tertiary">Dependency boundary map across first-party source, dynamic media engines, and bundled DSP binaries.</p>
         </div>
         <div aria-label="Filter components by license" class="flex flex-wrap items-center gap-1.5" role="group">
-          <button aria-pressed="true" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-primary-container text-on-primary-fixed border border-primary-container transition-colors" data-filter="all" type="button">All (10)</button>
-          <button aria-pressed="false" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-sunken-chrome text-ink-secondary hover:text-ink-primary border border-outline-variant transition-colors" data-filter="mit" type="button">MIT / ISC / ICU</button>
+          <button aria-pressed="true" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-primary-container text-on-primary-fixed border border-primary-container transition-colors" data-filter="all" type="button">All (9)</button>
+          <button aria-pressed="false" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-sunken-chrome text-ink-secondary hover:text-ink-primary border border-outline-variant transition-colors" data-filter="mit" type="button">MIT / ISC</button>
           <button aria-pressed="false" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-sunken-chrome text-ink-secondary hover:text-ink-primary border border-outline-variant transition-colors" data-filter="lgpl" type="button">LGPL-2.1 / 3.0</button>
           <button aria-pressed="false" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-sunken-chrome text-ink-secondary hover:text-ink-primary border border-outline-variant transition-colors" data-filter="gpl" type="button">GPL / MPL</button>
         </div>
@@ -123,14 +123,14 @@
               <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="lgpl">
                 <td class="py-3.5 px-5 font-mono text-[12px] text-ink-primary">libplacebo</td>
                 <td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] bg-spec-blue/10 text-spec-blue border border-spec-blue/25">LGPL-2.1+</span></td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">System shared lib or Flatpak/AppImage bundled</td>
+                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">System shared lib or Flatpak module</td>
                 <td class="py-3.5 px-5 text-[13px] text-ink-secondary">LGPL-2.1 notice &amp; pinned source record</td>
               </tr>
               <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="lgpl gpl">
                 <td class="py-3.5 px-5 font-medium text-ink-primary">FFmpeg (<code class="font-mono text-[11px] text-ink-secondary">libav*</code>)</td>
                 <td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] bg-hdr-gold/10 text-hdr-gold border border-hdr-gold/25">LGPL-2.1 / GPL-2.0+</span></td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">System shared lib or bundled (depends on distro flags)</td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">Distro / AppImage Ubuntu media source archive</td>
+                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">System shared lib or Flatpak runtime (<code class="font-mono text-[11px]">codecs-extra</code>)</td>
+                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">Distro / Flatpak runtime source provenance</td>
               </tr>
               <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="mit">
                 <td class="py-3.5 px-5 font-mono text-[12px] text-ink-primary">libass</td>
@@ -142,19 +142,13 @@
                 <td class="py-3.5 px-5 font-mono text-[12px] text-ink-primary">libmpv</td>
                 <td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] bg-hdr-gold/10 text-hdr-gold border border-hdr-gold/25">LGPL-2.1 / GPL-2.0+</span></td>
                 <td class="py-3.5 px-5 text-[13px] text-ink-secondary">Default playback engine (<code class="font-mono text-[11px] text-ink-primary">gpu-next</code>)</td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">System package or AppImage source archive + override test</td>
+                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">System package or pinned Flatpak module</td>
               </tr>
               <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="lgpl">
-                <td class="py-3.5 px-5 font-medium text-ink-primary">Qt 6 (<code class="font-mono text-[11px] text-ink-secondary">6.7.3 / 6.8+ / 6.12</code>)</td>
+                <td class="py-3.5 px-5 font-medium text-ink-primary">Qt 6 (<code class="font-mono text-[11px] text-ink-secondary">6.7+ / 6.12</code>)</td>
                 <td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] bg-spec-blue/10 text-spec-blue border border-spec-blue/25">LGPL-3.0+</span></td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">Dynamic system libs or private Qt 6.7.3 (Ubuntu 24.04)</td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">LGPL-3.0 relinking &amp; <code class="font-mono text-[11px]">qt-sdk/SOURCE.txt</code></td>
-              </tr>
-              <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="mit">
-                <td class="py-3.5 px-5 font-medium text-ink-primary">ICU 73.2</td>
-                <td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] bg-surface-container-high text-ink-secondary border border-outline-variant/40">Unicode / ICU</span></td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">Private Qt 6.7.3 runtime (Ubuntu .deb &amp; AppImage)</td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary"><code class="font-mono text-[11px]">ICU-73.2-LICENSE.txt</code> &amp; <code class="font-mono text-[11px]">ICU-SOURCE.txt</code></td>
+                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">Dynamic system libs (Arch) or KDE 6.12 runtime (Flatpak)</td>
+                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">LGPL-3.0 dynamic relinking preserved</td>
               </tr>
               <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="mit lgpl">
                 <td class="py-3.5 px-5 font-medium text-ink-primary">GLSL Shaders</td>
@@ -177,25 +171,9 @@
     <section class="space-y-5" id="distributions">
       <div class="space-y-1">
         <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary">Per-Package Distribution Matrix</h2>
-        <p class="text-[13px] text-ink-tertiary">Relinkability, runtime isolation, and corresponding-source status across all 7 x86_64 CI artifacts.</p>
+        <p class="text-[13px] text-ink-tertiary">Relinkability, runtime isolation, and corresponding-source status across both x86_64 CI distribution channels.</p>
       </div>
-      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        <article class="bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
-          <div class="space-y-2"><div class="flex items-center justify-between gap-2"><h3 class="font-serif text-[20px] text-ink-primary">Debian 13 (trixie)</h3><span class="px-2 py-0.5 rounded font-mono text-[11px] bg-sunken-chrome text-gold-accent border border-gold-accent/30">.deb</span></div><p class="text-[13px] text-ink-secondary">System Qt 6.8+, system FFmpeg/libmpv, bundled CamillaDSP 4.1.</p></div>
-          <div class="pt-3 border-t hairline-divider space-y-1 font-mono text-[11px]"><div class="flex justify-between text-ink-tertiary"><span>Relink</span><span class="text-ink-primary">APT / LD_LIBRARY_PATH</span></div><div class="flex justify-between text-ink-tertiary"><span>Source</span><span class="text-status-emerald">Debian repo + SOURCE.txt</span></div></div>
-        </article>
-        <article class="bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
-          <div class="space-y-2"><div class="flex items-center justify-between gap-2"><h3 class="font-serif text-[20px] text-ink-primary">Ubuntu 24.04 (noble)</h3><span class="px-2 py-0.5 rounded font-mono text-[11px] bg-sunken-chrome text-gold-accent border border-gold-accent/30">.deb</span></div><p class="text-[13px] text-ink-secondary">Private Qt 6.7.3 + ICU 73.2 in <code class="font-mono text-[11px]">/usr/lib/lumacinema/qt6/lib</code>, CamillaDSP 4.1.</p></div>
-          <div class="pt-3 border-t hairline-divider space-y-1 font-mono text-[11px]"><div class="flex justify-between text-ink-tertiary"><span>Relink</span><span class="text-ink-primary">Replace .so / LD_LIBRARY_PATH</span></div><div class="flex justify-between text-ink-tertiary"><span>Source</span><span class="text-hdr-gold">Qt/ICU records verified</span></div></div>
-        </article>
-        <article class="bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
-          <div class="space-y-2"><div class="flex items-center justify-between gap-2"><h3 class="font-serif text-[20px] text-ink-primary">Fedora 42</h3><span class="px-2 py-0.5 rounded font-mono text-[11px] bg-sunken-chrome text-spec-blue border border-spec-blue/30">.rpm</span></div><p class="text-[13px] text-ink-secondary">System Qt 6, <code class="font-mono text-[11px]">ffmpeg-free</code>, PipeWire/ALSA, Mesa Vulkan.</p></div>
-          <div class="pt-3 border-t hairline-divider space-y-1 font-mono text-[11px]"><div class="flex justify-between text-ink-tertiary"><span>Relink</span><span class="text-ink-primary">DNF shared libs</span></div><div class="flex justify-between text-ink-tertiary"><span>Source</span><span class="text-status-emerald">SRPM + SOURCE.txt</span></div></div>
-        </article>
-        <article class="bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
-          <div class="space-y-2"><div class="flex items-center justify-between gap-2"><h3 class="font-serif text-[20px] text-ink-primary">openSUSE Tumbleweed</h3><span class="px-2 py-0.5 rounded font-mono text-[11px] bg-sunken-chrome text-spec-blue border border-spec-blue/30">.rpm</span></div><p class="text-[13px] text-ink-secondary">Rolling system libs + bundled CamillaDSP 4.1.</p></div>
-          <div class="pt-3 border-t hairline-divider space-y-1 font-mono text-[11px]"><div class="flex justify-between text-ink-tertiary"><span>Relink</span><span class="text-ink-primary">Zypper shared libs</span></div><div class="flex justify-between text-ink-tertiary"><span>Source</span><span class="text-status-emerald">SRPM + SOURCE.txt</span></div></div>
-        </article>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <article class="bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
           <div class="space-y-2"><div class="flex items-center justify-between gap-2"><h3 class="font-serif text-[20px] text-ink-primary">Arch / CachyOS</h3><span class="px-2 py-0.5 rounded font-mono text-[11px] bg-sunken-chrome text-ink-primary border border-outline-variant/40">.pkg.tar.zst</span></div><p class="text-[13px] text-ink-secondary">System Qt/libmpv + CamillaDSP 4.1; <code class="font-mono text-[11px]">namcap</code> enforced.</p></div>
           <div class="pt-3 border-t hairline-divider space-y-1 font-mono text-[11px]"><div class="flex justify-between text-ink-tertiary"><span>Relink</span><span class="text-ink-primary">Pacman shared libs</span></div><div class="flex justify-between text-ink-tertiary"><span>Source</span><span class="text-hdr-gold">Pin SHA-256 at tag (P3-03)</span></div></div>
@@ -203,16 +181,6 @@
         <article class="bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
           <div class="space-y-2"><div class="flex items-center justify-between gap-2"><h3 class="font-serif text-[20px] text-ink-primary">Flatpak</h3><span class="px-2 py-0.5 rounded font-mono text-[11px] bg-sunken-chrome text-audio-emerald border border-audio-emerald/30">KDE 6.12</span></div><p class="text-[13px] text-ink-secondary">Pinned <code class="font-mono text-[11px]">libplacebo 7.387.0</code> &amp; <code class="font-mono text-[11px]">mpv 0.42.0</code>; Landlock + Secret Portal.</p></div>
           <div class="pt-3 border-t hairline-divider space-y-1 font-mono text-[11px]"><div class="flex justify-between text-ink-tertiary"><span>Relink</span><span class="text-ink-primary">Runtime / shared libs</span></div><div class="flex justify-between text-ink-tertiary"><span>Source</span><span class="text-status-emerald">Manifest + OSTree meta</span></div></div>
-        </article>
-        <article class="md:col-span-2 lg:col-span-3 bento-tile bg-raised-card p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div class="space-y-2 max-w-2xl">
-            <div class="flex items-center gap-3"><h3 class="font-serif text-[20px] text-ink-primary">Portable AppImage</h3><span class="px-2 py-0.5 rounded font-mono text-[11px] bg-sunken-chrome text-gold-accent border border-gold-accent/30">x86_64</span></div>
-            <p class="text-[13px] text-ink-secondary">Bundles Ubuntu 24.04 media libs + Qt 6.7.3 + ICU 73.2 (host GPU/Wayland/PipeWire/ALSA excluded). Verified <code class="font-mono text-[11px]">LD_LIBRARY_PATH</code> <code class="font-mono text-[11px]">libmpv</code> override and paired Ubuntu media source archive.</p>
-          </div>
-          <div class="flex flex-wrap sm:flex-nowrap items-center gap-6 pt-3 md:pt-0 border-t md:border-t-0 hairline-divider font-mono text-[11px] shrink-0">
-            <div class="space-y-1"><span class="block text-ink-tertiary">Relink</span><span class="block text-ink-primary">--appimage-extract &amp; .so swap</span></div>
-            <div class="space-y-1"><span class="block text-ink-tertiary">Source</span><span class="block text-hdr-gold">Ubuntu .dsc archive + Qt/ICU review</span></div>
-          </div>
         </article>
       </div>
     </section>
@@ -251,7 +219,6 @@
             <h3 class="font-serif text-[20px] text-ink-primary">Before Cutting a Public Tag</h3>
             <ul class="space-y-2 text-[13px] text-ink-secondary">
               <li class="flex items-start gap-2"><span class="material-symbols-outlined text-[16px] text-hdr-gold mt-0.5 shrink-0" aria-hidden="true">pending</span><span>Replace <code class="font-mono text-[11px]">SKIP</code> in Arch <code class="font-mono text-[11px]">PKGBUILD</code> with release tarball SHA-256 (P3-03)</span></li>
-              <li class="flex items-start gap-2"><span class="material-symbols-outlined text-[16px] text-hdr-gold mt-0.5 shrink-0" aria-hidden="true">pending</span><span>Archive Qt 6.7.3 SDK build inputs, ICU &amp; remaining transitive libs</span></li>
               <li class="flex items-start gap-2"><span class="material-symbols-outlined text-[16px] text-hdr-gold mt-0.5 shrink-0" aria-hidden="true">pending</span><span>Complete CamillaDSP (<code class="font-mono text-[11px]">0f5d56a9...</code>) corresponding-source delivery</span></li>
             </ul>
           </div>
@@ -264,7 +231,7 @@
     <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-6 w-full max-w-7xl mx-auto px-4 sm:px-6 py-8">
       <div class="space-y-1.5 max-w-2xl">
         <p class="text-[13px] text-ink-primary font-medium">&copy; 2026 LumaCinema Contributors &middot; First-party source licensed under MIT.</p>
-        <p class="font-mono text-[11px] text-ink-tertiary leading-relaxed">Combined binary distributions are NOT MIT-only and preserve upstream LGPL-2.1, LGPL-3.0, MPL-2.0, ISC, Unicode/ICU, and GPL-2.0+/GPL-3.0+ obligations.</p>
+        <p class="font-mono text-[11px] text-ink-tertiary leading-relaxed">Combined binary distributions are NOT MIT-only and preserve upstream LGPL-2.1, LGPL-3.0, MPL-2.0, ISC, and GPL-2.0+/GPL-3.0+ obligations.</p>
       </div>
       <div class="flex flex-col sm:flex-row flex-wrap items-start sm:items-center gap-4 sm:gap-5 text-[13px]">
         <nav aria-label="Footer Navigation" class="flex flex-wrap items-center gap-x-5 gap-y-2">
