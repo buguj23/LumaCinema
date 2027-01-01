@@ -302,6 +302,8 @@ add_library(luma-core STATIC
     src/core/SingleInstanceGuard.cpp
     src/core/UrlSanitizer.hpp
     src/core/UrlSanitizer.cpp
+    src/gpu/VramBudgetPolicy.hpp
+    src/gpu/VramBudgetPolicy.cpp
     src/gpu/VulkanWsiProbe.hpp
     src/gpu/VulkanWsiProbe.cpp
 )
