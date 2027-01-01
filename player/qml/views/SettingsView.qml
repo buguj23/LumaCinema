@@ -114,7 +114,7 @@ Item {
 
                 // Compact Left-Sidebar Settings Search Input
                 Rectangle {
-                    width: parent.width; height: 32; radius: 8
+                    width: parent.width; height: 32; radius: Theme.radiusControl
                     color: Theme.fieldBg
                     border.width: 1
                     border.color: setSearch.activeFocus ? Theme.uiAccent : Theme.borderSubtle
@@ -159,7 +159,7 @@ Item {
                         y: 0
                         width: parent.width
                         height: 36
-                        radius: 10
+                        radius: Theme.radiusControlLg
                         color: Theme.darkMode ? "#1c202a" : Theme.bgRaised
                         border.width: 1
                         border.color: Theme.darkMode ? "#38ffffff" : Theme.borderSubtle
@@ -208,7 +208,7 @@ Item {
                                 Keys.onSpacePressed: activateSection()
 
                                 Rectangle {
-                                    anchors.fill: parent; radius: 10
+                                    anchors.fill: parent; radius: Theme.radiusControlLg
                                     color: (!catBtn.sel && sMa.containsMouse) ? Theme.bgControl : "transparent"
                                     border.width: catBtn.activeFocus ? 1.5 : 0
                                     border.color: Theme.accent
@@ -255,10 +255,9 @@ Item {
                 spacing: 16
 
                 // Empty search state
-                Rectangle {
+                BentoTile {
                     visible: settingsView.searching && !settingsView.hasAnyMatch
-                    width: parent.width; height: 120; radius: 14
-                    color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    width: parent.width; height: 120
                     Text {
                         anchors.centerIn: parent
                         text: "未找到匹配「" + settingsView.filterText.trim() + "」的设置项"
@@ -271,9 +270,8 @@ Item {
                     visible: settingsView.showAppearanceTheme
                     width: parent.width; spacing: 8
                     Text { text: "主题与首页样式"; color: Theme.ink2; font.pixelSize: 12 }
-                    Rectangle {
-                        width: parent.width; height: themeOuterCol.implicitHeight; radius: 14
-                        color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    BentoTile {
+                        width: parent.width; height: themeOuterCol.implicitHeight
                         Column {
                             id: themeOuterCol
                             width: parent.width
@@ -282,7 +280,7 @@ Item {
                                 Row {
                                     anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
                                     width: Math.max(120, parent.width - 238); spacing: 12
-                                    Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: Theme.darkMode ? "moon" : "sun"; size: 16; color: Theme.ink2 } }
+                                    Rectangle { width: 34; height: 34; radius: Theme.radiusCapsule; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: Theme.darkMode ? "moon" : "sun"; size: 16; color: Theme.ink2 } }
                                     Column {
                                         id: themeRowCol
                                         width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
@@ -308,7 +306,7 @@ Item {
                                                             Row {
                                                                 anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
                                                                 width: Math.max(120, parent.width - 246); spacing: 12
-                                                                Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "sparkles"; size: 16; color: Theme.ink2 } }
+                                                                Rectangle { width: 34; height: 34; radius: Theme.radiusCapsule; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "sparkles"; size: 16; color: Theme.ink2 } }
                                                                 Column {
                                                                     id: shellRowCol
                                                                     width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
@@ -349,7 +347,7 @@ Item {
                                                                 Row {
                                                                     anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
                                                                     width: Math.max(120, parent.width - 246); spacing: 12
-                                                                    Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "home"; size: 16; color: Theme.ink2 } }
+                                                                    Rectangle { width: 34; height: 34; radius: Theme.radiusCapsule; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "home"; size: 16; color: Theme.ink2 } }
                                                                     Column {
                                                                         id: homeRowCol
                                                                         width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
@@ -374,7 +372,7 @@ Item {
                                 Row {
                                     anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
                                     width: Math.max(120, parent.width - 120); spacing: 12
-                                    Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "maximize"; size: 16; color: Theme.ink2 } }
+                                    Rectangle { width: 34; height: 34; radius: Theme.radiusCapsule; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "maximize"; size: 16; color: Theme.ink2 } }
                                     Column {
                                         id: nativeFrameCol
                                         width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter; spacing: 2
@@ -396,8 +394,8 @@ Item {
                     visible: settingsView.showAppearanceAccent
                     width: parent.width; spacing: 8
                     Text { text: "强调色"; color: Theme.ink2; font.pixelSize: 12 }
-                    Rectangle {
-                        width: parent.width; height: swatchCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    BentoTile {
+                        width: parent.width; height: swatchCol.implicitHeight + 32
                         Column {
                             id: swatchCol
                             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
@@ -495,8 +493,8 @@ Item {
                     visible: settingsView.showAppearanceMotion
                     width: parent.width; spacing: 8
                     Text { text: "一致性"; color: Theme.ink2; font.pixelSize: 12 }
-                    Rectangle {
-                        width: parent.width; height: motionCardCol.implicitHeight; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    BentoTile {
+                        width: parent.width; height: motionCardCol.implicitHeight
                         Column {
                             id: motionCardCol
                             width: parent.width
@@ -505,7 +503,7 @@ Item {
                                 Row {
                                     anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
                                     width: Math.max(120, parent.width - 176); spacing: 12
-                                    Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "sparkles"; size: 15; color: Theme.ink2 } }
+                                    Rectangle { width: 34; height: 34; radius: Theme.radiusCapsule; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "sparkles"; size: 15; color: Theme.ink2 } }
                                     Column {
                                         id: motTxtCol; width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter
                                         Text { text: "界面动效"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
@@ -526,7 +524,7 @@ Item {
                                 Row {
                                     anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
                                     width: Math.max(120, parent.width - 96); spacing: 12
-                                    Rectangle { width: 34; height: 34; radius: 17; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "sliders"; size: 15; color: Theme.ink2 } }
+                                    Rectangle { width: 34; height: 34; radius: Theme.radiusCapsule; color: Theme.bgSunken; anchors.verticalCenter: parent.verticalCenter; VectorIcon { anchors.centerIn: parent; name: "sliders"; size: 15; color: Theme.ink2 } }
                                     Column {
                                         id: blurTxtCol; width: parent.width - 46; anchors.verticalCenter: parent.verticalCenter
                                         Text { text: "播放浮层纯实色高对比"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width }
@@ -548,9 +546,8 @@ Item {
                     visible: settingsView.showPlayback
                     width: parent.width; spacing: 8
                     Text { text: "显示器色域与色彩管理"; color: Theme.ink2; font.pixelSize: 12 }
-                    Rectangle {
-                        width: parent.width; height: cmCol.implicitHeight + 32; radius: 14
-                        color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    BentoTile {
+                        width: parent.width; height: cmCol.implicitHeight + 32
                         Column {
                             id: cmCol
                             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
@@ -744,9 +741,9 @@ Item {
                 }
 
                 // ========== 播放与 HDR (960px responsive!) ==========
-                Rectangle {
+                BentoTile {
                     visible: settingsView.showPlayback
-                    width: parent.width; height: pbCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    width: parent.width; height: pbCol.implicitHeight + 32
                     Column {
                         id: pbCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
@@ -758,7 +755,7 @@ Item {
                                 anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                                 width: Math.max(120, parent.width - 92); spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken; border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
                                     VectorIcon { anchors.centerIn: parent; name: "cpu"; size: 16; color: Theme.ink2 }
@@ -818,7 +815,7 @@ Item {
                                 width: Math.max(120, parent.width - 276)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -850,7 +847,7 @@ Item {
                                 width: Math.max(120, parent.width - 296)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -882,7 +879,7 @@ Item {
                                 width: Math.max(120, parent.width - 264)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -914,7 +911,7 @@ Item {
                                 width: Math.max(120, parent.width - 76)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -962,7 +959,7 @@ Item {
                                 width: Math.max(120, parent.width - 76)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -992,7 +989,7 @@ Item {
                                 width: Math.max(120, parent.width - 76)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1024,7 +1021,7 @@ Item {
                                 width: Math.max(120, parent.width - 254)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1056,7 +1053,7 @@ Item {
                                 width: Math.max(120, parent.width - 256)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1088,7 +1085,7 @@ Item {
                                 width: Math.max(120, parent.width - 276)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1120,7 +1117,7 @@ Item {
                                 width: Math.max(120, parent.width - 276)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1174,7 +1171,7 @@ Item {
                                 width: Math.max(120, parent.width - 356)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1212,7 +1209,7 @@ Item {
                                 width: Math.max(120, parent.width - 376)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1250,7 +1247,7 @@ Item {
                                 width: Math.max(120, parent.width - 308)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1287,7 +1284,7 @@ Item {
                                 width: Math.max(120, parent.width - 308)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1324,7 +1321,7 @@ Item {
                                 width: Math.max(120, parent.width - 336)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1362,7 +1359,7 @@ Item {
                                 width: Math.max(120, parent.width - 296)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1438,11 +1435,11 @@ Item {
                                 ]
                             }
                         ]
-                        Rectangle {
+                        BentoTile {
                             id: scGroupCard
                             required property var modelData
                             width: parent.width; height: scGroupCol.implicitHeight + 32
-                            radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.cardRim
+                            borderColor: Theme.cardRim
 
                             Column {
                                 id: scGroupCol
@@ -1529,9 +1526,9 @@ Item {
                 }
 
                 // ========== 音频与 PipeWire ==========
-                Rectangle {
+                BentoTile {
                     visible: settingsView.showAudio
-                    width: parent.width; height: auCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    width: parent.width; height: auCol.implicitHeight + 32
                     Column {
                         id: auCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
@@ -1561,7 +1558,7 @@ Item {
                                     id: devPill
                                     required property var modelData
                                     readonly property bool sel: Player.activeAudioDevice === modelData.name
-                                    height: 34; radius: 17
+                                    height: 34; radius: Theme.radiusCapsule
                                     width: Math.min(devRow.implicitWidth + 26, 320)
                                     color: sel ? (Theme.darkMode ? "#2c2823" : "#24211d") : (devMa.containsMouse ? Theme.bgControl : Theme.bgRaised)
                                     border.width: sel ? 2 : 1
@@ -1608,7 +1605,7 @@ Item {
                                 width: Math.max(120, parent.width - 282)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1647,7 +1644,7 @@ Item {
                                 width: Math.max(120, parent.width - 76)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1677,7 +1674,7 @@ Item {
                                 width: Math.max(120, parent.width - 76)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1710,7 +1707,7 @@ Item {
                                 width: Math.max(120, parent.width - 76)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1740,7 +1737,7 @@ Item {
                                 width: Math.max(120, parent.width - 76)
                                 spacing: 12
                                 Rectangle {
-                                    width: 34; height: 34; radius: 17
+                                    width: 34; height: 34; radius: Theme.radiusCapsule
                                     color: Theme.bgSunken
                                     border.width: 1; border.color: Theme.cardRim
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1765,9 +1762,9 @@ Item {
                 }
 
                 // ========== 硬件与显存 (Responsive Wrapping + On-Demand Vulkan Init) ==========
-                Rectangle {
+                BentoTile {
                     visible: settingsView.showHardware
-                    width: parent.width; height: hwCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    width: parent.width; height: hwCol.implicitHeight + 32
                     Column {
                         id: hwCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
@@ -1892,9 +1889,9 @@ Item {
                 }
 
                 // ========== 片库扫描与缓存维护 ==========
-                Rectangle {
+                BentoTile {
                     visible: settingsView.showHardware
-                    width: parent.width; height: maintCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    width: parent.width; height: maintCol.implicitHeight + 32
                     Column {
                         id: maintCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
@@ -1971,9 +1968,9 @@ Item {
                 }
 
                 // ========== AI MCP 可视化控制台 ==========
-                Rectangle {
+                BentoTile {
                     visible: settingsView.showAi
-                    width: parent.width; height: aiCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    width: parent.width; height: aiCol.implicitHeight + 32
                     Column {
                         id: aiCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
@@ -2039,9 +2036,9 @@ Item {
                 }
 
                 // ========== 关于与恢复默认 ==========
-                Rectangle {
+                BentoTile {
                     visible: settingsView.showAbout
-                    width: parent.width; height: abCol.implicitHeight + 32; radius: 14; color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
+                    width: parent.width; height: abCol.implicitHeight + 32
                     Column {
                         id: abCol
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12

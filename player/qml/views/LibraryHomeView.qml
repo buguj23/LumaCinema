@@ -56,21 +56,10 @@ Item {
     signal scrollPositionUpdated(real yVal)
     signal heroIndexUpdated(int idx)
 
-    // Smooth theme palette (#e8e5e1 light / #11181b dark)
-    function mixColor(lh, dh, t) {
-        var a = Qt.color(lh), b = Qt.color(dh)
-        var c = Math.max(0, Math.min(1, t))
-        return Qt.rgba(a.r + (b.r - a.r) * c, a.g + (b.g - a.g) * c, a.b + (b.b - a.b) * c, 1.0)
-    }
-    property real themeMix: Theme.darkMode ? 1.0 : 0.0
-    Behavior on themeMix { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durRoute; easing.type: Theme.easeOut } }
-    readonly property real tb: themeMix
-    readonly property color rlPaper: mixColor("#e8e5e1", "#11181b", tb)
-    readonly property color rSurface: mixColor("#efece7", "#172024", tb)
-    readonly property color rInk: mixColor("#171a17", "#e0e3dc", tb)
-    readonly property color rMuted: mixColor("#6e6b62", "#8f999a", tb)
-    readonly property color rAccent: mixColor("#9b7247", "#c5a16b", tb)
-    readonly property color rLine: Qt.rgba(rInk.r, rInk.g, rInk.b, 0.15)
+    // Shared Theme.qml tonal surface & ink roles (no local rlPaper/rSurface/rLine overrides)
+    readonly property color rInk: Theme.ink1
+    readonly property color rMuted: Theme.ink3
+    readonly property color rAccent: Theme.uiAccent
 
     function closeDetail() { selectedDetail = null }
     function openDetail(item) {
@@ -251,7 +240,7 @@ Item {
     Shortcut { sequence: "Left"; enabled: libView.routeActive && !libView.detailOpen && !libView.storyboardOpen && !libView.showcaseOpen; onActivated: libView.stepArchive(-1) }
     Shortcut { sequence: "Right"; enabled: libView.routeActive && !libView.detailOpen && !libView.storyboardOpen && !libView.showcaseOpen; onActivated: libView.stepArchive(1) }
 
-    Rectangle { anchors.fill: parent; color: libView.rlPaper }
+    Rectangle { anchors.fill: parent; color: Theme.surface }
 
     Flickable {
         id: homeFlick
@@ -292,14 +281,14 @@ Item {
                 width: parent.width
                 height: libView.heroHeight
 
-                Rectangle { anchors.fill: parent; color: libView.rlPaper }
+                Rectangle { anchors.fill: parent; color: Theme.surface }
 
                 PhotoWallHero {
                     id: photoWall
                     anchors.fill: parent
                     item: libView.selectedItem
                     tickets: Hub.tickets || []
-                    paper: libView.rlPaper
+                    paper: Theme.surface
                     darkMode: Theme.darkMode
                     reducedMotion: Theme.reducedMotion
                     onPlayRequested: function(it) { libView.playItem(it) }
@@ -324,9 +313,9 @@ Item {
                     }
                     Rectangle {
                         visible: libView.folderFilter.length > 0
-                        width: 30; height: 30; radius: 15
+                        width: 30; height: 30; radius: Theme.radiusCapsule
                         color: libView.rAccent
-                        Text { anchors.centerIn: parent; text: "×"; color: "#11181b"; font.pixelSize: 16; font.weight: Font.Bold }
+                        Text { anchors.centerIn: parent; text: "×"; color: Theme.uiAccentFg; font.pixelSize: 16; font.weight: Font.Bold }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: libView.clearFolderFilterRequested() }
                     }
                 }
@@ -376,17 +365,17 @@ Item {
                         Rectangle {
                             width: playRowInner.implicitWidth + 30
                             height: 40
-                            radius: 20
+                            radius: Theme.radiusCapsule
                             color: playMa.containsMouse ? Qt.lighter(libView.rAccent, 1.12) : libView.rAccent
 
                             Row {
                                 id: playRowInner
                                 anchors.centerIn: parent
                                 spacing: 7
-                                VectorIcon { name: "play"; size: 14; color: Theme.darkMode ? "#11181b" : "#ffffff"; anchors.verticalCenter: parent.verticalCenter }
+                                VectorIcon { name: "play"; size: 14; color: Theme.uiAccentFg; anchors.verticalCenter: parent.verticalCenter }
                                 Text {
                                     text: "播放"
-                                    color: Theme.darkMode ? "#11181b" : "#ffffff"
+                                    color: Theme.uiAccentFg
                                     font.family: Theme.fontSans
                                     font.pixelSize: 13; font.weight: Font.DemiBold
                                     anchors.verticalCenter: parent.verticalCenter
@@ -396,24 +385,24 @@ Item {
                         }
 
                         Rectangle {
-                            width: 40; height: 40; radius: 20
-                            color: infoMa.containsMouse ? libView.rSurface : Qt.rgba(libView.rlPaper.r, libView.rlPaper.g, libView.rlPaper.b, 0.55)
-                            border.width: 1; border.color: infoMa.containsMouse ? libView.rAccent : libView.rLine
+                            width: 40; height: 40; radius: Theme.radiusCapsule
+                            color: infoMa.containsMouse ? Theme.surfaceContainer : Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.55)
+                            border.width: 1; border.color: infoMa.containsMouse ? libView.rAccent : Theme.borderSubtle
                             VectorIcon { anchors.centerIn: parent; name: "info"; size: 16; color: libView.rInk }
                             MouseArea { id: infoMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: libView.openActiveArchive() }
                         }
                     }
                 }
 
-                // Bottom-right: frosted theme toggle circle (topbar theme toggle hides in this Hero state)
+                // Bottom-right: matte tonal theme toggle circle (topbar theme toggle hides in this Hero state)
                 Rectangle {
                     id: heroThemeCircle
                     anchors.right: parent.right; anchors.rightMargin: 36
                     anchors.bottom: parent.bottom; anchors.bottomMargin: 34
                     z: 12
-                    width: 40; height: 40; radius: 20
-                    color: themeCircleMa.containsMouse ? libView.rSurface : Qt.rgba(libView.rlPaper.r, libView.rlPaper.g, libView.rlPaper.b, 0.62)
-                    border.width: 1; border.color: themeCircleMa.containsMouse ? libView.rAccent : libView.rLine
+                    width: 40; height: 40; radius: Theme.radiusCapsule
+                    color: themeCircleMa.containsMouse ? Theme.surfaceContainer : Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.62)
+                    border.width: 1; border.color: themeCircleMa.containsMouse ? libView.rAccent : Theme.borderSubtle
                     scale: themeCircleMa.pressed ? 0.92 : 1.0
                     Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
                     Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
@@ -438,7 +427,7 @@ Item {
                 width: parent.width
                 height: bodyCol.implicitHeight + 44
 
-                Rectangle { anchors.fill: parent; color: libView.rlPaper }
+                Rectangle { anchors.fill: parent; color: Theme.surface }
 
                 Column {
                     id: bodyCol
@@ -481,7 +470,7 @@ Item {
                                     width: (bodyCol.width - 18 * ((bodyCol.width > 1100 ? 4 : 3) - 1)) / (bodyCol.width > 1100 ? 4 : 3)
                                     itemData: modelData
                                     accentColor: libView.rAccent
-                                    bgColor: libView.rlPaper
+                                    bgColor: Theme.surface
                                     onPlayRequested: function(it) { libView.playItem(it) }
                                     onDetailRequested: function(it) { libView.openDetail(it) }
                                     onContextMenuRequested: function(gx, gy, it) { libView.posterContextMenuRequested(gx, gy, it) }
@@ -505,16 +494,16 @@ Item {
                                 current: libView.activeFilter
                                 accent: libView.rAccent
                                 ink: libView.rInk
-                                paper: libView.rlPaper
-                                lineColor: libView.rLine
+                                paper: Theme.surface
+                                lineColor: Theme.borderSubtle
                                 darkTextOnAccent: Theme.darkMode
                                 onPicked: function(fid) { libView.activeFilter = fid; libView.filterChanged(fid) }
                             }
 
                             Rectangle {
                                 visible: libView.searchQuery.trim().length > 0
-                                height: 28; width: homeSearchChipRow.implicitWidth + 16; radius: 14
-                                color: libView.rSurface
+                                height: 28; width: homeSearchChipRow.implicitWidth + 16; radius: Theme.radiusCapsule
+                                color: Theme.surfaceContainer
                                 border.width: 1; border.color: libView.rAccent
                                 anchors.verticalCenter: parent.verticalCenter
                                 Row {
@@ -545,10 +534,10 @@ Item {
                                 onClicked: libView.switchToLegacy()
                             }
                             Rectangle {
-                                width: 32; height: 32; radius: 16
+                                width: 32; height: 32; radius: Theme.radiusCapsule
                                 color: libView.sortMenuOpen ? libView.rAccent : "transparent"
-                                border.width: 1; border.color: libView.rLine
-                                VectorIcon { anchors.centerIn: parent; name: "sort"; size: 15; color: libView.sortMenuOpen ? "#11181b" : libView.rInk }
+                                border.width: 1; border.color: Theme.borderSubtle
+                                VectorIcon { anchors.centerIn: parent; name: "sort"; size: 15; color: libView.sortMenuOpen ? Theme.uiAccentFg : libView.rInk }
                                 MouseArea {
                                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                     onClicked: {
@@ -560,14 +549,14 @@ Item {
                                 }
                             }
                             Rectangle {
-                                width: 32; height: 32; radius: 16
+                                width: 32; height: 32; radius: Theme.radiusCapsule
                                 color: libView.scanBarOpen ? libView.rAccent : "transparent"
-                                border.width: 1; border.color: libView.rLine
-                                VectorIcon { anchors.centerIn: parent; name: "folder-open"; size: 15; color: libView.scanBarOpen ? "#11181b" : libView.rInk }
+                                border.width: 1; border.color: Theme.borderSubtle
+                                VectorIcon { anchors.centerIn: parent; name: "folder-open"; size: 15; color: libView.scanBarOpen ? Theme.uiAccentFg : libView.rInk }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: libView.scanBarOpen = !libView.scanBarOpen }
                             }
                             Rectangle {
-                                width: 32; height: 32; radius: 16; color: "transparent"; border.width: 1; border.color: libView.rLine
+                                width: 32; height: 32; radius: Theme.radiusCapsule; color: "transparent"; border.width: 1; border.color: Theme.borderSubtle
                                 VectorIcon { anchors.centerIn: parent; name: "subtitles"; size: 15; color: libView.rInk }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: libView.indexDialoguesRequested() }
                             }
@@ -580,7 +569,7 @@ Item {
                         visible: height > 0
                         Rectangle {
                             anchors.left: parent.left; anchors.right: scanBtn.left; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
-                            height: 34; radius: 17; color: libView.rSurface; border.width: 1; border.color: libView.rAccent
+                            height: 34; radius: Theme.radiusCapsule; color: Theme.surfaceContainer; border.width: 1; border.color: libView.rAccent
                             TextInput {
                                 anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 anchors.leftMargin: 14; anchors.rightMargin: 14
@@ -591,8 +580,8 @@ Item {
                         }
                         Rectangle {
                             id: scanBtn; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                            width: 76; height: 34; radius: 17; color: libView.rAccent
-                            Text { anchors.centerIn: parent; text: "扫描"; color: "#11181b"; font.pixelSize: 12; font.weight: Font.Bold }
+                            width: 76; height: 34; radius: Theme.radiusCapsule; color: libView.rAccent
+                            Text { anchors.centerIn: parent; text: "扫描"; color: Theme.uiAccentFg; font.pixelSize: 12; font.weight: Font.Bold }
                             MouseArea { anchors.fill: parent; onClicked: libView.scanRequested(libView.scanDirText) }
                         }
                     }
@@ -674,16 +663,14 @@ Item {
 
                             Repeater {
                                 model: libView.allTickets.slice(0, 5)
-                                delegate: Rectangle {
+                                delegate: BentoTile {
                                     id: tkCard
                                     required property var modelData
                                     width: (parent.width - 4 * 18) / 5
                                     height: Math.round(width * 9 / 16)
-                                    radius: 12
-                                    clip: true
-                                    color: libView.rSurface
-                                    border.width: 1
-                                    border.color: tkMa.containsMouse ? Qt.rgba(libView.rAccent.r, libView.rAccent.g, libView.rAccent.b, 0.6) : Theme.cardRim
+                                    radius: Theme.radiusBentoTile
+                                    surfaceColor: Theme.surfaceContainer
+                                    borderColor: tkMa.containsMouse ? Qt.rgba(libView.rAccent.r, libView.rAccent.g, libView.rAccent.b, 0.6) : Theme.cardRim
 
                                     Item {
                                         anchors.fill: parent
@@ -692,7 +679,7 @@ Item {
                                         RoundedImage {
                                             anchors.fill: parent
                                             source: tkCard.modelData.stillPath ? libView.localArt(tkCard.modelData.stillPath) : ""
-                                            radius: 12
+                                            radius: Theme.radiusBentoTile
                                             maxDecodeWidth: 480
                                         }
                                     }
@@ -738,14 +725,14 @@ Item {
     // Sort popover
     MouseArea { anchors.fill: parent; z: 35; visible: libView.sortMenuOpen; onClicked: libView.sortMenuOpen = false }
 
-    Rectangle {
+    BentoTile {
         z: 38
         x: libView.sortPopupX; y: libView.sortPopupY
         width: 148
         height: sortCol.implicitHeight + 12
-        radius: 12
-        color: libView.rSurface
-        border.width: 1; border.color: libView.rLine
+        radius: Theme.radiusBentoTile
+        surfaceColor: Theme.surfaceContainer
+        borderColor: Theme.borderSubtle
         visible: libView.sortMenuOpen
 
         Column {
