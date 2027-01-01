@@ -5,10 +5,9 @@ C++23 · Qt 6 Quick · `libmpv` (embedded OpenGL / Vulkan interop; external `gpu
 
 LumaCinema pairs a matte Bento darkroom and ivory gallery interface (**「光影暗房 · Cinema Atelier」**) with Linux Wayland HDR playback, Oklab perceptual color processing, neural GLSL upscaling, optical-flow interpolation, managed CamillaDSP audio routing, and a hardened local SQLite WAL / MCP media hub.
 
-[![CI Fast](https://github.com/buguj23/LumaCinema/actions/workflows/ci-fast.yml/badge.svg?branch=main)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-fast.yml)
-[![CI Cross-Distro](https://github.com/buguj23/LumaCinema/actions/workflows/ci-cross-distro.yml/badge.svg?branch=main)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-cross-distro.yml)
-[![CI Headless](https://github.com/buguj23/LumaCinema/actions/workflows/ci-headless.yml/badge.svg?branch=main)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-headless.yml)
-[![CI Packaging & Release](https://github.com/buguj23/LumaCinema/actions/workflows/ci-packaging.yml/badge.svg?branch=main)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-packaging.yml)
+[![CI Build (x86_64)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-build.yml/badge.svg?branch=main)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-build.yml)
+[![CI Wayland Headless (x86_64)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-wayland-headless.yml/badge.svg?branch=main)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-wayland-headless.yml)
+[![CI Release (x86_64)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-release.yml/badge.svg?branch=main)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-release.yml)
 
 > **Release downloads**: See [GitHub Releases](https://github.com/buguj23/LumaCinema/releases) for primary native packages (`.deb`, `.rpm`, `.pkg.tar.zst` with `SHA256SUMS` and build provenance attestation) plus secondary Flatpak and Portable AppImage artifacts.
 
@@ -46,7 +45,7 @@ The `main` branch uses capability-driven runtime probing, explicit `IVideoEngine
 
 ### 5. Honest Performance & Verification Notes
 - Sub-100ms cold start is **not** claimed. Full reproducible measurements comparing `LumaCinema v0.7.0` (embedded `libmpv_gl_interop` mode) against unconfigured stock `/usr/bin/mpv v0.42.0` (`--no-config`, both `--hwdec=vulkan` zero-copy and `--hwdec=vulkan-copy`) are reported below.
-- Verification spans four CI workflows (`CI Fast`, `CI Cross-Distro`, `CI Headless`, `CI Packaging`), expanded ASan/UBSan + CamillaDSP PR checks, `scripts/luma-hil-check.sh` (explicitly separating software fallback, VA-API DMA-BUF, SDR output, and physical HDR scanout), and stress/soak/RAPL harnesses.
+- Verification spans three x86_64 CI workflows (`CI Build (x86_64)`, `CI Wayland Headless (x86_64)`, `CI Release (x86_64)`), `scripts/luma-hil-check.sh` (explicitly separating software fallback, VA-API DMA-BUF, SDR output, and physical HDR scanout), and stress/soak/RAPL harnesses.
 
 ## Benchmark Comparison: `LumaCinema 0.7.0` vs Stock `mpv v0.42.0`
 
