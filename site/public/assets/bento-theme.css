@@ -138,6 +138,13 @@ main[id] {
   outline-offset: 2px;
 }
 
+/* Inset high-contrast focus ring for scrollable code/table regions (never clipped by overflow-hidden cards) */
+.overflow-x-auto[tabindex="0"]:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+
 main#main-content:focus {
   outline: none;
 }
