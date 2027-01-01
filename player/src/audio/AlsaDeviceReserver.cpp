@@ -1,14 +1,23 @@
 #include "audio/AlsaDeviceReserver.hpp"
 
 #include <QDBusAbstractAdaptor>
-#include <QDBusConnectionInterface>
 #include <QDBusError>
 #include <QDBusMessage>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
 #include <QDBusReply>
 #include <QDebug>
 #include <algorithm>
 
 namespace luma {
+
+namespace {
+constexpr quint32 kDbusNameFlagAllowReplacement = 0x1u;
+constexpr quint32 kDbusNameFlagReplaceExisting = 0x2u;
+constexpr quint32 kDbusRequestNameReplyPrimaryOwner = 1u;
+constexpr quint32 kDbusRequestNameReplyInQueue = 2u;
+constexpr quint32 kDbusRequestNameReplyAlreadyOwner = 4u;
+} // namespace
 
 class ReserveDevice1Adaptor : public QDBusAbstractAdaptor {
     Q_OBJECT
@@ -39,11 +48,27 @@ AlsaDeviceReserver::AlsaDeviceReserver(QObject *parent)
     m_pauseGraceTimer.setSingleShot(true);
     m_pauseGraceTimer.setInterval(m_pauseReleaseGraceMs);
     connect(&m_pauseGraceTimer, &QTimer::timeout, this, &AlsaDeviceReserver::onPauseGraceTimeout);
+
+    m_acquireTimeoutTimer.setSingleShot(true);
+    connect(&m_acquireTimeoutTimer, &QTimer::timeout, this, &AlsaDeviceReserver::onAcquireTimeout);
 }
 
 AlsaDeviceReserver::~AlsaDeviceReserver() {
+    cancelPendingAcquisition();
     m_pauseGraceTimer.stop();
-    unregisterDbusObjects();
+    unregisterDbusObjects(true);
+}
+
+QDBusConnection AlsaDeviceReserver::dbusConnection() const {
+    return m_testBus.has_value() ? *m_testBus : QDBusConnection::sessionBus();
+}
+
+void AlsaDeviceReserver::setDbusConnectionForTest(const QDBusConnection &connection) {
+    m_testBus = connection;
+}
+
+void AlsaDeviceReserver::clearDbusConnectionForTest() {
+    m_testBus.reset();
 }
 
 void AlsaDeviceReserver::setSandboxed(bool sandboxed) {
@@ -77,14 +102,45 @@ void AlsaDeviceReserver::setState(ReserveDeviceState next) {
     }
 }
 
-void AlsaDeviceReserver::unregisterDbusObjects() {
-    auto bus = QDBusConnection::sessionBus();
+void AlsaDeviceReserver::cancelPendingAcquisition() {
+    ++m_requestGen;
+    m_acquireTimeoutTimer.stop();
+    if (m_pendingWatcher) {
+        m_pendingWatcher->disconnect(this);
+        m_pendingWatcher->deleteLater();
+        m_pendingWatcher = nullptr;
+    }
+    m_pendingCardIndex = -1;
+    m_pendingDeviceName.clear();
+    m_pendingServiceName.clear();
+    m_pendingObjectPath.clear();
+    m_acquireTimeoutMs = 1200;
+}
+
+int AlsaDeviceReserver::remainingTimeoutMs() const {
+    const qint64 elapsed = m_acquireElapsed.isValid() ? m_acquireElapsed.elapsed() : 0;
+    const qint64 remaining = static_cast<qint64>(m_acquireTimeoutMs) - elapsed;
+    return static_cast<int>(std::clamp<qint64>(remaining, 50, m_acquireTimeoutMs));
+}
+
+void AlsaDeviceReserver::unregisterDbusObjects(bool synchronous) {
+    auto bus = dbusConnection();
     if (bus.isConnected()) {
         if (!m_registeredObjectPath.isEmpty()) {
             bus.unregisterObject(m_registeredObjectPath);
         }
         if (!m_registeredService.isEmpty()) {
-            bus.unregisterService(m_registeredService);
+            if (synchronous) {
+                bus.unregisterService(m_registeredService);
+            } else {
+                QDBusMessage rel = QDBusMessage::createMethodCall(
+                    QStringLiteral("org.freedesktop.DBus"),
+                    QStringLiteral("/org/freedesktop/DBus"),
+                    QStringLiteral("org.freedesktop.DBus"),
+                    QStringLiteral("ReleaseName"));
+                rel << m_registeredService;
+                bus.asyncCall(rel, 500);
+            }
         }
     }
     m_registeredObjectPath.clear();
@@ -100,11 +156,13 @@ bool AlsaDeviceReserver::acquire(int cardIndex, const QString &deviceName, int t
     m_lastError.clear();
 
     if (m_sandboxed) {
+        cancelPendingAcquisition();
         m_lastError = QStringLiteral("ALSA exclusive reservation is unavailable inside sandbox");
         setState(ReserveDeviceState::BlockedSandbox);
         return false;
     }
     if (cardIndex < 0) {
+        cancelPendingAcquisition();
         m_lastError = QStringLiteral("Invalid ALSA card index");
         setState(ReserveDeviceState::Unavailable);
         return false;
@@ -118,84 +176,237 @@ bool AlsaDeviceReserver::acquire(int cardIndex, const QString &deviceName, int t
         return true;
     }
 
-    // Release any previously reserved different card first
-    if (!m_registeredService.isEmpty()) {
-        unregisterDbusObjects();
+    cancelPendingAcquisition();
+
+    // Release any previously reserved different card first (non-blocking)
+    if (!m_registeredService.isEmpty() || !m_registeredObjectPath.isEmpty()) {
+        unregisterDbusObjects(false);
     }
 
-    auto bus = QDBusConnection::sessionBus();
-    if (!bus.isConnected() || !bus.interface()) {
+    auto bus = dbusConnection();
+    if (!bus.isConnected()) {
         m_lastError = QStringLiteral("D-Bus session bus unavailable for ReserveDevice1");
         setState(ReserveDeviceState::Unavailable);
         return false;
     }
 
+    const uint64_t gen = m_requestGen;
+    m_pendingCardIndex = cardIndex;
+    m_pendingDeviceName = deviceName.isEmpty() ? QStringLiteral("hw:%1").arg(cardIndex) : deviceName;
+    m_pendingServiceName = serviceNameForCard(cardIndex);
+    m_pendingObjectPath = objectPathForCard(cardIndex);
+    m_acquireTimeoutMs = std::clamp(timeoutMs, 150, 5000);
+    m_acquireElapsed.restart();
+    m_acquireTimeoutTimer.start(m_acquireTimeoutMs);
+
     setState(ReserveDeviceState::Acquiring);
-    const QString svcName = serviceNameForCard(cardIndex);
-    const QString objPath = objectPathForCard(cardIndex);
-    const int boundedTimeout = std::clamp(timeoutMs, 150, 5000);
 
-    // 1. If WirePlumber / PulseAudio currently holds the card, politely ask it via RequestRelease
-    const QDBusReply<bool> registeredReply = bus.interface()->isServiceRegistered(svcName);
-    if (registeredReply.isValid() && registeredReply.value()) {
-        QDBusMessage req = QDBusMessage::createMethodCall(
-            svcName, objPath, QStringLiteral("org.freedesktop.ReserveDevice1"), QStringLiteral("RequestRelease"));
-        req << static_cast<int>(m_priority);
-        const QDBusMessage resp = bus.call(req, QDBus::Block, boundedTimeout);
-        if (resp.type() == QDBusMessage::ErrorMessage) {
-            // Holder may have exited or lacked object path; still attempt service claim below
-            qWarning().noquote() << "[LumaCinema][ReserveDevice1] RequestRelease error on"
-                                 << svcName << ":" << resp.errorName() << resp.errorMessage();
-        } else if (!resp.arguments().isEmpty() && !resp.arguments().first().toBool()) {
-            m_lastError = QStringLiteral("Current holder declined ReserveDevice1.RequestRelease for Audio%1").arg(cardIndex);
-            setState(ReserveDeviceState::Error);
-            return false;
-        }
-    }
+    // Step 1: Check asynchronously whether WirePlumber / PulseAudio / another client currently owns the card
+    QDBusMessage hasOwnerMsg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("/org/freedesktop/DBus"),
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("NameHasOwner"));
+    hasOwnerMsg << m_pendingServiceName;
 
-    // 2. Register our ReserveDevice1 adaptor object before claiming the well-known name
-    m_cardIndex = cardIndex;
-    m_deviceName = deviceName.isEmpty() ? QStringLiteral("hw:%1").arg(cardIndex) : deviceName;
-    m_adaptorHost = new QObject(this);
-    new ReserveDevice1Adaptor(this, m_adaptorHost);
-
-    if (!bus.registerObject(objPath, m_adaptorHost)) {
-        m_lastError = QStringLiteral("Failed to register ReserveDevice1 object at %1").arg(objPath);
-        unregisterDbusObjects();
-        setState(ReserveDeviceState::Error);
-        return false;
-    }
-    m_registeredObjectPath = objPath;
-
-    const QDBusReply<QDBusConnectionInterface::RegisterServiceReply> claim =
-        bus.interface()->registerService(
-            svcName,
-            QDBusConnectionInterface::ReplaceExistingService,
-            QDBusConnectionInterface::AllowReplacement);
-    if (!claim.isValid()
-        || (claim.value() != QDBusConnectionInterface::ServiceRegistered
-            && claim.value() != QDBusConnectionInterface::ServiceQueued)) {
-        m_lastError = QStringLiteral("Failed to claim %1: %2")
-                          .arg(svcName, claim.error().message());
-        unregisterDbusObjects();
-        setState(ReserveDeviceState::Error);
-        return false;
-    }
-    if (claim.value() == QDBusConnectionInterface::ServiceQueued) {
-        m_lastError = QStringLiteral("Service %1 is still busy (queued behind higher-priority owner)").arg(svcName);
-        unregisterDbusObjects();
-        setState(ReserveDeviceState::Error);
-        return false;
-    }
-
-    m_registeredService = svcName;
-    setState(ReserveDeviceState::Acquired);
+    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(hasOwnerMsg, remainingTimeoutMs()), this);
+    m_pendingWatcher = watcher;
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, gen](QDBusPendingCallWatcher *w) {
+        onNameHasOwnerFinished(gen, w);
+    });
     return true;
 }
 
+void AlsaDeviceReserver::onNameHasOwnerFinished(uint64_t gen, QDBusPendingCallWatcher *watcher) {
+    if (watcher) {
+        if (m_pendingWatcher == watcher) {
+            m_pendingWatcher = nullptr;
+        }
+        watcher->deleteLater();
+    }
+    if (gen != m_requestGen || m_state != ReserveDeviceState::Acquiring) {
+        return;
+    }
+
+    const QDBusMessage reply = watcher ? watcher->reply() : QDBusMessage();
+    const bool hasOwner = (reply.type() == QDBusMessage::ReplyMessage
+                           && !reply.arguments().isEmpty()
+                           && reply.arguments().first().toBool());
+    if (hasOwner) {
+        auto bus = dbusConnection();
+        if (!bus.isConnected()) {
+            finishAcquisitionFailure(gen, QStringLiteral("D-Bus session bus disconnected during ReserveDevice1"),
+                                     ReserveDeviceState::Unavailable);
+            return;
+        }
+        // Step 2: Politely ask current holder via async RequestRelease
+        QDBusMessage req = QDBusMessage::createMethodCall(
+            m_pendingServiceName,
+            m_pendingObjectPath,
+            QStringLiteral("org.freedesktop.ReserveDevice1"),
+            QStringLiteral("RequestRelease"));
+        req << static_cast<int>(m_priority);
+
+        auto *relWatcher = new QDBusPendingCallWatcher(bus.asyncCall(req, remainingTimeoutMs()), this);
+        m_pendingWatcher = relWatcher;
+        connect(relWatcher, &QDBusPendingCallWatcher::finished, this, [this, gen](QDBusPendingCallWatcher *w) {
+            onRequestReleaseFinished(gen, w);
+        });
+        return;
+    }
+
+    beginClaimServiceName(gen);
+}
+
+void AlsaDeviceReserver::onRequestReleaseFinished(uint64_t gen, QDBusPendingCallWatcher *watcher) {
+    if (watcher) {
+        if (m_pendingWatcher == watcher) {
+            m_pendingWatcher = nullptr;
+        }
+        watcher->deleteLater();
+    }
+    if (gen != m_requestGen || m_state != ReserveDeviceState::Acquiring) {
+        return;
+    }
+
+    const QDBusMessage resp = watcher ? watcher->reply() : QDBusMessage();
+    if (resp.type() == QDBusMessage::ErrorMessage) {
+        // Holder may have exited or lacked object path; still attempt service claim below
+        qWarning().noquote() << "[LumaCinema][ReserveDevice1] RequestRelease error on"
+                             << m_pendingServiceName << ":" << resp.errorName() << resp.errorMessage();
+    } else if (!resp.arguments().isEmpty() && !resp.arguments().first().toBool()) {
+        finishAcquisitionFailure(
+            gen,
+            QStringLiteral("Current holder declined ReserveDevice1.RequestRelease for Audio%1")
+                .arg(m_pendingCardIndex),
+            ReserveDeviceState::Error);
+        return;
+    }
+
+    beginClaimServiceName(gen);
+}
+
+void AlsaDeviceReserver::beginClaimServiceName(uint64_t gen) {
+    if (gen != m_requestGen || m_state != ReserveDeviceState::Acquiring) {
+        return;
+    }
+
+    auto bus = dbusConnection();
+    if (!bus.isConnected()) {
+        finishAcquisitionFailure(gen, QStringLiteral("D-Bus session bus disconnected before service claim"),
+                                 ReserveDeviceState::Unavailable);
+        return;
+    }
+
+    // Step 3: Register our ReserveDevice1 adaptor object on the GUI thread before claiming the well-known name
+    m_cardIndex = m_pendingCardIndex;
+    m_deviceName = m_pendingDeviceName;
+    if (m_adaptorHost) {
+        m_adaptorHost->deleteLater();
+        m_adaptorHost = nullptr;
+    }
+    m_adaptorHost = new QObject(this);
+    new ReserveDevice1Adaptor(this, m_adaptorHost);
+
+    if (!bus.registerObject(m_pendingObjectPath, m_adaptorHost)) {
+        const QString err = QStringLiteral("Failed to register ReserveDevice1 object at %1").arg(m_pendingObjectPath);
+        unregisterDbusObjects(false);
+        finishAcquisitionFailure(gen, err, ReserveDeviceState::Error);
+        return;
+    }
+    m_registeredObjectPath = m_pendingObjectPath;
+
+    QDBusMessage claimMsg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("/org/freedesktop/DBus"),
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("RequestName"));
+    claimMsg << m_pendingServiceName
+             << static_cast<quint32>(kDbusNameFlagAllowReplacement | kDbusNameFlagReplaceExisting);
+
+    auto *claimWatcher = new QDBusPendingCallWatcher(bus.asyncCall(claimMsg, remainingTimeoutMs()), this);
+    m_pendingWatcher = claimWatcher;
+    connect(claimWatcher, &QDBusPendingCallWatcher::finished, this, [this, gen](QDBusPendingCallWatcher *w) {
+        onRequestNameFinished(gen, w);
+    });
+}
+
+void AlsaDeviceReserver::onRequestNameFinished(uint64_t gen, QDBusPendingCallWatcher *watcher) {
+    if (watcher) {
+        if (m_pendingWatcher == watcher) {
+            m_pendingWatcher = nullptr;
+        }
+        watcher->deleteLater();
+    }
+    if (gen != m_requestGen || m_state != ReserveDeviceState::Acquiring) {
+        return;
+    }
+
+    const QDBusMessage resp = watcher ? watcher->reply() : QDBusMessage();
+    if (resp.type() != QDBusMessage::ReplyMessage || resp.arguments().isEmpty()) {
+        const QString err = QStringLiteral("Failed to claim %1: %2")
+                                .arg(m_pendingServiceName, resp.errorMessage());
+        unregisterDbusObjects(false);
+        finishAcquisitionFailure(gen, err, ReserveDeviceState::Error);
+        return;
+    }
+
+    const quint32 replyCode = resp.arguments().first().toUInt();
+    if (replyCode == kDbusRequestNameReplyInQueue) {
+        m_registeredService = m_pendingServiceName;
+        const QString err = QStringLiteral("Service %1 is still busy (queued behind higher-priority owner)")
+                                .arg(m_pendingServiceName);
+        unregisterDbusObjects(false);
+        finishAcquisitionFailure(gen, err, ReserveDeviceState::Error);
+        return;
+    }
+    if (replyCode != kDbusRequestNameReplyPrimaryOwner && replyCode != kDbusRequestNameReplyAlreadyOwner) {
+        const QString err = QStringLiteral("Failed to claim %1 (reply=%2)")
+                                .arg(m_pendingServiceName)
+                                .arg(replyCode);
+        unregisterDbusObjects(false);
+        finishAcquisitionFailure(gen, err, ReserveDeviceState::Error);
+        return;
+    }
+
+    const int card = m_pendingCardIndex;
+    m_acquireTimeoutTimer.stop();
+    m_registeredService = m_pendingServiceName;
+    m_pendingCardIndex = -1;
+    m_pendingDeviceName.clear();
+    m_pendingServiceName.clear();
+    m_pendingObjectPath.clear();
+    setState(ReserveDeviceState::Acquired);
+    emit acquisitionFinished(card, true, QString());
+}
+
+void AlsaDeviceReserver::onAcquireTimeout() {
+    if (m_state != ReserveDeviceState::Acquiring) {
+        return;
+    }
+    const uint64_t gen = m_requestGen;
+    const QString err = QStringLiteral("Timed out reserving %1 after %2 ms")
+                            .arg(m_pendingServiceName)
+                            .arg(m_acquireTimeoutMs);
+    unregisterDbusObjects(false);
+    finishAcquisitionFailure(gen, err, ReserveDeviceState::Error);
+}
+
+void AlsaDeviceReserver::finishAcquisitionFailure(uint64_t gen, const QString &error, ReserveDeviceState failureState) {
+    if (gen != m_requestGen) {
+        return;
+    }
+    const int card = m_pendingCardIndex;
+    cancelPendingAcquisition();
+    m_lastError = error;
+    setState(failureState);
+    emit acquisitionFinished(card, false, m_lastError);
+}
+
 void AlsaDeviceReserver::releaseNow() {
+    cancelPendingAcquisition();
     m_pauseGraceTimer.stop();
-    unregisterDbusObjects();
+    unregisterDbusObjects(false);
     m_cardIndex = -1;
     m_deviceName.clear();
     if (!m_sandboxed) {
@@ -229,7 +440,7 @@ void AlsaDeviceReserver::onPauseGraceTimeout() {
     const int card = m_cardIndex;
     // Notify Arbiter/Engine to close the ALSA PCM handle BEFORE dropping D-Bus reservation
     emit releaseForPauseRequested(card);
-    unregisterDbusObjects();
+    unregisterDbusObjects(false);
     // Preserve m_cardIndex & m_deviceName so notifyPlaybackState(true) seamlessly re-acquires!
     setState(ReserveDeviceState::ReleasedOnPause);
 }
@@ -245,7 +456,7 @@ bool AlsaDeviceReserver::handleIncomingReleaseRequest(int32_t requesterPriority)
     const int card = m_cardIndex;
     m_pauseGraceTimer.stop();
     emit releasedExternally(card, requesterPriority);
-    unregisterDbusObjects();
+    unregisterDbusObjects(false);
     setState(ReserveDeviceState::Inactive);
     return true;
 }
