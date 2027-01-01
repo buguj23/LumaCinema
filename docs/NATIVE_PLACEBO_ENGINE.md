@@ -1,10 +1,15 @@
-# Experimental native FFmpeg/libplacebo engine
+# Native FFmpeg/`libplacebo` Engine (`NativeVideoEngine`) — Frozen under Route A
 
-HDR-01 remains an experimental, default-off second engine. As of the 2026-12-30
-local checkpoint, application selection, capability diagnostics, a persisted QML
-switch, and a production controller fallback test are connected. The evidence
-below distinguishes local software-GPU coverage from hardware and distribution
-qualification. folia-major remains on hold.
+> **ROUTE A FREEZE NOTICE (2027-01-01):** `NativeVideoEngine` (`FFmpeg` + `libplacebo`) is **formally frozen** under the [Route A Architecture Amendment (`ARCHITECTURE_BOTTOM_LAYER.md`, Section 11)](ARCHITECTURE_BOTTOM_LAYER.md#11-route-a-architecture-amendment--stock-vulkan-mpv-wayland-subsurface--nativevideoengine-freeze-2027-01-01). It remains **default-off** with **no new feature investment** and is **no longer an active HDR-01 flagship milestone**.
+>
+> Route A defines a three-tier playback matrix:
+> - **Tier 0 (Target primary single-window Wayland path — planned Route A milestone)**: `WaylandSubsurfaceMpvHost` hosting unmodified stock Vulkan `mpv 0.42+ --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan` inside a `wl_subsurface` beneath the transparent Qt Quick matte Bento UI.
+> - **Tier 1 (Isolated fallback path)**: X11 `--wid` and embedded OpenGL fallback for non-Wayland or constrained environments.
+> - **Frozen**: `NativeVideoEngine` (`FFmpeg` + `libplacebo`, default-off, no new feature investment).
+>
+> The sections below are preserved as the **historical HDR-01 verification record** and honest boundary specification for the frozen `NativeVideoEngine` baseline (Rec.709 / BT.1886 / 100 nits SDR via CPU decode; physical HDR scanout, Dolby Vision P7 FEL/RPU, and native hardware zero-copy decode remain unverified and out of scope).
+
+As of the historical 2026-12-30/31 checkpoints prior to the Route A freeze, application selection, capability diagnostics, a persisted QML switch, and production controller fallback tests were connected. The archived evidence below distinguishes local software-GPU coverage from hardware and distribution qualification. `folia-major` remains on hold.
 
 ## Contract and implementation order
 
@@ -335,12 +340,13 @@ the lease is held. The test checks that counter, one metadata probe, the active
 stream count, progress and release at stop. The silent AAC fixture covers PCM
 consumption and clock progression. Runtime results are tracked in the handoff.
 
-Remaining WIP includes a complete audit of every runtime preference and native
-operation, controller waveform capture and track changes, a build without
-native development packages, sanitizer coverage for
-the changed controller path, long-run soak, and hardware HDR qualification.
-Physical HDR scanout, Dolby Vision RPU/FEL, hardware decode, decode-to-display
-zero-copy and movie-performance claims remain unverified.
+Historical pre-freeze WIP items (recorded before the 2027-01-01 Route A freeze
+and **not scheduled for further investment**) included a complete audit of every
+runtime preference and native operation, controller waveform capture and track
+changes, sanitizer coverage for the changed controller path, long-run soak, and
+hardware HDR qualification. Physical HDR scanout, Dolby Vision P7 FEL/RPU,
+native hardware decode, decode-to-display zero-copy, and movie-performance
+claims remain unverified and out of scope for this frozen engine.
 
 ## Wrap-up hardening and real RTX 4060 hardware evidence (2026-12-30)
 

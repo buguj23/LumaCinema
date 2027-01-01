@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Five-Layer Capability Architecture — LumaCinema</title>
-  <meta name="description" content="Explore LumaCinema's five-layer capability-probing Linux media stack: CapabilityProbe, VulkanRingInterop, dual IVideoEngine backends, PipeWire + CamillaDSP, Rust luma-hub, and schemaVersion 1 diagnostics." />
+  <meta name="description" content="Explore LumaCinema's five-layer capability-probing Linux media stack and Route A three-tier playback matrix: CapabilityProbe, planned WaylandSubsurfaceMpvHost, shipped libmpv fallback, frozen NativeVideoEngine, PipeWire + CamillaDSP, and Rust luma-hub." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Noto+Serif:wght@500;600&display=swap" rel="stylesheet" />
@@ -116,10 +116,10 @@
                   <h2 class="font-serif text-[20px] text-ink-primary">IDisplayAdapter + IVideoSurfaceHost</h2>
                   <span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-mono text-[11px] text-ink-secondary">SURFACE ISOLATION</span>
                 </div>
-                <span class="font-mono text-[11px] text-gold-accent">VulkanRingInterop</span>
+                <span class="font-mono text-[11px] text-gold-accent">VulkanRingInterop &rarr; Route A wl_subsurface</span>
               </div>
               <p class="text-ink-secondary leading-relaxed">
-                Isolates Wayland, X11, and Headless CI surfaces behind unified adapters. Presents through <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">VideoViewportItem</code> and explicit-sync <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">VulkanRingInterop</code> (zero UI FBO copies, zero <code class="font-mono text-[12px]">glFinish()</code> stalls), strictly avoiding double-binding WSI objects on Qt's <code class="font-mono text-[12px]">wl_surface</code>.
+                Isolates Wayland, X11, and Headless CI surfaces behind unified adapters. Currently shipped <code class="font-mono text-[12px] text-ink-primary">main</code> presents through <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">VideoViewportItem</code> and explicit-sync <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">VulkanRingInterop</code> (zero UI FBO copies, zero <code class="font-mono text-[12px]">glFinish()</code> stalls). The planned Route A Tier 0 milestone adds <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">WaylandSubsurfaceMpvHost</code> (<code class="font-mono text-[12px]">wl_subsurface</code> beneath the transparent Qt Quick UI), strictly avoiding double-binding WSI objects on Qt's <code class="font-mono text-[12px]">wl_surface</code>.
               </p>
             </div>
           </div>
@@ -133,23 +133,30 @@
             </div>
             <div class="flex-1 min-w-0 space-y-4">
               <div class="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0">
-                <h2 class="font-serif text-[20px] text-ink-primary">IVideoEngine</h2>
-                <span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-mono text-[11px] text-ink-secondary">DUAL-BACKEND CONTRACT</span>
+                <h2 class="font-serif text-[20px] text-ink-primary">IVideoEngine &amp; Route A Playback Matrix</h2>
+                <span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-mono text-[11px] text-ink-secondary">ROUTE A 3-TIER MATRIX</span>
               </div>
-              <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
                 <div class="min-w-0 p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
                   <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="font-mono text-[12px] text-primary">MpvPlayerController</span>
-                    <span class="px-2 py-0.5 rounded-full bg-status-emerald/10 border border-status-emerald/30 font-mono text-[11px] text-status-emerald">DEFAULT</span>
+                    <span class="font-mono text-[12px] text-primary">Tier 0 · WaylandSubsurfaceMpvHost</span>
+                    <span class="px-2 py-0.5 rounded-full bg-hdr-gold/10 border border-hdr-gold/30 font-mono text-[11px] text-hdr-gold">PLANNED TARGET</span>
                   </div>
-                  <p class="text-[13px] text-ink-secondary">Production <code class="font-mono text-[12px] text-ink-primary">libmpv</code> backend with embedded scene-graph interop and external <code class="font-mono text-[12px] text-ink-primary">gpu-next</code> Direct HDR, neural GLSL shaders, and full subtitle/chapter parity.</p>
+                  <p class="text-[13px] text-ink-secondary">Planned primary single-window Wayland path (not yet shipped in <code class="font-mono text-[12px] text-ink-primary">main</code>): unmodified stock Vulkan <code class="font-mono text-[12px] text-ink-primary">mpv 0.42+ --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan</code> in a <code class="font-mono text-[12px]">wl_subsurface</code> beneath the matte Bento UI.</p>
                 </div>
                 <div class="min-w-0 p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
                   <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="font-mono text-[12px] text-ink-secondary">NativeVideoEngine</span>
-                    <span class="px-2 py-0.5 rounded-full bg-surface-container border hairline-divider font-mono text-[11px] text-ink-tertiary">EXPERIMENTAL · DEFAULT-OFF</span>
+                    <span class="font-mono text-[12px] text-status-emerald">Tier 1 · MpvPlayerController</span>
+                    <span class="px-2 py-0.5 rounded-full bg-status-emerald/10 border border-status-emerald/30 font-mono text-[11px] text-status-emerald">SHIPPED FALLBACK</span>
                   </div>
-                  <p class="text-[13px] text-ink-secondary">Isolated <code class="font-mono text-[12px] text-ink-primary">libluma-placebo-libav.so.1</code> shared helper (2 exported symbols) with bounded FFmpeg CPU decode, live PQ/HLG tone/gamut mapping to Rec.709 / BT.1886 / 100 nits SDR, and entry-scoped <code class="font-mono text-[12px]">mpv</code> fallback.</p>
+                  <p class="text-[13px] text-ink-secondary">Currently shipped <code class="font-mono text-[12px] text-ink-primary">main</code> baseline (<code class="font-mono text-[12px] text-ink-primary">libmpv</code> embedded OpenGL interop + external <code class="font-mono text-[12px] text-ink-primary">gpu-next</code> Direct HDR) and isolated X11 <code class="font-mono text-[12px]">--wid</code> / OpenGL fallback for non-Wayland or constrained environments.</p>
+                </div>
+                <div class="min-w-0 p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-mono text-[12px] text-ink-secondary">Frozen · NativeVideoEngine</span>
+                    <span class="px-2 py-0.5 rounded-full bg-surface-container border hairline-divider font-mono text-[11px] text-ink-tertiary">FROZEN · DEFAULT-OFF</span>
+                  </div>
+                  <p class="text-[13px] text-ink-secondary">Formally frozen under Route A (no new feature investment). Retains isolated <code class="font-mono text-[12px] text-ink-primary">libluma-placebo-libav.so.1</code> (2 exported symbols), historical Rec.709 / BT.1886 / 100 nits SDR CPU decode, and entry-scoped <code class="font-mono text-[12px]">mpv</code> fallback.</p>
                 </div>
               </div>
             </div>
@@ -256,14 +263,14 @@
       </div>
     </section>
 
-    <section aria-label="Pipeline Diagnostics JSON Sample" class="space-y-4">
+    <section aria-label="Archived Frozen-Engine Baseline HIL Evidence" class="space-y-4">
       <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
         <div class="min-w-0">
-          <span class="font-mono text-[11px] text-gold-accent">REAL HARDWARE HIL SAMPLE (RTX 4060 LAPTOP)</span>
-          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-1">Experimental Native HDR10 Probe Output</h2>
+          <span class="font-mono text-[11px] text-ink-tertiary">ARCHIVED HISTORICAL BASELINE · FROZEN NATIVE ENGINE (RTX 4060 LAPTOP)</span>
+          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-1">Archived Native HDR10-to-SDR HIL Evidence</h2>
         </div>
         <p class="min-w-0 text-[13px] text-ink-tertiary">
-          Excerpt from <code class="font-mono text-[12px] text-ink-primary">scripts/luma-hil-check.sh --check-native-hdr</code> (<code class="font-mono text-[12px]">hil_hardware_evidence.json</code>).
+          Historical pre-Route-A baseline excerpt from <code class="font-mono text-[12px] text-ink-primary">scripts/luma-hil-check.sh --check-native-hdr</code> (<code class="font-mono text-[12px]">hil_hardware_evidence.json</code>) for the frozen <code class="font-mono text-[12px]">NativeVideoEngine</code>; not active flagship HDR-01 work.
         </p>
       </div>
       <div class="bento-tile overflow-hidden bg-theater-backdrop min-w-0">
