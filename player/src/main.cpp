@@ -400,6 +400,8 @@ int main(int argc, char *argv[]) {
     }
 
     QGuiApplication app(argc, argv);
+    const int pixmapCacheLimitKiB = luma::DesktopBridge::configurePixmapCacheLimit(app.devicePixelRatio());
+    qInfo().noquote() << "[LumaCinema] Bounded QPixmapCache limit:" << pixmapCacheLimitKiB << "KiB (DPR=" << app.devicePixelRatio() << ")";
     std::shared_ptr<luma::NativeVulkanContext> nativeVulkanContext;
 #ifdef Q_OS_UNIX
     UnixSignalGuard unixSignalGuard(app);
@@ -633,6 +635,10 @@ int main(int argc, char *argv[]) {
 
     luma::DesktopBridge desktop(nullptr);
     desktop.setPortalAdapter(&portalAdapter, envCaps.isSandboxed());
+    QObject::connect(&hub, &luma::HubClient::thumbStatusChanged,
+                     &desktop, &luma::DesktopBridge::refreshCachedFileRevisions);
+    QObject::connect(&hub, &luma::HubClient::libraryChanged,
+                     &desktop, &luma::DesktopBridge::refreshCachedFileRevisions);
 
     luma::VerificationServer verifyServer(&player, verifyEnabled, parser.value(verifySockOpt));
     luma::AppFonts appFontsSingleton(appFonts);

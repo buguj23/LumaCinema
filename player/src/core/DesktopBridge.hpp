@@ -13,16 +13,23 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QHash>
 #include <QImage>
 #include <QObject>
+#include <QPixmapCache>
 #include <QPointer>
 #include <QQuickItem>
 #include <QQuickItemGrabResult>
 #include <QStandardPaths>
 #include <QStyleHints>
+#include <QThreadPool>
 #include <QUrl>
+
+#include <atomic>
+#include <memory>
 
 namespace luma {
 
@@ -33,6 +40,8 @@ namespace luma {
 //     * Sandboxed (Flatpak / Snap): `org.freedesktop.portal.OpenURI.OpenDirectory` via PortalAdapter
 //     * Native packages: `org.freedesktop.FileManager1.ShowItems` -> `QDesktopServices` fallback
 // - Live system light/dark colorScheme tracking (for `theme: system`)
+// - Non-blocking cached fileRevision() for artwork URL cache keys (async stat off GUI thread)
+// - Bounded QPixmapCache startup sizing & route-transition trimming
 class DesktopBridge : public QObject {
     Q_OBJECT
     QML_SINGLETON
@@ -44,22 +53,17 @@ class DesktopBridge : public QObject {
     Q_PROPERTY(int artworkColorGeneration READ artworkColorGeneration NOTIFY artworkColorGenerationChanged)
 
 public:
+    static constexpr int kMinPixmapCacheLimitKiB = 32 * 1024;
+    static constexpr int kMaxPixmapCacheLimitKiB = 64 * 1024;
+    static constexpr int kMaxRevisionCacheEntries = 4096;
+    static constexpr qint64 kRevisionTtlMs = 30000;
+
     LUMA_QML_SINGLETON_INSTANCE(DesktopBridge)
-    explicit DesktopBridge(QObject *parent) : QObject(parent) {
-        m_sandboxed = QFileInfo::exists(QStringLiteral("/.flatpak-info"))
-                   || !qEnvironmentVariableIsEmpty("FLATPAK_ID")
-                   || !qEnvironmentVariableIsEmpty("SNAP");
-        if (auto *hints = QGuiApplication::styleHints()) {
-            m_systemDark = (hints->colorScheme() == Qt::ColorScheme::Dark);
-            connect(hints, &QStyleHints::colorSchemeChanged, this, [this](Qt::ColorScheme scheme) {
-                const bool dark = (scheme == Qt::ColorScheme::Dark);
-                if (m_systemDark != dark) {
-                    m_systemDark = dark;
-                    emit systemDarkChanged();
-                }
-            });
-        }
-    }
+    explicit DesktopBridge(QObject *parent = nullptr);
+    ~DesktopBridge() override;
+
+    static int computePixmapCacheLimitKiB(double dpr);
+    static int configurePixmapCacheLimit(double dpr);
 
     // Optional Wave 2B injection of the shared PortalAdapter & sandbox state from CapabilityProbe.
     void setPortalAdapter(PortalAdapter *portal, bool sandboxed) {
@@ -69,19 +73,24 @@ public:
 
     bool systemDark() const { return m_systemDark; }
     int artworkColorGeneration() const { return m_artworkColorGeneration; }
-    void setArtworkColorTarget(bool displayP3) {
+    Q_INVOKABLE void setArtworkColorTarget(bool displayP3) {
         if (m_artworkColorP3 == displayP3 && m_artworkColorGeneration > 0) return;
         m_artworkColorP3 = displayP3;
         ++m_artworkColorGeneration;
         emit artworkColorGenerationChanged();
     }
-    // Cache-busting revision for image://rounded URLs; changes when the file is replaced.
-    Q_INVOKABLE QString fileRevision(const QString &path) const {
-        const QFileInfo fi(path);
-        if (!fi.exists()) return QStringLiteral("0");
-        return QString::number(fi.lastModified().toMSecsSinceEpoch())
-             + QLatin1Char('-') + QString::number(fi.size());
-    }
+
+    // Immediate non-blocking cache-busting revision for image://rounded URLs.
+    // Never performs synchronous QFileInfo disk stats on the GUI thread; schedules
+    // background stat refreshes and emits fileRevisionChanged(path, revision) on change.
+    Q_INVOKABLE QString fileRevision(const QString &path);
+    Q_INVOKABLE void invalidateFileRevision(const QString &path);
+    Q_INVOKABLE void refreshCachedFileRevisions();
+    Q_INVOKABLE void trimPixmapCache();
+
+    // Testing/diagnostics helper: waits for queued background stat tasks (never called from QML).
+    void waitForPendingFileRevisions(int timeoutMs = 2000);
+    bool hasPendingFileRevisions() const;
     bool isWayland() const {
         return QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
     }
@@ -223,10 +232,24 @@ public:
 signals:
     void systemDarkChanged();
     void artworkColorGenerationChanged();
+    void fileRevisionChanged(const QString &path, const QString &revision);
     void actionMessage(const QString &msg, bool isError);
     void itemGrabFinished();
 
 private:
+    struct CachedFileRevision {
+        QString token = QStringLiteral("0");
+        QString diskSignature;
+        qint64 lastCheckedMs = 0;
+        bool hasStat = false;
+        bool pending = false;
+        bool dirty = false;
+    };
+
+    void evictRevisionCacheIfNeeded();
+    void scheduleAsyncStat(const QString &path);
+    void applyAsyncStatResult(const QString &path, const QString &diskSig);
+
     PortalAdapter *ensurePortalAdapter() {
         if (!m_portal) {
             m_ownedPortal = new PortalAdapter(this);
@@ -241,6 +264,10 @@ private:
     bool m_systemDark = false;
     bool m_artworkColorP3 = false;
     int m_artworkColorGeneration = 0;
+    QElapsedTimer m_clock;
+    QHash<QString, CachedFileRevision> m_fileRevisionCache;
+    QThreadPool m_statPool;
+    std::shared_ptr<std::atomic<bool>> m_shuttingDown;
 };
 
 } // namespace luma

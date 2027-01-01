@@ -352,6 +352,7 @@ qt_add_executable(luma-cinema
     src/main.cpp
     src/core/AppFonts.hpp
     src/core/DesktopBridge.hpp
+    src/core/DesktopBridge.cpp
     src/core/DisplayColorProbe.hpp
     src/core/DisplayColorProbe.cpp
     src/core/RoundedImageProvider.hpp
@@ -700,6 +701,8 @@ if(BUILD_TESTING)
 
     add_executable(luma_unit_tests
         tests/unit_tests.cpp
+        src/core/DesktopBridge.hpp
+        src/core/DesktopBridge.cpp
         src/core/DisplayColorProbe.hpp
         src/core/DisplayColorProbe.cpp
         src/backend/DirectHdrLauncher.hpp
@@ -838,7 +841,12 @@ if(BUILD_TESTING)
         find_package(Qt6 6.7 QUIET COMPONENTS QuickTest)
     endif()
     if(Qt6QuickTest_FOUND)
-        add_executable(luma_qml_tests tests/qml_test_main.cpp src/core/AppFonts.hpp)
+        add_executable(luma_qml_tests
+            tests/qml_test_main.cpp
+            src/core/AppFonts.hpp
+            src/core/DesktopBridge.hpp
+            src/core/DesktopBridge.cpp
+            src/core/RoundedImageProvider.hpp)
         target_include_directories(luma_qml_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_compile_definitions(luma_qml_tests PRIVATE
             LUMA_QML_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/qml"
@@ -846,7 +854,7 @@ if(BUILD_TESTING)
         if(TARGET luma_vector_icons)
             add_dependencies(luma_qml_tests luma_vector_icons)
         endif()
-        target_link_libraries(luma_qml_tests PRIVATE Qt6::QuickTest Qt6::Quick Qt6::Qml Qt6::Gui Qt6::Core)
+        target_link_libraries(luma_qml_tests PRIVATE luma-core Qt6::QuickTest Qt6::Quick Qt6::Qml Qt6::Gui Qt6::Core)
         add_test(NAME luma_qml_tests
                  COMMAND luma_qml_tests -input ${CMAKE_CURRENT_SOURCE_DIR}/tests/qml)
         set_tests_properties(luma_qml_tests PROPERTIES

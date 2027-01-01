@@ -1,4 +1,6 @@
 #include "core/AppFonts.hpp"
+#include "core/DesktopBridge.hpp"
+#include "core/RoundedImageProvider.hpp"
 
 #include <QFileInfo>
 #include <QJSEngine>
@@ -20,6 +22,10 @@ public slots:
         auto *fontSingleton = new luma::AppFonts(fonts, engine);
         qmlRegisterSingletonInstance("LumaCinema", 1, 0, "AppFonts", fontSingleton);
 
+        auto *desktopSingleton = new luma::DesktopBridge(engine);
+        qmlRegisterSingletonInstance("LumaCinema", 1, 0, "Desktop", desktopSingleton);
+        engine->addImageProvider(QStringLiteral("rounded"), new luma::RoundedImageProvider());
+
         const QString root = QStringLiteral(LUMA_QML_SRC_DIR);
         qmlRegisterSingletonType(QUrl::fromLocalFile(root + QStringLiteral("/theme/Theme.qml")),
                                  "LumaCinema", 1, 0, "Theme");
@@ -37,6 +43,10 @@ public slots:
                         "LumaCinema", 1, 0, "ToggleSwitch");
         qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/SegmentedControl.qml")),
                         "LumaCinema", 1, 0, "SegmentedControl");
+        qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/RoundedImage.qml")),
+                        "LumaCinema", 1, 0, "RoundedImage");
+        qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/views/home/ArtImage.qml")),
+                        "LumaCinema", 1, 0, "ArtImage");
         qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/views/home/HomeScrollController.qml")),
                         "LumaCinema", 1, 0, "HomeScrollController");
         QString vectorIconPath = root + QStringLiteral("/components/VectorIcon.qml");

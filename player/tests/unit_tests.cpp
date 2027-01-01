@@ -3,6 +3,7 @@
 #include "audio/TicketAudioPlayer.hpp"
 #include "audio/dsp/CamillaDspManager.hpp"
 #include "backend/DirectHdrLauncher.hpp"
+#include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/MediaHelpers.hpp"
@@ -37,6 +38,7 @@
 #include <QImage>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QPixmapCache>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTcpServer>
@@ -395,6 +397,154 @@ void testRoundedImageProviderCacheKey() {
            "RoundedImageProvider ignores revision/color query key and renders requested cache bucket");
     const QImage missing = provider.requestImage(QStringLiteral("6/100x100/%2Fnonexistent%2Fposter.png?v=1-0"), nullptr, QSize());
     expect(missing.isNull(), "RoundedImageProvider returns null for missing local artwork");
+}
+
+void testRoundedImageProviderBoundsAndScaledClipRect() {
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "Temporary directory for RoundedImageProvider bounds test");
+
+    // 1600x900 wide test image: red left/right outer thirds, green center third.
+    // Center-cropping to 200x300 portrait MUST land inside the green center band.
+    const QString widePath = tmp.filePath(QStringLiteral("wide.png"));
+    QImage wide(1600, 900, QImage::Format_ARGB32);
+    wide.fill(QColor(220, 20, 20));
+    {
+        QPainter p(&wide);
+        p.fillRect(QRect(500, 0, 600, 900), QColor(20, 210, 40));
+    }
+    wide.setColorSpace(QColorSpace(QColorSpace::SRgb));
+    expect(wide.save(widePath), "Saved wide test image for RoundedImageProvider");
+
+    RoundedImageProvider provider;
+    const QString encWide = QString::fromLatin1(QUrl::toPercentEncoding(widePath));
+
+    // 1. Tightened 960px ceiling preserves 16:9 aspect ratio (1600x900 -> 960x540).
+    QSize clampedSize;
+    const QImage clampedWide = provider.requestImage(
+        QStringLiteral("12/1600x900/") + encWide + QStringLiteral("?v=1-0"),
+        &clampedSize,
+        QSize(1600, 900));
+    expect(!clampedWide.isNull()
+               && clampedWide.size() == QSize(960, 540)
+               && clampedSize == QSize(960, 540),
+           "RoundedImageProvider clamps 1600x900 proportionally to 960x540 ceiling");
+    expect(qAlpha(clampedWide.pixel(0, 0)) == 0,
+           "RoundedImageProvider clips rounded corners to transparent alpha");
+
+    // 2. Square 1600x1600 clamps to 960x960.
+    QSize clampedSquareSize;
+    const QImage clampedSquare = provider.requestImage(
+        QStringLiteral("12/1600x1600/") + encWide + QStringLiteral("?v=1-0"),
+        &clampedSquareSize,
+        QSize(1600, 1600));
+    expect(!clampedSquare.isNull()
+               && clampedSquare.size() == QSize(960, 960)
+               && clampedSquareSize == QSize(960, 960),
+           "RoundedImageProvider clamps 1600x1600 to 960x960 ceiling");
+
+    // 3. Downscale + center-crop via QImageReader::setScaledClipRect preserves center region accurately.
+    QSize portraitSize;
+    const QImage portrait = provider.requestImage(
+        QStringLiteral("8/200x300/") + encWide + QStringLiteral("?v=1-0"),
+        &portraitSize,
+        QSize(200, 300));
+    expect(!portrait.isNull() && portrait.size() == QSize(200, 300) && portraitSize == QSize(200, 300),
+           "RoundedImageProvider renders 200x300 center-cropped portrait");
+    const QRgb centerPx = portrait.pixel(100, 150);
+    expect(qGreen(centerPx) > 180 && qRed(centerPx) < 60,
+           "RoundedImageProvider setScaledClipRect center-crop samples green center band");
+
+    // 4. Display P3 color target conversion still works with setScaledClipRect.
+    provider.setTargetDisplayP3(true);
+    const QImage p3Out = provider.requestImage(
+        QStringLiteral("8/200x300/") + encWide + QStringLiteral("?v=1-1"),
+        nullptr,
+        QSize(200, 300));
+    expect(!p3Out.isNull() && p3Out.size() == QSize(200, 300),
+           "RoundedImageProvider renders cleanly with Display P3 color target");
+    const QRgb p3Center = p3Out.pixel(100, 150);
+    expect(qGreen(p3Center) > 160 && qRed(p3Center) < 120,
+           "RoundedImageProvider Display P3 conversion preserves green center region");
+}
+
+void testDesktopBridgeAsyncFileRevisionAndPixmapCacheLimit() {
+    // 1. Bounded QPixmapCache limit scaled by DPR (32-64 MiB in KiB)
+    expect(DesktopBridge::configurePixmapCacheLimit(1.0) == 32 * 1024
+               && QPixmapCache::cacheLimit() == 32 * 1024,
+           "QPixmapCache limit at DPR 1.0 is bounded to 32 MiB (32768 KiB)");
+    expect(DesktopBridge::configurePixmapCacheLimit(1.5) == 48 * 1024
+               && QPixmapCache::cacheLimit() == 48 * 1024,
+           "QPixmapCache limit at DPR 1.5 is bounded to 48 MiB (49152 KiB)");
+    expect(DesktopBridge::configurePixmapCacheLimit(2.0) == 64 * 1024
+               && QPixmapCache::cacheLimit() == 64 * 1024,
+           "QPixmapCache limit at DPR 2.0 is bounded to 64 MiB (65536 KiB)");
+    expect(DesktopBridge::configurePixmapCacheLimit(3.5) == 64 * 1024
+               && QPixmapCache::cacheLimit() == 64 * 1024,
+           "QPixmapCache limit clamps high DPR to 64 MiB ceiling");
+
+    // 2. Non-blocking DesktopBridge::fileRevision + async update notification
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "Temporary directory for DesktopBridge fileRevision test");
+    const QString artPath = tmp.filePath(QStringLiteral("cover.jpg"));
+    {
+        QFile f(artPath);
+        expect(f.open(QIODevice::WriteOnly), "Created initial artwork file");
+        f.write("initial-artwork-bytes");
+    }
+
+    DesktopBridge bridge(nullptr);
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 2000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+        return pred();
+    };
+    int changeSignals = 0;
+    QString lastChangedPath;
+    QString lastChangedRev;
+    QObject::connect(&bridge, &DesktopBridge::fileRevisionChanged, &bridge,
+                     [&](const QString &p, const QString &rev) {
+                         ++changeSignals;
+                         lastChangedPath = p;
+                         lastChangedRev = rev;
+                     });
+
+    // First call returns cached placeholder immediately without synchronous QFileInfo stat.
+    const QString initialRev = bridge.fileRevision(artPath);
+    expect(initialRev == QStringLiteral("0"),
+           "DesktopBridge::fileRevision returns immediate cached placeholder before async stat completes");
+
+    // Wait for background stat to populate baseline disk signature.
+    expect(waitUntil([&]() { return !bridge.hasPendingFileRevisions(); }),
+           "DesktopBridge completes initial background fileRevision stat");
+    expect(changeSignals == 0,
+           "Initial background stat populates baseline without triggering redundant double-decode signal");
+    expect(bridge.fileRevision(artPath) == QStringLiteral("0"),
+           "DesktopBridge::fileRevision serves cached token immediately on subsequent calls");
+
+    // Refresh while unchanged -> zero spurious signals.
+    bridge.refreshCachedFileRevisions();
+    expect(waitUntil([&]() { return !bridge.hasPendingFileRevisions(); }),
+           "DesktopBridge completes unchanged refreshCachedFileRevisions");
+    expect(changeSignals == 0,
+           "Unchanged file refresh emits zero fileRevisionChanged signals");
+
+    // Modify file on disk -> invalidateFileRevision updates asynchronously and emits signal.
+    {
+        QFile f(artPath);
+        expect(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "Modified artwork file");
+        f.write("updated-artwork-bytes-with-different-length-123456");
+    }
+    bridge.invalidateFileRevision(artPath);
+    expect(waitUntil([&]() { return changeSignals == 1; }),
+           "DesktopBridge emits fileRevisionChanged asynchronously when file changes on disk");
+    expect(lastChangedPath == artPath && !lastChangedRev.isEmpty() && lastChangedRev != QStringLiteral("0"),
+           "DesktopBridge fileRevisionChanged carries updated path and mtime-size token");
+    expect(bridge.fileRevision(artPath) == lastChangedRev,
+           "DesktopBridge::fileRevision immediately returns updated token from cache");
 }
 
 void testMediaHelpersShadersAndSubtitles() {
@@ -5492,6 +5642,8 @@ int main(int argc, char *argv[]) {
     testHwDecRouter();
     testDesktopBridgeSanitize();
     testRoundedImageProviderCacheKey();
+    testRoundedImageProviderBoundsAndScaledClipRect();
+    testDesktopBridgeAsyncFileRevisionAndPixmapCacheLimit();
     testMediaHelpersShadersAndSubtitles();
     testMediaLibraryModel();
     testMediaLibraryModelIndicesAndPrecomputedSortKeys();

@@ -18,7 +18,7 @@ Item {
     readonly property int bucketW: {
         if (aspect >= 1.25) {
             if (width <= 120) return Math.round(160 * dpr)
-            return Math.round((maxDecodeWidth > 560 ? 720 : 360) * dpr)
+            return Math.round((maxDecodeWidth > 560 ? 480 : 360) * dpr)
         }
         if (aspect <= 0.85) return Math.round(208 * dpr)
         return Math.round(200 * dpr)
@@ -26,7 +26,7 @@ Item {
     readonly property int bucketH: {
         if (aspect >= 1.25) {
             if (width <= 120) return Math.round(90 * dpr)
-            return Math.round((maxDecodeWidth > 560 ? 405 : 202) * dpr)
+            return Math.round((maxDecodeWidth > 560 ? 270 : 202) * dpr)
         }
         if (aspect <= 0.85) return Math.round(300 * dpr)
         return Math.round(200 * dpr)
@@ -37,24 +37,37 @@ Item {
                                         ? Math.round(Math.min(bucketW, bucketH) * 0.5)
                                         : Math.max(0, Math.min(48, Math.round(root.radius * dpr)))
 
+    readonly property string localPath: {
+        let s = root.source ? String(root.source) : ""
+        if (s.indexOf("file://") === 0) return s.slice(7)
+        if (s.indexOf("/") === 0) return s
+        return ""
+    }
+
+    property string _fileRevOverride: ""
+    onLocalPathChanged: root._fileRevOverride = ""
+
+    Connections {
+        target: Desktop
+        function onFileRevisionChanged(changedPath: string, revision: string) {
+            if (changedPath === root.localPath) {
+                root._fileRevOverride = revision
+            }
+        }
+    }
+
     readonly property bool isRoundedProvider: resolvedSource.indexOf("image://rounded/") === 0
 
     readonly property string resolvedSource: {
         var s = root.source ? String(root.source) : ""
         if (s.length === 0 || root.width < 2 || root.height < 2) return ""
-        let colorGen = Desktop.artworkColorGeneration
-        if (s.indexOf("file://") === 0) {
-            let localPath = s.slice(7)
+        if (root.localPath.length > 0) {
+            let colorGen = Desktop.artworkColorGeneration
+            let rev = root._fileRevOverride.length > 0 ? root._fileRevOverride : Desktop.fileRevision(root.localPath)
             return "image://rounded/" + root.bucketRadius
                  + "/" + root.bucketW + "x" + root.bucketH
-                 + "/" + encodeURIComponent(localPath)
-                 + "?v=" + encodeURIComponent(Desktop.fileRevision(localPath) + "-" + colorGen)
-        }
-        if (s.indexOf("/") === 0) {
-            return "image://rounded/" + root.bucketRadius
-                 + "/" + root.bucketW + "x" + root.bucketH
-                 + "/" + encodeURIComponent(s)
-                 + "?v=" + encodeURIComponent(Desktop.fileRevision(s) + "-" + colorGen)
+                 + "/" + encodeURIComponent(root.localPath)
+                 + "?v=" + encodeURIComponent(rev + "-" + colorGen)
         }
         return s
     }
